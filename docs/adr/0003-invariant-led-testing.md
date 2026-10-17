@@ -28,10 +28,21 @@ that the contract holds.
   an in-process router, with a random sequence of operations. After every
   step it compares the result with a small, obviously correct model, such as
   a clock value and a set of revoked sessions.
+- The model computes its expected values from its own state. It never
+  computes them through the code under test: an oracle that calls the
+  production conversion agrees with that conversion even when the
+  conversion is wrong.
 - Tests are shown to fail first. For each invariant there is a mutant (a
   flipped comparison, a skipped call, a wrong lookup) that the test catches.
   The mutant is applied, the test is seen to fail, and then the mutant is
   reverted.
+- The test suite records which mutant each invariant was seen to fail
+  under. One line per invariant in the doc comment of the model test is
+  enough, so that a reader can check the claim by applying the mutant.
+- "Lead" describes the order of design, not of commits. The invariants and
+  their tests are written before or together with the code. They may land in
+  the same commit as the code, so the history alone does not show red-first.
+  The mutants listed in the test do.
 - Test harnesses stay plain. When a harness becomes hard to read, it is
   simplified, because an obscure test does not show that the code is correct.
 
