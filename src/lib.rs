@@ -12,6 +12,7 @@ use std::sync::Arc;
 mod audit;
 mod clock;
 mod config;
+mod cookie;
 mod layer;
 mod principal;
 mod session;
