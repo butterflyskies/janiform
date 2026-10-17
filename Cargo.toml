@@ -1,0 +1,11 @@
+[package]
+name = "janiform"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Janiform (working name) — embedded identity, sessions, policy and audit for Rust MCP apps."
+repository = "https://forgejo.svc.echoes/lacuna/janiform"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
