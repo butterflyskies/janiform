@@ -10,6 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 mod audit;
+mod clock;
 mod config;
 mod layer;
 mod principal;
@@ -18,6 +19,7 @@ mod session;
 pub use audit::{
     AuditError, AuditMode, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
 };
+pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{Config, ConfigError, ProviderConfig};
 pub use layer::{PrincipalLayer, PrincipalService, SESSION_COOKIE};
 pub use principal::{IssuerId, Principal, SessionId, SubjectId};

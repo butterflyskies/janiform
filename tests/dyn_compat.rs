@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use janiform::{
-    AuditError, AuditPoint, AuditRecord, AuditSink, BoxFut, MemorySessionStore, OnAuditFailure,
-    OnFail, SessionStore,
+    AuditError, AuditPoint, AuditRecord, AuditSink, BoxFut, Clock, MemorySessionStore,
+    OnAuditFailure, OnFail, SessionStore, SystemClock,
 };
 
 struct NullSink;
@@ -29,4 +29,5 @@ fn host_traits_are_dyn_compatible() {
     let _store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::default());
     let _sink: Arc<dyn AuditSink> = Arc::new(NullSink);
     let _on_fail: Arc<dyn OnAuditFailure> = Arc::new(AlwaysProceed);
+    let _clock: Arc<dyn Clock> = Arc::new(SystemClock);
 }
