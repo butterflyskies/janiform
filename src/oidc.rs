@@ -175,6 +175,8 @@ impl Oidc {
         // otherwise send the authorization code somewhere else.
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(provider.connect_timeout)
+            .timeout(provider.request_timeout)
             .build()
             .map_err(|e| OidcError::HttpClient(e.to_string()))?;
         let metadata = Metadata::discover_async(issuer_url, &http)

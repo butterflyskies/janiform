@@ -23,7 +23,9 @@ pub use audit::{
     AuditError, AuditMode, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
-pub use config::{Config, ConfigError, ProviderConfig};
+pub use config::{
+    Config, ConfigError, ProviderConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
+};
 pub use layer::{PrincipalLayer, PrincipalService, SESSION_COOKIE};
 pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL};
 pub use principal::{IssuerId, Principal, SessionId, SubjectId};

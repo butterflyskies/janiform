@@ -61,3 +61,22 @@ async fn a_symmetric_token_is_refused_even_when_advertised() {
     assert_eq!(login(&idp, &app, &mut b).await, StatusCode::BAD_REQUEST);
     assert_eq!(b.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
 }
+
+#[tokio::test]
+async fn a_hung_token_endpoint_times_out() {
+    use std::time::Duration;
+    let idp = FakeIdp::start().await;
+    let app = app_with(
+        ProviderConfig::new(&idp.issuer, CLIENT_ID, REDIRECT_URL)
+            .with_secret(APP_SECRET)
+            .with_timeouts(Duration::from_secs(1), Duration::from_millis(300)),
+    )
+    .await;
+    idp.set_mode(Mode::Hang);
+    let mut b = Browser::default();
+    let status = tokio::time::timeout(Duration::from_secs(5), login(&idp, &app, &mut b))
+        .await
+        .expect("the callback hung with the provider");
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(b.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
+}

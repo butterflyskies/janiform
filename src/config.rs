@@ -19,7 +19,18 @@ pub struct ProviderConfig {
     /// The absolute URL of janiform's callback route as the browser reaches
     /// it. It must be registered with the provider.
     pub redirect_url: String,
+    /// How long to wait for a TCP and TLS connection to the provider.
+    pub connect_timeout: Duration,
+    /// How long one request to the provider (discovery, token exchange) may
+    /// take in total. A provider that hangs then fails the callback with 502
+    /// instead of holding it open.
+    pub request_timeout: Duration,
 }
+
+/// The default [`ProviderConfig::connect_timeout`].
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The default [`ProviderConfig::request_timeout`].
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl ProviderConfig {
     /// A public client (no client secret).
@@ -33,7 +44,17 @@ impl ProviderConfig {
             client_id: client_id.into(),
             secret: None,
             redirect_url: redirect_url.into(),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
+    }
+
+    /// Replaces the provider timeouts ([`DEFAULT_CONNECT_TIMEOUT`] and
+    /// [`DEFAULT_REQUEST_TIMEOUT`] by default).
+    pub fn with_timeouts(mut self, connect: Duration, request: Duration) -> Self {
+        self.connect_timeout = connect;
+        self.request_timeout = request;
+        self
     }
 
     /// Makes this a confidential client that authenticates with `secret`.
@@ -50,6 +71,8 @@ impl std::fmt::Debug for ProviderConfig {
             .field("client_id", &self.client_id)
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .field("redirect_url", &self.redirect_url)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("request_timeout", &self.request_timeout)
             .finish()
     }
 }
