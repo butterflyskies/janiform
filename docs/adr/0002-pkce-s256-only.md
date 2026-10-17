@@ -27,16 +27,24 @@ Best Current Practice ([RFC 9700](https://www.rfc-editor.org/rfc/rfc9700),
 section 2.1.1) says clients should use S256.
 
 ## Decision
-- Janiform always sends `code_challenge_method=S256`. There is no setting
-  that selects `plain`.
-- The verifier is 32 bytes from a cryptographically secure generator seeded
-  by the operating system, base64url encoded (43 characters, within RFC
-  7636's 43–128 range). It is new for
-  every login attempt and stored only in server-side login state. It is
-  never put in a cookie or a URL.
-- When the provider's discovery document lists
-  `code_challenge_methods_supported` and leaves out `S256`, janiform refuses
-  to start. It does not fall back to `plain` or skip PKCE.
+This decision governs the OIDC login flow, which does not exist yet when
+this record is written. When the flow is built:
+
+- Janiform will always send `code_challenge_method=S256`. There will be no
+  setting that selects `plain`.
+- The verifier will be 32 bytes from a cryptographically secure generator
+  seeded by the operating system, base64url encoded (43 characters, within
+  RFC 7636's 43–128 range). It will be new for every login attempt and kept
+  only in server-side login state, never in a cookie or a URL.
+- If the provider's discovery document lists
+  `code_challenge_methods_supported` and leaves out `S256`, janiform will
+  refuse to start. It will not fall back to `plain` or skip PKCE.
+- If the discovery document does not list `code_challenge_methods_supported`
+  at all, janiform will still use S256. The field is optional
+  ([RFC 8414, section 2](https://www.rfc-editor.org/rfc/rfc8414#section-2)),
+  and many providers that support S256 leave it out. A provider that does not
+  support S256 will then fail the token exchange, so the login fails rather
+  than proceeding without PKCE.
 
 ## Alternatives considered
 - **Accept `plain` when the provider supports nothing else.** This would turn

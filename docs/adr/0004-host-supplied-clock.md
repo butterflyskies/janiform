@@ -44,5 +44,6 @@ session is still live. The first version of the layer read
   under the `<=` mutant.
 - One more `Arc` clone per request. This is negligible next to the session
   store lookup.
-- The OIDC flow (state lifetime, session creation) uses the same clock, so
-  login, expiry and re-login can be tested on one timeline.
+- Time-dependent parts added later (the OIDC login lifetime, session
+  creation, ID token expiry) are to read the same clock, so that login,
+  expiry and re-login can be tested on one timeline.
