@@ -9,3 +9,5 @@ rust-version = "1.95"
 publish = false
 
 [dependencies]
+http = "1"
+thiserror = "2"
