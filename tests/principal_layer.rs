@@ -202,3 +202,25 @@ async fn unresolved_inner_session_drops_an_outer_principal() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(seen.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_valid_and_an_empty_session_cookie_are_ambiguous() {
+    // Two session cookies are ambiguous whatever their values or order
+    // (Callisto, review 2502, P3).
+    let h = harness();
+    h.store
+        .save(record("s-alice", "alice", in_an_hour()))
+        .await
+        .unwrap();
+    for cookie in [
+        format!("{SESSION_COOKIE}=s-alice; {SESSION_COOKIE}="),
+        format!("{SESSION_COOKIE}=; {SESSION_COOKIE}=s-alice"),
+    ] {
+        assert_eq!(
+            get_protected(&h.app, Some(&cookie)).await,
+            StatusCode::UNAUTHORIZED,
+            "cookie header: {cookie}"
+        );
+    }
+    assert!(h.seen.lock().unwrap().is_empty());
+}

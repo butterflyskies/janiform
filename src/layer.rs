@@ -114,16 +114,18 @@ fn session_cookie(headers: &HeaderMap) -> Option<SessionId> {
         let Some((name, value)) = pair.trim().split_once('=') else {
             continue;
         };
-        if name != SESSION_COOKIE || value.is_empty() {
+        if name != SESSION_COOKIE {
             continue;
         }
+        // Count every session cookie, empty ones included, before judging values:
+        // two of them are ambiguous whatever they hold.
         if found.is_some() {
             tracing::debug!("multiple session cookies; no principal attached");
             return None;
         }
-        found = Some(SessionId::new(value));
+        found = Some(value);
     }
-    found
+    found.filter(|v| !v.is_empty()).map(SessionId::new)
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Principal {
