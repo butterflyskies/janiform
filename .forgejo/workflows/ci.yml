@@ -40,6 +40,11 @@ jobs:
           echo "a098eed56f2dd88c7fdca1e554a6b99fa1ffbd2a7a1c41b865700112981f6f52  /tmp/cargo-nextest.tar.gz" | sha256sum -c -
           tar xzf /tmp/cargo-nextest.tar.gz -C /usr/local/bin
 
+      - name: Fetch the pinned Dex test provider
+        run: |
+          dex="$(scripts/fetch-dex.sh /tmp/janiform-dex)"
+          echo "JANIFORM_DEX_BIN=$dex" >> "$GITHUB_ENV"
+
       - name: Test
         run: cargo nextest run --workspace --no-fail-fast
 
