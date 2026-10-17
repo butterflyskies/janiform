@@ -9,7 +9,15 @@ Plan: [lacuna/docs `content/guides/janiform.html`](https://forgejo.svc.echoes/la
 
 Design decisions are recorded in [`docs/adr/`](docs/adr/).
 
-Status: PR 1: types, session layer, extractor; no OIDC yet.
-`AuditMode::Required` is refused until increment 2.
+Status: types, session layer, extractor, host-supplied clock, and OpenID
+Connect login/callback/logout (authorization code + PKCE S256) via
+`Janiform::routes()`. Policy checks are not here yet. `AuditMode::Required`
+is still refused; audit events go to `tracing` (target `janiform::audit`).
+
+The OIDC tests run against a real provider, a pinned Dex binary started as
+a local process:
+
+    export JANIFORM_DEX_BIN="$(scripts/fetch-dex.sh)"
+    cargo test
 
 Licensed under either of MIT or Apache-2.0, at your option.
