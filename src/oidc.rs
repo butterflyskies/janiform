@@ -15,7 +15,8 @@ use http::{header, HeaderMap, HeaderValue, StatusCode};
 use openidconnect::core::{
     CoreAuthDisplay, CoreAuthenticationFlow, CoreClaimName, CoreClaimType, CoreClient,
     CoreClientAuthMethod, CoreGrantType, CoreJsonWebKey, CoreJweContentEncryptionAlgorithm,
-    CoreJweKeyManagementAlgorithm, CoreResponseMode, CoreResponseType, CoreSubjectIdentifierType,
+    CoreJweKeyManagementAlgorithm, CoreJwsSigningAlgorithm, CoreResponseMode, CoreResponseType,
+    CoreSubjectIdentifierType,
 };
 use openidconnect::{
     AdditionalProviderMetadata, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
@@ -43,6 +44,23 @@ pub const LOGIN_TTL: Duration = Duration::from_secs(600);
 /// At most this many logins may be in flight at once. Login is
 /// unauthenticated, so the table of pending logins must be bounded.
 const MAX_PENDING: usize = 10_000;
+
+/// The ID token signature algorithms janiform accepts, whatever the provider
+/// advertises: asymmetric ones only. An HMAC token is keyed with the client
+/// secret, so anyone holding that secret could mint one; it does not prove
+/// that the provider issued it.
+const ASYMMETRIC_ALGS: [CoreJwsSigningAlgorithm; 10] = [
+    CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+    CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha384,
+    CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha512,
+    CoreJwsSigningAlgorithm::RsaSsaPssSha256,
+    CoreJwsSigningAlgorithm::RsaSsaPssSha384,
+    CoreJwsSigningAlgorithm::RsaSsaPssSha512,
+    CoreJwsSigningAlgorithm::EcdsaP256Sha256,
+    CoreJwsSigningAlgorithm::EcdsaP384Sha384,
+    CoreJwsSigningAlgorithm::EcdsaP521Sha512,
+    CoreJwsSigningAlgorithm::EdDsa,
+];
 
 /// Where the browser goes after login and logout.
 const AFTER_AUTH: &str = "/";
@@ -416,7 +434,8 @@ async fn callback(
     let verifier = oidc
         .client
         .id_token_verifier()
-        .set_time_fn(move || DateTime::<Utc>::from(clock.now()));
+        .set_time_fn(move || DateTime::<Utc>::from(clock.now()))
+        .set_allowed_algs(ASYMMETRIC_ALGS);
     let claims = match id_token.claims(&verifier, &pending.nonce) {
         Ok(claims) => claims,
         Err(err) => {

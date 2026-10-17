@@ -49,3 +49,15 @@ async fn a_token_signed_with_an_unpublished_key_is_refused() {
     assert_eq!(login(&idp, &app, &mut b).await, StatusCode::BAD_REQUEST);
     assert_eq!(b.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
 }
+
+#[tokio::test]
+async fn a_symmetric_token_is_refused_even_when_advertised() {
+    // The provider advertises HS256 and signs with the client secret. A
+    // token anyone holding that secret could mint is not proof of the
+    // provider's identity, so only asymmetric signatures are accepted.
+    let (idp, app) = setup().await;
+    idp.set_mode(Mode::SymmetricHs256);
+    let mut b = Browser::default();
+    assert_eq!(login(&idp, &app, &mut b).await, StatusCode::BAD_REQUEST);
+    assert_eq!(b.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
+}
