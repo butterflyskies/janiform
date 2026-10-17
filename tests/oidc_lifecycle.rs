@@ -257,3 +257,60 @@ async fn logout_is_post_only() {
     );
     assert!(browser.whoami(&app).await.is_ok());
 }
+
+#[tokio::test]
+async fn a_login_cookie_planted_from_a_sibling_domain_is_ignored() {
+    // A page on a sibling domain can set a cookie for the shared parent
+    // domain, but browsers refuse a `__Host-` cookie that carries a Domain
+    // attribute. A planted login cookie can therefore only use a name without
+    // that prefix, and the app must not read it. Here the attacker starts a
+    // login of their own, plants its state in the victim's browser under the
+    // unprefixed name, and sends the victim the callback.
+    let dex = Dex::start().await;
+    let app = app(&dex).await;
+    let mut attacker = Browser::default();
+    let authorize = attacker.start_login(&app).await;
+    let state = query_param(&authorize, "state").unwrap();
+    let callback = dex.sign_in(&authorize, ALICE).await;
+
+    let mut victim = Browser::default();
+    assert_eq!(victim.login(&app, &dex, BOB).await, StatusCode::SEE_OTHER);
+    victim.cookies.insert("janiform_login".to_string(), state);
+    assert_eq!(
+        victim.get(&app, &callback).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(victim.whoami(&app).await, Ok(subject(BOB)));
+}
+
+/// Every cookie janiform sets is host-bound and out of reach of scripts:
+/// `__Host-` prefix, `Secure`, `Path=/`, no `Domain`, `HttpOnly`, and
+/// `SameSite=Lax`.
+fn assert_cookie_flags(resp: &http::Response<axum::body::Body>) {
+    let mut n = 0;
+    for set in resp.headers().get_all(http::header::SET_COOKIE) {
+        let set = set.to_str().unwrap();
+        n += 1;
+        assert!(set.starts_with("__Host-"), "{set}");
+        for attr in ["; Secure", "; HttpOnly", "; SameSite=Lax", "; Path=/"] {
+            assert!(set.contains(attr), "{set} lacks {attr}");
+        }
+        assert!(!set.to_ascii_lowercase().contains("domain="), "{set}");
+    }
+    assert!(n > 0, "expected Set-Cookie");
+}
+
+#[tokio::test]
+async fn every_cookie_is_host_bound_secure_and_http_only() {
+    let dex = Dex::start().await;
+    let app = app(&dex).await;
+    let mut browser = Browser::default();
+    let login = browser.get(&app, "/auth/login").await;
+    assert_cookie_flags(&login);
+    let callback = dex.sign_in(&location(&login), ALICE).await;
+    let done = browser.get(&app, &callback).await;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    assert_cookie_flags(&done);
+    let out = browser.send(&app, http::Method::POST, "/auth/logout").await;
+    assert_cookie_flags(&out);
+}

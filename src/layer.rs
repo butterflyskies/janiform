@@ -15,7 +15,11 @@ use crate::session::SessionStore;
 use crate::BoxFut;
 
 /// The name of the session cookie the layer reads.
-pub const SESSION_COOKIE: &str = "janiform_session";
+///
+/// The `__Host-` prefix makes browsers accept the cookie only when it is
+/// `Secure`, has `Path=/` and has no `Domain`. A page on a sibling domain
+/// therefore cannot plant one for this host.
+pub const SESSION_COOKIE: &str = "__Host-janiform_session";
 
 /// A tower layer that attaches a [`Principal`] to the request extensions
 /// when the session cookie maps to a stored, unexpired session, and

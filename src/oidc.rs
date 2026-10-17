@@ -33,7 +33,9 @@ use crate::principal::{IssuerId, Principal, SessionId, SubjectId};
 use crate::session::{SessionRecord, SessionStore};
 
 /// The cookie that binds a login attempt to the browser that started it.
-pub const LOGIN_COOKIE: &str = "janiform_login";
+/// Host-bound by its `__Host-` prefix, like [`SESSION_COOKIE`]: a sibling
+/// domain cannot plant a login state for the victim to complete.
+pub const LOGIN_COOKIE: &str = "__Host-janiform_login";
 
 /// How long a started login may take to come back through the callback.
 pub const LOGIN_TTL: Duration = Duration::from_secs(600);
