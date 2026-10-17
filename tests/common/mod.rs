@@ -69,14 +69,33 @@ pub struct Browser {
 
 impl Browser {
     pub async fn send(&mut self, app: &App, method: Method, path: &str) -> Response<Body> {
+        self.send_with(app, method, path, &[], &[]).await
+    }
+
+    /// Sends a request with extra `headers`, leaving out the cookies named in
+    /// `withhold` (as a browser does with a SameSite=Lax cookie on a
+    /// cross-site POST). The response's Set-Cookie headers still apply to
+    /// the whole jar.
+    pub async fn send_with(
+        &mut self,
+        app: &App,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        withhold: &[&str],
+    ) -> Response<Body> {
         let mut req = Request::builder().method(method).uri(path);
-        if !self.cookies.is_empty() {
-            let jar: Vec<String> = self
-                .cookies
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            req = req.header(header::COOKIE, jar.join("; "));
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let sent: Vec<String> = self
+            .cookies
+            .iter()
+            .filter(|(k, _)| !withhold.contains(&k.as_str()))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        if !sent.is_empty() {
+            req = req.header(header::COOKIE, sent.join("; "));
         }
         let resp = app
             .router

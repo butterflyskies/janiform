@@ -314,3 +314,63 @@ async fn every_cookie_is_host_bound_secure_and_http_only() {
     let out = browser.send(&app, http::Method::POST, "/auth/logout").await;
     assert_cookie_flags(&out);
 }
+
+#[tokio::test]
+async fn a_cross_site_logout_without_the_session_cookie_changes_nothing() {
+    // A forged cross-site form POST to /auth/logout arrives without the
+    // SameSite=Lax session cookie. Whatever the response says still applies
+    // to the browser, so it must not clear the cookie.
+    let dex = Dex::start().await;
+    let app = app(&dex).await;
+    let mut victim = Browser::default();
+    assert_eq!(victim.login(&app, &dex, ALICE).await, StatusCode::SEE_OTHER);
+
+    let resp = victim
+        .send_with(
+            &app,
+            http::Method::POST,
+            "/auth/logout",
+            &[],
+            &[SESSION_COOKIE],
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(resp.headers().get(http::header::SET_COOKIE).is_none());
+    assert_eq!(victim.whoami(&app).await, Ok(subject(ALICE)));
+}
+
+#[tokio::test]
+async fn a_logout_from_another_origin_is_refused() {
+    // A sibling domain is same-site, so its forged POST does carry the Lax
+    // session cookie. The browser's Origin header gives it away.
+    let dex = Dex::start().await;
+    let app = app(&dex).await;
+    let mut victim = Browser::default();
+    assert_eq!(victim.login(&app, &dex, ALICE).await, StatusCode::SEE_OTHER);
+
+    let resp = victim
+        .send_with(
+            &app,
+            http::Method::POST,
+            "/auth/logout",
+            &[("origin", "https://evil.app.test")],
+            &[],
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(resp.headers().get(http::header::SET_COOKIE).is_none());
+    assert_eq!(victim.whoami(&app).await, Ok(subject(ALICE)));
+
+    // The app's own origin may log out.
+    let resp = victim
+        .send_with(
+            &app,
+            http::Method::POST,
+            "/auth/logout",
+            &[("origin", "http://app.test")],
+            &[],
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(victim.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
+}

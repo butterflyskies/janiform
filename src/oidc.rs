@@ -127,6 +127,9 @@ pub(crate) struct Oidc {
     client: Client,
     http: reqwest::Client,
     issuer: IssuerId,
+    /// The app's own origin, from the redirect URL. State-changing requests
+    /// that announce a different origin are refused.
+    app_origin: String,
     sessions: Arc<dyn SessionStore>,
     clock: Arc<dyn Clock>,
     session_ttl: Duration,
@@ -169,6 +172,7 @@ impl Oidc {
         if !supports_s256(methods) {
             return Err(OidcError::PkceS256Unsupported);
         }
+        let app_origin = redirect_url.url().origin().ascii_serialization();
         let client = CoreClient::from_provider_metadata(
             metadata,
             ClientId::new(provider.client_id.clone()),
@@ -179,6 +183,7 @@ impl Oidc {
             client,
             http,
             issuer: IssuerId::new(provider.issuer_url.clone()),
+            app_origin,
             sessions,
             clock,
             session_ttl,
@@ -447,9 +452,22 @@ async fn callback(
 }
 
 async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
+    // A browser names the page that sent a POST in `Origin`. A logout posted
+    // from another origin (a sibling domain is same-site, so its POST still
+    // carries the session cookie) is a forgery, and nothing changes.
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        if origin.as_bytes() != oidc.app_origin.as_bytes() {
+            audit(AuditPoint::Logout, Outcome::Rejected("cross_origin"), None);
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    // Without a session cookie there is nothing to end. Do not clear
+    // cookies either: a forged cross-site POST arrives without the
+    // SameSite=Lax session cookie, yet the browser would still apply a
+    // clearing Set-Cookie to the real one.
     let Some(id) = session_cookie(&headers) else {
-        audit(AuditPoint::Logout, Outcome::Ok, None);
-        return see_other(AFTER_AUTH, &[clear_cookie(SESSION_COOKIE)]);
+        audit(AuditPoint::Logout, Outcome::Rejected("no_session"), None);
+        return see_other(AFTER_AUTH, &[]);
     };
     let who = match oidc.sessions.load(id.clone()).await {
         Ok(rec) => rec.map(|r| r.principal()),
