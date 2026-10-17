@@ -152,7 +152,7 @@ async fn run(expiries: Vec<u64>, steps: Vec<Step>) -> Result<(), TestCaseError> 
     let store = Arc::new(MemorySessionStore::default());
     let jf = Janiform::new(
         Config {
-            provider: ProviderConfig::default(),
+            provider: ProviderConfig::new("https://idp.test", "app", "https://app.test/callback"),
             session_ttl: Duration::from_secs(3600),
         },
         store.clone(),

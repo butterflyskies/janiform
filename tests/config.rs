@@ -24,7 +24,7 @@ impl OnAuditFailure for AlwaysProceed {
 
 fn config(session_ttl: Duration) -> Config {
     Config {
-        provider: ProviderConfig::default(),
+        provider: ProviderConfig::new("https://idp.test", "app", "https://app.test/callback"),
         session_ttl,
     }
 }
@@ -56,4 +56,13 @@ fn zero_session_ttl_is_rejected() {
         .err()
         .expect("zero session_ttl must be rejected");
     assert_eq!(err, ConfigError::ZeroSessionTtl);
+}
+
+#[test]
+fn provider_debug_redacts_the_secret() {
+    let p = ProviderConfig::new("https://idp.test", "app", "https://app.test/callback")
+        .with_secret("not-for-logs");
+    let shown = format!("{p:?}");
+    assert!(!shown.contains("not-for-logs"), "{shown}");
+    assert!(shown.contains("<redacted>"), "{shown}");
 }

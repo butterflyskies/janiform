@@ -32,7 +32,7 @@ fn harness() -> Harness {
     let store = Arc::new(MemorySessionStore::default());
     let jf = Janiform::new(
         Config {
-            provider: ProviderConfig::default(),
+            provider: ProviderConfig::new("https://idp.test", "app", "https://app.test/callback"),
             session_ttl: Duration::from_secs(3600),
         },
         store.clone(),
@@ -197,7 +197,11 @@ async fn unresolved_inner_session_drops_an_outer_principal() {
     let mk = |store: Arc<MemorySessionStore>| {
         Janiform::new(
             Config {
-                provider: ProviderConfig::default(),
+                provider: ProviderConfig::new(
+                    "https://idp.test",
+                    "app",
+                    "https://app.test/callback",
+                ),
                 session_ttl: Duration::from_secs(3600),
             },
             store,
@@ -242,7 +246,7 @@ fn clocked_harness(clock: Arc<ManualClock>) -> Harness {
     let store = Arc::new(MemorySessionStore::default());
     let jf = Janiform::new(
         Config {
-            provider: ProviderConfig::default(),
+            provider: ProviderConfig::new("https://idp.test", "app", "https://app.test/callback"),
             session_ttl: Duration::from_secs(3600),
         },
         store.clone(),
