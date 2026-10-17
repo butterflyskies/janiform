@@ -56,6 +56,17 @@ fn record(id: &str, subject: &str, expires_at: SystemTime) -> SessionRecord {
     }
 }
 
+/// The principal a handler should see for a session stored by `record`,
+/// written out rather than taken from `SessionRecord::principal`, the code
+/// under test.
+fn principal(id: &str, subject: &str) -> Principal {
+    Principal {
+        subject: SubjectId::new(subject),
+        issuer: IssuerId::new("https://idp.test"),
+        session: SessionId::new(id),
+    }
+}
+
 fn in_an_hour() -> SystemTime {
     SystemTime::now() + Duration::from_secs(3600)
 }
@@ -101,7 +112,7 @@ async fn handler_sees_the_stored_principal() {
     let cookie = format!("theme=dark; {}", session_cookie("s-alice"));
     assert_eq!(get_protected(&h.app, Some(&cookie)).await, StatusCode::OK);
 
-    assert_eq!(*h.seen.lock().unwrap(), vec![rec.principal()]);
+    assert_eq!(*h.seen.lock().unwrap(), vec![principal("s-alice", "alice")]);
 }
 
 #[tokio::test]
@@ -117,7 +128,10 @@ async fn two_sessions_yield_two_principals() {
     assert_eq!((a, b), (StatusCode::OK, StatusCode::OK));
 
     let seen = h.seen.lock().unwrap().clone();
-    assert_eq!(seen, vec![alice.principal(), bob.principal()]);
+    assert_eq!(
+        seen,
+        vec![principal("s-alice", "alice"), principal("s-bob", "bob")]
+    );
     assert_ne!(seen[0], seen[1]);
 }
 
