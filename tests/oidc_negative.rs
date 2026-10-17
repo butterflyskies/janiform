@@ -80,3 +80,45 @@ async fn a_hung_token_endpoint_times_out() {
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(b.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
 }
+
+#[tokio::test]
+async fn a_full_login_table_refuses_new_logins_until_entries_expire() {
+    let (_idp, app) = setup().await;
+    let mut b = Browser::default();
+    for _ in 0..janiform::MAX_PENDING_LOGINS {
+        assert_eq!(
+            b.get(&app, "/auth/login").await.status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    assert_eq!(
+        b.get(&app, "/auth/login").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // Once the pending logins are older than LOGIN_TTL they are purged.
+    app.clock.advance(janiform::LOGIN_TTL);
+    assert_eq!(
+        b.get(&app, "/auth/login").await.status(),
+        StatusCode::SEE_OTHER
+    );
+}
+
+#[tokio::test]
+async fn a_provider_error_uses_up_the_login() {
+    // After the provider reports an error for a login, a later callback for
+    // the same login (here with a valid code, from someone who kept the
+    // login cookie) must find nothing to complete.
+    let (idp, app) = setup().await;
+    let mut b = Browser::default();
+    let authorize = b.start_login(&app).await;
+    let mut kept = b.clone();
+    let callback = idp.sign_in(&authorize).await;
+    let state = callback.split("state=").nth(1).unwrap().to_string();
+    let error = format!("/auth/callback?error=access_denied&state={state}");
+    assert_eq!(b.get(&app, &error).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        kept.get(&app, &callback).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(kept.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
+}

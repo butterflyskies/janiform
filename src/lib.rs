@@ -27,7 +27,7 @@ pub use config::{
     Config, ConfigError, ProviderConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
 };
 pub use layer::{PrincipalLayer, PrincipalService, SESSION_COOKIE};
-pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL};
+pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS};
 pub use principal::{IssuerId, Principal, SessionId, SubjectId};
 pub use session::{MemorySessionStore, SessionRecord, SessionStore, StoreError};
 

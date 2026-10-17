@@ -42,8 +42,9 @@ pub const LOGIN_COOKIE: &str = "__Host-janiform_login";
 pub const LOGIN_TTL: Duration = Duration::from_secs(600);
 
 /// At most this many logins may be in flight at once. Login is
-/// unauthenticated, so the table of pending logins must be bounded.
-const MAX_PENDING: usize = 10_000;
+/// unauthenticated, so the table of pending logins is bounded. When it is
+/// full, `/login` answers 503 until entries expire (see ADR-0005).
+pub const MAX_PENDING_LOGINS: usize = 10_000;
 
 /// The ID token signature algorithms janiform accepts, whatever the provider
 /// advertises: asymmetric ones only. An HMAC token is keyed with the client
@@ -231,10 +232,10 @@ impl Oidc {
     fn remember(&self, state: String, pending: Pending) -> bool {
         let now = self.clock.now();
         let mut map = self.pending();
-        if map.len() >= MAX_PENDING {
+        if map.len() >= MAX_PENDING_LOGINS {
             map.retain(|_, p| !expired(p.started, now));
         }
-        if map.len() >= MAX_PENDING {
+        if map.len() >= MAX_PENDING_LOGINS {
             return false;
         }
         map.insert(state, pending);
