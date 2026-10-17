@@ -5,6 +5,8 @@
 //! password database holding two users, and one confidential client, and is
 //! killed when the handle drops.
 
+#![allow(dead_code)] // each test binary uses a different part of this
+
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -21,6 +23,21 @@ const REDIRECT_ORIGIN: &str = "http://app.test";
 
 /// Users in Dex's password database. Every password is `password`.
 pub const USERS: [&str; 2] = ["alice@example.com", "bob@example.com"];
+
+/// The `sub` claim Dex issues for a user in its password database: the
+/// base64url encoding (no padding) of a protobuf message whose field 1 is the
+/// user id (`{name}-id` here) and field 2 the connector id (`local`). Tests
+/// compute it here so that they never learn a subject from the code under
+/// test.
+pub fn subject(email: &str) -> String {
+    use base64::Engine as _;
+    let user_id = format!("{}-id", email.split('@').next().unwrap());
+    let mut msg = vec![0x0a, user_id.len() as u8];
+    msg.extend_from_slice(user_id.as_bytes());
+    msg.extend_from_slice(&[0x12, 5]);
+    msg.extend_from_slice(b"local");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(msg)
+}
 
 /// bcrypt("password"), cost 10.
 const PASSWORD_HASH: &str = "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W";

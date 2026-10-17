@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::dex::{Dex, USERS};
+use common::dex::{subject, Dex, USERS};
 use common::{app, location, Browser, SESSION_TTL};
 use http::StatusCode;
 use janiform::{LOGIN_COOKIE, LOGIN_TTL, SESSION_COOKIE};
@@ -51,8 +51,7 @@ async fn login_gives_the_handler_a_verified_principal() {
         !browser.cookies.contains_key(LOGIN_COOKIE),
         "the login cookie is spent"
     );
-    let subject = browser.whoami(&app).await.expect("signed in");
-    assert!(!subject.is_empty());
+    assert_eq!(browser.whoami(&app).await, Ok(subject(ALICE)));
 }
 
 #[tokio::test]
@@ -189,11 +188,11 @@ async fn two_callers_each_see_only_themselves() {
     let (mut a, mut b) = (Browser::default(), Browser::default());
     assert_eq!(a.login(&app, &dex, ALICE).await, StatusCode::SEE_OTHER);
     assert_eq!(b.login(&app, &dex, BOB).await, StatusCode::SEE_OTHER);
-    let (alice, bob) = (a.whoami(&app).await.unwrap(), b.whoami(&app).await.unwrap());
-    assert_ne!(alice, bob);
+    assert_eq!(a.whoami(&app).await, Ok(subject(ALICE)));
+    assert_eq!(b.whoami(&app).await, Ok(subject(BOB)));
     // Interleaved requests keep their identities.
-    assert_eq!(a.whoami(&app).await.unwrap(), alice);
-    assert_eq!(b.whoami(&app).await.unwrap(), bob);
+    assert_eq!(a.whoami(&app).await, Ok(subject(ALICE)));
+    assert_eq!(b.whoami(&app).await, Ok(subject(BOB)));
     assert_ne!(a.cookies[SESSION_COOKIE], b.cookies[SESSION_COOKIE]);
 }
 
@@ -206,7 +205,7 @@ async fn a_session_expires_and_the_user_signs_in_again() {
         browser.login(&app, &dex, ALICE).await,
         StatusCode::SEE_OTHER
     );
-    let subject = browser.whoami(&app).await.unwrap();
+    assert_eq!(browser.whoami(&app).await, Ok(subject(ALICE)));
     let first = browser.cookies[SESSION_COOKIE].clone();
 
     app.clock.advance(SESSION_TTL);
@@ -216,7 +215,7 @@ async fn a_session_expires_and_the_user_signs_in_again() {
         browser.login(&app, &dex, ALICE).await,
         StatusCode::SEE_OTHER
     );
-    assert_eq!(browser.whoami(&app).await.unwrap(), subject);
+    assert_eq!(browser.whoami(&app).await, Ok(subject(ALICE)));
     assert_ne!(browser.cookies[SESSION_COOKIE], first, "a new session");
 }
 

@@ -7,7 +7,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use common::dex::{Dex, USERS};
+use common::dex::{subject, Dex, USERS};
 use common::{app, Browser};
 use http::StatusCode;
 use tracing::field::{Field, Visit};
@@ -81,7 +81,7 @@ async fn login_callback_and_logout_are_audited() {
         browser.get(&app, &callback).await.status(),
         StatusCode::SEE_OTHER
     );
-    let subject = browser.whoami(&app).await.unwrap();
+    assert_eq!(browser.whoami(&app).await, Ok(subject(USERS[0])));
     assert_eq!(
         replayer.get(&app, &callback).await.status(),
         StatusCode::BAD_REQUEST
@@ -99,9 +99,9 @@ async fn login_callback_and_logout_are_audited() {
     );
     // The successful callback and the logout say who.
     let events = collect.0.lock().unwrap().clone();
-    assert_eq!(events[1]["subject"], subject);
+    assert_eq!(events[1]["subject"], subject(USERS[0]));
     assert_eq!(events[1]["issuer"], dex.issuer);
-    assert_eq!(events[3]["subject"], subject);
+    assert_eq!(events[3]["subject"], subject(USERS[0]));
 }
 
 #[tokio::test]

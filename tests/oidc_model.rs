@@ -4,8 +4,9 @@
 //! callback replays and cross-browser callbacks across three browsers and two users, each step checked
 //! against a plain model. Invariants:
 //! - a login always succeeds and the caller is then that user;
-//! - each user has one stable subject, and different users have different
-//!   subjects;
+//! - the caller is the user it signed in as: the subject the handler sees is
+//!   the one Dex assigns that user, computed by the test, not learned from
+//!   the code under test;
 //! - a browser is signed in exactly while it holds a session that is neither
 //!   logged out nor past `expires_at`;
 //! - a replayed callback (the same URL and login cookie) is rejected and
@@ -15,10 +16,9 @@
 
 mod common;
 
-use std::collections::HashMap;
 use std::time::Duration;
 
-use common::dex::{Dex, USERS};
+use common::dex::{subject, Dex, USERS};
 use common::{app, Browser, SESSION_TTL};
 use http::StatusCode;
 use janiform::{LOGIN_COOKIE, SESSION_COOKIE};
@@ -75,7 +75,6 @@ async fn run(dex: &Dex, steps: Vec<Step>) -> Result<(), TestCaseError> {
     let app = app(dex).await;
     let mut browsers = vec![Browser::default(); BROWSERS];
     let mut model = vec![Model::default(); BROWSERS];
-    let mut subjects: HashMap<usize, String> = HashMap::new();
     let mut now = 0u64; // minutes since the app started
     let ttl = SESSION_TTL.as_secs() / 60;
 
@@ -95,18 +94,7 @@ async fn run(dex: &Dex, steps: Vec<Step>) -> Result<(), TestCaseError> {
                 let got = browsers[browser].whoami(&app).await;
                 match model[browser].session {
                     Some((user, expires)) if now < expires => {
-                        let subject = got.map_err(|s| {
-                            TestCaseError::fail(format!(
-                                "browser {browser} expected user {user}, got {s}"
-                            ))
-                        })?;
-                        let known = subjects.entry(user).or_insert_with(|| subject.clone());
-                        prop_assert_eq!(&subject, known, "user {} changed subject", user);
-                        for (other, s) in &subjects {
-                            if *other != user {
-                                prop_assert_ne!(&subject, s, "two users share a subject");
-                            }
-                        }
+                        prop_assert_eq!(got, Ok(subject(USERS[user])), "browser {}", browser);
                     }
                     _ => prop_assert_eq!(got, Err(StatusCode::UNAUTHORIZED), "browser {}", browser),
                 }
