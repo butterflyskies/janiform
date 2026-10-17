@@ -1,11 +1,24 @@
 //! Model-based test of the principal layer: random sequences of clock moves,
-//! revocations and requests from several callers, checked step by step against
-//! a plain model of what the layer must do.
+//! revocations and requests, checked step by step against a plain model of
+//! what the layer must do. A request carries its sender's session cookie,
+//! another caller's, one that was never stored, none, or two.
 //!
-//! Invariants checked:
-//! - a session is live exactly while `now < expires_at` (dead at the instant);
-//! - a request only ever sees the principal of its own session cookie;
-//! - a revoked session never authenticates again.
+//! Invariants, each with a mutant this test was seen to fail under:
+//! - a session is live exactly while `now < expires_at`, and dead at that
+//!   instant. Mutants: `<` -> `<=` in `SessionRecord::is_live_at`; the layer
+//!   reading `SystemTime::now()` instead of the host clock.
+//! - a request sees exactly the principal of the one session its cookie
+//!   names: its subject, issuer and session id. Mutants: `principal()`
+//!   returning a fixed subject; the store returning another caller's session.
+//! - an unknown session id, no cookie, or two session cookies authenticate
+//!   nobody. Mutants: two cookies resolved to the last one; an unknown id
+//!   falling back to some stored session.
+//! - a revoked session never authenticates again. Mutant: `revoke` as a
+//!   no-op.
+//!
+//! Revocation is checked against an id that is never saved again. Saving the
+//! same id after revoking it would bring it back: `save` inserts or replaces.
+//! Janiform does not reuse session ids, so the model does not try.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -36,19 +49,63 @@ fn at(offset: u64) -> SystemTime {
     t0() + Duration::from_nanos(offset)
 }
 
+/// A session id a request can carry: one stored for a caller, or one that
+/// was never stored.
+#[derive(Debug, Clone, Copy)]
+enum Id {
+    Caller(usize),
+    Unknown,
+}
+
+/// The session cookies on one request.
+#[derive(Debug, Clone, Copy)]
+enum Cookies {
+    None,
+    One(Id),
+    /// Two session cookies, which is ambiguous whatever they hold.
+    Two(Id, Id),
+}
+
 #[derive(Debug, Clone)]
 enum Step {
     SetClock(u64),
     Revoke(usize),
-    Request(usize),
+    /// Caller `from` sends `cookies`, which may be its own session's,
+    /// another caller's, an unknown one, none, or two.
+    Request {
+        from: usize,
+        cookies: Cookies,
+    },
+}
+
+fn id() -> impl Strategy<Value = Id> {
+    prop_oneof![
+        4 => (0..CALLERS).prop_map(Id::Caller),
+        1 => Just(Id::Unknown),
+    ]
+}
+
+fn cookies() -> impl Strategy<Value = Cookies> {
+    prop_oneof![
+        1 => Just(Cookies::None),
+        4 => id().prop_map(Cookies::One),
+        1 => (id(), id()).prop_map(|(a, b)| Cookies::Two(a, b)),
+    ]
 }
 
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         1 => (0..=SPAN).prop_map(Step::SetClock),
         1 => (0..CALLERS).prop_map(Step::Revoke),
-        3 => (0..CALLERS).prop_map(Step::Request),
+        3 => (0..CALLERS, cookies()).prop_map(|(from, cookies)| Step::Request { from, cookies }),
     ]
+}
+
+fn cookie_value(id: Id) -> String {
+    match id {
+        Id::Caller(i) => format!("{SESSION_COOKIE}=s-{i}"),
+        Id::Unknown => format!("{SESSION_COOKIE}=s-never-stored"),
+    }
 }
 
 /// What the model says one caller's request yields.
@@ -130,18 +187,47 @@ async fn run(expiries: Vec<u64>, steps: Vec<Step>) -> Result<(), TestCaseError> 
                     .await
                     .unwrap();
             }
-            Step::Request(i) => {
+            Step::Request { from, cookies } => {
                 *seen.lock().unwrap() = None;
-                let req = Request::get("/protected")
-                    .header(header::COOKIE, format!("{SESSION_COOKIE}=s-{i}"))
-                    .body(Body::empty())
-                    .unwrap();
-                let status = app.clone().oneshot(req).await.unwrap().status();
-                let want = expected(now, expiries[i], revoked[i]);
-                prop_assert_eq!(status, want, "caller {} at t+{}ns", i, now);
+                let mut req = Request::get("/protected");
+                match cookies {
+                    Cookies::None => {}
+                    Cookies::One(id) => req = req.header(header::COOKIE, cookie_value(id)),
+                    Cookies::Two(a, b) => {
+                        let both = format!("{}; {}", cookie_value(a), cookie_value(b));
+                        req = req.header(header::COOKIE, both);
+                    }
+                }
+                let status = app
+                    .clone()
+                    .oneshot(req.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status();
+                // Identity follows the cookie alone: the layer cannot tell
+                // senders apart, so caller `from` presenting caller j's
+                // cookie is j, and anything but exactly one stored, live
+                // session is nobody.
+                let (want, want_seen) = match cookies {
+                    Cookies::One(Id::Caller(j)) => {
+                        let want = expected(now, expiries[j], revoked[j]);
+                        (
+                            want,
+                            (want == StatusCode::OK).then(|| expected_principal(j)),
+                        )
+                    }
+                    _ => (StatusCode::UNAUTHORIZED, None),
+                };
+                prop_assert_eq!(
+                    status,
+                    want,
+                    "caller {} sent {:?} at t+{}ns",
+                    from,
+                    cookies,
+                    now
+                );
                 let got = seen.lock().unwrap().take();
-                let want_seen = (want == StatusCode::OK).then(|| expected_principal(i));
-                prop_assert_eq!(got, want_seen, "caller {} saw another principal", i);
+                prop_assert_eq!(got, want_seen, "caller {} sent {:?}", from, cookies);
             }
         }
     }
