@@ -42,9 +42,13 @@ this record is written. When the flow is built:
 - If the discovery document does not list `code_challenge_methods_supported`
   at all, janiform will still use S256. The field is optional
   ([RFC 8414, section 2](https://www.rfc-editor.org/rfc/rfc8414#section-2)),
-  and many providers that support S256 leave it out. A provider that does not
-  support S256 will then fail the token exchange, so the login fails rather
-  than proceeding without PKCE.
+  and many providers that support S256 leave it out. This is not a guarantee
+  of PKCE: RFC 7636 section 7.2 allows a server that does not implement PKCE
+  to ignore `code_verifier`, so against such a provider the login would
+  succeed without PKCE protection. When the metadata is absent, the host must
+  establish separately that the provider enforces S256 (from its
+  documentation, or by checking that a token request with a wrong verifier is
+  refused) before relying on PKCE.
 
 ## Alternatives considered
 - **Accept `plain` when the provider supports nothing else.** This would turn
