@@ -42,8 +42,6 @@ pub enum AuditPoint {
     Callback,
     /// The logout route.
     Logout,
-    /// The principal layer.
-    Layer,
 }
 
 /// One audit record handed to an [`AuditSink`].
@@ -83,7 +81,8 @@ pub trait AuditSink: Send + Sync + 'static {
 }
 
 /// Host-supplied decision for a failed required audit write at login,
-/// callback, logout or the layer.
+/// callback or logout. The principal layer only reads an existing session and is
+/// not an audit point.
 pub trait OnAuditFailure: Send + Sync + 'static {
     /// Decides what happens to the request whose audit write failed.
     fn decide(&self, at: AuditPoint, err: &AuditError) -> OnFail;
