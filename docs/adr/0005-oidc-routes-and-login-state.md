@@ -29,9 +29,9 @@ has to carry. Getting this wrong opens a known set of attacks:
   actually reaches it.
 - **Login state lives on the server.** `/login` generates a random `state`,
   a nonce and a PKCE verifier. It keeps them in an in-process table keyed by
-  `state` and sets a `janiform_login` cookie that holds the `state`.
+  `state` and sets a `__Host-janiform_login` cookie that holds the `state`.
 - **The callback checks, in order:**
-  1. The `state` in the query equals the one `janiform_login` cookie
+  1. The `state` in the query equals the one `__Host-janiform_login` cookie
      (defeats login CSRF).
   2. The table holds that `state`. The entry is removed on first use, so a
      replay fails (single use).
@@ -39,22 +39,52 @@ has to carry. Getting this wrong opens a known set of attacks:
   4. The provider reported no error.
   5. The provider accepts the code redeemed with this login's verifier
      (defeats code injection).
-  6. The ID token verifies (signature, issuer, audience, expiry on the host
-     clock) and carries this login's nonce (defeats token substitution).
+  6. The ID token verifies (an asymmetric signature by a key the provider
+     published, issuer, audience, expiry on the host clock) and carries this
+     login's nonce (defeats token substitution). Only asymmetric algorithms
+     are accepted, whatever discovery advertises. An HMAC token is keyed
+     with the client secret, so anyone holding that secret could mint one.
 
   Only then is a session created, with a fresh 256-bit random id. Every
   refusal answers 400 with no detail and emits an audit event with a stable
   reason tag.
-- **Cookies.** Both cookies are `HttpOnly; Secure; SameSite=Lax; Path=/`.
-  `Lax` is the strictest setting that still sends the login cookie on the
-  provider's top-level redirect back to the callback. The session cookie's
-  `Max-Age` is the session lifetime.
-- **Logout is POST-only.** It revokes the session in the store before it
-  clears the cookie. If the store fails, logout answers 500 rather than
-  pretend the user is signed out.
-- **The table is bounded.** Login is unauthenticated, so at most 10,000
-  logins may be pending. When the table is full, expired entries are purged.
-  If it is still full, `/login` answers 503.
+- **Cookies are host-bound.** Both cookies are named with the `__Host-`
+  prefix and set `Secure; Path=/` with no `Domain`, plus `HttpOnly` and
+  `SameSite=Lax`. Browsers accept a `__Host-` cookie only with exactly
+  those attributes, so a page on a sibling domain cannot plant one for this
+  host. Without the prefix, a sibling could set a login cookie for the
+  parent domain carrying the state of the attacker's own login, then send
+  the victim the matching callback: PKCE and the nonce would validate the
+  attacker's transaction, and the victim would end up signed in as the
+  attacker. `Lax` is the strictest setting that still sends the login
+  cookie on the provider's top-level redirect back to the callback. The
+  session cookie's `Max-Age` is the session lifetime.
+- **Logout is POST-only, and a forged one changes nothing.**
+  - A request whose `Origin` header names another origin is refused with
+    403 before anything happens. A sibling domain is same-site, so its POST
+    still carries the `Lax` session cookie; the origin is what gives it away.
+  - A request without a session cookie gets a redirect and no `Set-Cookie`.
+    A cross-site POST arrives without the `Lax` cookie, but the browser
+    would still apply a clearing `Set-Cookie` to the real one.
+  - Otherwise logout revokes the session in the store before it clears the
+    cookie. If the store fails, logout answers 500 rather than pretend the
+    user is signed out.
+- **The table is bounded.** Login is unauthenticated, so at most
+  `MAX_PENDING_LOGINS` (10,000) logins may be pending. When the table is
+  full, expired entries are purged; if it is still full, `/login` answers
+  503. Entries are never evicted early, so a flood cannot push out a real
+  login that is already under way. It can block new ones, though: about 17
+  requests a second keep the table full, and `/login` then answers 503 to
+  everyone for as long as the flood lasts. Hosts that face the internet
+  should put per-client rate limiting in front of `/login`.
+- **Requests to the provider time out.** Discovery and the token exchange
+  use `ProviderConfig::connect_timeout` (default 5 s) and `request_timeout`
+  (default 10 s). A callback whose token exchange times out answers 502.
+- **Signing keys are fetched once.** Discovery fetches the provider's JWKS
+  when `routes()` builds the router. Keys are not refreshed. Once the
+  provider rotates its signing key, callbacks fail until the router is
+  rebuilt (in practice, the process restarts), until refresh-on-unknown-kid
+  is added.
 - After login and logout the browser is redirected to `/`.
 
 ## Alternatives considered
@@ -68,9 +98,16 @@ has to carry. Getting this wrong opens a known set of attacks:
   public API before anyone needs it. The in-process table keeps this
   increment small. Multi-instance hosts need sticky sessions for the
   ten-minute login window until the store exists.
-- **GET logout.** Any page could sign a user out with an `<img>` tag. A
-  `SameSite=Lax` session cookie is not sent on cross-site POSTs, so POST
-  logout cannot be forged across sites.
+- **GET logout.** Any page could sign a user out with an `<img>` tag.
+- **POST logout relying on `SameSite=Lax` alone.** This was the first
+  design. It misses the two forgeries described above: a same-site sibling
+  domain, and a cross-site POST whose clearing `Set-Cookie` still reaches
+  the browser.
+- **One login cookie per tab.** A second login started in another tab
+  replaces the single login cookie, so the first tab's callback is then
+  refused and that user starts again. Keying the cookie by state would
+  allow parallel logins but lets one browser hold an unbounded number of
+  cookies. A single cookie is the simpler trade.
 - **A configurable post-login redirect (`return_to`).** It is useful, but it
   is also an open-redirect risk that needs its own validation rules. It is
   deferred.
@@ -78,9 +115,18 @@ has to carry. Getting this wrong opens a known set of attacks:
 ## Consequences
 - A host gets a complete login with three lines: `routes()`, `nest`, and
   `layer()`. Handlers see only a `Principal`, never tokens or claims.
-- Every check above has a test that fails when the check is removed. The
-  lifecycle tests run against a real provider: a pinned Dex binary started
-  as a local process.
+- Each numbered check, the provider-error check's place in the order, the
+  cookie attributes, the logout guards and the table bound has a test that
+  fails when that piece is removed or moved. Two parts of step 6 have no
+  test of their own: the audience check and ID token expiry. They rely on
+  the openidconnect verifier's defaults. Positive flows run against a
+  real provider, a pinned Dex binary started as a local process. Negative
+  tokens (wrong issuer, unpublished key, symmetric signature) and a hung
+  token endpoint come from a small provider controlled by the test, because
+  a real provider does not produce them. The nonce check is tested by
+  swapping the expected nonce inside the crate, for the same reason.
 - Pending logins are lost on restart, so users who were mid-login try again.
 - Provider-side logout (RP-initiated logout) is not covered. Janiform's
   logout ends the janiform session only.
+- Key rotation at the provider requires a restart until keys are refreshed
+  on an unknown key id.
