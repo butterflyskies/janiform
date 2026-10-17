@@ -22,9 +22,10 @@ base64 = "0.22"
 chrono = { version = "0.4.38", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-axum = { version = "0.8", default-features = false, features = ["query"] }
+axum = { version = "0.8", default-features = false, features = ["query", "json", "tokio", "http1"] }
 reqwest = { version = "0.12", default-features = false }
+serde_json = "1"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "net"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }

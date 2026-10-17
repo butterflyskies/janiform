@@ -2,6 +2,7 @@
 #![allow(dead_code)] // each test binary uses a different part of this
 
 pub mod dex;
+pub mod fake_idp;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,14 +35,19 @@ async fn whoami(who: Principal) -> String {
 }
 
 pub async fn app(dex: &Dex) -> App {
+    app_with(ProviderConfig::new(&dex.issuer, CLIENT_ID, REDIRECT_URL).with_secret(APP_SECRET))
+        .await
+}
+
+/// The host app wired to any provider.
+pub async fn app_with(provider: ProviderConfig) -> App {
     let store = Arc::new(MemorySessionStore::default());
-    // The clock starts at the real time because Dex stamps its ID tokens with
-    // the real time; tests only move it forward.
+    // The clock starts at the real time because providers stamp their ID
+    // tokens with the real time; tests only move it forward.
     let clock = Arc::new(ManualClock::new(SystemTime::now()));
     let jf = Janiform::new(
         Config {
-            provider: ProviderConfig::new(&dex.issuer, CLIENT_ID, REDIRECT_URL)
-                .with_secret(APP_SECRET),
+            provider,
             session_ttl: SESSION_TTL,
         },
         store.clone(),
