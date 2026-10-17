@@ -25,7 +25,17 @@ session is still live. The first version of the layer read
   calls `SystemTime::now()`, and `Janiform::with_clock` replaces it. Hosts
   that do nothing get the real clock.
 - `ManualClock` is a public clock that moves only when `set` or `advance` is
-  called. Hosts can use it in their own tests too.
+  called. Hosts can use it in their own tests too. It is not behind a
+  feature flag. It does nothing unless a host passes it to `with_clock`, so
+  shipping it adds no risk to a production build. Gating it would make every
+  host add a feature to its dev-dependencies to test its own expiry
+  behaviour.
+- The clock reports wall time (`SystemTime`), not monotonic time
+  (`Instant`). Expiry instants are stored in the host's session store and
+  may be read by other processes or after a restart, and an `Instant` means
+  nothing outside the process that took it. As a result, if the system clock
+  steps backwards, sessions live longer by that step. If it steps forwards,
+  they end early.
 - Audit timestamps (`AuditRecord::at`) are not expiry decisions, so they
   still use the system time.
 
