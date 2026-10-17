@@ -1,10 +1,10 @@
 //! The OIDC lifecycle against a real provider (Dex): login, invalid
-//! callbacks, caller isolation, expiry and re-login.
+//! callbacks, caller isolation, expiry and re-login, logout.
 
 mod common;
 
 use common::dex::{Dex, USERS};
-use common::{app, Browser, SESSION_TTL};
+use common::{app, location, Browser, SESSION_TTL};
 use http::StatusCode;
 use janiform::{LOGIN_COOKIE, LOGIN_TTL, SESSION_COOKIE};
 
@@ -218,4 +218,43 @@ async fn a_session_expires_and_the_user_signs_in_again() {
     );
     assert_eq!(browser.whoami(&app).await.unwrap(), subject);
     assert_ne!(browser.cookies[SESSION_COOKIE], first, "a new session");
+}
+
+#[tokio::test]
+async fn logout_invalidates_the_session() {
+    let dex = Dex::start().await;
+    let app = app(&dex).await;
+    let mut browser = Browser::default();
+    assert_eq!(
+        browser.login(&app, &dex, ALICE).await,
+        StatusCode::SEE_OTHER
+    );
+    let stolen = browser.clone(); // a copy of the cookie taken before logout
+
+    let resp = browser.send(&app, http::Method::POST, "/auth/logout").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&resp), "/");
+    assert!(!browser.cookies.contains_key(SESSION_COOKIE));
+    assert_eq!(browser.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
+    // The server forgot the session; the old cookie is worthless.
+    assert_eq!(
+        stolen.clone().whoami(&app).await,
+        Err(StatusCode::UNAUTHORIZED)
+    );
+}
+
+#[tokio::test]
+async fn logout_is_post_only() {
+    let dex = Dex::start().await;
+    let app = app(&dex).await;
+    let mut browser = Browser::default();
+    assert_eq!(
+        browser.login(&app, &dex, ALICE).await,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        browser.get(&app, "/auth/logout").await.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert!(browser.whoami(&app).await.is_ok());
 }

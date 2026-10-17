@@ -3,7 +3,7 @@
 //!
 //! This release has the public types, the session store and audit
 //! contracts, the principal layer, the [`Principal`] extractor, and the
-//! OpenID Connect login and callback routes
+//! OpenID Connect login, callback and logout routes
 //! ([`Janiform::routes`]). Policy checks are not here yet.
 
 use std::future::Future;
@@ -93,6 +93,7 @@ impl Janiform {
     ///   this browser and is unused, redeems the code with the PKCE verifier,
     ///   verifies the ID token and its nonce, creates a session and sets the
     ///   session cookie.
+    /// - `POST /logout` revokes the caller's session and clears the cookie.
     ///
     /// Mount it where [`ProviderConfig::redirect_url`] points, for example
     /// with `Router::nest("/auth", routes)` for a redirect URL ending in

@@ -117,6 +117,10 @@ impl Browser {
         self.get(app, &callback).await.status()
     }
 
+    pub async fn logout(&mut self, app: &App) -> StatusCode {
+        self.send(app, Method::POST, "/auth/logout").await.status()
+    }
+
     /// `/whoami`: the subject the protected handler saw, or the status.
     pub async fn whoami(&mut self, app: &App) -> Result<String, StatusCode> {
         let resp = self.get(app, "/whoami").await;

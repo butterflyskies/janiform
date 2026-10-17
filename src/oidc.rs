@@ -1,5 +1,5 @@
-//! The OpenID Connect authorization code flow with PKCE: login and callback
-//! routes.
+//! The OpenID Connect authorization code flow with PKCE: login, callback and
+//! logout routes.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
@@ -28,7 +28,7 @@ use crate::audit::AuditPoint;
 use crate::clock::Clock;
 use crate::config::ProviderConfig;
 use crate::cookie::single_cookie;
-use crate::layer::SESSION_COOKIE;
+use crate::layer::{session_cookie, SESSION_COOKIE};
 use crate::principal::{IssuerId, Principal, SessionId, SubjectId};
 use crate::session::{SessionRecord, SessionStore};
 
@@ -42,7 +42,7 @@ pub const LOGIN_TTL: Duration = Duration::from_secs(600);
 /// unauthenticated, so the table of pending logins must be bounded.
 const MAX_PENDING: usize = 10_000;
 
-/// Where the browser goes after login.
+/// Where the browser goes after login and logout.
 const AFTER_AUTH: &str = "/";
 
 /// The routes could not be built: the provider configuration or the provider
@@ -188,6 +188,7 @@ impl Oidc {
         Router::new()
             .route("/login", get(login))
             .route("/callback", get(callback))
+            .route("/logout", post(logout))
             .with_state(self)
     }
 
@@ -441,6 +442,30 @@ async fn callback(
             clear_cookie(LOGIN_COOKIE),
         ],
     )
+}
+
+async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
+    let Some(id) = session_cookie(&headers) else {
+        audit(AuditPoint::Logout, Outcome::Ok, None);
+        return see_other(AFTER_AUTH, &[clear_cookie(SESSION_COOKIE)]);
+    };
+    let who = match oidc.sessions.load(id.clone()).await {
+        Ok(rec) => rec.map(|r| r.principal()),
+        Err(_) => None,
+    };
+    if let Err(err) = oidc.sessions.revoke(id).await {
+        // The session may still be valid server-side, so do not tell the
+        // browser it is signed out.
+        tracing::warn!(error = %err, "session store revoke failed");
+        audit(
+            AuditPoint::Logout,
+            Outcome::Error("session_store"),
+            who.as_ref(),
+        );
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    audit(AuditPoint::Logout, Outcome::Ok, who.as_ref());
+    see_other(AFTER_AUTH, &[clear_cookie(SESSION_COOKIE)])
 }
 
 /// The Dex harness the integration tests use, shared with the unit tests.
