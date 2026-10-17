@@ -9,8 +9,8 @@ use axum::routing::get;
 use axum::Router;
 use http::{header, Request, StatusCode};
 use janiform::{
-    AuditMode, Config, IssuerId, Janiform, MemorySessionStore, Principal, ProviderConfig,
-    SessionId, SessionRecord, SessionStore, SubjectId, SESSION_COOKIE,
+    AuditMode, Config, IssuerId, Janiform, ManualClock, MemorySessionStore, Principal,
+    ProviderConfig, SessionId, SessionRecord, SessionStore, SubjectId, SESSION_COOKIE,
 };
 use tower::ServiceExt;
 
@@ -223,4 +223,71 @@ async fn a_valid_and_an_empty_session_cookie_are_ambiguous() {
         );
     }
     assert!(h.seen.lock().unwrap().is_empty());
+}
+
+fn clocked_harness(clock: Arc<ManualClock>) -> Harness {
+    let store = Arc::new(MemorySessionStore::default());
+    let jf = Janiform::new(
+        Config {
+            provider: ProviderConfig::default(),
+            session_ttl: Duration::from_secs(3600),
+        },
+        store.clone(),
+        AuditMode::DiagnosticOnly,
+    )
+    .unwrap()
+    .with_clock(clock);
+    let seen = Seen::default();
+    let app = Router::new()
+        .route("/protected", get(protected))
+        .layer(jf.layer())
+        .with_state(seen.clone());
+    Harness { store, seen, app }
+}
+
+/// A fixed instant, far from the real clock, so a test that accidentally
+/// reads `SystemTime::now()` cannot pass by luck.
+fn t0() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
+}
+
+#[tokio::test]
+async fn session_is_dead_at_its_expiry_instant() {
+    // `expires_at` is the first instant the session is invalid.
+    let clock = Arc::new(ManualClock::new(t0()));
+    let h = clocked_harness(clock.clone());
+    let expires_at = t0() + Duration::from_secs(60);
+    h.store
+        .save(record("s-alice", "alice", expires_at))
+        .await
+        .unwrap();
+    let cookie = session_cookie("s-alice");
+
+    clock.set(expires_at - Duration::from_nanos(1));
+    assert_eq!(get_protected(&h.app, Some(&cookie)).await, StatusCode::OK);
+
+    clock.set(expires_at);
+    assert_eq!(
+        get_protected(&h.app, Some(&cookie)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(h.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_live_session_expires_as_the_host_clock_advances() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let h = clocked_harness(clock.clone());
+    h.store
+        .save(record("s-alice", "alice", t0() + Duration::from_secs(60)))
+        .await
+        .unwrap();
+    let cookie = session_cookie("s-alice");
+    assert_eq!(get_protected(&h.app, Some(&cookie)).await, StatusCode::OK);
+
+    clock.advance(Duration::from_secs(61));
+    assert_eq!(
+        get_protected(&h.app, Some(&cookie)).await,
+        StatusCode::UNAUTHORIZED
+    );
 }

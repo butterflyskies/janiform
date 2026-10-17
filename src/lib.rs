@@ -39,6 +39,7 @@ pub struct Janiform {
         reason = "read once AuditMode::Required is supported (increment 2)"
     )]
     audit: AuditMode,
+    clock: Arc<dyn Clock>,
 }
 
 impl Janiform {
@@ -64,12 +65,20 @@ impl Janiform {
             config: cfg,
             sessions,
             audit,
+            clock: Arc::new(SystemClock),
         })
+    }
+
+    /// Replaces the clock session expiry is judged against. The default is
+    /// [`SystemClock`]; tests pass a [`ManualClock`].
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The layer that attaches a [`Principal`] to requests carrying a valid
     /// session cookie, and nothing otherwise. It never rejects.
     pub fn layer(&self) -> PrincipalLayer {
-        PrincipalLayer::new(self.sessions.clone())
+        PrincipalLayer::new(self.sessions.clone(), self.clock.clone())
     }
 }
