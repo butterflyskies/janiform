@@ -60,12 +60,26 @@ fn expected(now: u64, expires: u64, revoked: bool) -> StatusCode {
     }
 }
 
+const ISSUER: &str = "https://idp.test";
+
+/// The session the test stores for caller `i`.
 fn record(i: usize, expires: u64) -> SessionRecord {
     SessionRecord {
         id: SessionId::new(format!("s-{i}")),
         subject: SubjectId::new(format!("user-{i}")),
-        issuer: IssuerId::new("https://idp.test"),
+        issuer: IssuerId::new(ISSUER),
         expires_at: at(expires),
+    }
+}
+
+/// The principal the model expects for caller `i`. It is written out field
+/// by field so that it does not go through `SessionRecord::principal`, the
+/// code under test.
+fn expected_principal(i: usize) -> Principal {
+    Principal {
+        subject: SubjectId::new(format!("user-{i}")),
+        issuer: IssuerId::new(ISSUER),
+        session: SessionId::new(format!("s-{i}")),
     }
 }
 
@@ -126,8 +140,7 @@ async fn run(expiries: Vec<u64>, steps: Vec<Step>) -> Result<(), TestCaseError> 
                 let want = expected(now, expiries[i], revoked[i]);
                 prop_assert_eq!(status, want, "caller {} at t+{}ns", i, now);
                 let got = seen.lock().unwrap().take();
-                let want_seen =
-                    (want == StatusCode::OK).then(|| record(i, expiries[i]).principal());
+                let want_seen = (want == StatusCode::OK).then(|| expected_principal(i));
                 prop_assert_eq!(got, want_seen, "caller {} saw another principal", i);
             }
         }
