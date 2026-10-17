@@ -173,7 +173,7 @@ async fn ambiguous_session_cookies_are_401() {
 async fn unresolved_inner_session_drops_an_outer_principal() {
     // Two janiform layers: the outer store knows the session, the inner one doesn't.
     // The inner lookup did not authenticate anyone, so the handler must not see the
-    // principal the outer layer attached (Callisto, review 2502, P2).
+    // principal the outer layer attached.
     let outer_store = Arc::new(MemorySessionStore::default());
     outer_store
         .save(record("s-alice", "alice", in_an_hour()))
@@ -205,8 +205,7 @@ async fn unresolved_inner_session_drops_an_outer_principal() {
 
 #[tokio::test]
 async fn a_valid_and_an_empty_session_cookie_are_ambiguous() {
-    // Two session cookies are ambiguous whatever their values or order
-    // (Callisto, review 2502, P3).
+    // Two session cookies are ambiguous whatever their values or order.
     let h = harness();
     h.store
         .save(record("s-alice", "alice", in_an_hour()))
