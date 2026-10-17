@@ -69,6 +69,9 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let sessions = self.sessions.clone();
         Box::pin(async move {
+            // This layer owns the Principal extension: a principal attached by an
+            // earlier layer was not authenticated by this lookup, so it never survives.
+            req.extensions_mut().remove::<Principal>();
             if let Some(principal) = resolve(&*sessions, req.headers()).await {
                 req.extensions_mut().insert(principal);
             }

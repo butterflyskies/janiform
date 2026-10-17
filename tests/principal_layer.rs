@@ -168,3 +168,37 @@ async fn ambiguous_session_cookies_are_401() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(h.seen.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn unresolved_inner_session_drops_an_outer_principal() {
+    // Two janiform layers: the outer store knows the session, the inner one doesn't.
+    // The inner lookup did not authenticate anyone, so the handler must not see the
+    // principal the outer layer attached (Callisto, review 2502, P2).
+    let outer_store = Arc::new(MemorySessionStore::default());
+    outer_store
+        .save(record("s-alice", "alice", in_an_hour()))
+        .await
+        .unwrap();
+    let inner_store = Arc::new(MemorySessionStore::default());
+    let mk = |store: Arc<MemorySessionStore>| {
+        Janiform::new(
+            Config {
+                provider: ProviderConfig::default(),
+                session_ttl: Duration::from_secs(3600),
+            },
+            store,
+            AuditMode::DiagnosticOnly,
+        )
+        .unwrap()
+    };
+    let (outer, inner) = (mk(outer_store), mk(inner_store));
+    let seen = Seen::default();
+    let app = Router::new()
+        .route("/protected", get(protected))
+        .layer(inner.layer())
+        .layer(outer.layer())
+        .with_state(seen.clone());
+    let status = get_protected(&app, Some(&session_cookie("s-alice"))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(seen.lock().unwrap().is_empty());
+}
