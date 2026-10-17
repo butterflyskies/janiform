@@ -12,7 +12,8 @@ ignore = [
     # private key from the timing of decryption or signing with it. janiform
     # holds no RSA private key: it only verifies provider signatures with
     # public keys, which the advisory does not affect. No fixed `rsa`
-    # release exists; drop this once one does.
+    # release exists; drop this once one does. Review again by 2027-04-17
+    # even if nothing has changed.
     { id = "RUSTSEC-2023-0071", reason = "janiform only verifies RSA signatures with public keys; no private-key operations" },
 ]
 
