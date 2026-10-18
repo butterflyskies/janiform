@@ -86,8 +86,8 @@ async fn app(policy_src: &str, schema_src: &str) -> Router {
 ```
 
 `owner_of` stands for the host's own lookup. The test
-`tests/check_host.rs` runs the same shape end to end against a real
-provider, with required audit delivery.
+`tests/check_host.rs` runs the same shape end to end against a
+controlled fake OpenID Connect provider, with required audit delivery.
 
 `Decision::Allow` says the operation is permitted, not that it was
 performed: whether it happened is the host's to record.
