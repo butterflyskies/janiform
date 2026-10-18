@@ -13,7 +13,7 @@ Sources cited by short name:
 - **ADR-000N**: `docs/adr/000N-*.md`.
 - **Plan deck**: the plan in lacuna/docs, `content/guides/janiform.html`,
   linked from `README.md`. Slides are named by their id, for example
-  `plan-acceptance`. The deck is direction from a design thread, and it says
+  `plan-acceptance`. The deck is design direction, not a record of what was built, and it says
   so itself (slide `not-verified`). Where the deck and an ADR disagree,
   follow the ADR. **Recommendation:** the ADRs record what was built, and
   the deck what was planned.
@@ -126,7 +126,7 @@ agreement, and it cannot be slipped in as a refactor.
 11. **Only asymmetric ID-token signatures are accepted**, whatever discovery
     advertises (`ASYMMETRIC_ALGS` in `src/oidc.rs`; ADR-0005 step 6; test
     `a_symmetric_token_is_refused_even_when_advertised`).
-12. **Every callback refusal answers 400 with no detail** and emits an audit
+12. **Every callback refusal answers 400 (baseline status, see the note after 16) with no detail** and emits an audit
     event with a stable reason tag (ADR-0005). The tags in use are
     `missing_state`, `state_mismatch`, `unknown_state`, `login_expired`,
     `provider_error`, `missing_code`, `code_rejected`, `no_id_token` and
@@ -139,21 +139,27 @@ agreement, and it cannot be slipped in as a refactor.
     `Path=/`, no `Domain`, `HttpOnly` and `SameSite=Lax` (ADR-0005; `cookie`
     in `src/oidc.rs`; test `every_cookie_is_host_bound_secure_and_http_only`).
 14. **Logout is POST-only, and a forged one changes nothing.**
-    - A foreign `Origin` gets 403 before any state changes.
+    - A foreign `Origin` gets 403 (baseline) before any state changes.
     - A request with no session cookie gets a redirect with no `Set-Cookie`.
     - Logout revokes the session before it clears the cookie.
-    - A revoke failure answers 500 rather than pretend the user is signed
+    - A revoke failure answers 500 (baseline) rather than pretend the user is signed
       out.
 
     (ADR-0005; `logout` in `src/oidc.rs`.)
 15. **The pending-login table is bounded** at `MAX_PENDING_LOGINS` (10,000).
     Entries are never evicted early. When the table is full, `/login`
-    answers 503 (ADR-0005).
+    answers 503 (baseline) (ADR-0005).
 16. **Redirects from the provider are never followed** by the HTTP client,
     so a token endpoint cannot redirect the code elsewhere (comment in
     `Oidc::discover`, `src/oidc.rs`). Requests to the provider carry
     `connect_timeout` and `request_timeout`, and a hung token exchange
-    answers 502 (ADR-0005).
+    answers 502 (baseline) (ADR-0005).
+
+**Note on the statuses in 12 and 14 to 16.** They are baseline statuses.
+Under `AuditMode::Required`, a failed audit write lets the host's
+`OnAuditFailure::Reject(status)` replace the status (18, 21; ADR-0006).
+The state and cookie guarantees in those entries hold either way: nothing
+here weakens what a refusal, a forged logout or a full table may change.
 
 ### 2.4 Audit
 
@@ -407,7 +413,7 @@ cargo deny check                                      # advisories, bans, licens
   increment of the plan per PR (PR 1, 2a, 2b, 3), each a series of commits
   merged with a merge commit. Fixes made after review are added as new
   commits (the `fix:` commits in PR 2b and PR 3), not squashed away. The
-  existing branches are named `lain/prN-topic`. When an increment is large,
+  existing branches are named `<owner>/prN-topic`. When an increment is large,
   split it, as PR 2 was split into 2a and 2b.
 
 ### 5.5 Dependencies (`deny.toml`, `Cargo.toml`)
@@ -507,10 +513,11 @@ Each item cites the file that rules it out.
 ## 8. Review and merge
 
 - Agents open PRs and respond to review. **Merge authority is the
-  maintainer's (Lina's)**, and she may delegate it (the merge commits for
-  PRs 1 to 6 are Lain's). That is the maintainer's standing instruction, not
-  something written in a repo file. Never merge your own PR, and never push
-  to `main`.
+  maintainer's, who may delegate it.** Never merge your own PR, and never
+  push to `main`.
+- **The merge rule in use:** two approvals and green CI at the exact head
+  commit, and the merge is pinned to that head. A push after the approvals
+  needs them again.
   **Recommendation:** do not force-push someone else's branch, and do not
   resolve a review thread you were asked to address.
 - **Recommendation:** answer each review point with a commit or a reason. When a reviewer's
