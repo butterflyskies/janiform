@@ -11,8 +11,9 @@ Design decisions are recorded in [`docs/adr/`](docs/adr/).
 
 Status: types, session layer, extractor, host-supplied clock, and OpenID
 Connect login/callback/logout (authorization code + PKCE S256) via
-`Janiform::routes()`. Policy checks are not here yet. `AuditMode::Required`
-is still refused; audit events go to `tracing` (target `janiform::audit`).
+`Janiform::routes()`. Policy checks are not here yet. Audit events go to
+`tracing` (target `janiform::audit`); with `AuditMode::Required` each one is
+also written to the host's `AuditSink` (ADR-0006).
 
 The OIDC tests run against a real provider, a pinned Dex binary started as
 a local process:
