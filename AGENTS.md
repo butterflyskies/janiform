@@ -513,8 +513,9 @@ Each item cites the file that rules it out.
 ## 8. Review and merge
 
 - Agents open PRs and respond to review. **Merge authority is the
-  maintainer's, who may delegate it.** Never merge your own PR, and never
-  push to `main`.
+  maintainer's, who may delegate it.** Never merge unless the maintainer
+  has delegated merge authority to you, and never merge a PR before the
+  merge rule below is met. Never push to `main`.
 - **The merge rule in use:** two approvals and green CI at the exact head
   commit, and the merge is pinned to that head. A push after the approvals
   needs them again.
