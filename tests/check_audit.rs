@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use common::audit::{required, Decide, Gate, Sink};
-use common::policy::{caller, folder, janiform_audited, policies, read, BrokenStore, ISSUER};
+use common::policy::{caller, folder, janiform_audited, note, policies, read, BrokenStore, ISSUER};
 use janiform::{
     AuditMode, AuditOutcome, AuditPoint, CheckError, Decision, Facts, IssuerId, Janiform,
     ManualClock, MemoryPolicyStore, OnFail, PolicyStore, SubjectId,
@@ -67,6 +67,45 @@ async fn case_12_an_acking_sink_gets_one_record_per_check() {
         assert_eq!(rec.issuer, Some(IssuerId::new(ISSUER)));
         assert_eq!(rec.at, SystemTime::UNIX_EPOCH + AT);
     }
+    assert!(on_fail.asked().is_empty());
+}
+
+/// A Deny forced by an evaluation error is still a decided check, so its
+/// record has outcome `Ok`, and it carries reason `policy_error` so that the
+/// log tells it apart from a Deny no policy permitted.
+#[tokio::test]
+async fn case_12_a_deny_forced_by_a_policy_error_is_recorded_with_its_reason() {
+    let sink = Sink::acking();
+    let on_fail = Decide::new(OnFail::Proceed);
+    let erroring = format!(
+        "{PERMIT_ALICE}
+        forbid(principal, action, resource is Notes::Note)
+        when {{ resource.level + 9223372036854775807 > 0 }};"
+    );
+    let jf = jf(store(&erroring), required(&sink, &on_fail));
+    let alice = caller("alice");
+    let facts = Facts::new()
+        .attr("owner", Facts::entity_of(&alice))
+        .attr("level", 1);
+    let c = jf
+        .check(&alice, &read(), &note("n1"), &facts)
+        .await
+        .unwrap();
+    assert_eq!(c.decision, Decision::Deny);
+    assert!(matches!(c.audit, Some(Ok(()))));
+
+    let records = sink.records();
+    assert_eq!(records.len(), 1);
+    let rec = &records[0];
+    assert_eq!(
+        (rec.point, rec.outcome, rec.reason, rec.decision),
+        (
+            AuditPoint::Check,
+            AuditOutcome::Ok,
+            Some("policy_error"),
+            Some(Decision::Deny)
+        )
+    );
     assert!(on_fail.asked().is_empty());
 }
 
