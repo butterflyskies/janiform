@@ -26,7 +26,7 @@ mod session;
 pub use audit::{
     AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
 };
-pub use check::{Action, CheckError, Checked, Decision, EntityRef, Facts, Resource};
+pub use check::{Action, CheckError, Checked, Decision, EntityRef, FactValue, Facts, Resource};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
     Config, ConfigError, ProviderConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,

@@ -1,6 +1,6 @@
 //! Policy checks: what a host asks janiform to decide, and the answer.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -94,18 +94,95 @@ impl EntityRef {
     }
 }
 
+/// One fact value: a Cedar string, long, boolean, entity reference or set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FactValue {
+    /// A Cedar `String`.
+    String(String),
+    /// A Cedar `Long`.
+    Long(i64),
+    /// A Cedar `Bool`.
+    Bool(bool),
+    /// A reference to a Cedar entity.
+    Entity(EntityRef),
+    /// A Cedar `Set`.
+    Set(Vec<FactValue>),
+}
+
+impl From<&str> for FactValue {
+    fn from(v: &str) -> Self {
+        Self::String(v.to_string())
+    }
+}
+
+impl From<String> for FactValue {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+
+impl From<i64> for FactValue {
+    fn from(v: i64) -> Self {
+        Self::Long(v)
+    }
+}
+
+impl From<bool> for FactValue {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
+impl From<EntityRef> for FactValue {
+    fn from(v: EntityRef) -> Self {
+        Self::Entity(v)
+    }
+}
+
+impl From<Vec<FactValue>> for FactValue {
+    fn from(v: Vec<FactValue>) -> Self {
+        Self::Set(v)
+    }
+}
+
 /// What the host knows about the resource and the request, for policies to
-/// decide on.
+/// decide on: the resource's attributes ([`Facts::attr`]) and the request
+/// context ([`Facts::context`]). Both must fit the schema; a missing
+/// required attribute or a value of the wrong type makes the check fail
+/// with [`CheckError::InvalidRequest`] before any policy is evaluated.
 ///
 /// Facts are the host's own trusted state, such as its record of who owns a
-/// resource. They are never taken unverified from the request a caller sent.
+/// resource or which tenant it belongs to. They are never taken unverified
+/// from the request a caller sent: a policy that decides on a fact trusts
+/// whoever supplied it.
+///
+/// Facts describe the resource, never the caller. The principal's entity
+/// is built by janiform alone from the verified issuer and subject; a fact
+/// can name a principal ([`Facts::entity_of`]) but cannot set or change
+/// its attributes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Facts {}
+pub struct Facts {
+    attrs: BTreeMap<String, FactValue>,
+    context: BTreeMap<String, FactValue>,
+}
 
 impl Facts {
     /// No facts.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the resource attribute `name` to `value`.
+    pub fn attr(mut self, name: impl Into<String>, value: impl Into<FactValue>) -> Self {
+        self.attrs.insert(name.into(), value.into());
+        self
+    }
+
+    /// Sets the request context field `name` to `value`.
+    pub fn context(mut self, name: impl Into<String>, value: impl Into<FactValue>) -> Self {
+        self.context.insert(name.into(), value.into());
+        self
     }
 
     /// A reference to `principal`'s Cedar entity, encoded exactly as the
@@ -199,15 +276,9 @@ pub(crate) fn evaluate(
     principal: &Principal,
     action: &Action,
     resource: &Resource,
-    _facts: &Facts,
+    facts: &Facts,
 ) -> Result<Evaluation, String> {
-    let schema = policies.schema();
-    let p = principal_entity(principal)?;
-    let a = uid("Action", action.name())?;
-    let r = uid(resource.type_name(), resource.id())?;
-    let request =
-        Request::new(p.uid(), a, r, Context::empty(), Some(schema)).map_err(|e| e.to_string())?;
-    let entities = Entities::from_entities([p], Some(schema)).map_err(|e| e.to_string())?;
+    let (request, entities) = cedar_request(policies, principal, action, resource, facts)?;
     let response = Authorizer::new().is_authorized(&request, policies.set(), &entities);
     let diagnostics = response.diagnostics();
     let errors: Vec<String> = diagnostics.errors().map(ToString::to_string).collect();
@@ -229,6 +300,60 @@ pub(crate) fn evaluate(
         decision,
         errors,
         erroring,
+    })
+}
+
+/// The Cedar request and entities for one check, validated against the
+/// snapshot's schema. The principal entity carries the verified issuer and
+/// subject; the resource entity carries the fact attributes.
+fn cedar_request(
+    policies: &Policies,
+    principal: &Principal,
+    action: &Action,
+    resource: &Resource,
+    facts: &Facts,
+) -> Result<(Request, Entities), String> {
+    let schema = policies.schema();
+    let p = principal_entity(principal)?;
+    let a = uid("Action", action.name())?;
+    let r = uid(resource.type_name(), resource.id())?;
+    let context = Context::from_pairs(expressions(&facts.context)?).map_err(|e| e.to_string())?;
+    let request =
+        Request::new(p.uid(), a, r.clone(), context, Some(schema)).map_err(|e| e.to_string())?;
+    let mut entities = vec![p];
+    if r == entities[0].uid() {
+        // The resource is the caller's own principal entity. That entity is
+        // janiform's: facts cannot add to or replace its attributes.
+        tracing::warn!("the resource is the caller's principal entity; resource facts ignored");
+    } else {
+        let attrs = expressions(&facts.attrs)?;
+        entities.push(Entity::new(r, attrs, HashSet::new()).map_err(|e| e.to_string())?);
+    }
+    let entities = Entities::from_entities(entities, Some(schema)).map_err(|e| e.to_string())?;
+    Ok((request, entities))
+}
+
+fn expressions(
+    facts: &BTreeMap<String, FactValue>,
+) -> Result<HashMap<String, RestrictedExpression>, String> {
+    facts
+        .iter()
+        .map(|(k, v)| Ok((k.clone(), expression(v)?)))
+        .collect()
+}
+
+fn expression(value: &FactValue) -> Result<RestrictedExpression, String> {
+    Ok(match value {
+        FactValue::String(s) => RestrictedExpression::new_string(s.clone()),
+        FactValue::Long(n) => RestrictedExpression::new_long(*n),
+        FactValue::Bool(b) => RestrictedExpression::new_bool(*b),
+        FactValue::Entity(e) => RestrictedExpression::new_entity_uid(uid(e.type_name(), e.id())?),
+        FactValue::Set(items) => RestrictedExpression::new_set(
+            items
+                .iter()
+                .map(expression)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
     })
 }
 
@@ -402,5 +527,47 @@ impl Event<'_> {
             self.resource.type_name(),
             self.resource.id(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::principal::{IssuerId, SessionId, SubjectId};
+
+    const SCHEMA: &str = r#"
+        entity Note = { owner: Janiform::Principal };
+        action read appliesTo {
+            principal: [Janiform::Principal],
+            resource: [Note],
+            context: { who: Janiform::Principal },
+        };
+    "#;
+
+    /// Case 10, for the Cedar side: the session id is in no part of the
+    /// request or the entities, even where a fact names the caller.
+    #[test]
+    fn case_10_the_session_id_never_enters_the_cedar_request() {
+        let session = "session-secret-5f2c";
+        let p = Principal {
+            subject: SubjectId::new("alice"),
+            issuer: IssuerId::new("https://idp.test"),
+            session: SessionId::new(session),
+        };
+        let policies = Policies::parse("", SCHEMA).unwrap();
+        let facts = Facts::new()
+            .attr("owner", Facts::entity_of(&p))
+            .context("who", Facts::entity_of(&p));
+        let (request, entities) = cedar_request(
+            &policies,
+            &p,
+            &Action::new("read"),
+            &Resource::new("Note", "n1"),
+            &facts,
+        )
+        .unwrap();
+        let seen = format!("{request:?} {entities:?} {}", entities.to_dot_str());
+        assert!(seen.contains("alice"), "{seen}");
+        assert!(!seen.contains(session), "{seen}");
     }
 }
