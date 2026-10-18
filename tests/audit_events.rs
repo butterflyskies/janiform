@@ -4,72 +4,15 @@
 
 mod common;
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-
 use common::dex::{subject, Dex, USERS};
+use common::trace::{ev, install, Collect};
 use common::{app, Browser};
 use http::StatusCode;
-use tracing::field::{Field, Visit};
-use tracing_subscriber::layer::{Context, SubscriberExt};
-use tracing_subscriber::Layer;
-
-type Event = BTreeMap<String, String>;
-
-/// The host's subscriber: keeps every `janiform::audit` event's fields.
-#[derive(Clone, Default)]
-struct Collect(Arc<Mutex<Vec<Event>>>);
-
-struct Fields<'a>(&'a mut Event);
-
-impl Visit for Fields<'_> {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.0.insert(field.name().to_string(), value.to_string());
-    }
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.0
-            .insert(field.name().to_string(), format!("{value:?}"));
-    }
-}
-
-impl<S: tracing::Subscriber> Layer<S> for Collect {
-    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-        if event.metadata().target() != "janiform::audit" {
-            return;
-        }
-        let mut fields = Event::new();
-        event.record(&mut Fields(&mut fields));
-        self.0.lock().unwrap().push(fields);
-    }
-}
-
-impl Collect {
-    /// (point, outcome, reason) for each event, in order.
-    fn summary(&self) -> Vec<(String, String, Option<String>)> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|e| {
-                (
-                    e["point"].clone(),
-                    e["outcome"].clone(),
-                    e.get("reason").cloned(),
-                )
-            })
-            .collect()
-    }
-}
-
-fn ev(point: &str, outcome: &str, reason: Option<&str>) -> (String, String, Option<String>) {
-    (point.into(), outcome.into(), reason.map(Into::into))
-}
 
 #[tokio::test]
 async fn login_callback_and_logout_are_audited() {
     let collect = Collect::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(collect.clone()));
+    let _guard = install(&collect);
 
     let dex = Dex::start().await;
     let app = app(&dex).await;
@@ -107,8 +50,7 @@ async fn login_callback_and_logout_are_audited() {
 #[tokio::test]
 async fn each_refused_callback_names_its_reason() {
     let collect = Collect::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(collect.clone()));
+    let _guard = install(&collect);
     let dex = Dex::start().await;
     let app = app(&dex).await;
 
@@ -180,8 +122,7 @@ async fn required_audit_keeps_the_tracing_events() {
     use janiform::{OnFail, ProviderConfig};
 
     let collect = Collect::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(collect.clone()));
+    let _guard = install(&collect);
     let dex = Dex::start().await;
     let sink = Sink::acking();
     let on_fail = Decide::new(OnFail::Proceed);

@@ -4,6 +4,7 @@
 pub mod audit;
 pub mod dex;
 pub mod fake_idp;
+pub mod trace;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
