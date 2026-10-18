@@ -4,6 +4,7 @@
 pub mod audit;
 pub mod dex;
 pub mod fake_idp;
+pub mod policy;
 pub mod trace;
 
 use std::collections::HashMap;

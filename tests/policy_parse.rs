@@ -1,0 +1,84 @@
+//! A `Policies` value exists only for a policy set that parses and strictly
+//! validates against the host's schema (case 7).
+
+mod common;
+
+use common::policy::SCHEMA;
+use janiform::{Policies, PolicyError};
+
+#[test]
+fn a_valid_set_parses() {
+    let p = Policies::parse(
+        r#"permit(principal, action == Action::"read", resource) when { resource.owner == principal };"#,
+        SCHEMA,
+    );
+    assert!(p.is_ok(), "{p:?}");
+}
+
+#[test]
+fn an_empty_set_parses() {
+    assert!(Policies::parse("", SCHEMA).is_ok());
+}
+
+#[test]
+fn case_7_a_syntax_error_is_refused() {
+    let err = Policies::parse("permit(principal, action, resource", SCHEMA).unwrap_err();
+    assert!(matches!(err, PolicyError::Syntax(_)), "{err:?}");
+}
+
+#[test]
+fn case_7_a_policy_that_fails_schema_validation_is_refused() {
+    // `level` is a Long; comparing it with a string fails strict validation.
+    let err = Policies::parse(
+        r#"permit(principal, action == Action::"read", resource) when { resource.level == "high" };"#,
+        SCHEMA,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PolicyError::Invalid(_)), "{err:?}");
+}
+
+#[test]
+fn case_7_an_unknown_attribute_is_refused() {
+    let err = Policies::parse(
+        r#"permit(principal, action == Action::"read", resource) when { resource.colour == "red" };"#,
+        SCHEMA,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PolicyError::Invalid(_)), "{err:?}");
+}
+
+#[test]
+fn case_7_an_unknown_action_is_refused() {
+    let err = Policies::parse(
+        r#"permit(principal, action == Action::"delete", resource);"#,
+        SCHEMA,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PolicyError::Invalid(_)), "{err:?}");
+}
+
+#[test]
+fn a_schema_that_does_not_parse_is_refused() {
+    let err = Policies::parse("", "entity {").unwrap_err();
+    assert!(matches!(err, PolicyError::Schema(_)), "{err:?}");
+}
+
+#[test]
+fn a_host_schema_may_not_redeclare_the_principal_type() {
+    let err = Policies::parse(
+        "",
+        "namespace Janiform { entity Principal = { issuer: String }; }",
+    )
+    .unwrap_err();
+    assert!(matches!(err, PolicyError::Schema(_)), "{err:?}");
+}
+
+#[test]
+fn the_principal_type_carries_issuer_and_subject() {
+    let p = Policies::parse(
+        r#"permit(principal, action == Action::"read", resource)
+           when { principal.issuer == "https://idp.test" && principal.subject == "alice" };"#,
+        SCHEMA,
+    );
+    assert!(p.is_ok(), "{p:?}");
+}

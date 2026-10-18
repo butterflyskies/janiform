@@ -20,6 +20,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
 chrono = { version = "0.4.38", default-features = false, features = ["std"] }
+cedar-policy = { version = "4.14.0", default-features = false, features = ["decimal", "ipaddr", "datetime"] }
+arc-swap = "1.9.3"
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["query", "json", "tokio", "http1"] }

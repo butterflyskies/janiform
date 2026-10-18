@@ -18,6 +18,7 @@ mod config;
 mod cookie;
 mod layer;
 mod oidc;
+mod policy;
 mod principal;
 mod session;
 
@@ -30,6 +31,7 @@ pub use config::{
 };
 pub use layer::{PrincipalLayer, PrincipalService, SESSION_COOKIE};
 pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS};
+pub use policy::{Policies, PolicyError};
 pub use principal::{IssuerId, Principal, SessionId, SubjectId};
 pub use session::{MemorySessionStore, SessionRecord, SessionStore, StoreError};
 
