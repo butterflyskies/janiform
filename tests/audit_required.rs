@@ -136,3 +136,28 @@ async fn a_login_through_dex_is_delivered() {
     assert_eq!(rec.subject, Some(SubjectId::new(subject(USERS[0]))));
     assert_eq!(rec.issuer, Some(IssuerId::new(dex.issuer.clone())));
 }
+
+#[tokio::test]
+async fn a_failed_login_write_that_may_proceed_starts_the_login() {
+    let sink = Sink::failing_at(&[Login]);
+    let on_fail = Decide::new(OnFail::Proceed);
+    let (_idp, app) = setup(required(&sink, &on_fail)).await;
+    let mut b = Browser::default();
+    let resp = b.get(&app, "/auth/login").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(b.cookies.contains_key(janiform::LOGIN_COOKIE));
+    assert_eq!(on_fail.asked(), vec![Login]);
+}
+
+#[tokio::test]
+async fn a_rejected_login_write_answers_with_the_host_status_and_no_cookie() {
+    let sink = Sink::failing_at(&[Login]);
+    let on_fail = Decide::new(OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE));
+    let (_idp, app) = setup(required(&sink, &on_fail)).await;
+    let mut b = Browser::default();
+    let resp = b.get(&app, "/auth/login").await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(resp.headers().get(http::header::SET_COOKIE).is_none());
+    assert!(b.cookies.is_empty());
+    assert_eq!(sink.summary(), vec![(Login, Ok, None)]);
+}

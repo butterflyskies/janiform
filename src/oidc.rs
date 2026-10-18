@@ -366,6 +366,23 @@ fn trace(point: AuditPoint, outcome: Outcome, who: Option<&Principal>) {
     }
 }
 
+/// Applies the host's decision on a failed audit write to the response
+/// janiform would otherwise send. On [`OnFail::Reject`] the host's status
+/// replaces janiform's and the `Set-Cookie` headers of `resp` are kept.
+/// Only responses that set no new cookie come here, so a rejected request
+/// never gains a login or session cookie, while a cookie janiform clears
+/// is cleared either way.
+fn overrule(decision: OnFail, resp: Response) -> Response {
+    let OnFail::Reject(status) = decision else {
+        return resp;
+    };
+    let mut out = status.into_response();
+    for c in resp.headers().get_all(header::SET_COOKIE) {
+        out.headers_mut().append(header::SET_COOKIE, c.clone());
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 enum Outcome {
     Ok,
@@ -391,17 +408,19 @@ async fn login(State(oidc): State<Arc<Oidc>>) -> Response {
         verifier,
         started: oidc.clock.now(),
     };
-    if !oidc.remember(state.secret().clone(), pending) {
-        let _ = oidc
+    let state = state.secret().clone();
+    if !oidc.remember(state.clone(), pending) {
+        let decision = oidc
             .audit(AuditPoint::Login, Outcome::Error("too_many_pending"), None)
             .await;
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return overrule(decision, StatusCode::SERVICE_UNAVAILABLE.into_response());
     }
-    let _ = oidc.audit(AuditPoint::Login, Outcome::Ok, None).await;
-    see_other(
-        url.as_str(),
-        &[cookie(LOGIN_COOKIE, state.secret(), LOGIN_TTL)],
-    )
+    if let OnFail::Reject(status) = oidc.audit(AuditPoint::Login, Outcome::Ok, None).await {
+        // The browser never learns the state, so the login cannot complete.
+        oidc.pending().remove(&state);
+        return status.into_response();
+    }
+    see_other(url.as_str(), &[cookie(LOGIN_COOKIE, &state, LOGIN_TTL)])
 }
 
 #[derive(Deserialize)]
@@ -575,6 +594,12 @@ async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
 #[path = "../tests/common/dex.rs"]
 mod test_dex;
 
+/// The controlled provider the integration tests use, shared with the unit
+/// tests.
+#[cfg(test)]
+#[path = "../tests/common/fake_idp.rs"]
+mod test_fake_idp;
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -589,6 +614,7 @@ mod tests {
     use crate::{AuditMode, MemorySessionStore, ProviderConfig, SystemClock};
 
     use super::test_dex as dex;
+    use super::test_fake_idp;
 
     #[test]
     fn s256_is_required_only_when_methods_are_listed() {
@@ -650,5 +676,97 @@ mod tests {
             login(&dex, &oidc, Some("a-nonce-dex-never-saw")).await,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    /// A sink that refuses every write.
+    struct Refusing;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("refused")]
+    struct Refused;
+
+    impl crate::AuditSink for Refusing {
+        fn write(
+            &self,
+            _rec: crate::AuditRecord,
+        ) -> crate::BoxFut<'_, Result<(), crate::AuditError>> {
+            Box::pin(async { Err(crate::AuditError::Sink(Box::new(Refused))) })
+        }
+    }
+
+    /// A failure policy that always rejects with one status.
+    struct RejectWith(StatusCode);
+
+    impl crate::OnAuditFailure for RejectWith {
+        fn decide(&self, _at: crate::AuditPoint, _err: &crate::AuditError) -> crate::OnFail {
+            crate::OnFail::Reject(self.0)
+        }
+    }
+
+    /// Routes on the controlled provider whose every audit write fails and
+    /// is rejected with `status`.
+    async fn rejecting(idp: &test_fake_idp::FakeIdp, status: StatusCode) -> Arc<Oidc> {
+        let provider = ProviderConfig::new(
+            &idp.issuer,
+            test_fake_idp::CLIENT_ID,
+            test_fake_idp::REDIRECT_URL,
+        );
+        let audit = AuditMode::Required {
+            sink: Arc::new(Refusing),
+            on_fail: Arc::new(RejectWith(status)),
+        };
+        Oidc::discover(
+            &provider,
+            Arc::new(MemorySessionStore::default()),
+            Arc::new(SystemClock),
+            Duration::from_secs(60),
+            audit,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn get_login(oidc: &Arc<Oidc>) -> http::Response<Body> {
+        oidc.clone()
+            .router()
+            .oneshot(Request::get("/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_rejected_login_write_leaves_no_pending_login_and_no_cookie() {
+        let idp = test_fake_idp::FakeIdp::start().await;
+        let oidc = rejecting(&idp, StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_eq!(oidc.pending().len(), 0);
+        let resp = get_login(&oidc).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+        assert!(resp.headers().get(header::LOCATION).is_none());
+        assert_eq!(oidc.pending().len(), 0, "the pending login is forgotten");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_write_for_a_full_table_answers_with_the_host_status() {
+        let idp = test_fake_idp::FakeIdp::start().await;
+        let oidc = rejecting(&idp, StatusCode::TOO_MANY_REQUESTS).await;
+        {
+            let mut map = oidc.pending();
+            for i in 0..super::MAX_PENDING_LOGINS {
+                let (_, verifier) = openidconnect::PkceCodeChallenge::new_random_sha256();
+                map.insert(
+                    i.to_string(),
+                    super::Pending {
+                        nonce: Nonce::new_random(),
+                        verifier,
+                        started: std::time::SystemTime::now(),
+                    },
+                );
+            }
+        }
+        let resp = get_login(&oidc).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(oidc.pending().len(), super::MAX_PENDING_LOGINS);
     }
 }
