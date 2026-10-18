@@ -468,6 +468,10 @@ impl Janiform {
     /// `Error` record too; a failed write of that record is only logged,
     /// since the caller already gets the error.
     ///
+    /// A host that wraps `check` in its own timeout and gives up gets no
+    /// decision, while the check's record, even one with decision
+    /// [`Decision::Allow`], may already be in the sink.
+    ///
     /// [`Decision::Allow`] says the operation is permitted, not that it was
     /// performed or committed.
     ///

@@ -121,7 +121,9 @@ Several questions follow:
   write's result is returned in `Checked.audit` next to the decision.
   `OnAuditFailure` is not consulted at a check, and a failed write does not
   change the decision; it is logged at `warn`. With `DiagnosticOnly`,
-  `Checked.audit` is `None`.
+  `Checked.audit` is `None`. A host that wraps `check` in its own timeout
+  and gives up gets no decision, while the check's record, even one with
+  decision `Allow`, may already be in the sink.
 - **A check that fails writes an `Error` record.** `NotConfigured`,
   `PolicyStore` and `InvalidRequest` each write one record with outcome
   `Error` and reason `not_configured`, `policy_store` or
