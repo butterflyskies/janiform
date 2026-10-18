@@ -11,12 +11,12 @@ file and this guide disagree, the file wins: fix this guide in the same PR.
 Sources cited by short name:
 
 - **ADR-000N**: `docs/adr/000N-*.md`.
-- **Plan deck**: the plan in lacuna/docs, `content/guides/janiform.html`,
-  linked from `README.md`. Slides are named by their id, for example
-  `plan-acceptance`. The deck is design direction, not a record of what was built, and it says
-  so itself (slide `not-verified`). Where the deck and an ADR disagree,
+- **Design page**: [`docs/design.md`](docs/design.md). Its sections are
+  named by their heading, for example "Acceptance cases". The page is
+  design direction, not a record of what was built, and it says so itself
+  (its opening paragraph). Where the design page and an ADR disagree,
   follow the ADR. **Recommendation:** the ADRs record what was built, and
-  the deck what was planned.
+  the design page what was planned.
 
 ## 1. What janiform is
 
@@ -24,10 +24,11 @@ janiform is an embedded Rust library that gives MCP apps
 identity, sessions, policy and audit. A host app mounts its routes and its
 tower layer, and its handlers receive a verified `Principal` instead of
 tokens or claims (`README.md`, `src/lib.rs`). It is a library inside the
-host process, not a service (plan deck, `integration-surface`).
+host process, not a service (`docs/design.md`, "What janiform is").
 `publish = false` (`Cargo.toml`).
 
-The plan deck splits the work into four concerns (slide `four-concerns`):
+The design page splits the work into four concerns (`docs/design.md`,
+"Four concerns"):
 
 | Concern | In janiform | State on `main` |
 |---|---|---|
@@ -39,14 +40,14 @@ The plan deck splits the work into four concerns (slide `four-concerns`):
 **Policy work in progress.** The maintainer has selected Cedar
 (`cedar-policy`) as the policy engine, and PR 4 (`check()` backed by Cedar)
 is in progress; ADR-0007 will record the selection. Until it merges, that
-status comes from the maintainer, not from a file here:
-the plan deck, slide `policy`, still calls Cedar "the candidate" and "Not a
-final selection", and `README.md` says "Policy checks are not here yet".
+status comes from the maintainer, not from an ADR or code here:
+`docs/design.md`, "Policy (planned)", states it as direction ("Nothing in
+this section is merged"), and `README.md` says "Policy checks are not here yet".
 Before you touch policy, read `main` and the open PRs for the current state.
 Do not write code, docs or tests that treat PR 4's API (`check`, `Checked`,
-`Decision`, `Action`, `Resource`, `Facts`) as merged. The deck's
-`plan-signatures-audit` slide is a draft, marked "not reviewed. Nothing
-compiles this."
+`Decision`, `Action`, `Resource`, `Facts`) as merged. The design page
+describes `check` as planned, and says "The exact signature is not
+settled."
 
 Status and history: `README.md` ("Status:"), `CHANGELOG.md`, and the merge
 commits for PRs 1, 2a, 2b and 3 in `git log`.
@@ -79,11 +80,11 @@ agreement, and it cannot be slipped in as a refactor.
    - A subject means something only together with its issuer: the field doc
      reads "Who the caller is, according to `issuer`."
    - `Principal` carries "no protocol claim types and no tenant: tenant
-     membership is a host fact" (`src/principal.rs`; plan deck, `identity`
-     and `plan-signatures`).
+     membership is a host fact" (`src/principal.rs`; `docs/design.md`,
+     "Identity").
    - No OIDC token or claim type may appear in the application-facing API.
      The boundary is protocol-independent so that a later SAML adapter can
-     map into it (plan deck, `identity`).
+     map into it (`docs/design.md`, "Identity").
 4. **One request sees exactly the principal of the one session its cookie
    names.** Two cookies with the same name are ambiguous whatever they hold,
    so they yield nothing, and so does an empty value (`src/cookie.rs`
@@ -167,14 +168,15 @@ here weakens what a refusal, a forged logout or a full table may change.
     acknowledgement, does not claim that the application's operation
     happened. `AuditSink::write` is documented as: "`Ok` means the sink
     acknowledged the record. It does not mean the application's operation
-    committed." (`src/audit.rs`). Plan deck, slide `audit-boundary`: Allowed
-    is janiform's claim; attempted and completed are the app's; no outcome
-    reported means "Unreported", not failure.
+    committed." (`src/audit.rs`). `docs/design.md`, "The audit boundary:
+    permitted is not completed": Allowed is janiform's claim; attempted and
+    completed are the app's; no outcome reported means "unreported", not
+    failure.
 18. **The host chooses the audit contract.** It is either `DiagnosticOnly`
     (`tracing` only) or `Required { sink, on_fail }`. When a required write
     fails, the host's `OnAuditFailure` decides between `Proceed` and
     `Reject(status)`, and that decision holds (ADR-0006; `src/audit.rs`;
-    plan deck, `plan-audit-contract`). Janiform does not pick a fail-open or
+    `docs/design.md`, "The audit contract is the host's choice"). Janiform does not pick a fail-open or
     fail-closed policy for the host.
 19. **The audit points are login, callback and logout.** The principal layer
     is not one (ADR-0001; `AuditPoint` in `src/audit.rs`; test
@@ -199,8 +201,9 @@ here weakens what a refusal, a forged logout or a full table may change.
 23. **Janiform puts no timeout on audit writes.** A sink that can stall
     bounds its own writes (ADR-0006).
 24. **Janiform installs no global `tracing` subscriber.** Audit events go to
-    target `janiform::audit`, and the host's subscriber routes them (plan
-    deck, `audit-boundary`; `README.md`; `trace` in `src/oidc.rs`).
+    target `janiform::audit`, and the host's subscriber routes them
+    (`docs/design.md`, "The audit boundary: permitted is not completed";
+    `README.md`; `trace` in `src/oidc.rs`).
 
 ## 3. Repo map
 
@@ -223,6 +226,7 @@ tests/common/     shared harness: mod.rs (host App, Browser, counting Store),
                   dex.rs (pinned Dex process), fake_idp.rs (controlled provider for
                   negatives), audit.rs (recording Sink, Gate, Decide), trace.rs
 tests/*.rs        integration tests, one file per concern (names say which)
+docs/design.md    design direction: concerns, host/janiform split, audit boundary, planned policy
 docs/adr/         ADR-0001 to ADR-0006
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
@@ -301,10 +305,9 @@ cargo deny check                                      # advisories, bans, licens
 ### 5.1 Design first
 
 - Before code, write down the public signatures, a host-facing example, and
-  the acceptance cases: testable "passes when" statements (plan deck,
-  `plan-scope`: "the design artifact to write before coding: the public Rust
-  signatures, one host example and the acceptance cases"; `plan-acceptance`
-  is the model).
+  the acceptance cases: testable "passes when" statements (`docs/design.md`,
+  "How work is scoped": "the public Rust signatures, one host example, and
+  the acceptance cases"; its "Acceptance cases" section is the model).
   **Recommendation:** put that scope in the PR description, as a short card
   with done-when cases, before the first code commit.
 - Each change that adds or alters behaviour first states the invariants it
@@ -341,8 +344,9 @@ cargo deny check                                      # advisories, bans, licens
   produce (wrong issuer, unpublished key, symmetric signature, a hung token
   endpoint) come from `tests/common/fake_idp.rs`. Each negative there has a
   control showing that a correct token signs in
-  (`control_a_correct_token_signs_in`; ADR-0005, Consequences; plan deck,
-  `plan-acceptance`: "a successful Dex login does not prove rejection").
+  (`control_a_correct_token_signs_in`; ADR-0005, Consequences;
+  `docs/design.md`, "Acceptance cases": "a successful Dex login does not
+  prove rejection").
 - **Time.** Use `ManualClock`. Never sleep. Where nothing needs the real
   time, pin a fixed `t0()` far from it, "so a test that accidentally reads
   `SystemTime::now()` cannot pass by luck" (`tests/principal_layer.rs`).
@@ -358,8 +362,8 @@ cargo deny check                                      # advisories, bans, licens
   per-callsite interest is never cached as off (`tests/audit_trace.rs`
   module doc).
 - **Fixtures are fictional.** The test provider uses "fictional users,
-  isolated from house identities and production credentials" (plan deck,
-  `plan-acceptance`). `APP_SECRET` in `tests/common/dex.rs` is a throwaway
+  isolated from real identities and production credentials"
+  (`docs/design.md`, "Acceptance cases"). `APP_SECRET` in `tests/common/dex.rs` is a throwaway
   that only the test Dex sees. Never put a real credential in a test.
 - **Known gaps:** two parts of ADR-0005 step 6, the audience check and
   ID-token expiry, have no test of their own. They rely on openidconnect's
@@ -472,8 +476,9 @@ Each item cites the file that rules it out.
 - **Never let host-supplied data stand in for verified identity.** The
   principal comes only from the stored session, which the callback created
   from a verified ID token (`src/layer.rs`, `src/oidc.rs`). Host facts such
-  as tenant and ownership are inputs to a decision, not identity (plan
-  deck, `app-supplies` and `plan-host-example`; `src/principal.rs`).
+  as tenant and ownership are inputs to a decision, not identity
+  (`docs/design.md`, "What the host supplies and what janiform owns" and
+  "Identity"; `src/principal.rs`).
   **Recommendation** for policy work: no host-supplied fact may override
   the principal's subject or issuer in a check.
 - **Never fail open on an error.** A store error yields no principal
@@ -481,8 +486,8 @@ Each item cites the file that rules it out.
   (ADR-0005). A PKCE-incapable provider stops `routes()` (ADR-0002). An
   unverifiable token is refused (ADR-0005).
   **Recommendation** for policy: an evaluation error must never come back
-  as Allow. The draft `check` returns `Result<Checked, CheckError>` (plan
-  deck, `plan-signatures-audit`, a draft).
+  as Allow. The planned `check` returns a `Result`, so an evaluation error
+  is distinct from a decision (`docs/design.md`, "Policy (planned)").
 - **Never add a `plain` PKCE option**, a configurable PKCE method, or a
   fallback that skips PKCE (ADR-0002). Never accept HMAC ID tokens
   (ADR-0005).
@@ -495,8 +500,8 @@ Each item cites the file that rules it out.
   keeps the verifier out of cookies and URLs). Never commit real
   credentials. gitleaks runs in the pre-commit hook.
 - **Never put OIDC claim or token types, or pali types, in the public API**
-  (plan deck, `identity` and `what-and-why`: "No pali types go in the
-  crate's public API").
+  (`docs/design.md`, "Identity" and "What janiform is": "no host
+  application's types appear in its public API").
 - **Never add an audit write timeout inside janiform** (ADR-0006). Never
   write the logout record before revoking, or the callback record after
   saving (ADR-0006, Alternatives).
@@ -525,6 +530,7 @@ Each item cites the file that rules it out.
   point changes behaviour, the test comment states the property, not the
   review (commit `36e39f2`).
 - If the work is blocked by a design question, stop and ask in the PR
-  rather than choosing for the maintainer. The plan deck marks host-owned
-  and maintainer-owned choices throughout (for example
-  `plan-audit-contract`: "The choice is host-owned").
+  rather than choosing for the maintainer. The design page marks host-owned
+  and maintainer-owned choices (for example `docs/design.md`, "The audit
+  contract is the host's choice": "a choice for the host, not one policy
+  janiform imposes on every application").
