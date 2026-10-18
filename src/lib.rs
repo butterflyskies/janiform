@@ -2,11 +2,11 @@
 //! for Rust MCP apps.
 //!
 //! This release has the public types, the session store and audit
-//! contracts, the principal layer, the [`Principal`] extractor, and the
-//! OpenID Connect login, callback and logout routes
-//! ([`Janiform::routes`]), whose outcomes are audited through `tracing` and,
-//! with [`AuditMode::Required`], the host's [`AuditSink`]. Policy checks
-//! are not here yet.
+//! contracts, the principal layer, the [`Principal`] extractor, the OpenID
+//! Connect login, callback and logout routes ([`Janiform::routes`]), whose
+//! outcomes are audited through `tracing` and, with [`AuditMode::Required`],
+//! the host's [`AuditSink`], and Cedar policy checks ([`Janiform::check`]),
+//! each audited through `tracing`.
 
 use std::future::Future;
 use std::pin::Pin;

@@ -227,10 +227,9 @@ pub enum Decision {
 pub struct Checked {
     /// The policies' answer.
     pub decision: Decision,
-    /// With [`crate::AuditMode::Required`], whether the sink acknowledged
-    /// the check's audit record; `None` with
-    /// [`crate::AuditMode::DiagnosticOnly`]. A failed write does not change
-    /// `decision`: the host decides what to do with it.
+    /// Whether an audit sink acknowledged the check's audit record. A check
+    /// writes no audit record in this release, so it is `None` in both
+    /// audit modes (ADR-0007).
     pub audit: Option<Result<(), AuditError>>,
 }
 

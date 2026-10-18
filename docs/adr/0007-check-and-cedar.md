@@ -1,0 +1,140 @@
+# ADR-0007: Policy checks with Cedar, denying by default and on error
+
+## Status
+Accepted
+
+## Context
+A protected handler receives a verified `Principal` (ADR-0001). It still has
+to decide whether that caller may perform an operation on a resource, and
+the host wants that decision made by policies it can read and change, not by
+code scattered over its handlers. Janiform offers `Janiform::check`, which
+evaluates the host's policies and returns `Allow` or `Deny`. The host
+enforces the answer.
+
+Several questions follow:
+
+- **Which policy language.** It has to run in-process with no daemon, be
+  deny-by-default, let a forbid override a permit, and be checkable against a
+  schema before a policy goes live.
+- **How a caller is named in a policy.** A subject means something only
+  together with its issuer, and nothing stops an issuer from containing any
+  character, including whatever a separator would be.
+- **What a policy sees.** The principal comes from janiform. The resource's
+  owner, tenant and other attributes are the host's knowledge, not
+  janiform's.
+- **How policies change.** A permission change must reach the next request
+  without a new login, and a broken policy set must not go live.
+- **What happens when a policy fails at evaluation time.** Cedar skips a
+  policy whose evaluation raises an error. An erroring `forbid` is then
+  ignored, and a matching `permit` lets the request through.
+
+## Decision
+- **Cedar.** Policies are Cedar (`cedar-policy` 4.x), evaluated in-line with
+  no blocking-thread handoff. Cedar types stay inside janiform: the public
+  API is `Action`, `Resource`, `Facts`, `Decision`, `Checked`, `Policies`,
+  the policy store types and their errors.
+- **Schema required, validated at construction.**
+  `Policies::parse(policy_src, schema_src)` parses the policies and the
+  schema and validates the policies against the schema in strict mode. It
+  is the only constructor, so an invalid set never reaches a store. There is
+  no schema-less mode.
+- **Principal mapping.** A principal is the Cedar entity
+  `Janiform::Principal` with `String` attributes `issuer` and `subject`.
+  Janiform adds this type to the host's schema, in its own `Janiform`
+  namespace; the host schema refers to it and does not declare it. The
+  entity's id is the issuer's length in bytes, `:`, the issuer, then the
+  subject. The length prefix makes the mapping injective whatever the
+  issuer and subject contain. The session id is not part of it and never
+  enters a Cedar request or an audit event. `Facts::entity_of(&principal)`
+  gives the same reference, so the host never encodes it by hand.
+- **Actions and resources.** `Action::new("read")` is the Cedar action
+  `Action::"read"`, with no namespace: hosts declare their actions outside
+  any namespace. A `Resource` is a Cedar entity type from the host's schema,
+  which may be namespaced (for example `Notes::Note`), and an id.
+- **Facts are the host's trusted state.** `Facts` carries the resource's
+  attributes and the request context: strings, longs, booleans, entity
+  references and sets. They are parsed against the schema, so a missing
+  attribute or a value of the wrong type fails the check with
+  `InvalidRequest` before evaluation. Facts are the host's own records, such
+  as who owns a resource, never unverified request fields: a policy that
+  decides on a fact trusts whoever supplied it.
+- **The principal entity is janiform's.** It is built from the verified
+  issuer and subject only. A fact can name a principal but cannot set its
+  attributes. When the resource's uid is the caller's own principal entity,
+  janiform leaves the resource entity out, so the fact attributes given for
+  it are ignored (with a `warn` log) and policies see the real issuer and
+  subject.
+- **One snapshot per check.** `PolicyStore::current()` returns an
+  `Arc<Policies>`, the policy set and its schema together, and is read once
+  per check. A failing store reports `PolicyStoreError`.
+  `MemoryPolicyStore` keeps the live set in an `ArcSwap`: `current()` is one
+  load, and `replace` affects the next check, never one already reading.
+- **Probe gate.** The host may register probes, each a request with an
+  optional required decision (a fixed expectation, not a comparison with
+  the set in force). `replace` evaluates the candidate on every probe and
+  refuses it when a probe's request does not fit the candidate's schema, a
+  probe raises an evaluation error, or a required decision is not met; the
+  live set is then unchanged. `with_probes` runs the same gate on the
+  policies the store already holds, so a store with probes never starts
+  from a set that would not have been let in. The gate reads Cedar's raw
+  errors before the decision is normalized, so a candidate that reaches
+  Deny only by erroring does not pass a probe that expects Deny.
+- **Deny on error.** At check time any evaluation error makes the decision
+  `Deny`, and the check's audit event carries reason `policy_error`. The
+  ids of the erroring policies, not Cedar's messages (which can quote fact
+  values), are logged at `warn`.
+- **Errors are not decisions.** No store attached (`NotConfigured`), a store
+  failure (`PolicyStore`) and a request that does not fit the schema
+  (`InvalidRequest`) return `Err`, never `Allow` or `Deny`.
+- **One audit event per check.** Each check emits one `janiform::audit`
+  `tracing` event with `point = "check"`, the outcome, the decision, the
+  caller and the action and resource ids, never a fact value. Required
+  audit delivery at check is not part of this decision: a check writes no
+  `AuditRecord`, and `Checked.audit` is `None` in both audit modes.
+- **Permitted is not completed.** `Allow` says the caller may perform the
+  operation. It does not say that the operation was performed or committed.
+- **No feature gate.** `cedar-policy` is a normal dependency.
+
+## Alternatives considered
+- **Open Policy Agent (Rego).** It runs as a separate daemon or through a
+  WebAssembly runtime rather than as a Rust library, and a forbid that
+  overrides a permit is a convention each policy author writes, not a rule
+  of the language.
+- **Oso (Polar) or Casbin.** Neither validates policies against a schema of
+  the host's types before they go live, which is what keeps evaluation
+  errors rare here.
+- **Policies as Rust code.** Changing a permission would need a rebuild and
+  a redeploy, and the rules would sit inside handlers where they are hard to
+  review as one set.
+- **Separator-joined principal ids (`issuer#subject`).** An issuer or
+  subject containing the separator would let two identities share one id.
+- **Cedar's default on errors (skip the policy).** An erroring `forbid` would
+  let a `permit` through.
+- **Optional schema.** Without one, type and attribute mistakes surface only
+  as evaluation errors at check time, each of them a `Deny`.
+- **A silent deny-all without a store.** A forgotten `with_policies` would
+  look like a stream of denials instead of a setup fault.
+- **Accepting policy text in the store.** A store that parses text could
+  hold, or be handed, a set nobody validated. Taking only `Policies` makes
+  the validation boundary a type.
+- **Refusing a resource that collides with the caller's entity.** It would
+  turn a host's harmless request into an error; leaving the resource entity
+  out keeps the decision the one the real principal gets.
+- **Namespaced actions.** `Action` could carry a namespace. Unnamespaced
+  actions keep the mapping to one rule; a namespace can be added later
+  without changing the meaning of existing names.
+
+## Consequences
+- Hosts write a Cedar schema that refers to `Janiform::Principal` and does
+  not declare it, and declare their actions without a namespace.
+- A permission change reaches the next check without a new login.
+- Strict validation catches type, attribute and unknown-action errors before
+  a set goes live. Probes show only that the registered scenarios evaluate
+  without error and keep their decisions, not that every future fact set
+  will; deny on error remains the runtime backstop.
+- A host treats every `CheckError` as a refusal.
+- `Facts::entity_of` takes a whole `Principal`, so a host that stores an
+  owner as an issuer and a subject builds a `Principal` to name it. The
+  session it carries is ignored.
+- Every host build compiles `cedar-policy`. A feature gate can be added if
+  that cost matters.
