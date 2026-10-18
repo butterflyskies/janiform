@@ -20,7 +20,7 @@ mod principal;
 mod session;
 
 pub use audit::{
-    AuditError, AuditMode, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
+    AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{

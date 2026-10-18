@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use http::StatusCode;
 
+use crate::principal::{IssuerId, SubjectId};
 use crate::BoxFut;
 
 /// The host's audit choice.
@@ -44,22 +45,50 @@ pub enum AuditPoint {
     Logout,
 }
 
-/// One audit record handed to an [`AuditSink`].
+/// How the request at an audit point ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AuditOutcome {
+    /// The step succeeded.
+    Ok,
+    /// Janiform refused the request.
+    Rejected,
+    /// Janiform or a dependency failed.
+    Error,
+}
+
+/// One audit record handed to an [`AuditSink`]. It never carries the
+/// session id, which is a bearer secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AuditRecord {
     /// Where the record was produced.
     pub point: AuditPoint,
-    /// When the record was produced.
+    /// How the request ended there.
+    pub outcome: AuditOutcome,
+    /// For a rejection or an error, a stable machine-readable tag naming
+    /// why, the same one the `tracing` event carries.
+    pub reason: Option<&'static str>,
+    /// The caller's subject, when the request is tied to one.
+    pub subject: Option<SubjectId>,
+    /// The identity provider that vouched for `subject`, when known.
+    pub issuer: Option<IssuerId>,
+    /// When the record was produced, read from the clock janiform was
+    /// given ([`crate::Janiform::with_clock`]).
     pub at: SystemTime,
 }
 
 impl AuditRecord {
-    /// A record for `point`, stamped now.
-    pub fn new(point: AuditPoint) -> Self {
+    /// A record for `outcome` at `point`, produced at `at`, with no reason
+    /// and no caller.
+    pub fn new(point: AuditPoint, outcome: AuditOutcome, at: SystemTime) -> Self {
         Self {
             point,
-            at: SystemTime::now(),
+            outcome,
+            reason: None,
+            subject: None,
+            issuer: None,
+            at,
         }
     }
 }
