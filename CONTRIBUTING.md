@@ -30,10 +30,10 @@ The minimum supported Rust version is 1.95 (`rust-version` in
     cargo build
     cargo fmt -- --check
     cargo clippy --workspace --all-targets -- -D warnings
-    cargo test
 
 The OIDC tests run against a real identity provider: a pinned Dex binary,
-started as a local process. Fetch it once and point the tests at it:
+started as a local process. Fetch it once and point the tests at it, then
+run the tests:
 
     export JANIFORM_DEX_BIN="$(scripts/fetch-dex.sh)"
     cargo test
