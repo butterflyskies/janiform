@@ -38,6 +38,21 @@ fn case_7_a_policy_that_fails_schema_validation_is_refused() {
 }
 
 #[test]
+fn a_validation_error_names_the_failing_policy() {
+    let err = Policies::parse(
+        r#"permit(principal, action, resource);
+           permit(principal, action == Action::"read", resource is Notes::Note) when { resource.level == "high" };"#,
+        SCHEMA,
+    )
+    .unwrap_err();
+    let PolicyError::Invalid(msg) = err else {
+        panic!("{err:?}");
+    };
+    assert!(msg.contains("policy `policy1`"), "{msg}");
+    assert!(!msg.contains("policy0"), "{msg}");
+}
+
+#[test]
 fn case_7_an_unknown_attribute_is_refused() {
     let err = Policies::parse(
         r#"permit(principal, action == Action::"read", resource is Notes::Note) when { resource.colour == "red" };"#,

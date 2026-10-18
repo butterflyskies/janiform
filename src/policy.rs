@@ -66,7 +66,7 @@ impl Policies {
         if !result.validation_passed() {
             let msg = result
                 .validation_errors()
-                .map(ToString::to_string)
+                .map(|e| format!("policy `{}`: {e}", e.policy_id()))
                 .collect::<Vec<_>>()
                 .join("; ");
             return Err(PolicyError::Invalid(msg));
@@ -123,7 +123,10 @@ pub enum PolicyError {
     /// The policies do not parse.
     #[error("policy syntax error: {0}")]
     Syntax(String),
-    /// A policy fails strict validation against the schema.
+    /// A policy fails strict validation against the schema. The message
+    /// names each failing policy by the id Cedar assigns it from its
+    /// position in the policy source: `policy0` for the first, `policy1`
+    /// for the second, and so on.
     #[error("policy fails validation: {0}")]
     Invalid(String),
 }
