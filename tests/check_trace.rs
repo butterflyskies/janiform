@@ -12,8 +12,8 @@ use common::audit::{required, Decide, Sink};
 use common::policy::{
     caller, folder, janiform_audited, janiform_with, note, policies, read, ISSUER,
 };
-use common::trace::{install, Collect};
-use janiform::{Decision, Facts, MemoryPolicyStore, OnFail, PolicyStore, Principal};
+use common::trace::{install, install_all, Collect, CollectAll};
+use janiform::{AuditPoint, Decision, Facts, MemoryPolicyStore, OnFail, PolicyStore, Principal};
 
 use Decision::{Allow, Deny};
 
@@ -118,4 +118,29 @@ async fn case_10_the_session_id_is_in_no_record_and_no_event() {
             assert!(!value.contains(&session), "{field} = {value}");
         }
     }
+}
+
+/// A decided check whose record the sink refuses logs the failed write at
+/// `warn`, as a check that ends in an error does, so a host that reads only
+/// the decision still finds the lost record in its logs.
+#[tokio::test]
+async fn a_failed_record_write_on_a_decided_check_is_logged() {
+    let collect = CollectAll::default();
+    let _guard = install_all(&collect);
+    let sink = Sink::failing_at(&[AuditPoint::Check]);
+    let on_fail = Decide::new(OnFail::Proceed);
+    let store: Arc<dyn PolicyStore> = Arc::new(MemoryPolicyStore::new(policies(
+        r#"permit(principal, action, resource) when { principal.subject == "alice" };"#,
+    )));
+    let jf = janiform_audited(Some(store), required(&sink, &on_fail));
+    let c = jf
+        .check(&caller("alice"), &read(), &folder("f1"), &Facts::new())
+        .await
+        .unwrap();
+    assert_eq!(c.decision, Allow);
+    assert!(matches!(c.audit, Some(Err(_))), "{:?}", c.audit);
+    let warned = collect.with_message("audit write failed");
+    assert_eq!(warned.len(), 1, "{:?}", collect.0.lock().unwrap());
+    assert_eq!(warned[0]["point"], "Check");
+    assert!(on_fail.asked().is_empty());
 }

@@ -1,5 +1,5 @@
-//! A host `tracing` subscriber for tests: keeps every `janiform::audit`
-//! event's fields.
+//! Host `tracing` subscribers for tests: one keeps every `janiform::audit`
+//! event's fields, the other every event of every target.
 
 #![allow(dead_code)] // each test binary uses a different part of this
 
@@ -39,6 +39,33 @@ impl<S: tracing::Subscriber> Layer<S> for Collect {
     }
 }
 
+/// A subscriber that keeps every event of every target: its fields, its
+/// message under `message` and its target under `target`.
+#[derive(Clone, Default)]
+pub struct CollectAll(pub Arc<Mutex<Vec<Event>>>);
+
+impl<S: tracing::Subscriber> Layer<S> for CollectAll {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        let mut fields = Event::new();
+        event.record(&mut Fields(&mut fields));
+        fields.insert("target".to_string(), event.metadata().target().to_string());
+        self.0.lock().unwrap().push(fields);
+    }
+}
+
+impl CollectAll {
+    /// The events whose message is `message`.
+    pub fn with_message(&self, message: &str) -> Vec<Event> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.get("message").is_some_and(|m| m == message))
+            .cloned()
+            .collect()
+    }
+}
+
 impl Collect {
     /// (point, outcome, reason) for each event, in order.
     pub fn summary(&self) -> Vec<(String, String, Option<String>)> {
@@ -64,5 +91,11 @@ pub fn ev(point: &str, outcome: &str, reason: Option<&str>) -> (String, String, 
 /// Installs `collect` as the default subscriber for the current thread until
 /// the guard drops.
 pub fn install(collect: &Collect) -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(tracing_subscriber::registry().with(collect.clone()))
+}
+
+/// Installs `collect` as the default subscriber for the current thread until
+/// the guard drops.
+pub fn install_all(collect: &CollectAll) -> tracing::subscriber::DefaultGuard {
     tracing::subscriber::set_default(tracing_subscriber::registry().with(collect.clone()))
 }

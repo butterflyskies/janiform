@@ -120,7 +120,8 @@ Several questions follow:
   awaits the sink, with no timeout (ADR-0006), before it returns. The
   write's result is returned in `Checked.audit` next to the decision.
   `OnAuditFailure` is not consulted at a check, and a failed write does not
-  change the decision. With `DiagnosticOnly`, `Checked.audit` is `None`.
+  change the decision; it is logged at `warn`. With `DiagnosticOnly`,
+  `Checked.audit` is `None`.
 - **A check that fails writes an `Error` record.** `NotConfigured`,
   `PolicyStore` and `InvalidRequest` each write one record with outcome
   `Error` and reason `not_configured`, `policy_store` or

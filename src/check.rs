@@ -463,9 +463,10 @@ impl Janiform {
     /// the same fields and waits for the sink, with no timeout, before it
     /// returns. Whether the sink acknowledged is in [`Checked::audit`];
     /// [`crate::OnAuditFailure`] is not consulted, and the host decides
-    /// what an unacknowledged Allow means for its operation. A check that
-    /// ends in an error writes an `Error` record too; a failed write of that
-    /// record is logged, since the caller already gets the error.
+    /// what an unacknowledged Allow means for its operation. A failed write
+    /// is also logged at `warn`. A check that ends in an error writes an
+    /// `Error` record too; a failed write of that record is only logged,
+    /// since the caller already gets the error.
     ///
     /// [`Decision::Allow`] says the operation is permitted, not that it was
     /// performed or committed.
@@ -497,6 +498,11 @@ impl Janiform {
                 let mut rec = event.record(AuditOutcome::Ok, reason, self.clock.now());
                 rec.decision = Some(decision);
                 let audit = self.write(rec).await;
+                // The result goes back in `Checked.audit`; the log keeps the
+                // lost record visible to a host that reads only the decision.
+                if let Some(Err(e)) = &audit {
+                    tracing::warn!(error = %e, point = ?AuditPoint::Check, "audit write failed");
+                }
                 Ok(Checked { decision, audit })
             }
             Err((err, reason)) => {
