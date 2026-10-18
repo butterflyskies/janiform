@@ -54,7 +54,7 @@ Connect. Toward the host application it offers a small Rust surface:
 
 The host supplies the things only it can know or own:
 
-- **Storage.** Sessions, and later tokens and policies, sit behind traits.
+- **Storage.** Sessions and policies sit behind traits, and later tokens.
   The host brings its own backend.
 - **Domain facts.** Resource ownership, tenant membership and other facts
   about the application's data come from the host. The host does not
@@ -204,7 +204,7 @@ fictional users, isolated from real identities and production credentials.
 Bad responses for nonce, issuer and signature are forged, because a
 successful Dex login does not prove rejection.
 
-The policy and enforcement increment (planned) passes when trusted host
+The policy and enforcement increment passes when trusted host
 facts go into `check`, allow or deny comes out, and the host enforces it;
 when a policy change between requests takes effect; and when, with a
 required sink failing at login, the host hook's choice holds: proceed
