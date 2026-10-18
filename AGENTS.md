@@ -34,23 +34,18 @@ The design page splits the work into four concerns (`docs/design.md`,
 |---|---|---|
 | Authentication | OIDC code flow with PKCE S256, `Principal` | merged (ADR-0002, ADR-0005) |
 | Sessions | `SessionStore`, `PrincipalLayer`, expiry against a host clock | merged (ADR-0001, ADR-0004) |
-| Authorization | `check(principal, action, resource, facts)` | **not merged** (see below) |
-| Audit | `tracing` events, plus `AuditSink` under `AuditMode::Required` | merged (ADR-0006) |
+| Authorization | `Janiform::check(principal, action, resource, facts)`, Cedar policies | merged (ADR-0007) |
+| Audit | `tracing` events, plus `AuditSink` under `AuditMode::Required` | merged (ADR-0006; at check, ADR-0007) |
 
-**Policy work in progress.** The maintainer has selected Cedar
-(`cedar-policy`) as the policy engine, and PR 4 (`check()` backed by Cedar)
-is in progress; ADR-0007 will record the selection. Until it merges, that
-status comes from the maintainer, not from an ADR or code here:
-`docs/design.md`, "Policy (planned)", states it as direction ("Nothing in
-this section is merged"), and `README.md` says "Policy checks are not here yet".
-Before you touch policy, read `main` and the open PRs for the current state.
-Do not write code, docs or tests that treat PR 4's API (`check`, `Checked`,
-`Decision`, `Action`, `Resource`, `Facts`) as merged. The design page
-describes `check` as planned, and says "The exact signature is not
-settled."
+**Policy.** Policies are Cedar (`cedar-policy`). `Policies::parse`
+validates them strictly against the host's schema, a host-supplied
+`PolicyStore` holds them, and `Janiform::check` evaluates them and returns
+`Result<Checked, CheckError>`. The host enforces the decision (ADR-0007;
+`docs/design.md`, "Policy"; `src/check.rs`, `src/policy.rs`). The
+invariants a host relies on are in §2.5.
 
-Status and history: `README.md` ("Status:"), `CHANGELOG.md`, and the merge
-commits for PRs 1, 2a, 2b and 3 in `git log`.
+Status and history: `README.md` ("Status"), `CHANGELOG.md`, and the merge
+commits for PRs 1, 2a, 2b, 3, 4a and 4b in `git log`.
 
 ## 2. Invariants
 
@@ -91,7 +86,10 @@ agreement, and it cannot be slipped in as a refactor.
    `single_cookie`; invariants listed in `tests/session_model.rs`).
 5. **The session id is a bearer secret.** `SessionId`'s `Debug` output is
    redacted (`src/principal.rs`). `AuditRecord` never carries it
-   (ADR-0006; `src/audit.rs`). Session ids are 32 bytes from a CSPRNG,
+   (ADR-0006; `src/audit.rs`), and it never enters a Cedar request
+   (ADR-0007, "Principal mapping"; unit test
+   `case_10_the_session_id_never_enters_the_cedar_request` in
+   `src/check.rs`). Session ids are 32 bytes from a CSPRNG,
    base64url (`random_token` in `src/oidc.rs`; ADR-0005 says "a fresh
    256-bit random id"). Ids are never reused (`tests/session_model.rs`
    module doc).
@@ -171,23 +169,28 @@ here weakens what a refusal, a forged logout or a full table may change.
     committed." (`src/audit.rs`). `docs/design.md`, "The audit boundary:
     permitted is not completed": Allowed is janiform's claim; attempted and
     completed are the app's; no outcome reported means "unreported", not
-    failure.
+    failure. The same holds for `Decision::Allow`: it says the caller may
+    perform the operation, not that it was performed or committed (ADR-0007,
+    "Permitted is not completed"; `Checked` docs in `src/check.rs`).
 18. **The host chooses the audit contract.** It is either `DiagnosticOnly`
     (`tracing` only) or `Required { sink, on_fail }`. When a required write
     fails, the host's `OnAuditFailure` decides between `Proceed` and
     `Reject(status)`, and that decision holds (ADR-0006; `src/audit.rs`;
     `docs/design.md`, "The audit contract is the host's choice"). Janiform does not pick a fail-open or
-    fail-closed policy for the host.
-19. **The audit points are login, callback and logout.** The principal layer
-    is not one (ADR-0001; `AuditPoint` in `src/audit.rs`; test
-    `the_principal_layer_never_writes_audit_records`). ADR-0001 says that
-    policy `check` becomes an audit point when policy lands.
-20. **Write order per route** (ADR-0006):
+    fail-closed policy for the host. At a check, `OnAuditFailure` is not
+    consulted: the write's result comes back in `Checked.audit` (32;
+    ADR-0007; ADR-0006, "No timeout").
+19. **The audit points are login, callback, logout and check.** The
+    principal layer is not one (ADR-0001; `AuditPoint` in `src/audit.rs`;
+    test `the_principal_layer_never_writes_audit_records`). Each point
+    follows the failure contract of its own operation (ADR-0001).
+20. **Write order per audit point** (ADR-0006, and ADR-0007 for check):
     - Login: record the pending login, then write. On Reject the entry is
       removed through the `Reserved` drop guard.
     - Callback: verify the token, then write, then save the session. If the
       save fails, a second `Error`/`session_store` record follows.
     - Logout: revoke, then write.
+    - Check: evaluate, then write and await the sink, then return.
 
     Moving a write across its state change breaks what `Reject` can promise.
 21. **What `Reject` does to a response.** A rejected request never gains a
@@ -198,17 +201,92 @@ here weakens what a refusal, a forged logout or a full table may change.
     sink.** On a host Reject at login or callback, the event reports
     `outcome = "rejected"`, `reason = "audit_write"` (ADR-0006,
     Consequences; `CHANGELOG.md`).
-23. **Janiform puts no timeout on audit writes.** A sink that can stall
-    bounds its own writes (ADR-0006).
+23. **Janiform puts no timeout on audit writes**, at a check either. A sink
+    that can stall bounds its own writes (ADR-0006; ADR-0007, "Required
+    delivery is reported, not enforced").
 24. **Janiform installs no global `tracing` subscriber.** Audit events go to
     target `janiform::audit`, and the host's subscriber routes them
     (`docs/design.md`, "The audit boundary: permitted is not completed";
     `README.md`; `trace` in `src/oidc.rs`).
 
+### 2.5 Policy (ADR-0007)
+
+25. **Deny by default, and a forbid beats a permit.** The answer is `Allow`
+    only when a policy permits the request and none forbids it (`check` and
+    `Decision` docs in `src/check.rs`; tests `case_2_*` and `case_3_*` in
+    `tests/check_decide.rs`).
+26. **An evaluation error makes the decision `Deny`.** Cedar's own default,
+    skipping the erroring policy, would let a `permit` through an erroring
+    `forbid`, and was rejected (ADR-0007, "Deny on error" and Alternatives;
+    `evaluate` in `src/check.rs`; tests `case_6_*` in
+    `tests/check_decide.rs`). The check's audit event carries reason
+    `policy_error`. The erroring policies are logged at `warn` by their
+    positional ids (`policy0`, ...), not by Cedar's messages, which can
+    quote fact values (ADR-0007).
+27. **Errors are not decisions.** No store attached (`NotConfigured`), a
+    store failure (`PolicyStore`) and a request that does not fit the schema
+    (`InvalidRequest`) return `Err(CheckError)`, never `Allow` or `Deny`
+    (ADR-0007, "Errors are not decisions"; `CheckError` in `src/check.rs`;
+    tests `case_8_*` and `case_9c_*`). A host treats each as a refusal
+    (ADR-0007, Consequences). A missing store is an error, not a silent
+    deny-all (ADR-0007, Alternatives).
+28. **Only validated policies reach a check.** `Policies::parse(policy_src,
+    schema_src)` is the only constructor. It validates in strict mode, there
+    is no schema-less mode, and a `PolicyStore` hands out only `Policies`
+    (ADR-0007, "Schema required, validated at construction"; `src/policy.rs`;
+    `tests/policy_parse.rs`). The `Janiform` namespace and every namespace
+    under it are reserved for janiform, and `Policies::parse` refuses a host
+    schema that declares anything there (ADR-0007, "Principal mapping";
+    `schema` in `src/policy.rs`).
+29. **Every principal entity in a check is janiform's.** A principal is the
+    Cedar entity `Janiform::Principal` with attributes `issuer` and
+    `subject`, and its id is the issuer's byte length, `:`, the issuer, then
+    the subject, so the mapping is injective (ADR-0007, "Principal mapping";
+    `principal_ref` in `src/check.rs`). The caller's entity comes from the
+    verified issuer and subject, and a principal resource from what its uid
+    decodes to. A fact can name a principal (`Facts::entity_of`) but cannot
+    set its attributes: resource facts for a `Janiform::Principal`
+    resource, or a principal resource whose id is not a principal uid, fail
+    with `InvalidRequest` (ADR-0007, "Principal entities are janiform's";
+    `cedar_request` in `src/check.rs`; tests `case_9d_*` in
+    `tests/check_facts.rs`).
+30. **One snapshot per check; a change takes effect at the next check.**
+    `PolicyStore::current()` is read once per check, and the check decides
+    on that snapshot of policies and schema. `MemoryPolicyStore::replace`
+    affects the next check, never one already reading, and needs no new
+    login (ADR-0007, "One snapshot per check" and Consequences;
+    `with_policies` docs in `src/check.rs`; `docs/design.md`, "Policy";
+    tests `case_5_*` and `case_5b_*` in `tests/policy_store.rs`).
+31. **The probe gate.** `replace` refuses a candidate when a probe's request
+    does not fit its schema, a probe raises an evaluation error, or a
+    probe's required decision is not met, and the live set is then
+    unchanged. `with_probes` runs the same gate on the set the store already
+    holds. The gate reads Cedar's raw errors before the decision is
+    normalized, so a candidate that reaches `Deny` only by erroring does not
+    pass a probe that expects `Deny` (ADR-0007, "Probe gate"; `gate` in
+    `src/policy.rs`; tests `case_5d_*` to `case_5f_*` and
+    `probes_are_checked_against_the_initial_policies_too`).
+32. **A check is an audit point, and its delivery is reported, not
+    enforced.** Each check emits one `janiform::audit` event with
+    `point = "check"`, carrying the caller, the action and resource ids and
+    the decision, never a fact value or the session id. Under
+    `AuditMode::Required` it writes its record after evaluation and awaits
+    the sink, with no timeout, before it returns; the write's result is in
+    `Checked.audit`, `OnAuditFailure` is not consulted, and a failed write
+    does not change the decision and is logged at `warn`. Under
+    `DiagnosticOnly`, `Checked.audit` is `None`. A check that fails writes
+    one `Error` record with reason `not_configured`, `policy_store` or
+    `invalid_request`, and a failed write of that record is only logged
+    (ADR-0007, "A check is an audit point" to "A check that fails writes an
+    `Error` record"; `check` in `src/check.rs`; `tests/check_audit.rs`).
+    **Recommendation:** treat these reason tags, and `policy_error`, as
+    public API, as in 12.
+
 ## 3. Repo map
 
 ```
 src/lib.rs        Janiform handle: new(), with_clock(), layer(), routes(); BoxFut; re-exports
+                  (with_policies() and check() are on the handle, in check.rs)
 src/principal.rs  Principal, SubjectId, IssuerId, SessionId (redacted Debug)
 src/session.rs    SessionStore trait, SessionRecord (is_live_at, principal), StoreError,
                   MemorySessionStore (in-process; tests and examples)
@@ -222,12 +300,20 @@ src/audit.rs      AuditMode, AuditPoint, AuditOutcome, AuditRecord, AuditSink,
 src/oidc.rs       discovery, /login, /callback, /logout, pending-login table, Reserved
                   guard, audit write and trace, OidcError, LOGIN_COOKIE, LOGIN_TTL,
                   MAX_PENDING_LOGINS; unit tests that need crate internals
+src/check.rs      Action, Resource, EntityRef, FactValue, Facts (entity_of), Decision,
+                  Checked, CheckError; principal-to-Cedar mapping, evaluate (deny on
+                  error); Janiform::with_policies(), Janiform::check() and its audit
+                  event and record
+src/policy.rs     Policies (parse: strict validation, reserved Janiform namespace),
+                  PolicyError, PolicyStore trait, PolicyStoreError, MemoryPolicyStore
+                  (ArcSwap; replace, with_probes), Probe, ReplaceError, the probe gate
 tests/common/     shared harness: mod.rs (host App, Browser, counting Store),
                   dex.rs (pinned Dex process), fake_idp.rs (controlled provider for
-                  negatives), audit.rs (recording Sink, Gate, Decide), trace.rs
+                  negatives), audit.rs (recording Sink, Gate, Decide), trace.rs,
+                  policy.rs (a host Cedar schema, policies and callers for check tests)
 tests/*.rs        integration tests, one file per concern (names say which)
-docs/design.md    design direction: concerns, host/janiform split, audit boundary, planned policy
-docs/adr/         ADR-0001 to ADR-0006
+docs/design.md    design direction: concerns, host/janiform split, audit boundary, policy
+docs/adr/         ADR-0001 to ADR-0007
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI
@@ -237,9 +323,9 @@ CHANGELOG.md      public API changes, newest first, with a Breaks section
 
 ### 3.1 Public seams
 
-- **Host-supplied traits**: `SessionStore`, `AuditSink`, `OnAuditFailure`
-  and `Clock`. Janiform holds them as `Arc<dyn Trait>`, so they must stay
-  dyn-compatible. Async methods return `BoxFut<'_, T>`, not `async fn`
+- **Host-supplied traits**: `SessionStore`, `AuditSink`, `OnAuditFailure`,
+  `Clock` and `PolicyStore`. Janiform holds them as `Arc<dyn Trait>`, so
+  they must stay dyn-compatible. Async methods return `BoxFut<'_, T>`, not `async fn`
   (`src/lib.rs` doc on `BoxFut`). `tests/dyn_compat.rs` "failing to compile
   is the failure". Every host trait is `Send + Sync + 'static`.
 - **Builders.** `Janiform::new(cfg, sessions, audit)` returns
@@ -247,11 +333,15 @@ CHANGELOG.md      public API changes, newest first, with a Breaks section
   `with_*` methods with defaults: `Janiform::with_clock` (default
   `SystemClock`, ADR-0004), `ProviderConfig::with_secret` and
   `ProviderConfig::with_timeouts` (`src/config.rs`).
+  `Janiform::with_policies` has no default store: without it, `check`
+  returns `CheckError::NotConfigured` (`src/check.rs`; ADR-0007).
 - **`#[non_exhaustive]`** is on `AuditPoint`, `AuditOutcome`, `AuditRecord`,
-  `ProviderConfig` and every error enum (`StoreError`, `AuditError`,
-  `OidcError`, `ConfigError`). Those types are built through constructors
-  (`AuditRecord::new`, `ProviderConfig::new`). `Config`, `Principal`,
-  `SessionRecord`, `AuditMode` and `OnFail` are not non-exhaustive, so
+  `ProviderConfig`, `FactValue`, `Checked` and every error enum
+  (`StoreError`, `AuditError`, `OidcError`, `ConfigError`, `CheckError`,
+  `PolicyError`, `PolicyStoreError`, `ReplaceError`). Those structs are
+  built through constructors (`AuditRecord::new`, `ProviderConfig::new`),
+  or by janiform (`Checked`). `Config`, `Principal`, `SessionRecord`,
+  `AuditMode`, `OnFail` and `Decision` are not non-exhaustive, so
   adding a field or variant to them breaks hosts that build or match them
   with literals.
 - **`MemorySessionStore`** is for tests and examples. Its sessions do not
@@ -316,7 +406,7 @@ cargo deny check                                      # advisories, bans, licens
 - A decision that fixes behaviour, chooses between alternatives, or accepts
   a limit is recorded as an ADR in `docs/adr/`. Number them in sequence.
   Each has sections Status, Context, Decision, Alternatives considered and
-  Consequences (the shape of ADR-0001 to ADR-0006). When code changes what
+  Consequences (the shape of ADR-0001 to ADR-0007). When code changes what
   an ADR says, amend the ADR in the same PR, as PR 3 did with ADR-0004,
   ADR-0006 and `README.md` (commit `783d1cb`).
 
@@ -325,7 +415,8 @@ cargo deny check                                      # advisories, bans, licens
 - **Invariant-led.** A model-based test drives the real component through
   its public API and an in-process router, with random operation sequences,
   and compares every step against a small model (`tests/session_model.rs`,
-  `tests/oidc_model.rs`).
+  `tests/oidc_model.rs`). `tests/check_model.rs` compares generated
+  callers, facts and policy sets with a hand model of Cedar's rules.
 - **The oracle never calls the code under test.** Expected values are
   computed independently. For example, `expected_principal` in
   `tests/session_model.rs` is "written out field by field so that it does
@@ -413,12 +504,13 @@ cargo deny check                                      # advisories, bans, licens
   sentence stating the behaviour ("fix: a forged logout changes nothing").
   The body says why. Docs and ADR updates are separate commits within the
   same PR.
-- **PRs** (Recommendation, from the merged PRs #1, #2, #4 and #6): one
-  increment of the plan per PR (PR 1, 2a, 2b, 3), each a series of commits
-  merged with a merge commit. Fixes made after review are added as new
+- **PRs** (Recommendation, from the merged PRs #1, #2, #4, #6, #10 and
+  #11): one increment of the plan per PR (PR 1, 2a, 2b, 3, 4a, 4b), each a
+  series of commits merged with a merge commit. Fixes made after review are
+  added as new
   commits (the `fix:` commits in PR 2b and PR 3), not squashed away. The
   existing branches are named `<owner>/prN-topic`. When an increment is large,
-  split it, as PR 2 was split into 2a and 2b.
+  split it, as PR 2 was split into 2a and 2b, and PR 4 into 4a and 4b.
 
 ### 5.5 Dependencies (`deny.toml`, `Cargo.toml`)
 
@@ -437,8 +529,8 @@ cargo deny check                                      # advisories, bans, licens
   ignore just to turn CI green.
 - Dependencies use `default-features = false` with explicit features where
   the crate allows it (`Cargo.toml`: axum, tower, openidconnect, reqwest,
-  chrono, proptest). **Recommendation:** follow that, and justify each new
-  dependency in the commit body.
+  chrono, cedar-policy, proptest). **Recommendation:** follow that, and
+  justify each new dependency in the commit body.
 
 ## 6. Security-sensitive areas
 
@@ -463,7 +555,14 @@ review. An agent should not decide that question alone.
 - Anything that produces or holds a secret: session ids, PKCE verifiers,
   nonces, the client secret.
 - `deny.toml` advisory ignores, and CI action pins.
-- Policy evaluation, once PR 4 lands (see §1).
+- Policy evaluation (§2.5; ADR-0007): deny on evaluation error and the
+  raw-error read in the probe gate (`evaluate` in `src/check.rs`, `gate` in
+  `src/policy.rs`); strict validation in `Policies::parse` and the reserved
+  `Janiform` namespace (`src/policy.rs`); the principal mapping and the
+  refusal of facts for a principal entity (`principal_ref`,
+  `cedar_request` in `src/check.rs`); the one-snapshot read and `replace`
+  (`src/policy.rs`); and the audit write at a check, after evaluation and
+  before return (`check` in `src/check.rs`).
 
 ## 7. Never do
 
@@ -478,16 +577,27 @@ Each item cites the file that rules it out.
   from a verified ID token (`src/layer.rs`, `src/oidc.rs`). Host facts such
   as tenant and ownership are inputs to a decision, not identity
   (`docs/design.md`, "What the host supplies and what janiform owns" and
-  "Identity"; `src/principal.rs`).
-  **Recommendation** for policy work: no host-supplied fact may override
-  the principal's subject or issuer in a check.
+  "Identity"; `src/principal.rs`). In a check, a fact can name a principal
+  but never set its issuer or subject: janiform builds every
+  `Janiform::Principal` entity, and facts given for one fail with
+  `InvalidRequest` (ADR-0007, "Principal entities are janiform's"; `Facts`
+  docs in `src/check.rs`). Facts are the host's own records, never
+  unverified request fields (ADR-0007, "Facts are the host's trusted
+  state").
 - **Never fail open on an error.** A store error yields no principal
   (ADR-0001). A revoke error yields 500, never a "signed out" response
   (ADR-0005). A PKCE-incapable provider stops `routes()` (ADR-0002). An
-  unverifiable token is refused (ADR-0005).
-  **Recommendation** for policy: an evaluation error must never come back
-  as Allow. The planned `check` returns a `Result`, so an evaluation error
-  is distinct from a decision (`docs/design.md`, "Policy (planned)").
+  unverifiable token is refused (ADR-0005). A policy that raises an error
+  at evaluation makes the decision `Deny`, never `Allow`, and is never
+  skipped (ADR-0007, "Deny on error"). A check that cannot be completed
+  returns `Err(CheckError)`, never a decision: `check` returns
+  `Result<Checked, CheckError>` (ADR-0007, "Errors are not decisions";
+  `src/check.rs`; `docs/design.md`, "Policy").
+- **Never add a way for an unvalidated policy set to reach a check**: no
+  constructor of `Policies` besides `Policies::parse`, no schema-less mode,
+  no store that accepts policy text (ADR-0007, Decision and Alternatives).
+  Never weaken `Policies::parse`'s refusal of a host schema that declares
+  anything in the `Janiform` namespace (ADR-0007, "Principal mapping").
 - **Never add a `plain` PKCE option**, a configurable PKCE method, or a
   fallback that skips PKCE (ADR-0002). Never accept HMAC ID tokens
   (ADR-0005).
@@ -501,7 +611,12 @@ Each item cites the file that rules it out.
   credentials. gitleaks runs in the pre-commit hook.
 - **Never put OIDC claim or token types, or pali types, in the public API**
   (`docs/design.md`, "Identity" and "What janiform is": "no host
-  application's types appear in its public API").
+  application's types appear in its public API"). Cedar types stay inside
+  janiform too (ADR-0007, "Cedar").
+- **Never put a fact value in a check's audit event or record** (ADR-0007,
+  "A check is an audit point" and "The record"). At an evaluation error,
+  janiform logs the erroring policies' ids, not Cedar's messages, which can
+  quote fact values (ADR-0007, "Deny on error"); keep it that way.
 - **Never add an audit write timeout inside janiform** (ADR-0006). Never
   write the logout record before revoking, or the callback record after
   saving (ADR-0006, Alternatives).
