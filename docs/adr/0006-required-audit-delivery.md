@@ -36,7 +36,11 @@ decides what a failed or slow write can do:
 - **Callback:** verify the ID token, then write, then save the session. On
   `Reject`, no session is saved and no session cookie is set. If the save
   fails, a second record (`Error`, `session_store`) is written, so a log
-  that holds the ok record also shows that the login did not complete.
+  that holds the ok record also shows that the login did not complete. It
+  is written after every save failure: when the first write was
+  acknowledged, and also when it failed and the host chose `Proceed`. In
+  that second case `OnAuditFailure` is asked twice for one callback, and
+  its answer to the second write decides the response.
 - **Logout:** revoke the session, then await the write, then answer. The
   session is invalid while the write runs, whatever the sink does.
 - **What `Reject` changes.** The host's status replaces janiform's, both on
