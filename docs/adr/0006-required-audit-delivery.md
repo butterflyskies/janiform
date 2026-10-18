@@ -7,8 +7,10 @@ Accepted
 `AuditMode::Required` lets a host demand that every audit point be written
 to its own `AuditSink` and acknowledged, and lets it decide through
 `OnAuditFailure` what happens to a request whose write fails: `Proceed`, or
-`Reject(status)`. The audit points are the login, callback and logout routes
-(ADR-0001); the principal layer is not one.
+`Reject(status)`. This ADR covers the audit points at the login, callback
+and logout routes (ADR-0001); the principal layer is not an audit point. A
+policy check is one as well, and ADR-0007 records how its write is
+reported, without `OnAuditFailure`.
 
 Each route changes state: login adds a pending login, the callback creates a
 session, logout revokes one. Where the write sits relative to that change
@@ -57,7 +59,8 @@ decides what a failed or slow write can do:
   janiform would have sent it.
 - **No timeout.** Janiform puts no timeout on a write. A hanging write holds
   the request open. A sink that can stall bounds its own writes and returns
-  an error, which then goes to `OnAuditFailure`.
+  an error, which then goes to `OnAuditFailure` at the routes, and into
+  `Checked.audit` at a check (ADR-0007).
 
 ## Alternatives considered
 - **Write after the session is saved at the callback.** `Reject` could then

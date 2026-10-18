@@ -64,7 +64,12 @@ impl Sink {
 
     /// Fails every write.
     pub fn failing() -> Arc<Self> {
-        Self::failing_at(&[AuditPoint::Login, AuditPoint::Callback, AuditPoint::Logout])
+        Self::failing_at(&[
+            AuditPoint::Login,
+            AuditPoint::Callback,
+            AuditPoint::Logout,
+            AuditPoint::Check,
+        ])
     }
 
     /// Holds writes at `point` until the gate is released, then fails them;

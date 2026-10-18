@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use http::StatusCode;
 
+use crate::check::{Action, Decision, Resource};
 use crate::principal::{IssuerId, SubjectId};
 use crate::BoxFut;
 
@@ -14,10 +15,11 @@ use crate::BoxFut;
 pub enum AuditMode {
     /// Structured `tracing` events only; no acknowledged delivery.
     DiagnosticOnly,
-    /// Every login, callback and logout outcome is written to `sink`, in
-    /// addition to the `tracing` event; when a write fails, `on_fail`
-    /// decides whether the request proceeds. See [`AuditSink`] for when
-    /// each route writes.
+    /// Every login, callback, logout and check outcome is written to
+    /// `sink`, in addition to the `tracing` event. When a route's write
+    /// fails, `on_fail` decides whether the request proceeds; at a check,
+    /// the result is returned to the caller instead. See [`AuditSink`] for
+    /// when each audit point writes.
     Required {
         /// Where audit records are delivered.
         sink: Arc<dyn AuditSink>,
@@ -45,13 +47,16 @@ pub enum AuditPoint {
     Callback,
     /// The logout route.
     Logout,
+    /// A policy check ([`crate::Janiform::check`]).
+    Check,
 }
 
 /// How the request at an audit point ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AuditOutcome {
-    /// The step succeeded.
+    /// The step succeeded. For a check, the policies were evaluated and
+    /// the record carries the decision.
     Ok,
     /// Janiform refused the request.
     Rejected,
@@ -60,7 +65,8 @@ pub enum AuditOutcome {
 }
 
 /// One audit record handed to an [`AuditSink`]. It never carries the
-/// session id, which is a bearer secret.
+/// session id, which is a bearer secret, and never a fact value: a check's
+/// record names the action, the resource and the decision only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AuditRecord {
@@ -68,8 +74,10 @@ pub struct AuditRecord {
     pub point: AuditPoint,
     /// How the request ended there.
     pub outcome: AuditOutcome,
-    /// For a rejection or an error, a stable machine-readable tag naming
-    /// why, the same one the `tracing` event carries.
+    /// For a rejection or an error, or a check whose Deny was forced by a
+    /// policy that raised an error (`policy_error`), a stable
+    /// machine-readable tag naming why, the same one the `tracing` event
+    /// carries.
     pub reason: Option<&'static str>,
     /// The caller's subject, when the request is tied to one.
     pub subject: Option<SubjectId>,
@@ -78,11 +86,17 @@ pub struct AuditRecord {
     /// When the record was produced, read from the clock janiform was
     /// given ([`crate::Janiform::with_clock`]).
     pub at: SystemTime,
+    /// For a check that was decided, the decision.
+    pub decision: Option<Decision>,
+    /// For a check, the action asked for.
+    pub action: Option<Action>,
+    /// For a check, the resource it was asked for (type and id).
+    pub resource: Option<Resource>,
 }
 
 impl AuditRecord {
-    /// A record for `outcome` at `point`, produced at `at`, with no reason
-    /// and no caller.
+    /// A record for `outcome` at `point`, produced at `at`, with no reason,
+    /// no caller and no check details.
     pub fn new(point: AuditPoint, outcome: AuditOutcome, at: SystemTime) -> Self {
         Self {
             point,
@@ -91,6 +105,9 @@ impl AuditRecord {
             subject: None,
             issuer: None,
             at,
+            decision: None,
+            action: None,
+            resource: None,
         }
     }
 }
@@ -118,6 +135,9 @@ pub enum AuditError {
 ///   fails, a second record (`Error`, reason `session_store`) follows.
 /// - `/logout` revokes the session first and writes afterwards, so the
 ///   session is already invalid while the write runs.
+/// - [`crate::Janiform::check`] writes after the policies are evaluated
+///   and returns the sink's answer in [`crate::Checked::audit`], next to
+///   the decision.
 ///
 /// A write that never completes holds the request open: janiform puts no
 /// timeout on it. A sink that can stall should bound its own writes and
@@ -130,7 +150,8 @@ pub trait AuditSink: Send + Sync + 'static {
 
 /// Host-supplied decision for a failed required audit write at login,
 /// callback or logout. The principal layer only reads an existing session and is
-/// not an audit point.
+/// not an audit point. A check does not consult it: the failed write is
+/// returned to the caller with the decision.
 ///
 /// On [`OnFail::Reject`] the host's status replaces the one janiform would
 /// have answered with, whether the request was succeeding or already

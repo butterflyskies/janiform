@@ -1,14 +1,19 @@
 //! The `janiform::audit` events a check emits: one per check, with the
-//! decision and ids only.
+//! decision and ids only, never a fact value or the session id.
 //!
 //! Every test here installs a subscriber, so `tracing`'s per-callsite
 //! interest is never cached as "off" by a test that runs without one.
 
 mod common;
 
-use common::policy::{caller, janiform_with, note, read, ISSUER};
-use common::trace::{install, Collect};
-use janiform::{Decision, Facts, Principal};
+use std::sync::Arc;
+
+use common::audit::{required, Decide, Sink};
+use common::policy::{
+    caller, folder, janiform_audited, janiform_with, note, policies, read, ISSUER,
+};
+use common::trace::{install, install_all, Collect, CollectAll};
+use janiform::{AuditPoint, Decision, Facts, MemoryPolicyStore, OnFail, PolicyStore, Principal};
 
 use Decision::{Allow, Deny};
 
@@ -79,4 +84,84 @@ async fn case_11_a_deny_forced_by_a_policy_error_says_so() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["decision"], "deny");
     assert_eq!(events[0]["reason"], "policy_error");
+}
+
+/// Neither the session id nor a fact value reaches a check's record or any
+/// `tracing` event, of any target, on a decided check or a failed one.
+#[tokio::test]
+async fn case_10_the_session_id_and_fact_values_are_in_no_record_and_no_event() {
+    const MARKER: &str = "tenant-fact-c41d";
+    let collect = CollectAll::default();
+    let _guard = install_all(&collect);
+    let sink = Sink::acking();
+    let on_fail = Decide::new(OnFail::Proceed);
+    let alice = caller("alice");
+    let session = alice.session.as_str().to_string();
+    let facts = Facts::new().context("tenant", MARKER);
+    let store: Arc<dyn PolicyStore> = Arc::new(MemoryPolicyStore::new(policies(
+        r#"permit(principal, action, resource)
+        when {
+            principal.subject == "alice"
+                && context has tenant
+                && context.tenant == "tenant-fact-c41d"
+        };"#,
+    )));
+    let decided = janiform_audited(Some(store), required(&sink, &on_fail));
+    let c = decided
+        .check(&alice, &read(), &folder("f1"), &facts)
+        .await
+        .unwrap();
+    // The policy read the fact, so it reached the evaluation.
+    assert_eq!(c.decision, Allow);
+    let failed = janiform_audited(None, required(&sink, &on_fail));
+    let _ = failed.check(&alice, &read(), &folder("f1"), &facts).await;
+
+    let records = sink.records();
+    assert_eq!(records.len(), 2);
+    for rec in &records {
+        let seen = format!("{rec:?}");
+        assert!(seen.contains("alice"), "{seen}");
+        assert!(!seen.contains(&session), "{seen}");
+        assert!(!seen.contains(MARKER), "{seen}");
+    }
+    let events = collect.0.lock().unwrap().clone();
+    let audit = events
+        .iter()
+        .filter(|e| e["target"] == "janiform::audit")
+        .collect::<Vec<_>>();
+    assert_eq!(audit.len(), 2, "{events:?}");
+    for e in &audit {
+        assert_eq!(e["point"], "check");
+    }
+    for e in &events {
+        for (field, value) in e {
+            assert!(!value.contains(&session), "{field} = {value}");
+            assert!(!value.contains(MARKER), "{field} = {value}");
+        }
+    }
+}
+
+/// A decided check whose record the sink refuses logs the failed write at
+/// `warn`, as a check that ends in an error does, so a host that reads only
+/// the decision still finds the lost record in its logs.
+#[tokio::test]
+async fn a_failed_record_write_on_a_decided_check_is_logged() {
+    let collect = CollectAll::default();
+    let _guard = install_all(&collect);
+    let sink = Sink::failing_at(&[AuditPoint::Check]);
+    let on_fail = Decide::new(OnFail::Proceed);
+    let store: Arc<dyn PolicyStore> = Arc::new(MemoryPolicyStore::new(policies(
+        r#"permit(principal, action, resource) when { principal.subject == "alice" };"#,
+    )));
+    let jf = janiform_audited(Some(store), required(&sink, &on_fail));
+    let c = jf
+        .check(&caller("alice"), &read(), &folder("f1"), &Facts::new())
+        .await
+        .unwrap();
+    assert_eq!(c.decision, Allow);
+    assert!(matches!(c.audit, Some(Err(_))), "{:?}", c.audit);
+    let warned = collect.with_message("audit write failed");
+    assert_eq!(warned.len(), 1, "{:?}", collect.0.lock().unwrap());
+    assert_eq!(warned[0]["point"], "Check");
+    assert!(on_fail.asked().is_empty());
 }

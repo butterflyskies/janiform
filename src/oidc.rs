@@ -279,6 +279,9 @@ impl Oidc {
             subject: who.map(|p| p.subject.clone()),
             issuer: who.map(|p| p.issuer.clone()),
             at: self.clock.now(),
+            decision: None,
+            action: None,
+            resource: None,
         };
         match sink.write(rec).await {
             Ok(()) => OnFail::Proceed,
@@ -370,6 +373,7 @@ fn trace(point: AuditPoint, outcome: Outcome, who: Option<&Principal>) {
         AuditPoint::Login => "login",
         AuditPoint::Callback => "callback",
         AuditPoint::Logout => "logout",
+        AuditPoint::Check => "check",
     };
     let subject = who.map(|p| p.subject.as_str());
     let issuer = who.map(|p| p.issuer.as_str());

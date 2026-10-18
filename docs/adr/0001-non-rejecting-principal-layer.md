@@ -35,10 +35,12 @@ session that already exists makes no decision and changes no state.
   takes `Principal` as an extractor, and the extractor answers 401 when none
   is attached. A host may also enforce access itself, for example with a
   route-scoped guard.
-- The layer is not an audit point. `AuditPoint` has `Login`, `Callback` and
-  `Logout`. Policy `check` becomes an audit point when policy lands. Each
-  audit point follows the failure contract of its own operation: the host's
-  `OnAuditFailure` decides whether a failed write rejects that operation.
+- The layer is not an audit point. `AuditPoint` has `Login`, `Callback`,
+  `Logout` and `Check`. Each audit point follows the failure contract of its
+  own operation: at login, callback and logout the host's `OnAuditFailure`
+  decides whether a failed write rejects that operation; a policy check
+  returns the write's result to its caller with the decision instead
+  (ADR-0007).
 - The layer owns the `Principal` extension. It removes any `Principal`
   already on the request before it resolves, so a value some earlier layer
   attached can never reach a handler unless this lookup authenticated it.
