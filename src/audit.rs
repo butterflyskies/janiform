@@ -15,10 +15,11 @@ use crate::BoxFut;
 pub enum AuditMode {
     /// Structured `tracing` events only; no acknowledged delivery.
     DiagnosticOnly,
-    /// Every login, callback and logout outcome is written to `sink`, in
-    /// addition to the `tracing` event; when a write fails, `on_fail`
-    /// decides whether the request proceeds. See [`AuditSink`] for when
-    /// each route writes.
+    /// Every login, callback, logout and check outcome is written to
+    /// `sink`, in addition to the `tracing` event. When a route's write
+    /// fails, `on_fail` decides whether the request proceeds; at a check,
+    /// the result is returned to the caller instead. See [`AuditSink`] for
+    /// when each audit point writes.
     Required {
         /// Where audit records are delivered.
         sink: Arc<dyn AuditSink>,
@@ -134,6 +135,9 @@ pub enum AuditError {
 ///   fails, a second record (`Error`, reason `session_store`) follows.
 /// - `/logout` revokes the session first and writes afterwards, so the
 ///   session is already invalid while the write runs.
+/// - [`crate::Janiform::check`] writes after the policies are evaluated
+///   and returns the sink's answer in [`crate::Checked::audit`], next to
+///   the decision.
 ///
 /// A write that never completes holds the request open: janiform puts no
 /// timeout on it. A sink that can stall should bound its own writes and
@@ -146,7 +150,8 @@ pub trait AuditSink: Send + Sync + 'static {
 
 /// Host-supplied decision for a failed required audit write at login,
 /// callback or logout. The principal layer only reads an existing session and is
-/// not an audit point.
+/// not an audit point. A check does not consult it: the failed write is
+/// returned to the caller with the decision.
 ///
 /// On [`OnFail::Reject`] the host's status replaces the one janiform would
 /// have answered with, whether the request was succeeding or already

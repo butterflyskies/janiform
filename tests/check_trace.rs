@@ -1,14 +1,19 @@
 //! The `janiform::audit` events a check emits: one per check, with the
-//! decision and ids only.
+//! decision and ids only, never a fact value or the session id.
 //!
 //! Every test here installs a subscriber, so `tracing`'s per-callsite
 //! interest is never cached as "off" by a test that runs without one.
 
 mod common;
 
-use common::policy::{caller, janiform_with, note, read, ISSUER};
+use std::sync::Arc;
+
+use common::audit::{required, Decide, Sink};
+use common::policy::{
+    caller, folder, janiform_audited, janiform_with, note, policies, read, ISSUER,
+};
 use common::trace::{install, Collect};
-use janiform::{Decision, Facts, Principal};
+use janiform::{Decision, Facts, MemoryPolicyStore, OnFail, PolicyStore, Principal};
 
 use Decision::{Allow, Deny};
 
@@ -79,4 +84,38 @@ async fn case_11_a_deny_forced_by_a_policy_error_says_so() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["decision"], "deny");
     assert_eq!(events[0]["reason"], "policy_error");
+}
+
+#[tokio::test]
+async fn case_10_the_session_id_is_in_no_record_and_no_event() {
+    let collect = Collect::default();
+    let _guard = install(&collect);
+    let sink = Sink::acking();
+    let on_fail = Decide::new(OnFail::Proceed);
+    let alice = caller("alice");
+    let session = alice.session.as_str().to_string();
+    let store: Arc<dyn PolicyStore> = Arc::new(MemoryPolicyStore::new(policies(
+        r#"permit(principal, action, resource) when { principal.subject == "alice" };"#,
+    )));
+    for store in [Some(store), None] {
+        let jf = janiform_audited(store, required(&sink, &on_fail));
+        let _ = jf
+            .check(&alice, &read(), &folder("f1"), &Facts::new())
+            .await;
+    }
+    let records = sink.records();
+    assert_eq!(records.len(), 2);
+    for rec in &records {
+        let seen = format!("{rec:?}");
+        assert!(seen.contains("alice"), "{seen}");
+        assert!(!seen.contains(&session), "{seen}");
+    }
+    let events = collect.0.lock().unwrap().clone();
+    assert_eq!(events.len(), 2);
+    for e in &events {
+        assert_eq!(e["point"], "check");
+        for (field, value) in e {
+            assert!(!value.contains(&session), "{field} = {value}");
+        }
+    }
 }

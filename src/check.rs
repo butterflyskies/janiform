@@ -3,13 +3,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use cedar_policy::{
     AuthorizationError, Authorizer, Context, Entities, Entity, EntityId, EntityTypeName, EntityUid,
     Request, RestrictedExpression,
 };
 
-use crate::audit::AuditError;
+use crate::audit::{AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord};
 use crate::policy::{Policies, PolicyStore, PolicyStoreError};
 use crate::principal::Principal;
 use crate::Janiform;
@@ -245,9 +246,10 @@ pub enum Decision {
 pub struct Checked {
     /// The policies' answer.
     pub decision: Decision,
-    /// Whether an audit sink acknowledged the check's audit record. A check
-    /// writes no audit record in this release, so it is `None` in both
-    /// audit modes (ADR-0007).
+    /// With [`crate::AuditMode::Required`], whether the sink acknowledged
+    /// the check's audit record; `None` with
+    /// [`crate::AuditMode::DiagnosticOnly`]. A failed write does not change
+    /// `decision`: the host decides what to do with it.
     pub audit: Option<Result<(), AuditError>>,
 }
 
@@ -457,6 +459,13 @@ impl Janiform {
     /// Every check is an audit point: it emits one `janiform::audit`
     /// `tracing` event (`point = "check"`) naming the caller, the action,
     /// the resource and the decision, never a fact value or the session id.
+    /// With [`AuditMode::Required`] it also writes one [`AuditRecord`] with
+    /// the same fields and waits for the sink, with no timeout, before it
+    /// returns. Whether the sink acknowledged is in [`Checked::audit`];
+    /// [`crate::OnAuditFailure`] is not consulted, and the host decides
+    /// what an unacknowledged Allow means for its operation. A check that
+    /// ends in an error writes an `Error` record too; a failed write of that
+    /// record is logged, since the caller already gets the error.
     ///
     /// [`Decision::Allow`] says the operation is permitted, not that it was
     /// performed or committed.
@@ -482,42 +491,71 @@ impl Janiform {
             action,
             resource,
         };
+        match self.decide(principal, action, resource, facts).await {
+            Ok((decision, reason)) => {
+                event.decided(decision, reason);
+                let mut rec = event.record(AuditOutcome::Ok, reason, self.clock.now());
+                rec.decision = Some(decision);
+                let audit = self.write(rec).await;
+                Ok(Checked { decision, audit })
+            }
+            Err((err, reason)) => {
+                event.error(reason);
+                let rec = event.record(AuditOutcome::Error, Some(reason), self.clock.now());
+                // The caller already gets the error; a failed write of its
+                // record is only logged.
+                if let Some(Err(e)) = self.write(rec).await {
+                    tracing::warn!(error = %e, point = ?AuditPoint::Check, "audit write failed");
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Reads one policy snapshot and evaluates the request against it: the
+    /// decision and, for a Deny forced by an evaluation error, the reason;
+    /// or the error and its audit reason.
+    async fn decide(
+        &self,
+        principal: &Principal,
+        action: &Action,
+        resource: &Resource,
+        facts: &Facts,
+    ) -> Result<(Decision, Option<&'static str>), (CheckError, &'static str)> {
         let Some(store) = &self.policies else {
-            event.error("not_configured");
-            return Err(CheckError::NotConfigured);
+            return Err((CheckError::NotConfigured, "not_configured"));
         };
         // One snapshot (policies and schema together) for the whole check.
         let policies = match store.current().await {
             Ok(p) => p,
             Err(err) => {
                 tracing::warn!(error = %err, "policy store failed; no decision");
-                event.error("policy_store");
-                return Err(CheckError::PolicyStore(err));
+                return Err((CheckError::PolicyStore(err), "policy_store"));
             }
         };
-        let eval = match evaluate(&policies, principal, action, resource, facts) {
-            Ok(eval) => eval,
-            Err(msg) => {
-                event.error("invalid_request");
-                return Err(CheckError::InvalidRequest(msg));
-            }
+        let eval = evaluate(&policies, principal, action, resource, facts)
+            .map_err(|msg| (CheckError::InvalidRequest(msg), "invalid_request"))?;
+        if eval.errors.is_empty() {
+            return Ok((eval.decision, None));
+        }
+        // Positional Cedar ids (`policy0`, ...), the same ones
+        // `PolicyError::Invalid` names.
+        tracing::warn!(
+            policies = ?eval.erroring,
+            "policy evaluation raised an error; the decision is deny"
+        );
+        Ok((eval.decision, Some("policy_error")))
+    }
+
+    /// With required audit, writes `rec` to the sink and returns whether it
+    /// was acknowledged; `None` with diagnostic-only audit. The host's
+    /// [`crate::OnAuditFailure`] is not consulted: the caller of `check`
+    /// gets the result.
+    async fn write(&self, rec: AuditRecord) -> Option<Result<(), AuditError>> {
+        let AuditMode::Required { sink, .. } = &self.audit else {
+            return None;
         };
-        let reason = if eval.errors.is_empty() {
-            None
-        } else {
-            // Positional Cedar ids (`policy0`, ...), the same ones
-            // `PolicyError::Invalid` names.
-            tracing::warn!(
-                policies = ?eval.erroring,
-                "policy evaluation raised an error; the decision is deny"
-            );
-            Some("policy_error")
-        };
-        event.decided(eval.decision, reason);
-        Ok(Checked {
-            decision: eval.decision,
-            audit: None,
-        })
+        Some(sink.write(rec).await)
     }
 }
 
@@ -577,6 +615,23 @@ impl Event<'_> {
             resource_type,
             resource_id,
         );
+    }
+
+    /// The audit record for this check: the caller, the action and the
+    /// resource, ids only.
+    fn record(
+        &self,
+        outcome: AuditOutcome,
+        reason: Option<&'static str>,
+        at: SystemTime,
+    ) -> AuditRecord {
+        let mut rec = AuditRecord::new(AuditPoint::Check, outcome, at);
+        rec.reason = reason;
+        rec.subject = Some(self.principal.subject.clone());
+        rec.issuer = Some(self.principal.issuer.clone());
+        rec.action = Some(self.action.clone());
+        rec.resource = Some(self.resource.clone());
+        rec
     }
 
     fn ids(&self) -> (&str, &str, &str, &str, &str) {
