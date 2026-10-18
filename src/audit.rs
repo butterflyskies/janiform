@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use http::StatusCode;
 
+use crate::check::{Action, Decision, Resource};
 use crate::principal::{IssuerId, SubjectId};
 use crate::BoxFut;
 
@@ -45,13 +46,16 @@ pub enum AuditPoint {
     Callback,
     /// The logout route.
     Logout,
+    /// A policy check ([`crate::Janiform::check`]).
+    Check,
 }
 
 /// How the request at an audit point ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AuditOutcome {
-    /// The step succeeded.
+    /// The step succeeded. For a check, the policies were evaluated and
+    /// the record carries the decision.
     Ok,
     /// Janiform refused the request.
     Rejected,
@@ -60,7 +64,8 @@ pub enum AuditOutcome {
 }
 
 /// One audit record handed to an [`AuditSink`]. It never carries the
-/// session id, which is a bearer secret.
+/// session id, which is a bearer secret, and never a fact value: a check's
+/// record names the action, the resource and the decision only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AuditRecord {
@@ -68,8 +73,10 @@ pub struct AuditRecord {
     pub point: AuditPoint,
     /// How the request ended there.
     pub outcome: AuditOutcome,
-    /// For a rejection or an error, a stable machine-readable tag naming
-    /// why, the same one the `tracing` event carries.
+    /// For a rejection or an error, or a check whose Deny was forced by a
+    /// policy that raised an error (`policy_error`), a stable
+    /// machine-readable tag naming why, the same one the `tracing` event
+    /// carries.
     pub reason: Option<&'static str>,
     /// The caller's subject, when the request is tied to one.
     pub subject: Option<SubjectId>,
@@ -78,11 +85,17 @@ pub struct AuditRecord {
     /// When the record was produced, read from the clock janiform was
     /// given ([`crate::Janiform::with_clock`]).
     pub at: SystemTime,
+    /// For a check that was decided, the decision.
+    pub decision: Option<Decision>,
+    /// For a check, the action asked for.
+    pub action: Option<Action>,
+    /// For a check, the resource it was asked for (type and id).
+    pub resource: Option<Resource>,
 }
 
 impl AuditRecord {
-    /// A record for `outcome` at `point`, produced at `at`, with no reason
-    /// and no caller.
+    /// A record for `outcome` at `point`, produced at `at`, with no reason,
+    /// no caller and no check details.
     pub fn new(point: AuditPoint, outcome: AuditOutcome, at: SystemTime) -> Self {
         Self {
             point,
@@ -91,6 +104,9 @@ impl AuditRecord {
             subject: None,
             issuer: None,
             at,
+            decision: None,
+            action: None,
+            resource: None,
         }
     }
 }
