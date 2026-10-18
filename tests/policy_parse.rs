@@ -197,3 +197,14 @@ fn the_principal_type_carries_issuer_and_subject() {
     );
     assert!(p.is_ok(), "{p:?}");
 }
+
+/// An explicit empty principal list is not a group: Cedar refuses it as
+/// it parses the schema, before the reachability check runs.
+#[test]
+fn an_explicit_empty_principal_list_is_refused() {
+    let msg = schema_refusal(
+        "entity Doc; action noop appliesTo { principal: [], resource: [Doc] }; \
+         action read appliesTo { principal: [Janiform::Principal], resource: [Doc] };",
+    );
+    assert!(msg.contains("noop"), "{msg}");
+}

@@ -57,8 +57,9 @@ Several questions follow:
   check's principal is one. The entity's id is the issuer's length in
   bytes, `:`, the issuer, then the subject. The length prefix makes the
   mapping injective whatever the issuer and subject contain. The session
-  id is not part of it and never enters a Cedar request or an audit event. `Facts::entity_of(&principal)`
-  gives the same reference, so the host never encodes it by hand.
+  id is not part of it and never enters a Cedar request or an audit
+  event. `Facts::entity_of(&principal)` gives the same reference, so the
+  host never encodes it by hand.
 - **Actions and resources.** `Action::new("read")` is the Cedar action
   `Action::"read"`, with no namespace: hosts declare their actions outside
   any namespace. A `Resource` is a Cedar entity type from the host's schema,
