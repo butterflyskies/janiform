@@ -20,7 +20,7 @@ Sources cited by short name:
 
 ## 1. What janiform is
 
-janiform (a working name) is an embedded Rust library that gives MCP apps
+janiform is an embedded Rust library that gives MCP apps
 identity, sessions, policy and audit. A host app mounts its routes and its
 tower layer, and its handlers receive a verified `Principal` instead of
 tokens or claims (`README.md`, `src/lib.rs`). It is a library inside the
@@ -38,7 +38,8 @@ The plan deck splits the work into four concerns (slide `four-concerns`):
 
 **Policy work in progress.** The maintainer has selected Cedar
 (`cedar-policy`) as the policy engine, and PR 4 (`check()` backed by Cedar)
-is in progress. That status comes from the maintainer, not from a file here:
+is in progress; ADR-0007 will record the selection. Until it merges, that
+status comes from the maintainer, not from a file here:
 the plan deck, slide `policy`, still calls Cedar "the candidate" and "Not a
 final selection", and `README.md` says "Policy checks are not here yet".
 Before you touch policy, read `main` and the open PRs for the current state.
@@ -505,9 +506,11 @@ Each item cites the file that rules it out.
 
 ## 8. Review and merge
 
-- Agents open PRs and respond to review. **Merging is the maintainer's
-  (Lina's) decision.** That is the maintainer's standing instruction, not
-  something written in a repo file. Never merge or push to `main`.
+- Agents open PRs and respond to review. **Merge authority is the
+  maintainer's (Lina's)**, and she may delegate it (the merge commits for
+  PRs 1 to 6 are Lain's). That is the maintainer's standing instruction, not
+  something written in a repo file. Never merge your own PR, and never push
+  to `main`.
   **Recommendation:** do not force-push someone else's branch, and do not
   resolve a review thread you were asked to address.
 - **Recommendation:** answer each review point with a commit or a reason. When a reviewer's
