@@ -315,8 +315,7 @@ async fn logout_revokes_before_its_write_and_a_reject_still_clears_the_cookie() 
 }
 
 #[tokio::test]
-async fn a_failed_logout_write_follows_the_host_decision() {
-    // Proceed: the ordinary logout.
+async fn a_failed_logout_write_that_may_proceed_logs_out() {
     let sink = Sink::failing_at(&[Logout]);
     let on_fail = Decide::new(OnFail::Proceed);
     let (idp, app) = setup(required(&sink, &on_fail)).await;
@@ -326,14 +325,25 @@ async fn a_failed_logout_write_follows_the_host_decision() {
     let resp = b.send(&app, Method::POST, "/auth/logout").await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert!(clears(&resp, SESSION_COOKIE));
+    assert_eq!(b.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
+}
 
-    // Reject on a forged logout: the host's status, and still nothing
-    // changes for the browser.
+/// A signed-in browser on an app whose logout writes fail and are rejected
+/// with 503.
+async fn signed_in_with_rejected_logout_writes() -> (FakeIdp, App, Browser, std::sync::Arc<Sink>) {
+    let sink = Sink::failing_at(&[Logout]);
     let on_fail = Decide::new(OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE));
     let (idp, app) = setup(required(&sink, &on_fail)).await;
     let mut b = Browser::default();
     let callback = to_callback(&idp, &app, &mut b).await;
-    b.get(&app, &callback).await;
+    assert_eq!(b.get(&app, &callback).await.status(), StatusCode::SEE_OTHER);
+    (idp, app, b, sink)
+}
+
+#[tokio::test]
+async fn a_rejected_write_on_a_foreign_origin_logout_changes_nothing() {
+    let (_idp, app, mut b, sink) = signed_in_with_rejected_logout_writes().await;
+    let session = b.cookies[SESSION_COOKIE].clone();
     let forged = b
         .send_with(
             &app,
@@ -345,12 +355,30 @@ async fn a_failed_logout_write_follows_the_host_decision() {
         .await;
     assert_eq!(forged.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(forged.headers().get(http::header::SET_COOKIE).is_none());
-    let cross_site = b
+    assert_eq!(b.cookies[SESSION_COOKIE], session);
+    assert_eq!(b.whoami(&app).await, Result::Ok(SUBJECT.to_string()));
+    assert_eq!(
+        sink.summary().last(),
+        Some(&(Logout, Rejected, Some("cross_origin")))
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_write_on_a_logout_without_the_session_cookie_changes_nothing() {
+    // A forged cross-site POST arrives without the SameSite=Lax cookie.
+    let (_idp, app, mut b, sink) = signed_in_with_rejected_logout_writes().await;
+    let session = b.cookies[SESSION_COOKIE].clone();
+    let forged = b
         .send_with(&app, Method::POST, "/auth/logout", &[], &[SESSION_COOKIE])
         .await;
-    assert_eq!(cross_site.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(cross_site.headers().get(http::header::SET_COOKIE).is_none());
+    assert_eq!(forged.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(forged.headers().get(http::header::SET_COOKIE).is_none());
+    assert_eq!(b.cookies[SESSION_COOKIE], session);
     assert_eq!(b.whoami(&app).await, Result::Ok(SUBJECT.to_string()));
+    assert_eq!(
+        sink.summary().last(),
+        Some(&(Logout, Rejected, Some("no_session")))
+    );
 }
 
 #[tokio::test]
