@@ -1,26 +1,146 @@
 # janiform
 
-janiform (working name) is an embedded Rust crate for identity, sessions,
-policy and audit in MCP apps: a host app mounts its layer, and its
-handlers receive a verified `Principal` instead of tokens or claims.
+janiform (working name) is a Rust library that gives an MCP application
+identity, sessions, policy and audit, embedded in the application's own
+process. The host mounts janiform's routes and layer, and from then on its
+handlers receive a verified `Principal` instead of tokens or claims, and ask
+janiform for allow-or-deny decisions about the operations they guard.
 
-Plan: [lacuna/docs `content/guides/janiform.html`](https://forgejo.svc.echoes/lacuna/docs/src/commit/c997bd3c/content/guides/janiform.html)
-(slides `plan-scope` through `plan-acceptance`).
+There is no janiform server to deploy. It is a library with clear
+boundaries: janiform owns the protocol work, the session lifecycle and the
+policy decision; the host owns its storage, its domain facts, the
+enforcement of each decision and its audit pipeline.
 
-Design decisions are recorded in [`docs/adr/`](docs/adr/).
+## What it does
 
-Status: types, session layer, extractor, host-supplied clock, OpenID
-Connect login/callback/logout (authorization code + PKCE S256) via
-`Janiform::routes()`, and Cedar policy checks via `Janiform::check`
-(ADR-0007). `Decision::Allow` says the operation is permitted, not that it
-was performed or committed. Audit events go to `tracing` (target
-`janiform::audit`); with `AuditMode::Required` each one is also written to
-the host's `AuditSink` (ADR-0006, ADR-0007).
+- **Sign-in.** OpenID Connect login, callback and logout routes, using the
+  authorization code flow with PKCE (S256 only), served as an axum
+  `Router` to mount.
+- **Sessions.** A tower layer attaches a typed `Principal` to any request
+  that carries a live session, and an extractor hands it to a handler, or
+  answers 401 when there is none. Sessions expire and can be revoked;
+  storage sits behind a `SessionStore` trait the host implements.
+- **Policy.** `Janiform::check` evaluates [Cedar](https://www.cedarpolicy.com/)
+  policies, validated against a schema, for a principal, an action, a
+  resource and the facts the host supplies. A policy that errors denies,
+  and a missing store or a request outside the schema returns an error,
+  never an allow. A policy change applies on the next check, with no new
+  login.
+- **Audit.** Every login, callback, logout and check emits a `tracing`
+  event. A host that needs durable records can require each one to be
+  written to its own `AuditSink`, and decide what a failed write means.
 
-The OIDC tests run against a real provider, a pinned Dex binary started as
-a local process:
+No OpenID Connect type appears in the application-facing API, and no host
+application's types appear in janiform's.
+
+## In outline
+
+A host builds one `Janiform` handle, mounts its routes and layer, and
+guards an operation with `check`:
+
+```rust
+use std::sync::Arc;
+use axum::{extract::{Path, State}, http::StatusCode, routing::post, Router};
+use janiform::{
+    Action, AuditMode, Config, Decision, Facts, Janiform, MemoryPolicyStore,
+    MemorySessionStore, Policies, Principal, ProviderConfig, Resource,
+};
+
+async fn edit(
+    State(jf): State<Arc<Janiform>>,
+    who: Principal, // 401 if the request has no live session
+    Path(note): Path<String>,
+) -> StatusCode {
+    // Facts come from the host's own data; here, who owns the note.
+    let facts = Facts::new().attr("owner", Facts::entity_of(&owner_of(&note)));
+    let resource = Resource::new("Notes::Note", note);
+    match jf.check(&who, &Action::new("edit"), &resource, &facts).await {
+        Ok(c) if c.decision == Decision::Allow => {
+            // The host performs the operation and records its outcome.
+            StatusCode::OK
+        }
+        Ok(_) => StatusCode::FORBIDDEN,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE, // an error is a refusal
+    }
+}
+
+async fn app(policy_src: &str, schema_src: &str) -> Router {
+    let provider = ProviderConfig::new(
+        "https://idp.example.com",
+        "my-client-id",
+        "https://app.example.com/auth/callback",
+    );
+    let config = Config { provider, session_ttl: std::time::Duration::from_secs(3600) };
+    let policies = Policies::parse(policy_src, schema_src).expect("valid policies");
+    let jf = Janiform::new(config, Arc::new(MemorySessionStore::default()), AuditMode::DiagnosticOnly)
+        .expect("valid config")
+        .with_policies(Arc::new(MemoryPolicyStore::new(policies)));
+    let routes = jf.routes().await.expect("provider discovery");
+    let layer = jf.layer();
+    Router::new()
+        .route("/notes/{note}/edit", post(edit))
+        .with_state(Arc::new(jf))
+        .nest("/auth", routes)
+        .layer(layer)
+}
+```
+
+`owner_of` stands for the host's own lookup. The test
+`tests/check_host.rs` runs the same shape end to end against a real
+provider, with required audit delivery.
+
+`Decision::Allow` says the operation is permitted, not that it was
+performed: whether it happened is the host's to record.
+
+## Status
+
+Early, and not yet published to crates.io (version `0.0.0`). Identity,
+sessions, the OpenID Connect routes, Cedar policy checks and both audit
+modes are built and tested. Still open: storage for tokens, retrying and
+buffering in the audit sink, and a management API, whose shape is not yet
+designed.
+
+The repository is to be public, at
+[github.com/butterflyskies/janiform](https://github.com/butterflyskies/janiform).
+
+## Documentation
+
+- [`docs/design.md`](docs/design.md): what janiform is for, how the work
+  divides between janiform and its host, and where it is headed.
+- [`docs/adr/`](docs/adr/): the design decisions that have been built.
+  Where the design page and an ADR disagree, the ADR is right.
+- [`CHANGELOG.md`](CHANGELOG.md): what changed, release by release.
+
+## Building and testing
+
+The minimum supported Rust version is 1.95.
+
+    cargo build
+
+The sign-in tests run against a real identity provider, a pinned
+[Dex](https://dexidp.io/) binary started as a local process:
 
     export JANIFORM_DEX_BIN="$(scripts/fetch-dex.sh)"
     cargo test
 
-Licensed under either of MIT or Apache-2.0, at your option.
+## Contributing
+
+Contributions are welcome: bug reports with a reproduction, tests, fixes,
+documentation and review. A report of a security weakness is especially
+welcome, even without a fix. See [CONTRIBUTING.md](CONTRIBUTING.md);
+automated and AI-assisted contributors should also read
+[AGENTS.md](AGENTS.md).
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
