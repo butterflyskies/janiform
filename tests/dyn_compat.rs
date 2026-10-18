@@ -39,7 +39,11 @@ fn host_traits_are_dyn_compatible() {
     let _sink: Arc<dyn AuditSink> = Arc::new(NullSink);
     let _on_fail: Arc<dyn OnAuditFailure> = Arc::new(AlwaysProceed);
     let _clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let policies = Policies::parse("", "").unwrap();
+    let policies = Policies::parse(
+        "",
+        "entity Doc; action read appliesTo { principal: [Janiform::Principal], resource: [Doc] };",
+    )
+    .unwrap();
     let _policies: Arc<dyn PolicyStore> = Arc::new(MemoryPolicyStore::new(policies));
     let _host_policies: Arc<dyn PolicyStore> = Arc::new(NoPolicies);
 }

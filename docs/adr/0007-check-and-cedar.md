@@ -51,10 +51,12 @@ Several questions follow:
   namespace; the host schema refers to it and does not declare it. That
   namespace, with every namespace nested under it, is reserved for
   janiform: `Policies::parse` refuses a host schema that declares anything
-  there, so a type janiform adds later cannot collide with a host's. The
-  entity's id is the issuer's length in bytes, `:`, the issuer, then the
-  subject. The length prefix makes the mapping injective whatever the
-  issuer and subject contain. The session id is not part of it and never
+  there, so a type janiform adds later cannot collide with a host's. It
+  also refuses a schema with an action whose principal types leave out
+  `Janiform::Principal`, or with no action that applies to it, since every
+  check's principal is one. The entity's id is the issuer's length in
+  bytes, `:`, the issuer, then the subject. The length prefix makes the
+  mapping injective whatever the issuer and subject contain. The session id is not part of it and never
   enters a Cedar request or an audit event. `Facts::entity_of(&principal)`
   gives the same reference, so the host never encodes it by hand.
 - **Actions and resources.** `Action::new("read")` is the Cedar action

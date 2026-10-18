@@ -104,8 +104,88 @@ fn a_host_schema_may_not_declare_anything_in_the_janiform_namespace() {
 
 #[test]
 fn a_host_namespace_that_only_starts_with_janiform_is_the_hosts() {
-    let p = Policies::parse("", "namespace JaniformApp { entity Tenant; }");
+    let p = Policies::parse(
+        "",
+        "namespace JaniformApp { entity Tenant; }
+         action read appliesTo { principal: [Janiform::Principal], resource: [JaniformApp::Tenant] };",
+    );
     assert!(p.is_ok(), "{p:?}");
+}
+
+/// The message of the `PolicyError::Schema` that `schema` gets from a parse
+/// of `permit(principal, action, resource);`.
+fn schema_refusal(schema: &str) -> String {
+    match Policies::parse("permit(principal, action, resource);", schema) {
+        Err(PolicyError::Schema(msg)) => msg,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_action_only_a_host_principal_can_call_is_refused() {
+    let msg = schema_refusal(
+        "namespace Host { entity User; entity Doc; }
+         action read appliesTo { principal: [Host::User], resource: [Host::Doc] };",
+    );
+    assert!(msg.contains(r#"Action::"read""#), "{msg}");
+}
+
+#[test]
+fn a_host_only_action_beside_a_good_one_is_refused_by_name() {
+    let msg = schema_refusal(
+        "namespace Host { entity User; entity Doc; }
+         action read appliesTo { principal: [Janiform::Principal], resource: [Host::Doc] };
+         action audit appliesTo { principal: [Host::User], resource: [Host::Doc] };",
+    );
+    assert!(msg.contains(r#"Action::"audit""#), "{msg}");
+    assert!(!msg.contains(r#"Action::"read""#), "{msg}");
+}
+
+#[test]
+fn every_host_only_action_is_named() {
+    let msg = schema_refusal(
+        "namespace Host { entity User; entity Doc; }
+         action read appliesTo { principal: [Janiform::Principal], resource: [Host::Doc] };
+         action audit appliesTo { principal: [Host::User], resource: [Host::Doc] };
+         action purge appliesTo { principal: [Host::User], resource: [Host::Doc] };",
+    );
+    assert!(msg.contains(r#"Action::"audit""#), "{msg}");
+    assert!(msg.contains(r#"Action::"purge""#), "{msg}");
+    assert!(!msg.contains(r#"Action::"read""#), "{msg}");
+}
+
+#[test]
+fn an_action_for_janiform_and_host_principals_parses() {
+    let p = Policies::parse(
+        "permit(principal, action, resource);",
+        "namespace Host { entity User; entity Doc; }
+         action read appliesTo { principal: [Janiform::Principal, Host::User], resource: [Host::Doc] };",
+    );
+    assert!(p.is_ok(), "{p:?}");
+}
+
+#[test]
+fn an_action_group_without_principals_parses() {
+    let p = Policies::parse(
+        r#"permit(principal, action in Action::"readish", resource);"#,
+        "namespace Host { entity Doc; }
+         action readish;
+         action read in [readish] appliesTo { principal: [Janiform::Principal], resource: [Host::Doc] };",
+    );
+    assert!(p.is_ok(), "{p:?}");
+}
+
+#[test]
+fn a_schema_with_no_action_for_the_janiform_principal_is_refused() {
+    for schema in [
+        "action readish;",
+        "action readish; action read in [readish];",
+        "namespace Host { entity Doc; }",
+        "",
+    ] {
+        let msg = schema_refusal(schema);
+        assert!(msg.contains("no action applies"), "{schema}: {msg}");
+    }
 }
 
 #[test]
