@@ -86,36 +86,57 @@ async fn case_11_a_deny_forced_by_a_policy_error_says_so() {
     assert_eq!(events[0]["reason"], "policy_error");
 }
 
+/// Neither the session id nor a fact value reaches a check's record or any
+/// `tracing` event, of any target, on a decided check or a failed one.
 #[tokio::test]
-async fn case_10_the_session_id_is_in_no_record_and_no_event() {
-    let collect = Collect::default();
-    let _guard = install(&collect);
+async fn case_10_the_session_id_and_fact_values_are_in_no_record_and_no_event() {
+    const MARKER: &str = "tenant-fact-c41d";
+    let collect = CollectAll::default();
+    let _guard = install_all(&collect);
     let sink = Sink::acking();
     let on_fail = Decide::new(OnFail::Proceed);
     let alice = caller("alice");
     let session = alice.session.as_str().to_string();
+    let facts = Facts::new().context("tenant", MARKER);
     let store: Arc<dyn PolicyStore> = Arc::new(MemoryPolicyStore::new(policies(
-        r#"permit(principal, action, resource) when { principal.subject == "alice" };"#,
+        r#"permit(principal, action, resource)
+        when {
+            principal.subject == "alice"
+                && context has tenant
+                && context.tenant == "tenant-fact-c41d"
+        };"#,
     )));
-    for store in [Some(store), None] {
-        let jf = janiform_audited(store, required(&sink, &on_fail));
-        let _ = jf
-            .check(&alice, &read(), &folder("f1"), &Facts::new())
-            .await;
-    }
+    let decided = janiform_audited(Some(store), required(&sink, &on_fail));
+    let c = decided
+        .check(&alice, &read(), &folder("f1"), &facts)
+        .await
+        .unwrap();
+    // The policy read the fact, so it reached the evaluation.
+    assert_eq!(c.decision, Allow);
+    let failed = janiform_audited(None, required(&sink, &on_fail));
+    let _ = failed.check(&alice, &read(), &folder("f1"), &facts).await;
+
     let records = sink.records();
     assert_eq!(records.len(), 2);
     for rec in &records {
         let seen = format!("{rec:?}");
         assert!(seen.contains("alice"), "{seen}");
         assert!(!seen.contains(&session), "{seen}");
+        assert!(!seen.contains(MARKER), "{seen}");
     }
     let events = collect.0.lock().unwrap().clone();
-    assert_eq!(events.len(), 2);
-    for e in &events {
+    let audit = events
+        .iter()
+        .filter(|e| e["target"] == "janiform::audit")
+        .collect::<Vec<_>>();
+    assert_eq!(audit.len(), 2, "{events:?}");
+    for e in &audit {
         assert_eq!(e["point"], "check");
+    }
+    for e in &events {
         for (field, value) in e {
             assert!(!value.contains(&session), "{field} = {value}");
+            assert!(!value.contains(MARKER), "{field} = {value}");
         }
     }
 }
