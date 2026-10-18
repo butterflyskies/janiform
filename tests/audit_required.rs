@@ -8,7 +8,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::audit::{required, Decide, Sink};
+use common::audit::{required, Decide, Gate, Sink};
 use common::fake_idp::{FakeIdp, APP_SECRET, CLIENT_ID, REDIRECT_URL, SUBJECT};
 use common::{app_audited, App, Browser};
 use http::{Method, StatusCode};
@@ -281,4 +281,74 @@ async fn a_failed_write_never_turns_a_refused_callback_into_a_login() {
     assert!(clears(&replay, LOGIN_COOKIE));
     assert!(!sets(&replay, SESSION_COOKIE));
     assert_eq!(app.store.saves(), 1);
+}
+
+#[tokio::test]
+async fn logout_revokes_before_its_write_and_a_reject_still_clears_the_cookie() {
+    let gate = std::sync::Arc::new(Gate::default());
+    let sink = Sink::gated_failing_at(Logout, gate.clone());
+    let on_fail = Decide::new(OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE));
+    let (idp, app) = setup(required(&sink, &on_fail)).await;
+    let mut b = Browser::default();
+    let callback = to_callback(&idp, &app, &mut b).await;
+    assert_eq!(b.get(&app, &callback).await.status(), StatusCode::SEE_OTHER);
+    let mut stolen = b.clone();
+
+    let req = http::Request::post("/auth/logout")
+        .header(
+            http::header::COOKIE,
+            format!("{SESSION_COOKIE}={}", b.cookies[SESSION_COOKIE]),
+        )
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let logout = tokio::spawn(tower::ServiceExt::oneshot(app.router.clone(), req));
+    gate.entered().await;
+    // The write is still held open, and the session is already gone.
+    assert_eq!(stolen.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
+    assert!(!logout.is_finished());
+    gate.release();
+    let resp = logout.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(clears(&resp, SESSION_COOKIE));
+    assert_eq!(on_fail.asked(), vec![Logout]);
+    assert_eq!(sink.summary().last(), Some(&(Logout, Ok, None)));
+}
+
+#[tokio::test]
+async fn a_failed_logout_write_follows_the_host_decision() {
+    // Proceed: the ordinary logout.
+    let sink = Sink::failing_at(&[Logout]);
+    let on_fail = Decide::new(OnFail::Proceed);
+    let (idp, app) = setup(required(&sink, &on_fail)).await;
+    let mut b = Browser::default();
+    let callback = to_callback(&idp, &app, &mut b).await;
+    b.get(&app, &callback).await;
+    let resp = b.send(&app, Method::POST, "/auth/logout").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(clears(&resp, SESSION_COOKIE));
+
+    // Reject on a forged logout: the host's status, and still nothing
+    // changes for the browser.
+    let on_fail = Decide::new(OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE));
+    let (idp, app) = setup(required(&sink, &on_fail)).await;
+    let mut b = Browser::default();
+    let callback = to_callback(&idp, &app, &mut b).await;
+    b.get(&app, &callback).await;
+    let forged = b
+        .send_with(
+            &app,
+            Method::POST,
+            "/auth/logout",
+            &[("origin", "https://evil.app.test")],
+            &[],
+        )
+        .await;
+    assert_eq!(forged.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(forged.headers().get(http::header::SET_COOKIE).is_none());
+    let cross_site = b
+        .send_with(&app, Method::POST, "/auth/logout", &[], &[SESSION_COOKIE])
+        .await;
+    assert_eq!(cross_site.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(cross_site.headers().get(http::header::SET_COOKIE).is_none());
+    assert_eq!(b.whoami(&app).await, Result::Ok(SUBJECT.to_string()));
 }

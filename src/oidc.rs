@@ -559,10 +559,10 @@ async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
     // carries the session cookie) is a forgery, and nothing changes.
     if let Some(origin) = headers.get(header::ORIGIN) {
         if origin.as_bytes() != oidc.app_origin.as_bytes() {
-            let _ = oidc
+            let decision = oidc
                 .audit(AuditPoint::Logout, Outcome::Rejected("cross_origin"), None)
                 .await;
-            return StatusCode::FORBIDDEN.into_response();
+            return overrule(decision, StatusCode::FORBIDDEN.into_response());
         }
     }
     // Without a session cookie there is nothing to end. Do not clear
@@ -570,10 +570,10 @@ async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
     // SameSite=Lax session cookie, yet the browser would still apply a
     // clearing Set-Cookie to the real one.
     let Some(id) = session_cookie(&headers) else {
-        let _ = oidc
+        let decision = oidc
             .audit(AuditPoint::Logout, Outcome::Rejected("no_session"), None)
             .await;
-        return see_other(AFTER_AUTH, &[]);
+        return overrule(decision, see_other(AFTER_AUTH, &[]));
     };
     let who = match oidc.sessions.load(id.clone()).await {
         Ok(rec) => rec.map(|r| r.principal()),
@@ -583,19 +583,24 @@ async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
         // The session may still be valid server-side, so do not tell the
         // browser it is signed out.
         tracing::warn!(error = %err, "session store revoke failed");
-        let _ = oidc
+        let decision = oidc
             .audit(
                 AuditPoint::Logout,
                 Outcome::Error("session_store"),
                 who.as_ref(),
             )
             .await;
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return overrule(decision, StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
-    let _ = oidc
+    // The session is already revoked while the write runs: a slow or failing
+    // sink cannot keep it alive.
+    let decision = oidc
         .audit(AuditPoint::Logout, Outcome::Ok, who.as_ref())
         .await;
-    see_other(AFTER_AUTH, &[clear_cookie(SESSION_COOKIE)])
+    overrule(
+        decision,
+        see_other(AFTER_AUTH, &[clear_cookie(SESSION_COOKIE)]),
+    )
 }
 
 /// The Dex harness the integration tests use, shared with the unit tests.
