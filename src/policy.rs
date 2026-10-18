@@ -1,8 +1,14 @@
 //! The host's Cedar policies, parsed and validated against its schema.
 
 use std::str::FromStr;
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use cedar_policy::{PolicySet, Schema, SchemaFragment, ValidationMode, Validator};
+
+use crate::check::{evaluate, Action, Decision, Facts, Resource};
+use crate::principal::Principal;
+use crate::BoxFut;
 
 /// The Cedar schema janiform contributes to every host schema: the entity
 /// type a verified [`crate::Principal`] is mapped to. Host schemas name it
@@ -58,6 +64,14 @@ impl Policies {
         }
         Ok(Self { set, schema })
     }
+
+    pub(crate) fn set(&self) -> &PolicySet {
+        &self.set
+    }
+
+    pub(crate) fn schema(&self) -> &Schema {
+        &self.schema
+    }
 }
 
 impl std::fmt::Debug for Policies {
@@ -94,4 +108,196 @@ pub enum PolicyError {
     /// A policy fails strict validation against the schema.
     #[error("policy fails validation: {0}")]
     Invalid(String),
+}
+
+/// A policy store backend failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PolicyStoreError {
+    /// The backend reported an error.
+    #[error("policy store backend error: {0}")]
+    Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// Host-supplied policy storage, read on every check.
+///
+/// It hands out [`Policies`] only, so whatever backs it, every policy set a
+/// check sees was parsed and validated by [`Policies::parse`].
+pub trait PolicyStore: Send + Sync + 'static {
+    /// The policies in force now. A check reads this once and decides
+    /// entirely on the snapshot it returns.
+    fn current(&self) -> BoxFut<'_, Result<Arc<Policies>, PolicyStoreError>>;
+}
+
+/// An in-process policy store whose policies the host replaces at run time.
+///
+/// Each check reads one snapshot. A [`MemoryPolicyStore::replace`] during
+/// a check affects the next check, never one already reading.
+///
+/// The host may register [`Probe`]s: requests whose evaluation a candidate
+/// policy set must survive before it goes live. Probes show that the
+/// registered scenarios evaluate without error and keep their required
+/// decisions. They say nothing about requests nobody registered, for which
+/// a policy that raises an error still makes the decision
+/// [`Decision::Deny`].
+pub struct MemoryPolicyStore {
+    live: ArcSwap<Policies>,
+    probes: Vec<Probe>,
+}
+
+impl MemoryPolicyStore {
+    /// A store holding `policies`, with no probes.
+    pub fn new(policies: Policies) -> Self {
+        Self {
+            live: ArcSwap::from_pointee(policies),
+            probes: Vec::new(),
+        }
+    }
+
+    /// Registers `probes`, which every later [`MemoryPolicyStore::replace`]
+    /// runs against its candidate.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplaceError`] when the policies the store already holds fail a
+    /// probe, so that a store with probes never starts from a set that
+    /// would not have been let in.
+    pub fn with_probes(mut self, probes: Vec<Probe>) -> Result<Self, ReplaceError> {
+        gate(&self.live.load(), &probes)?;
+        self.probes = probes;
+        Ok(self)
+    }
+
+    /// Puts `policies` in force from the next check on.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplaceError`] when a registered probe raises an error under
+    /// `policies`, or a probe's required decision changes. The policies in
+    /// force stay as they were.
+    pub fn replace(&self, policies: Policies) -> Result<(), ReplaceError> {
+        gate(&policies, &self.probes)?;
+        self.live.store(Arc::new(policies));
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for MemoryPolicyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryPolicyStore")
+            .field("live", &self.live.load())
+            .field("probes", &self.probes.len())
+            .finish()
+    }
+}
+
+impl PolicyStore for MemoryPolicyStore {
+    fn current(&self) -> BoxFut<'_, Result<Arc<Policies>, PolicyStoreError>> {
+        let snapshot = self.live.load_full();
+        Box::pin(async move { Ok(snapshot) })
+    }
+}
+
+/// Evaluates every probe against `candidate`. The raw evaluation errors are
+/// read before the decision is normalized, so a probe whose expected
+/// decision is Deny still refuses a candidate that only reaches Deny by
+/// raising an error.
+fn gate(candidate: &Policies, probes: &[Probe]) -> Result<(), ReplaceError> {
+    for probe in probes {
+        let eval = evaluate(
+            candidate,
+            &probe.principal,
+            &probe.action,
+            &probe.resource,
+            &probe.facts,
+        )
+        .map_err(|message| ReplaceError::ProbeErrored {
+            probe: probe.name.clone(),
+            message,
+        })?;
+        if !eval.errors.is_empty() {
+            return Err(ReplaceError::ProbeErrored {
+                probe: probe.name.clone(),
+                message: eval.errors.join("; "),
+            });
+        }
+        if let Some(expected) = probe.must {
+            if eval.decision != expected {
+                return Err(ReplaceError::ProbeChanged {
+                    probe: probe.name.clone(),
+                    expected,
+                    got: eval.decision,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A request a candidate policy set must evaluate without error before
+/// [`MemoryPolicyStore::replace`] puts it in force, optionally with the
+/// decision it must keep.
+#[derive(Debug, Clone)]
+pub struct Probe {
+    name: String,
+    principal: Principal,
+    action: Action,
+    resource: Resource,
+    facts: Facts,
+    must: Option<Decision>,
+}
+
+impl Probe {
+    /// A probe called `name`: `principal` performing `action` on `resource`
+    /// with `facts`. Without [`Probe::must_hold`], it only has to evaluate
+    /// without error.
+    pub fn new(
+        name: impl Into<String>,
+        principal: Principal,
+        action: Action,
+        resource: Resource,
+        facts: Facts,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            principal,
+            action,
+            resource,
+            facts,
+            must: None,
+        }
+    }
+
+    /// Requires every candidate to decide this probe as `decision`.
+    pub fn must_hold(mut self, decision: Decision) -> Self {
+        self.must = Some(decision);
+        self
+    }
+}
+
+/// [`MemoryPolicyStore::replace`] refused a candidate; the policies in
+/// force are unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ReplaceError {
+    /// The probe's request does not fit the candidate's schema, or a policy
+    /// raised an error evaluating it.
+    #[error("probe {probe:?} errors under the candidate: {message}")]
+    ProbeErrored {
+        /// The probe's name.
+        probe: String,
+        /// Cedar's description of the error.
+        message: String,
+    },
+    /// The candidate decides the probe differently from its required
+    /// decision.
+    #[error("probe {probe:?} must be {expected:?}, the candidate decides {got:?}")]
+    ProbeChanged {
+        /// The probe's name.
+        probe: String,
+        /// The decision the probe requires.
+        expected: Decision,
+        /// The candidate's decision.
+        got: Decision,
+    },
 }

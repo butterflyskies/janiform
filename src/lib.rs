@@ -33,7 +33,9 @@ pub use config::{
 };
 pub use layer::{PrincipalLayer, PrincipalService, SESSION_COOKIE};
 pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS};
-pub use policy::{Policies, PolicyError};
+pub use policy::{
+    MemoryPolicyStore, Policies, PolicyError, PolicyStore, PolicyStoreError, Probe, ReplaceError,
+};
 pub use principal::{IssuerId, Principal, SessionId, SubjectId};
 pub use session::{MemorySessionStore, SessionRecord, SessionStore, StoreError};
 
@@ -47,6 +49,7 @@ pub struct Janiform {
     sessions: Arc<dyn SessionStore>,
     audit: AuditMode,
     clock: Arc<dyn Clock>,
+    policies: Option<Arc<dyn PolicyStore>>,
 }
 
 impl Janiform {
@@ -68,6 +71,7 @@ impl Janiform {
             sessions,
             audit,
             clock: Arc::new(SystemClock),
+            policies: None,
         })
     }
 

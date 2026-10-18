@@ -9,7 +9,7 @@ use janiform::{Policies, PolicyError};
 #[test]
 fn a_valid_set_parses() {
     let p = Policies::parse(
-        r#"permit(principal, action == Action::"read", resource) when { resource.owner == principal };"#,
+        r#"permit(principal, action == Action::"read", resource is Notes::Note) when { resource.owner == principal };"#,
         SCHEMA,
     );
     assert!(p.is_ok(), "{p:?}");
@@ -30,7 +30,7 @@ fn case_7_a_syntax_error_is_refused() {
 fn case_7_a_policy_that_fails_schema_validation_is_refused() {
     // `level` is a Long; comparing it with a string fails strict validation.
     let err = Policies::parse(
-        r#"permit(principal, action == Action::"read", resource) when { resource.level == "high" };"#,
+        r#"permit(principal, action == Action::"read", resource is Notes::Note) when { resource.level == "high" };"#,
         SCHEMA,
     )
     .unwrap_err();
@@ -40,7 +40,7 @@ fn case_7_a_policy_that_fails_schema_validation_is_refused() {
 #[test]
 fn case_7_an_unknown_attribute_is_refused() {
     let err = Policies::parse(
-        r#"permit(principal, action == Action::"read", resource) when { resource.colour == "red" };"#,
+        r#"permit(principal, action == Action::"read", resource is Notes::Note) when { resource.colour == "red" };"#,
         SCHEMA,
     )
     .unwrap_err();
@@ -76,7 +76,7 @@ fn a_host_schema_may_not_redeclare_the_principal_type() {
 #[test]
 fn the_principal_type_carries_issuer_and_subject() {
     let p = Policies::parse(
-        r#"permit(principal, action == Action::"read", resource)
+        r#"permit(principal, action == Action::"read", resource is Notes::Note)
            when { principal.issuer == "https://idp.test" && principal.subject == "alice" };"#,
         SCHEMA,
     );

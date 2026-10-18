@@ -39,6 +39,13 @@ impl Gate {
     pub fn release(&self) {
         self.released.notify_one();
     }
+
+    /// Called by what is being held: signals that it is held, then waits
+    /// for [`Gate::release`].
+    pub async fn enter_and_wait(&self) {
+        self.entered.notify_one();
+        self.released.notified().await;
+    }
 }
 
 impl Sink {
@@ -94,8 +101,7 @@ impl AuditSink for Sink {
         Box::pin(async move {
             if let Some((at, gate)) = &self.gate {
                 if *at == point {
-                    gate.entered.notify_one();
-                    gate.released.notified().await;
+                    gate.enter_and_wait().await;
                 }
             }
             if self.fail_at.contains(&point) {
