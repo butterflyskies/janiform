@@ -24,7 +24,7 @@ decides what a failed or slow write can do:
 - **One record per outcome.** Every outcome that emits a `janiform::audit`
   `tracing` event (ok, rejected, error) also writes one `AuditRecord`. The
   `tracing` events are emitted in both audit modes, at the same points as in
-  `DiagnosticOnly`.
+  `DiagnosticOnly`; only a host `Reject` changes what the event reports.
 - **The record.** `point`, `outcome`, `reason` (the stable tag the `tracing`
   event carries), and `subject` and `issuer` when the request is tied to a
   verified caller. It never carries the session id, which is a bearer
@@ -78,7 +78,9 @@ decides what a failed or slow write can do:
 - With a sink that acknowledges the callback write and a store whose save
   then fails, the log holds an ok record followed by an error record for
   the same callback.
-- The callback's ok `tracing` event is emitted after the session is saved,
-  while its record is written before. When that write fails and the host
-  rejects, no session is saved and no ok event is emitted; the failed write
-  is logged at `warn`.
+- The ok `tracing` event for login and callback is emitted after the write
+  (and, at callback, after the session is saved), while the record is
+  written before. When that write fails and the host rejects, the request
+  answers with the host's status and the event says so instead: `outcome =
+  "rejected"`, `reason = "audit_write"`. The tracing stream then agrees
+  with what the browser got. The failed write itself is logged at `warn`.
