@@ -54,7 +54,7 @@ Connect. Toward the host application it offers a small Rust surface:
 
 The host supplies the things only it can know or own:
 
-- **Storage.** Sessions and policies sit behind traits, and later tokens.
+- **Storage.** Sessions and policies sit behind traits; tokens will later.
   The host brings its own backend.
 - **Domain facts.** Resource ownership, tenant membership and other facts
   about the application's data come from the host. The host does not
@@ -153,7 +153,8 @@ change it records, is in [ADR-0006](adr/0006-required-audit-delivery.md).
   check writes its record and awaits the sink before it returns. A failed
   write is reported in `Checked.audit`, not as a failed call, and is logged
   at `warn`; the decision is unchanged and the host decides what it means.
-  A host that wraps `check` in its own timeout and gives up gets no
+  Under diagnostic-only audit nothing is written to a sink, and
+  `Checked.audit` is `None`. A host that wraps `check` in its own timeout and gives up gets no
   decision, while the record, even an `Allow`, may already be in the sink.
 - **Policy store.** Policies sit behind the host-supplied `PolicyStore`
   trait, read once on every check. `MemoryPolicyStore` is an in-process
