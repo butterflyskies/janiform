@@ -41,8 +41,10 @@ decides what a failed or slow write can do:
   session is invalid while the write runs, whatever the sink does.
 - **What `Reject` changes.** The host's status replaces janiform's, both on
   requests janiform was completing and on requests it had already refused.
-  A cookie janiform's own response clears is still cleared: the login
-  cookie at the callback, the session cookie at a completed logout. A
+  A cookie janiform's own response clears is still cleared: the session
+  cookie at a completed logout. A rejected callback always clears the login
+  cookie, including after a token exchange or session store error, because
+  the pending login it names has already been taken from the table. A
   rejected request never gains a cookie. `Proceed` leaves the response as
   janiform would have sent it.
 - **No timeout.** Janiform puts no timeout on a write. A hanging write holds

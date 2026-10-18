@@ -442,6 +442,25 @@ async fn reject(oidc: &Oidc, reason: &'static str, status: StatusCode) -> Respon
     overrule(decision, resp)
 }
 
+/// Applies the host's decision on a failed audit write to a callback answer
+/// given after the pending login was taken from the table. On
+/// [`OnFail::Reject`] the host's status replaces janiform's and the login
+/// cookie is cleared, because that login can no longer complete.
+fn spent(decision: OnFail, resp: Response) -> Response {
+    match decision {
+        OnFail::Proceed => resp,
+        OnFail::Reject(status) => rejected_callback(status),
+    }
+}
+
+/// The host's status, with the spent login cookie cleared.
+fn rejected_callback(status: StatusCode) -> Response {
+    let mut resp = status.into_response();
+    resp.headers_mut()
+        .append(header::SET_COOKIE, clear_cookie(LOGIN_COOKIE));
+    resp
+}
+
 async fn callback(
     State(oidc): State<Arc<Oidc>>,
     headers: HeaderMap,
@@ -477,7 +496,7 @@ async fn callback(
                 None,
             )
             .await;
-        return overrule(decision, StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return spent(decision, StatusCode::INTERNAL_SERVER_ERROR.into_response());
     };
     let token = match request
         .set_pkce_verifier(pending.verifier)
@@ -494,7 +513,7 @@ async fn callback(
             let decision = oidc
                 .audit(AuditPoint::Callback, Outcome::Error("token_exchange"), None)
                 .await;
-            return overrule(decision, StatusCode::BAD_GATEWAY.into_response());
+            return spent(decision, StatusCode::BAD_GATEWAY.into_response());
         }
     };
     let Some(id_token) = token.id_token() else {
@@ -527,10 +546,7 @@ async fn callback(
         .write(AuditPoint::Callback, Outcome::Ok, Some(&principal))
         .await
     {
-        let mut resp = status.into_response();
-        resp.headers_mut()
-            .append(header::SET_COOKIE, clear_cookie(LOGIN_COOKIE));
-        return resp;
+        return rejected_callback(status);
     }
     if let Err(err) = oidc.sessions.save(record).await {
         tracing::warn!(error = %err, "session store save failed");
@@ -541,7 +557,7 @@ async fn callback(
                 Some(&principal),
             )
             .await;
-        return overrule(decision, StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return spent(decision, StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
     trace(AuditPoint::Callback, Outcome::Ok, Some(&principal));
     see_other(

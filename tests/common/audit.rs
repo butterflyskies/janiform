@@ -107,17 +107,24 @@ impl AuditSink for Sink {
     }
 }
 
-/// A failure policy with one fixed answer that remembers where it was
-/// asked.
+/// A failure policy that gives its answers in order, repeating the last
+/// one, and remembers where it was asked.
 pub struct Decide {
-    decision: OnFail,
+    answers: Vec<OnFail>,
     asked: Mutex<Vec<AuditPoint>>,
 }
 
 impl Decide {
+    /// Always answers `decision`.
     pub fn new(decision: OnFail) -> Arc<Self> {
+        Self::in_order(&[decision])
+    }
+
+    /// Answers `answers` in turn, then keeps answering the last one.
+    pub fn in_order(answers: &[OnFail]) -> Arc<Self> {
+        assert!(!answers.is_empty());
         Arc::new(Self {
-            decision,
+            answers: answers.to_vec(),
             asked: Mutex::new(Vec::new()),
         })
     }
@@ -129,8 +136,10 @@ impl Decide {
 
 impl OnAuditFailure for Decide {
     fn decide(&self, at: AuditPoint, _err: &AuditError) -> OnFail {
-        self.asked.lock().unwrap().push(at);
-        self.decision
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(at);
+        let i = (asked.len() - 1).min(self.answers.len() - 1);
+        self.answers[i]
     }
 }
 

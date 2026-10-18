@@ -133,8 +133,9 @@ pub trait AuditSink: Send + Sync + 'static {
 ///
 /// On [`OnFail::Reject`] the host's status replaces the one janiform would
 /// have answered with, whether the request was succeeding or already
-/// refused. A cookie janiform's own response clears is still cleared; a
-/// rejected request never gains a login or session cookie.
+/// refused. A cookie janiform's own response clears is still cleared, and
+/// a rejected callback always clears the login cookie, whose login is
+/// spent. A rejected request never gains a login or session cookie.
 pub trait OnAuditFailure: Send + Sync + 'static {
     /// Decides what happens to the request whose audit write failed.
     fn decide(&self, at: AuditPoint, err: &AuditError) -> OnFail;

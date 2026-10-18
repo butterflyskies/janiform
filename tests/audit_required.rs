@@ -352,3 +352,55 @@ async fn a_failed_logout_write_follows_the_host_decision() {
     assert!(cross_site.headers().get(http::header::SET_COOKIE).is_none());
     assert_eq!(b.whoami(&app).await, Result::Ok(SUBJECT.to_string()));
 }
+
+#[tokio::test]
+async fn a_rejected_write_after_a_token_exchange_failure_clears_the_login_cookie() {
+    let idp = FakeIdp::start().await;
+    let provider = ProviderConfig::new(&idp.issuer, CLIENT_ID, REDIRECT_URL)
+        .with_secret(APP_SECRET)
+        .with_timeouts(Duration::from_secs(1), Duration::from_millis(300));
+    let sink = Sink::failing_at(&[Callback]);
+    let on_fail = Decide::new(OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE));
+    let app = app_audited(provider, required(&sink, &on_fail)).await;
+    idp.set_mode(common::fake_idp::Mode::Hang);
+
+    let mut b = Browser::default();
+    let callback = to_callback(&idp, &app, &mut b).await;
+    let resp = b.get(&app, &callback).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(clears(&resp, LOGIN_COOKIE));
+    assert!(!sets(&resp, SESSION_COOKIE));
+    assert_eq!(
+        sink.summary(),
+        vec![(Login, Ok, None), (Callback, Error, Some("token_exchange"))]
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_write_after_a_session_save_failure_clears_the_login_cookie() {
+    // The ok write fails and may proceed; the save fails; the write of
+    // that error fails too, and the host rejects it.
+    let sink = Sink::failing_at(&[Callback]);
+    let on_fail = Decide::in_order(&[
+        OnFail::Proceed,
+        OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE),
+    ]);
+    let (idp, app) = setup(required(&sink, &on_fail)).await;
+    app.store.fail_saves();
+
+    let mut b = Browser::default();
+    let callback = to_callback(&idp, &app, &mut b).await;
+    let resp = b.get(&app, &callback).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(clears(&resp, LOGIN_COOKIE));
+    assert!(!sets(&resp, SESSION_COOKIE));
+    assert_eq!(
+        sink.summary(),
+        vec![
+            (Login, Ok, None),
+            (Callback, Ok, None),
+            (Callback, Error, Some("session_store")),
+        ]
+    );
+    assert_eq!(on_fail.asked(), vec![Callback, Callback]);
+}
