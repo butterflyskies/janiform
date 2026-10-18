@@ -1,4 +1,4 @@
-# ADR-0007: Policy checks with Cedar, denying by default and on error
+# ADR-0007: Policy checks with Cedar, denying by default and on error, audited at check
 
 ## Status
 Accepted
@@ -27,6 +27,11 @@ Several questions follow:
 - **What happens when a policy fails at evaluation time.** Cedar skips a
   policy whose evaluation raises an error. An erroring `forbid` is then
   ignored, and a matching `permit` lets the request through.
+- **How a check is audited.** Required audit (ADR-0006) records decisions
+  and acknowledged delivery. At login, callback and logout a failed write
+  goes to the host's `OnAuditFailure`, whose `Reject(status)` replaces
+  janiform's HTTP response. A check has no response of janiform's own to
+  change: it returns a value to the host's handler.
 
 ## Decision
 - **Cedar.** Policies are Cedar (`cedar-policy` 4.x), evaluated in-line with
@@ -101,13 +106,29 @@ Several questions follow:
   whole cause chain, so it names the attribute and the reason; like a
   probe's `ProbeErrored` message, it can quote fact values, which the audit
   event never does.
-- **One audit event per check.** Each check emits one `janiform::audit`
+- **A check is an audit point.** Each check emits one `janiform::audit`
   `tracing` event with `point = "check"`, the outcome, the decision, the
-  caller and the action and resource ids, never a fact value. Required
-  audit delivery at check is not part of this decision: a check writes no
-  `AuditRecord`, and `Checked.audit` is `None` in both audit modes.
+  caller and the action and resource ids, never a fact value.
+- **The record.** `AuditPoint::Check` records carry `subject`, `issuer`,
+  `action` and `resource` (type and id), and for a decided check
+  `decision`. A decided check, Allow or Deny, has outcome `Ok`; a Deny
+  forced by an evaluation error also has reason `policy_error`. Records
+  never carry a fact value or the session id. `at` is read from the clock
+  janiform was given (ADR-0004).
+- **Required delivery is reported, not enforced.** With
+  `AuditMode::Required`, a check writes its record after evaluation and
+  awaits the sink, with no timeout (ADR-0006), before it returns. The
+  write's result is returned in `Checked.audit` next to the decision.
+  `OnAuditFailure` is not consulted at a check, and a failed write does not
+  change the decision. With `DiagnosticOnly`, `Checked.audit` is `None`.
+- **A check that fails writes an `Error` record.** `NotConfigured`,
+  `PolicyStore` and `InvalidRequest` each write one record with outcome
+  `Error` and reason `not_configured`, `policy_store` or
+  `invalid_request`. A failed write of that record is logged at `warn`
+  only, because the caller already gets the error.
 - **Permitted is not completed.** `Allow` says the caller may perform the
-  operation. It does not say that the operation was performed or committed.
+  operation. Neither the decision nor its acknowledged record says that the
+  operation was performed or committed.
 - **No feature gate.** `cedar-policy` is a normal dependency.
 
 ## Alternatives considered
@@ -144,6 +165,12 @@ Several questions follow:
   so a malformed request would be decided as if it were well formed.
   Refusing the facts reports the mistake and holds the same for every
   principal.
+- **`OnAuditFailure` at check.** Its `Reject(status)` is an HTTP answer, and
+  a check has no response of its own. The host already holds the decision
+  and decides what an unacknowledged `Allow` means for its operation.
+- **No record for a check that fails.** A log of decisions would then not
+  show that the host asked and got no answer, for example while its policy
+  store was down.
 - **Namespaced actions.** `Action` could carry a namespace. Unnamespaced
   actions keep the mapping to one rule; a namespace can be added later
   without changing the meaning of existing names.
@@ -157,7 +184,10 @@ Several questions follow:
   a set goes live. Probes show only that the registered scenarios evaluate
   without error and keep their decisions, not that every future fact set
   will; deny on error remains the runtime backstop.
-- A host treats every `CheckError` as a refusal.
+- A host treats every `CheckError` as a refusal. A host that wants
+  fail-closed audit at check also refuses an `Allow` whose `Checked.audit`
+  is `Some(Err(_))`.
+- Required audit adds the sink's latency to every check.
 - `Facts::entity_of` takes a whole `Principal`, so a host that stores an
   owner as an issuer and a subject builds a `Principal` to name it. The
   session it carries is ignored.

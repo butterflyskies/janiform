@@ -6,7 +6,7 @@
 //! Connect login, callback and logout routes ([`Janiform::routes`]), whose
 //! outcomes are audited through `tracing` and, with [`AuditMode::Required`],
 //! the host's [`AuditSink`], and Cedar policy checks ([`Janiform::check`]),
-//! each audited through `tracing`.
+//! audited the same way.
 
 use std::future::Future;
 use std::pin::Pin;
