@@ -1,0 +1,169 @@
+//! A host app wired to a Dex provider, and a minimal browser to drive it.
+#![allow(dead_code)] // each test binary uses a different part of this
+
+pub mod dex;
+pub mod fake_idp;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use axum::body::Body;
+use axum::routing::get;
+use axum::Router;
+use http::{header, Method, Request, Response, StatusCode};
+use janiform::{
+    AuditMode, Config, Janiform, ManualClock, MemorySessionStore, Principal, ProviderConfig,
+};
+use tower::ServiceExt;
+
+use dex::{Dex, APP_SECRET, CLIENT_ID, REDIRECT_URL};
+
+pub const SESSION_TTL: Duration = Duration::from_secs(3600);
+
+/// A host app: janiform's routes under `/auth`, its layer over everything,
+/// and one protected route, `/whoami`, that answers with the caller's
+/// subject.
+pub struct App {
+    pub router: Router,
+    pub store: Arc<MemorySessionStore>,
+    pub clock: Arc<ManualClock>,
+}
+
+async fn whoami(who: Principal) -> String {
+    who.subject.as_str().to_string()
+}
+
+pub async fn app(dex: &Dex) -> App {
+    app_with(ProviderConfig::new(&dex.issuer, CLIENT_ID, REDIRECT_URL).with_secret(APP_SECRET))
+        .await
+}
+
+/// The host app wired to any provider.
+pub async fn app_with(provider: ProviderConfig) -> App {
+    let store = Arc::new(MemorySessionStore::default());
+    // The clock starts at the real time because providers stamp their ID
+    // tokens with the real time; tests only move it forward.
+    let clock = Arc::new(ManualClock::new(SystemTime::now()));
+    let jf = Janiform::new(
+        Config {
+            provider,
+            session_ttl: SESSION_TTL,
+        },
+        store.clone(),
+        AuditMode::DiagnosticOnly,
+    )
+    .unwrap()
+    .with_clock(clock.clone());
+    let router = Router::new()
+        .route("/whoami", get(whoami))
+        .nest("/auth", jf.routes().await.expect("routes"))
+        .layer(jf.layer());
+    App {
+        router,
+        store,
+        clock,
+    }
+}
+
+/// A browser: a cookie jar and the last callback it was sent to.
+#[derive(Default, Clone)]
+pub struct Browser {
+    pub cookies: HashMap<String, String>,
+    pub last_callback: Option<String>,
+}
+
+impl Browser {
+    pub async fn send(&mut self, app: &App, method: Method, path: &str) -> Response<Body> {
+        self.send_with(app, method, path, &[], &[]).await
+    }
+
+    /// Sends a request with extra `headers`, leaving out the cookies named in
+    /// `withhold` (as a browser does with a SameSite=Lax cookie on a
+    /// cross-site POST). The response's Set-Cookie headers still apply to
+    /// the whole jar.
+    pub async fn send_with(
+        &mut self,
+        app: &App,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        withhold: &[&str],
+    ) -> Response<Body> {
+        let mut req = Request::builder().method(method).uri(path);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let sent: Vec<String> = self
+            .cookies
+            .iter()
+            .filter(|(k, _)| !withhold.contains(&k.as_str()))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        if !sent.is_empty() {
+            req = req.header(header::COOKIE, sent.join("; "));
+        }
+        let resp = app
+            .router
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        for set in resp.headers().get_all(header::SET_COOKIE) {
+            let set = set.to_str().unwrap();
+            let (pair, attrs) = set.split_once(';').unwrap_or((set, ""));
+            let (name, value) = pair.split_once('=').unwrap();
+            if attrs.contains("Max-Age=0") {
+                self.cookies.remove(name);
+            } else {
+                self.cookies.insert(name.to_string(), value.to_string());
+            }
+        }
+        resp
+    }
+
+    pub async fn get(&mut self, app: &App, path: &str) -> Response<Body> {
+        self.send(app, Method::GET, path).await
+    }
+
+    /// Starts a login and returns the provider authorization URL.
+    pub async fn start_login(&mut self, app: &App) -> String {
+        let resp = self.get(app, "/auth/login").await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        location(&resp)
+    }
+
+    /// Signs in as `email` all the way through, and returns the callback's
+    /// status.
+    pub async fn login(&mut self, app: &App, dex: &Dex, email: &str) -> StatusCode {
+        let authorize = self.start_login(app).await;
+        let callback = dex.sign_in(&authorize, email).await;
+        self.last_callback = Some(callback.clone());
+        self.get(app, &callback).await.status()
+    }
+
+    pub async fn logout(&mut self, app: &App) -> StatusCode {
+        self.send(app, Method::POST, "/auth/logout").await.status()
+    }
+
+    /// `/whoami`: the subject the protected handler saw, or the status.
+    pub async fn whoami(&mut self, app: &App) -> Result<String, StatusCode> {
+        let resp = self.get(app, "/whoami").await;
+        if resp.status() != StatusCode::OK {
+            return Err(resp.status());
+        }
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        Ok(String::from_utf8(body.to_vec()).unwrap())
+    }
+}
+
+pub fn location(resp: &Response<Body>) -> String {
+    resp.headers()
+        .get(header::LOCATION)
+        .expect("Location header")
+        .to_str()
+        .unwrap()
+        .to_string()
+}

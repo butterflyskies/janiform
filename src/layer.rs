@@ -5,16 +5,21 @@ use std::task::{Context, Poll};
 
 use axum::extract::FromRequestParts;
 use http::request::Parts;
-use http::{header, HeaderMap, Request, StatusCode};
+use http::{HeaderMap, Request, StatusCode};
 use tower::{Layer, Service};
 
 use crate::clock::Clock;
+use crate::cookie::single_cookie;
 use crate::principal::{Principal, SessionId};
 use crate::session::SessionStore;
 use crate::BoxFut;
 
 /// The name of the session cookie the layer reads.
-pub const SESSION_COOKIE: &str = "janiform_session";
+///
+/// The `__Host-` prefix makes browsers accept the cookie only when it is
+/// `Secure`, has `Path=/` and has no `Domain`. A page on a sibling domain
+/// therefore cannot plant one for this host.
+pub const SESSION_COOKIE: &str = "__Host-janiform_session";
 
 /// A tower layer that attaches a [`Principal`] to the request extensions
 /// when the session cookie maps to a stored, unexpired session, and
@@ -108,32 +113,9 @@ async fn resolve(
     Some(rec.principal())
 }
 
-/// The session id from the request's cookies. More than one session
-/// cookie is ambiguous (for example, one tossed from a sibling domain),
-/// so it yields none.
-fn session_cookie(headers: &HeaderMap) -> Option<SessionId> {
-    let mut found = None;
-    let cookies = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'));
-    for pair in cookies {
-        let Some((name, value)) = pair.trim().split_once('=') else {
-            continue;
-        };
-        if name != SESSION_COOKIE {
-            continue;
-        }
-        // Count every session cookie, empty ones included, before judging values:
-        // two of them are ambiguous whatever they hold.
-        if found.is_some() {
-            tracing::debug!("multiple session cookies; no principal attached");
-            return None;
-        }
-        found = Some(value);
-    }
-    found.filter(|v| !v.is_empty()).map(SessionId::new)
+/// The session id from the request's cookies, if there is exactly one.
+pub(crate) fn session_cookie(headers: &HeaderMap) -> Option<SessionId> {
+    single_cookie(headers, SESSION_COOKIE).map(SessionId::new)
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Principal {

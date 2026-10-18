@@ -2,8 +2,9 @@
 //! for Rust MCP apps.
 //!
 //! This release has the public types, the session store and audit
-//! contracts, the principal layer and the [`Principal`] extractor. The OIDC login
-//! flow and policy checks are not here yet.
+//! contracts, the principal layer, the [`Principal`] extractor, and the
+//! OpenID Connect login, callback and logout routes
+//! ([`Janiform::routes`]). Policy checks are not here yet.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -12,7 +13,9 @@ use std::sync::Arc;
 mod audit;
 mod clock;
 mod config;
+mod cookie;
 mod layer;
+mod oidc;
 mod principal;
 mod session;
 
@@ -20,8 +23,11 @@ pub use audit::{
     AuditError, AuditMode, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
-pub use config::{Config, ConfigError, ProviderConfig};
+pub use config::{
+    Config, ConfigError, ProviderConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
+};
 pub use layer::{PrincipalLayer, PrincipalService, SESSION_COOKIE};
+pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS};
 pub use principal::{IssuerId, Principal, SessionId, SubjectId};
 pub use session::{MemorySessionStore, SessionRecord, SessionStore, StoreError};
 
@@ -31,7 +37,6 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The janiform handle a host builds once and shares.
 pub struct Janiform {
-    #[expect(dead_code, reason = "read by the login and callback routes")]
     config: Config,
     sessions: Arc<dyn SessionStore>,
     #[expect(
@@ -80,5 +85,35 @@ impl Janiform {
     /// session cookie, and nothing otherwise. It never rejects.
     pub fn layer(&self) -> PrincipalLayer {
         PrincipalLayer::new(self.sessions.clone(), self.clock.clone())
+    }
+
+    /// Discovers the provider and builds the router with janiform's routes:
+    ///
+    /// - `GET /login` starts an authorization code flow with PKCE (S256) and
+    ///   redirects the browser to the provider.
+    /// - `GET /callback` completes it: it checks that the state belongs to
+    ///   this browser and is unused, redeems the code with the PKCE verifier,
+    ///   verifies the ID token and its nonce, creates a session and sets the
+    ///   session cookie.
+    /// - `POST /logout` revokes the caller's session and clears the cookie.
+    ///
+    /// Mount it where [`ProviderConfig::redirect_url`] points, for example
+    /// with `Router::nest("/auth", routes)` for a redirect URL ending in
+    /// `/auth/callback`. Handlers never see tokens or claims: once a
+    /// request carries a session, they receive a [`Principal`].
+    ///
+    /// # Errors
+    ///
+    /// [`OidcError`] when the configured URLs are invalid, discovery fails,
+    /// or the provider cannot do PKCE with S256.
+    pub async fn routes(&self) -> Result<axum::Router, OidcError> {
+        let oidc = oidc::Oidc::discover(
+            &self.config.provider,
+            self.sessions.clone(),
+            self.clock.clone(),
+            self.config.session_ttl,
+        )
+        .await?;
+        Ok(oidc.router())
     }
 }

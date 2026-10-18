@@ -1,0 +1,593 @@
+//! The OpenID Connect authorization code flow with PKCE: login, callback and
+//! logout routes.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use axum::extract::{Query, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use http::{header, HeaderMap, HeaderValue, StatusCode};
+use openidconnect::core::{
+    CoreAuthDisplay, CoreAuthenticationFlow, CoreClaimName, CoreClaimType, CoreClient,
+    CoreClientAuthMethod, CoreGrantType, CoreJsonWebKey, CoreJweContentEncryptionAlgorithm,
+    CoreJweKeyManagementAlgorithm, CoreJwsSigningAlgorithm, CoreResponseMode, CoreResponseType,
+    CoreSubjectIdentifierType,
+};
+use openidconnect::{
+    AdditionalProviderMetadata, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
+    EndpointMaybeSet, EndpointNotSet, EndpointSet, IssuerUrl, Nonce, PkceCodeChallenge,
+    PkceCodeVerifier, ProviderMetadata, RedirectUrl, RequestTokenError, TokenResponse,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::audit::AuditPoint;
+use crate::clock::Clock;
+use crate::config::ProviderConfig;
+use crate::cookie::single_cookie;
+use crate::layer::{session_cookie, SESSION_COOKIE};
+use crate::principal::{IssuerId, Principal, SessionId, SubjectId};
+use crate::session::{SessionRecord, SessionStore};
+
+/// The cookie that binds a login attempt to the browser that started it.
+/// Host-bound by its `__Host-` prefix, like [`SESSION_COOKIE`]: a sibling
+/// domain cannot plant a login state for the victim to complete.
+pub const LOGIN_COOKIE: &str = "__Host-janiform_login";
+
+/// How long a started login may take to come back through the callback.
+pub const LOGIN_TTL: Duration = Duration::from_secs(600);
+
+/// At most this many logins may be in flight at once. Login is
+/// unauthenticated, so the table of pending logins is bounded. When it is
+/// full, `/login` answers 503 until entries expire (see ADR-0005).
+pub const MAX_PENDING_LOGINS: usize = 10_000;
+
+/// The ID token signature algorithms janiform accepts, whatever the provider
+/// advertises: asymmetric ones only. An HMAC token is keyed with the client
+/// secret, so anyone holding that secret could mint one; it does not prove
+/// that the provider issued it.
+const ASYMMETRIC_ALGS: [CoreJwsSigningAlgorithm; 10] = [
+    CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+    CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha384,
+    CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha512,
+    CoreJwsSigningAlgorithm::RsaSsaPssSha256,
+    CoreJwsSigningAlgorithm::RsaSsaPssSha384,
+    CoreJwsSigningAlgorithm::RsaSsaPssSha512,
+    CoreJwsSigningAlgorithm::EcdsaP256Sha256,
+    CoreJwsSigningAlgorithm::EcdsaP384Sha384,
+    CoreJwsSigningAlgorithm::EcdsaP521Sha512,
+    CoreJwsSigningAlgorithm::EdDsa,
+];
+
+/// Where the browser goes after login and logout.
+const AFTER_AUTH: &str = "/";
+
+/// The routes could not be built: the provider configuration or the provider
+/// itself is unusable.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum OidcError {
+    /// `issuer_url` or `redirect_url` is not a valid URL.
+    #[error("invalid {field}: {reason}")]
+    InvalidUrl {
+        /// Which [`ProviderConfig`] field.
+        field: &'static str,
+        /// Why it was rejected.
+        reason: String,
+    },
+    /// The HTTP client could not be built.
+    #[error("HTTP client: {0}")]
+    HttpClient(String),
+    /// Provider discovery failed (unreachable, malformed, or the issuer it
+    /// names is not `issuer_url`).
+    #[error("provider discovery failed: {0}")]
+    Discovery(String),
+    /// The provider's discovery document has no token endpoint.
+    #[error("the provider has no token endpoint")]
+    NoTokenEndpoint,
+    /// The provider lists its PKCE methods and S256 is not among them.
+    /// Janiform will not fall back to `plain` (ADR-0002).
+    #[error("the provider does not support PKCE S256")]
+    PkceS256Unsupported,
+}
+
+/// The one discovery field janiform reads beyond OpenID Connect Discovery
+/// itself (RFC 8414, section 2).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PkceMethods {
+    code_challenge_methods_supported: Option<Vec<String>>,
+}
+
+impl AdditionalProviderMetadata for PkceMethods {}
+
+type Metadata = ProviderMetadata<
+    PkceMethods,
+    CoreAuthDisplay,
+    CoreClientAuthMethod,
+    CoreClaimName,
+    CoreClaimType,
+    CoreGrantType,
+    CoreJweContentEncryptionAlgorithm,
+    CoreJweKeyManagementAlgorithm,
+    CoreJsonWebKey,
+    CoreResponseMode,
+    CoreResponseType,
+    CoreSubjectIdentifierType,
+>;
+
+type Client = CoreClient<
+    EndpointSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointMaybeSet,
+    EndpointMaybeSet,
+>;
+
+/// Whether a provider that advertises `methods` can be used. Providers that
+/// do not advertise their PKCE methods are assumed to support S256; the
+/// token endpoint will refuse the exchange if they do not.
+pub(crate) fn supports_s256(methods: Option<&[String]>) -> bool {
+    methods.is_none_or(|m| m.iter().any(|x| x == "S256"))
+}
+
+/// A login that has been started and not yet completed.
+struct Pending {
+    nonce: Nonce,
+    verifier: PkceCodeVerifier,
+    started: SystemTime,
+}
+
+pub(crate) struct Oidc {
+    client: Client,
+    http: reqwest::Client,
+    issuer: IssuerId,
+    /// The app's own origin, from the redirect URL. State-changing requests
+    /// that announce a different origin are refused.
+    app_origin: String,
+    sessions: Arc<dyn SessionStore>,
+    clock: Arc<dyn Clock>,
+    session_ttl: Duration,
+    pending: Mutex<HashMap<String, Pending>>,
+}
+
+impl Oidc {
+    pub(crate) async fn discover(
+        provider: &ProviderConfig,
+        sessions: Arc<dyn SessionStore>,
+        clock: Arc<dyn Clock>,
+        session_ttl: Duration,
+    ) -> Result<Arc<Self>, OidcError> {
+        let issuer_url =
+            IssuerUrl::new(provider.issuer_url.clone()).map_err(|e| OidcError::InvalidUrl {
+                field: "issuer_url",
+                reason: e.to_string(),
+            })?;
+        let redirect_url =
+            RedirectUrl::new(provider.redirect_url.clone()).map_err(|e| OidcError::InvalidUrl {
+                field: "redirect_url",
+                reason: e.to_string(),
+            })?;
+        // Redirects are never followed: a token endpoint that redirects could
+        // otherwise send the authorization code somewhere else.
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(provider.connect_timeout)
+            .timeout(provider.request_timeout)
+            .build()
+            .map_err(|e| OidcError::HttpClient(e.to_string()))?;
+        let metadata = Metadata::discover_async(issuer_url, &http)
+            .await
+            .map_err(|e| OidcError::Discovery(error_chain(&e)))?;
+        if metadata.token_endpoint().is_none() {
+            return Err(OidcError::NoTokenEndpoint);
+        }
+        let methods = metadata
+            .additional_metadata()
+            .code_challenge_methods_supported
+            .as_deref();
+        if !supports_s256(methods) {
+            return Err(OidcError::PkceS256Unsupported);
+        }
+        let app_origin = redirect_url.url().origin().ascii_serialization();
+        let client = CoreClient::from_provider_metadata(
+            metadata,
+            ClientId::new(provider.client_id.clone()),
+            provider.secret.clone().map(ClientSecret::new),
+        )
+        .set_redirect_uri(redirect_url);
+        Ok(Arc::new(Self {
+            client,
+            http,
+            issuer: IssuerId::new(provider.issuer_url.clone()),
+            app_origin,
+            sessions,
+            clock,
+            session_ttl,
+            pending: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    pub(crate) fn router(self: Arc<Self>) -> Router {
+        Router::new()
+            .route("/login", get(login))
+            .route("/callback", get(callback))
+            .route("/logout", post(logout))
+            .with_state(self)
+    }
+
+    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<String, Pending>> {
+        // Every critical section is a single map operation or a retain, so a
+        // panic cannot leave the map half-updated.
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Records a started login, or refuses when too many are in flight.
+    fn remember(&self, state: String, pending: Pending) -> bool {
+        let now = self.clock.now();
+        let mut map = self.pending();
+        if map.len() >= MAX_PENDING_LOGINS {
+            map.retain(|_, p| !expired(p.started, now));
+        }
+        if map.len() >= MAX_PENDING_LOGINS {
+            return false;
+        }
+        map.insert(state, pending);
+        true
+    }
+}
+
+fn expired(started: SystemTime, now: SystemTime) -> bool {
+    now >= started + LOGIN_TTL
+}
+
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut src = err.source();
+    while let Some(e) = src {
+        out.push_str(": ");
+        out.push_str(&e.to_string());
+        src = e.source();
+    }
+    out
+}
+
+/// 32 bytes from a CSPRNG, base64url without padding.
+fn random_token() -> String {
+    let bytes: [u8; 32] = rand::random();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn cookie(name: &str, value: &str, max_age: Duration) -> HeaderValue {
+    let s = format!(
+        "{name}={value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={}",
+        max_age.as_secs()
+    );
+    HeaderValue::from_str(&s).expect("cookie names and values are base64url")
+}
+
+fn clear_cookie(name: &str) -> HeaderValue {
+    cookie(name, "", Duration::ZERO)
+}
+
+fn see_other(location: &str, cookies: &[HeaderValue]) -> Response {
+    let mut resp = StatusCode::SEE_OTHER.into_response();
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(location) {
+        h.insert(header::LOCATION, v);
+    }
+    for c in cookies {
+        h.append(header::SET_COOKIE, c.clone());
+    }
+    resp
+}
+
+/// The structured audit event for one audit point. Hosts collect these by
+/// installing a `tracing` subscriber that accepts the `janiform::audit`
+/// target.
+fn audit(point: AuditPoint, outcome: Outcome, who: Option<&Principal>) {
+    let point = match point {
+        AuditPoint::Login => "login",
+        AuditPoint::Callback => "callback",
+        AuditPoint::Logout => "logout",
+    };
+    let subject = who.map(|p| p.subject.as_str());
+    let issuer = who.map(|p| p.issuer.as_str());
+    match outcome {
+        Outcome::Ok => tracing::info!(
+            target: "janiform::audit",
+            point,
+            outcome = "ok",
+            subject,
+            issuer,
+        ),
+        Outcome::Rejected(reason) => tracing::warn!(
+            target: "janiform::audit",
+            point,
+            outcome = "rejected",
+            reason,
+            subject,
+            issuer,
+        ),
+        Outcome::Error(reason) => tracing::error!(
+            target: "janiform::audit",
+            point,
+            outcome = "error",
+            reason,
+            subject,
+            issuer,
+        ),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Outcome {
+    Ok,
+    /// The request was refused; the reason is a stable machine-readable tag.
+    Rejected(&'static str),
+    /// Janiform or a dependency failed.
+    Error(&'static str),
+}
+
+async fn login(State(oidc): State<Arc<Oidc>>) -> Response {
+    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+    let (url, state, nonce) = oidc
+        .client
+        .authorize_url(
+            CoreAuthenticationFlow::AuthorizationCode,
+            CsrfToken::new_random,
+            Nonce::new_random,
+        )
+        .set_pkce_challenge(challenge)
+        .url();
+    let pending = Pending {
+        nonce,
+        verifier,
+        started: oidc.clock.now(),
+    };
+    if !oidc.remember(state.secret().clone(), pending) {
+        audit(AuditPoint::Login, Outcome::Error("too_many_pending"), None);
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    audit(AuditPoint::Login, Outcome::Ok, None);
+    see_other(
+        url.as_str(),
+        &[cookie(LOGIN_COOKIE, state.secret(), LOGIN_TTL)],
+    )
+}
+
+#[derive(Deserialize)]
+struct CallbackParams {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+/// Why a callback was refused, and the status it answers with.
+fn reject(reason: &'static str, status: StatusCode) -> Response {
+    audit(AuditPoint::Callback, Outcome::Rejected(reason), None);
+    // The login cookie is spent either way.
+    let mut resp = status.into_response();
+    resp.headers_mut()
+        .append(header::SET_COOKIE, clear_cookie(LOGIN_COOKIE));
+    resp
+}
+
+async fn callback(
+    State(oidc): State<Arc<Oidc>>,
+    headers: HeaderMap,
+    Query(params): Query<CallbackParams>,
+) -> Response {
+    let Some(state) = params.state else {
+        return reject("missing_state", StatusCode::BAD_REQUEST);
+    };
+    // The state must come back to the browser that started the login: a
+    // callback carrying someone else's state is a login CSRF attempt.
+    if single_cookie(&headers, LOGIN_COOKIE) != Some(state.as_str()) {
+        return reject("state_mismatch", StatusCode::BAD_REQUEST);
+    }
+    // Single use: the pending login is consumed by its first callback.
+    let Some(pending) = oidc.pending().remove(&state) else {
+        return reject("unknown_state", StatusCode::BAD_REQUEST);
+    };
+    if expired(pending.started, oidc.clock.now()) {
+        return reject("login_expired", StatusCode::BAD_REQUEST);
+    }
+    if params.error.is_some() {
+        return reject("provider_error", StatusCode::BAD_REQUEST);
+    }
+    let Some(code) = params.code else {
+        return reject("missing_code", StatusCode::BAD_REQUEST);
+    };
+
+    let Ok(request) = oidc.client.exchange_code(AuthorizationCode::new(code)) else {
+        audit(
+            AuditPoint::Callback,
+            Outcome::Error("no_token_endpoint"),
+            None,
+        );
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let token = match request
+        .set_pkce_verifier(pending.verifier)
+        .request_async(&oidc.http)
+        .await
+    {
+        Ok(token) => token,
+        Err(RequestTokenError::ServerResponse(err)) => {
+            tracing::debug!(error = %err, "token endpoint refused the code");
+            return reject("code_rejected", StatusCode::BAD_REQUEST);
+        }
+        Err(err) => {
+            tracing::warn!(error = %error_chain(&err), "token exchange failed");
+            audit(AuditPoint::Callback, Outcome::Error("token_exchange"), None);
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+    let Some(id_token) = token.id_token() else {
+        return reject("no_id_token", StatusCode::BAD_REQUEST);
+    };
+    let clock = oidc.clock.clone();
+    let verifier = oidc
+        .client
+        .id_token_verifier()
+        .set_time_fn(move || DateTime::<Utc>::from(clock.now()))
+        .set_allowed_algs(ASYMMETRIC_ALGS);
+    let claims = match id_token.claims(&verifier, &pending.nonce) {
+        Ok(claims) => claims,
+        Err(err) => {
+            tracing::debug!(error = %err, "ID token rejected");
+            return reject("id_token_invalid", StatusCode::BAD_REQUEST);
+        }
+    };
+
+    let record = SessionRecord {
+        id: SessionId::new(random_token()),
+        subject: SubjectId::new(claims.subject().as_str()),
+        issuer: oidc.issuer.clone(),
+        expires_at: oidc.clock.now() + oidc.session_ttl,
+    };
+    let principal = record.principal();
+    if let Err(err) = oidc.sessions.save(record).await {
+        tracing::warn!(error = %err, "session store save failed");
+        audit(
+            AuditPoint::Callback,
+            Outcome::Error("session_store"),
+            Some(&principal),
+        );
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    audit(AuditPoint::Callback, Outcome::Ok, Some(&principal));
+    see_other(
+        AFTER_AUTH,
+        &[
+            cookie(SESSION_COOKIE, principal.session.as_str(), oidc.session_ttl),
+            clear_cookie(LOGIN_COOKIE),
+        ],
+    )
+}
+
+async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
+    // A browser names the page that sent a POST in `Origin`. A logout posted
+    // from another origin (a sibling domain is same-site, so its POST still
+    // carries the session cookie) is a forgery, and nothing changes.
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        if origin.as_bytes() != oidc.app_origin.as_bytes() {
+            audit(AuditPoint::Logout, Outcome::Rejected("cross_origin"), None);
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    // Without a session cookie there is nothing to end. Do not clear
+    // cookies either: a forged cross-site POST arrives without the
+    // SameSite=Lax session cookie, yet the browser would still apply a
+    // clearing Set-Cookie to the real one.
+    let Some(id) = session_cookie(&headers) else {
+        audit(AuditPoint::Logout, Outcome::Rejected("no_session"), None);
+        return see_other(AFTER_AUTH, &[]);
+    };
+    let who = match oidc.sessions.load(id.clone()).await {
+        Ok(rec) => rec.map(|r| r.principal()),
+        Err(_) => None,
+    };
+    if let Err(err) = oidc.sessions.revoke(id).await {
+        // The session may still be valid server-side, so do not tell the
+        // browser it is signed out.
+        tracing::warn!(error = %err, "session store revoke failed");
+        audit(
+            AuditPoint::Logout,
+            Outcome::Error("session_store"),
+            who.as_ref(),
+        );
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    audit(AuditPoint::Logout, Outcome::Ok, who.as_ref());
+    see_other(AFTER_AUTH, &[clear_cookie(SESSION_COOKIE)])
+}
+
+/// The Dex harness the integration tests use, shared with the unit tests.
+#[cfg(test)]
+#[path = "../tests/common/dex.rs"]
+mod test_dex;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use http::{header, Request, StatusCode};
+    use openidconnect::Nonce;
+    use tower::ServiceExt;
+
+    use super::{supports_s256, Oidc, LOGIN_COOKIE};
+    use crate::{MemorySessionStore, ProviderConfig, SystemClock};
+
+    use super::test_dex as dex;
+
+    #[test]
+    fn s256_is_required_only_when_methods_are_listed() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(supports_s256(None));
+        assert!(supports_s256(Some(&s(&["S256"]))));
+        assert!(supports_s256(Some(&s(&["plain", "S256"]))));
+        assert!(!supports_s256(Some(&s(&["plain"]))));
+        assert!(!supports_s256(Some(&s(&[]))));
+    }
+
+    /// Runs one login through Dex. When `expect_nonce` is given, the pending
+    /// login is made to expect that nonce instead of the one sent to Dex.
+    async fn login(dex: &dex::Dex, oidc: &Arc<Oidc>, expect_nonce: Option<&str>) -> StatusCode {
+        let router = oidc.clone().router();
+        let resp = router
+            .clone()
+            .oneshot(Request::get("/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let authorize = resp.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let set = resp.headers()[header::SET_COOKIE].to_str().unwrap();
+        let state = set
+            .strip_prefix(&format!("{LOGIN_COOKIE}="))
+            .and_then(|v| v.split(';').next())
+            .unwrap()
+            .to_string();
+        if let Some(nonce) = expect_nonce {
+            oidc.pending().get_mut(&state).unwrap().nonce = Nonce::new(nonce.to_string());
+        }
+        let callback = dex.sign_in(&authorize, dex::USERS[0]).await;
+        let callback = callback.strip_prefix("/auth").unwrap();
+        let req = Request::get(callback)
+            .header(header::COOKIE, format!("{LOGIN_COOKIE}={state}"))
+            .body(Body::empty())
+            .unwrap();
+        router.oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn an_id_token_minted_for_another_nonce_is_rejected() {
+        let dex = dex::Dex::start().await;
+        let provider = ProviderConfig::new(&dex.issuer, dex::CLIENT_ID, dex::REDIRECT_URL)
+            .with_secret(dex::APP_SECRET);
+        let oidc = Oidc::discover(
+            &provider,
+            Arc::new(MemorySessionStore::default()),
+            Arc::new(SystemClock),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert_eq!(login(&dex, &oidc, None).await, StatusCode::SEE_OTHER);
+        assert_eq!(
+            login(&dex, &oidc, Some("a-nonce-dex-never-saw")).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
