@@ -13,11 +13,11 @@ use common::fake_idp::{FakeIdp, APP_SECRET, CLIENT_ID, REDIRECT_URL, SUBJECT};
 use common::{app_audited, App, Browser};
 use http::{Method, StatusCode};
 use janiform::{
-    AuditMode, AuditOutcome, AuditPoint, IssuerId, OnFail, ProviderConfig, SubjectId,
+    AuditMode, AuditOutcome, AuditPoint, IssuerId, OnFail, ProviderConfig, SubjectId, LOGIN_COOKIE,
     SESSION_COOKIE,
 };
 
-use AuditOutcome::{Ok, Rejected};
+use AuditOutcome::{Error, Ok, Rejected};
 use AuditPoint::{Callback, Login, Logout};
 
 async fn setup(audit: AuditMode) -> (FakeIdp, App) {
@@ -160,4 +160,125 @@ async fn a_rejected_login_write_answers_with_the_host_status_and_no_cookie() {
     assert!(resp.headers().get(http::header::SET_COOKIE).is_none());
     assert!(b.cookies.is_empty());
     assert_eq!(sink.summary(), vec![(Login, Ok, None)]);
+}
+
+/// Whether `resp` clears the cookie `name`.
+fn clears(resp: &http::Response<axum::body::Body>, name: &str) -> bool {
+    resp.headers()
+        .get_all(http::header::SET_COOKIE)
+        .iter()
+        .any(|v| {
+            let v = v.to_str().unwrap();
+            v.starts_with(&format!("{name}=;")) && v.contains("Max-Age=0")
+        })
+}
+
+/// Whether `resp` sets the cookie `name` to a value.
+fn sets(resp: &http::Response<axum::body::Body>, name: &str) -> bool {
+    resp.headers()
+        .get_all(http::header::SET_COOKIE)
+        .iter()
+        .any(|v| {
+            let v = v.to_str().unwrap();
+            v.starts_with(&format!("{name}=")) && !v.contains("Max-Age=0")
+        })
+}
+
+#[tokio::test]
+async fn a_session_save_failure_after_an_acked_write_adds_a_second_record() {
+    let sink = Sink::acking();
+    let on_fail = Decide::new(OnFail::Proceed);
+    let (idp, app) = setup(required(&sink, &on_fail)).await;
+    app.store.fail_saves();
+
+    let mut b = Browser::default();
+    let callback = to_callback(&idp, &app, &mut b).await;
+    let resp = b.get(&app, &callback).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!sets(&resp, SESSION_COOKIE));
+    assert_eq!(
+        sink.summary(),
+        vec![
+            (Login, Ok, None),
+            (Callback, Ok, None),
+            (Callback, Error, Some("session_store")),
+        ]
+    );
+    let records = sink.records();
+    assert_eq!(records[2].subject, Some(SubjectId::new(SUBJECT)));
+    assert_eq!(records[2].issuer, Some(IssuerId::new(idp.issuer.clone())));
+}
+
+#[tokio::test]
+async fn a_failed_callback_write_that_may_proceed_completes_the_login() {
+    let sink = Sink::failing();
+    let on_fail = Decide::new(OnFail::Proceed);
+    let (idp, app) = setup(required(&sink, &on_fail)).await;
+
+    let mut b = Browser::default();
+    let callback = to_callback(&idp, &app, &mut b).await;
+    let resp = b.get(&app, &callback).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(sets(&resp, SESSION_COOKIE));
+    assert_eq!(b.whoami(&app).await, Result::Ok(SUBJECT.to_string()));
+    assert_eq!(app.store.saves(), 1);
+    assert_eq!(on_fail.asked(), vec![Login, Callback]);
+}
+
+#[tokio::test]
+async fn a_rejected_callback_write_saves_no_session_and_sets_no_cookie() {
+    let sink = Sink::failing_at(&[Callback]);
+    let on_fail = Decide::new(OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE));
+    let (idp, app) = setup(required(&sink, &on_fail)).await;
+
+    let mut b = Browser::default();
+    let callback = to_callback(&idp, &app, &mut b).await;
+    let resp = b.get(&app, &callback).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!sets(&resp, SESSION_COOKIE));
+    assert!(clears(&resp, LOGIN_COOKIE));
+    assert_eq!(app.store.saves(), 0);
+    assert!(b.cookies.is_empty());
+    assert_eq!(b.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
+    assert_eq!(
+        sink.summary(),
+        vec![(Login, Ok, None), (Callback, Ok, None)]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_write_never_turns_a_refused_callback_into_a_login() {
+    // Rejected: the host's status, and the login cookie is spent.
+    let sink = Sink::failing_at(&[Callback]);
+    let on_fail = Decide::new(OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE));
+    let (idp, app) = setup(required(&sink, &on_fail)).await;
+    let mut b = Browser::default();
+    let callback = to_callback(&idp, &app, &mut b).await;
+    let state = callback.split("state=").nth(1).unwrap().to_string();
+    let denied = format!("/auth/callback?error=access_denied&state={state}");
+    let resp = b.get(&app, &denied).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(clears(&resp, LOGIN_COOKIE));
+    assert!(!sets(&resp, SESSION_COOKIE));
+    assert_eq!(
+        sink.summary(),
+        vec![
+            (Login, Ok, None),
+            (Callback, Rejected, Some("provider_error"))
+        ]
+    );
+
+    // Proceed: janiform's own refusal stands.
+    let sink = Sink::failing_at(&[Callback]);
+    let on_fail = Decide::new(OnFail::Proceed);
+    let (idp, app) = setup(required(&sink, &on_fail)).await;
+    let mut b = Browser::default();
+    let callback = to_callback(&idp, &app, &mut b).await;
+    let mut replayer = b.clone();
+    assert_eq!(b.get(&app, &callback).await.status(), StatusCode::SEE_OTHER);
+    let replay = replayer.get(&app, &callback).await;
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    assert!(clears(&replay, LOGIN_COOKIE));
+    assert!(!sets(&replay, SESSION_COOKIE));
+    assert_eq!(app.store.saves(), 1);
 }

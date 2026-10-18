@@ -432,14 +432,14 @@ struct CallbackParams {
 
 /// Why a callback was refused, and the status it answers with.
 async fn reject(oidc: &Oidc, reason: &'static str, status: StatusCode) -> Response {
-    let _ = oidc
+    let decision = oidc
         .audit(AuditPoint::Callback, Outcome::Rejected(reason), None)
         .await;
     // The login cookie is spent either way.
     let mut resp = status.into_response();
     resp.headers_mut()
         .append(header::SET_COOKIE, clear_cookie(LOGIN_COOKIE));
-    resp
+    overrule(decision, resp)
 }
 
 async fn callback(
@@ -470,14 +470,14 @@ async fn callback(
     };
 
     let Ok(request) = oidc.client.exchange_code(AuthorizationCode::new(code)) else {
-        let _ = oidc
+        let decision = oidc
             .audit(
                 AuditPoint::Callback,
                 Outcome::Error("no_token_endpoint"),
                 None,
             )
             .await;
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return overrule(decision, StatusCode::INTERNAL_SERVER_ERROR.into_response());
     };
     let token = match request
         .set_pkce_verifier(pending.verifier)
@@ -491,10 +491,10 @@ async fn callback(
         }
         Err(err) => {
             tracing::warn!(error = %error_chain(&err), "token exchange failed");
-            let _ = oidc
+            let decision = oidc
                 .audit(AuditPoint::Callback, Outcome::Error("token_exchange"), None)
                 .await;
-            return StatusCode::BAD_GATEWAY.into_response();
+            return overrule(decision, StatusCode::BAD_GATEWAY.into_response());
         }
     };
     let Some(id_token) = token.id_token() else {
@@ -521,20 +521,29 @@ async fn callback(
         expires_at: oidc.clock.now() + oidc.session_ttl,
     };
     let principal = record.principal();
+    // The record is written before the session exists, so a rejected write
+    // leaves no session behind.
+    if let OnFail::Reject(status) = oidc
+        .write(AuditPoint::Callback, Outcome::Ok, Some(&principal))
+        .await
+    {
+        let mut resp = status.into_response();
+        resp.headers_mut()
+            .append(header::SET_COOKIE, clear_cookie(LOGIN_COOKIE));
+        return resp;
+    }
     if let Err(err) = oidc.sessions.save(record).await {
         tracing::warn!(error = %err, "session store save failed");
-        let _ = oidc
+        let decision = oidc
             .audit(
                 AuditPoint::Callback,
                 Outcome::Error("session_store"),
                 Some(&principal),
             )
             .await;
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return overrule(decision, StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
-    let _ = oidc
-        .audit(AuditPoint::Callback, Outcome::Ok, Some(&principal))
-        .await;
+    trace(AuditPoint::Callback, Outcome::Ok, Some(&principal));
     see_other(
         AFTER_AUTH,
         &[
