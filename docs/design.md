@@ -32,7 +32,7 @@ janiform covers four concerns:
 | Concern | What janiform provides |
 |---|---|
 | Authentication and identity | Resolving the caller to a `Principal` |
-| Authorization | A decision for a principal, an action and a resource (planned; see [Policy](#policy-planned)) |
+| Authorization | A decision for a principal, an action and a resource (see [Policy](#policy)) |
 | Session lifecycle | Creating, expiring and revoking sessions |
 | Audit and accounting | Events for its own decisions and session changes (see [The audit boundary](#the-audit-boundary-permitted-is-not-completed)) |
 
@@ -66,7 +66,7 @@ The host supplies the things only it can know or own:
   [The audit boundary](#the-audit-boundary-permitted-is-not-completed)).
 
 janiform owns the protocol work behind the routes, the session lifecycle,
-the decision itself once policy lands, and the events that report them.
+the policy decision itself, and the events that report them.
 
 ## Identity
 
@@ -130,27 +130,39 @@ and a host picks the one it needs:
 How this is built, including the order of each write relative to the state
 change it records, is in [ADR-0006](adr/0006-required-audit-delivery.md).
 
-## Policy (planned)
+## Policy
 
-Nothing in this section is merged. It describes the direction of work in
-progress.
-
-- **Engine.** The policy engine is Cedar (the `cedar-policy` crate),
-  selected by the maintainer. ADR-0007 will record the selection when the
-  policy work lands.
-- **Check.** A host will ask for a decision with
-  `check(principal, action, resource, facts)`, where the facts are the
-  host's domain facts for this request. The answer is allow or deny, and
-  the host enforces it. The exact signature is not settled.
-- **Errors.** The planned `check` returns a `Result`, so an evaluation
-  error is distinct from a decision.
-- **Audit.** `check` becomes an audit point when policy lands
-  ([ADR-0001](adr/0001-non-rejecting-principal-layer.md)). Under required
-  delivery, a failed write is reported in the result of `check` rather than
-  failing it, so the host decides what it means.
-- **Policy changes.** A policy change between two requests is meant to take
-  effect on the second: a session does not freeze permissions. How policies
-  are supplied and updated is not designed yet.
+- **Engine.** Policies are Cedar, through the `cedar-policy` crate.
+  [ADR-0007](adr/0007-check-and-cedar.md) records the selection. Policies
+  are parsed together with a schema and validated against it before any
+  store holds them.
+- **Check.** A host asks for a decision with `Janiform::check(principal,
+  action, resource, facts)`, an async method that returns
+  `Result<Checked, CheckError>`. The facts are the host's trusted domain
+  facts for this request. `Checked` carries the `decision`, `Allow` or
+  `Deny`, and the `audit` result. The host enforces the decision.
+- **Errors.** No store attached, a store failure, or a request that does
+  not fit the schema returns a `CheckError`, never a decision. A host
+  treats each as a refusal.
+- **Deny on error.** Cedar denies by default. A policy that raises an
+  error at evaluation makes the decision `Deny`, with reason
+  `policy_error`, so an erroring `forbid` cannot let a `permit` through.
+- **Permitted, not performed.** `Decision::Allow` says the caller may
+  perform the operation, not that it was performed or committed.
+- **Audit.** Every check is an audit point. Under required delivery the
+  check writes its record and awaits the sink before it returns. A failed
+  write is reported in `Checked.audit`, not as a failed call, and is logged
+  at `warn`; the decision is unchanged and the host decides what it means.
+  A host that wraps `check` in its own timeout and gives up gets no
+  decision, while the record, even an `Allow`, may already be in the sink.
+- **Policy store.** Policies sit behind the host-supplied `PolicyStore`
+  trait, read once on every check. `MemoryPolicyStore` is an in-process
+  store whose `replace()` takes only validated `Policies`. The host may
+  register probes, requests a candidate set must evaluate without error,
+  optionally with a required decision; `replace()` refuses a candidate that
+  fails one and leaves the live set unchanged.
+- **Policy changes.** A change takes effect on the next check, without a
+  new login: a session does not freeze permissions.
 
 ## How work is scoped
 
@@ -206,5 +218,4 @@ and a new guarantee needs new acceptance cases.
 
 - Audit delivery beyond the contract above: retrying and buffering in the
   sink.
-- How policies are supplied and updated (see [Policy](#policy-planned)).
 - The shape of the management API.
