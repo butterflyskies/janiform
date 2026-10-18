@@ -584,6 +584,11 @@ async fn callback(
         .write(AuditPoint::Callback, Outcome::Ok, Some(&principal))
         .await
     {
+        trace(
+            AuditPoint::Callback,
+            Outcome::Rejected("audit_write"),
+            Some(&principal),
+        );
         return rejected_callback(status);
     }
     if let Err(err) = oidc.sessions.save(record).await {
