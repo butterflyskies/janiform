@@ -31,8 +31,10 @@ Several questions follow:
 ## Decision
 - **Cedar.** Policies are Cedar (`cedar-policy` 4.x), evaluated in-line with
   no blocking-thread handoff. Cedar types stay inside janiform: the public
-  API is `Action`, `Resource`, `Facts`, `Decision`, `Checked`, `Policies`,
-  the policy store types and their errors.
+  API for checks is `Action`, `Resource`, `Facts`, `FactValue`,
+  `EntityRef`, `Decision`, `Checked` and `CheckError`; for policies it is
+  `Policies`, `PolicyError`, `PolicyStore`, `PolicyStoreError`,
+  `MemoryPolicyStore`, `Probe` and `ReplaceError`.
 - **Schema required, validated at construction.**
   `Policies::parse(policy_src, schema_src)` parses the policies and the
   schema and validates the policies against the schema in strict mode. It
@@ -109,10 +111,13 @@ Several questions follow:
 - **No feature gate.** `cedar-policy` is a normal dependency.
 
 ## Alternatives considered
-- **Open Policy Agent (Rego).** It runs as a separate daemon or through a
-  WebAssembly runtime rather than as a Rust library, and a forbid that
-  overrides a permit is a convention each policy author writes, not a rule
-  of the language.
+- **Open Policy Agent (Rego).** Rego can run in-process, through a Rust
+  interpreter such as `regorus`, so the daemon is not the obstacle. But a
+  forbid that overrides a permit is a convention each policy author writes
+  into the rules that combine decisions, not a rule of the language: a set
+  that combines them differently lets a permit through a matching deny.
+  Cedar evaluates every policy and lets any matching `forbid` win, so that
+  precedence holds whoever wrote the set.
 - **Oso (Polar) or Casbin.** Neither validates policies against a schema of
   the host's types before they go live, which is what keeps evaluation
   errors rare here.
