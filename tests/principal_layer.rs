@@ -1,5 +1,7 @@
 //! The principal layer and extractor, end to end through an axum router.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -29,6 +31,10 @@ struct Harness {
 }
 
 fn harness() -> Harness {
+    harness_audited(AuditMode::DiagnosticOnly)
+}
+
+fn harness_audited(audit: AuditMode) -> Harness {
     let store = Arc::new(MemorySessionStore::default());
     let jf = Janiform::new(
         Config {
@@ -36,7 +42,7 @@ fn harness() -> Harness {
             session_ttl: Duration::from_secs(3600),
         },
         store.clone(),
-        AuditMode::DiagnosticOnly,
+        audit,
     )
     .unwrap();
     let seen = Seen::default();
@@ -307,4 +313,46 @@ async fn a_live_session_expires_as_the_host_clock_advances() {
         get_protected(&h.app, Some(&cookie)).await,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn the_principal_layer_never_writes_audit_records() {
+    // The layer only reads an existing session; it is not an audit point,
+    // so required audit adds nothing to it, whatever the request carries.
+    let sink = common::audit::Sink::acking();
+    let on_fail = common::audit::Decide::new(janiform::OnFail::Proceed);
+    let h = harness_audited(common::audit::required(&sink, &on_fail));
+    h.store
+        .save(record("s-alice", "alice", in_an_hour()))
+        .await
+        .unwrap();
+    h.store
+        .save(record(
+            "s-old",
+            "alice",
+            SystemTime::now() - Duration::from_secs(1),
+        ))
+        .await
+        .unwrap();
+    let cookies = [
+        None,
+        Some(session_cookie("s-alice")),
+        Some(session_cookie("s-old")),
+        Some(session_cookie("never-saved")),
+        Some(format!(
+            "{}; {}",
+            session_cookie("s-alice"),
+            session_cookie("s-old")
+        )),
+    ];
+    for cookie in &cookies {
+        get_protected(&h.app, cookie.as_deref()).await;
+    }
+    assert_eq!(
+        h.seen.lock().unwrap().len(),
+        1,
+        "the live session got through"
+    );
+    assert!(sink.records().is_empty(), "{:?}", sink.records());
+    assert!(on_fail.asked().is_empty());
 }

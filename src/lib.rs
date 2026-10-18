@@ -39,10 +39,6 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct Janiform {
     config: Config,
     sessions: Arc<dyn SessionStore>,
-    #[expect(
-        dead_code,
-        reason = "read once AuditMode::Required is supported (increment 2)"
-    )]
     audit: AuditMode,
     clock: Arc<dyn Clock>,
 }
@@ -52,9 +48,7 @@ impl Janiform {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::ZeroSessionTtl`] when `cfg.session_ttl` is zero, and
-    /// [`ConfigError::AuditModeUnsupported`] for [`AuditMode::Required`],
-    /// which is not supported until increment 2.
+    /// [`ConfigError::ZeroSessionTtl`] when `cfg.session_ttl` is zero.
     pub fn new(
         cfg: Config,
         sessions: Arc<dyn SessionStore>,
@@ -62,9 +56,6 @@ impl Janiform {
     ) -> Result<Self, ConfigError> {
         if cfg.session_ttl.is_zero() {
             return Err(ConfigError::ZeroSessionTtl);
-        }
-        if let AuditMode::Required { .. } = audit {
-            return Err(ConfigError::AuditModeUnsupported);
         }
         Ok(Self {
             config: cfg,
@@ -112,6 +103,7 @@ impl Janiform {
             self.sessions.clone(),
             self.clock.clone(),
             self.config.session_ttl,
+            self.audit.clone(),
         )
         .await?;
         Ok(oidc.router())

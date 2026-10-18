@@ -25,7 +25,7 @@ use openidconnect::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::audit::AuditPoint;
+use crate::audit::{AuditMode, AuditOutcome, AuditPoint, AuditRecord, OnFail};
 use crate::clock::Clock;
 use crate::config::ProviderConfig;
 use crate::cookie::single_cookie;
@@ -152,6 +152,7 @@ pub(crate) struct Oidc {
     sessions: Arc<dyn SessionStore>,
     clock: Arc<dyn Clock>,
     session_ttl: Duration,
+    audit: AuditMode,
     pending: Mutex<HashMap<String, Pending>>,
 }
 
@@ -161,6 +162,7 @@ impl Oidc {
         sessions: Arc<dyn SessionStore>,
         clock: Arc<dyn Clock>,
         session_ttl: Duration,
+        audit: AuditMode,
     ) -> Result<Arc<Self>, OidcError> {
         let issuer_url =
             IssuerUrl::new(provider.issuer_url.clone()).map_err(|e| OidcError::InvalidUrl {
@@ -208,6 +210,7 @@ impl Oidc {
             sessions,
             clock,
             session_ttl,
+            audit,
             pending: Mutex::new(HashMap::new()),
         }))
     }
@@ -240,6 +243,43 @@ impl Oidc {
         }
         map.insert(state, pending);
         true
+    }
+
+    /// Audits one outcome at `point`: the `tracing` event, and with
+    /// [`AuditMode::Required`] a record written to the host's sink. When the
+    /// write fails, the host's [`crate::OnAuditFailure`] decides.
+    async fn audit(&self, point: AuditPoint, outcome: Outcome, who: Option<&Principal>) -> OnFail {
+        trace(point, outcome, who);
+        self.write(point, outcome, who).await
+    }
+
+    /// Writes the record for one outcome at `point` when audit is required.
+    /// Without required audit, and once the sink acknowledges, the request
+    /// proceeds.
+    async fn write(&self, point: AuditPoint, outcome: Outcome, who: Option<&Principal>) -> OnFail {
+        let AuditMode::Required { sink, on_fail } = &self.audit else {
+            return OnFail::Proceed;
+        };
+        let (kind, reason) = match outcome {
+            Outcome::Ok => (AuditOutcome::Ok, None),
+            Outcome::Rejected(r) => (AuditOutcome::Rejected, Some(r)),
+            Outcome::Error(r) => (AuditOutcome::Error, Some(r)),
+        };
+        let rec = AuditRecord {
+            point,
+            outcome: kind,
+            reason,
+            subject: who.map(|p| p.subject.clone()),
+            issuer: who.map(|p| p.issuer.clone()),
+            at: self.clock.now(),
+        };
+        match sink.write(rec).await {
+            Ok(()) => OnFail::Proceed,
+            Err(err) => {
+                tracing::warn!(error = %err, point = ?point, "audit write failed");
+                on_fail.decide(point, &err)
+            }
+        }
     }
 }
 
@@ -291,7 +331,7 @@ fn see_other(location: &str, cookies: &[HeaderValue]) -> Response {
 /// The structured audit event for one audit point. Hosts collect these by
 /// installing a `tracing` subscriber that accepts the `janiform::audit`
 /// target.
-fn audit(point: AuditPoint, outcome: Outcome, who: Option<&Principal>) {
+fn trace(point: AuditPoint, outcome: Outcome, who: Option<&Principal>) {
     let point = match point {
         AuditPoint::Login => "login",
         AuditPoint::Callback => "callback",
@@ -352,10 +392,12 @@ async fn login(State(oidc): State<Arc<Oidc>>) -> Response {
         started: oidc.clock.now(),
     };
     if !oidc.remember(state.secret().clone(), pending) {
-        audit(AuditPoint::Login, Outcome::Error("too_many_pending"), None);
+        let _ = oidc
+            .audit(AuditPoint::Login, Outcome::Error("too_many_pending"), None)
+            .await;
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    audit(AuditPoint::Login, Outcome::Ok, None);
+    let _ = oidc.audit(AuditPoint::Login, Outcome::Ok, None).await;
     see_other(
         url.as_str(),
         &[cookie(LOGIN_COOKIE, state.secret(), LOGIN_TTL)],
@@ -370,8 +412,10 @@ struct CallbackParams {
 }
 
 /// Why a callback was refused, and the status it answers with.
-fn reject(reason: &'static str, status: StatusCode) -> Response {
-    audit(AuditPoint::Callback, Outcome::Rejected(reason), None);
+async fn reject(oidc: &Oidc, reason: &'static str, status: StatusCode) -> Response {
+    let _ = oidc
+        .audit(AuditPoint::Callback, Outcome::Rejected(reason), None)
+        .await;
     // The login cookie is spent either way.
     let mut resp = status.into_response();
     resp.headers_mut()
@@ -385,33 +429,35 @@ async fn callback(
     Query(params): Query<CallbackParams>,
 ) -> Response {
     let Some(state) = params.state else {
-        return reject("missing_state", StatusCode::BAD_REQUEST);
+        return reject(&oidc, "missing_state", StatusCode::BAD_REQUEST).await;
     };
     // The state must come back to the browser that started the login: a
     // callback carrying someone else's state is a login CSRF attempt.
     if single_cookie(&headers, LOGIN_COOKIE) != Some(state.as_str()) {
-        return reject("state_mismatch", StatusCode::BAD_REQUEST);
+        return reject(&oidc, "state_mismatch", StatusCode::BAD_REQUEST).await;
     }
     // Single use: the pending login is consumed by its first callback.
     let Some(pending) = oidc.pending().remove(&state) else {
-        return reject("unknown_state", StatusCode::BAD_REQUEST);
+        return reject(&oidc, "unknown_state", StatusCode::BAD_REQUEST).await;
     };
     if expired(pending.started, oidc.clock.now()) {
-        return reject("login_expired", StatusCode::BAD_REQUEST);
+        return reject(&oidc, "login_expired", StatusCode::BAD_REQUEST).await;
     }
     if params.error.is_some() {
-        return reject("provider_error", StatusCode::BAD_REQUEST);
+        return reject(&oidc, "provider_error", StatusCode::BAD_REQUEST).await;
     }
     let Some(code) = params.code else {
-        return reject("missing_code", StatusCode::BAD_REQUEST);
+        return reject(&oidc, "missing_code", StatusCode::BAD_REQUEST).await;
     };
 
     let Ok(request) = oidc.client.exchange_code(AuthorizationCode::new(code)) else {
-        audit(
-            AuditPoint::Callback,
-            Outcome::Error("no_token_endpoint"),
-            None,
-        );
+        let _ = oidc
+            .audit(
+                AuditPoint::Callback,
+                Outcome::Error("no_token_endpoint"),
+                None,
+            )
+            .await;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let token = match request
@@ -422,16 +468,18 @@ async fn callback(
         Ok(token) => token,
         Err(RequestTokenError::ServerResponse(err)) => {
             tracing::debug!(error = %err, "token endpoint refused the code");
-            return reject("code_rejected", StatusCode::BAD_REQUEST);
+            return reject(&oidc, "code_rejected", StatusCode::BAD_REQUEST).await;
         }
         Err(err) => {
             tracing::warn!(error = %error_chain(&err), "token exchange failed");
-            audit(AuditPoint::Callback, Outcome::Error("token_exchange"), None);
+            let _ = oidc
+                .audit(AuditPoint::Callback, Outcome::Error("token_exchange"), None)
+                .await;
             return StatusCode::BAD_GATEWAY.into_response();
         }
     };
     let Some(id_token) = token.id_token() else {
-        return reject("no_id_token", StatusCode::BAD_REQUEST);
+        return reject(&oidc, "no_id_token", StatusCode::BAD_REQUEST).await;
     };
     let clock = oidc.clock.clone();
     let verifier = oidc
@@ -443,7 +491,7 @@ async fn callback(
         Ok(claims) => claims,
         Err(err) => {
             tracing::debug!(error = %err, "ID token rejected");
-            return reject("id_token_invalid", StatusCode::BAD_REQUEST);
+            return reject(&oidc, "id_token_invalid", StatusCode::BAD_REQUEST).await;
         }
     };
 
@@ -456,14 +504,18 @@ async fn callback(
     let principal = record.principal();
     if let Err(err) = oidc.sessions.save(record).await {
         tracing::warn!(error = %err, "session store save failed");
-        audit(
-            AuditPoint::Callback,
-            Outcome::Error("session_store"),
-            Some(&principal),
-        );
+        let _ = oidc
+            .audit(
+                AuditPoint::Callback,
+                Outcome::Error("session_store"),
+                Some(&principal),
+            )
+            .await;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    audit(AuditPoint::Callback, Outcome::Ok, Some(&principal));
+    let _ = oidc
+        .audit(AuditPoint::Callback, Outcome::Ok, Some(&principal))
+        .await;
     see_other(
         AFTER_AUTH,
         &[
@@ -479,7 +531,9 @@ async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
     // carries the session cookie) is a forgery, and nothing changes.
     if let Some(origin) = headers.get(header::ORIGIN) {
         if origin.as_bytes() != oidc.app_origin.as_bytes() {
-            audit(AuditPoint::Logout, Outcome::Rejected("cross_origin"), None);
+            let _ = oidc
+                .audit(AuditPoint::Logout, Outcome::Rejected("cross_origin"), None)
+                .await;
             return StatusCode::FORBIDDEN.into_response();
         }
     }
@@ -488,7 +542,9 @@ async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
     // SameSite=Lax session cookie, yet the browser would still apply a
     // clearing Set-Cookie to the real one.
     let Some(id) = session_cookie(&headers) else {
-        audit(AuditPoint::Logout, Outcome::Rejected("no_session"), None);
+        let _ = oidc
+            .audit(AuditPoint::Logout, Outcome::Rejected("no_session"), None)
+            .await;
         return see_other(AFTER_AUTH, &[]);
     };
     let who = match oidc.sessions.load(id.clone()).await {
@@ -499,14 +555,18 @@ async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
         // The session may still be valid server-side, so do not tell the
         // browser it is signed out.
         tracing::warn!(error = %err, "session store revoke failed");
-        audit(
-            AuditPoint::Logout,
-            Outcome::Error("session_store"),
-            who.as_ref(),
-        );
+        let _ = oidc
+            .audit(
+                AuditPoint::Logout,
+                Outcome::Error("session_store"),
+                who.as_ref(),
+            )
+            .await;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    audit(AuditPoint::Logout, Outcome::Ok, who.as_ref());
+    let _ = oidc
+        .audit(AuditPoint::Logout, Outcome::Ok, who.as_ref())
+        .await;
     see_other(AFTER_AUTH, &[clear_cookie(SESSION_COOKIE)])
 }
 
@@ -526,7 +586,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::{supports_s256, Oidc, LOGIN_COOKIE};
-    use crate::{MemorySessionStore, ProviderConfig, SystemClock};
+    use crate::{AuditMode, MemorySessionStore, ProviderConfig, SystemClock};
 
     use super::test_dex as dex;
 
@@ -581,6 +641,7 @@ mod tests {
             Arc::new(MemorySessionStore::default()),
             Arc::new(SystemClock),
             Duration::from_secs(60),
+            AuditMode::DiagnosticOnly,
         )
         .await
         .unwrap();

@@ -1,0 +1,143 @@
+//! Host audit plumbing for tests: a sink that keeps what it is handed and
+//! can fail or hold chosen writes, and a failure policy that answers with a
+//! fixed decision.
+
+#![allow(dead_code)] // each test binary uses a different part of this
+
+use std::sync::{Arc, Mutex};
+
+use janiform::{
+    AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink, BoxFut,
+    OnAuditFailure, OnFail,
+};
+use tokio::sync::Notify;
+
+/// A sink that keeps every record it is handed, acknowledged or not.
+#[derive(Default)]
+pub struct Sink {
+    records: Mutex<Vec<AuditRecord>>,
+    /// Writes at these points fail.
+    fail_at: Vec<AuditPoint>,
+    /// Writes at this point wait for [`Gate::release`] before answering.
+    gate: Option<(AuditPoint, Arc<Gate>)>,
+}
+
+/// Holds a write open until the test releases it.
+#[derive(Default)]
+pub struct Gate {
+    entered: Notify,
+    released: Notify,
+}
+
+impl Gate {
+    /// Waits until a write is being held.
+    pub async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
+    /// Lets the held write answer.
+    pub fn release(&self) {
+        self.released.notify_one();
+    }
+}
+
+impl Sink {
+    /// Acknowledges every write.
+    pub fn acking() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Fails every write at the given points and acknowledges the rest.
+    pub fn failing_at(points: &[AuditPoint]) -> Arc<Self> {
+        Arc::new(Self {
+            fail_at: points.to_vec(),
+            ..Self::default()
+        })
+    }
+
+    /// Fails every write.
+    pub fn failing() -> Arc<Self> {
+        Self::failing_at(&[AuditPoint::Login, AuditPoint::Callback, AuditPoint::Logout])
+    }
+
+    /// Holds writes at `point` until the gate is released, then fails them;
+    /// acknowledges the rest.
+    pub fn gated_failing_at(point: AuditPoint, gate: Arc<Gate>) -> Arc<Self> {
+        Arc::new(Self {
+            fail_at: vec![point],
+            gate: Some((point, gate)),
+            ..Self::default()
+        })
+    }
+
+    pub fn records(&self) -> Vec<AuditRecord> {
+        self.records.lock().unwrap().clone()
+    }
+
+    /// (point, outcome, reason) of each record, in order.
+    pub fn summary(&self) -> Vec<(AuditPoint, AuditOutcome, Option<&'static str>)> {
+        self.records()
+            .iter()
+            .map(|r| (r.point, r.outcome, r.reason))
+            .collect()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the test sink refused the write")]
+struct Refused;
+
+impl AuditSink for Sink {
+    fn write(&self, rec: AuditRecord) -> BoxFut<'_, Result<(), AuditError>> {
+        let point = rec.point;
+        self.records.lock().unwrap().push(rec);
+        Box::pin(async move {
+            if let Some((at, gate)) = &self.gate {
+                if *at == point {
+                    gate.entered.notify_one();
+                    gate.released.notified().await;
+                }
+            }
+            if self.fail_at.contains(&point) {
+                Err(AuditError::Sink(Box::new(Refused)))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+/// A failure policy with one fixed answer that remembers where it was
+/// asked.
+pub struct Decide {
+    decision: OnFail,
+    asked: Mutex<Vec<AuditPoint>>,
+}
+
+impl Decide {
+    pub fn new(decision: OnFail) -> Arc<Self> {
+        Arc::new(Self {
+            decision,
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn asked(&self) -> Vec<AuditPoint> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl OnAuditFailure for Decide {
+    fn decide(&self, at: AuditPoint, _err: &AuditError) -> OnFail {
+        self.asked.lock().unwrap().push(at);
+        self.decision
+    }
+}
+
+/// Required audit into `sink`, with `on_fail` deciding failed writes.
+pub fn required(sink: &Arc<Sink>, on_fail: &Arc<Decide>) -> AuditMode {
+    AuditMode::Required {
+        sink: sink.clone(),
+        on_fail: on_fail.clone(),
+    }
+}

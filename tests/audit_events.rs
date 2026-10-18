@@ -173,3 +173,46 @@ async fn each_refused_callback_names_its_reason() {
         ]
     );
 }
+
+#[tokio::test]
+async fn required_audit_keeps_the_tracing_events() {
+    use common::audit::{required, Decide, Sink};
+    use janiform::{OnFail, ProviderConfig};
+
+    let collect = Collect::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(collect.clone()));
+    let dex = Dex::start().await;
+    let sink = Sink::acking();
+    let on_fail = Decide::new(OnFail::Proceed);
+    let provider = ProviderConfig::new(
+        &dex.issuer,
+        common::dex::CLIENT_ID,
+        common::dex::REDIRECT_URL,
+    )
+    .with_secret(common::dex::APP_SECRET);
+    let app = common::app_audited(provider, required(&sink, &on_fail)).await;
+
+    let mut browser = Browser::default();
+    let callback = dex
+        .sign_in(&browser.start_login(&app).await, USERS[0])
+        .await;
+    let mut replayer = browser.clone();
+    assert_eq!(
+        browser.get(&app, &callback).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    replayer.get(&app, &callback).await;
+    assert_eq!(browser.logout(&app).await, StatusCode::SEE_OTHER);
+
+    assert_eq!(
+        collect.summary(),
+        vec![
+            ev("login", "ok", None),
+            ev("callback", "ok", None),
+            ev("callback", "rejected", Some("unknown_state")),
+            ev("logout", "ok", None),
+        ]
+    );
+    assert_eq!(sink.records().len(), 4);
+}

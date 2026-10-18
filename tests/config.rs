@@ -39,15 +39,12 @@ fn diagnostic_only_is_accepted() {
 }
 
 #[test]
-fn required_audit_is_rejected_until_increment_2() {
+fn required_audit_is_accepted() {
     let audit = AuditMode::Required {
         sink: Arc::new(NullSink),
         on_fail: Arc::new(AlwaysProceed),
     };
-    let err = build(config(Duration::from_secs(3600)), audit)
-        .err()
-        .expect("Required audit must be rejected");
-    assert_eq!(err, ConfigError::AuditModeUnsupported);
+    assert!(build(config(Duration::from_secs(3600)), audit).is_ok());
 }
 
 #[test]

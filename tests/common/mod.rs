@@ -1,10 +1,12 @@
 //! A host app wired to a Dex provider, and a minimal browser to drive it.
 #![allow(dead_code)] // each test binary uses a different part of this
 
+pub mod audit;
 pub mod dex;
 pub mod fake_idp;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -13,7 +15,8 @@ use axum::routing::get;
 use axum::Router;
 use http::{header, Method, Request, Response, StatusCode};
 use janiform::{
-    AuditMode, Config, Janiform, ManualClock, MemorySessionStore, Principal, ProviderConfig,
+    AuditMode, BoxFut, Config, Janiform, ManualClock, MemorySessionStore, Principal,
+    ProviderConfig, SessionId, SessionRecord, SessionStore, StoreError,
 };
 use tower::ServiceExt;
 
@@ -26,8 +29,51 @@ pub const SESSION_TTL: Duration = Duration::from_secs(3600);
 /// subject.
 pub struct App {
     pub router: Router,
-    pub store: Arc<MemorySessionStore>,
+    pub store: Arc<Store>,
     pub clock: Arc<ManualClock>,
+}
+
+/// The host's session store: in memory, counting saves, and able to fail
+/// them.
+#[derive(Default)]
+pub struct Store {
+    inner: MemorySessionStore,
+    saves: AtomicUsize,
+    fail_saves: AtomicBool,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the test store refused the save")]
+struct SaveRefused;
+
+impl Store {
+    /// How many sessions have been saved.
+    pub fn saves(&self) -> usize {
+        self.saves.load(Ordering::SeqCst)
+    }
+
+    /// Makes every later save fail.
+    pub fn fail_saves(&self) {
+        self.fail_saves.store(true, Ordering::SeqCst);
+    }
+}
+
+impl SessionStore for Store {
+    fn load(&self, id: SessionId) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
+        self.inner.load(id)
+    }
+
+    fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
+        if self.fail_saves.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(StoreError::Backend(Box::new(SaveRefused))) });
+        }
+        self.saves.fetch_add(1, Ordering::SeqCst);
+        self.inner.save(rec)
+    }
+
+    fn revoke(&self, id: SessionId) -> BoxFut<'_, Result<(), StoreError>> {
+        self.inner.revoke(id)
+    }
 }
 
 async fn whoami(who: Principal) -> String {
@@ -41,7 +87,12 @@ pub async fn app(dex: &Dex) -> App {
 
 /// The host app wired to any provider.
 pub async fn app_with(provider: ProviderConfig) -> App {
-    let store = Arc::new(MemorySessionStore::default());
+    app_audited(provider, AuditMode::DiagnosticOnly).await
+}
+
+/// The host app wired to any provider, with the given audit mode.
+pub async fn app_audited(provider: ProviderConfig, audit: AuditMode) -> App {
+    let store = Arc::new(Store::default());
     // The clock starts at the real time because providers stamp their ID
     // tokens with the real time; tests only move it forward.
     let clock = Arc::new(ManualClock::new(SystemTime::now()));
@@ -51,7 +102,7 @@ pub async fn app_with(provider: ProviderConfig) -> App {
             session_ttl: SESSION_TTL,
         },
         store.clone(),
-        AuditMode::DiagnosticOnly,
+        audit,
     )
     .unwrap()
     .with_clock(clock.clone());
