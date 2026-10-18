@@ -129,8 +129,11 @@ type Client = CoreClient<
 >;
 
 /// Whether a provider that advertises `methods` can be used. Providers that
-/// do not advertise their PKCE methods are assumed to support S256; the
-/// token endpoint will refuse the exchange if they do not.
+/// do not advertise their PKCE methods are assumed to support S256. That is
+/// not a guarantee: a provider that does not implement PKCE may ignore the
+/// verifier, and the login then succeeds without PKCE protection, so the
+/// host has to establish separately that such a provider enforces S256
+/// (ADR-0002).
 pub(crate) fn supports_s256(methods: Option<&[String]>) -> bool {
     methods.is_none_or(|m| m.iter().any(|x| x == "S256"))
 }
