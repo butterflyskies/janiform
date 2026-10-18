@@ -93,10 +93,4 @@ pub enum ConfigError {
     /// `session_ttl` is zero, so every session would be born expired.
     #[error("session_ttl must be greater than zero")]
     ZeroSessionTtl,
-    /// `AuditMode::Required` was requested. It is not supported until
-    /// increment 2; only `AuditMode::DiagnosticOnly` is accepted before then.
-    #[error(
-        "AuditMode::Required is not supported until increment 2; use AuditMode::DiagnosticOnly"
-    )]
-    AuditModeUnsupported,
 }

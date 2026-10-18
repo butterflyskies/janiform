@@ -36,8 +36,9 @@ session is still live. The first version of the layer read
   nothing outside the process that took it. As a result, if the system clock
   steps backwards, sessions live longer by that step. If it steps forwards,
   they end early.
-- Audit timestamps (`AuditRecord::at`) are not expiry decisions, so they
-  still use the system time.
+- Audit records are stamped (`AuditRecord::at`) with the same clock, so a
+  record shares the timeline of the login or session it describes, and a
+  test can pin its timestamp (ADR-0006).
 
 ## Alternatives considered
 - **A `now` parameter on every call.** The layer is a tower service with no

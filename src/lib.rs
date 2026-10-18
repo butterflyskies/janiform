@@ -4,7 +4,9 @@
 //! This release has the public types, the session store and audit
 //! contracts, the principal layer, the [`Principal`] extractor, and the
 //! OpenID Connect login, callback and logout routes
-//! ([`Janiform::routes`]). Policy checks are not here yet.
+//! ([`Janiform::routes`]), whose outcomes are audited through `tracing` and,
+//! with [`AuditMode::Required`], the host's [`AuditSink`]. Policy checks
+//! are not here yet.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -20,7 +22,7 @@ mod principal;
 mod session;
 
 pub use audit::{
-    AuditError, AuditMode, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
+    AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
@@ -39,10 +41,6 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct Janiform {
     config: Config,
     sessions: Arc<dyn SessionStore>,
-    #[expect(
-        dead_code,
-        reason = "read once AuditMode::Required is supported (increment 2)"
-    )]
     audit: AuditMode,
     clock: Arc<dyn Clock>,
 }
@@ -52,9 +50,7 @@ impl Janiform {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::ZeroSessionTtl`] when `cfg.session_ttl` is zero, and
-    /// [`ConfigError::AuditModeUnsupported`] for [`AuditMode::Required`],
-    /// which is not supported until increment 2.
+    /// [`ConfigError::ZeroSessionTtl`] when `cfg.session_ttl` is zero.
     pub fn new(
         cfg: Config,
         sessions: Arc<dyn SessionStore>,
@@ -62,9 +58,6 @@ impl Janiform {
     ) -> Result<Self, ConfigError> {
         if cfg.session_ttl.is_zero() {
             return Err(ConfigError::ZeroSessionTtl);
-        }
-        if let AuditMode::Required { .. } = audit {
-            return Err(ConfigError::AuditModeUnsupported);
         }
         Ok(Self {
             config: cfg,
@@ -74,8 +67,9 @@ impl Janiform {
         })
     }
 
-    /// Replaces the clock session expiry is judged against. The default is
-    /// [`SystemClock`]; tests pass a [`ManualClock`].
+    /// Replaces the clock session expiry is judged against and audit records
+    /// are stamped with. The default is [`SystemClock`]; tests pass a
+    /// [`ManualClock`].
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
@@ -112,6 +106,7 @@ impl Janiform {
             self.sessions.clone(),
             self.clock.clone(),
             self.config.session_ttl,
+            self.audit.clone(),
         )
         .await?;
         Ok(oidc.router())
