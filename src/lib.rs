@@ -4,7 +4,9 @@
 //! This release has the public types, the session store and audit
 //! contracts, the principal layer, the [`Principal`] extractor, and the
 //! OpenID Connect login, callback and logout routes
-//! ([`Janiform::routes`]). Policy checks are not here yet.
+//! ([`Janiform::routes`]), whose outcomes are audited through `tracing` and,
+//! with [`AuditMode::Required`], the host's [`AuditSink`]. Policy checks
+//! are not here yet.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -65,8 +67,9 @@ impl Janiform {
         })
     }
 
-    /// Replaces the clock session expiry is judged against. The default is
-    /// [`SystemClock`]; tests pass a [`ManualClock`].
+    /// Replaces the clock session expiry is judged against and audit records
+    /// are stamped with. The default is [`SystemClock`]; tests pass a
+    /// [`ManualClock`].
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self

@@ -14,8 +14,10 @@ use crate::BoxFut;
 pub enum AuditMode {
     /// Structured `tracing` events only; no acknowledged delivery.
     DiagnosticOnly,
-    /// Every audit point writes to `sink`; when a write fails, `on_fail`
-    /// decides whether the request proceeds.
+    /// Every login, callback and logout outcome is written to `sink`, in
+    /// addition to the `tracing` event; when a write fails, `on_fail`
+    /// decides whether the request proceeds. See [`AuditSink`] for when
+    /// each route writes.
     Required {
         /// Where audit records are delivered.
         sink: Arc<dyn AuditSink>,
@@ -103,6 +105,22 @@ pub enum AuditError {
 }
 
 /// Host-supplied acknowledged audit delivery.
+///
+/// Janiform writes one record per outcome at each audit point and waits for
+/// the answer before it responds:
+///
+/// - `/login` writes after it records the pending login. If the host
+///   rejects a failed write, the pending login is forgotten and no login
+///   cookie is set.
+/// - `/callback` writes after the ID token verifies and before the session
+///   is saved, so a rejected write leaves no session. If the save then
+///   fails, a second record (`Error`, reason `session_store`) follows.
+/// - `/logout` revokes the session first and writes afterwards, so the
+///   session is already invalid while the write runs.
+///
+/// A write that never completes holds the request open: janiform puts no
+/// timeout on it. A sink that can stall should bound its own writes and
+/// return an error when the bound is reached.
 pub trait AuditSink: Send + Sync + 'static {
     /// `Ok` means the sink acknowledged the record. It does not mean the
     /// application's operation committed.
@@ -112,6 +130,11 @@ pub trait AuditSink: Send + Sync + 'static {
 /// Host-supplied decision for a failed required audit write at login,
 /// callback or logout. The principal layer only reads an existing session and is
 /// not an audit point.
+///
+/// On [`OnFail::Reject`] the host's status replaces the one janiform would
+/// have answered with, whether the request was succeeding or already
+/// refused. A cookie janiform's own response clears is still cleared; a
+/// rejected request never gains a login or session cookie.
 pub trait OnAuditFailure: Send + Sync + 'static {
     /// Decides what happens to the request whose audit write failed.
     fn decide(&self, at: AuditPoint, err: &AuditError) -> OnFail;

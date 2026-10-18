@@ -1,11 +1,13 @@
-//! The host-supplied clock janiform reads whenever it judges session expiry.
+//! The host-supplied clock janiform reads whenever it judges session expiry
+//! or stamps an audit record.
 
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 /// The time source janiform consults when it decides whether a session is
-/// live. Hosts normally keep [`SystemClock`]; tests supply [`ManualClock`]
-/// to put a request at an exact instant.
+/// live and when it stamps an audit record. Hosts normally keep
+/// [`SystemClock`]; tests supply [`ManualClock`] to put a request at an
+/// exact instant.
 pub trait Clock: Send + Sync + 'static {
     /// The current instant.
     fn now(&self) -> SystemTime;
