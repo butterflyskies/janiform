@@ -1,4 +1,4 @@
-//! Janiform (working name): embedded identity, sessions, policy and audit
+//! Janiform: embedded identity, sessions, policy and audit
 //! for Rust MCP apps.
 //!
 //! This release has the public types, the session store and audit
