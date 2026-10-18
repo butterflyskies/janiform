@@ -9,8 +9,8 @@ use axum::routing::get;
 use axum::Router;
 use http::{header, Request, StatusCode};
 use janiform::{
-    AuditMode, Config, IssuerId, Janiform, MemorySessionStore, Principal, ProviderConfig,
-    SessionId, SessionRecord, SessionStore, SubjectId, SESSION_COOKIE,
+    AuditMode, Config, IssuerId, Janiform, ManualClock, MemorySessionStore, Principal,
+    ProviderConfig, SessionId, SessionRecord, SessionStore, SubjectId, SESSION_COOKIE,
 };
 use tower::ServiceExt;
 
@@ -53,6 +53,17 @@ fn record(id: &str, subject: &str, expires_at: SystemTime) -> SessionRecord {
         subject: SubjectId::new(subject),
         issuer: IssuerId::new("https://idp.test"),
         expires_at,
+    }
+}
+
+/// The principal a handler should see for a session stored by `record`,
+/// written out rather than taken from `SessionRecord::principal`, the code
+/// under test.
+fn principal(id: &str, subject: &str) -> Principal {
+    Principal {
+        subject: SubjectId::new(subject),
+        issuer: IssuerId::new("https://idp.test"),
+        session: SessionId::new(id),
     }
 }
 
@@ -101,7 +112,7 @@ async fn handler_sees_the_stored_principal() {
     let cookie = format!("theme=dark; {}", session_cookie("s-alice"));
     assert_eq!(get_protected(&h.app, Some(&cookie)).await, StatusCode::OK);
 
-    assert_eq!(*h.seen.lock().unwrap(), vec![rec.principal()]);
+    assert_eq!(*h.seen.lock().unwrap(), vec![principal("s-alice", "alice")]);
 }
 
 #[tokio::test]
@@ -117,7 +128,10 @@ async fn two_sessions_yield_two_principals() {
     assert_eq!((a, b), (StatusCode::OK, StatusCode::OK));
 
     let seen = h.seen.lock().unwrap().clone();
-    assert_eq!(seen, vec![alice.principal(), bob.principal()]);
+    assert_eq!(
+        seen,
+        vec![principal("s-alice", "alice"), principal("s-bob", "bob")]
+    );
     assert_ne!(seen[0], seen[1]);
 }
 
@@ -173,7 +187,7 @@ async fn ambiguous_session_cookies_are_401() {
 async fn unresolved_inner_session_drops_an_outer_principal() {
     // Two janiform layers: the outer store knows the session, the inner one doesn't.
     // The inner lookup did not authenticate anyone, so the handler must not see the
-    // principal the outer layer attached (Callisto, review 2502, P2).
+    // principal the outer layer attached.
     let outer_store = Arc::new(MemorySessionStore::default());
     outer_store
         .save(record("s-alice", "alice", in_an_hour()))
@@ -205,8 +219,7 @@ async fn unresolved_inner_session_drops_an_outer_principal() {
 
 #[tokio::test]
 async fn a_valid_and_an_empty_session_cookie_are_ambiguous() {
-    // Two session cookies are ambiguous whatever their values or order
-    // (Callisto, review 2502, P3).
+    // Two session cookies are ambiguous whatever their values or order.
     let h = harness();
     h.store
         .save(record("s-alice", "alice", in_an_hour()))
@@ -223,4 +236,71 @@ async fn a_valid_and_an_empty_session_cookie_are_ambiguous() {
         );
     }
     assert!(h.seen.lock().unwrap().is_empty());
+}
+
+fn clocked_harness(clock: Arc<ManualClock>) -> Harness {
+    let store = Arc::new(MemorySessionStore::default());
+    let jf = Janiform::new(
+        Config {
+            provider: ProviderConfig::default(),
+            session_ttl: Duration::from_secs(3600),
+        },
+        store.clone(),
+        AuditMode::DiagnosticOnly,
+    )
+    .unwrap()
+    .with_clock(clock);
+    let seen = Seen::default();
+    let app = Router::new()
+        .route("/protected", get(protected))
+        .layer(jf.layer())
+        .with_state(seen.clone());
+    Harness { store, seen, app }
+}
+
+/// A fixed instant, far from the real clock, so a test that accidentally
+/// reads `SystemTime::now()` cannot pass by luck.
+fn t0() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
+}
+
+#[tokio::test]
+async fn session_is_dead_at_its_expiry_instant() {
+    // `expires_at` is the first instant the session is invalid.
+    let clock = Arc::new(ManualClock::new(t0()));
+    let h = clocked_harness(clock.clone());
+    let expires_at = t0() + Duration::from_secs(60);
+    h.store
+        .save(record("s-alice", "alice", expires_at))
+        .await
+        .unwrap();
+    let cookie = session_cookie("s-alice");
+
+    clock.set(expires_at - Duration::from_nanos(1));
+    assert_eq!(get_protected(&h.app, Some(&cookie)).await, StatusCode::OK);
+
+    clock.set(expires_at);
+    assert_eq!(
+        get_protected(&h.app, Some(&cookie)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(h.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_live_session_expires_as_the_host_clock_advances() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let h = clocked_harness(clock.clone());
+    h.store
+        .save(record("s-alice", "alice", t0() + Duration::from_secs(60)))
+        .await
+        .unwrap();
+    let cookie = session_cookie("s-alice");
+    assert_eq!(get_protected(&h.app, Some(&cookie)).await, StatusCode::OK);
+
+    clock.advance(Duration::from_secs(61));
+    assert_eq!(
+        get_protected(&h.app, Some(&cookie)).await,
+        StatusCode::UNAUTHORIZED
+    );
 }

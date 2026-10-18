@@ -10,6 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 mod audit;
+mod clock;
 mod config;
 mod layer;
 mod principal;
@@ -18,6 +19,7 @@ mod session;
 pub use audit::{
     AuditError, AuditMode, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
 };
+pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{Config, ConfigError, ProviderConfig};
 pub use layer::{PrincipalLayer, PrincipalService, SESSION_COOKIE};
 pub use principal::{IssuerId, Principal, SessionId, SubjectId};
@@ -37,6 +39,7 @@ pub struct Janiform {
         reason = "read once AuditMode::Required is supported (increment 2)"
     )]
     audit: AuditMode,
+    clock: Arc<dyn Clock>,
 }
 
 impl Janiform {
@@ -62,12 +65,20 @@ impl Janiform {
             config: cfg,
             sessions,
             audit,
+            clock: Arc::new(SystemClock),
         })
+    }
+
+    /// Replaces the clock session expiry is judged against. The default is
+    /// [`SystemClock`]; tests pass a [`ManualClock`].
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The layer that attaches a [`Principal`] to requests carrying a valid
     /// session cookie, and nothing otherwise. It never rejects.
     pub fn layer(&self) -> PrincipalLayer {
-        PrincipalLayer::new(self.sessions.clone())
+        PrincipalLayer::new(self.sessions.clone(), self.clock.clone())
     }
 }

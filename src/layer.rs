@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::SystemTime;
 
 use axum::extract::FromRequestParts;
 use http::request::Parts;
 use http::{header, HeaderMap, Request, StatusCode};
 use tower::{Layer, Service};
 
+use crate::clock::Clock;
 use crate::principal::{Principal, SessionId};
 use crate::session::SessionStore;
 use crate::BoxFut;
@@ -23,11 +23,12 @@ pub const SESSION_COOKIE: &str = "janiform_session";
 #[derive(Clone)]
 pub struct PrincipalLayer {
     sessions: Arc<dyn SessionStore>,
+    clock: Arc<dyn Clock>,
 }
 
 impl PrincipalLayer {
-    pub(crate) fn new(sessions: Arc<dyn SessionStore>) -> Self {
-        Self { sessions }
+    pub(crate) fn new(sessions: Arc<dyn SessionStore>, clock: Arc<dyn Clock>) -> Self {
+        Self { sessions, clock }
     }
 }
 
@@ -38,6 +39,7 @@ impl<S> Layer<S> for PrincipalLayer {
         PrincipalService {
             inner,
             sessions: self.sessions.clone(),
+            clock: self.clock.clone(),
         }
     }
 }
@@ -47,6 +49,7 @@ impl<S> Layer<S> for PrincipalLayer {
 pub struct PrincipalService<S> {
     inner: S,
     sessions: Arc<dyn SessionStore>,
+    clock: Arc<dyn Clock>,
 }
 
 impl<S, B> Service<Request<B>> for PrincipalService<S>
@@ -68,11 +71,12 @@ where
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let sessions = self.sessions.clone();
+        let clock = self.clock.clone();
         Box::pin(async move {
             // This layer owns the Principal extension: a principal attached by an
             // earlier layer was not authenticated by this lookup, so it never survives.
             req.extensions_mut().remove::<Principal>();
-            if let Some(principal) = resolve(&*sessions, req.headers()).await {
+            if let Some(principal) = resolve(&*sessions, &*clock, req.headers()).await {
                 req.extensions_mut().insert(principal);
             }
             inner.call(req).await
@@ -80,7 +84,11 @@ where
     }
 }
 
-async fn resolve(sessions: &dyn SessionStore, headers: &HeaderMap) -> Option<Principal> {
+async fn resolve(
+    sessions: &dyn SessionStore,
+    clock: &dyn Clock,
+    headers: &HeaderMap,
+) -> Option<Principal> {
     let id = session_cookie(headers)?;
     let rec = match sessions.load(id).await {
         Ok(Some(rec)) => rec,
@@ -93,7 +101,7 @@ async fn resolve(sessions: &dyn SessionStore, headers: &HeaderMap) -> Option<Pri
             return None;
         }
     };
-    if !rec.is_live_at(SystemTime::now()) {
+    if !rec.is_live_at(clock.now()) {
         tracing::debug!("stored session expired");
         return None;
     }
