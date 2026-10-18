@@ -10,6 +10,12 @@ use crate::check::{evaluate, Action, Decision, Facts, Resource};
 use crate::principal::Principal;
 use crate::BoxFut;
 
+/// The namespace janiform's own Cedar types live in. A host schema refers
+/// to the types in it and declares nothing in it or in a namespace nested
+/// under it, so janiform can add types there without colliding with a
+/// host's.
+const RESERVED_NAMESPACE: &str = "Janiform";
+
 /// The Cedar schema janiform contributes to every host schema: the entity
 /// type a verified [`crate::Principal`] is mapped to. Host schemas name it
 /// as `Janiform::Principal` and must not declare it themselves.
@@ -39,12 +45,15 @@ impl Policies {
     /// Janiform adds the `Janiform::Principal` entity type, with `String`
     /// attributes `issuer` and `subject`, to the host's schema. The host
     /// schema refers to it (for example in an action's `appliesTo`) and does
-    /// not declare it.
+    /// not declare it. The `Janiform` namespace, and every namespace nested
+    /// under it, is reserved for janiform: a host schema declares nothing
+    /// there.
     ///
     /// # Errors
     ///
-    /// - [`PolicyError::Schema`] when the schema does not parse or does not
-    ///   form a valid schema together with janiform's principal type.
+    /// - [`PolicyError::Schema`] when the schema does not parse, declares
+    ///   anything in the `Janiform` namespace, or does not form a valid
+    ///   schema together with janiform's principal type.
     /// - [`PolicyError::Syntax`] when the policies do not parse.
     /// - [`PolicyError::Invalid`] when a policy fails strict validation
     ///   against the schema, for example by naming an unknown action or
@@ -91,6 +100,15 @@ fn schema(schema_src: &str) -> Result<Schema, PolicyError> {
     };
     let ours = fragment(PRINCIPAL_SCHEMA)?;
     let host = fragment(schema_src)?;
+    let reserved = host.namespaces().flatten().find(|ns| {
+        let ns = ns.to_string();
+        ns == RESERVED_NAMESPACE || ns.starts_with(&format!("{RESERVED_NAMESPACE}::"))
+    });
+    if let Some(ns) = reserved {
+        return Err(PolicyError::Schema(format!(
+            "namespace `{ns}` is reserved for janiform; declare host types in another namespace"
+        )));
+    }
     Schema::from_schema_fragments([ours, host]).map_err(|e| PolicyError::Schema(e.to_string()))
 }
 

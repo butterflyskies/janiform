@@ -74,6 +74,26 @@ fn a_host_schema_may_not_redeclare_the_principal_type() {
 }
 
 #[test]
+fn a_host_schema_may_not_declare_anything_in_the_janiform_namespace() {
+    for schema in [
+        "namespace Janiform { entity Tenant; }",
+        "namespace Janiform { type Name = String; }",
+        "namespace Janiform { action peek; }",
+        "namespace Janiform::Extra { entity Tenant; }",
+        "namespace Janiform {}",
+    ] {
+        let err = Policies::parse("", schema).unwrap_err();
+        assert!(matches!(err, PolicyError::Schema(_)), "{schema}: {err:?}");
+    }
+}
+
+#[test]
+fn a_host_namespace_that_only_starts_with_janiform_is_the_hosts() {
+    let p = Policies::parse("", "namespace JaniformApp { entity Tenant; }");
+    assert!(p.is_ok(), "{p:?}");
+}
+
+#[test]
 fn the_principal_type_carries_issuer_and_subject() {
     let p = Policies::parse(
         r#"permit(principal, action == Action::"read", resource is Notes::Note)

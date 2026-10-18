@@ -41,7 +41,10 @@ Several questions follow:
 - **Principal mapping.** A principal is the Cedar entity
   `Janiform::Principal` with `String` attributes `issuer` and `subject`.
   Janiform adds this type to the host's schema, in its own `Janiform`
-  namespace; the host schema refers to it and does not declare it. The
+  namespace; the host schema refers to it and does not declare it. That
+  namespace, with every namespace nested under it, is reserved for
+  janiform: `Policies::parse` refuses a host schema that declares anything
+  there, so a type janiform adds later cannot collide with a host's. The
   entity's id is the issuer's length in bytes, `:`, the issuer, then the
   subject. The length prefix makes the mapping injective whatever the
   issuer and subject contain. The session id is not part of it and never
@@ -135,8 +138,9 @@ Several questions follow:
   without changing the meaning of existing names.
 
 ## Consequences
-- Hosts write a Cedar schema that refers to `Janiform::Principal` and does
-  not declare it, and declare their actions without a namespace.
+- Hosts write a Cedar schema that refers to `Janiform::Principal`,
+  declares nothing in the `Janiform` namespace, and declares its actions
+  without a namespace.
 - A permission change reaches the next check without a new login.
 - Strict validation catches type, attribute and unknown-action errors before
   a set goes live. Probes show only that the registered scenarios evaluate
