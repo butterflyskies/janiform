@@ -1,0 +1,268 @@
+//! The policy store: every check reads the policies in force at that
+//! moment, as one snapshot of policies and schema; only validated policy
+//! sets get in, and registered probes keep erroring or decision-changing
+//! sets out.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::audit::Gate;
+use common::policy::{caller, decide, folder, janiform, janiform_with, policies, read, SCHEMA};
+use janiform::{
+    Action, BoxFut, CheckError, Decision, Facts, MemoryPolicyStore, Policies, PolicyStore,
+    PolicyStoreError, Probe, ReplaceError, Resource,
+};
+
+use Decision::{Allow, Deny};
+
+const PERMIT_ALICE: &str = r#"
+permit(principal, action == Action::"read", resource)
+when { principal.subject == "alice" };
+"#;
+
+const ERRORING_FORBID: &str = r#"
+forbid(principal, action, resource) when { 9223372036854775807 + 1 > 0 };
+"#;
+
+#[tokio::test]
+async fn case_5_a_replaced_policy_takes_effect_at_the_next_check() {
+    let (jf, store) = janiform_with(PERMIT_ALICE);
+    // One caller, one session, throughout: no new login.
+    let alice = caller("alice");
+    assert_eq!(decide(&jf, &alice, "n1").await, Allow);
+    store.replace(policies("")).unwrap();
+    assert_eq!(decide(&jf, &alice, "n1").await, Deny);
+    store.replace(policies(PERMIT_ALICE)).unwrap();
+    assert_eq!(decide(&jf, &alice, "n1").await, Allow);
+}
+
+/// A host store over a memory store whose `current()` takes its snapshot
+/// and then waits for the test before handing it over.
+struct HeldStore {
+    inner: Arc<MemoryPolicyStore>,
+    gate: Arc<Gate>,
+    hold: std::sync::atomic::AtomicBool,
+}
+
+impl PolicyStore for HeldStore {
+    fn current(&self) -> BoxFut<'_, Result<Arc<Policies>, PolicyStoreError>> {
+        Box::pin(async move {
+            let snapshot = self.inner.current().await;
+            if self.hold.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.gate.enter_and_wait().await;
+            }
+            snapshot
+        })
+    }
+}
+
+/// The new schema moves `read` onto another resource type, so the old
+/// policy under the new schema, and the old request under the new schema,
+/// both fail; only the old policy with the old schema allows.
+const NEW_SCHEMA: &str = r#"
+namespace Notes {
+    entity Doc;
+}
+action read appliesTo {
+    principal: [Janiform::Principal],
+    resource: [Notes::Doc],
+};
+"#;
+
+#[tokio::test]
+async fn case_5b_a_check_in_flight_decides_on_the_snapshot_it_read() {
+    let memory = Arc::new(MemoryPolicyStore::new(policies(PERMIT_ALICE)));
+    let gate = Arc::new(Gate::default());
+    let held = Arc::new(HeldStore {
+        inner: memory.clone(),
+        gate: gate.clone(),
+        hold: true.into(),
+    });
+    let jf = janiform(held);
+    let alice = caller("alice");
+
+    let (action, resource, facts) = (read(), folder("n1"), Facts::new());
+    let in_flight = jf.check(&alice, &action, &resource, &facts);
+    let swap = async {
+        gate.entered().await;
+        memory
+            .replace(Policies::parse("permit(principal, action, resource);", NEW_SCHEMA).unwrap())
+            .unwrap();
+        gate.release();
+    };
+    let (checked, ()) = tokio::join!(in_flight, swap);
+    assert_eq!(checked.unwrap().decision, Allow);
+
+    // The next check reads the new snapshot: the old request no longer fits
+    // its schema, and a request that does is decided by the new policy.
+    let err = jf
+        .check(&alice, &read(), &folder("n1"), &Facts::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CheckError::InvalidRequest(_)), "{err:?}");
+    let doc = jf
+        .check(
+            &caller("bob"),
+            &read(),
+            &Resource::new("Notes::Doc", "d1"),
+            &Facts::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(doc.decision, Allow);
+}
+
+#[tokio::test]
+async fn case_5c_an_invalid_set_cannot_be_built_so_the_store_keeps_its_policies() {
+    let (jf, store) = janiform_with(PERMIT_ALICE);
+    // Neither a syntax error nor a schema violation yields a `Policies` to
+    // hand to `replace`.
+    for bad in [
+        "permit(principal, action, resource",
+        r#"permit(principal, action, resource) when { resource.level == "x" };"#,
+    ] {
+        match Policies::parse(bad, SCHEMA) {
+            Ok(p) => store.replace(p).unwrap(),
+            Err(_) => continue,
+        }
+        panic!("{bad} parsed");
+    }
+    assert_eq!(decide(&jf, &caller("alice"), "n1").await, Allow);
+    // Without probes, a validated set always goes in.
+    assert_eq!(store.replace(policies("")), Ok(()));
+}
+
+fn probe(name: &str, who: &str) -> Probe {
+    Probe::new(name, caller(who), read(), folder("n1"), Facts::new())
+}
+
+#[tokio::test]
+async fn case_5d_a_candidate_that_errors_on_a_probe_is_refused() {
+    let store = MemoryPolicyStore::new(policies(PERMIT_ALICE))
+        .with_probes(vec![probe("alice reads", "alice")])
+        .unwrap();
+    let store = Arc::new(store);
+    let before = store.current().await.unwrap();
+    let err = store
+        .replace(policies(&format!("{PERMIT_ALICE}{ERRORING_FORBID}")))
+        .unwrap_err();
+    assert!(matches!(err, ReplaceError::ProbeErrored { .. }), "{err:?}");
+    assert!(Arc::ptr_eq(&before, &store.current().await.unwrap()));
+    let jf = janiform(store);
+    assert_eq!(decide(&jf, &caller("alice"), "n1").await, Allow);
+}
+
+#[tokio::test]
+async fn case_5d_a_candidate_whose_schema_no_longer_fits_a_probe_is_refused() {
+    let store = MemoryPolicyStore::new(policies(PERMIT_ALICE))
+        .with_probes(vec![probe("alice reads", "alice")])
+        .unwrap();
+    let before = store.current().await.unwrap();
+    let candidate = Policies::parse("permit(principal, action, resource);", NEW_SCHEMA).unwrap();
+    let err = store.replace(candidate).unwrap_err();
+    assert!(matches!(err, ReplaceError::ProbeErrored { .. }), "{err:?}");
+    assert!(Arc::ptr_eq(&before, &store.current().await.unwrap()));
+}
+
+#[tokio::test]
+async fn case_5e_a_candidate_that_flips_a_must_hold_allow_is_refused() {
+    let store = MemoryPolicyStore::new(policies(PERMIT_ALICE))
+        .with_probes(vec![probe("alice reads", "alice").must_hold(Allow)])
+        .unwrap();
+    let before = store.current().await.unwrap();
+    let err = store.replace(policies("")).unwrap_err();
+    assert_eq!(
+        err,
+        ReplaceError::ProbeChanged {
+            probe: "alice reads".into(),
+            expected: Allow,
+            got: Deny,
+        }
+    );
+    assert!(Arc::ptr_eq(&before, &store.current().await.unwrap()));
+}
+
+#[tokio::test]
+async fn case_5e_a_candidate_that_flips_a_must_hold_deny_is_refused() {
+    let store = MemoryPolicyStore::new(policies(PERMIT_ALICE))
+        .with_probes(vec![probe("bob reads", "bob").must_hold(Deny)])
+        .unwrap();
+    let before = store.current().await.unwrap();
+    let err = store
+        .replace(policies("permit(principal, action, resource);"))
+        .unwrap_err();
+    assert!(matches!(err, ReplaceError::ProbeChanged { .. }), "{err:?}");
+    assert!(Arc::ptr_eq(&before, &store.current().await.unwrap()));
+}
+
+#[tokio::test]
+async fn case_5e_control_a_candidate_that_keeps_every_probe_goes_in() {
+    let store = MemoryPolicyStore::new(policies(PERMIT_ALICE))
+        .with_probes(vec![
+            probe("alice reads", "alice").must_hold(Allow),
+            probe("bob reads", "bob").must_hold(Deny),
+        ])
+        .unwrap();
+    let candidate = policies(&format!(
+        r#"{PERMIT_ALICE} forbid(principal, action, resource == Notes::Folder::"n9");"#
+    ));
+    assert_eq!(store.replace(candidate), Ok(()));
+}
+
+#[tokio::test]
+async fn case_5f_an_erroring_candidate_cannot_pass_a_probe_that_expects_deny() {
+    // Under deny-on-error the candidate's decision for bob is Deny, which
+    // is what the probe expects; the gate still refuses, because it reads
+    // the evaluation error before the decision is normalized.
+    let store = MemoryPolicyStore::new(policies(PERMIT_ALICE))
+        .with_probes(vec![probe("bob reads", "bob").must_hold(Deny)])
+        .unwrap();
+    let before = store.current().await.unwrap();
+    let err = store
+        .replace(policies(&format!("{PERMIT_ALICE}{ERRORING_FORBID}")))
+        .unwrap_err();
+    assert!(matches!(err, ReplaceError::ProbeErrored { .. }), "{err:?}");
+    assert!(Arc::ptr_eq(&before, &store.current().await.unwrap()));
+    // The erroring set does decide bob's probe as Deny once it is live.
+    let live = Arc::new(MemoryPolicyStore::new(policies(&format!(
+        "{PERMIT_ALICE}{ERRORING_FORBID}"
+    ))));
+    assert_eq!(decide(&janiform(live), &caller("bob"), "n1").await, Deny);
+}
+
+#[test]
+fn probes_are_checked_against_the_initial_policies_too() {
+    let err = MemoryPolicyStore::new(policies(""))
+        .with_probes(vec![probe("alice reads", "alice").must_hold(Allow)])
+        .unwrap_err();
+    assert!(matches!(err, ReplaceError::ProbeChanged { .. }), "{err:?}");
+}
+
+/// A host's own store. It can only hand out `Policies`, which only
+/// `Policies::parse` builds.
+struct HostStore(Arc<Policies>);
+
+impl PolicyStore for HostStore {
+    fn current(&self) -> BoxFut<'_, Result<Arc<Policies>, PolicyStoreError>> {
+        let p = self.0.clone();
+        Box::pin(async move { Ok(p) })
+    }
+}
+
+#[tokio::test]
+async fn case_5g_a_host_store_serves_validated_policies() {
+    let jf = janiform(Arc::new(HostStore(Arc::new(policies(PERMIT_ALICE)))));
+    assert_eq!(decide(&jf, &caller("alice"), "n1").await, Allow);
+    assert_eq!(decide(&jf, &caller("bob"), "n1").await, Deny);
+    let edit = jf
+        .check(
+            &caller("alice"),
+            &Action::new("edit"),
+            &folder("n1"),
+            &Facts::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit.decision, Deny);
+}

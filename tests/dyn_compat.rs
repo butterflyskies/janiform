@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use janiform::{
-    AuditError, AuditPoint, AuditRecord, AuditSink, BoxFut, Clock, MemorySessionStore,
-    OnAuditFailure, OnFail, SessionStore, SystemClock,
+    AuditError, AuditPoint, AuditRecord, AuditSink, BoxFut, Clock, MemoryPolicyStore,
+    MemorySessionStore, OnAuditFailure, OnFail, Policies, PolicyStore, PolicyStoreError,
+    SessionStore, SystemClock,
 };
 
 struct NullSink;
@@ -13,6 +14,14 @@ struct NullSink;
 impl AuditSink for NullSink {
     fn write(&self, _rec: AuditRecord) -> BoxFut<'_, Result<(), AuditError>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+struct NoPolicies;
+
+impl PolicyStore for NoPolicies {
+    fn current(&self) -> BoxFut<'_, Result<Arc<Policies>, PolicyStoreError>> {
+        Box::pin(async { Err(PolicyStoreError::Backend("no policies".into())) })
     }
 }
 
@@ -30,4 +39,7 @@ fn host_traits_are_dyn_compatible() {
     let _sink: Arc<dyn AuditSink> = Arc::new(NullSink);
     let _on_fail: Arc<dyn OnAuditFailure> = Arc::new(AlwaysProceed);
     let _clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let policies = Policies::parse("", "").unwrap();
+    let _policies: Arc<dyn PolicyStore> = Arc::new(MemoryPolicyStore::new(policies));
+    let _host_policies: Arc<dyn PolicyStore> = Arc::new(NoPolicies);
 }

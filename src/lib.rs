@@ -2,34 +2,40 @@
 //! for Rust MCP apps.
 //!
 //! This release has the public types, the session store and audit
-//! contracts, the principal layer, the [`Principal`] extractor, and the
-//! OpenID Connect login, callback and logout routes
-//! ([`Janiform::routes`]), whose outcomes are audited through `tracing` and,
-//! with [`AuditMode::Required`], the host's [`AuditSink`]. Policy checks
-//! are not here yet.
+//! contracts, the principal layer, the [`Principal`] extractor, the OpenID
+//! Connect login, callback and logout routes ([`Janiform::routes`]), whose
+//! outcomes are audited through `tracing` and, with [`AuditMode::Required`],
+//! the host's [`AuditSink`], and Cedar policy checks ([`Janiform::check`]),
+//! each audited through `tracing`.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 mod audit;
+mod check;
 mod clock;
 mod config;
 mod cookie;
 mod layer;
 mod oidc;
+mod policy;
 mod principal;
 mod session;
 
 pub use audit::{
     AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
 };
+pub use check::{Action, CheckError, Checked, Decision, EntityRef, FactValue, Facts, Resource};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
     Config, ConfigError, ProviderConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
 };
 pub use layer::{PrincipalLayer, PrincipalService, SESSION_COOKIE};
 pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS};
+pub use policy::{
+    MemoryPolicyStore, Policies, PolicyError, PolicyStore, PolicyStoreError, Probe, ReplaceError,
+};
 pub use principal::{IssuerId, Principal, SessionId, SubjectId};
 pub use session::{MemorySessionStore, SessionRecord, SessionStore, StoreError};
 
@@ -43,6 +49,7 @@ pub struct Janiform {
     sessions: Arc<dyn SessionStore>,
     audit: AuditMode,
     clock: Arc<dyn Clock>,
+    policies: Option<Arc<dyn PolicyStore>>,
 }
 
 impl Janiform {
@@ -64,6 +71,7 @@ impl Janiform {
             sessions,
             audit,
             clock: Arc::new(SystemClock),
+            policies: None,
         })
     }
 
