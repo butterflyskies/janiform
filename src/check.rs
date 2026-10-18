@@ -282,7 +282,9 @@ pub(crate) struct Evaluation {
     /// The policies whose evaluation raised an error, with Cedar's
     /// description of the error, before the decision is normalized.
     pub(crate) errors: Vec<String>,
-    /// The ids of the policies that raised those errors.
+    /// The ids of the policies that raised those errors: the ids Cedar
+    /// assigns from each policy's position in the source (`policy0`,
+    /// `policy1`, ...), which an `@id` annotation does not change.
     pub(crate) erroring: Vec<String>,
 }
 
@@ -447,7 +449,10 @@ impl Janiform {
     /// Cedar denies by default: the answer is [`Decision::Allow`] only when
     /// a policy permits the request and none forbids it. A policy whose
     /// evaluation raises an error makes the answer [`Decision::Deny`], so an
-    /// erroring `forbid` cannot let a `permit` through.
+    /// erroring `forbid` cannot let a `permit` through. The erroring
+    /// policies are logged at `warn` by the ids Cedar assigns from their
+    /// position in the policy source (`policy0` for the first, and so on);
+    /// an `@id` annotation does not change them.
     ///
     /// Every check is an audit point: it emits one `janiform::audit`
     /// `tracing` event (`point = "check"`) naming the caller, the action,
@@ -500,6 +505,8 @@ impl Janiform {
         let reason = if eval.errors.is_empty() {
             None
         } else {
+            // Positional Cedar ids (`policy0`, ...), the same ones
+            // `PolicyError::Invalid` names.
             tracing::warn!(
                 policies = ?eval.erroring,
                 "policy evaluation raised an error; the decision is deny"

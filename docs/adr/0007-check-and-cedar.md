@@ -89,7 +89,9 @@ Several questions follow:
 - **Deny on error.** At check time any evaluation error makes the decision
   `Deny`, and the check's audit event carries reason `policy_error`. The
   ids of the erroring policies, not Cedar's messages (which can quote fact
-  values), are logged at `warn`.
+  values), are logged at `warn`. They are the ids Cedar assigns from each
+  policy's position in the source (`policy0`, `policy1`, ...), the same ids
+  `PolicyError::Invalid` names; an `@id` annotation does not change them.
 - **Errors are not decisions.** No store attached (`NotConfigured`), a store
   failure (`PolicyStore`) and a request that does not fit the schema
   (`InvalidRequest`) return `Err`, never `Allow` or `Deny`.
