@@ -246,6 +246,21 @@ async fn case_9e_a_string_where_the_schema_says_long_is_an_invalid_request() {
 }
 
 #[tokio::test]
+async fn an_invalid_request_says_which_attribute_and_why() {
+    let missing = invalid(Facts::new().attr("owner", Facts::entity_of(&caller("alice")))).await;
+    let mistyped = invalid(owned_by(&caller("alice")).attr("level", "1")).await;
+    let undeclared = invalid(owned_by(&caller("alice")).attr("colour", "red")).await;
+    for (err, attr, why) in [
+        (missing, "`level`", "does not"),
+        (mistyped, "`level`", "type mismatch"),
+        (undeclared, "`colour`", "should not exist"),
+    ] {
+        let msg = err.to_string();
+        assert!(msg.contains(attr) && msg.contains(why), "{msg}");
+    }
+}
+
+#[tokio::test]
 async fn case_8_facts_that_do_not_fit_the_schema_are_an_invalid_request() {
     let alice = caller("alice");
     for facts in [

@@ -299,12 +299,14 @@ impl Probe {
 #[non_exhaustive]
 pub enum ReplaceError {
     /// The probe's request does not fit the candidate's schema, or a policy
-    /// raised an error evaluating it.
+    /// raised an error evaluating it. The message may contain the probe's
+    /// fact and context values, so a host that logs this error logs them.
     #[error("probe {probe:?} errors under the candidate: {message}")]
     ProbeErrored {
         /// The probe's name.
         probe: String,
-        /// Cedar's description of the error.
+        /// Cedar's description of the error, with its causes. It may quote
+        /// the probe's fact and context values.
         message: String,
     },
     /// The candidate decides the probe differently from its required

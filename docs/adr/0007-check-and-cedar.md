@@ -93,6 +93,10 @@ Several questions follow:
 - **Errors are not decisions.** No store attached (`NotConfigured`), a store
   failure (`PolicyStore`) and a request that does not fit the schema
   (`InvalidRequest`) return `Err`, never `Allow` or `Deny`.
+  `InvalidRequest` carries Cedar's description of the mismatch with its
+  whole cause chain, so it names the attribute and the reason; like a
+  probe's `ProbeErrored` message, it can quote fact values, which the audit
+  event never does.
 - **One audit event per check.** Each check emits one `janiform::audit`
   `tracing` event with `point = "check"`, the outcome, the decision, the
   caller and the action and resource ids, never a fact value. Required

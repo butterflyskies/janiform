@@ -263,6 +263,10 @@ pub enum CheckError {
     /// unknown action, a missing attribute or a value of the wrong type, or
     /// the resource is a `Janiform::Principal` entity and the facts give
     /// it attributes or its id is not a principal uid.
+    ///
+    /// The message is Cedar's description of the problem with each of its
+    /// causes, and may quote fact and context values. A host that logs it
+    /// logs those values.
     #[error("request does not fit the schema: {0}")]
     InvalidRequest(String),
     /// No policy store was attached with [`Janiform::with_policies`].
@@ -338,9 +342,9 @@ fn cedar_request(
     let p = principal_entity(principal.issuer.as_str(), principal.subject.as_str())?;
     let a = uid("Action", action.name())?;
     let r = uid(resource.type_name(), resource.id())?;
-    let context = Context::from_pairs(expressions(&facts.context)?).map_err(|e| e.to_string())?;
+    let context = Context::from_pairs(expressions(&facts.context)?).map_err(|e| describe(&e))?;
     let request =
-        Request::new(p.uid(), a, r.clone(), context, Some(schema)).map_err(|e| e.to_string())?;
+        Request::new(p.uid(), a, r.clone(), context, Some(schema)).map_err(|e| describe(&e))?;
     let resource_entity = if r.type_name() == p.uid().type_name() {
         if !facts.attrs.is_empty() {
             return Err(format!(
@@ -359,11 +363,25 @@ fn cedar_request(
             .transpose()?
     } else {
         let attrs = expressions(&facts.attrs)?;
-        Some(Entity::new(r, attrs, HashSet::new()).map_err(|e| e.to_string())?)
+        Some(Entity::new(r, attrs, HashSet::new()).map_err(|e| describe(&e))?)
     };
     let entities = std::iter::once(p).chain(resource_entity);
-    let entities = Entities::from_entities(entities, Some(schema)).map_err(|e| e.to_string())?;
+    let entities = Entities::from_entities(entities, Some(schema)).map_err(|e| describe(&e))?;
     Ok((request, entities))
+}
+
+/// `err`'s message followed by the message of each error in its source
+/// chain, so that a wrapper such as Cedar's "entity does not conform to the
+/// schema" also says which attribute and why.
+fn describe(err: &dyn std::error::Error) -> String {
+    let mut msg = err.to_string();
+    let mut source = err.source();
+    while let Some(e) = source {
+        msg.push_str(": ");
+        msg.push_str(&e.to_string());
+        source = e.source();
+    }
+    msg
 }
 
 fn expressions(
@@ -391,7 +409,7 @@ fn expression(value: &FactValue) -> Result<RestrictedExpression, String> {
 }
 
 fn uid(type_name: &str, id: &str) -> Result<EntityUid, String> {
-    let ty = EntityTypeName::from_str(type_name).map_err(|e| e.to_string())?;
+    let ty = EntityTypeName::from_str(type_name).map_err(|e| describe(&e))?;
     Ok(EntityUid::from_type_name_and_id(ty, EntityId::new(id)))
 }
 
@@ -410,7 +428,7 @@ fn principal_entity(issuer: &str, subject: &str) -> Result<Entity, String> {
             RestrictedExpression::new_string(subject.to_string()),
         ),
     ]);
-    Entity::new(uid(PRINCIPAL_TYPE, &r)?, attrs, HashSet::new()).map_err(|e| e.to_string())
+    Entity::new(uid(PRINCIPAL_TYPE, &r)?, attrs, HashSet::new()).map_err(|e| describe(&e))
 }
 
 impl Janiform {
