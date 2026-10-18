@@ -111,46 +111,116 @@ action inspect appliesTo {
 };
 "#;
 
-#[tokio::test]
-async fn case_9d_a_resource_with_the_callers_uid_cannot_rewrite_the_caller() {
-    let src = r#"
-        permit(principal, action, resource) when { principal.issuer == "https://idp.test" };
-        forbid(principal, action, resource) when { principal.subject == "mallory" };
-        forbid(principal, action, resource) when { resource.issuer == "https://evil.test" };
-    "#;
+/// The decision for `who` inspecting the principal entity `target` with
+/// `facts`, under `src` and [`COLLISION_SCHEMA`].
+async fn inspect(
+    src: &str,
+    who: &Principal,
+    target: &EntityRef,
+    facts: &Facts,
+) -> Result<Decision, CheckError> {
     let store = Arc::new(MemoryPolicyStore::new(
         Policies::parse(src, COLLISION_SCHEMA).unwrap(),
     ));
-    let jf = janiform(store);
+    janiform(store)
+        .check(
+            who,
+            &Action::new("inspect"),
+            &Resource::new(target.type_name(), target.id()),
+            facts,
+        )
+        .await
+        .map(|c| c.decision)
+}
+
+/// Allows a caller to inspect a principal entity that carries the caller's
+/// own issuer and subject.
+const SAME_AS_CALLER: &str = r#"
+permit(principal, action, resource)
+when { resource.issuer == principal.issuer && resource.subject == principal.subject };
+"#;
+
+#[tokio::test]
+async fn case_9d_another_principals_entity_carries_its_own_issuer_and_subject() {
+    let alice = caller("alice");
+    let bob = caller_of("https://other.test", "bob");
+    let theirs = Facts::entity_of(&bob);
+    // Janiform builds bob's attributes from his uid: they are not alice's.
+    let got = inspect(SAME_AS_CALLER, &alice, &theirs, &Facts::new()).await;
+    assert!(matches!(got, Ok(Deny)), "{got:?}");
+    let is_bob = r#"permit(principal, action, resource)
+        when { resource.issuer == "https://other.test" && resource.subject == "bob" };"#;
+    let got = inspect(is_bob, &alice, &theirs, &Facts::new()).await;
+    assert!(matches!(got, Ok(Allow)), "{got:?}");
+}
+
+#[tokio::test]
+async fn case_9d_facts_cannot_describe_another_principals_entity() {
+    let alice = caller("alice");
+    let bob = Facts::entity_of(&caller_of("https://other.test", "bob"));
+    // Alice's issuer and subject offered as bob's attributes.
+    let forged = Facts::new()
+        .attr("issuer", alice.issuer.as_str())
+        .attr("subject", "alice");
+    let got = inspect(SAME_AS_CALLER, &alice, &bob, &forged).await;
+    assert!(matches!(got, Err(CheckError::InvalidRequest(_))), "{got:?}");
+}
+
+#[tokio::test]
+async fn case_9d_facts_cannot_describe_the_callers_own_entity() {
+    let src = r#"
+        permit(principal, action, resource);
+        forbid(principal, action, resource) when { resource.issuer == "https://evil.test" };
+    "#;
     let alice = caller("alice");
     let own = Facts::entity_of(&alice);
     let forged = Facts::new()
         .attr("issuer", "https://evil.test")
         .attr("subject", "mallory");
-    let c = jf
-        .check(
-            &alice,
-            &Action::new("inspect"),
-            &Resource::new(own.type_name(), own.id()),
-            &forged,
-        )
-        .await
-        .unwrap();
-    assert_eq!(c.decision, Allow);
+    let got = inspect(src, &alice, &own, &forged).await;
+    assert!(matches!(got, Err(CheckError::InvalidRequest(_))), "{got:?}");
+    // Facts naming only one attribute, or the true values, are refused too:
+    // the attributes are janiform's to set.
+    for facts in [
+        Facts::new().attr("issuer", "https://evil.test"),
+        Facts::new()
+            .attr("issuer", alice.issuer.as_str())
+            .attr("subject", alice.subject.as_str()),
+    ] {
+        let got = inspect(src, &alice, &own, &facts).await;
+        assert!(
+            matches!(got, Err(CheckError::InvalidRequest(_))),
+            "{facts:?}: {got:?}"
+        );
+    }
+}
 
-    // Control: the same forged attributes on another principal's entity do
-    // reach the policies, and the forbid on them fires.
-    let bob = Facts::entity_of(&caller("bob"));
-    let c = jf
-        .check(
-            &alice,
-            &Action::new("inspect"),
-            &Resource::new(bob.type_name(), bob.id()),
-            &forged,
-        )
-        .await
-        .unwrap();
-    assert_eq!(c.decision, Deny);
+#[tokio::test]
+async fn case_9d_the_callers_own_entity_as_resource_is_the_caller() {
+    let alice = caller("alice");
+    let own = Facts::entity_of(&alice);
+    let got = inspect(SAME_AS_CALLER, &alice, &own, &Facts::new()).await;
+    assert!(matches!(got, Ok(Allow)), "{got:?}");
+}
+
+#[tokio::test]
+async fn case_9d_a_principal_resource_whose_id_is_not_a_principal_uid_is_an_invalid_request() {
+    let alice = caller("alice");
+    let any = "permit(principal, action, resource);";
+    for id in [
+        "alice",
+        "",
+        "x:alice",
+        "99:short",
+        "05:https://idp.testalice",
+    ] {
+        let target = EntityRef::new("Janiform::Principal", id);
+        let got = inspect(any, &alice, &target, &Facts::new()).await;
+        assert!(
+            matches!(got, Err(CheckError::InvalidRequest(_))),
+            "{id:?}: {got:?}"
+        );
+    }
 }
 
 async fn invalid(facts: Facts) -> CheckError {

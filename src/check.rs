@@ -157,10 +157,14 @@ impl From<Vec<FactValue>> for FactValue {
 /// from the request a caller sent: a policy that decides on a fact trusts
 /// whoever supplied it.
 ///
-/// Facts describe the resource, never the caller. The principal's entity
-/// is built by janiform alone from the verified issuer and subject; a fact
-/// can name a principal ([`Facts::entity_of`]) but cannot set or change
-/// its attributes.
+/// Facts describe the resource, never a principal. Every
+/// `Janiform::Principal` entity in a check is built by janiform alone: the
+/// caller's from the verified issuer and subject, and a resource of that
+/// type from the issuer and subject its uid encodes. A fact can name a
+/// principal ([`Facts::entity_of`]) but cannot set or change its
+/// attributes: resource attributes given for a `Janiform::Principal`
+/// resource, including the caller's own entity, fail the check with
+/// [`CheckError::InvalidRequest`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Facts {
     attrs: BTreeMap<String, FactValue>,
@@ -200,12 +204,26 @@ impl Facts {
 /// characters the issuer and subject contain. The session id is not part
 /// of it.
 pub(crate) fn principal_ref(principal: &Principal) -> EntityRef {
-    let issuer = principal.issuer.as_str();
-    let subject = principal.subject.as_str();
     EntityRef::new(
         PRINCIPAL_TYPE,
-        format!("{}:{issuer}{subject}", issuer.len()),
+        encode_principal_id(principal.issuer.as_str(), principal.subject.as_str()),
     )
+}
+
+/// The entity id of the principal with `issuer` and `subject`.
+fn encode_principal_id(issuer: &str, subject: &str) -> String {
+    format!("{}:{issuer}{subject}", issuer.len())
+}
+
+/// The issuer and subject a principal entity id encodes, or `None` when
+/// `id` is not exactly what [`encode_principal_id`] produces for some
+/// issuer and subject.
+fn decode_principal_id(id: &str) -> Option<(&str, &str)> {
+    let (len, rest) = id.split_once(':')?;
+    let len: usize = len.parse().ok()?;
+    let issuer = rest.get(..len)?;
+    let subject = &rest[len..];
+    (encode_principal_id(issuer, subject) == id).then_some((issuer, subject))
 }
 
 /// The policies' answer. The host enforces it.
@@ -242,7 +260,9 @@ pub enum CheckError {
     #[error("policy store failed: {0}")]
     PolicyStore(#[source] PolicyStoreError),
     /// The request or its facts do not fit the schema, for example an
-    /// unknown action, a missing attribute or a value of the wrong type.
+    /// unknown action, a missing attribute or a value of the wrong type, or
+    /// the resource is a `Janiform::Principal` entity and the facts give
+    /// it attributes or its id is not a principal uid.
     #[error("request does not fit the schema: {0}")]
     InvalidRequest(String),
     /// No policy store was attached with [`Janiform::with_policies`].
@@ -304,7 +324,9 @@ pub(crate) fn evaluate(
 
 /// The Cedar request and entities for one check, validated against the
 /// snapshot's schema. The principal entity carries the verified issuer and
-/// subject; the resource entity carries the fact attributes.
+/// subject. A resource of type [`PRINCIPAL_TYPE`] carries the issuer and
+/// subject its uid encodes, and takes no fact attributes; any other
+/// resource carries the fact attributes.
 fn cedar_request(
     policies: &Policies,
     principal: &Principal,
@@ -313,21 +335,33 @@ fn cedar_request(
     facts: &Facts,
 ) -> Result<(Request, Entities), String> {
     let schema = policies.schema();
-    let p = principal_entity(principal)?;
+    let p = principal_entity(principal.issuer.as_str(), principal.subject.as_str())?;
     let a = uid("Action", action.name())?;
     let r = uid(resource.type_name(), resource.id())?;
     let context = Context::from_pairs(expressions(&facts.context)?).map_err(|e| e.to_string())?;
     let request =
         Request::new(p.uid(), a, r.clone(), context, Some(schema)).map_err(|e| e.to_string())?;
-    let mut entities = vec![p];
-    if r == entities[0].uid() {
-        // The resource is the caller's own principal entity. That entity is
-        // janiform's: facts cannot add to or replace its attributes.
-        tracing::warn!("the resource is the caller's principal entity; resource facts ignored");
+    let resource_entity = if r.type_name() == p.uid().type_name() {
+        if !facts.attrs.is_empty() {
+            return Err(format!(
+                "resource facts given for a {PRINCIPAL_TYPE} entity, whose \
+                 attributes janiform sets from its uid"
+            ));
+        }
+        let Some((issuer, subject)) = decode_principal_id(resource.id()) else {
+            return Err(format!(
+                "the resource id is not a {PRINCIPAL_TYPE} uid (use Facts::entity_of)"
+            ));
+        };
+        // The caller's own entity is already in the set, built the same way.
+        (r != p.uid())
+            .then(|| principal_entity(issuer, subject))
+            .transpose()?
     } else {
         let attrs = expressions(&facts.attrs)?;
-        entities.push(Entity::new(r, attrs, HashSet::new()).map_err(|e| e.to_string())?);
-    }
+        Some(Entity::new(r, attrs, HashSet::new()).map_err(|e| e.to_string())?)
+    };
+    let entities = std::iter::once(p).chain(resource_entity);
     let entities = Entities::from_entities(entities, Some(schema)).map_err(|e| e.to_string())?;
     Ok((request, entities))
 }
@@ -361,21 +395,22 @@ fn uid(type_name: &str, id: &str) -> Result<EntityUid, String> {
     Ok(EntityUid::from_type_name_and_id(ty, EntityId::new(id)))
 }
 
-/// The principal's Cedar entity, built by janiform alone from the verified
-/// issuer and subject.
-fn principal_entity(principal: &Principal) -> Result<Entity, String> {
-    let r = principal_ref(principal);
+/// The Cedar entity of the principal with `issuer` and `subject`, built by
+/// janiform alone: its uid is [`principal_ref`]'s and its attributes are
+/// the issuer and subject themselves.
+fn principal_entity(issuer: &str, subject: &str) -> Result<Entity, String> {
+    let r = encode_principal_id(issuer, subject);
     let attrs = HashMap::from([
         (
             "issuer".to_string(),
-            RestrictedExpression::new_string(principal.issuer.as_str().to_string()),
+            RestrictedExpression::new_string(issuer.to_string()),
         ),
         (
             "subject".to_string(),
-            RestrictedExpression::new_string(principal.subject.as_str().to_string()),
+            RestrictedExpression::new_string(subject.to_string()),
         ),
     ]);
-    Entity::new(uid(r.type_name(), r.id())?, attrs, HashSet::new()).map_err(|e| e.to_string())
+    Entity::new(uid(PRINCIPAL_TYPE, &r)?, attrs, HashSet::new()).map_err(|e| e.to_string())
 }
 
 impl Janiform {
@@ -408,7 +443,8 @@ impl Janiform {
     /// - [`CheckError::NotConfigured`] when no policy store was attached.
     /// - [`CheckError::PolicyStore`] when the store fails.
     /// - [`CheckError::InvalidRequest`] when the action, the resource or the
-    ///   facts do not fit the schema.
+    ///   facts do not fit the schema, or the facts give attributes to a
+    ///   `Janiform::Principal` resource.
     ///
     /// None of them is a decision; a host treats each as a refusal.
     pub async fn check(
@@ -568,5 +604,40 @@ mod tests {
         let seen = format!("{request:?} {entities:?} {}", entities.to_dot_str());
         assert!(seen.contains("alice"), "{seen}");
         assert!(!seen.contains(session), "{seen}");
+    }
+
+    proptest::proptest! {
+        /// Decoding a principal entity id gives back the issuer and subject
+        /// it was encoded from, so the resource entity janiform builds for a
+        /// principal uid is that principal's.
+        #[test]
+        fn a_principal_id_decodes_to_its_issuer_and_subject(
+            issuer in "[a#:0-9é]{0,6}",
+            subject in "[a#:0-9é]{0,6}",
+        ) {
+            let id = encode_principal_id(&issuer, &subject);
+            proptest::prop_assert_eq!(
+                decode_principal_id(&id),
+                Some((issuer.as_str(), subject.as_str()))
+            );
+        }
+    }
+
+    #[test]
+    fn an_id_janiform_did_not_encode_decodes_to_nothing() {
+        for id in [
+            "",
+            "alice",
+            "x:alice",
+            "9:short",
+            "05:abcdef",
+            "+5:abcdef",
+            "-1:a",
+            "1:",
+            // A length that ends inside a multi-byte character.
+            "1:é",
+        ] {
+            assert_eq!(decode_principal_id(id), None, "{id:?}");
+        }
     }
 }

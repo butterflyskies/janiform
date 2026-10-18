@@ -58,12 +58,16 @@ Several questions follow:
   `InvalidRequest` before evaluation. Facts are the host's own records, such
   as who owns a resource, never unverified request fields: a policy that
   decides on a fact trusts whoever supplied it.
-- **The principal entity is janiform's.** It is built from the verified
-  issuer and subject only. A fact can name a principal but cannot set its
-  attributes. When the resource's uid is the caller's own principal entity,
-  janiform leaves the resource entity out, so the fact attributes given for
-  it are ignored (with a `warn` log) and policies see the real issuer and
-  subject.
+- **Principal entities are janiform's.** Every `Janiform::Principal`
+  entity in a check is built by janiform: the caller's from the verified
+  issuer and subject, and a resource of that type from the issuer and
+  subject its uid encodes, since the length-prefixed id decodes to exactly
+  one pair. A fact can name a principal but cannot set its attributes.
+  Resource facts given for a `Janiform::Principal` resource fail the check
+  with `InvalidRequest`, and so does a resource of that type whose id is not
+  a principal uid. When the resource is the caller's own entity, the check
+  holds that one entity, and policies see the verified issuer and subject
+  through both `principal` and `resource`.
 - **One snapshot per check.** `PolicyStore::current()` returns an
   `Arc<Policies>`, the policy set and its schema together, and is read once
   per check. A failing store reports `PolicyStoreError`.
@@ -117,9 +121,15 @@ Several questions follow:
 - **Accepting policy text in the store.** A store that parses text could
   hold, or be handed, a set nobody validated. Taking only `Policies` makes
   the validation boundary a type.
-- **Refusing a resource that collides with the caller's entity.** It would
-  turn a host's harmless request into an error; leaving the resource entity
-  out keeps the decision the one the real principal gets.
+- **Taking a principal resource's attributes from the facts.** The host
+  would be asked for values the uid already determines, and a fact that
+  disagreed with the uid would go unnoticed: another principal's entity
+  could carry the caller's issuer and subject and be decided as the caller.
+- **Ignoring facts given for a principal resource.** The caller's own
+  entity, or another principal's, would silently drop what the host sent,
+  so a malformed request would be decided as if it were well formed.
+  Refusing the facts reports the mistake and holds the same for every
+  principal.
 - **Namespaced actions.** `Action` could carry a namespace. Unnamespaced
   actions keep the mapping to one rule; a namespace can be added later
   without changing the meaning of existing names.
