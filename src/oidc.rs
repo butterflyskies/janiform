@@ -448,12 +448,16 @@ async fn login(State(oidc): State<Arc<Oidc>>) -> Response {
             .await;
         return overrule(decision, StatusCode::SERVICE_UNAVAILABLE.into_response());
     };
-    if let OnFail::Reject(status) = oidc.audit(AuditPoint::Login, Outcome::Ok, None).await {
+    // The event is traced after the write, so a login the host rejects is
+    // traced as rejected, not as started.
+    if let OnFail::Reject(status) = oidc.write(AuditPoint::Login, Outcome::Ok, None).await {
+        trace(AuditPoint::Login, Outcome::Rejected("audit_write"), None);
         // Dropping the reservation forgets the pending login; the browser
         // never learns the state.
         return status.into_response();
     }
     let state = reserved.commit();
+    trace(AuditPoint::Login, Outcome::Ok, None);
     see_other(url.as_str(), &[cookie(LOGIN_COOKIE, &state, LOGIN_TTL)])
 }
 
