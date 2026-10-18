@@ -1,8 +1,8 @@
 # janiform
 
-janiform (working name) is a Rust library that gives an MCP application
-identity, sessions, policy and audit, embedded in the application's own
-process. The host mounts janiform's routes and layer, and from then on its
+janiform is a Rust library that gives an MCP application identity,
+sessions, policy and audit, embedded in the application's own process. The
+host mounts janiform's routes and layer, and from then on its
 handlers receive a verified `Principal` instead of tokens or claims, and ask
 janiform for allow-or-deny decisions about the operations they guard.
 
