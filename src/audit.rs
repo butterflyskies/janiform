@@ -111,7 +111,8 @@ pub enum AuditError {
 ///
 /// - `/login` writes after it records the pending login. If the host
 ///   rejects a failed write, the pending login is forgotten and no login
-///   cookie is set.
+///   cookie is set. It is also forgotten when the request is dropped while
+///   the write is pending.
 /// - `/callback` writes after the ID token verifies and before the session
 ///   is saved, so a rejected write leaves no session. If the save then
 ///   fails, a second record (`Error`, reason `session_store`) follows.

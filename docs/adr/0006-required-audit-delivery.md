@@ -32,7 +32,11 @@ decides what a failed or slow write can do:
 - **Login:** record the pending login, then write. On `Reject`, the pending
   entry is removed and the response has the host's status and no login
   cookie, so the table is left as it was and the browser cannot complete a
-  login whose start was not audited.
+  login whose start was not audited. The entry is held by a reservation
+  that removes it when dropped unless the login is committed, so a request
+  dropped while its write is pending (the client went away, or the host's
+  server cancelled it) also gives its slot back. Abandoned logins
+  therefore cannot fill the bounded table (ADR-0005).
 - **Callback:** verify the ID token, then write, then save the session. On
   `Reject`, no session is saved and no session cookie is set. If the save
   fails, a second record (`Error`, `session_store`) is written, so a log

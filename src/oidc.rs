@@ -232,17 +232,21 @@ impl Oidc {
     }
 
     /// Records a started login, or refuses when too many are in flight.
-    fn remember(&self, state: String, pending: Pending) -> bool {
+    /// The entry stays only once the returned reservation is committed.
+    fn remember(&self, state: String, pending: Pending) -> Option<Reserved<'_>> {
         let now = self.clock.now();
         let mut map = self.pending();
         if map.len() >= MAX_PENDING_LOGINS {
             map.retain(|_, p| !expired(p.started, now));
         }
         if map.len() >= MAX_PENDING_LOGINS {
-            return false;
+            return None;
         }
-        map.insert(state, pending);
-        true
+        map.insert(state.clone(), pending);
+        Some(Reserved {
+            oidc: self,
+            state: Some(state),
+        })
     }
 
     /// Audits one outcome at `point`: the `tracing` event, and with
@@ -279,6 +283,33 @@ impl Oidc {
                 tracing::warn!(error = %err, point = ?point, "audit write failed");
                 on_fail.decide(point, &err)
             }
+        }
+    }
+}
+
+/// A pending login that is removed from the table when dropped, unless
+/// [`Reserved::commit`] was called. A login whose request is dropped before
+/// it answers (the client went away while the audit write was pending), or
+/// whose write the host rejects, gives its slot back instead of holding it
+/// for [`LOGIN_TTL`].
+struct Reserved<'a> {
+    oidc: &'a Oidc,
+    state: Option<String>,
+}
+
+impl Reserved<'_> {
+    /// Keeps the pending login; returns its state.
+    fn commit(mut self) -> String {
+        self.state
+            .take()
+            .expect("a reservation is committed at most once")
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            self.oidc.pending().remove(&state);
         }
     }
 }
@@ -408,18 +439,18 @@ async fn login(State(oidc): State<Arc<Oidc>>) -> Response {
         verifier,
         started: oidc.clock.now(),
     };
-    let state = state.secret().clone();
-    if !oidc.remember(state.clone(), pending) {
+    let Some(reserved) = oidc.remember(state.secret().clone(), pending) else {
         let decision = oidc
             .audit(AuditPoint::Login, Outcome::Error("too_many_pending"), None)
             .await;
         return overrule(decision, StatusCode::SERVICE_UNAVAILABLE.into_response());
-    }
+    };
     if let OnFail::Reject(status) = oidc.audit(AuditPoint::Login, Outcome::Ok, None).await {
-        // The browser never learns the state, so the login cannot complete.
-        oidc.pending().remove(&state);
+        // Dropping the reservation forgets the pending login; the browser
+        // never learns the state.
         return status.into_response();
     }
+    let state = reserved.commit();
     see_other(url.as_str(), &[cookie(LOGIN_COOKIE, &state, LOGIN_TTL)])
 }
 
@@ -797,6 +828,109 @@ mod tests {
         let resp = get_login(&oidc).await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(oidc.pending().len(), super::MAX_PENDING_LOGINS);
+    }
+
+    /// A sink that holds every write open while `hold` is set, and
+    /// acknowledges otherwise.
+    #[derive(Default)]
+    struct Held {
+        hold: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+    }
+
+    impl crate::AuditSink for Held {
+        fn write(
+            &self,
+            _rec: crate::AuditRecord,
+        ) -> crate::BoxFut<'_, Result<(), crate::AuditError>> {
+            Box::pin(async move {
+                if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    async fn holding(idp: &test_fake_idp::FakeIdp, sink: Arc<Held>) -> Arc<Oidc> {
+        let provider = ProviderConfig::new(
+            &idp.issuer,
+            test_fake_idp::CLIENT_ID,
+            test_fake_idp::REDIRECT_URL,
+        );
+        let audit = AuditMode::Required {
+            sink,
+            on_fail: Arc::new(RejectWith(StatusCode::SERVICE_UNAVAILABLE)),
+        };
+        Oidc::discover(
+            &provider,
+            Arc::new(MemorySessionStore::default()),
+            Arc::new(SystemClock),
+            Duration::from_secs(60),
+            audit,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Starts a login whose audit write is held, then drops the request
+    /// while the write is pending.
+    async fn abandon_login(oidc: &Arc<Oidc>, sink: &Held) {
+        let task = tokio::spawn(get_login_owned(oidc.clone()));
+        sink.entered.notified().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    async fn get_login_owned(oidc: Arc<Oidc>) -> http::Response<Body> {
+        get_login(&oidc).await
+    }
+
+    fn fill(oidc: &Oidc, n: usize) {
+        let mut map = oidc.pending();
+        for i in 0..n {
+            let (_, verifier) = openidconnect::PkceCodeChallenge::new_random_sha256();
+            map.insert(
+                format!("filler-{i}"),
+                super::Pending {
+                    nonce: Nonce::new_random(),
+                    verifier,
+                    started: std::time::SystemTime::now(),
+                },
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_login_forgets_its_pending_entry() {
+        let idp = test_fake_idp::FakeIdp::start().await;
+        let sink = Arc::new(Held::default());
+        sink.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        let oidc = holding(&idp, sink.clone()).await;
+        for _ in 0..3 {
+            abandon_login(&oidc, &sink).await;
+            assert_eq!(oidc.pending().len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn abandoned_logins_never_fill_the_table() {
+        let idp = test_fake_idp::FakeIdp::start().await;
+        let sink = Arc::new(Held::default());
+        sink.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        let oidc = holding(&idp, sink.clone()).await;
+        // One slot left: every abandoned login takes it and must give it
+        // back.
+        fill(&oidc, super::MAX_PENDING_LOGINS - 1);
+        for _ in 0..5 {
+            abandon_login(&oidc, &sink).await;
+            assert_eq!(oidc.pending().len(), super::MAX_PENDING_LOGINS - 1);
+        }
+        sink.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+        let resp = get_login(&oidc).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER, "the slot is free");
         assert_eq!(oidc.pending().len(), super::MAX_PENDING_LOGINS);
     }
 }
