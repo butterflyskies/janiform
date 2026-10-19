@@ -18,7 +18,8 @@ enforcement of each decision and its audit pipeline.
   `Router` to mount.
 - **Sessions.** A tower layer attaches a typed `Principal` to any request
   that carries a live session, and an extractor hands it to a handler, or
-  answers 401 when there is none. Sessions expire and can be revoked;
+  answers 401 when there is none; a second layer gives the same answer
+  for a whole subtree, nested services included. Sessions expire and can be revoked;
   storage sits behind a `SessionStore` trait the host implements.
 - **Policy.** `Janiform::check` evaluates [Cedar](https://www.cedarpolicy.com/)
   policies, validated against a schema, for a principal, an action, a
@@ -37,15 +38,15 @@ application's types appear in janiform's.
 
 ## In outline
 
-A host builds one `Janiform` handle, mounts its routes and layer, and
-guards an operation with `check`:
+A host builds one `Janiform` handle, mounts its routes and layer, requires
+a session for a subtree, and guards an operation with `check`:
 
 ```rust
 use std::sync::Arc;
 use axum::{extract::{Path, State}, http::StatusCode, routing::post, Router};
 use janiform::{
-    Action, AuditMode, Config, Decision, Facts, Janiform, MemoryPolicyStore,
-    MemorySessionStore, Policies, Principal, ProviderConfig, Resource,
+    require_principal, Action, AuditMode, Config, Decision, Facts, Janiform,
+    MemoryPolicyStore, MemorySessionStore, Policies, Principal, ProviderConfig, Resource,
 };
 
 async fn edit(
@@ -79,15 +80,35 @@ async fn app(policy_src: &str, schema_src: &str) -> Router {
         .with_policies(Arc::new(MemoryPolicyStore::new(policies)));
     let routes = jf.routes().await.expect("provider discovery");
     let layer = jf.layer();
+    // Nothing under /mcp is served without a session, though the MCP
+    // service never asks for a Principal. route_layer goes last: it wraps
+    // only the routes already added.
+    let guarded = Router::new()
+        .nest_service("/mcp", mcp_service())
+        .route_layer(require_principal());
     Router::new()
         .route("/notes/{note}/edit", post(edit))
         .with_state(Arc::new(jf))
+        .merge(guarded)
         .nest("/auth", routes)
         .layer(layer)
 }
 ```
 
-`owner_of` stands for the host's own lookup. The test
+`owner_of` stands for the host's own lookup, and `mcp_service` for the
+host's MCP endpoint, a tower service.
+
+A handler that takes `Principal` is protected by the extractor, but a
+route that never asks for one, such as a nested service, is served to
+anyone: janiform's layer attaches a principal and never refuses a request,
+so public routes like `/auth` need no allowlist. `require_principal()`
+closes that gap for a whole subtree. It answers the extractor's 401 to any
+request without a live session. Assemble the subtree completely, add
+`route_layer(require_principal())` as the last call on it, then merge it
+under `jf.layer()`, as above. A route added to the subtree after
+`route_layer` is not guarded, nor is a fallback set on the subtree, and
+the guard placed outside `jf.layer()` would refuse everyone. See ADR-0001
+and ADR-0009. The test
 `tests/check_host.rs` runs the same shape end to end against a
 controlled fake OpenID Connect provider, with required audit delivery.
 

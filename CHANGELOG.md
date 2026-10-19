@@ -7,6 +7,15 @@ release has to change.
 ## Unreleased
 
 ### Added
+- `require_principal()` returns `RequirePrincipalLayer` (its service is
+  `RequirePrincipalService`), a layer a host puts on a whole subtree,
+  inside `Janiform::layer()`. It refuses a request that carries no
+  `Principal` with the extractor's own 401 and passes every other request
+  through, so a nested service or handler that never asks for a principal
+  is not served to anyone. `PrincipalLayer` still never rejects. Add it
+  with `route_layer` as the last call on the assembled subtree: a route
+  added after it, or the subtree's fallback, is not guarded. Placed
+  outside `layer()`, it refuses every request. See ADR-0009.
 - The callback refetches the provider's signing keys when an ID token's
   header names a key id the cached set lacks and its unverified claims
   could pass, so a key rotation at the provider no longer needs a restart.

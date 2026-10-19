@@ -2,7 +2,8 @@
 //! for Rust MCP apps.
 //!
 //! This release has the public types, the session store and audit
-//! contracts, the principal layer, the [`Principal`] extractor, the OpenID
+//! contracts, the principal layer, the [`Principal`] extractor and
+//! [`require_principal`], which gives a whole subtree its answer, the OpenID
 //! Connect login, callback and logout routes ([`Janiform::routes`]), whose
 //! outcomes are audited through `tracing` and, with [`AuditMode::Required`],
 //! the host's [`AuditSink`], and Cedar policy checks ([`Janiform::check`]),
@@ -33,7 +34,10 @@ pub use config::{
     Config, ConfigError, ProviderConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_JWKS_REFETCH_INTERVAL,
     DEFAULT_REQUEST_TIMEOUT,
 };
-pub use layer::{PrincipalLayer, PrincipalService, SESSION_COOKIE};
+pub use layer::{
+    require_principal, PrincipalLayer, PrincipalService, RequirePrincipalLayer,
+    RequirePrincipalService, SESSION_COOKIE,
+};
 pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS};
 pub use policy::{
     MemoryPolicyStore, Policies, PolicyError, PolicyStore, PolicyStoreError, Probe, ReplaceError,

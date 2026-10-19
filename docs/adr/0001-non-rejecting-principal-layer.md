@@ -65,7 +65,10 @@ session that already exists makes no decision and changes no state.
   allowlist.
 - A protected handler that forgets the `Principal` extractor is unprotected.
   The type system cannot catch that, so tests should hit protected routes
-  without a session.
+  without a session. ADR-0009 adds `require_principal()`, a layer a host
+  puts on a whole subtree inside this one, so that nothing in the subtree
+  is served without a principal, whether or not its handlers ask for one.
+  This layer still never rejects.
 - Audit volume grows with logins, logouts and policy decisions, not with
   traffic.
 - The failure contract stays local: a failed audit write can only block the
