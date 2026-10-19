@@ -1,10 +1,11 @@
 //! Case 15: one host, end to end. A user signs in through the controlled
 //! provider; a protected handler asks `check` whether the caller may edit a
-//! note and enforces the answer: 200 on Allow, 403 on Deny. The host
-//! chooses fail-closed audit delivery, so an Allow whose audit record was
-//! not acknowledged is refused, and so is a check that ends in an error.
-//! Enforcement is shown by the host's operation counter, not by the
-//! returned value.
+//! note and enforces the answer: 200 on Allow, 403 on Deny, 503 on an
+//! error. The host chooses required audit delivery and reads only the
+//! decision, so an Allow whose audit record was not acknowledged is
+//! refused because janiform returns it as an error, as it does a check
+//! that cannot be decided. Enforcement is shown by the host's operation
+//! counter, not by the returned value.
 
 mod common;
 
@@ -75,16 +76,13 @@ async fn edit(
             &facts,
         )
         .await;
+    // The host reads only the decision; it never looks at `audit`.
     match checked {
-        Ok(c) => match (c.decision, c.audit) {
-            (Decision::Allow, None | Some(Ok(()))) => {
-                host.edits.fetch_add(1, Ordering::SeqCst);
-                StatusCode::OK
-            }
-            // Fail-closed audit delivery: no unaudited edit.
-            (Decision::Allow, Some(Err(_))) => StatusCode::SERVICE_UNAVAILABLE,
-            (Decision::Deny, _) => StatusCode::FORBIDDEN,
-        },
+        Ok(c) if c.decision == Decision::Allow => {
+            host.edits.fetch_add(1, Ordering::SeqCst);
+            StatusCode::OK
+        }
+        Ok(_) => StatusCode::FORBIDDEN,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
