@@ -4,9 +4,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use cedar_policy::{PolicySet, Schema, SchemaFragment, ValidationMode, Validator};
+use cedar_policy::{EntityTypeName, PolicySet, Schema, SchemaFragment, ValidationMode, Validator};
 
-use crate::check::{evaluate, Action, Decision, Facts, Resource};
+use crate::check::{evaluate, Action, Decision, Facts, Resource, PRINCIPAL_TYPE};
 use crate::principal::Principal;
 use crate::BoxFut;
 
@@ -47,13 +47,17 @@ impl Policies {
     /// schema refers to it (for example in an action's `appliesTo`) and does
     /// not declare it. The `Janiform` namespace, and every namespace nested
     /// under it, is reserved for janiform: a host schema declares nothing
-    /// there.
+    /// there. Every action that names principal types must include
+    /// `Janiform::Principal`, since the principal of every check is one.
     ///
     /// # Errors
     ///
     /// - [`PolicyError::Schema`] when the schema does not parse, declares
     ///   anything in the `Janiform` namespace, or does not form a valid
-    ///   schema together with janiform's principal type.
+    ///   schema together with janiform's principal type. Also when an
+    ///   action lists principal types none of which is
+    ///   `Janiform::Principal` (the message names every such action), or
+    ///   when no action applies to `Janiform::Principal`.
     /// - [`PolicyError::Syntax`] when the policies do not parse.
     /// - [`PolicyError::Invalid`] when a policy fails strict validation
     ///   against the schema, for example by naming an unknown action or
@@ -109,7 +113,49 @@ fn schema(schema_src: &str) -> Result<Schema, PolicyError> {
             "namespace `{ns}` is reserved for janiform; declare host types in another namespace"
         )));
     }
-    Schema::from_schema_fragments([ours, host]).map_err(|e| PolicyError::Schema(e.to_string()))
+    let schema = Schema::from_schema_fragments([ours, host])
+        .map_err(|e| PolicyError::Schema(e.to_string()))?;
+    reachable(&schema)?;
+    Ok(schema)
+}
+
+/// Refuses a schema with an action `check` can never decide. `check`'s
+/// principal is always a [`PRINCIPAL_TYPE`], so an action whose principal
+/// types leave it out fails every request; refusing it here moves that
+/// failure from each check to load time. An action with no principal types
+/// (a group used only through `in`) is allowed, but at least one action
+/// must apply to [`PRINCIPAL_TYPE`].
+fn reachable(schema: &Schema) -> Result<(), PolicyError> {
+    let ours =
+        EntityTypeName::from_str(PRINCIPAL_TYPE).map_err(|e| PolicyError::Schema(e.to_string()))?;
+    let mut unreachable = Vec::new();
+    let mut applies = false;
+    for action in schema.actions() {
+        let principals: Vec<&EntityTypeName> = schema
+            .principals_for_action(action)
+            .into_iter()
+            .flatten()
+            .collect();
+        if principals.contains(&&ours) {
+            applies = true;
+        } else if !principals.is_empty() {
+            unreachable.push(action.to_string());
+        }
+    }
+    if !unreachable.is_empty() {
+        unreachable.sort();
+        return Err(PolicyError::Schema(format!(
+            "{} never applies to {PRINCIPAL_TYPE}, the principal of every check; \
+             add {PRINCIPAL_TYPE} to its principal types",
+            unreachable.join(", ")
+        )));
+    }
+    if !applies {
+        return Err(PolicyError::Schema(format!(
+            "no action applies to {PRINCIPAL_TYPE}, the principal of every check"
+        )));
+    }
+    Ok(())
 }
 
 /// [`Policies::parse`] refused the policies or the schema. Each variant

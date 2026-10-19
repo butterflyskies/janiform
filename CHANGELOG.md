@@ -21,7 +21,9 @@ release has to change.
 - `Policies::parse(policy_src, schema_src)` parses Cedar policies and a
   schema and validates them strictly; `PolicyError` says what was refused.
   The host schema refers to `Janiform::Principal` and declares nothing in
-  the `Janiform` namespace, which is reserved for janiform.
+  the `Janiform` namespace, which is reserved for janiform. Every action
+  that names principal types includes `Janiform::Principal`, and at least
+  one action applies to it; a schema that breaks either is refused.
 - `PolicyStore` (with `PolicyStoreError`), read once per check, and
   `MemoryPolicyStore`, whose `replace` puts a new `Policies` in force from
   the next check on, gated by optional `Probe`s (`ReplaceError`).
