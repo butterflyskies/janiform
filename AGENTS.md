@@ -173,13 +173,15 @@ here weakens what a refusal, a forged logout or a full table may change.
     failure. The same holds for `Decision::Allow`: it says the caller may
     perform the operation, not that it was performed or committed (ADR-0007,
     "Permitted is not completed"; `Checked` docs in `src/check.rs`).
-18. **The host chooses the audit contract.** It is either `DiagnosticOnly`
-    (`tracing` only) or `Required { sink, on_fail }`. When a required write
-    fails, the host's `OnAuditFailure` decides between `Proceed` and
-    `Reject(status)`, and that decision holds (ADR-0006; `src/audit.rs`;
-    `docs/design.md`, "The audit contract is the host's choice"). Janiform does not pick a fail-open or
-    fail-closed policy for the host. At a check, `OnAuditFailure` is not
-    consulted: the write's result comes back in `Checked.audit` (32;
+18. **The host chooses the audit mode; a check fails closed.** It is
+    either `DiagnosticOnly` (`tracing` only) or `Required { sink, on_fail }`.
+    When a required write fails at login, callback or logout, the host's
+    `OnAuditFailure` decides between `Proceed` and `Reject(status)`, and
+    that decision holds (ADR-0006; `src/audit.rs`; `docs/design.md`, "The
+    host chooses the audit mode"). Janiform does not pick a fail-open or
+    fail-closed policy for the host at those routes. At a check,
+    `OnAuditFailure` is not consulted and janiform fails closed itself: an
+    unacknowledged Allow is `CheckError::AuditUnacknowledged` (32;
     ADR-0007; ADR-0006, "No timeout").
 19. **The audit points are login, callback, logout and check.** The
     principal layer is not one (ADR-0001; `AuditPoint` in `src/audit.rs`;
@@ -204,7 +206,7 @@ here weakens what a refusal, a forged logout or a full table may change.
     Consequences; `CHANGELOG.md`).
 23. **Janiform puts no timeout on audit writes**, at a check either. A sink
     that can stall bounds its own writes (ADR-0006; ADR-0007, "Required
-    delivery is reported, not enforced").
+    delivery withholds an unacknowledged Allow").
 24. **Janiform installs no global `tracing` subscriber.** Audit events go to
     target `janiform::audit`, and the host's subscriber routes them
     (`docs/design.md`, "The audit boundary: permitted is not completed";
@@ -267,14 +269,17 @@ here weakens what a refusal, a forged logout or a full table may change.
     pass a probe that expects `Deny` (ADR-0007, "Probe gate"; `gate` in
     `src/policy.rs`; tests `case_5d_*` to `case_5f_*` and
     `probes_are_checked_against_the_initial_policies_too`).
-32. **A check is an audit point, and its delivery is reported, not
-    enforced.** Each check emits one `janiform::audit` event with
+32. **A check is an audit point, and an unaudited Allow is never
+    returned.** Each check emits one `janiform::audit` event with
     `point = "check"`, carrying the caller, the action and resource ids and
     the decision, never a fact value or the session id. Under
     `AuditMode::Required` it writes its record after evaluation and awaits
-    the sink, with no timeout, before it returns; the write's result is in
-    `Checked.audit`, `OnAuditFailure` is not consulted, and a failed write
-    does not change the decision and is logged at `warn`. Under
+    the sink, with no timeout, before it returns. An Allow the sink did not
+    acknowledge is returned as `Err(CheckError::AuditUnacknowledged {
+    decision, error })`; a Deny is returned as a decision with the write's
+    result in `Checked.audit`. `OnAuditFailure` is not consulted, every
+    failed write is logged at `warn`, and there is no opt-in to receive the
+    unaudited Allow (tests `case_13_*` in `tests/check_audit.rs`). Under
     `DiagnosticOnly`, `Checked.audit` is `None`. A check that fails writes
     one `Error` record with reason `not_configured`, `policy_store` or
     `invalid_request`, and a failed write of that record is only logged
@@ -684,6 +689,6 @@ Each item cites the file that rules it out.
   review (commit `36e39f2`).
 - If the work is blocked by a design question, stop and ask in the PR
   rather than choosing for the maintainer. The design page marks host-owned
-  and maintainer-owned choices (for example `docs/design.md`, "The audit
-  contract is the host's choice": "a choice for the host, not one policy
+  and maintainer-owned choices (for example `docs/design.md`, "The host
+  chooses the audit mode": "a choice for the host, not one policy
   janiform imposes on every application").

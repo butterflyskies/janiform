@@ -20,13 +20,19 @@ release has to change.
   host's Cedar policies and returns `Checked` with `Decision::Allow` or
   `Decision::Deny`; the host enforces it. Any policy evaluation error makes
   the decision `Deny`. `CheckError` reports a check that could not be
-  decided: `NotConfigured`, `PolicyStore`, `InvalidRequest`. Each check
-  emits one `janiform::audit` event (`point = "check"`). See ADR-0007.
+  decided: `NotConfigured`, `PolicyStore`, `InvalidRequest`, and
+  `AuditUnacknowledged` for an Allow whose required audit record was not
+  acknowledged. Each check emits one `janiform::audit` event
+  (`point = "check"`). See ADR-0007.
 - `AuditPoint::Check`, and `decision`, `action` and `resource` on
   `AuditRecord`. With `AuditMode::Required`, each check writes one record
-  and returns the write's result in `Checked.audit` without consulting
-  `OnAuditFailure`; a check that ends in a `CheckError` writes one `Error`
-  record. See ADR-0007.
+  and waits for the sink, without consulting `OnAuditFailure`. An Allow
+  the sink did not acknowledge is returned as
+  `CheckError::AuditUnacknowledged { decision, error }`, so a host that
+  reads only the decision fails closed; a Deny is returned with the
+  write's result in `Checked.audit`. A check that ends in any other
+  `CheckError` writes one `Error` record; for `AuditUnacknowledged` the
+  only record is the `Ok` Allow the sink did not acknowledge. See ADR-0007.
 - `Policies::parse(policy_src, schema_src)` parses Cedar policies and a
   schema and validates them strictly; `PolicyError` says what was refused.
   The host schema refers to `Janiform::Principal` and declares nothing in
