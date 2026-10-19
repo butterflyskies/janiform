@@ -109,19 +109,21 @@ routes them. Operational logs may drop events, but audit records must not,
 so a small `AuditSink` trait lets the host take durable, acknowledged
 records as well.
 
-## The audit contract is the host's choice
+## The host chooses the audit mode
 
-Whether a failed audit write should stop a request is a choice for the
+Whether audit records must reach an acknowledging sink is a choice for the
 host, not one policy janiform imposes on every application. Diagnostic
 events and required, acknowledged audit delivery are different guarantees,
 and a host picks the one it needs:
 
 - With diagnostic delivery, janiform emits `tracing` events only.
 - With required delivery, each audit point is also written to the host's
-  sink, and a failed write is visible to the host, so it can enforce its
-  own fail-closed rule. At janiform's own session transitions (login,
-  callback and logout), a host-supplied hook decides whether the request
-  proceeds or is rejected.
+  sink and janiform waits for the answer. At janiform's own session
+  transitions (login, callback and logout), a host-supplied hook decides
+  whether a request whose write failed proceeds or is rejected. At a check
+  the hook is not consulted: an `Allow` the sink did not acknowledge is
+  returned as an error, not a decision, so the check fails closed whatever
+  the host does (see Policy, below).
 - The principal layer is not an audit point. Attaching identity from an
   existing session is neither a session transition nor a decision, so the
   layer stays non-rejecting and needs no acknowledged write. A later layer
@@ -150,9 +152,12 @@ change it records, is in [ADR-0006](adr/0006-required-audit-delivery.md).
 - **Permitted, not performed.** `Decision::Allow` says the caller may
   perform the operation, not that it was performed or committed.
 - **Audit.** Every check is an audit point. Under required delivery the
-  check writes its record and awaits the sink before it returns. A failed
-  write is reported in `Checked.audit`, not as a failed call, and is logged
-  at `warn`; the decision is unchanged and the host decides what it means.
+  check writes its record and awaits the sink before it returns. An
+  `Allow` whose write failed is returned as the error
+  `CheckError::AuditUnacknowledged`, never as a decision, so a host that
+  reads only the decision does not proceed unaudited. A `Deny` whose write
+  failed is returned as a decision, with the failure in `Checked.audit`.
+  Every failed write is logged at `warn`.
   Under diagnostic-only audit nothing is written to a sink, and
   `Checked.audit` is `None`. A host that wraps `check` in its own timeout and gives up gets no
   decision, while the record, even an `Allow`, may already be in the sink.

@@ -1,7 +1,9 @@
 # ADR-0007: Policy checks with Cedar, denying by default and on error, audited at check
 
 ## Status
-Accepted
+Accepted. Amended: "Required delivery withholds an unacknowledged Allow"
+replaces the first entry, which reported the failed write and left
+enforcement to the host.
 
 ## Context
 A protected handler receives a verified `Principal` (ADR-0001). It still has
@@ -118,15 +120,23 @@ Several questions follow:
   forced by an evaluation error also has reason `policy_error`. Records
   never carry a fact value or the session id. `at` is read from the clock
   janiform was given (ADR-0004).
-- **Required delivery is reported, not enforced.** With
+- **Required delivery withholds an unacknowledged Allow.** With
   `AuditMode::Required`, a check writes its record after evaluation and
-  awaits the sink, with no timeout (ADR-0006), before it returns. The
-  write's result is returned in `Checked.audit` next to the decision.
-  `OnAuditFailure` is not consulted at a check, and a failed write does not
-  change the decision; it is logged at `warn`. With `DiagnosticOnly`,
-  `Checked.audit` is `None`. A host that wraps `check` in its own timeout
-  and gives up gets no decision, while the check's record, even one with
-  decision `Allow`, may already be in the sink.
+  awaits the sink, with no timeout (ADR-0006), before it returns. When the
+  policies allow the request and the sink does not acknowledge the record,
+  `check` returns `Err(CheckError::AuditUnacknowledged { decision, error })`
+  instead of a decision; `decision` (always `Allow`) and the sink's
+  `AuditError` are there for diagnostics, not for enforcement. A `Deny` is
+  returned as a decision whatever the sink answered, with the write's
+  result in `Checked.audit`, since a refusal is already the safe answer. So
+  an `Allow` comes back only with `Checked.audit` `Some(Ok(()))`.
+  `OnAuditFailure` is not consulted at a check, and every failed write is
+  logged at `warn`; the check's `tracing` event still names the policies'
+  decision. There is no opt-in to receive the unaudited `Allow`. With
+  `DiagnosticOnly`, nothing is written to a sink, the decision is returned
+  as before, and `Checked.audit` is `None`. A host that wraps `check` in
+  its own timeout and gives up gets no decision, while the check's record,
+  even one with decision `Allow`, may already be in the sink.
 - **A check that fails writes an `Error` record.** `NotConfigured`,
   `PolicyStore` and `InvalidRequest` each write one record with outcome
   `Error` and reason `not_configured`, `policy_store` or
@@ -172,8 +182,16 @@ Several questions follow:
   Refusing the facts reports the mistake and holds the same for every
   principal.
 - **`OnAuditFailure` at check.** Its `Reject(status)` is an HTTP answer, and
-  a check has no response of its own. The host already holds the decision
-  and decides what an unacknowledged `Allow` means for its operation.
+  a check has no response of its own. Its `Proceed` would also be the
+  opt-in to an unaudited `Allow` rejected below.
+- **Report an unacknowledged `Allow` and leave enforcement to the host**
+  (this ADR's first decision). Every host would have to remember to read
+  `Checked.audit`; one that read only `decision` would fail open, so the
+  unsafe path was the default.
+- **An opt-in to receive the unaudited `Allow`.** A host that wanted it
+  could proceed anyway. It would bring back the unsafe path behind a
+  flag; a host that needs a degraded mode can supply a sink that
+  acknowledges into its own fallback.
 - **No record for a check that fails.** A log of decisions would then not
   show that the host asked and got no answer, for example while its policy
   store was down.
@@ -190,9 +208,11 @@ Several questions follow:
   a set goes live. Probes show only that the registered scenarios evaluate
   without error and keep their decisions, not that every future fact set
   will; deny on error remains the runtime backstop.
-- A host treats every `CheckError` as a refusal. A host that wants
-  fail-closed audit at check also refuses an `Allow` whose `Checked.audit`
-  is `Some(Err(_))`.
+- A host treats every `CheckError` as a refusal. Under required delivery
+  that makes audit at check fail closed with no further code: an `Allow`
+  the sink did not acknowledge arrives as `AuditUnacknowledged`. A sink
+  outage therefore refuses every check the policies would allow, while
+  denials still return as decisions.
 - Required audit adds the sink's latency to every check.
 - `Facts::entity_of` takes a whole `Principal`, so a host that stores an
   owner as an issuer and a subject builds a `Principal` to name it. The

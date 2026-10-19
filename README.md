@@ -28,7 +28,9 @@ enforcement of each decision and its audit pipeline.
   login.
 - **Audit.** Every login, callback, logout and check emits a `tracing`
   event. A host that needs durable records can require each one to be
-  written to its own `AuditSink`, and decide what a failed write means.
+  written to its own `AuditSink`, and decide what a failed write means at
+  login, callback and logout. At a check, an Allow whose record was not
+  acknowledged is returned as an error, never as a decision.
 
 No OpenID Connect type appears in the application-facing API, and no host
 application's types appear in janiform's.

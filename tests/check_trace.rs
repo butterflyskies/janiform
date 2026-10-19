@@ -13,7 +13,9 @@ use common::policy::{
     caller, folder, janiform_audited, janiform_with, note, policies, read, ISSUER,
 };
 use common::trace::{install, install_all, Collect, CollectAll};
-use janiform::{AuditPoint, Decision, Facts, MemoryPolicyStore, OnFail, PolicyStore, Principal};
+use janiform::{
+    AuditPoint, CheckError, Decision, Facts, MemoryPolicyStore, OnFail, PolicyStore, Principal,
+};
 
 use Decision::{Allow, Deny};
 
@@ -142,8 +144,10 @@ async fn case_10_the_session_id_and_fact_values_are_in_no_record_and_no_event() 
 }
 
 /// A decided check whose record the sink refuses logs the failed write at
-/// `warn`, as a check that ends in an error does, so a host that reads only
-/// the decision still finds the lost record in its logs.
+/// `warn` on the `janiform::check` target, as a check that ends in an
+/// error does, so the lost record is in the host's logs whether the check
+/// returned a Deny or, for an Allow, `CheckError::AuditUnacknowledged`;
+/// `withheld` says which.
 #[tokio::test]
 async fn a_failed_record_write_on_a_decided_check_is_logged() {
     let collect = CollectAll::default();
@@ -154,14 +158,34 @@ async fn a_failed_record_write_on_a_decided_check_is_logged() {
         r#"permit(principal, action, resource) when { principal.subject == "alice" };"#,
     )));
     let jf = janiform_audited(Some(store), required(&sink, &on_fail));
-    let c = jf
+    let err = jf
         .check(&caller("alice"), &read(), &folder("f1"), &Facts::new())
         .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CheckError::AuditUnacknowledged {
+                decision: Allow,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let c = jf
+        .check(&caller("bob"), &read(), &folder("f1"), &Facts::new())
+        .await
         .unwrap();
-    assert_eq!(c.decision, Allow);
+    assert_eq!(c.decision, Deny);
     assert!(matches!(c.audit, Some(Err(_))), "{:?}", c.audit);
     let warned = collect.with_message("audit write failed");
-    assert_eq!(warned.len(), 1, "{:?}", collect.0.lock().unwrap());
-    assert_eq!(warned[0]["point"], "Check");
+    assert_eq!(warned.len(), 2, "{:?}", collect.0.lock().unwrap());
+    for w in &warned {
+        assert_eq!(w["point"], "Check");
+        assert_eq!(w["target"], "janiform::check");
+    }
+    // In order: alice's Allow, withheld; bob's Deny, returned.
+    assert_eq!(warned[0]["withheld"], "true");
+    assert_eq!(warned[1]["withheld"], "false");
     assert!(on_fail.asked().is_empty());
 }

@@ -248,13 +248,15 @@ pub struct Checked {
     pub decision: Decision,
     /// With [`crate::AuditMode::Required`], whether the sink acknowledged
     /// the check's audit record; `None` with
-    /// [`crate::AuditMode::DiagnosticOnly`]. A failed write does not change
-    /// `decision`: the host decides what to do with it.
+    /// [`crate::AuditMode::DiagnosticOnly`]. An Allow is returned only when
+    /// the sink acknowledged it (an unacknowledged one is
+    /// [`CheckError::AuditUnacknowledged`]), so `Some(Err(_))` comes only
+    /// with [`Decision::Deny`], which a failed write does not change.
     pub audit: Option<Result<(), AuditError>>,
 }
 
-/// A check could not be completed. No decision was made, so the host treats
-/// it as a refusal.
+/// A check could not be completed, or its Allow could not be audited. No
+/// decision is returned, so the host treats it as a refusal.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CheckError {
@@ -274,6 +276,22 @@ pub enum CheckError {
     /// No policy store was attached with [`Janiform::with_policies`].
     #[error("no policy store configured")]
     NotConfigured,
+    /// With [`crate::AuditMode::Required`], the policies decided
+    /// [`Decision::Allow`] but the sink did not acknowledge the check's
+    /// audit record. The Allow is withheld, so a host that reads only the
+    /// decision does not perform an operation its audit log cannot show.
+    /// A Deny whose write failed is returned as a decision, with the
+    /// failure in [`Checked::audit`], so `decision` is always
+    /// [`Decision::Allow`] today. It is carried so that the error says, in
+    /// diagnostics, what the policies decided; it is not to be enforced.
+    #[error("the audit sink did not acknowledge the record of a {decision:?} decision: {error}")]
+    AuditUnacknowledged {
+        /// What the policies decided: always [`Decision::Allow`].
+        decision: Decision,
+        /// Why the sink did not acknowledge the record.
+        #[source]
+        error: AuditError,
+    },
 }
 
 /// One evaluation of a request against a snapshot of the policies.
@@ -461,12 +479,19 @@ impl Janiform {
     /// the resource and the decision, never a fact value or the session id.
     /// With [`AuditMode::Required`] it also writes one [`AuditRecord`] with
     /// the same fields and waits for the sink, with no timeout, before it
-    /// returns. Whether the sink acknowledged is in [`Checked::audit`];
-    /// [`crate::OnAuditFailure`] is not consulted, and the host decides
-    /// what an unacknowledged Allow means for its operation. A failed write
-    /// is also logged at `warn`. A check that ends in an error writes an
-    /// `Error` record too; a failed write of that record is only logged,
-    /// since the caller already gets the error.
+    /// returns. [`crate::OnAuditFailure`] is not consulted. An Allow the
+    /// sink did not acknowledge is returned as
+    /// [`CheckError::AuditUnacknowledged`], never as a decision, so a host
+    /// that reads only [`Checked::decision`] does not proceed unaudited. A
+    /// Deny is returned whatever the sink answered, with the answer in
+    /// [`Checked::audit`]. A failed write is also logged at `warn`, with
+    /// `withheld = true` when it withheld an Allow, on the
+    /// `janiform::check` target, as login, callback and logout log theirs
+    /// on `janiform::oidc`. The `tracing` event still names the policies'
+    /// decision, so a withheld Allow shows `decision = "allow"` there; that
+    /// is a diagnostic, not a grant. A check that ends in any other error
+    /// writes an `Error` record too; a failed write of that record is only
+    /// logged, since the caller already gets the error.
     ///
     /// A host that wraps `check` in its own timeout and gives up gets no
     /// decision, while the check's record, even one with decision
@@ -482,6 +507,9 @@ impl Janiform {
     /// - [`CheckError::InvalidRequest`] when the action, the resource or the
     ///   facts do not fit the schema, or the facts give attributes to a
     ///   `Janiform::Principal` resource.
+    /// - [`CheckError::AuditUnacknowledged`] when, with
+    ///   [`AuditMode::Required`], the policies allowed the request and the
+    ///   sink did not acknowledge its record.
     ///
     /// None of them is a decision; a host treats each as a refusal.
     pub async fn check(
@@ -502,12 +530,26 @@ impl Janiform {
                 let mut rec = event.record(AuditOutcome::Ok, reason, self.clock.now());
                 rec.decision = Some(decision);
                 let audit = self.write(rec).await;
-                // The result goes back in `Checked.audit`; the log keeps the
-                // lost record visible to a host that reads only the decision.
+                // The log keeps the lost record visible whatever the host
+                // does with the answer, and says whether an Allow was
+                // withheld for it.
                 if let Some(Err(e)) = &audit {
-                    tracing::warn!(error = %e, point = ?AuditPoint::Check, "audit write failed");
+                    tracing::warn!(
+                        error = %e,
+                        point = ?AuditPoint::Check,
+                        withheld = matches!(decision, Decision::Allow),
+                        "audit write failed"
+                    );
                 }
-                Ok(Checked { decision, audit })
+                // An unaudited Allow is withheld, so that the safe path is
+                // the one a host gets by reading only the decision. A Deny
+                // is already safe and stays a decision.
+                match (decision, audit) {
+                    (Decision::Allow, Some(Err(error))) => {
+                        Err(CheckError::AuditUnacknowledged { decision, error })
+                    }
+                    (decision, audit) => Ok(Checked { decision, audit }),
+                }
             }
             Err((err, reason)) => {
                 event.error(reason);
@@ -559,8 +601,8 @@ impl Janiform {
 
     /// With required audit, writes `rec` to the sink and returns whether it
     /// was acknowledged; `None` with diagnostic-only audit. The host's
-    /// [`crate::OnAuditFailure`] is not consulted: the caller of `check`
-    /// gets the result.
+    /// [`crate::OnAuditFailure`] is not consulted: `check` decides from the
+    /// result what its caller gets.
     async fn write(&self, rec: AuditRecord) -> Option<Result<(), AuditError>> {
         let AuditMode::Required { sink, .. } = &self.audit else {
             return None;
