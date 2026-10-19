@@ -37,6 +37,7 @@ use common::trace::{install_all, CollectAll};
 use common::{app_with, App, Browser};
 use http::StatusCode;
 use janiform::ProviderConfig;
+use tokio::task::JoinHandle;
 
 /// The default refetch interval (ADR-0008).
 const INTERVAL: Duration = Duration::from_secs(60);
@@ -92,6 +93,39 @@ async fn login(s: &Setup) -> StatusCode {
     let mut b = Browser::default();
     let callback = to_callback(s, &mut b).await;
     b.get(&s.app, &callback).await.status()
+}
+
+/// How long a test waits for a callback to reach a held key set request,
+/// or for a second callback to reach the refresh lock, before it fails.
+const ARRIVAL: Duration = Duration::from_secs(10);
+
+/// Aborts the callback tasks a test spawned when it drops, so a failing
+/// test never leaves one running behind it.
+struct Owned(Vec<tokio::task::AbortHandle>);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+/// Waits until the held key set request has arrived. Fails in bounded time
+/// when `task` answers first (the callback never fetched) or nothing arrives
+/// within [`ARRIVAL`].
+async fn until_fetch_held(s: &Setup, task: &mut JoinHandle<StatusCode>) {
+    let arrived = async {
+        tokio::select! {
+            () = s.idp.jwks_entered() => Ok(()),
+            done = &mut *task => Err(done),
+        }
+    };
+    match tokio::time::timeout(ARRIVAL, arrived).await {
+        Ok(Ok(())) => {}
+        Ok(Err(done)) => panic!("the callback answered {done:?} without fetching the key set"),
+        Err(_) => panic!("no key set request arrived within {ARRIVAL:?}"),
+    }
 }
 
 /// Starts a login and returns the callback path, not yet visited.
@@ -277,10 +311,12 @@ async fn concurrent_callbacks_with_a_new_kid_fetch_once() {
     let to_a = to_callback(&s, &mut a).await;
     let to_b = to_callback(&s, &mut b).await;
     let app = s.app.clone();
-    let first = tokio::spawn(async move { a.get(&app, &to_a).await.status() });
-    s.idp.jwks_entered().await;
+    let mut first = tokio::spawn(async move { a.get(&app, &to_a).await.status() });
+    let mut owned = Owned(vec![first.abort_handle()]);
+    until_fetch_held(&s, &mut first).await;
     let app = s.app.clone();
     let second = tokio::spawn(async move { b.get(&app, &to_b).await.status() });
+    owned.0.push(second.abort_handle());
     // The second callback logs just before it waits for the lock the first
     // holds across its fetch. Once both have logged, the second is waiting.
     let both_waiting = async {
@@ -288,7 +324,7 @@ async fn concurrent_callbacks_with_a_new_kid_fetch_once() {
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), both_waiting)
+    tokio::time::timeout(ARRIVAL, both_waiting)
         .await
         .expect("the second callback never reached the lock");
     s.idp.release_jwks();
@@ -308,8 +344,9 @@ async fn a_callback_cancelled_mid_fetch_still_stamps_the_interval() {
     let mut a = Browser::default();
     let to_a = to_callback(&s, &mut a).await;
     let app = s.app.clone();
-    let task = tokio::spawn(async move { a.get(&app, &to_a).await.status() });
-    s.idp.jwks_entered().await;
+    let mut task = tokio::spawn(async move { a.get(&app, &to_a).await.status() });
+    let _owned = Owned(vec![task.abort_handle()]);
+    until_fetch_held(&s, &mut task).await;
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     s.idp.release_jwks();
