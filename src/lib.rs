@@ -17,6 +17,7 @@ mod check;
 mod clock;
 mod config;
 mod cookie;
+mod jwks;
 mod layer;
 mod oidc;
 mod policy;
@@ -29,7 +30,8 @@ pub use audit::{
 pub use check::{Action, CheckError, Checked, Decision, EntityRef, FactValue, Facts, Resource};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
-    Config, ConfigError, ProviderConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
+    Config, ConfigError, ProviderConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_JWKS_REFETCH_INTERVAL,
+    DEFAULT_REQUEST_TIMEOUT,
 };
 pub use layer::{PrincipalLayer, PrincipalService, SESSION_COOKIE};
 pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS};

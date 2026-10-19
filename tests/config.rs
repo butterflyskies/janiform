@@ -63,3 +63,15 @@ fn provider_debug_redacts_the_secret() {
     assert!(!shown.contains("not-for-logs"), "{shown}");
     assert!(shown.contains("<redacted>"), "{shown}");
 }
+
+#[test]
+fn the_jwks_refetch_interval_defaults_to_a_minute_and_can_be_set() {
+    let p = ProviderConfig::new("https://idp.test", "app", "https://app.test/callback");
+    assert_eq!(p.jwks_refetch_interval, Duration::from_secs(60));
+    assert_eq!(
+        p.jwks_refetch_interval,
+        janiform::DEFAULT_JWKS_REFETCH_INTERVAL
+    );
+    let p = p.with_jwks_refetch_interval(Duration::from_secs(5));
+    assert_eq!(p.jwks_refetch_interval, Duration::from_secs(5));
+}
