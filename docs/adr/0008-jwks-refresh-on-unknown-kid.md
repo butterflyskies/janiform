@@ -102,6 +102,9 @@ loosen what a token has to pass.
   whose provider rotates more often than that can lower the interval.
 - An unknown `kid` with good unverified claims can make janiform fetch
   once per interval.
+- A token with no `kid` never triggers a refetch. A provider that
+  publishes one key and omits `kid` still needs a restart after it
+  rotates, as before this change. Dex always sets `kid`.
 - The callback may wait for one key set fetch, bounded by the provider
   timeouts, and a second callback may wait behind it.
 - Janiform depends on `tokio` directly, with the `sync` feature only.
