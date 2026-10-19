@@ -66,7 +66,12 @@ agreement, and it cannot be slipped in as a refactor.
    attaches nothing. Access is enforced by the `Principal` extractor, which
    answers 401 (ADR-0001). A protected handler must take `Principal`. The
    type system cannot catch one that forgets, so tests should hit protected
-   routes without a session (ADR-0001, Consequences).
+   routes without a session (ADR-0001, Consequences). For a whole subtree,
+   nested services included, a host adds `require_principal()` with
+   `route_layer`, as the last call on the assembled subtree (a route added
+   after it is open), inside `layer()`: it refuses a request with no
+   `Principal` with the extractor's own rejection, from the same function
+   (ADR-0009; `attached` in `src/layer.rs`; `tests/require_principal.rs`).
 3. **How a principal is encoded.** `Principal { subject, issuer, session }`
    (`src/principal.rs`):
    - `subject` is the ID token's `sub`, verbatim.
@@ -308,7 +313,8 @@ src/lib.rs        Janiform handle: new(), with_clock(), layer(), routes(); BoxFu
 src/principal.rs  Principal, SubjectId, IssuerId, SessionId (redacted Debug)
 src/session.rs    SessionStore trait, SessionRecord (is_live_at, principal), StoreError,
                   MemorySessionStore (in-process; tests and examples)
-src/layer.rs      PrincipalLayer/PrincipalService, SESSION_COOKIE, Principal extractor (401)
+src/layer.rs      PrincipalLayer/PrincipalService, SESSION_COOKIE, Principal extractor (401),
+                  require_principal(): RequirePrincipalLayer/RequirePrincipalService (ADR-0009)
 src/cookie.rs     single_cookie(): exactly one cookie by name, or none
 src/clock.rs      Clock trait, SystemClock (default), ManualClock (set/advance)
 src/config.rs     Config, ProviderConfig (with_secret, with_timeouts,
@@ -334,7 +340,7 @@ tests/common/     shared harness: mod.rs (host App, Browser, counting Store),
                   policy.rs (a host Cedar schema, policies and callers for check tests)
 tests/*.rs        integration tests, one file per concern (names say which)
 docs/design.md    design direction: concerns, host/janiform split, audit boundary, policy
-docs/adr/         ADR-0001 to ADR-0008
+docs/adr/         ADR-0001 to ADR-0009
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI
@@ -577,6 +583,8 @@ review. An agent should not decide that question alone.
   `src/oidc.rs`, `SESSION_COOKIE`; ADR-0005).
 - The layer's ownership of the `Principal` extension, and session expiry
   (`src/layer.rs`, `src/session.rs`; ADR-0001, ADR-0004).
+- `require_principal()`: its place inside `layer()`, and its rejection
+  shared with the extractor (`src/layer.rs`; ADR-0009).
 - Logout's origin check and revoke order (ADR-0005).
 - Audit write order, `Reject` handling and the `Reserved` guard
   (`src/oidc.rs`; ADR-0006).
