@@ -80,11 +80,12 @@ has to carry. Getting this wrong opens a known set of attacks:
 - **Requests to the provider time out.** Discovery and the token exchange
   use `ProviderConfig::connect_timeout` (default 5 s) and `request_timeout`
   (default 10 s). A callback whose token exchange times out answers 502.
-- **Signing keys are fetched once.** Discovery fetches the provider's JWKS
-  when `routes()` builds the router. Keys are not refreshed. Once the
-  provider rotates its signing key, callbacks fail until the router is
-  rebuilt (in practice, the process restarts), until refresh-on-unknown-kid
-  is added.
+- **Signing keys are fetched at discovery, and again on an unknown key
+  id.** Discovery fetches the provider's JWKS when `routes()` builds the
+  router. A callback whose ID token names a key id the cached set lacks
+  fetches it again, at most once per refetch interval, and the fetched set
+  replaces the cached one (ADR-0008, which amends this entry: it first read
+  that keys were fetched once and never refreshed).
 - After login and logout the browser is redirected to `/`.
 
 ## Alternatives considered
@@ -128,5 +129,5 @@ has to carry. Getting this wrong opens a known set of attacks:
 - Pending logins are lost on restart, so users who were mid-login try again.
 - Provider-side logout (RP-initiated logout) is not covered. Janiform's
   logout ends the janiform session only.
-- Key rotation at the provider requires a restart until keys are refreshed
-  on an unknown key id.
+- Key rotation at the provider no longer requires a restart: keys are
+  refetched on an unknown key id (ADR-0008).
