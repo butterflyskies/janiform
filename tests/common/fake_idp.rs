@@ -5,16 +5,22 @@
 //! also serves a correct token, as a control showing that its negatives fail
 //! only for the reason under test.
 //!
-//! It runs in-process on a local port. `/authorize` records the nonce and
-//! redirects straight back with a fixed code, `/token` answers according to
-//! the current [`Mode`].
+//! It also rotates its signing keys on request, counts the requests to its
+//! key set, and can fail or hold them, for the key refresh tests (ADR-0008).
+//!
+//! It runs in-process on a local port. `/authorize` records the nonce under a
+//! fresh code and redirects straight back, `/token` answers according to the
+//! current [`Mode`] with the nonce recorded for the code it is given.
 
 #![allow(dead_code)] // each test binary uses a different part of this
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -51,14 +57,39 @@ pub enum Mode {
     SymmetricHs256,
     /// The token endpoint never answers.
     Hang,
+    /// Correctly signed, but `aud` names another client.
+    WrongAudience,
+    /// Correctly signed, but carrying a nonce this login never sent.
+    WrongNonce,
+    /// Names a published key id with an ES256 header, an asymmetric
+    /// algorithm that the published Ed25519 key cannot verify.
+    WrongKeyType,
 }
+
+/// The number of signing keys the provider holds. Key 0 is the one it
+/// starts with; [`FakeIdp::rotate`] moves to the next.
+pub const KEYS: usize = 3;
+
+/// The key id of each signing key.
+pub const KIDS: [&str; KEYS] = [KID, "rotated-1", "rotated-2"];
 
 struct Inner {
     issuer: String,
     mode: Mutex<Mode>,
-    nonce: Mutex<Option<String>>,
-    published: CoreEdDsaPrivateSigningKey,
+    /// The nonce each issued code was sent with.
+    nonces: Mutex<HashMap<String, String>>,
+    codes: AtomicUsize,
+    keys: Vec<CoreEdDsaPrivateSigningKey>,
+    /// Which of `keys` signs ID tokens.
+    signer: Mutex<usize>,
+    /// Which of `keys` `/jwks` publishes.
+    published: Mutex<Vec<usize>>,
     foreign: CoreEdDsaPrivateSigningKey,
+    jwks_requests: AtomicUsize,
+    jwks_fail: AtomicBool,
+    jwks_hold: AtomicBool,
+    jwks_entered: tokio::sync::Notify,
+    jwks_release: tokio::sync::Notify,
 }
 
 pub struct FakeIdp {
@@ -96,10 +127,18 @@ impl FakeIdp {
         let inner = Arc::new(Inner {
             issuer: issuer.clone(),
             mode: Mutex::new(Mode::Good),
-            nonce: Mutex::new(None),
-            published: key(KID),
+            nonces: Mutex::new(HashMap::new()),
+            codes: AtomicUsize::new(0),
+            keys: KIDS.iter().map(|kid| key(kid)).collect(),
+            signer: Mutex::new(0),
+            published: Mutex::new(vec![0]),
             // Same key id as the published key: only the signature differs.
             foreign: key(KID),
+            jwks_requests: AtomicUsize::new(0),
+            jwks_fail: AtomicBool::new(false),
+            jwks_hold: AtomicBool::new(false),
+            jwks_entered: tokio::sync::Notify::new(),
+            jwks_release: tokio::sync::Notify::new(),
         });
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -119,6 +158,51 @@ impl FakeIdp {
 
     pub fn set_mode(&self, mode: Mode) {
         *self.inner.mode.lock().unwrap() = mode;
+    }
+
+    /// Rotates the signing key: the next key signs from now on, and `/jwks`
+    /// publishes it beside the one it replaces.
+    pub fn rotate(&self) {
+        let mut signer = self.inner.signer.lock().unwrap();
+        let old = *signer;
+        *signer = old + 1;
+        *self.inner.published.lock().unwrap() = vec![old, old + 1];
+    }
+
+    /// Signs ID tokens with key `i` from now on.
+    pub fn sign_with(&self, i: usize) {
+        *self.inner.signer.lock().unwrap() = i;
+    }
+
+    /// Publishes exactly the keys `keys` at `/jwks` from now on.
+    pub fn publish(&self, keys: &[usize]) {
+        *self.inner.published.lock().unwrap() = keys.to_vec();
+    }
+
+    /// How many requests `/jwks` has received, including discovery's.
+    pub fn jwks_requests(&self) -> usize {
+        self.inner.jwks_requests.load(Ordering::SeqCst)
+    }
+
+    /// Makes `/jwks` answer 500 while `fail` is set.
+    pub fn fail_jwks(&self, fail: bool) {
+        self.inner.jwks_fail.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes every later `/jwks` request wait until [`FakeIdp::release_jwks`].
+    pub fn hold_jwks(&self) {
+        self.inner.jwks_hold.store(true, Ordering::SeqCst);
+    }
+
+    /// Waits until a held `/jwks` request has arrived.
+    pub async fn jwks_entered(&self) {
+        self.inner.jwks_entered.notified().await;
+    }
+
+    /// Answers the held `/jwks` requests, and holds no more.
+    pub fn release_jwks(&self) {
+        self.inner.jwks_hold.store(false, Ordering::SeqCst);
+        self.inner.jwks_release.notify_waiters();
     }
 
     /// Plays the browser at the provider: returns the path and query of the
@@ -154,8 +238,24 @@ async fn discovery(State(idp): State<Arc<Inner>>) -> impl IntoResponse {
     }))
 }
 
-async fn jwks(State(idp): State<Arc<Inner>>) -> impl IntoResponse {
-    Json(json!({ "keys": [idp.published.as_verification_key()] }))
+async fn jwks(State(idp): State<Arc<Inner>>) -> axum::response::Response {
+    idp.jwks_requests.fetch_add(1, Ordering::SeqCst);
+    if idp.jwks_hold.load(Ordering::SeqCst) {
+        // The release future exists before the test can learn of this
+        // request, so a release cannot be missed.
+        let released = idp.jwks_release.notified();
+        idp.jwks_entered.notify_one();
+        released.await;
+    }
+    if idp.jwks_fail.load(Ordering::SeqCst) {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let published = idp.published.lock().unwrap().clone();
+    let keys: Vec<_> = published
+        .iter()
+        .map(|&i| idp.keys[i].as_verification_key())
+        .collect();
+    Json(json!({ "keys": keys })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -169,33 +269,51 @@ async fn authorize(
     State(idp): State<Arc<Inner>>,
     Query(p): Query<AuthorizeParams>,
 ) -> impl IntoResponse {
-    *idp.nonce.lock().unwrap() = Some(p.nonce);
-    Redirect::to(&format!(
-        "{}?code=fake-code&state={}",
-        p.redirect_uri, p.state
-    ))
+    let code = format!("fake-code-{}", idp.codes.fetch_add(1, Ordering::SeqCst));
+    idp.nonces.lock().unwrap().insert(code.clone(), p.nonce);
+    Redirect::to(&format!("{}?code={code}&state={}", p.redirect_uri, p.state))
 }
 
-async fn token(State(idp): State<Arc<Inner>>) -> axum::response::Response {
+/// The `code` field of a form-encoded token request. Codes issued here are
+/// URL-safe, so no decoding is needed.
+fn form_code(body: &str) -> Option<&str> {
+    body.split('&').find_map(|kv| kv.strip_prefix("code="))
+}
+
+async fn token(State(idp): State<Arc<Inner>>, body: String) -> axum::response::Response {
     let mode = *idp.mode.lock().unwrap();
     if mode == Mode::Hang {
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
-    let nonce = idp.nonce.lock().unwrap().clone().unwrap_or_default();
+    let nonce = form_code(&body)
+        .and_then(|c| idp.nonces.lock().unwrap().get(c).cloned())
+        .unwrap_or_default();
+    let nonce = match mode {
+        Mode::WrongNonce => format!("not-{nonce}"),
+        _ => nonce,
+    };
     let issuer = match mode {
         Mode::WrongIssuer => "http://wrong-issuer.test".to_string(),
         _ => idp.issuer.clone(),
     };
+    let audience = match mode {
+        Mode::WrongAudience => "another-client".to_string(),
+        _ => CLIENT_ID.to_string(),
+    };
     let now = Utc::now();
     let claims = CoreIdTokenClaims::new(
         IssuerUrl::new(issuer).unwrap(),
-        vec![Audience::new(CLIENT_ID.into())],
+        vec![Audience::new(audience)],
         now + chrono::Duration::minutes(5),
         now,
         StandardClaims::new(SubjectIdentifier::new(SUBJECT.into())),
         EmptyAdditionalClaims {},
     )
     .set_nonce(Some(Nonce::new(nonce)));
+    if mode == Mode::WrongKeyType {
+        return token_response(es256_under_published_kid(&claims));
+    }
+    let signer = &idp.keys[*idp.signer.lock().unwrap()];
     let id_token = match mode {
         Mode::ForeignKey => CoreIdToken::new(
             claims,
@@ -211,15 +329,13 @@ async fn token(State(idp): State<Arc<Inner>>) -> axum::response::Response {
             None,
             None,
         ),
-        _ => CoreIdToken::new(
-            claims,
-            &idp.published,
-            CoreJwsSigningAlgorithm::EdDsa,
-            None,
-            None,
-        ),
+        _ => CoreIdToken::new(claims, signer, CoreJwsSigningAlgorithm::EdDsa, None, None),
     }
     .unwrap();
+    token_response(id_token.to_string())
+}
+
+fn token_response(id_token: String) -> axum::response::Response {
     Json(json!({
         "access_token": "fake-access-token",
         "token_type": "Bearer",
@@ -227,4 +343,20 @@ async fn token(State(idp): State<Arc<Inner>>) -> axum::response::Response {
         "id_token": id_token,
     }))
     .into_response()
+}
+
+/// A compact JWS whose header names the published key id with ES256. The
+/// signature is random bytes: verification has to fail at the key lookup,
+/// because no published key is an EC key, before any signature is read.
+fn es256_under_published_kid(claims: &CoreIdTokenClaims) -> String {
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let header = json!({ "alg": "ES256", "kid": KID });
+    // An ES256 signature is 64 bytes: r and s.
+    let (r, s): ([u8; 32], [u8; 32]) = (rand::random(), rand::random());
+    format!(
+        "{}.{}.{}",
+        b64(header.to_string().as_bytes()),
+        b64(&serde_json::to_vec(claims).unwrap()),
+        b64(&[r, s].concat()),
+    )
 }
