@@ -15,6 +15,47 @@
 //! over random session stores, cookie headers, methods and paths, the
 //! guarded subtree is served exactly when the extractor's route is, and
 //! every refusal is the extractor's response.
+//!
+//! Mutants checked by hand against these tests (ADR-0003), each applied to
+//! `RequirePrincipalService::call` in `src/layer.rs` at 3097a2f, run, and
+//! reverted; "generated" is
+//! `the_guarded_subtree_is_served_exactly_when_the_extractor_is`:
+//! - refusal: open, the guard never refuses:
+//!   `a_nested_service_is_refused_without_a_session`,
+//!   `a_plain_handler_in_the_subtree_is_guarded_too`,
+//!   `every_route_in_a_subtree_assembled_before_route_layer_is_guarded`,
+//!   `a_principal_attached_before_janiforms_layer_does_not_get_through`,
+//!   `outside_janiforms_layer_it_refuses_everyone`,
+//!   `a_subtree_fallback_is_guarded_only_when_wrapped_itself`,
+//!   `hazard_a_route_added_after_route_layer_is_not_guarded` (its `/plain`
+//!   half), `the_layer_and_the_extractor_agree_on_every_session_case` and
+//!   generated fail.
+//! - served: closed, the guard refuses everyone:
+//!   `a_nested_service_is_served_with_a_live_session`,
+//!   `a_plain_handler_in_the_subtree_is_guarded_too`,
+//!   `every_route_in_a_subtree_assembled_before_route_layer_is_guarded`,
+//!   `the_inner_handler_gets_the_sessions_principal_unchanged`,
+//!   `a_subtree_fallback_is_guarded_only_when_wrapped_itself`,
+//!   `the_layer_and_the_extractor_agree_on_every_session_case` and
+//!   generated fail.
+//! - principal unchanged: the guard removes the `Principal` before the
+//!   inner call: `the_inner_handler_gets_the_sessions_principal_unchanged`,
+//!   `every_route_in_a_subtree_assembled_before_route_layer_is_guarded`
+//!   and generated fail. The guard sets the subject to another one:
+//!   `the_inner_handler_gets_the_sessions_principal_unchanged` and
+//!   generated fail.
+//! - refusal is the extractor's response: 403 for 401: the same nine
+//!   tests as the open mutant fail. 401 with a text body, and separately
+//!   401 with an added `WWW-Authenticate` header: each fails only
+//!   `the_layer_and_the_extractor_agree_on_every_session_case` and
+//!   generated.
+//!
+//! No mutant of the guard reaches the routes it does not wrap. Those
+//! invariants were checked by mutating `harness()` instead: `layer` for
+//! `route_layer` fails `a_path_no_route_matches_is_still_404`;
+//! `route_layer` on the whole merged router fails
+//! `routes_outside_the_subtree_stay_public`. The hazard test's `/late`
+//! half pins axum, not janiform, and no mutant here turns it red.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
