@@ -7,6 +7,15 @@ release has to change.
 ## Unreleased
 
 ### Added
+- The callback refetches the provider's signing keys when an ID token's
+  header names a key id the cached set lacks and its unverified claims
+  could pass, so a key rotation at the provider no longer needs a restart.
+  The fetched set replaces the cached one. Fetches run one at a time, at
+  most once per `ProviderConfig::jwks_refetch_interval` on the host clock
+  (default `DEFAULT_JWKS_REFETCH_INTERVAL`, 60 s; set with
+  `ProviderConfig::with_jwks_refetch_interval`), and each emits a
+  `tracing` info event, "signing key set refetched", with its outcome and
+  key counts. Refusals keep the `id_token_invalid` tag. See ADR-0008.
 - `Janiform::check(&principal, &action, &resource, &facts)` evaluates the
   host's Cedar policies and returns `Checked` with `Decision::Allow` or
   `Decision::Deny`; the host enforces it. Any policy evaluation error makes

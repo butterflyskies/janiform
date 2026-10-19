@@ -10,7 +10,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use http::{header, HeaderMap, HeaderValue, StatusCode};
 use openidconnect::core::{
     CoreAuthDisplay, CoreAuthenticationFlow, CoreClaimName, CoreClaimType, CoreClient,
@@ -29,6 +28,7 @@ use crate::audit::{AuditMode, AuditOutcome, AuditPoint, AuditRecord, OnFail};
 use crate::clock::Clock;
 use crate::config::ProviderConfig;
 use crate::cookie::single_cookie;
+use crate::jwks::Keys;
 use crate::layer::{session_cookie, SESSION_COOKIE};
 use crate::principal::{IssuerId, Principal, SessionId, SubjectId};
 use crate::session::{SessionRecord, SessionStore};
@@ -50,7 +50,7 @@ pub const MAX_PENDING_LOGINS: usize = 10_000;
 /// advertises: asymmetric ones only. An HMAC token is keyed with the client
 /// secret, so anyone holding that secret could mint one; it does not prove
 /// that the provider issued it.
-const ASYMMETRIC_ALGS: [CoreJwsSigningAlgorithm; 10] = [
+pub(crate) const ASYMMETRIC_ALGS: [CoreJwsSigningAlgorithm; 10] = [
     CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
     CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha384,
     CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha512,
@@ -146,7 +146,10 @@ struct Pending {
 }
 
 pub(crate) struct Oidc {
+    /// Builds authorization URLs and redeems codes. ID tokens are verified
+    /// against `keys`, not against the key set this client was built with.
     client: Client,
+    keys: Keys,
     http: reqwest::Client,
     issuer: IssuerId,
     /// The app's own origin, from the redirect URL. State-changing requests
@@ -199,6 +202,13 @@ impl Oidc {
             return Err(OidcError::PkceS256Unsupported);
         }
         let app_origin = redirect_url.url().origin().ascii_serialization();
+        let keys = Keys::new(
+            metadata.jwks_uri().clone(),
+            metadata.jwks().clone(),
+            provider.jwks_refetch_interval,
+            ClientId::new(provider.client_id.clone()),
+            metadata.issuer().clone(),
+        );
         let client = CoreClient::from_provider_metadata(
             metadata,
             ClientId::new(provider.client_id.clone()),
@@ -207,6 +217,7 @@ impl Oidc {
         .set_redirect_uri(redirect_url);
         Ok(Arc::new(Self {
             client,
+            keys,
             http,
             issuer: IssuerId::new(provider.issuer_url.clone()),
             app_origin,
@@ -324,7 +335,7 @@ fn expired(started: SystemTime, now: SystemTime) -> bool {
     now >= started + LOGIN_TTL
 }
 
-fn error_chain(err: &dyn std::error::Error) -> String {
+pub(crate) fn error_chain(err: &dyn std::error::Error) -> String {
     let mut out = err.to_string();
     let mut src = err.source();
     while let Some(e) = src {
@@ -561,13 +572,11 @@ async fn callback(
     let Some(id_token) = token.id_token() else {
         return reject(&oidc, "no_id_token", StatusCode::BAD_REQUEST).await;
     };
-    let clock = oidc.clock.clone();
-    let verifier = oidc
-        .client
-        .id_token_verifier()
-        .set_time_fn(move || DateTime::<Utc>::from(clock.now()))
-        .set_allowed_algs(ASYMMETRIC_ALGS);
-    let claims = match id_token.claims(&verifier, &pending.nonce) {
+    let claims = match oidc
+        .keys
+        .verify(id_token, &pending.nonce, &oidc.http, &oidc.clock)
+        .await
+    {
         Ok(claims) => claims,
         Err(err) => {
             tracing::debug!(error = %err, "ID token rejected");

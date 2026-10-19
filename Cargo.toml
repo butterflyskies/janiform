@@ -22,6 +22,8 @@ base64 = "0.22"
 chrono = { version = "0.4.38", default-features = false, features = ["std"] }
 cedar-policy = { version = "4.14.0", default-features = false, features = ["decimal", "ipaddr", "datetime"] }
 arc-swap = "1.9.3"
+serde_json = { version = "1", default-features = false, features = ["std"] }
+tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["query", "json", "tokio", "http1"] }

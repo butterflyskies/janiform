@@ -100,7 +100,8 @@ agreement, and it cannot be slipped in as a refactor.
    that instant (`SessionRecord::is_live_at` in `src/session.rs`; ADR-0004).
    The `<=` mutant must fail the tests.
 7. **The host clock is the only source of time** for session expiry, the
-   login lifetime, ID-token time checks and audit timestamps. Production
+   login lifetime, ID-token time checks, audit timestamps and the signing
+   key refetch interval (ADR-0008). Production
    code never calls `SystemTime::now()` directly outside `SystemClock`
    (ADR-0004, Decision and Consequences; `src/oidc.rs` passes `clock.now()`
    to `set_time_fn`). Anything time-dependent added later reads the same
@@ -282,6 +283,23 @@ here weakens what a refusal, a forged logout or a full table may change.
     **Recommendation:** treat these reason tags, and `policy_error`, as
     public API, as in 12.
 
+### 2.6 Signing keys (ADR-0008)
+
+33. **Signing keys are refetched only for an unknown header `kid`, and a
+    refetch replaces them.** The callback fetches the provider's key set
+    again only when the ID token's header names a `kid` the cached set
+    lacks, never on the error variant, and only after the token's
+    algorithm and unverified issuer, audience, expiry and nonce pass a
+    reject-only precheck; full verification still runs after it. Fetches
+    go to the discovered `jwks_uri` with the provider client, at most one
+    per `ProviderConfig::jwks_refetch_interval` (default 60 s) on the host
+    clock, failed or not, one at a time under a `tokio::sync::Mutex`, and
+    each attempt is stamped before it is awaited. The fetched set replaces
+    the cached one. Verification is retried once, refusals keep
+    `id_token_invalid`, and the refetch's `tracing` info event carries the
+    outcome and key counts, never a key id. It is not an audit point
+    (`src/jwks.rs`; `tests/oidc_jwks_refresh.rs`).
+
 ## 3. Repo map
 
 ```
@@ -293,10 +311,13 @@ src/session.rs    SessionStore trait, SessionRecord (is_live_at, principal), Sto
 src/layer.rs      PrincipalLayer/PrincipalService, SESSION_COOKIE, Principal extractor (401)
 src/cookie.rs     single_cookie(): exactly one cookie by name, or none
 src/clock.rs      Clock trait, SystemClock (default), ManualClock (set/advance)
-src/config.rs     Config, ProviderConfig (with_secret, with_timeouts; secret redacted
-                  in Debug), ConfigError, default timeouts
+src/config.rs     Config, ProviderConfig (with_secret, with_timeouts,
+                  with_jwks_refetch_interval; secret redacted in Debug), ConfigError,
+                  default timeouts and refetch interval
 src/audit.rs      AuditMode, AuditPoint, AuditOutcome, AuditRecord, AuditSink,
                   OnAuditFailure, OnFail, AuditError
+src/jwks.rs       Keys: the cached signing key set (ArcSwap), ID token verification,
+                  refetch on an unknown header kid (ADR-0008)
 src/oidc.rs       discovery, /login, /callback, /logout, pending-login table, Reserved
                   guard, audit write and trace, OidcError, LOGIN_COOKIE, LOGIN_TTL,
                   MAX_PENDING_LOGINS; unit tests that need crate internals
@@ -309,11 +330,11 @@ src/policy.rs     Policies (parse: strict validation, reserved Janiform namespac
                   (ArcSwap; replace, with_probes), Probe, ReplaceError, the probe gate
 tests/common/     shared harness: mod.rs (host App, Browser, counting Store),
                   dex.rs (pinned Dex process), fake_idp.rs (controlled provider for
-                  negatives), audit.rs (recording Sink, Gate, Decide), trace.rs,
+                  negatives and key rotation), audit.rs (recording Sink, Gate, Decide), trace.rs,
                   policy.rs (a host Cedar schema, policies and callers for check tests)
 tests/*.rs        integration tests, one file per concern (names say which)
 docs/design.md    design direction: concerns, host/janiform split, audit boundary, policy
-docs/adr/         ADR-0001 to ADR-0007
+docs/adr/         ADR-0001 to ADR-0008
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI
@@ -331,8 +352,10 @@ CHANGELOG.md      public API changes, newest first, with a Breaks section
 - **Builders.** `Janiform::new(cfg, sessions, audit)` returns
   `Result<Self, ConfigError>`. Optional settings arrive as consuming
   `with_*` methods with defaults: `Janiform::with_clock` (default
-  `SystemClock`, ADR-0004), `ProviderConfig::with_secret` and
-  `ProviderConfig::with_timeouts` (`src/config.rs`).
+  `SystemClock`, ADR-0004), `ProviderConfig::with_secret`,
+  `ProviderConfig::with_timeouts` and
+  `ProviderConfig::with_jwks_refetch_interval` (default 60 s, ADR-0008)
+  (`src/config.rs`).
   `Janiform::with_policies` has no default store: without it, `check`
   returns `CheckError::NotConfigured` (`src/check.rs`; ADR-0007).
 - **`#[non_exhaustive]`** is on `AuditPoint`, `AuditOutcome`, `AuditRecord`,
@@ -432,8 +455,10 @@ cargo deny check                                      # advisories, bans, licens
   comment states the property a test protects, not who asked for it
   (commit `36e39f2`: "say why each regression test exists, not who asked").
 - **Positive OIDC flows run against real Dex**. Tokens that Dex will not
-  produce (wrong issuer, unpublished key, symmetric signature, a hung token
-  endpoint) come from `tests/common/fake_idp.rs`. Each negative there has a
+  produce (wrong issuer, audience or nonce, unpublished key, a known key id
+  under the wrong algorithm, symmetric signature, a hung token endpoint)
+  come from `tests/common/fake_idp.rs`, and so do key rotations and key set
+  requests that fail or hang (ADR-0008). Each negative there has a
   control showing that a correct token signs in
   (`control_a_correct_token_signs_in`; ADR-0005, Consequences;
   `docs/design.md`, "Acceptance cases": "a successful Dex login does not
@@ -521,6 +546,10 @@ cargo deny check                                      # advisories, bans, licens
   `cargo deny check` before pushing. CI runs it.
 - Only crates.io is allowed. Unknown registries and git dependencies are
   denied (`deny.toml` `[sources]`).
+- `tokio` is a normal dependency with the `sync` feature only, for the
+  key refresh mutex; `tokio` already reaches hosts through `reqwest`, and
+  axum's `tokio` feature stays dev-only (ADR-0008). Do not widen its
+  features in `[dependencies]`.
 - Duplicate versions are a warning, not an error (`multiple-versions =
   "warn"`). Do not add to them without reason.
 - Advisory ignores need a written reason and a review date. The only one is
@@ -552,6 +581,9 @@ review. An agent should not decide that question alone.
 - Audit write order, `Reject` handling and the `Reserved` guard
   (`src/oidc.rs`; ADR-0006).
 - The pending-login bound and the provider timeouts (ADR-0005).
+- Signing key refresh: the header-kid trigger, the unverified-claims
+  precheck, the interval and its stamp before the fetch, the lock, and
+  replacing the set (`src/jwks.rs`; ADR-0008).
 - Anything that produces or holds a secret: session ids, PKCE verifiers,
   nonces, the client secret.
 - `deny.toml` advisory ignores, and CI action pins.
@@ -625,10 +657,16 @@ Each item cites the file that rules it out.
 - **Never weaken an invariant test to make a change pass.** If a test in §2
   fails, the change is wrong or the invariant needs an ADR change first
   (ADR-0003).
-- Do not "fix" limits that are documented as accepted: JWKS keys are not
-  refreshed, the login table is in-process and lost on restart, there is
-  no RP-initiated logout and no `return_to` (ADR-0005, Consequences and
-  Alternatives). Each of those is a design change with its own ADR.
+- **Never let the key refresh loosen verification or its bounds.** Never
+  refetch on the error variant instead of an unknown header `kid`, let the
+  precheck's claims stand in for verified ones, merge fetched keys into
+  the cached set, stamp the interval after the fetch, re-run discovery,
+  or log a key id (ADR-0008).
+- Do not "fix" limits that are documented as accepted: the login table is
+  in-process and lost on restart, there is no RP-initiated logout and no
+  `return_to` (ADR-0005, Consequences and Alternatives). Each of those is
+  a design change with its own ADR. (Keys fetched once was such a limit
+  until ADR-0008.)
 
 ## 8. Review and merge
 

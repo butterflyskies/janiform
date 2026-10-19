@@ -25,12 +25,20 @@ pub struct ProviderConfig {
     /// take in total. A provider that hangs then fails the callback with 502
     /// instead of holding it open.
     pub request_timeout: Duration,
+    /// The least time, on the host clock, between two fetches of the
+    /// provider's signing keys after discovery. A callback whose ID token
+    /// names a key id janiform does not hold fetches the key set again only
+    /// once this much time has passed since the last attempt, failed or not
+    /// (ADR-0008).
+    pub jwks_refetch_interval: Duration,
 }
 
 /// The default [`ProviderConfig::connect_timeout`].
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The default [`ProviderConfig::request_timeout`].
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// The default [`ProviderConfig::jwks_refetch_interval`].
+pub const DEFAULT_JWKS_REFETCH_INTERVAL: Duration = Duration::from_secs(60);
 
 impl ProviderConfig {
     /// A public client (no client secret).
@@ -46,7 +54,17 @@ impl ProviderConfig {
             redirect_url: redirect_url.into(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            jwks_refetch_interval: DEFAULT_JWKS_REFETCH_INTERVAL,
         }
+    }
+
+    /// Replaces the least time between two fetches of the provider's signing
+    /// keys ([`DEFAULT_JWKS_REFETCH_INTERVAL`] by default). With
+    /// `Duration::ZERO`, every callback that names an unknown key id may
+    /// fetch, one at a time.
+    pub fn with_jwks_refetch_interval(mut self, interval: Duration) -> Self {
+        self.jwks_refetch_interval = interval;
+        self
     }
 
     /// Replaces the provider timeouts ([`DEFAULT_CONNECT_TIMEOUT`] and
@@ -73,6 +91,7 @@ impl std::fmt::Debug for ProviderConfig {
             .field("redirect_url", &self.redirect_url)
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
+            .field("jwks_refetch_interval", &self.jwks_refetch_interval)
             .finish()
     }
 }
