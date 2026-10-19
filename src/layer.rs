@@ -1,11 +1,13 @@
-//! The principal layer and the `Principal` extractor.
+//! The principal layer, the `Principal` extractor, and the layer that
+//! requires a principal for a whole subtree.
 
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::extract::FromRequestParts;
+use axum::response::{IntoResponse, Response};
 use http::request::Parts;
-use http::{HeaderMap, Request, StatusCode};
+use http::{Extensions, HeaderMap, Request, StatusCode};
 use tower::{Layer, Service};
 
 use crate::clock::Clock;
@@ -118,14 +120,127 @@ pub(crate) fn session_cookie(headers: &HeaderMap) -> Option<SessionId> {
     single_cookie(headers, SESSION_COOKIE).map(SessionId::new)
 }
 
+/// The principal on a request, or the rejection both the extractor and
+/// [`RequirePrincipalLayer`] answer with, so the two cannot drift.
+fn attached(extensions: &Extensions) -> Result<&Principal, StatusCode> {
+    extensions
+        .get::<Principal>()
+        .ok_or(StatusCode::UNAUTHORIZED)
+}
+
 impl<S: Send + Sync> FromRequestParts<S> for Principal {
     type Rejection = StatusCode;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        parts
-            .extensions
-            .get::<Principal>()
-            .cloned()
-            .ok_or(StatusCode::UNAUTHORIZED)
+        attached(&parts.extensions).cloned()
+    }
+}
+
+/// The layer that refuses any request carrying no [`Principal`], with the
+/// [`Principal`] extractor's own response (401), and passes every other
+/// request through unchanged.
+///
+/// A host puts it on a whole subtree, so that a nested service or a handler
+/// that never asks for a [`Principal`] is not served to anyone: a host
+/// should not be able to forget a route (ADR-0009). [`PrincipalLayer`]
+/// itself still never rejects (ADR-0001), and routes outside the subtree
+/// stay public.
+///
+/// It must sit inside [`Janiform::layer`](crate::Janiform::layer), so that
+/// it runs after the principal layer has attached or stripped the
+/// principal. With axum, assemble the protected subtree completely, add
+/// `route_layer(require_principal())` as the last call on that builder,
+/// then merge or nest the subtree into the router that
+/// [`Janiform::layer`](crate::Janiform::layer) wraps:
+///
+/// ```
+/// # use std::convert::Infallible;
+/// # use axum::{body::Body, http::Request, response::Response, routing::get, Router};
+/// # fn host(jf: &janiform::Janiform) -> Router {
+/// # let mcp = tower::service_fn(|_: Request<Body>| async {
+/// #     Ok::<_, Infallible>(Response::new(Body::empty()))
+/// # });
+/// let guarded = Router::new()
+///     .nest_service("/mcp", mcp)
+///     .route("/admin", get(|| async { "admin" }))
+///     // Last: it wraps only the routes already on this builder.
+///     .route_layer(janiform::require_principal());
+/// Router::new()
+///     .route("/health", get(|| async { "ok" }))
+///     .merge(guarded)
+///     .layer(jf.layer())
+/// # }
+/// ```
+///
+/// The order is the contract. In axum, `route_layer` (like `layer`) wraps
+/// the routes present when it is called, and no others: a route added to
+/// the same builder after it is served to anyone. The guard does not
+/// protect routes added later; add every route first.
+///
+/// `route_layer` guards the subtree's routes, not its fallback. A fallback
+/// set on the subtree is served without the guard, and `merge` carries it
+/// into the whole router. A host that needs a guarded fallback wraps the
+/// fallback service itself, for example
+/// `.fallback_service(require_principal().layer(service))` with
+/// [`tower::Layer::layer`]. With `layer` in place of `route_layer`, the
+/// subtree's default fallback is guarded too, and `merge` carries that
+/// guarded fallback into the whole router, so every unmatched path answers
+/// 401 rather than 404.
+///
+/// Placed outside `layer()`, it runs before any principal is attached and
+/// refuses every request, a live session included. Do not rely on that as a
+/// failure mode: if something further out attached a `Principal`, the guard
+/// would let the request through and the principal layer would then strip
+/// it, so the inner service would be served with no principal.
+///
+/// [`require_principal`] is the only way to make one.
+#[derive(Clone, Copy, Debug)]
+pub struct RequirePrincipalLayer {
+    _private: (),
+}
+
+/// The layer that refuses requests carrying no [`Principal`]; see
+/// [`RequirePrincipalLayer`] for where it goes.
+pub fn require_principal() -> RequirePrincipalLayer {
+    RequirePrincipalLayer { _private: () }
+}
+
+impl<S> Layer<S> for RequirePrincipalLayer {
+    type Service = RequirePrincipalService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        RequirePrincipalService { inner }
+    }
+}
+
+/// The service [`RequirePrincipalLayer`] wraps around an inner service.
+#[derive(Clone, Debug)]
+pub struct RequirePrincipalService<S> {
+    inner: S,
+}
+
+impl<S, B> Service<Request<B>> for RequirePrincipalService<S>
+where
+    S: Service<Request<B>>,
+    S::Response: IntoResponse,
+    S::Future: Send + 'static,
+    S::Error: Send + 'static,
+{
+    type Response = Response;
+    type Error = S::Error;
+    type Future = BoxFut<'static, Result<Response, S::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request<B>) -> Self::Future {
+        if let Err(rejection) = attached(req.extensions()) {
+            // The inner service is not called, so the readiness it reported
+            // carries over to the next call.
+            return Box::pin(std::future::ready(Ok(rejection.into_response())));
+        }
+        let fut = self.inner.call(req);
+        Box::pin(async move { fut.await.map(IntoResponse::into_response) })
     }
 }
