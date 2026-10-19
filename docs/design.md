@@ -50,7 +50,12 @@ Connect. Toward the host application it offers a small Rust surface:
   extensions when the request carries a live session, and attaches nothing
   otherwise ([ADR-0001](adr/0001-non-rejecting-principal-layer.md));
 - an extractor that gives a handler the `Principal`, or answers 401 when
-  none is attached.
+  none is attached;
+- `require_principal()`, a layer a host puts on a whole subtree, inside the
+  principal layer, so that nothing in it is served without a `Principal`:
+  it refuses with the extractor's own 401 and passes every other request
+  through unchanged
+  ([ADR-0009](adr/0009-require-principal-for-a-subtree.md)).
 
 The host supplies the things only it can know or own:
 
