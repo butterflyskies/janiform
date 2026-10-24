@@ -10,7 +10,7 @@ release has to change.
 - `Janiform::bearer_layer(resource)` discovers the provider and returns a
   `PrincipalLayer` for a resource server, such as an MCP endpoint. It
   attaches a `Principal` when the request's one `Authorization: Bearer`
-  header carries a JWT access token whose header names an asymmetric
+  header (one or more spaces before the token) carries a JWT access token whose header names an asymmetric
   algorithm and `typ` `at+jwt` (or `application/at+jwt`, in any case),
   whose signature verifies against the provider's published keys
   (refetched on an unknown key id, as at the callback), whose `iss` is

@@ -377,6 +377,25 @@ async fn another_scheme_is_refused() {
 }
 
 #[tokio::test]
+async fn one_or_more_spaces_separate_the_scheme_from_the_token() {
+    // RFC 6750, section 2.1: `"Bearer" 1*SP b64token`.
+    let rs = rs().await;
+    let token = rs.good();
+    for gap in [" ", "  ", "     "] {
+        let got = rs
+            .whoami(&[("authorization", &format!("Bearer{gap}{token}"))])
+            .await;
+        rs.accepted(got, USER);
+    }
+    for gap in ["", "\t", " \t"] {
+        let got = rs
+            .whoami(&[("authorization", &format!("Bearer{gap}{token}"))])
+            .await;
+        assert_eq!(got, REFUSED, "gap {gap:?}");
+    }
+}
+
+#[tokio::test]
 async fn two_authorization_headers_are_refused() {
     let rs = rs().await;
     let token = rs.good();

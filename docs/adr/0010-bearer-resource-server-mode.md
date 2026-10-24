@@ -63,9 +63,10 @@ Two facts shaped the choices below.
   treats them.
 - **Only the `Authorization` header is read.** The request must carry
   exactly one `Authorization` header, with the scheme `Bearer` in any case
-  (the scheme is case-insensitive) followed by one space and a non-empty
-  token. Two headers are ambiguous and yield nothing, as two session
-  cookies do (ADR-0001). A token in the query string, a form body or a
+  (the scheme is case-insensitive) followed by one or more spaces and a
+  non-empty token with no whitespace in it (RFC 6750, section 2.1:
+  `"Bearer" 1*SP b64token`). Two headers are ambiguous and yield nothing,
+  as two session cookies do (ADR-0001). A token in the query string, a form body or a
   cookie is never read. In bearer mode the session cookie is not read
   either: a request is authenticated by its token or not at all.
 - **The token is removed before the inner service runs.** In bearer mode

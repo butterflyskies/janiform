@@ -253,7 +253,9 @@ fn check_resource(resource: &str) -> Result<(), OidcError> {
     Ok(())
 }
 
-/// The token of the request's one `Authorization: Bearer` header. More
+/// The token of the request's one `Authorization: Bearer` header: the
+/// scheme in any case, one or more spaces, then a token with no whitespace
+/// in it. More
 /// than one `Authorization` header is ambiguous, so it yields none, and so
 /// do another scheme and an empty token. Nothing else on the request, such
 /// as the query string or a cookie, is read.
@@ -269,6 +271,9 @@ pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     if !scheme.eq_ignore_ascii_case("Bearer") {
         return None;
     }
+    // One or more spaces separate the scheme from the token (RFC 6750,
+    // section 2.1: `"Bearer" 1*SP b64token`).
+    let token = token.trim_start_matches(' ');
     if token.is_empty() || token.contains(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
@@ -379,7 +384,12 @@ mod tests {
         assert_eq!(bearer_token(&headers(&["DPoP abc"])), None);
         assert_eq!(bearer_token(&headers(&["Bearer"])), None);
         assert_eq!(bearer_token(&headers(&["Bearer "])), None);
-        assert_eq!(bearer_token(&headers(&["Bearer  abc"])), None);
+        assert_eq!(bearer_token(&headers(&["Bearer  abc"])), Some("abc"));
+        assert_eq!(bearer_token(&headers(&["Bearer    abc"])), Some("abc"));
+        assert_eq!(bearer_token(&headers(&["Bearer\tabc"])), None);
+        assert_eq!(bearer_token(&headers(&["Bearer \tabc"])), None);
+        assert_eq!(bearer_token(&headers(&["Bearer abc "])), None);
+        assert_eq!(bearer_token(&headers(&["Bearer   "])), None);
         assert_eq!(bearer_token(&headers(&["Bearer abc def"])), None);
         assert_eq!(bearer_token(&headers(&["Bearerabc"])), None);
     }
