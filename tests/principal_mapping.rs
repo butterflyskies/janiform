@@ -8,7 +8,7 @@ fn principal(issuer: &str, subject: &str, session: &str) -> Principal {
     Principal {
         subject: SubjectId::new(subject),
         issuer: IssuerId::new(issuer),
-        session: SessionId::new(session),
+        session: Some(SessionId::new(session)),
     }
 }
 

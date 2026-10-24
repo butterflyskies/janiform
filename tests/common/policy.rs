@@ -42,7 +42,7 @@ pub fn caller_of(issuer: &str, subject: &str) -> Principal {
     Principal {
         subject: SubjectId::new(subject),
         issuer: IssuerId::new(issuer),
-        session: SessionId::new(format!("s-{subject}")),
+        session: Some(SessionId::new(format!("s-{subject}"))),
     }
 }
 

@@ -69,7 +69,7 @@ fn principal(id: &str, subject: &str) -> Principal {
     Principal {
         subject: SubjectId::new(subject),
         issuer: IssuerId::new("https://idp.test"),
-        session: SessionId::new(id),
+        session: Some(SessionId::new(id)),
     }
 }
 

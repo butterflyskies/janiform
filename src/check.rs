@@ -719,7 +719,7 @@ mod tests {
         let p = Principal {
             subject: SubjectId::new("alice"),
             issuer: IssuerId::new("https://idp.test"),
-            session: SessionId::new(session),
+            session: Some(SessionId::new(session)),
         };
         let policies = Policies::parse("", SCHEMA).unwrap();
         let facts = Facts::new()

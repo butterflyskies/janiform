@@ -136,7 +136,7 @@ fn expected_principal(i: usize) -> Principal {
     Principal {
         subject: SubjectId::new(format!("user-{i}")),
         issuer: IssuerId::new(ISSUER),
-        session: SessionId::new(format!("s-{i}")),
+        session: Some(SessionId::new(format!("s-{i}"))),
     }
 }
 

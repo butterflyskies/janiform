@@ -603,8 +603,9 @@ async fn callback(
         }
     };
 
+    let id = SessionId::new(random_token());
     let record = SessionRecord {
-        id: SessionId::new(random_token()),
+        id: id.clone(),
         subject: SubjectId::new(claims.subject().as_str()),
         issuer: oidc.issuer.clone(),
         expires_at: oidc.clock.now() + oidc.session_ttl,
@@ -638,7 +639,7 @@ async fn callback(
     see_other(
         AFTER_AUTH,
         &[
-            cookie(SESSION_COOKIE, principal.session.as_str(), oidc.session_ttl),
+            cookie(SESSION_COOKIE, id.as_str(), oidc.session_ttl),
             clear_cookie(LOGIN_COOKIE),
         ],
     )
