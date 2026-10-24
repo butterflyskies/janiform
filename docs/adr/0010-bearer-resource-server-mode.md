@@ -202,6 +202,9 @@ Two facts shaped the choices below.
 - Tests: `tests/bearer.rs` pairs each refusal with an accepted token in
   the same test, and its module doc lists the mutants checked against it;
   `tests/bearer_model.rs` compares random tokens with a model;
+  `tests/bearer_keys.rs` covers key selection with RSA (RS256, PS256),
+  P-256 (ES256) and Ed25519 keys, tokens with no `kid`, and a `kid` held
+  twice;
   `tests/bearer_trace.rs` checks that no log line carries a token or a key
   id. The tests mint their own tokens with the controlled provider in
   `tests/common/fake_idp.rs`, and need no running server.

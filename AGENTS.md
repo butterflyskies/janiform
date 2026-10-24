@@ -332,7 +332,7 @@ here weakens what a refusal, a forged logout or a full table may change.
     claims set must be JSON objects, and a field janiform reads given
     twice is malformed. The `typ` check is what refuses an ID token with the same
     claims; it is not optional (`src/bearer.rs`; `tests/bearer.rs`,
-    `tests/bearer_model.rs`).
+    `tests/bearer_model.rs`, `tests/bearer_keys.rs`).
 35. **The token never reaches the host.** In bearer mode the layer removes
     the `Authorization` header before the inner service runs, valid or
     not. A refusal is logged at `debug` as a reason tag, never with the
@@ -376,7 +376,8 @@ src/policy.rs     Policies (parse: strict validation, reserved Janiform namespac
 tests/common/     shared harness: mod.rs (host App, Browser, counting Store),
                   dex.rs (pinned Dex process), fake_idp.rs (controlled provider for
                   negatives and key rotation; mints access tokens), bearer.rs (a
-                  resource server in bearer mode), audit.rs (recording Sink, Gate,
+                  resource server in bearer mode), keys.rs (RSA and P-256 keys
+                  made in the test), audit.rs (recording Sink, Gate,
                   Decide), trace.rs,
                   policy.rs (a host Cedar schema, policies and callers for check tests)
 tests/*.rs        integration tests, one file per concern (names say which)
