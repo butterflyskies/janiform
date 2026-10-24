@@ -15,6 +15,16 @@ ignore = [
     # release exists; drop this once one does. Review again by 2027-04-17
     # even if nothing has changed.
     { id = "RUSTSEC-2023-0071", reason = "janiform only verifies RSA signatures with public keys; no private-key operations" },
+    # Timing variability in operations meant to be constant-time in
+    # `crypto-bigint` 0.5, pulled in by openidconnect through p256/p384
+    # (elliptic-curve 0.13) for ES256/ES384 ID-token signatures. A timing
+    # leak matters for operations on secret values: private-key signing,
+    # key agreement. janiform holds no elliptic-curve private key; it only
+    # verifies provider signatures with public keys over public data. The
+    # fix is crypto-bigint 0.7, which the p256/p384 0.13 line cannot use;
+    # drop this once openidconnect moves to a release built on it. Review
+    # again by 2027-04-24 even if nothing has changed.
+    { id = "RUSTSEC-2026-0387", reason = "janiform only verifies ECDSA signatures with public keys; no private-key operations" },
 ]
 
 [licenses]
