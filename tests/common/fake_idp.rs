@@ -8,6 +8,10 @@
 //! It also rotates its signing keys on request, counts the requests to its
 //! key set, and can fail or hold them, for the key refresh tests (ADR-0008).
 //!
+//! For the bearer tests (ADR-0010) it mints access tokens directly, with
+//! whatever header and claims a test gives, signed by the key it names
+//! ([`FakeIdp::mint`]), and can publish a symmetric key in its key set.
+//!
 //! It runs in-process on a local port. `/authorize` records the nonce under a
 //! fresh code and redirects straight back, `/token` answers according to the
 //! current [`Mode`] with the nonce recorded for the code it is given.
@@ -36,6 +40,7 @@ use openidconnect::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use serde_json::Value;
 
 pub const CLIENT_ID: &str = "fake-client";
 pub const APP_SECRET: &str = "fake-client-secret-of-at-least-32-bytes";
@@ -66,6 +71,22 @@ pub enum Mode {
     WrongKeyType,
 }
 
+/// Which key signs a token from [`FakeIdp::mint`]. The header is the
+/// test's own in every case: the key does not change it.
+#[derive(Debug, Clone)]
+pub enum By {
+    /// The key that signs ID tokens now (EdDSA).
+    Signer,
+    /// Signing key `i` (EdDSA), published or not.
+    Key(usize),
+    /// A key the provider never published (EdDSA).
+    Foreign,
+    /// HMAC-SHA256 keyed with these bytes.
+    Hmac(Vec<u8>),
+    /// No signature at all: the token ends in an empty segment.
+    Unsigned,
+}
+
 /// The number of signing keys the provider holds. Key 0 is the one it
 /// starts with; [`FakeIdp::rotate`] moves to the next.
 pub const KEYS: usize = 3;
@@ -90,6 +111,8 @@ struct Inner {
     jwks_hold: AtomicBool,
     jwks_entered: tokio::sync::Notify,
     jwks_release: tokio::sync::Notify,
+    /// Extra JWKs `/jwks` publishes beside the signing keys.
+    extra: Mutex<Vec<Value>>,
 }
 
 pub struct FakeIdp {
@@ -139,6 +162,7 @@ impl FakeIdp {
             jwks_hold: AtomicBool::new(false),
             jwks_entered: tokio::sync::Notify::new(),
             jwks_release: tokio::sync::Notify::new(),
+            extra: Mutex::new(Vec::new()),
         });
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -177,6 +201,66 @@ impl FakeIdp {
     /// Publishes exactly the keys `keys` at `/jwks` from now on.
     pub fn publish(&self, keys: &[usize]) {
         *self.inner.published.lock().unwrap() = keys.to_vec();
+    }
+
+    /// The key id of signing key `i`.
+    pub fn kid(i: usize) -> &'static str {
+        KIDS[i]
+    }
+
+    /// The key id of the key that signs ID tokens now.
+    pub fn signer_kid(&self) -> &'static str {
+        KIDS[*self.inner.signer.lock().unwrap()]
+    }
+
+    /// The published form of signing key `i`, as `/jwks` serves it.
+    pub fn public_jwk(&self, i: usize) -> Value {
+        serde_json::to_value(self.inner.keys[i].as_verification_key()).unwrap()
+    }
+
+    /// Publishes a symmetric (`oct`) key with `secret` and key id `kid` at
+    /// `/jwks` beside the signing keys, as no real provider should.
+    pub fn publish_symmetric(&self, kid: &str, secret: &[u8]) {
+        let k = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret);
+        self.inner
+            .extra
+            .lock()
+            .unwrap()
+            .push(json!({ "kty": "oct", "kid": kid, "k": k }));
+    }
+
+    /// A compact JWS with exactly `header` and `claims`, signed by `by`.
+    /// The header is not adjusted to the key: a test that wants a correct
+    /// token names the matching `alg` and `kid` itself.
+    pub fn mint(&self, header: &Value, claims: &Value, by: By) -> String {
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let input = format!(
+            "{}.{}",
+            b64(header.to_string().as_bytes()),
+            b64(claims.to_string().as_bytes())
+        );
+        self.sign_input(&input, by)
+    }
+
+    /// `input` (the encoded header and payload, joined by a dot) followed
+    /// by a dot and its signature by `by`, for a payload a JSON value
+    /// cannot express, such as a field given twice.
+    pub fn sign_input(&self, input: &str, by: By) -> String {
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let eddsa = |key: &CoreEdDsaPrivateSigningKey| {
+            key.sign(&CoreJwsSigningAlgorithm::EdDsa, input.as_bytes())
+                .unwrap()
+        };
+        let sig = match by {
+            By::Signer => eddsa(&self.inner.keys[*self.inner.signer.lock().unwrap()]),
+            By::Key(i) => eddsa(&self.inner.keys[i]),
+            By::Foreign => eddsa(&self.inner.foreign),
+            By::Hmac(secret) => CoreHmacKey::new(secret)
+                .sign(&CoreJwsSigningAlgorithm::HmacSha256, input.as_bytes())
+                .unwrap(),
+            By::Unsigned => Vec::new(),
+        };
+        format!("{input}.{}", b64(&sig))
     }
 
     /// How many requests `/jwks` has received, including discovery's.
@@ -251,10 +335,11 @@ async fn jwks(State(idp): State<Arc<Inner>>) -> axum::response::Response {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let published = idp.published.lock().unwrap().clone();
-    let keys: Vec<_> = published
+    let mut keys: Vec<Value> = published
         .iter()
-        .map(|&i| idp.keys[i].as_verification_key())
+        .map(|&i| serde_json::to_value(idp.keys[i].as_verification_key()).unwrap())
         .collect();
+    keys.extend(idp.extra.lock().unwrap().iter().cloned());
     Json(json!({ "keys": keys })).into_response()
 }
 
