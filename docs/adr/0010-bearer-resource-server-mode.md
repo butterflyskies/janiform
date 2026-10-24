@@ -1,0 +1,202 @@
+# ADR-0010: Bearer access tokens for a resource server
+
+## Status
+Accepted. Adds a second way for the principal layer to authenticate a
+request. ADR-0001 stands: the layer still never rejects and is not an audit
+point.
+
+## Context
+Janiform's layer authenticates a request by its session cookie, which the
+OpenID Connect callback set after a browser signed in (ADR-0005). That
+suits a human using a web page. It does not suit an MCP client.
+
+The MCP authorization specification (revision 2025-06-18, and the later
+revision 2026-07-28, which keeps its server-side duties) makes the MCP
+server an OAuth 2.1 resource server. The client runs the sign-in itself,
+in a browser, with the authorization code flow, PKCE and the `resource`
+parameter of RFC 8707 naming the MCP server. It then sends
+`Authorization: Bearer <access token>` on every request. The server keeps
+no session: each request carries its own credential. The server must
+check that the token was issued for it (its audience, RFC 8707), must not
+accept a token from the query string, and must not accept or pass on any
+other token.
+
+A janiform host that serves MCP clients therefore needs the layer to
+accept such a token, and to produce from it the same `Principal` the
+cookie produces, so that handlers, `check()` and the audit are the same in
+both modes.
+
+Two facts shaped the choices below.
+
+- **Some providers cannot tell their two kinds of token apart.** A JWT
+  access token and an OpenID Connect ID token are both signed JWTs from the
+  same issuer, with the same keys. Some providers issue both with the same
+  claims (issuer, subject, audience, expiry) and no `typ` header. A
+  validator that checks only signature, issuer, audience and expiry then
+  accepts an ID token as an access token. An ID token is meant for the
+  client that signed in, and is often handed to other parties (it is how a
+  client proves who signed in). Accepting it as an access token lets
+  anyone holding one call the resource. RFC 9068 defines the JWT access
+  token profile, whose header carries `typ: at+jwt`, precisely so that a
+  resource server can tell them apart.
+- **Not every caller is a person.** A service calling the resource with
+  the client credentials grant gets an access token whose `sub` is its
+  client id, with no claim about a person. It has to authenticate through
+  the same validator.
+
+## Decision
+- **A layer per mode, one `Principal`.** `Janiform::bearer_layer(resource)`
+  discovers the provider and returns a `PrincipalLayer` that reads the
+  `Authorization: Bearer` header. `Janiform::layer()` is unchanged and
+  reads the session cookie. The host chooses the mode by which one it
+  mounts, and may mount both on different subtrees: for example the bearer
+  layer on `/mcp` and the cookie layer, with janiform's routes, on a human
+  UI. Both are the same type, so `require_principal()` (ADR-0009), the
+  `Principal` extractor, `check()` and the audit work the same way under
+  either.
+- **The resource is named by the host, and compared verbatim.** `resource`
+  is this server's canonical URI, the value clients send as RFC 8707's
+  `resource` parameter. It must be an absolute URI with no fragment, or
+  `bearer_layer` fails with `OidcError::InvalidUrl { field: "resource" }`.
+  It is compared with `aud` as a string, not normalized: a trailing slash,
+  a default port or a case difference names another resource, as RFC 8707
+  treats them.
+- **Only the `Authorization` header is read.** The request must carry
+  exactly one `Authorization` header, with the scheme `Bearer` in any case
+  (the scheme is case-insensitive) followed by one space and a non-empty
+  token. Two headers are ambiguous and yield nothing, as two session
+  cookies do (ADR-0001). A token in the query string, a form body or a
+  cookie is never read. In bearer mode the session cookie is not read
+  either: a request is authenticated by its token or not at all.
+- **The token is removed before the inner service runs.** In bearer mode
+  the layer removes the `Authorization` header from the request after
+  reading it, valid or not. Handlers receive a `Principal`, never a token
+  they could pass on to another service, which the MCP specification
+  forbids ("token passthrough").
+- **The checks, in order.** A token yields a principal only when every
+  check passes:
+  1. It is a compact JWS (three base64url segments). Its header names an
+     algorithm in `ASYMMETRIC_ALGS`, the list the ID-token path uses
+     (ADR-0005): `none` and every HMAC algorithm are refused, whatever the
+     key set holds, so a published or leaked symmetric key, or a public key
+     used as an HMAC secret, proves nothing.
+  2. Its header has `typ` `at+jwt` or `application/at+jwt`, compared
+     without regard to case (RFC 9068, section 2.1; RFC 7515, section
+     4.1.9). A token with `typ` `JWT`, any other value, or no `typ` is
+     refused. A header with `crit` or `cty` is refused, because janiform
+     processes neither.
+  3. Exactly one key in the provider's key set fits it: the key with its
+     `kid`, or, with no `kid`, the only key of the right type. Its
+     signature verifies with that key. When the header names a `kid` the
+     cached set lacks, the key set is refetched under ADR-0008's rules:
+     only when the token's unverified claims could pass every check below,
+     at most once per `ProviderConfig::jwks_refetch_interval` on the host
+     clock, one fetch at a time, replacing the set. The cache and its
+     refetch are the same code the callback uses.
+  4. `iss` equals `ProviderConfig::issuer_url`, as a string.
+  5. `aud`, a string or a list, contains `resource`.
+  6. `exp` is present and the host clock is before it. The token is dead
+     at `exp`, as a session is dead at `expires_at` (ADR-0004).
+  7. If `nbf` is present, the host clock is not before it.
+  8. `sub` is a non-empty string.
+
+  The claims are read only after the signature has verified, except for
+  the reject-only precheck before a refetch in 3, whose result is never
+  used as claims. A claim given twice makes the token malformed, so that
+  janiform and another parser cannot read different values from it.
+  Other claims (`client_id`, `scope`, `iat`, `jti`, email, name) are not
+  read. No clock skew is allowed: the host clock is the one source of time
+  (ADR-0004), and a host whose clock drifts from its provider's fixes the
+  clock.
+- **The principal.** `subject` is `sub`, verbatim. `issuer` is the
+  configured issuer, verbatim, as at the callback. `session` is `None`:
+  `Principal.session` becomes `Option<SessionId>`, `Some` for a principal
+  from a session and `None` for one from a bearer token. A client
+  credentials token yields a principal for the client, whose subject is
+  its client id: a policy can tell a service from a person only through
+  host facts, as with any other subject.
+- **Refusals are logged, not audited.** A refused token yields no
+  principal, and the request goes on without one: the extractor or
+  `require_principal()` answers 401, exactly as for a missing session. The
+  reason is logged at `debug` as a short tag (`malformed`, `algorithm`,
+  `type`, `header`, `no_key`, `signature`, `issuer`, `audience`,
+  `expired`, `not_yet_valid`, `subject`), never with the token or a value
+  read from it. The bearer layer is not an audit point, for the reasons
+  ADR-0001 gives for the cookie layer: it makes no decision and changes no
+  state. The audit points stay login, callback, logout and check.
+
+## Alternatives considered
+- **No `typ` check: accept any token that passes signature, issuer,
+  audience and expiry.** This is what a generic JWT validator does. With a
+  provider that issues ID and access tokens with the same claims and no
+  `typ`, it accepts an ID token as an access token, and nothing else in
+  the token can stop it. Rejected: the check is the only thing that
+  separates them.
+- **Tell the tokens apart by another claim**, such as `client_id`, `scope`
+  or the absence of `nonce`. Providers differ in which of these they set,
+  and some set them on both kinds. RFC 9068 defines `typ` for exactly this
+  purpose. A provider that cannot set `typ: at+jwt` cannot be used with
+  this mode; that is stated rather than worked around.
+- **Accept `typ` `JWT` as well, or a missing `typ`.** That is the ID-token
+  shape, and accepting it brings back the substitution above.
+- **Token introspection (RFC 7662) instead of local verification.** It
+  needs a call to the provider on every request, and credentials for
+  janiform at the introspection endpoint, and it works with opaque tokens,
+  which this mode does not need yet. It may be added beside this.
+- **Put the mode in `Config`.** `Config` is not `#[non_exhaustive]`, so a
+  new field breaks every host that builds it with a literal, and the
+  bearer layer needs the provider's keys, which only async discovery
+  supplies, while `Janiform::layer()` is synchronous. A separate async
+  constructor keeps the cookie mode as it was.
+- **One layer that accepts both a cookie and a bearer token.** A request
+  would then be authenticated by whichever credential it carried, and a
+  host serving an MCP endpoint could not say "tokens only". The MCP
+  specification forbids accepting other tokens. A host that wants both
+  mounts both layers, each on its own subtree.
+- **A placeholder session id for a bearer principal**, keeping
+  `Principal.session` a `SessionId`. A host could then revoke or log that
+  value as if it named a session. `Option` makes the absence explicit, at
+  the cost of a break.
+- **Leave the `Authorization` header on the request.** A handler or a
+  nested service could then forward the token upstream. Janiform's
+  boundary is that handlers see a `Principal`, not a token.
+- **Allow a few seconds of clock skew.** It moves the expiry boundary away
+  from the host clock, which every other time check in janiform reads
+  exactly (ADR-0004). It can be added as a setting if a host needs it.
+
+## Consequences
+- An MCP host can authenticate MCP clients and service clients with one
+  layer, and keep the cookie layer and janiform's routes for a human UI.
+  Handlers, `require_principal()`, `check()` and the audit are the same in
+  both modes.
+- **Break:** `Principal.session` is `Option<SessionId>`. A host that reads
+  it, or builds a `Principal` with a literal, wraps or unwraps it.
+  `check()` and the audit never read it, so they are unchanged.
+- The provider must issue JWT access tokens with `typ: at+jwt`, signed
+  with an asymmetric algorithm and keys it publishes in the `jwks_uri` of
+  its OpenID Connect discovery document, with the resource URI in `aud`.
+  A provider that issues opaque tokens, puts the client id in `aud`, or
+  omits `typ` is refused, token by token.
+- `bearer_layer` uses OpenID Connect discovery
+  (`/.well-known/openid-configuration`), as `routes()` does. An
+  authorization server that publishes only OAuth 2.0 authorization server
+  metadata (RFC 8414) is not supported yet.
+- `Janiform::new` still takes a `SessionStore`, which a host that serves
+  only bearer requests does not use; it can pass a `MemorySessionStore`.
+- A token from the configured issuer for this resource is accepted for any
+  scope; scopes are not checked yet. Protected resource metadata (RFC
+  9728), the `WWW-Authenticate` header on a 401 and the `insufficient_scope`
+  answer are not part of this decision; the 401 carries no header, as in
+  cookie mode.
+- An unknown `kid` with good unverified claims can make janiform fetch the
+  key set once per interval, as at the callback (ADR-0008). In bearer mode
+  any client can send such a token without signing in, so the interval is
+  what bounds the fetches.
+- Every request verifies a signature. There is no cache of verified
+  tokens, so a token is refused the instant it expires.
+- Tests: `tests/bearer.rs` pairs each refusal with an accepted token in
+  the same test, and its module doc lists the mutants checked against it;
+  `tests/bearer_model.rs` compares random tokens with a model;
+  `tests/bearer_trace.rs` checks that no log line carries a token or a key
+  id. The tests mint their own tokens with the controlled provider in
+  `tests/common/fake_idp.rs`, and need no running server.
