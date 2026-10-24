@@ -222,11 +222,18 @@ impl FakeIdp {
     /// `/jwks` beside the signing keys, as no real provider should.
     pub fn publish_symmetric(&self, kid: &str, secret: &[u8]) {
         let k = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret);
-        self.inner
-            .extra
-            .lock()
-            .unwrap()
-            .push(json!({ "kty": "oct", "kid": kid, "k": k }));
+        self.publish_jwk(json!({ "kty": "oct", "kid": kid, "k": k }));
+    }
+
+    /// Publishes `jwk` at `/jwks` beside the signing keys.
+    pub fn publish_jwk(&self, jwk: Value) {
+        self.inner.extra.lock().unwrap().push(jwk);
+    }
+
+    /// The public form of the key the provider never published. Its key id
+    /// is the first signing key's.
+    pub fn foreign_public_jwk(&self) -> Value {
+        serde_json::to_value(self.inner.foreign.as_verification_key()).unwrap()
     }
 
     /// A compact JWS with exactly `header` and `claims`, signed by `by`.

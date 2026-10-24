@@ -33,3 +33,15 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt", "time", "net", "sync"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+# Already in the tree through openidconnect, at these versions: they sign
+# the RSA and P-256 tokens of the key selection tests.
+rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+
+# RSA key generation in the key selection tests (tests/bearer_keys.rs)
+# takes minutes unoptimized. These settings apply only when janiform itself
+# is built, never in a host's build.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3
