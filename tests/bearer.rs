@@ -24,6 +24,8 @@
 //!   `two_authorization_headers_are_refused` fails.
 //! - the `Authorization` header left on the request:
 //!   `the_inner_service_never_sees_the_token` fails.
+//! - the header removed only when the token is accepted:
+//!   `a_refused_token_is_removed_before_an_unguarded_route_too` fails.
 //! - an empty `sub` accepted: `a_token_with_no_subject_is_refused` fails.
 //!
 //! Without the algorithm allowlist, `alg: none` and HS256 over the public
@@ -452,6 +454,76 @@ async fn the_inner_service_never_sees_the_token() {
         StatusCode::OK
     );
     assert_eq!(*rs.mcp_saw_authorization.lock().unwrap(), vec![false]);
+}
+
+#[tokio::test]
+async fn a_refused_token_is_removed_before_an_unguarded_route_too() {
+    // `/open` sits outside require_principal(), so it is served whether or
+    // not the token was accepted. No request it serves carries the header:
+    // a refused token is no more the host's to pass on than an accepted
+    // one.
+    let rs = rs().await;
+    let good = format!("Bearer {}", rs.good());
+    let wrong_aud = format!("Bearer {}", rs.with(|_, c| c["aud"] = json!("x")));
+    let id_token = format!("Bearer {}", rs.with(|h, _| h["typ"] = json!("JWT")));
+    let cases = [
+        good.as_str(),
+        wrong_aud.as_str(),
+        id_token.as_str(),
+        "Bearer not-a-jwt",
+        "Basic dXNlcjpwYXNz",
+    ];
+    for auth in cases {
+        assert_eq!(
+            rs.send("/open", &[("authorization", auth)]).await,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        *rs.open_saw_authorization.lock().unwrap(),
+        vec![false; cases.len()]
+    );
+    // The control: without janiform's layer, the same recorder does see
+    // the header.
+    let saw = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bare = axum::Router::new().route_service("/open", common::bearer::recorder(saw.clone()));
+    let req = http::Request::get("/open")
+        .header("authorization", good.as_str())
+        .body(axum::body::Body::empty())
+        .unwrap();
+    tower::ServiceExt::oneshot(bare, req).await.unwrap();
+    assert_eq!(*saw.lock().unwrap(), vec![true]);
+}
+
+#[tokio::test]
+async fn a_principal_attached_further_out_is_dropped() {
+    // The layer owns the Principal extension in bearer mode as in cookie
+    // mode (ADR-0001): a value set by an outer layer never reaches the
+    // handler, with or without a token.
+    let rs = rs().await;
+    let forged = common::bearer::expected(&rs.idp.issuer, "forged");
+    let router = rs.router.clone().layer(axum::Extension(forged));
+    let send = |auth: Option<String>| {
+        let router = router.clone();
+        async move {
+            let mut req = http::Request::get("/whoami");
+            if let Some(a) = auth {
+                req = req.header("authorization", a);
+            }
+            tower::ServiceExt::oneshot(router, req.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(send(None).await, StatusCode::UNAUTHORIZED);
+    let bad = format!("Bearer {}", rs.with(|_, c| c["aud"] = json!("x")));
+    assert_eq!(send(Some(bad)).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        send(Some(format!("Bearer {}", rs.good()))).await,
+        StatusCode::OK
+    );
+    assert_eq!(*rs.seen.lock().unwrap(), vec![rs.expected(USER)]);
 }
 
 #[tokio::test]

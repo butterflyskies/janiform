@@ -43,9 +43,10 @@ pub fn t0() -> SystemTime {
 /// [`t0`] in seconds since the epoch.
 pub const T0: u64 = 2_000_000_000;
 
-/// A resource server: a handler that records the principal it sees, and a
+/// A resource server: a handler that records the principal it sees, a
 /// nested service, guarded by `require_principal()`, that records whether
-/// an `Authorization` header reached it.
+/// an `Authorization` header reached it, and an unguarded route, `/open`,
+/// that records the same for every request, refused tokens included.
 pub struct Rs {
     pub idp: FakeIdp,
     pub router: Router,
@@ -55,6 +56,31 @@ pub struct Rs {
     pub seen: Arc<Mutex<Vec<Principal>>>,
     /// For each request `/mcp` served, whether it carried `Authorization`.
     pub mcp_saw_authorization: Arc<Mutex<Vec<bool>>>,
+    /// For each request `/open` served, whether it carried `Authorization`.
+    pub open_saw_authorization: Arc<Mutex<Vec<bool>>>,
+}
+
+/// A service that records, for each request, whether it carried an
+/// `Authorization` header, and answers 200.
+pub fn recorder(
+    saw: Arc<Mutex<Vec<bool>>>,
+) -> impl tower::Service<
+    Request<Body>,
+    Response = Response<Body>,
+    Error = Infallible,
+    Future = impl Send + 'static,
+> + Clone
+       + Send
+       + 'static {
+    tower::service_fn(move |req: Request<Body>| {
+        let saw = saw.clone();
+        async move {
+            saw.lock()
+                .unwrap()
+                .push(req.headers().contains_key(header::AUTHORIZATION));
+            Ok::<_, Infallible>(Response::new(Body::empty()))
+        }
+    })
 }
 
 async fn whoami(State(seen): State<Arc<Mutex<Vec<Principal>>>>, who: Principal) -> StatusCode {
@@ -87,20 +113,12 @@ pub async fn rs_for(idp: FakeIdp, provider: impl FnOnce(ProviderConfig) -> Provi
     .with_clock(clock.clone());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mcp_saw_authorization = Arc::new(Mutex::new(Vec::new()));
-    let saw = mcp_saw_authorization.clone();
-    let mcp = tower::service_fn(move |req: Request<Body>| {
-        let saw = saw.clone();
-        async move {
-            saw.lock()
-                .unwrap()
-                .push(req.headers().contains_key(header::AUTHORIZATION));
-            Ok::<_, Infallible>(Response::new(Body::empty()))
-        }
-    });
+    let open_saw_authorization = Arc::new(Mutex::new(Vec::new()));
     let guarded = Router::new()
-        .nest_service("/mcp", mcp)
+        .nest_service("/mcp", recorder(mcp_saw_authorization.clone()))
         .route_layer(require_principal());
     let router = Router::new()
+        .route_service("/open", recorder(open_saw_authorization.clone()))
         .route("/whoami", get(whoami))
         .with_state(seen.clone())
         .merge(guarded)
@@ -112,6 +130,7 @@ pub async fn rs_for(idp: FakeIdp, provider: impl FnOnce(ProviderConfig) -> Provi
         sessions,
         seen,
         mcp_saw_authorization,
+        open_saw_authorization,
     }
 }
 
