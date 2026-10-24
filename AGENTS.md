@@ -320,17 +320,18 @@ here weakens what a refusal, a forged logout or a full table may change.
 
 34. **A bearer request yields a principal exactly when its token passes
     every check, in order.** `Janiform::bearer_layer(resource)` reads only
-    the one `Authorization: Bearer` header (scheme in any case; two
-    `Authorization` headers yield nothing), never the query string, a
+    the one `Authorization: Bearer` header (scheme in any case, one or
+    more spaces, a `b64token`; two `Authorization` headers yield nothing), never the query string, a
     cookie or the session cookie. The token's header must name an
     algorithm in `ASYMMETRIC_ALGS` and `typ` `at+jwt` or
-    `application/at+jwt` (any case), and carry no `crit` or `cty`; exactly
+    `application/at+jwt` (any case), and carry no `crit` or `cty`, with any
+    value; exactly
     one published key must fit it and verify its signature, refetched on an
     unknown `kid` under ADR-0008's rules; then `iss` equals the configured
     issuer, `aud` contains `resource` verbatim, the host clock is before
     `exp` and not before `nbf`, and `sub` is non-empty. The header and the
-    claims set must be JSON objects, and a field janiform reads given
-    twice is malformed. The `typ` check is what refuses an ID token with the same
+    claims set must be JSON objects, and a member given twice in either is
+    malformed. The `typ` check is what refuses an ID token with the same
     claims; it is not optional (`src/bearer.rs`; `tests/bearer.rs`,
     `tests/bearer_model.rs`, `tests/bearer_keys.rs`).
 35. **The token never reaches the host.** In bearer mode the layer removes

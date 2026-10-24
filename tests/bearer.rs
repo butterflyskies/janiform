@@ -267,29 +267,52 @@ async fn a_token_with_no_subject_is_refused() {
 async fn a_critical_or_nested_header_is_refused() {
     let rs = rs().await;
     rs.accepted(rs.bearer(&rs.good()).await, USER);
-    let crit = rs.with(|h, _| h["crit"] = json!(["exp"]));
-    assert_eq!(rs.bearer(&crit).await, REFUSED, "crit");
+    // Present at all, they are refused, whatever their value.
+    for value in [json!(["exp"]), json!([]), json!(null), json!("")] {
+        let crit = rs.with(|h, _| h["crit"] = value.clone());
+        assert_eq!(rs.bearer(&crit).await, REFUSED, "crit {value}");
+        let cty = rs.with(|h, _| h["cty"] = value.clone());
+        assert_eq!(rs.bearer(&cty).await, REFUSED, "cty {value}");
+    }
     let cty = rs.with(|h, _| h["cty"] = json!("JWT"));
-    assert_eq!(rs.bearer(&cty).await, REFUSED, "cty");
+    assert_eq!(rs.bearer(&cty).await, REFUSED, "cty JWT");
 }
 
 #[tokio::test]
-async fn a_claim_given_twice_is_refused() {
-    // Two parsers could disagree on which of two `sub`s counts.
+async fn a_member_given_twice_is_refused() {
+    // Two parsers could disagree on which of two copies counts, so no
+    // member may be given twice, in the claims or the header, whether
+    // janiform reads it or not.
+    use base64::Engine as _;
+    let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
     let rs = rs().await;
-    rs.accepted(rs.bearer(&rs.good()).await, USER);
+    let twice =
+        |json: String, member: &str| format!("{},{member}}}", json.strip_suffix('}').unwrap());
+    let header = rs.header().to_string();
     let claims = rs.claims().to_string();
-    let twice = format!("{},\"sub\":\"admin\"}}", claims.strip_suffix('}').unwrap());
-    let b64 = |s: &str| {
-        use base64::Engine as _;
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s)
+    let token = |h: &str, c: &str| {
+        rs.idp
+            .sign_input(&format!("{}.{}", b64(h), b64(c)), By::Signer)
     };
-    let good = rs.good();
-    let header = good.split('.').next().unwrap();
-    let token = rs
-        .idp
-        .sign_input(&format!("{header}.{}", b64(&twice)), By::Signer);
-    assert_eq!(rs.bearer(&token).await, REFUSED);
+    rs.accepted(rs.bearer(&token(&header, &claims)).await, USER);
+    for member in [
+        r#""sub":"admin""#,
+        r#""jti":"again""#,
+        r#""s\u0075b":"admin""#,
+    ] {
+        let t = token(&header, &twice(claims.clone(), member));
+        assert_eq!(rs.bearer(&t).await, REFUSED, "claims {member}");
+    }
+    for member in [r#""typ":"at+jwt""#, r#""kid":"published""#, r#""x":1"#] {
+        let h = twice(header.clone(), member);
+        let h = if member.contains("x") {
+            twice(h, member)
+        } else {
+            h
+        };
+        let t = token(&h, &claims);
+        assert_eq!(rs.bearer(&t).await, REFUSED, "header {member}");
+    }
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@
 //! then `aud`, then `exp` and `nbf` on the host clock, then `sub`. A token
 //! that fails any of them yields no principal.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -73,15 +74,13 @@ impl Refusal {
 }
 
 /// The header fields janiform reads. Every one is attacker-controlled until
-/// the signature verifies. One of them given twice makes the header
-/// malformed, as for [`Claims`].
+/// the signature verifies. `crit` and `cty` are refused by their presence,
+/// whatever their value, so they are not fields here (see [`object`]).
 #[derive(Deserialize)]
 struct Header {
     alg: serde_json::Value,
     typ: Option<String>,
     kid: Option<String>,
-    crit: Option<serde_json::Value>,
-    cty: Option<serde_json::Value>,
 }
 
 /// One value or a list, as `aud` may be either (RFC 7519, section 4.1.3).
@@ -101,10 +100,8 @@ impl Audience {
     }
 }
 
-/// The claims janiform reads. Other claims are ignored. A claim janiform
-/// reads, given twice, makes the claims malformed: a parser that keeps the
-/// first copy and one that keeps the last would read different values. A
-/// claim janiform does not read may still appear twice.
+/// The claims janiform reads. Other claims are ignored, but no claim may be
+/// given twice (see [`object`]).
 #[derive(Deserialize)]
 struct Claims {
     iss: Option<String>,
@@ -209,7 +206,7 @@ impl Bearer {
     /// Checks the claims in order: issuer, audience, expiry, not-before,
     /// subject. Returns the subject.
     fn claims(&self, payload: &[u8], now: SystemTime) -> Result<String, Refusal> {
-        let claims: Claims = object(payload).ok_or(Refusal::Malformed)?;
+        let (claims, _): (Claims, _) = object(payload).ok_or(Refusal::Malformed)?;
         if claims.iss.as_deref() != Some(self.issuer.as_str()) {
             return Err(Refusal::Issuer);
         }
@@ -256,8 +253,7 @@ fn check_resource(resource: &str) -> Result<(), OidcError> {
 }
 
 /// The token of the request's one `Authorization: Bearer` header: the
-/// scheme in any case, one or more spaces, then a token with no whitespace
-/// in it. More
+/// scheme in any case, one or more spaces, then a `b64token`. More
 /// than one `Authorization` header is ambiguous, so it yields none, and so
 /// do another scheme and an empty token. Nothing else on the request, such
 /// as the query string or a cookie, is read.
@@ -276,10 +272,18 @@ pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     // One or more spaces separate the scheme from the token (RFC 6750,
     // section 2.1: `"Bearer" 1*SP b64token`).
     let token = token.trim_start_matches(' ');
-    if token.is_empty() || token.contains(|c: char| c.is_ascii_whitespace()) {
-        return None;
-    }
-    Some(token)
+    is_b64token(token).then_some(token)
+}
+
+/// Whether `token` is a `b64token` (RFC 6750, section 2.1): one or more of
+/// `A`-`Z`, `a`-`z`, `0`-`9`, `-`, `.`, `_`, `~`, `+` and `/`, then any
+/// number of `=`.
+fn is_b64token(token: &str) -> bool {
+    let body = token.trim_end_matches('=');
+    !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
 /// Splits a compact JWS and checks its header: an algorithm in
@@ -292,7 +296,7 @@ fn parse(token: &str) -> Result<Jws<'_>, Refusal> {
     else {
         return Err(Refusal::Malformed);
     };
-    let header: Header = b64
+    let (header, names): (Header, _) = b64
         .decode(h)
         .ok()
         .and_then(|json| object(&json))
@@ -305,7 +309,9 @@ fn parse(token: &str) -> Result<Jws<'_>, Refusal> {
     if !header.typ.as_deref().is_some_and(is_access_token_type) {
         return Err(Refusal::Type);
     }
-    if header.crit.is_some() || header.cty.is_some() {
+    // Present at all, even as `null` or `[]`, they are refused: janiform
+    // processes neither (RFC 7515, sections 4.1.10 and 4.1.11).
+    if names.contains("crit") || names.contains("cty") {
         return Err(Refusal::Header);
     }
     let payload = b64.decode(p).map_err(|_| Refusal::Malformed)?;
@@ -319,19 +325,49 @@ fn parse(token: &str) -> Result<Jws<'_>, Refusal> {
     })
 }
 
-/// `json` read as `T`, when it is a JSON object. RFC 7519 requires the
-/// header and the claims set to be objects, but a derived `Deserialize`
-/// would also read a list into `T`, field by field in order, so the top
-/// level is checked first: after optional whitespace, an object starts with
-/// `{` (RFC 8259, section 2), and serde_json then reads it as a map.
-fn object<T: serde::de::DeserializeOwned>(json: &[u8]) -> Option<T> {
-    let first = json
-        .iter()
-        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))?;
-    if *first != b'{' {
-        return None;
+/// `json` read as `T`, with the names of its top-level members, when it is
+/// a JSON object that gives no member twice; `None` otherwise.
+///
+/// RFC 7519 requires the header and the claims set to be objects, but a
+/// derived `Deserialize` would also read a list into `T`, field by field in
+/// order. And a parser that keeps the first copy of a member given twice
+/// reads a different token from one that keeps the last (RFC 7519, section
+/// 4, lets a recipient refuse either way). [`Names`] reads only an object,
+/// and refuses a name it has seen, after its escapes are decoded.
+fn object<T: serde::de::DeserializeOwned>(json: &[u8]) -> Option<(T, HashSet<String>)> {
+    let Names(names) = serde_json::from_slice(json).ok()?;
+    Some((serde_json::from_slice(json).ok()?, names))
+}
+
+/// The member names of a JSON object, each given once.
+struct Names(HashSet<String>);
+
+impl<'de> Deserialize<'de> for Names {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Names;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with no member given twice")
+            }
+            // Only a map is visited: a list, a string, a number, a boolean
+            // or null is the wrong type, by serde's default for the others.
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Names, A::Error> {
+                let mut names = HashSet::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    if !names.insert(name) {
+                        return Err(serde::de::Error::custom("a member given twice"));
+                    }
+                }
+                Ok(Names(names))
+            }
+        }
+        d.deserialize_map(Visit)
     }
-    serde_json::from_slice(json).ok()
 }
 
 /// Whether `typ` names a JWT access token: `at+jwt`, or its media type
@@ -380,7 +416,7 @@ fn fits(key: &CoreJsonWebKey, alg: &CoreJwsSigningAlgorithm) -> bool {
 mod tests {
     use http::{header, HeaderMap, HeaderValue};
 
-    use super::{bearer_token, check_resource, is_access_token_type, object, Claims};
+    use super::{bearer_token, check_resource, is_access_token_type, object, Claims, Header};
 
     fn headers(values: &[&str]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -409,6 +445,18 @@ mod tests {
         assert_eq!(bearer_token(&headers(&["Bearer   "])), None);
         assert_eq!(bearer_token(&headers(&["Bearer abc def"])), None);
         assert_eq!(bearer_token(&headers(&["Bearerabc"])), None);
+        // b64token: these characters, then any `=`.
+        let all = "Bearer AZaz09-._~+/==";
+        assert_eq!(bearer_token(&headers(&[all])), Some("AZaz09-._~+/=="));
+        for bad in [
+            "Bearer ==",
+            "Bearer a=b",
+            "Bearer a,b",
+            "Bearer \"a\"",
+            "Bearer a;b",
+        ] {
+            assert_eq!(bearer_token(&headers(&[bad])), None, "{bad}");
+        }
     }
 
     #[test]
@@ -440,6 +488,21 @@ mod tests {
         let ok = br#"{"iss":"i","sub":"s","aud":"a","exp":1}"#;
         assert!(object::<Claims>(ok).is_some());
         assert!(object::<Claims>(b" \n\t\r{}").is_some());
+        // A member given twice, whether janiform reads it or not, and
+        // however its name is escaped.
+        for twice in [
+            &br#"{"sub":"a","sub":"b"}"#[..],
+            br#"{"jti":"a","jti":"b"}"#,
+            br#"{"sub":"a","s\u0075b":"b"}"#,
+        ] {
+            assert!(
+                object::<Claims>(twice).is_none(),
+                "{:?}",
+                String::from_utf8_lossy(twice)
+            );
+        }
+        let (_, names) = object::<Header>(br#"{"alg":"EdDSA","crit":null}"#).unwrap();
+        assert!(names.contains("crit"));
         for bad in [
             &br#"["i","s","a",1,null]"#[..],
             b" [\"i\"]",

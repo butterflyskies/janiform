@@ -64,10 +64,11 @@ Two facts shaped the choices below.
 - **Only the `Authorization` header is read.** The request must carry
   exactly one `Authorization` header, with the scheme `Bearer` in any case
   (the scheme is case-insensitive) followed by one or more spaces and a
-  non-empty token with no whitespace in it (RFC 6750, section 2.1:
+  `b64token`: one or more of `A`-`Z`, `a`-`z`, `0`-`9`, `-`, `.`, `_`,
+  `~`, `+` and `/`, then any number of `=` (RFC 6750, section 2.1:
   `"Bearer" 1*SP b64token`). Two headers are ambiguous and yield nothing,
-  as two session cookies do (ADR-0001). A token in the query string, a form body or a
-  cookie is never read. In bearer mode the session cookie is not read
+  as two session cookies do (ADR-0001). A token in the query string, a
+  form body or a cookie is never read. In bearer mode the session cookie is not read
   either: a request is authenticated by its token or not at all.
 - **The token is removed before the inner service runs.** In bearer mode
   the layer removes the `Authorization` header from the request after
@@ -84,8 +85,9 @@ Two facts shaped the choices below.
   2. Its header has `typ` `at+jwt` or `application/at+jwt`, compared
      without regard to case (RFC 9068, section 2.1; RFC 7515, section
      4.1.9). A token with `typ` `JWT`, any other value, or no `typ` is
-     refused. A header with `crit` or `cty` is refused, because janiform
-     processes neither.
+     refused. A header that carries `crit` or `cty` is refused, whatever
+     the value, `null` and `[]` included, because janiform processes
+     neither.
   3. Exactly one key in the provider's key set fits it: the key with its
      `kid`, or, with no `kid`, the only key of the right type. Its
      signature verifies with that key. When the header names a `kid` the
@@ -105,10 +107,10 @@ Two facts shaped the choices below.
   the reject-only precheck before a refetch in 3, whose result is never
   used as claims. The header and the claims set must each be a JSON object
   (RFC 7519); a list, even one holding the right values in order, is
-  malformed. A header field or claim that janiform reads, given twice,
-  makes the token malformed, because a parser that keeps the first copy
-  and one that keeps the last would read different values; a claim
-  janiform does not read is not checked for duplicates.
+  malformed. A member given twice in either, whether janiform reads it or
+  not and however its name is escaped, makes the token malformed, because
+  a parser that keeps the first copy and one that keeps the last would
+  read different tokens.
   Other claims (`client_id`, `scope`, `iat`, `jti`, email, name) are not
   read. No clock skew is allowed: the host clock is the one source of time
   (ADR-0004), and a host whose clock drifts from its provider's fixes the
