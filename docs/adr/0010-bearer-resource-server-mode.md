@@ -103,8 +103,12 @@ Two facts shaped the choices below.
 
   The claims are read only after the signature has verified, except for
   the reject-only precheck before a refetch in 3, whose result is never
-  used as claims. A claim given twice makes the token malformed, so that
-  janiform and another parser cannot read different values from it.
+  used as claims. The header and the claims set must each be a JSON object
+  (RFC 7519); a list, even one holding the right values in order, is
+  malformed. A header field or claim that janiform reads, given twice,
+  makes the token malformed, because a parser that keeps the first copy
+  and one that keeps the last would read different values; a claim
+  janiform does not read is not checked for duplicates.
   Other claims (`client_id`, `scope`, `iat`, `jti`, email, name) are not
   read. No clock skew is allowed: the host clock is the one source of time
   (ADR-0004), and a host whose clock drifts from its provider's fixes the

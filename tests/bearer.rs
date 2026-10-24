@@ -293,6 +293,47 @@ async fn a_claim_given_twice_is_refused() {
 }
 
 #[tokio::test]
+async fn an_array_shaped_header_or_claims_set_is_refused() {
+    // RFC 7519 requires the header and the claims set to be JSON objects.
+    // A list holding the same values, in the order of the fields janiform
+    // reads, is not one, and must not be read field by field.
+    use base64::Engine as _;
+    let b64 = |v: &serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+    };
+    let rs = rs().await;
+    let (header, claims) = (rs.header(), rs.claims());
+    let object = |h: &serde_json::Value, c: &serde_json::Value| {
+        rs.idp
+            .sign_input(&format!("{}.{}", b64(h), b64(c)), By::Signer)
+    };
+    // The control: the same values as objects, signed the same way.
+    rs.accepted(rs.bearer(&object(&header, &claims)).await, USER);
+    // Header fields in order: alg, typ, kid, crit, cty.
+    let header_list = json!([header["alg"], header["typ"], header["kid"], null, null]);
+    // Claims fields in order: iss, sub, aud, exp, nbf.
+    let claims_list = json!([
+        claims["iss"],
+        claims["sub"],
+        claims["aud"],
+        claims["exp"],
+        null
+    ]);
+    let cases = [
+        ("header", object(&header_list, &claims)),
+        ("claims", object(&header, &claims_list)),
+        ("both", object(&header_list, &claims_list)),
+    ];
+    for (what, token) in cases {
+        assert_eq!(rs.bearer(&token).await, REFUSED, "{what} as a list");
+    }
+    // Other non-objects.
+    for c in [json!(null), json!("claims"), json!(7)] {
+        assert_eq!(rs.bearer(&object(&header, &c)).await, REFUSED, "claims {c}");
+    }
+}
+
+#[tokio::test]
 async fn an_unknown_kid_is_fetched_and_accepted_after_rotation() {
     let rs = rs().await;
     rs.accepted(rs.bearer(&rs.good()).await, USER);

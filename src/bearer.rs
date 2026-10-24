@@ -73,7 +73,8 @@ impl Refusal {
 }
 
 /// The header fields janiform reads. Every one is attacker-controlled until
-/// the signature verifies.
+/// the signature verifies. One of them given twice makes the header
+/// malformed, as for [`Claims`].
 #[derive(Deserialize)]
 struct Header {
     alg: serde_json::Value,
@@ -100,9 +101,10 @@ impl Audience {
     }
 }
 
-/// The claims janiform reads. Other claims are ignored. A field given twice
-/// makes the claims malformed, so a token cannot say one thing to janiform
-/// and another to a different parser.
+/// The claims janiform reads. Other claims are ignored. A claim janiform
+/// reads, given twice, makes the claims malformed: a parser that keeps the
+/// first copy and one that keeps the last would read different values. A
+/// claim janiform does not read may still appear twice.
 #[derive(Deserialize)]
 struct Claims {
     iss: Option<String>,
@@ -207,7 +209,7 @@ impl Bearer {
     /// Checks the claims in order: issuer, audience, expiry, not-before,
     /// subject. Returns the subject.
     fn claims(&self, payload: &[u8], now: SystemTime) -> Result<String, Refusal> {
-        let claims: Claims = serde_json::from_slice(payload).map_err(|_| Refusal::Malformed)?;
+        let claims: Claims = object(payload).ok_or(Refusal::Malformed)?;
         if claims.iss.as_deref() != Some(self.issuer.as_str()) {
             return Err(Refusal::Issuer);
         }
@@ -293,7 +295,7 @@ fn parse(token: &str) -> Result<Jws<'_>, Refusal> {
     let header: Header = b64
         .decode(h)
         .ok()
-        .and_then(|json| serde_json::from_slice(&json).ok())
+        .and_then(|json| object(&json))
         .ok_or(Refusal::Malformed)?;
     let alg: CoreJwsSigningAlgorithm =
         serde_json::from_value(header.alg.clone()).map_err(|_| Refusal::Algorithm)?;
@@ -315,6 +317,21 @@ fn parse(token: &str) -> Result<Jws<'_>, Refusal> {
         payload,
         signature,
     })
+}
+
+/// `json` read as `T`, when it is a JSON object. RFC 7519 requires the
+/// header and the claims set to be objects, but a derived `Deserialize`
+/// would also read a list into `T`, field by field in order, so the top
+/// level is checked first: after optional whitespace, an object starts with
+/// `{` (RFC 8259, section 2), and serde_json then reads it as a map.
+fn object<T: serde::de::DeserializeOwned>(json: &[u8]) -> Option<T> {
+    let first = json
+        .iter()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))?;
+    if *first != b'{' {
+        return None;
+    }
+    serde_json::from_slice(json).ok()
 }
 
 /// Whether `typ` names a JWT access token: `at+jwt`, or its media type
@@ -363,7 +380,7 @@ fn fits(key: &CoreJsonWebKey, alg: &CoreJwsSigningAlgorithm) -> bool {
 mod tests {
     use http::{header, HeaderMap, HeaderValue};
 
-    use super::{bearer_token, check_resource, is_access_token_type};
+    use super::{bearer_token, check_resource, is_access_token_type, object, Claims};
 
     fn headers(values: &[&str]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -415,6 +432,29 @@ mod tests {
             "at+jwt;a=b",
         ] {
             assert!(!is_access_token_type(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_json_object_is_read() {
+        let ok = br#"{"iss":"i","sub":"s","aud":"a","exp":1}"#;
+        assert!(object::<Claims>(ok).is_some());
+        assert!(object::<Claims>(b" \n\t\r{}").is_some());
+        for bad in [
+            &br#"["i","s","a",1,null]"#[..],
+            b" [\"i\"]",
+            b"null",
+            b"\"s\"",
+            b"7",
+            b"",
+            b"   ",
+            b"{} {}",
+        ] {
+            assert!(
+                object::<Claims>(bad).is_none(),
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
         }
     }
 
