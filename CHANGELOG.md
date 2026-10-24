@@ -7,6 +7,22 @@ release has to change.
 ## Unreleased
 
 ### Added
+- `Janiform::bearer_layer(resource)` discovers the provider and returns a
+  `PrincipalLayer` for a resource server, such as an MCP endpoint. It
+  attaches a `Principal` when the request's one `Authorization: Bearer`
+  header carries a JWT access token whose header names an asymmetric
+  algorithm and `typ` `at+jwt` (or `application/at+jwt`, in any case),
+  whose signature verifies against the provider's published keys
+  (refetched on an unknown key id, as at the callback), whose `iss` is
+  `ProviderConfig::issuer_url`, whose `aud` contains `resource` verbatim,
+  which is before `exp` and not before `nbf` on the host clock, and which
+  names a `sub`. The principal is that `sub` and the configured issuer,
+  with `session: None`. An ID token, a token in the query string, another
+  scheme and the session cookie are not accepted, the `Authorization`
+  header is removed before the inner service runs, and the layer never
+  rejects: the extractor and `require_principal()` answer 401. A
+  `resource` that is not an absolute URI, or has a fragment, fails with
+  `OidcError::InvalidUrl { field: "resource", .. }`. See ADR-0010.
 - `require_principal()` returns `RequirePrincipalLayer` (its service is
   `RequirePrincipalService`), a layer a host puts on a whole subtree,
   inside `Janiform::layer()`. It refuses a request that carries no
@@ -64,6 +80,10 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `Principal.session` is `Option<SessionId>`: `Some` for a principal from
+  a session, `None` for one from a bearer access token, which has no
+  session. A host that reads `principal.session`, or builds a `Principal`
+  with a struct literal, wraps or unwraps the `Option`. See ADR-0010.
 - `ConfigError::AuditModeUnsupported` is removed. `Janiform::new()` no
   longer refuses `AuditMode::Required`, so a host that matched on this
   variant drops that arm.

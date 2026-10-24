@@ -21,6 +21,13 @@ enforcement of each decision and its audit pipeline.
   answers 401 when there is none; a second layer gives the same answer
   for a whole subtree, nested services included. Sessions expire and can be revoked;
   storage sits behind a `SessionStore` trait the host implements.
+- **Bearer tokens.** For an MCP endpoint or another OAuth resource server,
+  `bearer_layer(resource)` attaches the same `Principal` from an
+  `Authorization: Bearer` access token instead of a session: a JWT with
+  `typ: at+jwt`, signed by the provider's published keys, from the
+  configured issuer, for this resource, and unexpired. Service clients
+  with no user are accepted the same way. The token never reaches the
+  handler.
 - **Policy.** `Janiform::check` evaluates [Cedar](https://www.cedarpolicy.com/)
   policies, validated against a schema, for a principal, an action, a
   resource and the facts the host supplies. A policy that errors denies,
@@ -108,7 +115,14 @@ request without a live session. Assemble the subtree completely, add
 under `jf.layer()`, as above. A route added to the subtree after
 `route_layer` is not guarded, nor is a fallback set on the subtree, and
 the guard placed outside `jf.layer()` would refuse everyone. See ADR-0001
-and ADR-0009. The test
+and ADR-0009.
+
+A resource server, such as an MCP endpoint that clients reach with an
+access token, mounts `jf.bearer_layer("https://mcp.example.com/mcp").await?`
+in place of `jf.layer()` on that subtree, with `require_principal()` inside
+it as before. It reads only the `Authorization: Bearer` header, never a
+cookie or the query string, and refuses an ID token presented as an access
+token. See ADR-0010. The test
 `tests/check_host.rs` runs the same shape end to end against a
 controlled fake OpenID Connect provider, with required audit delivery.
 
@@ -118,8 +132,10 @@ performed: whether it happened is the host's to record.
 ## Status
 
 Early, and not yet published to crates.io (version `0.0.0`). Identity,
-sessions, the OpenID Connect routes, Cedar policy checks and both audit
-modes are built and tested. Still open: storage for tokens, retrying and
+sessions, the OpenID Connect routes, bearer access tokens for a resource
+server, Cedar policy checks and both audit modes are built and tested.
+Still open: protected resource metadata and the `WWW-Authenticate`
+challenge for bearer mode, storage for tokens, retrying and
 buffering in the audit sink, and a management API, whose shape is not yet
 designed.
 
