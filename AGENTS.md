@@ -57,7 +57,7 @@ agreement, and it cannot be slipped in as a refactor.
 
 1. **A handler only ever sees a principal that the layer authenticated.**
    `PrincipalService` removes any `Principal` already on the request before
-   it resolves the session (ADR-0001, "The layer owns the `Principal`
+   it resolves the session or the bearer token (ADR-0001, "The layer owns the `Principal`
    extension"; `src/layer.rs`; test
    `unresolved_inner_session_drops_an_outer_principal` in
    `tests/principal_layer.rs`).
@@ -659,13 +659,16 @@ review. An agent should not decide that question alone.
 
 Each item cites the file that rules it out.
 
-- **Never attach a `Principal` from anything except a successful session
-  lookup by the layer**, and never let an earlier layer's value through
-  (ADR-0001). Never make the layer reject a request, or make it an audit
+- **Never attach a `Principal` from anything except the layer's own
+  successful authentication**: in cookie mode a live session found by its
+  cookie, in bearer mode an access token that passed every check of
+  ADR-0010. Never let an earlier layer's value through (ADR-0001). Never make the layer reject a request, or make it an audit
   point (ADR-0001).
 - **Never let host-supplied data stand in for verified identity.** The
-  principal comes only from the stored session, which the callback created
-  from a verified ID token (`src/layer.rs`, `src/oidc.rs`). Host facts such
+  principal comes only from what janiform verified itself: a stored
+  session, which the callback created from a verified ID token
+  (`src/layer.rs`, `src/oidc.rs`), or a bearer access token verified on the
+  request (ADR-0010; `src/bearer.rs`). Host facts such
   as tenant and ownership are inputs to a decision, not identity
   (`docs/design.md`, "What the host supplies and what janiform owns" and
   "Identity"; `src/principal.rs`). In a check, a fact can name a principal
