@@ -297,11 +297,20 @@ without it would need).
 
 **Who is signing in.** If the request carries a live janiform session
 cookie, its principal is used (**Decided (D18)**: it is the same person
-on the same origin). `prompt=login` and `max_age` are open, not ruled
-out: sending the browser upstream again is no fresh sign-in by itself,
-since the IdP may answer from its own session, so they protect only
-with a reauthentication the IdP enforces and janiform verifies (Janus;
-Ari's read to follow). Otherwise
+on the same origin).
+
+**Freshness, by host choice** (**Decided (D18a)**, from Ari's read). A
+host may require, for sensitive grants, a maximum age of the person's
+upstream authentication. Janiform then asks the IdP with OIDC `max_age`
+and **verifies the signed `auth_time`** in the returned ID token: missing
+or too old is refused, never passed through. `prompt=login` alone is not
+evidence of a fresh sign-in (the IdP may answer from its own session,
+Janus), so it is not offered on its own. The check runs **before** the
+remembered-consent shortcut (D13), and if reauthentication returns a
+different person, the pending consent is discarded, never carried over.
+ADR-0005's session record gains the upstream `auth_time`, since neither
+the callback's time nor the cookie's age stands for it. Built in
+increment 3. Otherwise
 janiform starts the upstream login itself, through the same `Oidc` code
 path as `/login`, with the pending authorization id recorded in the
 pending login (`Pending` in `src/oidc.rs` gains a field). The callback
@@ -1297,12 +1306,14 @@ in place of the assertion; and end to end: a token from `/token` opens
 key or token appears in any event. `use_assertion` is among the
 `GrantStore` contract tests, with concurrent uses of one `jti` of which
 exactly one is `Fresh`, through two handles sharing one store. The
-accepted assertion algorithms are settled here.
+accepted assertion algorithms and the assertion's maximum lifetime are
+settled here.
 
 **3. Authorization code.** `/authorize`, the pending table, the upstream
 continuation (D17) and the shared `Oidc`, the consent page and renderer
 trait, the consent `POST`, remembered consent for pre-registered clients
-(D13), codes in `GrantStore`, code redemption, RFC
+(D13), the host's optional freshness requirement with `auth_time` verified
+and recorded in the session (D18a), codes in `GrantStore`, code redemption, RFC
 9207 `iss`, the `Authorize` audit point; ADR-0005 amended. Tests prove
 invariants 11 to 19: a model test of authorization sequences (valid and
 invalid clients, redirects, challenges, resources, scopes; sessions live
@@ -1398,7 +1409,8 @@ reasoning.
 | D15 | Registration order | **Decided:** pre-registered (increment 2), CIMD straight after the authorization code (increment 4), DCR only if a named client needs it; clients as a value until DCR | ADR-0016 |
 | D16 | Loopback redirect ports | **Decided:** any port for a loopback IP literal (RFC 8252 section 7.3); `localhost` exact | ADR-0016 |
 | D17 | Upstream login continuation | **Decided:** an id in the pending login; callback redirects to the consent route; ADR-0005 amended by increment 3 | Request flows |
-| D18 | Reuse a live session at `/authorize` | **Decided:** yes, the session's person goes straight to consent. `prompt=login` and `max_age` are open, not ruled out: a second upstream trip is no fresh sign-in unless the IdP enforces reauthentication and janiform verifies its result (Janus) | Request flows |
+| D18 | Reuse a live session at `/authorize` | **Decided:** yes, the session's person goes straight to consent | Request flows |
+| D18a | Freshness for sensitive grants | **Decided:** an optional host maximum authentication age, by OIDC `max_age` with the signed `auth_time` verified (missing or old refused); no `prompt=login` alone; checked before remembered consent; the session records `auth_time`; increment 3 | Request flows |
 | D19 | Mounting and URLs | **Decided:** endpoints fixed under the issuer (an issuer with a path advised); metadata at the root; issuer origin equals the redirect URL's; janiform owns its paths, and a colliding app route is refused (how: D19a) | Components |
 | D19a | How janiform keeps its paths | **Decided:** `compose(app)`: janiform's routes first, the app as fallback; the whole issuer prefix is reserved; no startup probe | Components |
 | D20 | CORS for browser-based clients | **Decided:** token, revocation, key set and metadata answer CORS for any origin without credentials; never the consent routes; `WWW-Authenticate` exposed on janiform's challenges; `/mcp` CORS is the host's. ADR-0011's metadata gets the same CORS in a follow-up after #29 | Request flows, Cross-origin requests |
