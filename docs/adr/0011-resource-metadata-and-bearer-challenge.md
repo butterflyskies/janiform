@@ -1,0 +1,174 @@
+# ADR-0011: Protected resource metadata and the bearer challenge
+
+## Status
+Accepted. Adds to ADR-0010, whose checks stand, and to ADR-0009, whose
+single rejection now carries a challenge in bearer mode. ADR-0001 stands:
+the principal layer never rejects.
+
+## Context
+Under ADR-0010 a resource server accepts an MCP client's access token,
+but tells a client without one nothing: the refusal is a bare 401. A
+client that meets an MCP server for the first time knows only its URL. It
+must learn from the server which authorization server issues tokens for
+it, and which scope to ask for, before it can sign in.
+
+The MCP authorization specification makes this the server's duty. The
+server publishes OAuth 2.0 Protected Resource Metadata (RFC 9728): a JSON
+document naming the resource and its authorization servers. Revision
+2025-06-18 finds the document through the `resource_metadata` parameter
+of a `WWW-Authenticate: Bearer` challenge on the 401, so the header is
+required there. Revision 2026-07-28 accepts the header, or probes the
+well-known locations directly: the path-suffixed one RFC 9728 defines
+(`/.well-known/oauth-protected-resource` inserted between the host and
+the resource's path) and the root one (`/.well-known/oauth-protected-resource`
+alone). It also asks the server to name the required scope in the
+challenge, to answer a valid token that lacks a scope with 403 and
+`error="insufficient_scope"`, to account for scope hierarchies, and never
+to list `offline_access`, which asks for a refresh token rather than for
+access to the resource.
+
+Two parts of janiform constrain the answer. The principal layer never
+rejects (ADR-0001), so the challenge cannot come from it. And the
+`Principal` extractor and `require_principal()` give one answer from one
+function (ADR-0009), which must stay true when the answer grows a header.
+
+## Decision
+- **A resource server is configured as a `ProtectedResource`**: its
+  canonical URI, and optionally one scope (`with_scope`).
+  `Janiform::resource_server(&resource)` discovers the provider, as
+  `bearer_layer` did, and returns a `ResourceServer` with three parts: its
+  bearer-mode `PrincipalLayer` (`layer()`), a router serving its metadata
+  (`metadata()`), and its metadata URL (`metadata_url()`).
+  `bearer_layer(resource)` stays, as `resource_server` with no scope,
+  keeping only the layer.
+- **The resource URI must have a metadata URL.** It must be an `http` or
+  `https` URL with a host and no user information, query or fragment;
+  otherwise building fails with `OidcError::InvalidUrl { field:
+  "resource" }`. The metadata URL is the URI's scheme and authority, then
+  `/.well-known/oauth-protected-resource`, then its path, a path of `/`
+  counting as none (RFC 9728, section 3.1). It is built from the parsed
+  URL, so it is percent-encoded and can hold no `"` or `\`. The resource
+  URI itself is still used verbatim, against `aud` and in the document.
+- **The metadata document** is served with `GET` at both well-known
+  locations, as `application/json`, with 200:
+  `resource` (the configured URI, verbatim), `authorization_servers` (the
+  configured `issuer_url`, verbatim, alone), `bearer_methods_supported`
+  (`["header"]`, the one method janiform reads) and, when a scope is
+  required, `scopes_supported` (that scope alone). For a resource with no
+  path the two locations are one. The host merges the router at its root,
+  outside `require_principal()`, since a client fetches it before it has
+  a token.
+- **The challenge travels on the request.** In bearer mode the layer, when
+  it attaches no principal, attaches instead the challenge the refusal is
+  to answer with, in a type private to janiform. As with the `Principal`,
+  every principal layer first removes any challenge already there, so the
+  answer is always the innermost layer's: under a cookie layer it is the
+  bare 401, whatever a bearer layer further out decided.
+- **One rejection, now a type.** The extractor's rejection becomes
+  `PrincipalRejection`, built from the request's extensions by the same
+  function `require_principal()` uses. It is a bare 401 in cookie mode,
+  and in bearer mode the status and `WWW-Authenticate` value below, with
+  no body in either.
+- **The challenge.** `Bearer`, then the auth-params, each a quoted
+  string, each at most once (RFC 6750, section 3), in this order:
+  `resource_metadata` (the metadata URL), `scope` (when one is required),
+  `error`:
+  - no bearer token (no `Authorization` header, another scheme, two
+    `Authorization` headers, or a header that is not `Bearer` followed by
+    a `b64token`): 401, with no
+    `error`, as RFC 6750, section 3.1, asks for a request with no
+    credential;
+  - a bearer token refused by any check of ADR-0010: 401 with
+    `error="invalid_token"`;
+  - a token that passes every check of ADR-0010 but does not grant the
+    required scope: 403 with `error="insufficient_scope"`.
+
+  For example, with scope `mcp:tools` required:
+  `Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp", scope="mcp:tools", error="insufficient_scope"`.
+- **The scope check.** With a scope required, a token is accepted only
+  when its `scope` claim is a string whose space-separated entries
+  include the scope, compared as a string (RFC 9068, section 2.2.3; RFC
+  6749, section 3.3). A `scope` of another shape, such as a list, grants
+  nothing; it does not make the token malformed. With no scope required,
+  `scope` is not read, as under ADR-0010. The check runs after every
+  check of ADR-0010, so 403 always means the token is otherwise valid. It
+  is not part of the reject-only precheck before a key refetch (ADR-0008):
+  a token whose only fault is its scope may still be signed by a new key,
+  and is fetched for and answered 403. Its refusal is logged with the tag
+  `scope`.
+- **The scope is checked when the resource server is built.** It must be
+  one RFC 6749 scope token (visible ASCII, no space, `"` or `\`, not
+  empty), and not `offline_access`; otherwise building fails with
+  `OidcError::InvalidScope`. So it can be quoted as it is.
+- **One scope, so no hierarchy.** The specification requires a broader
+  scope to satisfy a narrower one. With a single required scope janiform
+  knows no relation between scopes, so the comparison is exact; a host
+  whose authorization server issues a broader scope requires that scope.
+  Several scopes, per-operation scopes and a hierarchy are not part of
+  this decision.
+
+## Alternatives considered
+- **Let the principal layer answer the 401 itself.** That is the
+  rejecting layer ADR-0001 turned down; it would also challenge the
+  routes outside the guarded subtree, the metadata among them.
+- **Challenge only from `require_principal()`, leaving the extractor's
+  bare 401.** The two would then drift, which ADR-0009 rules out: a
+  handler that takes `Principal` would refuse a client without telling it
+  where to sign in.
+- **Keep `StatusCode` as the extractor's rejection** and add the header
+  elsewhere. A `StatusCode` cannot carry a header. `PrincipalRejection`
+  keeps one answer for both, at the cost of a break for a host that named
+  the rejection type.
+- **The same challenge for a missing and a refused token**, with no
+  `error`. Simpler, and enough for discovery, but RFC 6750 asks for
+  `invalid_token` when a token was refused, and a client can tell an
+  expired token from a missing one only by it.
+- **A required scope that refuses with 401.** 401 tells the client its
+  token is no good; 403 with `insufficient_scope` tells it to ask for more
+  scope, which is the step-up flow the specification describes.
+- **Serve only the path-suffixed location**, which is RFC 9728's. Clients
+  of revision 2026-07-28 may probe the root one too. Serving both is
+  cheap; the cost is that the root location is one per host (below).
+- **Normalize the resource URI**, for example by removing a trailing
+  slash. `aud` is compared verbatim (ADR-0010), and RFC 9728 requires the
+  document's `resource` to be identical to the URI the client used. The
+  host writes the URI the way its clients name it.
+
+## Consequences
+- An MCP client with nothing but the server's URL can find the metadata,
+  from the 401's challenge or from either well-known location, and from
+  it the authorization server and the scope to ask for. The discovery
+  test in `tests/resource_metadata.rs` follows both routes with no
+  `Authorization` header.
+- **Break:** the `Principal` extractor's rejection is
+  `PrincipalRejection`, not `StatusCode`. A host that names
+  `Result<Principal, StatusCode>` reads `PrincipalRejection::status()`
+  instead. Its response is unchanged in cookie mode.
+- **Break:** a resource URI with a query or user information, or one that
+  is not an `http` or `https` URL with a host (a URN, for example), is
+  refused at build, by `bearer_layer` too, since no metadata URL can be
+  derived from it.
+- `bearer_layer` refusals name a metadata URL the host does not serve
+  unless it builds the resource server instead. A host that wants
+  discovery uses `resource_server`.
+- **One resource server's metadata per host router.** The root location
+  is fixed, so merging the metadata of two resource servers into one
+  router panics in axum, as any overlapping route does. A host that
+  serves several resources from one origin serves their metadata itself,
+  for example from `metadata_url()`, or mounts each resource server on its
+  own host.
+- The metadata is not served with CORS headers. A client running in a
+  browser on another origin cannot read it unless the host adds them.
+- A token that lacks the required scope yields no principal on any route
+  under the bearer layer, guarded or not: an unguarded route sees no
+  caller, as for a refused token.
+- `http` resource URIs are accepted, for local development; RFC 9728
+  names `https`. The host decides what it exposes.
+- Tests. `tests/bearer_challenge.rs` pins each challenge as an exact
+  string, beside an accepted token in the same test, through both the
+  guard and the extractor. `tests/bearer_challenge_model.rs` compares
+  random requests against a model that writes the expected status and
+  header out, with and without a required scope (ADR-0003); its module
+  doc lists the mutants it was seen to catch. Unit tests in
+  `src/resource.rs` pin the header grammar, the metadata URL and the
+  checks on the resource and the scope.

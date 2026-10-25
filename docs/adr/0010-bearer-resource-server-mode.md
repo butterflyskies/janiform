@@ -58,6 +58,8 @@ Two facts shaped the choices below.
   is this server's canonical URI, the value clients send as RFC 8707's
   `resource` parameter. It must be an absolute URI with no fragment, or
   `bearer_layer` fails with `OidcError::InvalidUrl { field: "resource" }`.
+  ADR-0011 narrows this to an `http` or `https` URL with a host and no
+  query or user information, so that its metadata URL can be derived.
   It is compared with `aud` as a string, not normalized: a trailing slash,
   a default port or a case difference names another resource, as RFC 8707
   treats them.
@@ -124,7 +126,8 @@ Two facts shaped the choices below.
   host facts, as with any other subject.
 - **Refusals are logged, not audited.** A refused token yields no
   principal, and the request goes on without one: the extractor or
-  `require_principal()` answers 401, exactly as for a missing session. The
+  `require_principal()` answers 401, exactly as for a missing session,
+  with the challenge ADR-0011 adds. The
   reason is logged at `debug` as a short tag (`malformed`, `algorithm`,
   `type`, `header`, `no_key`, `signature`, `issuer`, `audience`,
   `expired`, `not_yet_valid`, `subject`), never with the token or a value
@@ -191,10 +194,9 @@ Two facts shaped the choices below.
 - `Janiform::new` still takes a `SessionStore`, which a host that serves
   only bearer requests does not use; it can pass a `MemorySessionStore`.
 - A token from the configured issuer for this resource is accepted for any
-  scope; scopes are not checked yet. Protected resource metadata (RFC
-  9728), the `WWW-Authenticate` header on a 401 and the `insufficient_scope`
-  answer are not part of this decision; the 401 carries no header, as in
-  cookie mode.
+  scope. Protected resource metadata (RFC 9728), the `WWW-Authenticate`
+  header on a 401, a required scope and the `insufficient_scope` answer
+  are not part of this decision; ADR-0011 adds them.
 - An unknown `kid` with good unverified claims can make janiform fetch the
   key set once per interval, as at the callback (ADR-0008). In bearer mode
   any client can send such a token without signing in, so the interval is

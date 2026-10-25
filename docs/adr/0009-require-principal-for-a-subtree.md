@@ -27,7 +27,8 @@ able to forget a route.
 - **One rejection.** The layer and the extractor take their answer from the
   same function, so they cannot drift: a request the extractor would refuse
   is refused by the layer with the same response (401, no body, no
-  detail), and a request it would accept is passed on.
+  detail; in bearer mode, with the challenge of ADR-0011), and a request
+  it would accept is passed on.
 - **It goes inside `Janiform::layer()`.** It reads the principal that the
   principal layer attached, so it must run after it. Because the principal
   layer strips any `Principal` it did not authenticate (ADR-0001), a value
