@@ -1423,7 +1423,7 @@ reasoning.
 | D22 | How a host validates janiform's tokens | **Decided:** `resource_server` switches to the in-process issuer when one is configured; metadata names it; upstream IdP tokens are refused from then on (clients reauthorize); a second issuer per resource not planned | Host-facing surface |
 | D23 | `resource` at client credentials | **Decided:** required, exactly one configured resource, as at the code grant; none, several or unknown is `invalid_target`; no default audience | ADR-0013 |
 | D24 | Store read per bearer request | **Decided:** none; the revocation list is read by each instance's poll or notice, not per request (D12). (Issuance reads the key store once per token, at `/token`, not per bearer request) | Request flows |
-| D25 | OpenID Connect discovery document | Not published; janiform is not an OpenID Provider; RFC 8414 metadata only | (this row) |
+| D25 | OpenID Connect discovery document | **Decided:** not published; janiform is not an OpenID Provider; RFC 8414 metadata only (the MCP specification, 2026-07-28, requires servers to offer at least one and clients to support both: Lain, Ari) | (this row) |
 | D26 | Public mint function | None | Host-facing surface |
 | D27 | New audit points and fields | `Authorize`, `Token`, `Revoke`; `client_id`, `grant_type`, `scope`, `resource` | Audit |
 | D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring: hard deadline 5 min; an external key set refreshed at 5 min with a 15-min hard deadline, host-configurable, never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
@@ -1437,7 +1437,7 @@ clients.
 
 ## What this page does not cover
 
-- SAML upstream login (later; ADR-0017 leaves room for it).
+- SAML upstream login (not planned; ADR-0017 leaves room for it).
 - DPoP, pushed authorization requests, token exchange, introspection.
   (mTLS and certificate-bound tokens are increment 7, D21.)
 - Shared client secrets (`client_secret_basic`, `client_secret_post`):
