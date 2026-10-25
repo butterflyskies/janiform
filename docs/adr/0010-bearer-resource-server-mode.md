@@ -201,12 +201,39 @@ Two facts shaped the choices below.
   what bounds the fetches.
 - Every request verifies a signature. There is no cache of verified
   tokens, so a token is refused the instant it expires.
-- Tests: `tests/bearer.rs` pairs each refusal with an accepted token in
-  the same test, and its module doc lists the mutants checked against it;
-  `tests/bearer_model.rs` compares random tokens with a model;
-  `tests/bearer_keys.rs` covers key selection with RSA (RS256, PS256),
-  P-256 (ES256) and Ed25519 keys, tokens with no `kid`, and a `kid` held
-  twice;
-  `tests/bearer_trace.rs` checks that no log line carries a token or a key
-  id. The tests mint their own tokens with the controlled provider in
+- Tests. Each refusal in `tests/bearer.rs` runs beside an accepted token
+  in the same test; `tests/bearer_keys.rs` pins key selection with RSA
+  (RS256, PS256), P-256 (ES256) and Ed25519 keys; `tests/bearer_trace.rs`
+  checks that no log line carries a token or a key id. Under ADR-0003,
+  these properties are tested against models that decide from what a
+  case was generated from, never through the code under test:
+  - **The header** (`header_property` in `src/bearer.rs`): a request's
+    headers yield a token exactly when there is one `Authorization`
+    header, made of `Bearer` in any case, one or more spaces and a
+    `b64token`, with nothing before or after.
+  - **The token** (`tests/bearer_model.rs`): a request carries a
+    principal exactly when its one bearer token passes every check above.
+    Generated tokens vary the issuer (near misses such as surrounding
+    whitespace, a trailing slash, a prefix or a case change), the
+    audience (a string or a list, empty, with or without the resource,
+    with near misses such as a strict prefix of the resource or the
+    resource as a prefix), `exp` and `nbf` to the nanosecond around the
+    clock, `typ`, `crit` and `cty` with any value, the signature, the
+    subject and the JSON shape (objects, lists, a scalar, a member given
+    twice).
+  - **The request** (same test): the token is read only from the
+    `Authorization: Bearer` header; a refused token never falls back to a
+    live session cookie; a principal attached further out never survives;
+    and no request reaches the host with an `Authorization` header,
+    whether its token was accepted or not.
+  - **Key selection and refetching** (`tests/bearer_keys_model.rs`):
+    with random key sets (Ed25519, RSA and P-256 keys, with and without
+    key ids, ids held twice), changing publications and clock moves, a
+    token is accepted exactly when one cached key fits it and that key
+    signed it, and the number of key set fetches is the model's: only for
+    a `kid` the cache does not hold, for claims that could pass, once per
+    interval.
+
+  Each property's test lists the mutants it was seen to catch. The tests
+  mint their own tokens with the controlled provider in
   `tests/common/fake_idp.rs`, and need no running server.
