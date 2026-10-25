@@ -48,7 +48,7 @@ it are still live.
   - **Next**: published, not yet signing. At most one.
   - **Current**: published and signing. Exactly one.
   - **Retired**: published, no longer signing, until `retired_at` plus
-    the access token lifetime, then removed.
+    the access token lifetime plus the signing budget, then removed.
 - **The published key set** holds the public half of every Next, Current
   and Retired key, each with `kty` `OKP`, `crv` `Ed25519`, `x`, `use`
   `sig`, `alg` `EdDSA` and `kid` (RFC 8037). It never holds a private
@@ -96,7 +96,7 @@ it are still live.
   Lain). The signer fixes `iat` and `exp` from the clock at `load()`. If
   more than a fixed budget (30 s) has passed by the time it signs, it
   discards that attempt and retries from a fresh `load()`, so it never
-  signs with a key read before a rotation it did not see. A Retired key
+  signs from an over-budget snapshot. A Retired key
   therefore stays published for the access token lifetime plus the
   budget after its retirement, which covers every token it signed.
 - **The publish lead does not guarantee preloading** (Janus). A
