@@ -408,7 +408,9 @@ tests/common/     shared harness: mod.rs (host App, Browser, counting Store),
                   policy.rs (a host Cedar schema, policies and callers for check tests)
 tests/*.rs        integration tests, one file per concern (names say which)
 docs/design.md    design direction: concerns, host/janiform split, audit boundary, policy
-docs/adr/         ADR-0001 to ADR-0011
+docs/authorization-server.md  planned design for #25 (janiform issues access tokens);
+                  not built
+docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0017 (proposed, #25)
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI
