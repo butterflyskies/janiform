@@ -504,8 +504,7 @@ a default and each refused at zero (**Decided (D6)**):
 | key publish lead | 1 hour |
 
 The defaults are **Decided (D6)**. The Retired window of a key is the
-access token lifetime plus the 30 s signing budget (ADR-0014), and cannot
-be set below it.
+access token lifetime (ADR-0014), and cannot be set below it.
 
 **How the validator sees them.** With an authorization server configured,
 `resource_server` (D22) builds the validator of `src/bearer.rs` with:
@@ -558,7 +557,7 @@ ADR-0014 records this.
   no private-key operation with those crates.
 - **States**: Next (published, not signing; at most one), Current
   (published, signing; exactly one), Retired (published until
-  `retired_at` + access token lifetime + signing budget). The ring has a generation number.
+  `retired_at` + access token lifetime). The ring has a generation number.
 - **The published key set** (`GET {issuer}/jwks`) holds the public half
   of every Next, Current and Retired key: `kty` `OKP`, `crv` `Ed25519`,
   `x`, `use` `sig`, `alg` `EdDSA`, `kid`. Never `d`. During a rotation it
