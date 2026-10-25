@@ -202,11 +202,12 @@ let app = jf.compose(app).await?; // new (D19a): janiform's routes and metadata 
   cutover. Cookie sessions are janiform's own and are not affected.
   Accepting a second issuer on one resource (during a migration) is not
   planned; it is its own decision if a migration needs it (Lain).
-- **No public mint function** (**Decision for review (D26)**). Nothing
+- **No public mint function** (**Decided (D26)**). Nothing
   lets the host create a token outside the grants. Increment 1 tests
   issuance from inside the crate (AGENTS.md section 5.2, unit tests that
-  need crate internals). Recommendation: keep it so; a mint function
-  would be a path around consent and audit.
+  need crate internals). A mint function would be a path around consent
+  and audit; internal jobs use a service account by `private_key_jwt`
+  (D21).
 
 ## Request flows
 
@@ -1424,7 +1425,7 @@ reasoning.
 | D23 | `resource` at client credentials | **Decided:** required, exactly one configured resource, as at the code grant; none, several or unknown is `invalid_target`; no default audience | ADR-0013 |
 | D24 | Store read per bearer request | **Decided:** none; the revocation list is read by each instance's poll or notice, not per request (D12). (Issuance reads the key store once per token, at `/token`, not per bearer request) | Request flows |
 | D25 | OpenID Connect discovery document | **Decided:** not published; janiform is not an OpenID Provider; RFC 8414 metadata only (the MCP specification, 2026-07-28, requires servers to offer at least one and clients to support both: Lain, Ari) | (this row) |
-| D26 | Public mint function | None | Host-facing surface |
+| D26 | Public mint function | **Decided:** none; every token comes through `/token`; internal jobs use a service account (D21) | Host-facing surface |
 | D27 | New audit points and fields | `Authorize`, `Token`, `Revoke`; `client_id`, `grant_type`, `scope`, `resource` | Audit |
 | D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring: hard deadline 5 min; an external key set refreshed at 5 min with a 15-min hard deadline, host-configurable, never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
 | D29 | A resource URI whose path ends in `/` | **Decided:** kept exactly, not refused; its metadata is at `/.well-known/oauth-protected-resource` followed by the path, slash included (RFC 9728 section 3.1 removes only a slash straight after the host). Lifts the refusal of `058e453`; tracked on #24 | ADR-0011 |
