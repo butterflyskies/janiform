@@ -249,9 +249,12 @@ leg needs sticky routing, as login does (janiform#31 lists what running
 without it would need).
 
 **Who is signing in.** If the request carries a live janiform session
-cookie, its principal is used (**Decision for review (D18)**;
-recommendation: yes, it is the same person on the same origin;
-`prompt=login` and `max_age` are not supported at first). Otherwise
+cookie, its principal is used (**Decided (D18)**: it is the same person
+on the same origin). `prompt=login` and `max_age` are open, not ruled
+out: sending the browser upstream again is no fresh sign-in by itself,
+since the IdP may answer from its own session, so they protect only
+with a reauthentication the IdP enforces and janiform verifies (Janus;
+Ari's read to follow). Otherwise
 janiform starts the upstream login itself, through the same `Oidc` code
 path as `/login`, with the pending authorization id recorded in the
 pending login (`Pending` in `src/oidc.rs` gains a field). The callback
@@ -1298,7 +1301,7 @@ reasoning.
 | D15 | Registration order | **Decided:** pre-registered (increment 2), CIMD straight after the authorization code (increment 4), DCR only if a named client needs it; clients as a value until DCR | ADR-0016 |
 | D16 | Loopback redirect ports | **Decided:** any port for a loopback IP literal (RFC 8252 section 7.3); `localhost` exact | ADR-0016 |
 | D17 | Upstream login continuation | **Decided:** an id in the pending login; callback redirects to the consent route; ADR-0005 amended by increment 3 | Request flows |
-| D18 | Reuse a live session at `/authorize` | Yes; no `prompt=login` or `max_age` at first | Request flows |
+| D18 | Reuse a live session at `/authorize` | **Decided:** yes, the session's person goes straight to consent. `prompt=login` and `max_age` are open, not ruled out: a second upstream trip is no fresh sign-in unless the IdP enforces reauthentication and janiform verifies its result (Janus) | Request flows |
 | D19 | Mounting and URLs | Endpoints fixed under the issuer; metadata at the root; issuer origin equals the redirect URL's | Components |
 | D20 | CORS for browser-based clients | **Decided:** token, revocation, key set and metadata answer CORS for any origin without credentials; never the consent routes; `WWW-Authenticate` exposed on janiform's challenges; `/mcp` CORS is the host's. ADR-0011's metadata gets the same CORS in a follow-up after #29 | Request flows, Cross-origin requests |
 | D21 | Client secrets | Host gives SHA-256 digests of 256-bit random secrets; Basic or post; no `private_key_jwt` yet | ADR-0016 |
@@ -1309,6 +1312,7 @@ reasoning.
 | D26 | Public mint function | None | Host-facing surface |
 | D27 | New audit points and fields | `Authorize`, `Token`, `Revoke`; `client_id`, `grant_type`, `scope`, `resource` | Audit |
 | D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring 5 min; an external key set refreshed at 5 min with a 15-min hard deadline, host-configurable, never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
+| D29 | A resource URI whose path ends in `/` | **Decided:** kept exactly, not refused; its metadata is at `/.well-known/oauth-protected-resource` followed by the path, slash included (RFC 9728 section 3.1 removes only a slash straight after the host). Lifts the refusal of `058e453`; tracked on #24 | ADR-0011 |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires
