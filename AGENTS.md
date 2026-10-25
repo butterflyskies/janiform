@@ -32,7 +32,7 @@ The design page splits the work into four concerns (`docs/design.md`,
 
 | Concern | In janiform | State on `main` |
 |---|---|---|
-| Authentication | OIDC code flow with PKCE S256, `Principal` | merged (ADR-0002, ADR-0005) |
+| Authentication | OIDC code flow with PKCE S256, `Principal`; bearer access tokens for a resource server | merged (ADR-0002, ADR-0005, ADR-0010) |
 | Sessions | `SessionStore`, `PrincipalLayer`, expiry against a host clock | merged (ADR-0001, ADR-0004) |
 | Authorization | `Janiform::check(principal, action, resource, facts)`, Cedar policies | merged (ADR-0007) |
 | Audit | `tracing` events, plus `AuditSink` under `AuditMode::Required` | merged (ADR-0006; at check, ADR-0007) |
@@ -57,7 +57,7 @@ agreement, and it cannot be slipped in as a refactor.
 
 1. **A handler only ever sees a principal that the layer authenticated.**
    `PrincipalService` removes any `Principal` already on the request before
-   it resolves the session (ADR-0001, "The layer owns the `Principal`
+   it resolves the session or the bearer token (ADR-0001, "The layer owns the `Principal`
    extension"; `src/layer.rs`; test
    `unresolved_inner_session_drops_an_outer_principal` in
    `tests/principal_layer.rs`).
@@ -74,9 +74,13 @@ agreement, and it cannot be slipped in as a refactor.
    (ADR-0009; `attached` in `src/layer.rs`; `tests/require_principal.rs`).
 3. **How a principal is encoded.** `Principal { subject, issuer, session }`
    (`src/principal.rs`):
-   - `subject` is the ID token's `sub`, verbatim.
+   - `subject` is the ID token's `sub`, verbatim, or in bearer mode the
+     access token's `sub` (ADR-0010).
    - `issuer` is the configured `ProviderConfig::issuer_url`, verbatim, not
-     a value read from the token (`src/oidc.rs`, `discover` and `callback`).
+     a value read from the token (`src/oidc.rs`, `discover` and `callback`;
+     `src/bearer.rs`).
+   - `session` is `Some` for a principal from a session and `None` for one
+     from a bearer access token, which has no session (ADR-0010).
    - A subject means something only together with its issuer: the field doc
      reads "Who the caller is, according to `issuer`."
    - `Principal` carries "no protocol claim types and no tenant: tenant
@@ -105,8 +109,8 @@ agreement, and it cannot be slipped in as a refactor.
    that instant (`SessionRecord::is_live_at` in `src/session.rs`; ADR-0004).
    The `<=` mutant must fail the tests.
 7. **The host clock is the only source of time** for session expiry, the
-   login lifetime, ID-token time checks, audit timestamps and the signing
-   key refetch interval (ADR-0008). Production
+   login lifetime, ID-token and access-token time checks, audit timestamps
+   and the signing key refetch interval (ADR-0008, ADR-0010). Production
    code never calls `SystemTime::now()` directly outside `SystemClock`
    (ADR-0004, Decision and Consequences; `src/oidc.rs` passes `clock.now()`
    to `set_time_fn`). Anything time-dependent added later reads the same
@@ -130,7 +134,9 @@ agreement, and it cannot be slipped in as a refactor.
     position of each check is tested (ADR-0005, Consequences).
 11. **Only asymmetric ID-token signatures are accepted**, whatever discovery
     advertises (`ASYMMETRIC_ALGS` in `src/oidc.rs`; ADR-0005 step 6; test
-    `a_symmetric_token_is_refused_even_when_advertised`).
+    `a_symmetric_token_is_refused_even_when_advertised`). Bearer access
+    tokens use the same list, whatever the key set holds (ADR-0010; test
+    `an_hmac_token_is_refused_even_with_a_published_symmetric_key`).
 12. **Every callback refusal answers 400 (baseline status, see the note after 16) with no detail** and emits an audit
     event with a stable reason tag (ADR-0005). The tags in use are
     `missing_state`, `state_mismatch`, `unknown_state`, `login_expired`,
@@ -310,16 +316,45 @@ here weakens what a refusal, a forged logout or a full table may change.
     outcome and key counts, never a key id. It is not an audit point
     (`src/jwks.rs`; `tests/oidc_jwks_refresh.rs`).
 
+### 2.7 Bearer access tokens (ADR-0010)
+
+34. **A bearer request yields a principal exactly when its token passes
+    every check, in order.** `Janiform::bearer_layer(resource)` reads only
+    the one `Authorization: Bearer` header (scheme in any case, one or
+    more spaces, a `b64token`; two `Authorization` headers yield nothing), never the query string, a
+    cookie or the session cookie. The token's header must name an
+    algorithm in `ASYMMETRIC_ALGS` and `typ` `at+jwt` or
+    `application/at+jwt` (any case), and carry no `crit` or `cty`, with any
+    value; exactly
+    one published key must fit it and verify its signature, refetched on an
+    unknown `kid` under ADR-0008's rules; then `iss` equals the configured
+    issuer, `aud` contains `resource` verbatim, the host clock is before
+    `exp` and not before `nbf`, and `sub` is non-empty. The header and the
+    claims set must be JSON objects, and a member given twice in either is
+    malformed. The `typ` check is what refuses an ID token with the same
+    claims; it is not optional (`src/bearer.rs`; `tests/bearer.rs`,
+    `tests/bearer_model.rs`, `tests/bearer_keys.rs`).
+35. **The token never reaches the host.** In bearer mode the layer removes
+    the `Authorization` header before the inner service runs, valid or
+    not. A refusal is logged at `debug` as a reason tag, never with the
+    token or anything read from it, and the bearer layer, like the cookie
+    layer, never rejects and is not an audit point (`src/layer.rs`;
+    `tests/bearer.rs`, `tests/bearer_trace.rs`).
+
 ## 3. Repo map
 
 ```
-src/lib.rs        Janiform handle: new(), with_clock(), layer(), routes(); BoxFut; re-exports
+src/lib.rs        Janiform handle: new(), with_clock(), layer(), bearer_layer(), routes();
+                  BoxFut; re-exports
                   (with_policies() and check() are on the handle, in check.rs)
 src/principal.rs  Principal, SubjectId, IssuerId, SessionId (redacted Debug)
 src/session.rs    SessionStore trait, SessionRecord (is_live_at, principal), StoreError,
                   MemorySessionStore (in-process; tests and examples)
-src/layer.rs      PrincipalLayer/PrincipalService, SESSION_COOKIE, Principal extractor (401),
-                  require_principal(): RequirePrincipalLayer/RequirePrincipalService (ADR-0009)
+src/layer.rs      PrincipalLayer/PrincipalService (session or bearer source), SESSION_COOKIE,
+                  Principal extractor (401), require_principal():
+                  RequirePrincipalLayer/RequirePrincipalService (ADR-0009)
+src/bearer.rs     Bearer: the Authorization header, access-token checks in order, refusal
+                  tags (ADR-0010); Janiform::bearer_layer() is in lib.rs
 src/cookie.rs     single_cookie(): exactly one cookie by name, or none
 src/clock.rs      Clock trait, SystemClock (default), ManualClock (set/advance)
 src/config.rs     Config, ProviderConfig (with_secret, with_timeouts,
@@ -327,8 +362,8 @@ src/config.rs     Config, ProviderConfig (with_secret, with_timeouts,
                   default timeouts and refetch interval
 src/audit.rs      AuditMode, AuditPoint, AuditOutcome, AuditRecord, AuditSink,
                   OnAuditFailure, OnFail, AuditError
-src/jwks.rs       Keys: the cached signing key set (ArcSwap), ID token verification,
-                  refetch on an unknown header kid (ADR-0008)
+src/jwks.rs       KeySet: the cached signing key set (ArcSwap) and its refetch on an
+                  unknown header kid (ADR-0008); Keys: ID token verification over it
 src/oidc.rs       discovery, /login, /callback, /logout, pending-login table, Reserved
                   guard, audit write and trace, OidcError, LOGIN_COOKIE, LOGIN_TTL,
                   MAX_PENDING_LOGINS; unit tests that need crate internals
@@ -341,11 +376,14 @@ src/policy.rs     Policies (parse: strict validation, reserved Janiform namespac
                   (ArcSwap; replace, with_probes), Probe, ReplaceError, the probe gate
 tests/common/     shared harness: mod.rs (host App, Browser, counting Store),
                   dex.rs (pinned Dex process), fake_idp.rs (controlled provider for
-                  negatives and key rotation), audit.rs (recording Sink, Gate, Decide), trace.rs,
+                  negatives and key rotation; mints access tokens), bearer.rs (a
+                  resource server in bearer mode), keys.rs (RSA and P-256 keys
+                  made in the test), audit.rs (recording Sink, Gate,
+                  Decide), trace.rs,
                   policy.rs (a host Cedar schema, policies and callers for check tests)
 tests/*.rs        integration tests, one file per concern (names say which)
 docs/design.md    design direction: concerns, host/janiform split, audit boundary, policy
-docs/adr/         ADR-0001 to ADR-0009
+docs/adr/         ADR-0001 to ADR-0010
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI
@@ -474,6 +512,10 @@ cargo deny check                                      # advisories, bans, licens
   (`control_a_correct_token_signs_in`; ADR-0005, Consequences;
   `docs/design.md`, "Acceptance cases": "a successful Dex login does not
   prove rejection").
+- **Bearer tests mint their own tokens** with `FakeIdp::mint`, which signs
+  whatever header and claims a test gives, so they need no running server
+  beyond the in-process provider. Each refusal in `tests/bearer.rs` runs
+  beside an accepted token in the same test (ADR-0010).
 - **Time.** Use `ManualClock`. Never sleep. Where nothing needs the real
   time, pin a fixed `t0()` far from it, "so a test that accidentally reads
   `SystemTime::now()` cannot pass by luck" (`tests/principal_layer.rs`).
@@ -600,6 +642,10 @@ review. An agent should not decide that question alone.
 - Signing key refresh: the header-kid trigger, the unverified-claims
   precheck, the interval and its stamp before the fetch, the lock, and
   replacing the set (`src/jwks.rs`; ADR-0008).
+- Bearer validation: the header read, the algorithm list and `typ`
+  check, key selection, the order of the claim checks, the removal of the
+  `Authorization` header, and what is logged (`src/bearer.rs`, `src/layer.rs`;
+  ADR-0010).
 - Anything that produces or holds a secret: session ids, PKCE verifiers,
   nonces, the client secret.
 - `deny.toml` advisory ignores, and CI action pins.
@@ -616,13 +662,16 @@ review. An agent should not decide that question alone.
 
 Each item cites the file that rules it out.
 
-- **Never attach a `Principal` from anything except a successful session
-  lookup by the layer**, and never let an earlier layer's value through
-  (ADR-0001). Never make the layer reject a request, or make it an audit
+- **Never attach a `Principal` from anything except the layer's own
+  successful authentication**: in cookie mode a live session found by its
+  cookie, in bearer mode an access token that passed every check of
+  ADR-0010. Never let an earlier layer's value through (ADR-0001). Never make the layer reject a request, or make it an audit
   point (ADR-0001).
 - **Never let host-supplied data stand in for verified identity.** The
-  principal comes only from the stored session, which the callback created
-  from a verified ID token (`src/layer.rs`, `src/oidc.rs`). Host facts such
+  principal comes only from what janiform verified itself: a stored
+  session, which the callback created from a verified ID token
+  (`src/layer.rs`, `src/oidc.rs`), or a bearer access token verified on the
+  request (ADR-0010; `src/bearer.rs`). Host facts such
   as tenant and ownership are inputs to a decision, not identity
   (`docs/design.md`, "What the host supplies and what janiform owns" and
   "Identity"; `src/principal.rs`). In a check, a fact can name a principal
@@ -673,6 +722,9 @@ Each item cites the file that rules it out.
 - **Never weaken an invariant test to make a change pass.** If a test in §2
   fails, the change is wrong or the invariant needs an ADR change first
   (ADR-0003).
+- **Never accept a bearer token without `typ` `at+jwt`**, from the query
+  string or a cookie, or with an algorithm outside `ASYMMETRIC_ALGS`; never
+  pass the token on to the host or log it (ADR-0010).
 - **Never let the key refresh loosen verification or its bounds.** Never
   refetch on the error variant instead of an unknown header `kid`, let the
   precheck's claims stand in for verified ones, merge fetched keys into

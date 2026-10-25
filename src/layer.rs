@@ -10,6 +10,7 @@ use http::request::Parts;
 use http::{Extensions, HeaderMap, Request, StatusCode};
 use tower::{Layer, Service};
 
+use crate::bearer::Bearer;
 use crate::clock::Clock;
 use crate::cookie::single_cookie;
 use crate::principal::{Principal, SessionId};
@@ -24,18 +25,45 @@ use crate::BoxFut;
 pub const SESSION_COOKIE: &str = "__Host-janiform_session";
 
 /// A tower layer that attaches a [`Principal`] to the request extensions
-/// when the session cookie maps to a stored, unexpired session, and
-/// attaches nothing otherwise. It never rejects a request; handlers that
-/// need a caller take [`Principal`] as an extractor, which answers 401.
+/// when the request authenticates, and attaches nothing otherwise. It never
+/// rejects a request; handlers that need a caller take [`Principal`] as an
+/// extractor, which answers 401.
+///
+/// It runs in one of two modes, chosen by how it is made:
+///
+/// - [`Janiform::layer`](crate::Janiform::layer): the session cookie must
+///   map to a stored, unexpired session.
+/// - [`Janiform::bearer_layer`](crate::Janiform::bearer_layer): the
+///   `Authorization: Bearer` header must carry a valid access token for
+///   this resource (ADR-0010). The session cookie is not read.
 #[derive(Clone)]
 pub struct PrincipalLayer {
-    sessions: Arc<dyn SessionStore>,
+    source: Source,
     clock: Arc<dyn Clock>,
+}
+
+/// Where a layer's principals come from.
+#[derive(Clone)]
+enum Source {
+    /// The session cookie, looked up in the host's store.
+    Sessions(Arc<dyn SessionStore>),
+    /// The bearer access token, verified against the issuer's keys.
+    Bearer(Arc<Bearer>),
 }
 
 impl PrincipalLayer {
     pub(crate) fn new(sessions: Arc<dyn SessionStore>, clock: Arc<dyn Clock>) -> Self {
-        Self { sessions, clock }
+        Self {
+            source: Source::Sessions(sessions),
+            clock,
+        }
+    }
+
+    pub(crate) fn bearer(bearer: Bearer, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            source: Source::Bearer(Arc::new(bearer)),
+            clock,
+        }
     }
 }
 
@@ -45,7 +73,7 @@ impl<S> Layer<S> for PrincipalLayer {
     fn layer(&self, inner: S) -> Self::Service {
         PrincipalService {
             inner,
-            sessions: self.sessions.clone(),
+            source: self.source.clone(),
             clock: self.clock.clone(),
         }
     }
@@ -55,7 +83,7 @@ impl<S> Layer<S> for PrincipalLayer {
 #[derive(Clone)]
 pub struct PrincipalService<S> {
     inner: S,
-    sessions: Arc<dyn SessionStore>,
+    source: Source,
     clock: Arc<dyn Clock>,
 }
 
@@ -77,13 +105,23 @@ where
         // The clone is not ready; keep the ready service for this call.
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
-        let sessions = self.sessions.clone();
+        let source = self.source.clone();
         let clock = self.clock.clone();
         Box::pin(async move {
             // This layer owns the Principal extension: a principal attached by an
             // earlier layer was not authenticated by this lookup, so it never survives.
             req.extensions_mut().remove::<Principal>();
-            if let Some(principal) = resolve(&*sessions, &*clock, req.headers()).await {
+            let principal = match &source {
+                Source::Sessions(sessions) => resolve(&**sessions, &*clock, req.headers()).await,
+                Source::Bearer(bearer) => {
+                    let principal = bearer.principal(req.headers(), &clock).await;
+                    // The token is janiform's to read and no one's to pass
+                    // on: the inner service gets the Principal instead.
+                    req.headers_mut().remove(http::header::AUTHORIZATION);
+                    principal
+                }
+            };
+            if let Some(principal) = principal {
                 req.extensions_mut().insert(principal);
             }
             inner.call(req).await

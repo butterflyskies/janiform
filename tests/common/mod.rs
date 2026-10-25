@@ -2,8 +2,10 @@
 #![allow(dead_code)] // each test binary uses a different part of this
 
 pub mod audit;
+pub mod bearer;
 pub mod dex;
 pub mod fake_idp;
+pub mod keys;
 pub mod policy;
 pub mod trace;
 

@@ -1,0 +1,252 @@
+//! A resource server in bearer mode (ADR-0010), wired to the controlled
+//! provider in `fake_idp.rs`, and the access tokens the bearer tests send.
+//!
+//! The tests mint their own tokens, so nothing here needs the real time:
+//! the clock is pinned at [`t0`], far from it, and token times are set
+//! relative to it.
+
+#![allow(dead_code)] // each test binary uses a different part of this
+
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::routing::get;
+use axum::Router;
+use http::{header, Request, Response, StatusCode};
+use janiform::{
+    require_principal, AuditMode, Config, IssuerId, Janiform, ManualClock, MemorySessionStore,
+    Principal, ProviderConfig, SubjectId,
+};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use super::fake_idp::{By, FakeIdp, CLIENT_ID, REDIRECT_URL};
+
+/// This resource's canonical URI, the audience its tokens must name.
+pub const RESOURCE: &str = "https://mcp.test/mcp";
+/// A human user's subject.
+pub const USER: &str = "user-7f3a";
+/// The client id of a client acting for no user (client credentials).
+pub const SERVICE: &str = "service-client-9c1e";
+/// How long a minted token lives.
+pub const LIFETIME: u64 = 600;
+
+/// The pinned start time, far from the real time, so a test that
+/// accidentally reads `SystemTime::now()` cannot pass by luck.
+pub fn t0() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(T0)
+}
+
+/// [`t0`] in seconds since the epoch.
+pub const T0: u64 = 2_000_000_000;
+
+/// A resource server: a handler that records the principal it sees, a
+/// nested service, guarded by `require_principal()`, that records whether
+/// an `Authorization` header reached it, and an unguarded route, `/open`,
+/// that records the same for every request, refused tokens included.
+/// `/observe`, also unguarded, records both the principal a request
+/// arrived with, if any, and whether it carried `Authorization`.
+pub struct Rs {
+    pub idp: FakeIdp,
+    pub router: Router,
+    pub clock: Arc<ManualClock>,
+    pub sessions: Arc<MemorySessionStore>,
+    /// The principals `/whoami` saw, in call order.
+    pub seen: Arc<Mutex<Vec<Principal>>>,
+    /// For each request `/mcp` served, whether it carried `Authorization`.
+    pub mcp_saw_authorization: Arc<Mutex<Vec<bool>>>,
+    /// For each request `/open` served, whether it carried `Authorization`.
+    pub open_saw_authorization: Arc<Mutex<Vec<bool>>>,
+    /// For each request `/observe` served: its principal, and whether it
+    /// carried `Authorization`.
+    pub observed: Arc<Mutex<Vec<Observed>>>,
+}
+
+/// What `/observe` saw of one request.
+pub type Observed = (Option<Principal>, bool);
+
+/// A service that records, for each request, whether it carried an
+/// `Authorization` header, and answers 200.
+pub fn recorder(
+    saw: Arc<Mutex<Vec<bool>>>,
+) -> impl tower::Service<
+    Request<Body>,
+    Response = Response<Body>,
+    Error = Infallible,
+    Future = impl Send + 'static,
+> + Clone
+       + Send
+       + 'static {
+    tower::service_fn(move |req: Request<Body>| {
+        let saw = saw.clone();
+        async move {
+            saw.lock()
+                .unwrap()
+                .push(req.headers().contains_key(header::AUTHORIZATION));
+            Ok::<_, Infallible>(Response::new(Body::empty()))
+        }
+    })
+}
+
+async fn whoami(State(seen): State<Arc<Mutex<Vec<Principal>>>>, who: Principal) -> StatusCode {
+    seen.lock().unwrap().push(who);
+    StatusCode::OK
+}
+
+pub async fn rs() -> Rs {
+    rs_with(|p| p).await
+}
+
+pub async fn rs_with(provider: impl FnOnce(ProviderConfig) -> ProviderConfig) -> Rs {
+    let idp = FakeIdp::start().await;
+    rs_for(idp, provider).await
+}
+
+/// The resource server for an already started provider.
+pub async fn rs_for(idp: FakeIdp, provider: impl FnOnce(ProviderConfig) -> ProviderConfig) -> Rs {
+    let sessions = Arc::new(MemorySessionStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let jf = Janiform::new(
+        Config {
+            provider: provider(ProviderConfig::new(&idp.issuer, CLIENT_ID, REDIRECT_URL)),
+            session_ttl: Duration::from_secs(3600),
+        },
+        sessions.clone(),
+        AuditMode::DiagnosticOnly,
+    )
+    .unwrap()
+    .with_clock(clock.clone());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mcp_saw_authorization = Arc::new(Mutex::new(Vec::new()));
+    let open_saw_authorization = Arc::new(Mutex::new(Vec::new()));
+    let observed: Arc<Mutex<Vec<Observed>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = observed.clone();
+    let observe = tower::service_fn(move |req: Request<Body>| {
+        let log = log.clone();
+        async move {
+            log.lock().unwrap().push((
+                req.extensions().get::<Principal>().cloned(),
+                req.headers().contains_key(header::AUTHORIZATION),
+            ));
+            Ok::<_, Infallible>(Response::new(Body::empty()))
+        }
+    });
+    let guarded = Router::new()
+        .nest_service("/mcp", recorder(mcp_saw_authorization.clone()))
+        .route_layer(require_principal());
+    let router = Router::new()
+        .route_service("/open", recorder(open_saw_authorization.clone()))
+        .route_service("/observe", observe)
+        .route("/whoami", get(whoami))
+        .with_state(seen.clone())
+        .merge(guarded)
+        .layer(jf.bearer_layer(RESOURCE).await.expect("bearer layer"));
+    Rs {
+        idp,
+        router,
+        clock,
+        sessions,
+        seen,
+        mcp_saw_authorization,
+        open_saw_authorization,
+        observed,
+    }
+}
+
+/// The principal a handler should see for `subject` from the provider,
+/// written out rather than taken from the code under test.
+pub fn expected(issuer: &str, subject: &str) -> Principal {
+    Principal {
+        subject: SubjectId::new(subject),
+        issuer: IssuerId::new(issuer),
+        session: None,
+    }
+}
+
+impl Rs {
+    /// The header of a correct access token: EdDSA, the signing key's id,
+    /// `typ` `at+jwt`.
+    pub fn header(&self) -> Value {
+        json!({ "alg": "EdDSA", "kid": self.idp.signer_kid(), "typ": "at+jwt" })
+    }
+
+    /// The claims of a correct access token for [`USER`], issued at [`t0`].
+    pub fn claims(&self) -> Value {
+        json!({
+            "iss": self.idp.issuer,
+            "sub": USER,
+            "aud": [RESOURCE],
+            "exp": T0 + LIFETIME,
+            "iat": T0,
+            "client_id": "mcp-client",
+            "jti": "jti-1",
+            "scope": "mcp",
+        })
+    }
+
+    /// A correct access token.
+    pub fn good(&self) -> String {
+        self.idp.mint(&self.header(), &self.claims(), By::Signer)
+    }
+
+    /// A correct access token, signed by the signing key, after `edit` has
+    /// changed its header and claims.
+    pub fn with(&self, edit: impl FnOnce(&mut Value, &mut Value)) -> String {
+        let (mut h, mut c) = (self.header(), self.claims());
+        edit(&mut h, &mut c);
+        self.idp.mint(&h, &c, By::Signer)
+    }
+
+    /// Sends `GET path` with `headers`; the status.
+    pub async fn send(&self, path: &str, headers: &[(&str, &str)]) -> StatusCode {
+        let mut req = Request::get(path);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        self.router
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// `/whoami` with `Authorization: Bearer token`: the principal the
+    /// handler saw, or the status.
+    pub async fn bearer(&self, token: &str) -> Result<Principal, StatusCode> {
+        self.whoami(&[("authorization", &format!("Bearer {token}"))])
+            .await
+    }
+
+    /// `/whoami` with `headers`: the principal the handler saw, or the
+    /// status.
+    pub async fn whoami(&self, headers: &[(&str, &str)]) -> Result<Principal, StatusCode> {
+        let before = self.seen.lock().unwrap().len();
+        let status = self.send("/whoami", headers).await;
+        let seen = self.seen.lock().unwrap();
+        match status {
+            StatusCode::OK => {
+                assert_eq!(seen.len(), before + 1, "a 200 without a principal");
+                Ok(seen[before].clone())
+            }
+            other => {
+                assert_eq!(seen.len(), before, "a principal without a 200");
+                Err(other)
+            }
+        }
+    }
+
+    /// The principal for `subject` from this provider.
+    pub fn expected(&self, subject: &str) -> Principal {
+        expected(&self.idp.issuer, subject)
+    }
+
+    /// Asserts that `token` yields the principal for `subject`.
+    #[track_caller]
+    pub fn accepted(&self, got: Result<Principal, StatusCode>, subject: &str) {
+        assert_eq!(got, Ok(self.expected(subject)));
+    }
+}

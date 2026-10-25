@@ -1,5 +1,5 @@
-//! The provider's signing keys, and their refresh when an ID token names a
-//! key id janiform does not hold (ADR-0008).
+//! The provider's signing keys, and their refresh when a token names a key
+//! id janiform does not hold (ADR-0008).
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -16,17 +16,23 @@ use serde::Deserialize;
 use crate::clock::Clock;
 use crate::oidc::{error_chain, ASYMMETRIC_ALGS};
 
-/// The cached key set, where it came from, and what one ID token must match.
-pub(crate) struct Keys {
+/// The cached key set and where it came from. A refetch replaces it, at
+/// most once per interval and one fetch at a time (ADR-0008).
+pub(crate) struct KeySet {
     /// The `jwks_uri` from discovery. Refetches go here only; discovery is
     /// never run again.
     uri: JsonWebKeySetUrl,
-    /// The key set ID tokens are verified against. A refetch replaces it.
+    /// The key set tokens are verified against. A refetch replaces it.
     set: ArcSwap<CoreJsonWebKeySet>,
     /// When a refetch was last attempted, failed or not. The lock is held
     /// across the decision and the fetch, so one fetch runs at a time.
     last_attempt: tokio::sync::Mutex<Option<SystemTime>>,
     interval: Duration,
+}
+
+/// The cached key set, and what one ID token must match.
+pub(crate) struct Keys {
+    set: KeySet,
     client_id: ClientId,
     issuer: IssuerUrl,
 }
@@ -38,6 +44,69 @@ struct Header {
     kid: Option<String>,
 }
 
+impl KeySet {
+    pub(crate) fn new(uri: JsonWebKeySetUrl, set: CoreJsonWebKeySet, interval: Duration) -> Self {
+        Self {
+            uri,
+            set: ArcSwap::from_pointee(set),
+            last_attempt: tokio::sync::Mutex::new(None),
+            interval,
+        }
+    }
+
+    /// The key set as it is now.
+    pub(crate) fn load(&self) -> Arc<CoreJsonWebKeySet> {
+        self.set.load_full()
+    }
+
+    /// Fetches the key set again, unless another request already brought
+    /// `kid` in while this one waited, or the interval since the last
+    /// attempt has not passed. Returns whether the set may now verify the
+    /// token: it was replaced, or found holding `kid`.
+    pub(crate) async fn refresh(
+        &self,
+        kid: &str,
+        http: &reqwest::Client,
+        clock: &Arc<dyn Clock>,
+    ) -> bool {
+        let mut last = self.last_attempt.lock().await;
+        if holds(&self.set.load(), kid) {
+            return true;
+        }
+        let now = clock.now();
+        if last.is_some_and(|at| !elapsed(at, now, self.interval)) {
+            return false;
+        }
+        // Stamped before the fetch is awaited: a request dropped while the
+        // fetch is in flight has still used up the interval.
+        *last = Some(now);
+        let before = self.set.load().keys().len();
+        match CoreJsonWebKeySet::fetch_async(&self.uri, http).await {
+            Ok(set) => {
+                let after = set.keys().len();
+                self.set.store(Arc::new(set));
+                tracing::info!(
+                    outcome = "replaced",
+                    keys_before = before,
+                    keys_after = after,
+                    "signing key set refetched"
+                );
+                true
+            }
+            Err(err) => {
+                tracing::debug!(error = %error_chain(&err), "signing key set fetch failed");
+                tracing::info!(
+                    outcome = "failed",
+                    keys_before = before,
+                    keys_after = before,
+                    "signing key set refetched"
+                );
+                false
+            }
+        }
+    }
+}
+
 impl Keys {
     pub(crate) fn new(
         uri: JsonWebKeySetUrl,
@@ -47,10 +116,7 @@ impl Keys {
         issuer: IssuerUrl,
     ) -> Self {
         Self {
-            uri,
-            set: ArcSwap::from_pointee(set),
-            last_attempt: tokio::sync::Mutex::new(None),
-            interval,
+            set: KeySet::new(uri, set, interval),
             client_id,
             issuer,
         }
@@ -87,7 +153,7 @@ impl Keys {
         http: &reqwest::Client,
         clock: &Arc<dyn Clock>,
     ) -> Result<&'t CoreIdTokenClaims, ClaimsVerificationError> {
-        let cached = self.set.load_full();
+        let cached = self.set.load();
         let err = match id_token.claims(&self.verifier(&cached, clock), nonce) {
             Ok(claims) => return Ok(claims),
             Err(err) => err,
@@ -105,7 +171,7 @@ impl Keys {
             return Err(err);
         }
         tracing::debug!("unknown signing key id; refreshing the key set");
-        if !self.refresh(&kid, http, clock).await {
+        if !self.set.refresh(&kid, http, clock).await {
             return Err(err);
         }
         id_token.claims(&self.verifier(&self.set.load(), clock), nonce)
@@ -133,48 +199,6 @@ impl Keys {
         .set_time_fn(move || DateTime::<Utc>::from(clock.now()));
         id_token.claims(&unverified, nonce).is_ok()
     }
-
-    /// Fetches the key set again, unless another callback already brought
-    /// `kid` in while this one waited, or the interval since the last
-    /// attempt has not passed. Returns whether the set may now verify the
-    /// token: it was replaced, or found holding `kid`.
-    async fn refresh(&self, kid: &str, http: &reqwest::Client, clock: &Arc<dyn Clock>) -> bool {
-        let mut last = self.last_attempt.lock().await;
-        if holds(&self.set.load(), kid) {
-            return true;
-        }
-        let now = clock.now();
-        if last.is_some_and(|at| !elapsed(at, now, self.interval)) {
-            return false;
-        }
-        // Stamped before the fetch is awaited: a callback dropped while the
-        // request is in flight has still used up the interval.
-        *last = Some(now);
-        let before = self.set.load().keys().len();
-        match CoreJsonWebKeySet::fetch_async(&self.uri, http).await {
-            Ok(set) => {
-                let after = set.keys().len();
-                self.set.store(Arc::new(set));
-                tracing::info!(
-                    outcome = "replaced",
-                    keys_before = before,
-                    keys_after = after,
-                    "signing key set refetched"
-                );
-                true
-            }
-            Err(err) => {
-                tracing::debug!(error = %error_chain(&err), "signing key set fetch failed");
-                tracing::info!(
-                    outcome = "failed",
-                    keys_before = before,
-                    keys_after = before,
-                    "signing key set refetched"
-                );
-                false
-            }
-        }
-    }
 }
 
 /// Whether `at` is at least `interval` before `now`. A clock that has
@@ -185,7 +209,7 @@ fn elapsed(at: SystemTime, now: SystemTime, interval: Duration) -> bool {
 }
 
 /// Whether `set` holds a key with id `kid`, whatever its type.
-fn holds(set: &CoreJsonWebKeySet, kid: &str) -> bool {
+pub(crate) fn holds(set: &CoreJsonWebKeySet, kid: &str) -> bool {
     set.keys()
         .iter()
         .any(|k| k.key_id().is_some_and(|id| id.as_str() == kid))

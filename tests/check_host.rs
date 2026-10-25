@@ -23,8 +23,7 @@ use common::{App, Browser, Store, SESSION_TTL};
 use http::{Method, StatusCode};
 use janiform::{
     Action, AuditMode, AuditPoint, Config, Decision, Facts, IssuerId, Janiform, ManualClock,
-    MemoryPolicyStore, OnFail, PolicyStore, Principal, ProviderConfig, Resource, SessionId,
-    SubjectId,
+    MemoryPolicyStore, OnFail, PolicyStore, Principal, ProviderConfig, Resource, SubjectId,
 };
 
 const OWNER_EDITS: &str = r#"
@@ -52,8 +51,8 @@ impl Host {
         Principal {
             subject: SubjectId::new(subject),
             issuer: IssuerId::new(&self.issuer),
-            // A stored owner has no session; entity_of ignores it.
-            session: SessionId::new(""),
+            // A stored owner has no session.
+            session: None,
         }
     }
 }

@@ -98,13 +98,13 @@ pub enum OidcError {
 /// The one discovery field janiform reads beyond OpenID Connect Discovery
 /// itself (RFC 8414, section 2).
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct PkceMethods {
+pub(crate) struct PkceMethods {
     code_challenge_methods_supported: Option<Vec<String>>,
 }
 
 impl AdditionalProviderMetadata for PkceMethods {}
 
-type Metadata = ProviderMetadata<
+pub(crate) type Metadata = ProviderMetadata<
     PkceMethods,
     CoreAuthDisplay,
     CoreClientAuthMethod,
@@ -136,6 +136,38 @@ type Client = CoreClient<
 /// (ADR-0002).
 pub(crate) fn supports_s256(methods: Option<&[String]>) -> bool {
     methods.is_none_or(|m| m.iter().any(|x| x == "S256"))
+}
+
+/// The configured issuer as an [`IssuerUrl`].
+pub(crate) fn issuer_url(provider: &ProviderConfig) -> Result<IssuerUrl, OidcError> {
+    IssuerUrl::new(provider.issuer_url.clone()).map_err(|e| OidcError::InvalidUrl {
+        field: "issuer_url",
+        reason: e.to_string(),
+    })
+}
+
+/// The HTTP client every request to the provider goes through: discovery,
+/// the token exchange and key set fetches.
+pub(crate) fn provider_client(provider: &ProviderConfig) -> Result<reqwest::Client, OidcError> {
+    // Redirects are never followed: a token endpoint that redirects could
+    // otherwise send the authorization code somewhere else.
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(provider.connect_timeout)
+        .timeout(provider.request_timeout)
+        .build()
+        .map_err(|e| OidcError::HttpClient(e.to_string()))
+}
+
+/// Reads the provider's discovery document and its key set. The issuer it
+/// names must be `issuer_url`.
+pub(crate) async fn discover(
+    issuer_url: IssuerUrl,
+    http: &reqwest::Client,
+) -> Result<Metadata, OidcError> {
+    Metadata::discover_async(issuer_url, http)
+        .await
+        .map_err(|e| OidcError::Discovery(error_chain(&e)))
 }
 
 /// A login that has been started and not yet completed.
@@ -170,27 +202,14 @@ impl Oidc {
         session_ttl: Duration,
         audit: AuditMode,
     ) -> Result<Arc<Self>, OidcError> {
-        let issuer_url =
-            IssuerUrl::new(provider.issuer_url.clone()).map_err(|e| OidcError::InvalidUrl {
-                field: "issuer_url",
-                reason: e.to_string(),
-            })?;
+        let issuer_url = issuer_url(provider)?;
         let redirect_url =
             RedirectUrl::new(provider.redirect_url.clone()).map_err(|e| OidcError::InvalidUrl {
                 field: "redirect_url",
                 reason: e.to_string(),
             })?;
-        // Redirects are never followed: a token endpoint that redirects could
-        // otherwise send the authorization code somewhere else.
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(provider.connect_timeout)
-            .timeout(provider.request_timeout)
-            .build()
-            .map_err(|e| OidcError::HttpClient(e.to_string()))?;
-        let metadata = Metadata::discover_async(issuer_url, &http)
-            .await
-            .map_err(|e| OidcError::Discovery(error_chain(&e)))?;
+        let http = provider_client(provider)?;
+        let metadata = discover(issuer_url, &http).await?;
         if metadata.token_endpoint().is_none() {
             return Err(OidcError::NoTokenEndpoint);
         }
@@ -584,8 +603,9 @@ async fn callback(
         }
     };
 
+    let id = SessionId::new(random_token());
     let record = SessionRecord {
-        id: SessionId::new(random_token()),
+        id: id.clone(),
         subject: SubjectId::new(claims.subject().as_str()),
         issuer: oidc.issuer.clone(),
         expires_at: oidc.clock.now() + oidc.session_ttl,
@@ -619,7 +639,7 @@ async fn callback(
     see_other(
         AFTER_AUTH,
         &[
-            cookie(SESSION_COOKIE, principal.session.as_str(), oidc.session_ttl),
+            cookie(SESSION_COOKIE, id.as_str(), oidc.session_ttl),
             clear_cookie(LOGIN_COOKIE),
         ],
     )

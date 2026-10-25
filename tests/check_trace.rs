@@ -98,7 +98,7 @@ async fn case_10_the_session_id_and_fact_values_are_in_no_record_and_no_event() 
     let sink = Sink::acking();
     let on_fail = Decide::new(OnFail::Proceed);
     let alice = caller("alice");
-    let session = alice.session.as_str().to_string();
+    let session = alice.session.as_ref().unwrap().as_str().to_string();
     let facts = Facts::new().context("tenant", MARKER);
     let store: Arc<dyn PolicyStore> = Arc::new(MemoryPolicyStore::new(policies(
         r#"permit(principal, action, resource)

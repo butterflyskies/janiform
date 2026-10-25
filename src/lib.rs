@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 mod audit;
+mod bearer;
 mod check;
 mod clock;
 mod config;
@@ -93,6 +94,36 @@ impl Janiform {
     /// session cookie, and nothing otherwise. It never rejects.
     pub fn layer(&self) -> PrincipalLayer {
         PrincipalLayer::new(self.sessions.clone(), self.clock.clone())
+    }
+
+    /// Discovers the provider and builds the layer for a resource server:
+    /// it attaches a [`Principal`] to a request whose `Authorization:
+    /// Bearer` header carries a valid access token for `resource`, and
+    /// nothing otherwise. Like [`Janiform::layer`], it never rejects (see
+    /// ADR-0001, ADR-0010).
+    ///
+    /// `resource` is this resource's canonical URI, the one clients name
+    /// when they ask for a token (RFC 8707), for example
+    /// `https://mcp.example.com/mcp`. It is compared with the token's `aud`
+    /// verbatim.
+    ///
+    /// A token is accepted when its header names an asymmetric algorithm
+    /// and `typ` `at+jwt` (RFC 9068), its signature verifies against the
+    /// provider's published keys (refetched on an unknown key id, as at
+    /// the callback, ADR-0008), its `iss` is
+    /// [`ProviderConfig::issuer_url`], its `aud` contains `resource`, the
+    /// host clock is before `exp` and not before `nbf`, and it names a
+    /// `sub`. The principal is that `sub` and the configured issuer, with no
+    /// session. The token is never passed on, and the session cookie and
+    /// the query string are never read.
+    ///
+    /// # Errors
+    ///
+    /// [`OidcError`] when `issuer_url` or `resource` is not a valid URL, a
+    /// resource URI has a fragment, or discovery fails.
+    pub async fn bearer_layer(&self, resource: &str) -> Result<PrincipalLayer, OidcError> {
+        let bearer = bearer::Bearer::discover(&self.config.provider, resource).await?;
+        Ok(PrincipalLayer::bearer(bearer, self.clock.clone()))
     }
 
     /// Discovers the provider and builds the router with janiform's routes:

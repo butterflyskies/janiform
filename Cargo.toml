@@ -33,3 +33,47 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt", "time", "net", "sync"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+# Already in the tree through openidconnect, at these versions: they sign
+# the RSA and P-256 tokens of the key selection tests.
+rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+
+# The signature, key and TLS code the tests run on every request and every
+# provider client: unoptimized, a 2048-bit RSA key takes minutes to
+# generate, each verification a tenth of a second and each client most of a
+# second (it parses the system's root certificates), which would keep the
+# property tests' case counts small.
+# These settings apply only when janiform itself is built, never in a
+# host's build.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.p256]
+opt-level = 3
+[profile.dev.package.primeorder]
+opt-level = 3
+[profile.dev.package.elliptic-curve]
+opt-level = 3
+[profile.dev.package.ecdsa]
+opt-level = 3
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.rustls-native-certs]
+opt-level = 3
+[profile.dev.package.ring]
+opt-level = 3
+[profile.dev.package.rustls-webpki]
+opt-level = 3
+[profile.dev.package.rustls]
+opt-level = 3
+[profile.dev.package.rustls-pki-types]
+opt-level = 3
+[profile.dev.package.untrusted]
+opt-level = 3

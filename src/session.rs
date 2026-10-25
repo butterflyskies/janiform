@@ -31,7 +31,7 @@ impl SessionRecord {
         Principal {
             subject: self.subject.clone(),
             issuer: self.issuer.clone(),
-            session: self.id.clone(),
+            session: Some(self.id.clone()),
         }
     }
 }

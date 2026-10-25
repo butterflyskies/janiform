@@ -55,7 +55,13 @@ Connect. Toward the host application it offers a small Rust surface:
   principal layer, so that nothing in it is served without a `Principal`:
   it refuses with the extractor's own 401 and passes every other request
   through unchanged
-  ([ADR-0009](adr/0009-require-principal-for-a-subtree.md)).
+  ([ADR-0009](adr/0009-require-principal-for-a-subtree.md));
+- `bearer_layer(resource)`, the same principal layer for a resource server
+  such as an MCP endpoint: it attaches a `Principal` when the request's
+  `Authorization: Bearer` header carries a valid JWT access token
+  (`typ: at+jwt`) from the configured issuer for this resource, and reads
+  no cookie
+  ([ADR-0010](adr/0010-bearer-resource-server-mode.md)).
 
 The host supplies the things only it can know or own:
 

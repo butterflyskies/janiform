@@ -120,7 +120,7 @@ fn describe(who: &Principal) -> String {
         "{}|{}|{}",
         who.subject.as_str(),
         who.issuer.as_str(),
-        who.session.as_str()
+        who.session.as_ref().map_or("", |s| s.as_str())
     )
 }
 
@@ -341,7 +341,7 @@ async fn the_inner_handler_gets_the_sessions_principal_unchanged() {
     let want = Principal {
         subject: SubjectId::new("alice"),
         issuer: IssuerId::new(ISSUER),
-        session: SessionId::new("s-alice"),
+        session: Some(SessionId::new("s-alice")),
     };
     for method in [Method::GET, Method::POST] {
         let (st, _, body) = send_with(
@@ -529,7 +529,7 @@ async fn a_principal_attached_before_janiforms_layer_does_not_get_through() {
     let forged = Principal {
         subject: SubjectId::new("mallory"),
         issuer: IssuerId::new(ISSUER),
-        session: SessionId::new("s-forged"),
+        session: Some(SessionId::new("s-forged")),
     };
     let app = Router::new()
         .merge(subtree(served.clone()).route_layer(require_principal()))
@@ -693,7 +693,7 @@ async fn agree(
         let want = Principal {
             subject: SubjectId::new(format!("user-{i}")),
             issuer: IssuerId::new(ISSUER),
-            session: SessionId::new(format!("s-{i}")),
+            session: Some(SessionId::new(format!("s-{i}"))),
         };
         match path {
             "/whoami" => prop_assert_eq!(String::from_utf8(by_layer.2).unwrap(), describe(&want)),

@@ -1,0 +1,678 @@
+//! Bearer access tokens for a resource server: the `Authorization: Bearer`
+//! header, verified into a [`Principal`] (ADR-0010).
+//!
+//! A token is a JWT access token (RFC 9068) from the configured issuer. The
+//! checks run in a fixed order: the JOSE header (an asymmetric algorithm,
+//! `typ` of `at+jwt`, no `crit` or `cty`), the signature against the
+//! issuer's key set (refetched on an unknown key id, ADR-0008), then `iss`,
+//! then `aud`, then `exp` and `nbf` on the host clock, then `sub`. A token
+//! that fails any of them yields no principal.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use base64::Engine as _;
+use http::{header, HeaderMap};
+use openidconnect::core::{CoreJsonWebKey, CoreJsonWebKeySet, CoreJwsSigningAlgorithm};
+use openidconnect::{
+    JsonWebKey as _, JsonWebKeyAlgorithm, JsonWebKeyUse as _, JwsSigningAlgorithm,
+};
+use serde::Deserialize;
+
+use crate::clock::Clock;
+use crate::config::ProviderConfig;
+use crate::jwks::{holds, KeySet};
+use crate::oidc::{discover, issuer_url, provider_client, OidcError, ASYMMETRIC_ALGS};
+use crate::principal::{IssuerId, Principal, SubjectId};
+
+/// Why a token was refused. Logged at `debug` by its tag, never with the
+/// token or anything read from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// Not a compact JWS, or its header or claims are not the JSON
+    /// expected.
+    Malformed,
+    /// The header names an algorithm outside [`ASYMMETRIC_ALGS`].
+    Algorithm,
+    /// The header's `typ` is missing or is not `at+jwt`.
+    Type,
+    /// The header carries `crit` or `cty`, which janiform does not process.
+    Header,
+    /// No single key in the key set can verify this token.
+    NoKey,
+    /// The signature does not verify.
+    Signature,
+    /// `iss` is not the configured issuer.
+    Issuer,
+    /// `aud` does not contain this resource.
+    Audience,
+    /// The host clock is at or past `exp`, or `exp` is missing.
+    Expired,
+    /// The host clock is before `nbf`.
+    NotYetValid,
+    /// `sub` is missing or empty.
+    Subject,
+}
+
+impl Refusal {
+    fn tag(self) -> &'static str {
+        match self {
+            Refusal::Malformed => "malformed",
+            Refusal::Algorithm => "algorithm",
+            Refusal::Type => "type",
+            Refusal::Header => "header",
+            Refusal::NoKey => "no_key",
+            Refusal::Signature => "signature",
+            Refusal::Issuer => "issuer",
+            Refusal::Audience => "audience",
+            Refusal::Expired => "expired",
+            Refusal::NotYetValid => "not_yet_valid",
+            Refusal::Subject => "subject",
+        }
+    }
+}
+
+/// The header fields janiform reads. Every one is attacker-controlled until
+/// the signature verifies. `crit` and `cty` are refused by their presence,
+/// whatever their value, so they are not fields here (see [`object`]).
+#[derive(Deserialize)]
+struct Header {
+    alg: serde_json::Value,
+    typ: Option<String>,
+    kid: Option<String>,
+}
+
+/// One value or a list, as `aud` may be either (RFC 7519, section 4.1.3).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Audience {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Audience {
+    fn contains(&self, resource: &str) -> bool {
+        match self {
+            Audience::One(a) => a == resource,
+            Audience::Many(all) => all.iter().any(|a| a == resource),
+        }
+    }
+}
+
+/// The claims janiform reads. Other claims are ignored, but no claim may be
+/// given twice (see [`object`]).
+#[derive(Deserialize)]
+struct Claims {
+    iss: Option<String>,
+    sub: Option<String>,
+    aud: Option<Audience>,
+    exp: Option<f64>,
+    nbf: Option<f64>,
+}
+
+/// A compact JWS split into its parts. Nothing in it is verified.
+struct Jws<'t> {
+    header: Header,
+    alg: CoreJwsSigningAlgorithm,
+    signing_input: &'t str,
+    payload: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+/// The bearer token validator for one resource.
+pub(crate) struct Bearer {
+    keys: KeySet,
+    http: reqwest::Client,
+    /// The configured issuer, verbatim: `iss` must equal it, and the
+    /// principal's issuer is it.
+    issuer: String,
+    /// This resource's canonical URI, verbatim: `aud` must contain it.
+    resource: String,
+}
+
+impl Bearer {
+    /// Discovers the issuer's key set and builds the validator for
+    /// `resource`.
+    pub(crate) async fn discover(
+        provider: &ProviderConfig,
+        resource: &str,
+    ) -> Result<Self, OidcError> {
+        check_resource(resource)?;
+        let issuer = issuer_url(provider)?;
+        let http = provider_client(provider)?;
+        let metadata = discover(issuer, &http).await?;
+        Ok(Self {
+            keys: KeySet::new(
+                metadata.jwks_uri().clone(),
+                metadata.jwks().clone(),
+                provider.jwks_refetch_interval,
+            ),
+            http,
+            issuer: provider.issuer_url.clone(),
+            resource: resource.to_string(),
+        })
+    }
+
+    /// The principal for the request's bearer token, or `None` when it
+    /// carries none or the token is refused.
+    pub(crate) async fn principal(
+        &self,
+        headers: &HeaderMap,
+        clock: &Arc<dyn Clock>,
+    ) -> Option<Principal> {
+        let token = bearer_token(headers)?;
+        match self.verify(token, clock).await {
+            Ok(subject) => Some(Principal {
+                subject: SubjectId::new(subject),
+                issuer: IssuerId::new(&self.issuer),
+                session: None,
+            }),
+            Err(refusal) => {
+                tracing::debug!(reason = refusal.tag(), "bearer token refused");
+                None
+            }
+        }
+    }
+
+    /// Verifies `token` and returns its subject.
+    async fn verify(&self, token: &str, clock: &Arc<dyn Clock>) -> Result<String, Refusal> {
+        let jws = parse(token)?;
+        let cached = self.keys.load();
+        let key = match signing_key(&cached, &jws) {
+            Ok(key) => key.clone(),
+            Err(refusal) => {
+                // The header decides, as at the callback (ADR-0008): only a
+                // key id the cached set lacks is worth a fetch, and only
+                // for a token whose unverified claims could pass.
+                let Some(kid) = jws.header.kid.as_deref() else {
+                    return Err(refusal);
+                };
+                if holds(&cached, kid) || self.claims(&jws.payload, clock.now()).is_err() {
+                    return Err(refusal);
+                }
+                tracing::debug!("unknown signing key id; refreshing the key set");
+                if !self.keys.refresh(kid, &self.http, clock).await {
+                    return Err(refusal);
+                }
+                signing_key(&self.keys.load(), &jws)?.clone()
+            }
+        };
+        key.verify_signature(&jws.alg, jws.signing_input.as_bytes(), &jws.signature)
+            .map_err(|_| Refusal::Signature)?;
+        self.claims(&jws.payload, clock.now())
+    }
+
+    /// Checks the claims in order: issuer, audience, expiry, not-before,
+    /// subject. Returns the subject.
+    fn claims(&self, payload: &[u8], now: SystemTime) -> Result<String, Refusal> {
+        let (claims, _): (Claims, _) = object(payload).ok_or(Refusal::Malformed)?;
+        if claims.iss.as_deref() != Some(self.issuer.as_str()) {
+            return Err(Refusal::Issuer);
+        }
+        if !claims.aud.is_some_and(|aud| aud.contains(&self.resource)) {
+            return Err(Refusal::Audience);
+        }
+        // Live exactly while now < exp, as a session is (ADR-0004).
+        let exp = claims.exp.and_then(instant).ok_or(Refusal::Expired)?;
+        if now >= exp {
+            return Err(Refusal::Expired);
+        }
+        if let Some(nbf) = claims.nbf {
+            let nbf = instant(nbf).ok_or(Refusal::NotYetValid)?;
+            if now < nbf {
+                return Err(Refusal::NotYetValid);
+            }
+        }
+        match claims.sub {
+            Some(sub) if !sub.is_empty() => Ok(sub),
+            _ => Err(Refusal::Subject),
+        }
+    }
+}
+
+/// The instant `secs` seconds after the epoch (a JWT NumericDate). `None`
+/// for a negative or non-finite value.
+fn instant(secs: f64) -> Option<SystemTime> {
+    let d = Duration::try_from_secs_f64(secs).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(d)
+}
+
+/// The resource must be an absolute URI with no fragment (RFC 8707,
+/// section 2). It is compared with `aud` verbatim, so it is not normalized.
+fn check_resource(resource: &str) -> Result<(), OidcError> {
+    let invalid = |reason: &str| OidcError::InvalidUrl {
+        field: "resource",
+        reason: reason.to_string(),
+    };
+    let url = openidconnect::url::Url::parse(resource).map_err(|e| invalid(&e.to_string()))?;
+    if url.fragment().is_some() {
+        return Err(invalid("a resource URI has no fragment"));
+    }
+    Ok(())
+}
+
+/// The token of the request's one `Authorization: Bearer` header: the
+/// scheme in any case, one or more spaces, then a `b64token`. More
+/// than one `Authorization` header is ambiguous, so it yields none, and so
+/// do another scheme and an empty token. Nothing else on the request, such
+/// as the query string or a cookie, is read.
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        tracing::debug!("multiple Authorization headers; ignoring all");
+        return None;
+    }
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    // The scheme is case-insensitive (RFC 9110, section 11.1).
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
+    // One or more spaces separate the scheme from the token (RFC 6750,
+    // section 2.1: `"Bearer" 1*SP b64token`).
+    let token = token.trim_start_matches(' ');
+    is_b64token(token).then_some(token)
+}
+
+/// Whether `token` is a `b64token` (RFC 6750, section 2.1): one or more of
+/// `A`-`Z`, `a`-`z`, `0`-`9`, `-`, `.`, `_`, `~`, `+` and `/`, then any
+/// number of `=`.
+fn is_b64token(token: &str) -> bool {
+    let body = token.trim_end_matches('=');
+    !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+}
+
+/// Splits a compact JWS and checks its header: an algorithm in
+/// [`ASYMMETRIC_ALGS`], `typ` of `at+jwt`, and no `crit` or `cty`.
+fn parse(token: &str) -> Result<Jws<'_>, Refusal> {
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let mut parts = token.split('.');
+    let (Some(h), Some(p), Some(s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Refusal::Malformed);
+    };
+    let (header, names): (Header, _) = b64
+        .decode(h)
+        .ok()
+        .and_then(|json| object(&json))
+        .ok_or(Refusal::Malformed)?;
+    let alg: CoreJwsSigningAlgorithm =
+        serde_json::from_value(header.alg.clone()).map_err(|_| Refusal::Algorithm)?;
+    if !ASYMMETRIC_ALGS.contains(&alg) {
+        return Err(Refusal::Algorithm);
+    }
+    if !header.typ.as_deref().is_some_and(is_access_token_type) {
+        return Err(Refusal::Type);
+    }
+    // Present at all, even as `null` or `[]`, they are refused: janiform
+    // processes neither (RFC 7515, sections 4.1.10 and 4.1.11).
+    if names.contains("crit") || names.contains("cty") {
+        return Err(Refusal::Header);
+    }
+    let payload = b64.decode(p).map_err(|_| Refusal::Malformed)?;
+    let signature = b64.decode(s).map_err(|_| Refusal::Malformed)?;
+    Ok(Jws {
+        header,
+        alg,
+        signing_input: &token[..h.len() + 1 + p.len()],
+        payload,
+        signature,
+    })
+}
+
+/// `json` read as `T`, with the names of its top-level members, when it is
+/// a JSON object that gives no member twice; `None` otherwise.
+///
+/// RFC 7519 requires the header and the claims set to be objects, but a
+/// derived `Deserialize` would also read a list into `T`, field by field in
+/// order. And a parser that keeps the first copy of a member given twice
+/// reads a different token from one that keeps the last (RFC 7519, section
+/// 4, lets a recipient refuse either way). [`Names`] reads only an object,
+/// and refuses a name it has seen, after its escapes are decoded.
+fn object<T: serde::de::DeserializeOwned>(json: &[u8]) -> Option<(T, HashSet<String>)> {
+    let Names(names) = serde_json::from_slice(json).ok()?;
+    Some((serde_json::from_slice(json).ok()?, names))
+}
+
+/// The member names of a JSON object, each given once.
+struct Names(HashSet<String>);
+
+impl<'de> Deserialize<'de> for Names {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Names;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with no member given twice")
+            }
+            // Only a map is visited: a list, a string, a number, a boolean
+            // or null is the wrong type, by serde's default for the others.
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Names, A::Error> {
+                let mut names = HashSet::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    if !names.insert(name) {
+                        return Err(serde::de::Error::custom("a member given twice"));
+                    }
+                }
+                Ok(Names(names))
+            }
+        }
+        d.deserialize_map(Visit)
+    }
+}
+
+/// Whether `typ` names a JWT access token: `at+jwt`, or its media type
+/// `application/at+jwt`, in any case (RFC 9068, section 2.1; RFC 7515,
+/// section 4.1.9).
+fn is_access_token_type(typ: &str) -> bool {
+    let typ = typ.to_ascii_lowercase();
+    typ == "at+jwt" || typ == "application/at+jwt"
+}
+
+/// The one key in `set` that can verify `jws`: the key with its `kid`, or,
+/// with no `kid`, the only key there is for its algorithm. A key whose
+/// type, use or algorithm does not fit the token's algorithm does not
+/// count.
+fn signing_key<'s>(
+    set: &'s CoreJsonWebKeySet,
+    jws: &Jws<'_>,
+) -> Result<&'s CoreJsonWebKey, Refusal> {
+    let kid = jws.header.kid.as_deref();
+    let mut fit = set.keys().iter().filter(|key| {
+        kid.is_none_or(|kid| key.key_id().is_some_and(|id| id.as_str() == kid))
+            && fits(key, &jws.alg)
+    });
+    match (fit.next(), fit.next()) {
+        (Some(key), None) => Ok(key),
+        _ => Err(Refusal::NoKey),
+    }
+}
+
+/// Whether `key` may verify a signature made with `alg`.
+fn fits(key: &CoreJsonWebKey, alg: &CoreJwsSigningAlgorithm) -> bool {
+    if key.key_use().is_some_and(|u| !u.allows_signature()) {
+        return false;
+    }
+    if alg.key_type().as_ref() != Some(key.key_type()) {
+        return false;
+    }
+    match key.signing_alg() {
+        JsonWebKeyAlgorithm::Unspecified => true,
+        JsonWebKeyAlgorithm::Algorithm(a) => a == alg,
+        JsonWebKeyAlgorithm::Unsupported => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http::{header, HeaderMap, HeaderValue};
+
+    use super::{bearer_token, check_resource, is_access_token_type, object, Claims, Header};
+
+    fn headers(values: &[&str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in values {
+            h.append(header::AUTHORIZATION, HeaderValue::from_str(v).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn only_one_bearer_authorization_header_yields_a_token() {
+        assert_eq!(bearer_token(&headers(&["Bearer abc"])), Some("abc"));
+        assert_eq!(bearer_token(&headers(&["bearer abc"])), Some("abc"));
+        assert_eq!(bearer_token(&headers(&["BEARER abc"])), Some("abc"));
+        assert_eq!(bearer_token(&headers(&[])), None);
+        assert_eq!(bearer_token(&headers(&["Bearer abc", "Bearer abc"])), None);
+        assert_eq!(bearer_token(&headers(&["Basic abc"])), None);
+        assert_eq!(bearer_token(&headers(&["DPoP abc"])), None);
+        assert_eq!(bearer_token(&headers(&["Bearer"])), None);
+        assert_eq!(bearer_token(&headers(&["Bearer "])), None);
+        assert_eq!(bearer_token(&headers(&["Bearer  abc"])), Some("abc"));
+        assert_eq!(bearer_token(&headers(&["Bearer    abc"])), Some("abc"));
+        assert_eq!(bearer_token(&headers(&["Bearer\tabc"])), None);
+        assert_eq!(bearer_token(&headers(&["Bearer \tabc"])), None);
+        assert_eq!(bearer_token(&headers(&["Bearer abc "])), None);
+        assert_eq!(bearer_token(&headers(&["Bearer   "])), None);
+        assert_eq!(bearer_token(&headers(&["Bearer abc def"])), None);
+        assert_eq!(bearer_token(&headers(&["Bearerabc"])), None);
+        // b64token: these characters, then any `=`.
+        let all = "Bearer AZaz09-._~+/==";
+        assert_eq!(bearer_token(&headers(&[all])), Some("AZaz09-._~+/=="));
+        for bad in [
+            "Bearer ==",
+            "Bearer a=b",
+            "Bearer a,b",
+            "Bearer \"a\"",
+            "Bearer a;b",
+        ] {
+            assert_eq!(bearer_token(&headers(&[bad])), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_access_token_type_is_at_jwt_in_any_case() {
+        for ok in [
+            "at+jwt",
+            "AT+JWT",
+            "At+Jwt",
+            "application/at+jwt",
+            "Application/AT+JWT",
+        ] {
+            assert!(is_access_token_type(ok), "{ok}");
+        }
+        for bad in [
+            "JWT",
+            "jwt",
+            "application/jwt",
+            "",
+            "at+jwt ",
+            "x-at+jwt",
+            "at+jwt;a=b",
+        ] {
+            assert!(!is_access_token_type(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_json_object_is_read() {
+        let ok = br#"{"iss":"i","sub":"s","aud":"a","exp":1}"#;
+        assert!(object::<Claims>(ok).is_some());
+        assert!(object::<Claims>(b" \n\t\r{}").is_some());
+        // A member given twice, whether janiform reads it or not, and
+        // however its name is escaped.
+        for twice in [
+            &br#"{"sub":"a","sub":"b"}"#[..],
+            br#"{"jti":"a","jti":"b"}"#,
+            br#"{"sub":"a","s\u0075b":"b"}"#,
+        ] {
+            assert!(
+                object::<Claims>(twice).is_none(),
+                "{:?}",
+                String::from_utf8_lossy(twice)
+            );
+        }
+        let (_, names) = object::<Header>(br#"{"alg":"EdDSA","crit":null}"#).unwrap();
+        assert!(names.contains("crit"));
+        for bad in [
+            &br#"["i","s","a",1,null]"#[..],
+            b" [\"i\"]",
+            b"null",
+            b"\"s\"",
+            b"7",
+            b"",
+            b"   ",
+            b"{} {}",
+        ] {
+            assert!(
+                object::<Claims>(bad).is_none(),
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn a_resource_is_an_absolute_uri_with_no_fragment() {
+        assert!(check_resource("https://mcp.example.com/mcp").is_ok());
+        assert!(check_resource("https://mcp.example.com").is_ok());
+        assert!(check_resource("/mcp").is_err());
+        assert!(check_resource("https://mcp.example.com/mcp#x").is_err());
+        assert!(check_resource("https://mcp.example.com/mcp#").is_err());
+    }
+
+    mod header_property {
+        //! Property: a request's headers yield a token exactly when there is
+        //! one `Authorization` header, made of the scheme `Bearer` in any
+        //! case, one or more spaces and a `b64token`, with nothing before or
+        //! after; the token is then that `b64token`. The model decides from
+        //! the parts a header was generated from, not by parsing the value.
+        //!
+        //! Mutants checked by hand (ADR-0003): exactly one space required
+        //! (fails on two); tabs taken as separators (fails on a tab); any
+        //! non-whitespace run taken as the token (fails on `,`); the first
+        //! of two headers taken (fails on two).
+
+        use http::{header, HeaderMap, HeaderValue};
+        use proptest::prelude::*;
+
+        use super::super::bearer_token;
+
+        #[derive(Debug, Clone)]
+        struct Parts {
+            lead: &'static str,
+            scheme: &'static str,
+            sep: String,
+            token: String,
+            trail: &'static str,
+        }
+
+        impl Parts {
+            fn value(&self) -> String {
+                format!(
+                    "{}{}{}{}{}",
+                    self.lead, self.scheme, self.sep, self.token, self.trail
+                )
+            }
+        }
+
+        // The token's characters cannot spell a scheme, so a token cannot be
+        // mistaken for the scheme and its separator.
+        const TOKEN_CHARS: &[char] = &[
+            'a', 'Z', '0', '9', '-', '.', '_', '~', '+', '/', '=', ',', ';', '"', 'é', ' ', '\t',
+        ];
+        const B64: &str = "aZ09-._~+/";
+
+        fn parts() -> impl Strategy<Value = Parts> {
+            let lead = prop::sample::select(vec!["", "", "", " ", "\t"]);
+            let scheme = prop::sample::select(vec![
+                "Bearer", "Bearer", "bearer", "BEARER", "bEaReR", "Basic", "Bearerx", "Bear", "",
+                "Bearer:", "Béarer",
+            ]);
+            let sep = prop::collection::vec(prop::sample::select(vec![' ', ' ', ' ', '\t']), 0..4)
+                .prop_map(|v| v.into_iter().collect::<String>());
+            let token = prop_oneof![
+                // Mostly b64tokens, some with padding.
+                3 => (prop::collection::vec(prop::sample::select(B64.chars().collect::<Vec<_>>()), 1..8),
+                      0..3usize)
+                    .prop_map(|(body, pad)| body.into_iter().collect::<String>() + &"=".repeat(pad)),
+                2 => prop::collection::vec(prop::sample::select(TOKEN_CHARS.to_vec()), 0..8)
+                    .prop_map(|v| v.into_iter().collect::<String>()),
+            ];
+            let trail = prop::sample::select(vec!["", "", "", " ", "\t"]);
+            (lead, scheme, sep, token, trail).prop_map(|(lead, scheme, sep, token, trail)| {
+                let (sep, token) = rebound(sep, token);
+                Parts {
+                    lead,
+                    scheme,
+                    sep,
+                    token,
+                    trail,
+                }
+            })
+        }
+
+        /// Moves the token's leading spaces and tabs into the separator, so
+        /// the fields the model reads are the ones the rendered header has:
+        /// `sep = " "`, `token = " a"` renders as `Bearer  a`, whose
+        /// separator is two spaces and whose token is `a`.
+        fn rebound(sep: String, token: String) -> (String, String) {
+            let rest = token.trim_start_matches([' ', '\t']);
+            let moved = &token[..token.len() - rest.len()];
+            (sep + moved, rest.to_string())
+        }
+
+        /// Whether `t` is a `b64token`, by RFC 6750's grammar: one or more
+        /// of the token characters, then only `=`.
+        fn model_b64token(t: &str) -> bool {
+            let chars: Vec<char> = t.chars().collect();
+            let first_pad = chars.iter().position(|&c| c == '=').unwrap_or(chars.len());
+            first_pad > 0
+                && chars[..first_pad].iter().all(|c| {
+                    c.is_ascii_uppercase()
+                        || c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || "-._~+/".contains(*c)
+                })
+                && chars[first_pad..].iter().all(|&c| c == '=')
+        }
+
+        fn model(all: &[Parts]) -> Option<String> {
+            let [p] = all else { return None };
+            let accepted = p.lead.is_empty()
+                && p.scheme.to_lowercase() == "bearer"
+                && !p.sep.is_empty()
+                && p.sep.chars().all(|c| c == ' ')
+                && model_b64token(&p.token)
+                && p.trail.is_empty();
+            accepted.then(|| p.token.clone())
+        }
+
+        #[test]
+        fn a_space_generated_at_the_token_start_belongs_to_the_separator() {
+            let (sep, token) = rebound(" ".to_string(), " a".to_string());
+            let p = Parts {
+                lead: "",
+                scheme: "Bearer",
+                sep,
+                token,
+                trail: "",
+            };
+            assert_eq!(p.value(), "Bearer  a");
+            let mut headers = HeaderMap::new();
+            headers.append(
+                header::AUTHORIZATION,
+                HeaderValue::from_bytes(p.value().as_bytes()).unwrap(),
+            );
+            assert_eq!(bearer_token(&headers), Some("a"));
+            assert_eq!(model(std::slice::from_ref(&p)), Some("a".to_string()));
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2048))]
+
+            #[test]
+            fn the_header_yields_a_token_exactly_as_the_grammar_says(
+                all in prop::collection::vec(parts(), 0..3)
+            ) {
+                let mut headers = HeaderMap::new();
+                for p in &all {
+                    headers.append(
+                        header::AUTHORIZATION,
+                        HeaderValue::from_bytes(p.value().as_bytes()).unwrap(),
+                    );
+                }
+                prop_assert_eq!(bearer_token(&headers).map(str::to_string), model(&all));
+            }
+        }
+    }
+}

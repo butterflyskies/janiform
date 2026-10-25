@@ -57,6 +57,8 @@ pub struct Principal {
     pub subject: SubjectId,
     /// Which identity provider vouched for `subject`.
     pub issuer: IssuerId,
-    /// The session this request was authenticated by.
-    pub session: SessionId,
+    /// The session this request was authenticated by, or `None` for a
+    /// caller that has no session: one authenticated by a bearer access
+    /// token on the request itself (ADR-0010).
+    pub session: Option<SessionId>,
 }
