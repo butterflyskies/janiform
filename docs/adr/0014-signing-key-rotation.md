@@ -31,6 +31,14 @@ it are still live.
   private-key operation, so neither advisory ignore is reopened. Increment
   1 runs `cargo deny check` to confirm that no advisory names the Ed25519
   crates at the locked versions; this ADR has not checked it.
+- **Key material and generation.** The ring stores each private key as
+  its 32-byte Ed25519 seed. openidconnect builds a
+  `CoreEdDsaPrivateSigningKey` only from PEM (`from_ed25519_pem`), so key
+  generation moves `ed25519_pem` from `tests/common/fake_idp.rs` into
+  `src`: a seed from `rand`, behind the fixed 16-byte PKCS#8 DER prefix of
+  an Ed25519 private key, base64 in a `PRIVATE KEY` PEM. The signer wraps
+  the stored seed the same way when it signs. `rand` and `base64` are
+  already dependencies.
 - **Key ids** are the RFC 7638 thumbprint of the public key, so a `kid`
   names one key wherever it is seen.
 - **The key ring.** The key store (ADR-0012) holds a ring with a
@@ -45,7 +53,16 @@ it are still live.
   member. ADR-0010's `fits` accepts such a key for an EdDSA token.
 - **Rotation is lazy and compare-and-set.** **Decision for review (D5):**
   there is no background task (ADR-0008 rejected one in a library).
-  Before signing, janiform looks at the ring on the host clock:
+  The signer keeps no copy of the ring: before each signing it reads the
+  ring from the store with `load()`, one key store read per issued token
+  (per `/token` request that issues) and none per bearer validation
+  (design, D24). A failed read fails the request; there is no cached
+  ring to fall back to. It then looks at the ring on the host clock:
+  - when the ring has no key (a store never written, generation 0), it
+    creates one and writes it as Current with `replace(0, ring)`; of
+    instances racing on an empty store, one write wins and the others use
+    its key, so exactly one first key exists. The first key has no
+    publish lead, since no earlier key needs to overlap it;
   - when the Current key is older than the rotation period less the
     publish lead and there is no Next key, it creates one;
   - when the Current key is older than the rotation period and the Next
@@ -55,15 +72,23 @@ it are still live.
   Each change is one `replace(expected_generation, ring)`. An instance
   whose write loses reloads and uses the ring that won, so two instances
   never sign with two Current keys of different rings.
-- **The host can rotate now.** A new method rotates at once. With
-  `compromised`, the Current key is dropped rather than retired, so tokens
-  it signed stop verifying at janiform's own validator at its next reload.
+- **The host can rotate now.** A new method rotates at once, through the
+  same `replace`. With `compromised`, the Current key is dropped rather
+  than retired, so tokens it signed stop verifying at janiform's own
+  validator at its next reload. Because every signing starts from
+  `load()`, every instance sharing the store, not only the one the host
+  called, signs with the new key from its next issuance. A signer that
+  cached the ring would keep signing with the old key, a compromised one
+  included, until its own clock rule fired; clock-driven rotation would
+  heal through the compare-and-set conflict, but nothing would make such
+  a cache notice a manual rotation.
 - **Janiform's own validator reads the ring in process.** Its key source
   is the key store, cached behind an `ArcSwap` like `KeySet`
   (`src/jwks.rs`). An unknown `kid` reloads the ring from the store under
   ADR-0008's rules: only after the reject-only precheck, at most once per
   interval on the host clock, one reload at a time, and the reload
-  replaces the cache. No HTTP request is made.
+  replaces the cache. No HTTP request is made. This cache is the
+  validator's alone; the signer has none.
 - **Defaults** (**Decision for review (D6)**): rotation period 30 days,
   publish lead 1 hour. The Retired window is the access token lifetime
   and is not configurable below it.
@@ -84,6 +109,10 @@ it are still live.
   in their Ed25519 support, and janiform would still need an in-process
   signer for its memory store. It can be added as a second key-store
   shape later.
+- **A signer that caches the ring** and reloads only on a `replace`
+  conflict. It saves one store read per issuance, but a manual rotation
+  on another instance never causes a conflict, so the cache would sign
+  with a retired or compromised key until its own clock rule fired.
 - **Rotation on a timer.** It needs a background task. Lazy rotation
   needs only the issuance path and the host clock.
 - **Withdraw a key when it stops signing.** A validator that refetches
@@ -95,8 +124,14 @@ it are still live.
 ## Consequences
 - Janiform's own validator accepts tokens across a rotation with no
   refusals, on every instance that shares the store; increment 1's model
-  test drives random rotations, issuances and clock moves against a model
-  of the three states.
+  test drives random rotations (by the clock and by the host call, through
+  either of two handles on one store), issuances and clock moves against
+  a model of the three states, and checks that no issuance after a
+  rotation uses the key it retired or dropped. It also has two handles
+  issue first on an empty store and checks that one key results.
+- Every issuance costs one key store read. Bearer validation costs none.
+- The key store holds private seeds; the host protects them at rest
+  (ADR-0012).
 - A remote validator (another process using `bearer_layer`) learns a new
   key only through ADR-0008's unknown-`kid` refetch, so one whose interval
   an attacker keeps spending may refuse new-key tokens for up to an

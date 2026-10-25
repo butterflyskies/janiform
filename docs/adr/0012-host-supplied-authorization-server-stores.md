@@ -45,7 +45,8 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
   `src/oidc.rs`). The store is given and queried by the SHA-256 digest of
   the token, never the token. A copy of the store does not yield a usable
   code or refresh token. Private signing keys are the exception: the key
-  store must hold them, and the host protects them at rest.
+  store must hold them, as 32-byte Ed25519 seeds (ADR-0014), and the host
+  protects them at rest.
 - **The atomicity contract is part of the trait.** Each operation below is
   linearizable: concurrent calls behave as if they ran one at a time.
   - `take_code(digest)` removes the code and returns it. Of two concurrent
@@ -62,11 +63,15 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     that grant succeeds.
   - `SigningKeyStore::replace(expected_generation, ring)` writes only if
     the stored ring still has `expected_generation` (compare and set).
+    `load()` on a store never written returns the empty ring with
+    generation 0, so the first key is written by the same compare and
+    set (ADR-0014).
 - **Errors are not answers.** A store error fails the request: the token
   endpoint answers 500 (baseline, ADR-0006 may replace it), never a token
   and never `invalid_grant`. The layer's local key cache keeps its last
   ring when a reload fails, so a key store outage does not refuse tokens
-  already verifiable.
+  already verifiable. The signer has no such cache: it reads the ring
+  before each signing (ADR-0014), so a key store outage stops issuance.
 - **Browser-leg state stays in process.** **Decision for review (D3):** a
   pending authorization request (from `/authorize` to the consent answer)
   lives in a bounded in-process table bound to the browser by a

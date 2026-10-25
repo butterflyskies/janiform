@@ -368,10 +368,12 @@ lifetime (default 30 days, D6).
   change.
 - An access token (**Decision for review (D12)**): recommendation, no
   change. It stays valid until `exp` at every validator, including
-  janiform's, which consults no store per request (D24). RFC 7009 makes
-  access token revocation optional; the short access token lifetime is
-  the bound. The alternative, a grant reference in the token and a store
-  read on every bearer request, can come later.
+  janiform's, which consults no store per request (D24). RFC 7009
+  section 2 says implementations MUST support revoking refresh tokens and
+  SHOULD support revoking access tokens, so this recommendation departs
+  from a SHOULD; the short access token lifetime is the bound. The
+  alternative, a grant reference in the token and a store read on every
+  bearer request, can come later.
 
 The answer is 200 with an empty body in every case above (RFC 7009
 section 2.2), so the endpoint does not reveal whether a token existed.
@@ -450,13 +452,34 @@ ADR-0014 records this.
   `x`, `use` `sig`, `alg` `EdDSA`, `kid`. Never `d`. During a rotation it
   holds up to three keys: the Retired one tokens may still carry, the
   Current one, and the Next one.
+- **Key material**: the ring stores each private key as its 32-byte
+  Ed25519 seed. Generating one moves the PKCS#8 wrapper `ed25519_pem` from
+  `tests/common/fake_idp.rs` into `src`: a random seed behind the fixed
+  16-byte DER prefix of an Ed25519 private key, as PEM, which
+  `CoreEdDsaPrivateSigningKey::from_ed25519_pem` reads. `rand` and
+  `base64` are already dependencies.
+- **The signer holds no ring.** Before each signing it reads the ring
+  from the store (`load()`): one key store read per issuance, that is per
+  `/token` request that issues a token, and none per bearer validation
+  (D24). A failed read fails the request (ADR-0012); there is no cached
+  ring to fall back to. So a rotation by any instance, by the clock or by
+  the host, reaches every instance's next issuance.
+- **The first key.** When `load()` finds no key (a store never written,
+  generation 0), the signer creates one and writes it as Current with
+  `replace(0, ring)`. A signer whose write conflicts uses the ring that
+  won, so instances racing on an empty store produce exactly one key.
+  The first key has no publish lead: there is no earlier key for it to
+  overlap. Until then the published key set is empty.
 - **Rotation is lazy**, at issuance, with compare-and-set on the store
   (**Decision for review (D5)**): a Next key is created a publish lead
   before the rotation period ends; at the end, Next becomes Current and
   Current becomes Retired; expired Retired keys are dropped. Two
-  instances racing write one ring; the loser reloads. The host may also
-  rotate at once (`rotate_signing_key(compromised)`, new); with
-  `compromised` the Current key is dropped instead of retired.
+  instances racing write one ring; the loser uses the ring that won. The
+  host may also rotate at once (`rotate_signing_key(compromised)`, new);
+  with `compromised` the Current key is dropped instead of retired.
+  Because every signing starts from `load()`, an instance other than the
+  one the host called signs with the new key from its next issuance; it
+  does not wait for its own clock rule.
 - **Janiform's own validator** reloads the ring from the store on an
   unknown `kid`, under ADR-0008's rules: reject-only precheck first, at
   most once per interval on the host clock, one reload at a time, the
@@ -533,7 +556,7 @@ SHA-256 of the token.
 
 | Operation | Atomicity required |
 |---|---|
-| `load() -> KeyRing` | a consistent snapshot |
+| `load() -> KeyRing` | a consistent snapshot; a store never written returns the empty ring, generation 0. Called before every signing |
 | `replace(expected_generation, KeyRing) -> Replaced \| Conflict` | compare-and-set on the generation |
 
 `KeyRing` and its keys have redacted `Debug` impls, as `SessionId` and
@@ -610,7 +633,11 @@ Each is stated so that a test can fail it, in the manner of ADR-0003.
    last `exp` of a token it signed, unless the host rotated it as
    compromised.
 10. Concurrent rotations on one store produce one ring; two Current keys
-    never coexist across instances.
+    never coexist across instances. Concurrent first issuances on an
+    empty store create exactly one key. Once a rotation through any
+    handle sharing the store has returned, by the clock rule or by
+    `rotate_signing_key`, no issuance begun later through any handle
+    signs with the key it retired or dropped.
 
 **Codes**
 
@@ -728,13 +755,15 @@ Each is stated so that a test can fail it, in the manner of ADR-0003.
   It does yield private signing keys from the key store, which is why the
   key store is a separate trait (D2) a host can back with a secret
   manager.
-- **Key compromise.** `rotate_signing_key(compromised)` stops janiform's
-  validators accepting the key at their next reload; remote validators
-  stop at their next refetch.
+- **Key compromise.** `rotate_signing_key(compromised)` stops every
+  instance signing with the key from its next issuance (invariant 10), and
+  stops janiform's validators accepting it at their next reload; remote
+  validators stop at their next refetch.
 - **Denial of service.** The pending-authorization table is bounded (as
   ADR-0005's), and hosts facing the internet rate-limit `/authorize` as
-  they should `/login`. The token endpoint's work per request is a hash
-  and a store read. Forged unknown-`kid` tokens are bounded by ADR-0008's
+  they should `/login`. The token endpoint's work per request is a hash,
+  a grant store read for the grants that have one and, when it issues, a
+  key store read. Forged unknown-`kid` tokens are bounded by ADR-0008's
   interval. CIMD fetches are bounded in time, size and rate (increment 5).
 - **Server-side request forgery** through CIMD: increment 5 (ADR-0016).
 - **Subject collision** between a service account's `client_id` and an
@@ -754,14 +783,24 @@ module doc, adds `CHANGELOG.md` entries, and amends the ADRs it changes.
 or only the parts this increment uses), the key ring and lazy rotation,
 the published key set, at+jwt issuance (crate-internal), the
 authorization server metadata document as a value, and `resource_server`
-validating janiform's own tokens (D22). Tests prove:
+validating janiform's own tokens (D22). Key generation from a 32-byte
+seed, with the PKCS#8 wrapper moved from `tests/common/fake_idp.rs` into
+`src` (ADR-0014), and the signer's `load()` before each signing.
+Prerequisite: #29 (`resource_server`, ADR-0011) merged to `main`, since
+the validator half extends it. Tests prove:
 - the round trip (invariants 1, 2, 5, 24) for random subjects, clients,
   scopes, resources and clock values, through a router with the real
   layer;
 - one field off (3), each refused with the right tag;
 - rotation (7 to 10) by a model test of random rotate, issue, verify and
   clock steps against a three-state model, with two handles sharing one
-  memory store to stand for two instances;
+  memory store to stand for two instances; the steps include
+  `rotate_signing_key`, with and without `compromised`, through either
+  handle, and after each one the test asserts that no later issuance
+  from either handle carries the retired or dropped key's `kid`;
+- the first key: both handles issue concurrently on an empty memory
+  store, and the store then holds exactly one key, which signed both
+  tokens;
 - `Scopes` validation and `satisfies` against a model closure;
 - the metadata: `issuer` verbatim, `code_challenge_methods_supported`
   `["S256"]`, `scopes_supported` the declared names,
@@ -813,7 +852,7 @@ Each has a recommendation; the ADR or section named holds the reasoning.
 | D2 | One store trait or two? | Two: `GrantStore` and `SigningKeyStore` | ADR-0012 |
 | D3 | Where does the browser leg's state live? | In process, bounded, cookie-bound, like pending logins; codes and grants in the store | ADR-0012 |
 | D4 | Signing algorithm | Ed25519 only, through openidconnect's existing signer | ADR-0014 |
-| D5 | Who rotates keys? | Janiform, lazily at issuance, compare-and-set; plus a host call for immediate rotation | ADR-0014 |
+| D5 | Who rotates keys? | Janiform, lazily at issuance on the ring read from the store, compare-and-set; plus a host call for immediate rotation, seen by every instance's next issuance | ADR-0014 |
 | D6 | Default lifetimes | Access 5 min, code 60 s, refresh 7 d, grant 30 d, rotation 30 d, publish lead 1 h | Access tokens |
 | D7 | Resources per token | Exactly one; none or several refused with `invalid_target` | ADR-0013 |
 | D8 | `scope` claim expanded or not | Granted names, unexpanded | ADR-0015 |
@@ -832,7 +871,7 @@ Each has a recommendation; the ADR or section named holds the reasoning.
 | D21 | Client secrets | Host gives SHA-256 digests of 256-bit random secrets; Basic or post; no `private_key_jwt` yet | ADR-0016 |
 | D22 | How a host validates janiform's tokens | `resource_server` switches to the in-process issuer when one is configured; metadata names it | Host-facing surface |
 | D23 | `resource` at client credentials | Required, as at the code grant | ADR-0013 |
-| D24 | Store read per bearer request | None; grant revocation does not end live access tokens | Request flows |
+| D24 | Store read per bearer request | None; grant revocation does not end live access tokens. (Issuance reads the key store once per token, at `/token`, not per bearer request) | Request flows |
 | D25 | OpenID Connect discovery document | Not published; janiform is not an OpenID Provider; RFC 8414 metadata only | (this row) |
 | D26 | Public mint function | None | Host-facing surface |
 | D27 | New audit points and fields | `Authorize`, `Token`, `Revoke`; `client_id`, `grant_type`, `scope`, `resource` | Audit |
