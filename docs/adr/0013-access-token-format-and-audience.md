@@ -18,15 +18,16 @@ them).
 - **Format.** Every access token is a compact JWS. Its header is exactly
   `alg` (`EdDSA`, ADR-0014), `typ` `at+jwt` and `kid`. Its claims are the
   ones RFC 9068 section 2.2 requires: `iss`, `exp`, `aud`, `sub`,
-  `client_id`, `iat`, `jti`; plus `scope`, and for a user's token the
-  upstream claim of ADR-0017. No `nbf`, no `crit`, no `cty`, no other
-  claim.
+  `client_id`, `iat`, `jti`; plus `scope`, for a user's token the
+  upstream claim of ADR-0017, and the two revocation claims of D12:
+  `jf_grant` (user tokens only, the grant's id) and `jf_gen` (the
+  subject's generation). No `nbf`, no `crit`, no `cty`, no other claim.
   - `iss` is the configured authorization-server issuer, verbatim.
   - `aud` is one string: the resource the request named.
   - `client_id` is the client that made the token request.
   - `jti` is 16 bytes (128 bits) from a CSPRNG, base64url. It is
-    required but not tracked: janiform keeps no record of `jti`s seen,
-    and replay detection by `jti` is a separate matter, not decided here.
+    required but not tracked: janiform keeps no record of the `jti`s it
+    issues. Only a revoked one is listed, in the revocation list (D12).
   - `iat` is the host clock at issuance; `exp` is `iat` plus the access
     token lifetime, a host setting.
 - **One resource per token.** **Decided (D7):** an
