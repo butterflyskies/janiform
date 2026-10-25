@@ -108,7 +108,7 @@ give the issuer a path (`https://app.example.com/auth`), so that their own
 routes at the root are untouched; janiform's paths are then all under it,
 and the `/.well-known/` metadata route is the only one at the root.
 **Janiform owns the whole issuer prefix** (**Decided (D19a)**). The host
-does not compose the routes: `wrap(app)` takes the host's app router and
+does not compose the routes: `compose(app)` takes the host's app router and
 returns one in which janiform's routes and metadata are matched first
 and the app is the fallback (`nest(issuer_path, …)` with
 `fallback_service(app)`). A request on a janiform endpoint never reaches
@@ -118,7 +118,7 @@ reserved, not only the five endpoints. Lain ran each case on axum 0.8.9.
 axum's own overlap check would not give this: it refuses only a
 same-method overlap, and an app `GET /token` beside janiform's
 `POST /token`, or any app route beside an `any` route, builds quietly.
-Probing the composed router at startup was rejected, since a probe that
+`compose` starts nothing and sends nothing; it is the tested recipe in one call, and a host that re-wraps its result can still undo it, so the docs state the prefix's ownership too (Janus). Probing the composed router at startup was rejected, since a probe that
 finds a collision has already run the app's handler (Janus). Increment 1
 tests these cases.
 
@@ -170,7 +170,7 @@ let app = Router::new()
     .merge(rs.metadata())                                               // #29
     .nest("/auth", jf.routes().await?)
     .merge(mcp);
-let app = jf.wrap(app).await?; // new (D19a): janiform's routes and metadata first, app as fallback
+let app = jf.compose(app).await?; // new (D19a): janiform's routes and metadata first, app as fallback
 ```
 
 - `with_authorization_server` validates the configuration (zero
@@ -1330,7 +1330,7 @@ reasoning.
 | D17 | Upstream login continuation | **Decided:** an id in the pending login; callback redirects to the consent route; ADR-0005 amended by increment 3 | Request flows |
 | D18 | Reuse a live session at `/authorize` | **Decided:** yes, the session's person goes straight to consent. `prompt=login` and `max_age` are open, not ruled out: a second upstream trip is no fresh sign-in unless the IdP enforces reauthentication and janiform verifies its result (Janus) | Request flows |
 | D19 | Mounting and URLs | **Decided:** endpoints fixed under the issuer (an issuer with a path advised); metadata at the root; issuer origin equals the redirect URL's; janiform owns its paths, and a colliding app route is refused (how: D19a) | Components |
-| D19a | How janiform keeps its paths | **Decided:** `wrap(app)` composes: janiform's routes first, the app as fallback; the whole issuer prefix is reserved; no startup probe | Components |
+| D19a | How janiform keeps its paths | **Decided:** `compose(app)`: janiform's routes first, the app as fallback; the whole issuer prefix is reserved; no startup probe | Components |
 | D20 | CORS for browser-based clients | **Decided:** token, revocation, key set and metadata answer CORS for any origin without credentials; never the consent routes; `WWW-Authenticate` exposed on janiform's challenges; `/mcp` CORS is the host's. ADR-0011's metadata gets the same CORS in a follow-up after #29 | Request flows, Cross-origin requests |
 | D21 | Client secrets | Host gives SHA-256 digests of 256-bit random secrets; Basic or post; no `private_key_jwt` yet | ADR-0016 |
 | D22 | How a host validates janiform's tokens | `resource_server` switches to the in-process issuer when one is configured; metadata names it | Host-facing surface |
