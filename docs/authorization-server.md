@@ -751,9 +751,9 @@ ADR-0014 records this.
 1. **Key ages are measured on a monotonic reading.** ADR-0004's host clock
    gains one if it lacks it (it has only `now() -> SystemTime` today,
    `src/clock.rs`): std `Instant` by default, drivable in tests. Janiform's
-   own key ring is reloaded once it is 5 minutes old. An external key set
-   is refreshed at 5 minutes, with a hard deadline at 15 minutes, both
-   host-configurable. The provider's `max-age` may cause an earlier
+   own key ring has a hard deadline at 5 minutes (it is reloaded before
+   it reaches it). An external key set is refreshed at 5 minutes, with a
+   hard deadline at 15 minutes. All are host-configurable. The provider's `max-age` may cause an earlier
    refresh, never a later one. The age counts from the last *successful*
    load.
 2. **Past the deadline, fail closed.** Every request checks the deadline,
@@ -1311,7 +1311,7 @@ reasoning.
 | D25 | OpenID Connect discovery document | Not published; janiform is not an OpenID Provider; RFC 8414 metadata only | (this row) |
 | D26 | Public mint function | None | Host-facing surface |
 | D27 | New audit points and fields | `Authorize`, `Token`, `Revoke`; `client_id`, `grant_type`, `scope`, `resource` | Audit |
-| D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring 5 min; an external key set refreshed at 5 min with a 15-min hard deadline, host-configurable, never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
+| D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring: hard deadline 5 min; an external key set refreshed at 5 min with a 15-min hard deadline, host-configurable, never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
 | D29 | A resource URI whose path ends in `/` | **Decided:** kept exactly, not refused; its metadata is at `/.well-known/oauth-protected-resource` followed by the path, slash included (RFC 9728 section 3.1 removes only a slash straight after the host). Lifts the refusal of `058e453`; tracked on #24 | ADR-0011 |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
