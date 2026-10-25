@@ -39,8 +39,10 @@ use serde_json::{json, Map, Value};
 use super::oracle;
 use super::ring_model::{server, TestStore};
 use super::{Holder, IssueError, TokenRequest};
+use crate::bearer::{Bearer, Refusal};
 use crate::clock::{Clock, ManualClock};
 use crate::keys::{KeyState, SigningKeyStore};
+use crate::resource::{check_resource, Challenges, ProtectedResource};
 
 const ISSUER: &str = "https://app.test/oauth";
 const RESOURCE: &str = "https://app.test/mcp";
@@ -298,8 +300,11 @@ async fn the_oracle_refuses_a_token_signed_by_an_unpublished_key_or_for_another_
 /// A signer paused after `load()` while other handles rotate (ADR-0014,
 /// "a signing budget bounds staleness"): within the 30-second budget it
 /// signs with the key it read, which was Current then and stays published
-/// until the token's `exp`; past the budget it reads the ring again and
-/// signs with the new Current key, never the one dropped as compromised.
+/// until the token's `exp`, so the token verifies through janiform's own
+/// validator, reloaded from the store after lazy rotation has run, until
+/// one second before `exp`, and is refused only as expired at it; past the
+/// budget it reads the ring again and signs with the new Current key,
+/// never the one dropped as compromised, and that token verifies too.
 #[tokio::test]
 async fn a_paused_signer_signs_from_its_snapshot_within_the_budget_and_rereads_past_it() {
     for rotations in [1usize, 2] {
@@ -343,6 +348,35 @@ async fn a_paused_signer_signs_from_its_snapshot_within_the_budget_and_rereads_p
             let token = s.issue(&req, &dyn_clock).await.unwrap();
             let kid = segment(&token, 0)["kid"].as_str().unwrap().to_string();
             let ring = store.inner.load().await.unwrap();
+            let validator = validator(&s);
+            assert_eq!(
+                validator.verify(&token, &dyn_clock).await.err(),
+                None,
+                "rotations {rotations}, pause {pause}: refused when signed"
+            );
+            let exp = segment(&token, 1)["exp"].as_u64().unwrap();
+            let at_exp = SystemTime::UNIX_EPOCH + Duration::from_secs(exp);
+            // One second before `exp`: lazy rotation has dropped every
+            // Retired key whose window has passed, and the validator reads
+            // the ring again from the store.
+            clock.advance(
+                (at_exp - Duration::from_secs(1))
+                    .duration_since(clock.now())
+                    .unwrap(),
+            );
+            s.signing_ring(&dyn_clock).await.unwrap();
+            assert!(s.own_keys.load_now(&dyn_clock).await);
+            assert_eq!(
+                validator.verify(&token, &dyn_clock).await.err(),
+                None,
+                "rotations {rotations}, pause {pause}: refused before exp"
+            );
+            clock.advance(Duration::from_secs(1));
+            assert_eq!(
+                validator.verify(&token, &dyn_clock).await.err(),
+                Some(Refusal::Expired),
+                "rotations {rotations}, pause {pause}: at exp"
+            );
             if pause <= 30 {
                 assert_eq!(kid, k1, "within the budget the snapshot's key signs");
                 let exp = segment(&token, 1)["exp"].as_u64().unwrap();
@@ -364,6 +398,21 @@ async fn a_paused_signer_signs_from_its_snapshot_within_the_budget_and_rereads_p
             }
         }
     }
+}
+
+/// Janiform's own validator for `RESOURCE`, reading `s`'s key store
+/// through `s`'s copy of the ring (D22), as `resource_server` builds it.
+fn validator(s: &super::AuthorizationServer) -> Bearer {
+    let checked = check_resource(RESOURCE).unwrap();
+    Bearer::own(
+        ISSUER,
+        s.own_keys.clone(),
+        vec![UPSTREAM.to_string()],
+        s.scopes.clone(),
+        s.config.access_token_ttl(),
+        &ProtectedResource::new(RESOURCE),
+        Challenges::new(&checked.metadata_url, None),
+    )
 }
 
 /// The ring a memory store holds, read synchronously: its `load` future is
