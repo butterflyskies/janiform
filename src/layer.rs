@@ -28,7 +28,10 @@ pub const SESSION_COOKIE: &str = "__Host-janiform_session";
 /// A tower layer that attaches a [`Principal`] to the request extensions
 /// when the request authenticates, and attaches nothing otherwise. It never
 /// rejects a request; handlers that need a caller take [`Principal`] as an
-/// extractor, which answers 401.
+/// extractor. In cookie mode its rejection is a bare 401. In bearer mode it
+/// is the resource's challenge: 401 when the token is missing or refused,
+/// 403 with `insufficient_scope` when a valid token lacks the scope
+/// (ADR-0011).
 ///
 /// It runs in one of two modes, chosen by how it is made:
 ///
