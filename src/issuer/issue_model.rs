@@ -7,9 +7,10 @@
 //! the nanosecond. A model written from the design's Access tokens table
 //! decides whether a token is issued and, when it is, writes out its exact
 //! header and claims; the test decodes the token itself and compares.
-//! Every token is also checked by the independent oracle (`oracle.rs`): a
-//! second JOSE implementation verifies its signature against the published
-//! key set, and RFC 9068's claim rules are applied as written there. A copy
+//! Every token is also checked by the independent oracle (`oracle.rs`): it
+//! parses the token itself, verifies its signature with `ring`'s Ed25519
+//! against the published key set, and applies RFC 9068's rules as written
+//! there. A copy
 //! with one signature byte changed must fail the oracle, so the oracle is
 //! seen to refuse.
 //!
@@ -241,10 +242,10 @@ async fn run(cases: Vec<Case>) -> Result<(), TestCaseError> {
         prop_assert_eq!(claims, want);
 
         let published = ring.published();
-        let checked = oracle::verify(&token, &published, ISSUER);
+        let checked = oracle::verify(&token, &published, ISSUER, &current[0]);
         prop_assert!(checked.is_ok(), "oracle refused: {:?}", checked);
         prop_assert!(
-            oracle::verify(&tampered(&token), &published, ISSUER).is_err(),
+            oracle::verify(&tampered(&token), &published, ISSUER, &current[0]).is_err(),
             "oracle accepted a changed signature"
         );
     }
@@ -281,14 +282,17 @@ async fn the_oracle_refuses_a_token_signed_by_an_unpublished_key_or_for_another_
         generation: 0,
     };
     let token = s.issue(&req, &clock).await.unwrap();
-    let published = store.inner.load().await.unwrap().published();
-    assert!(oracle::verify(&token, &published, ISSUER).is_ok());
-    assert!(oracle::verify(&token, &published, "https://app.test/other").is_err());
+    let ring = store.inner.load().await.unwrap();
+    let kid = ring.current().unwrap().kid().to_string();
+    let published = ring.published();
+    assert!(oracle::verify(&token, &published, ISSUER, &kid).is_ok());
+    assert!(oracle::verify(&token, &published, "https://app.test/other", &kid).is_err());
+    assert!(oracle::verify(&token, &published, ISSUER, "another-kid").is_err());
     // The same key id, published with another key's x.
     let mut wrong = published.clone();
     let other = crate::keys::SigningKey::new([9; 32], SystemTime::UNIX_EPOCH, KeyState::Next);
     wrong["keys"][0]["x"] = other.public_jwk()["x"].clone();
-    assert!(oracle::verify(&token, &wrong, ISSUER).is_err());
+    assert!(oracle::verify(&token, &wrong, ISSUER, &kid).is_err());
 }
 
 /// A signer paused after `load()` while other handles rotate (ADR-0014,
