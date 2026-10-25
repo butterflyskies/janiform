@@ -1,5 +1,6 @@
 //! A resource server's public face (ADR-0011): its protected resource
-//! metadata (RFC 9728), served at both well-known locations, and the
+//! metadata (RFC 9728), served at the well-known URL formed from the
+//! resource (RFC 9728, section 3.1), and the
 //! `WWW-Authenticate` challenge its refusals carry.
 
 use axum::response::{IntoResponse, Response};
