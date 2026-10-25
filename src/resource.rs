@@ -165,8 +165,7 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
     }
     // A path that ends in `/` is kept: `/mcp` and `/mcp/` are distinct
     // resources, and a client compares the metadata's `resource` with the
-    // URL it connected to (RFC 9728, section 3.3).  Only the slash that ends
-    // a bare origin is removed, below.
+    // URL it connected to (RFC 9728, section 3.3).
     // The slash that ends a bare host is removed before the well-known
     // path is inserted (RFC 9728, section 3.1).
     let path = match url.path() {
@@ -454,6 +453,10 @@ mod tests {
         assert_eq!(
             check_resource("https://x/mcp//").unwrap().metadata_path,
             "/.well-known/oauth-protected-resource/mcp//"
+        );
+        assert_eq!(
+            check_resource("https://x//").unwrap().metadata_path,
+            "/.well-known/oauth-protected-resource//"
         );
         assert_eq!(
             check_resource("https://x/mcp").unwrap().metadata_path,
