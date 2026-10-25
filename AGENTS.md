@@ -76,9 +76,18 @@ agreement, and it cannot be slipped in as a refactor.
    (`src/principal.rs`):
    - `subject` is the ID token's `sub`, verbatim, or in bearer mode the
      access token's `sub` (ADR-0010).
-   - `issuer` is the configured `ProviderConfig::issuer_url`, verbatim, not
-     a value read from the token (`src/oidc.rs`, `discover` and `callback`;
-     `src/bearer.rs`).
+   - `issuer` is always a configured issuer, chosen by a claim janiform
+     signed itself where there is a choice, never a value copied from the
+     token (ADR-0017, which amends this entry). For a session, and for a
+     bearer token from an external authorization server, it is
+     `ProviderConfig::issuer_url`, verbatim (`src/oidc.rs`, `discover` and
+     `callback`; `src/bearer.rs`). For a token janiform's own authorization
+     server issued (D22): a user's token, which carries `jf_idp`, gives the
+     configured upstream issuer that claim names (today only
+     `ProviderConfig::issuer_url`; any other value is refused with
+     `upstream`), and a client's token, which carries none, gives the
+     authorization server's issuer, `AuthorizationServerConfig::issuer`
+     (`Bearer::verify` in `src/bearer.rs`).
    - `session` is `Some` for a principal from a session and `None` for one
      from a bearer access token, which has no session (ADR-0010).
    - A subject means something only together with its issuer: the field doc

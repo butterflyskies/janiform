@@ -1,7 +1,16 @@
 # ADR-0014: Ed25519 signing keys, rotated through the key store with overlap
 
 ## Status
-Proposed (#25). Nothing here is built.
+Proposed (#25). Increment 1 built the Ed25519 keys from 32-byte seeds
+with RFC 7638 key ids, the three-state ring, lazy rotation by
+compare-and-set before each signing with the 30 s signing budget, and
+`rotate_signing_key(compromised)` (`src/keys.rs`, `src/issuer.rs`); and
+the own validator's copy of the ring (`src/own_keys.rs`): reloaded from
+half its deadline and on an unknown `kid`, each on its own stamp of the
+interval, refused past its hard deadline on the monotonic reading (D28),
+and moving only forward in generation. EdDSA is still verified by
+openidconnect's plain `verify`, not `verify_strict` (design, RFC 8725
+section 3.4), and the published key set has no route yet.
 
 ## Context
 Issuing tokens (ADR-0013) means janiform holds private keys for the first

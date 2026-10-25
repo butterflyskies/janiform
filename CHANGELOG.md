@@ -48,10 +48,18 @@ release has to change.
   among the configured upstream issuers (a user's, with that issuer), or,
   with no `jf_idp`, the client's, with the authorization server as issuer
   (ADR-0017). New refusal tags, logged at `debug`: `upstream` (a `jf_idp`
-  naming no configured upstream) and `stale_keys` (the validator's copy
-  of the key ring is past its deadline). The copy is reloaded from half
-  the deadline and on an unknown key id, measured on the clock's monotonic
-  reading, and a failed reload never resets its age (D28). The metadata
+  naming no configured upstream), `stale_keys` (the validator's copy
+  of the key ring is past its deadline) and `lifetime` (an `exp` more
+  than the access token lifetime plus 60 s after the host clock, D28:
+  `exp − now ≤ access token lifetime + 60 s`). The copy is reloaded from
+  half the deadline and on an unknown key id, measured on the clock's
+  monotonic reading, and a failed reload never resets its age (D28). The
+  two reloads are each limited to one attempt per
+  `ProviderConfig::jwks_refetch_interval`, on separate stamps, so a
+  routine reload never spends the interval that lets a new key's first
+  token reload the copy (ADR-0014). The copy only moves forward in the
+  ring's generation: a ring older than the one it holds, from a late
+  rotation or load, is ignored and does not reset its age. The metadata
   names the authorization server's issuer and the advertised scopes. The
   resource must be one the authorization server issues for
   (`OidcError::InvalidUrl`), and a required scope a declared one
@@ -154,11 +162,19 @@ release has to change.
 
 ### Breaks
 - `ConfigError` gains `ZeroDuration`, `FractionalAccessTokenTtl`,
-  `PublishLeadNotBelowRotation`, `InvalidIssuer`, `IssuerOrigin`,
-  `IssuerIsUpstream`, `NoResource` and `InvalidResource`. On this branch
+  `PublishLeadNotBelowRotation`, `RefetchIntervalNotBelowHalfDeadline`,
+  `InvalidIssuer`, `IssuerOrigin`, `IssuerIsUpstream`, `NoResource` and
+  `InvalidResource`. On this branch
   `ConfigError` is still `#[non_exhaustive]`, so a host's `match` already
   has a wildcard arm; once `#[non_exhaustive]` is dropped repo-wide, a
   host that matches it exhaustively adds these arms.
+- `with_authorization_server` refuses a
+  `ProviderConfig::jwks_refetch_interval` that is not shorter than half
+  the key ring deadline (`ConfigError::RefetchIntervalNotBelowHalfDeadline`):
+  the interval also spaces the reloads of the own key ring's copy, due
+  from half its deadline, and could otherwise hold one back until the
+  copy was past it, refusing every own token. The defaults (60 s and
+  300 s) are accepted.
 - A host's own `Clock` that drives `now()` in its tests and wants
   janiform's key cache ages to follow implements `Clock::monotonic`;
   without it the default reads `Instant`.
