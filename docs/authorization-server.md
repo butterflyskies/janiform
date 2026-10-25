@@ -148,7 +148,7 @@ let clients = Clients::new([
         .resources(["https://app.example.com/mcp"]),
 ])?;
 
-// New. #[non_exhaustive], built by `new` and `with_*` like ProviderConfig.
+// New. Private fields, built by `new` and `with_*` like ProviderConfig.
 let server = AuthorizationServerConfig::new(
     "https://app.example.com/oauth",      // issuer
     ["https://app.example.com/mcp"],      // the resources it issues for
@@ -177,8 +177,10 @@ let app = jf.compose(app).await?; // new (D19a): janiform's routes and metadata 
   lifetimes; a resource that fails `check_resource` (#29), applied whole:
   `https`, or `http` only for a loopback host, a trailing slash kept as written (D29); an
   issuer that is not `https`; an issuer whose origin differs from the
-  redirect URL's) and fails with a `ConfigError` variant; `ConfigError` is
-  `#[non_exhaustive]`, so new variants are not a break.
+  redirect URL's) and fails with a `ConfigError` variant. `ConfigError` is
+  a plain enum: a new variant is a break, taken when needed and noted in
+  the CHANGELOG (maintainer: "We can break the API later"; janiform
+  drops `#[non_exhaustive]` repo-wide, Lain's PR).
 - **`resource_server` with an authorization server configured**
   (**Decision for review (D22)**): the resource must be one the
   authorization server issues for; the validator checks `iss` against
@@ -889,8 +891,9 @@ pending-authorization table is in process (D3), and so per instance
 
 ## Audit
 
-`AuditPoint` and `AuditRecord` are `#[non_exhaustive]` (`src/audit.rs`),
-so new points and fields are not breaks. Proposed (**Decision for review
+`AuditPoint` and `AuditRecord` (`src/audit.rs`) gain points and fields.
+Once Lain's repo-wide PR drops `#[non_exhaustive]`, each addition is a
+break, noted in the CHANGELOG. Proposed (**Decision for review
 (D27)**): new points `Authorize` (the consent answer), `Token` (every
 token request outcome, each grant) and `Revoke`; and new optional record
 fields `client_id`, `grant_type`, `scope` and `resource`. A record never
