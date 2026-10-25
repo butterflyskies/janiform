@@ -1,9 +1,10 @@
 # ADR-0017: A token janiform issues names the same principal its session would
 
 ## Status
-Proposed (#25). Nothing here is built. The whole of this ADR is
-**Decision for review (D1)**: it would amend AGENTS.md invariant 3 and
-ADR-0010's "issuer is the configured issuer" when built.
+Proposed (#25). Nothing here is built. The whole of this ADR is D1,
+**Decided (D1)** by the maintainer in the #30 design thread as
+proposed. It would amend AGENTS.md invariant 3 and ADR-0010's "issuer is
+the configured issuer" when built.
 
 ## Context
 `Principal { subject, issuer, session }` (`src/principal.rs`) names a
@@ -38,13 +39,32 @@ them.
 - **A client's token** carries `sub` equal to its `client_id` and no
   `jf_idp` claim. The principal is `{ subject: client_id, issuer: the
   authorization server's issuer }`.
+- **No `client:` prefix** on a service account's `sub`. Janiform is
+  compiled into the app, and its tokens are read only by the janiform in
+  that same app, which tells a user from a client by `jf_idp` and gives
+  each its own issuer. A prefix would protect only readers janiform does
+  not design for.
+- **The validator holds two issuer fields.** The expected `iss`, which a
+  token must carry: for a token janiform issued itself, janiform's own
+  issuer. And the principal's issuer: for a user's token, the configured
+  upstream chosen by `jf_idp`; for a client's token, the authorization
+  server's issuer. Neither is a value copied from the token.
+- **In external authorization server mode `jf_idp` is ignored
+  outright.** When the resource server validates tokens another
+  authorization server issued, the principal's issuer is the configured
+  issuer, as ADR-0010 has it, whatever `jf_idp` the token carries.
+  Otherwise an outside issuer could name any configured upstream in the
+  claim and claim that upstream's users. The identity mapping runs only
+  after the token has passed RFC 9068 validation against the trusted
+  configuration (design, Access tokens).
 - **The issuer is always a configured value.** The claim chooses among
   issuers the host configured; it is never copied into the principal. A
   token whose claim names no configured upstream is refused (a new
   refusal tag, `upstream`).
 - **Janiform holds the invariant on both sides:** every user token it
   signs carries the claim, every client token does not, and a client
-  token's `sub` equals its `client_id`. Increment 1 tests both.
+  token's `sub` equals its `client_id`. Increment 1 tests both (see
+  Consequences).
 
 ## Alternatives considered
 - **The authorization server as every principal's issuer.** No claim and
@@ -58,6 +78,10 @@ them.
 - **Telling users from clients by `sub == client_id`.** An upstream
   subject can equal a client id, and then a user could be read as a
   service, or the reverse.
+- **A `client:` prefix on a service account's `sub`.** It keeps the two
+  kinds apart for a reader that sees only `sub`. No such reader exists:
+  janiform's tokens are read by the janiform in the same app, which has
+  `jf_idp`.
 - **Encoding the upstream issuer into `sub`** (for example length-prefixed
   as in ADR-0007). Third-party resource servers would see an unfamiliar
   `sub`, and janiform would have to parse its own claims to undo it.
@@ -69,12 +93,22 @@ them.
   `ProviderConfig::issuer_url`, verbatim, not a value read from the
   token" to "a configured issuer, chosen by a claim janiform signed
   itself, never a value copied from the token".
-- The mapping lives in janiform's validator for its own tokens. A remote
-  janiform resource server validating through discovery
-  (`bearer_layer`) would see the authorization server as the issuer of
-  every token unless it is told the same mapping; that is follow-up work.
-- Third-party resource servers see `sub` unique only together with
-  `jf_idp`. With one upstream and service-account ids chosen not to
+- The mapping lives in janiform's validator for its own tokens.
+- Third-party resource servers are not a reader janiform designs for
+  (D1). One that reads janiform's tokens anyway sees `sub` unique only
+  together with `jf_idp`. With one upstream and service-account ids chosen not to
   collide with upstream subjects (ADR-0016), `sub` alone is unambiguous.
 - A later SAML upstream maps in the same way: its configured issuer
   becomes another value the claim may name.
+- Increment 1 tests:
+  - D1's invariants as proptests, each with a mutant: every user token
+    carries `jf_idp`, no client token does, `jf_idp` only ever names a
+    configured issuer, and one naming an unconfigured issuer is refused.
+  - The identity round trip: issuing and validating a user token
+    reproduces exactly the cookie session's principal, its upstream
+    issuer included. Cases: equal `sub` strings from two upstream
+    issuers, and a user `sub` equal to a `client_id`; the identities
+    stay distinct, or the configuration is refused.
+  - A mutant that honours `jf_idp` in external authorization server
+    mode.
+  - Increment 1's PR gets all four review lenses.

@@ -25,7 +25,8 @@ verifying at any validator that refetches, whether or not tokens signed by
 it are still live.
 
 ## Decision
-- **Algorithm.** **Decision for review (D4):** janiform signs with EdDSA
+- **Algorithm.** **Decided (D4)** by the maintainer in the #30 design
+  thread: janiform signs with EdDSA
   over Ed25519 only, through openidconnect's
   `CoreEdDsaPrivateSigningKey`. No new dependency, and no RSA or ECDSA
   private-key operation, so neither advisory ignore is reopened. Increment
@@ -35,7 +36,8 @@ it are still live.
   its 32-byte Ed25519 seed. openidconnect builds a
   `CoreEdDsaPrivateSigningKey` only from PEM (`from_ed25519_pem`), so key
   generation moves `ed25519_pem` from `tests/common/fake_idp.rs` into
-  `src`: a seed from `rand`, behind the fixed 16-byte PKCS#8 DER prefix of
+  `src`: a seed from the OS random number generator through `rand` (RFC
+  8725 section 3.5), behind the fixed 16-byte PKCS#8 DER prefix of
   an Ed25519 private key, base64 in a `PRIVATE KEY` PEM. The signer wraps
   the stored seed the same way when it signs. `rand` and `base64` are
   already dependencies.
@@ -133,7 +135,7 @@ it are still live.
 - Every issuance costs one key store read. Bearer validation costs none.
 - The key store holds private seeds; the host protects them at rest
   (ADR-0012).
-- A remote validator (another process using `bearer_layer`) learns a new
+- A remote validator (another process using `resource_server`) learns a new
   key only through ADR-0008's unknown-`kid` refetch, so one whose interval
   an attacker keeps spending may refuse new-key tokens for up to an
   interval after a rotation (ADR-0010, Consequences). The publish lead
@@ -152,7 +154,8 @@ it are still live.
   accept this window and say so, or give the in-process key source a
   bounded cache lifetime on the host clock (a reload at most once per
   interval whatever the `kid`), which closes it at the cost of a periodic
-  store read per instance.
+  store read per instance. The second is **Decided (D28)**; its shape is
+  on the design page (Signing keys and rotation).
 - Third-party validators must support EdDSA.
 - The `deny.toml` ignore reasons stay true, and their wording should say
   "RSA" and "ECDSA" private-key operations, which it already does.

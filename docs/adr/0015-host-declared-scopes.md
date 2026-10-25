@@ -2,7 +2,7 @@
 
 ## Status
 Proposed (#25, with #26 folded in). Nothing here is built. When built, it
-amends ADR-0011 (in review, janiform#29), "One scope, so no hierarchy".
+amends ADR-0011 (janiform#29, merged as `70a7c38`), "One scope, so no hierarchy".
 
 ## Context
 Scopes are named in five places in an authorization server and the
@@ -14,7 +14,7 @@ token endpoint (what may be granted), the authorization server metadata
 they drift: a scope the consent page describes that the token endpoint
 refuses, or a challenge naming a scope no client can obtain.
 
-ADR-0011 (in review, janiform#29) builds the resource-server half: a
+ADR-0011 (janiform#29, merged as `70a7c38`) builds the resource-server half: a
 `ProtectedResource` may require one scope (`with_scope`), checked by exact
 string comparison after every check of ADR-0010, listed alone in the
 protected resource metadata and named in the challenge. It refuses

@@ -23,7 +23,10 @@ them).
   claim.
   - `iss` is the configured authorization-server issuer, verbatim.
   - `aud` is one string: the resource the request named.
-  - `jti` is 16 bytes from a CSPRNG, base64url.
+  - `client_id` is the client that made the token request.
+  - `jti` is 16 bytes (128 bits) from a CSPRNG, base64url. It is
+    required but not tracked: janiform keeps no record of `jti`s seen,
+    and replay detection by `jti` is a separate matter, not decided here.
   - `iat` is the host clock at issuance; `exp` is `iat` plus the access
     token lifetime, a host setting.
 - **One resource per token.** **Decision for review (D7):** an
@@ -34,14 +37,17 @@ them).
   (**Decision for review (D23)**). There is no default audience.
 - **The resource is compared verbatim**, as ADR-0010 compares it with
   `aud`. When the host configures it, it is checked as a resource server
-  checks it: ADR-0010's `check_resource` (absolute, no fragment), and,
-  once ADR-0011 (in review, janiform#29) lands, its rule that the URI
-  must yield a metadata URL.
+  checks it: with `check_resource` (ADR-0011, janiform#29, merged as
+  `70a7c38`), applied whole: `https`, or `http` only for a loopback
+  host, and no trailing slash, as well as yielding a metadata URL.
 - **The round trip is the contract.** Every token janiform issues is
   accepted by janiform's own bearer validator (ADR-0010) for its resource,
   and refused for any other. That validator is the same code in
   `src/bearer.rs`, with an in-process key source (ADR-0014), not a second
-  validator.
+  validator. All seven RFC 9068 section 2.2 claims are required by the
+  validator (Lain's PR, number to follow), for janiform's own tokens and
+  an external authorization server's alike: a token missing one is
+  refused, and the challenge says `invalid_token`.
 - **Lifetimes are host settings with defaults.** **Decision for review
   (D6):** access token 5 minutes. Janiform refuses a zero lifetime, as
   `Janiform::new` refuses a zero `session_ttl`.
@@ -81,3 +87,7 @@ them).
   ADR-0010's tag for it.
 - Third-party resource servers must support EdDSA to verify janiform's
   tokens (ADR-0014).
+- RFC 8725: the format meets section 3.2 (EdDSA only), 3.8 (`iss` the
+  configured issuer), 3.9 (exactly one `aud`), 3.11 (`typ: at+jwt`) and
+  3.12 (no ID tokens issued; `aud` a resource, never a client id); the
+  design page's table in Security invariants maps every section.

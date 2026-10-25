@@ -9,7 +9,9 @@ direction, not a record. The decisions it rests on are proposed as
 an ADR disagree, the ADR is right.
 
 Every choice the maintainer has not yet made is marked **Decision for
-review (Dn)**, with a recommendation. The list of them is at the end
+review (Dn)**, with a recommendation. A choice the maintainer has made in
+the #30 design thread is marked **Decided (Dn)**, and the text states what
+was decided. The list of them is at the end
 ([Decisions for review](#decisions-for-review)).
 
 It builds on what `main` has: the OpenID Connect client (`src/oidc.rs`,
@@ -46,8 +48,8 @@ new, and its name is provisional.
 Today janiform has two roles. Toward the company's identity provider it
 is an OpenID Connect client: `/login`, `/callback` and `/logout` sign a
 person in and create a session. Toward MCP clients it is a resource
-server: `bearer_layer` (and, with #29, `resource_server`) accepts access
-tokens some other authorization server issued.
+server: `resource_server` (#29) accepts access tokens some other
+authorization server issued.
 
 With #25 it gains a third role, an authorization server for the host's
 own resources, "batteries included". An MCP client registers (or is
@@ -116,7 +118,7 @@ let scopes = Scopes::new([
     Scope::new("notes:read", "Read your notes").advertised(),
     Scope::new("notes:write", "Create and change your notes").implies(["notes:read"]),
 ])?
-.with_default(["notes:read"]);
+.with_default(["notes:read"])?;
 
 // New. Pre-registered clients (ADR-0016). Secrets are given as SHA-256
 // digests of 256-bit random secrets.
@@ -154,9 +156,10 @@ let app = Router::new()
 ```
 
 - `with_authorization_server` validates the configuration (zero
-  lifetimes, a resource that fails ADR-0010's `check_resource`, an issuer
-  that is not `https`, an issuer whose origin differs from the redirect
-  URL's) and fails with a `ConfigError` variant; `ConfigError` is
+  lifetimes; a resource that fails `check_resource` (#29), applied whole:
+  `https`, or `http` only for a loopback host, and no trailing slash; an
+  issuer that is not `https`; an issuer whose origin differs from the
+  redirect URL's) and fails with a `ConfigError` variant; `ConfigError` is
   `#[non_exhaustive]`, so new variants are not a break.
 - **`resource_server` with an authorization server configured**
   (**Decision for review (D22)**): the resource must be one the
@@ -234,11 +237,13 @@ From here on, a refusal redirects to that URI with `error`, the request's
    `scope` gives the declared default (D9).
 
 The request is then held as a pending authorization in a bounded
-in-process table (D3), keyed by a 256-bit random id, bound to the browser
-by a `__Host-janiform_authorize` cookie with the attributes of ADR-0005,
-and alive for `LOGIN_TTL`. The table has a bound like
-`MAX_PENDING_LOGINS`, never evicts a live entry early, and answers 503
-when full.
+in-process table (**Decided (D3)**), keyed by a 256-bit random id, bound
+to the browser by a `__Host-janiform_authorize` cookie with the
+attributes of ADR-0005, and alive for `LOGIN_TTL`. The table has a bound
+like `MAX_PENDING_LOGINS`, never evicts a live entry early, and answers
+503 when full. The table, and so its bound, is per instance: the browser
+leg needs sticky routing, as login does (janiform#31 lists what running
+without it would need).
 
 **Who is signing in.** If the request carries a live janiform session
 cookie, its principal is used (**Decision for review (D18)**;
@@ -248,25 +253,36 @@ janiform starts the upstream login itself, through the same `Oidc` code
 path as `/login`, with the pending authorization id recorded in the
 pending login (`Pending` in `src/oidc.rs` gains a field). The callback
 runs ADR-0005's checks unchanged, creates the session as today, and,
-finding the id, redirects to `{issuer}/consent` instead of `AFTER_AUTH`
-(**Decision for review (D17)**). The continuation is an id janiform made
-and holds, never a URL from the request, so this is not the `return_to`
-ADR-0005 deferred as an open redirect. Recommendation: build it in
-increment 3 and amend ADR-0005's "After login and logout the browser is
-redirected to `/`" in the same PR.
+finding the id, redirects to `{issuer}/consent` instead of `/`
+(`AFTER_AUTH`) (**Decided (D17)**). The continuation is an id janiform
+made and holds, never a URL from the request, so this is not the
+`return_to` ADR-0005 deferred as an open redirect. It is built in
+increment 3, and ADR-0005's "After login and logout the browser is
+redirected to `/`" now reads "to `/`, or to the consent route when the
+login was started by an authorization", amended by increment 3.
+
+The two `LOGIN_TTL` windows start at different times: the pending
+authorization's at `/authorize`, the pending login's when janiform starts
+the upstream login, which may be later. A slow login can therefore
+outlive the pending authorization. The callback still creates the
+session, and the consent route answers 400 because the pending
+authorization has expired; the client starts again.
 
 Today `Janiform::routes()` builds a new `Oidc` on every call (`src/lib.rs`),
 each with its own pending-login table. The callback that completes an
 authorization's login must be the instance that started it, so the
 handle has to build one `Oidc` and share it between `routes()` and the
 authorization server routes. That is an internal change in increment 3.
+It fixes this inside one process, not across processes (janiform#31).
 
 **`GET {issuer}/consent`** renders the consent page for the pending
 authorization named by the cookie, for the principal of the live
 session. The page shows the client (its name, how it was registered, the
 redirect URI's host, a warning for a localhost-only client), the resource,
 and each requested scope with its description and the scopes it implies.
-It carries a form whose hidden token is the pending id. The response
+It carries a form whose hidden token is the pending id. With no live
+pending authorization for the cookie (none, used, or older than
+`LOGIN_TTL`), it answers 400 on janiform's error page. The response
 sets `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options:
 DENY`, `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
 
@@ -302,16 +318,23 @@ Failures 1 to 5 answer 400 on janiform's error page (403 for 1). On
 (256-bit random, 60 s default lifetime, D6) and stored as its digest with
 the client, redirect URI, code challenge, principal, granted scopes and
 resource, and the browser is redirected to the redirect URI with `code`,
-`state` and `iss`. A code is never issued from a `GET`.
+`state` and `iss`. A code is never issued from a `GET`. `put_code` is
+refused when the principal or the client already holds the store's cap
+of live codes ([The stores](#the-stores)); then no code is created.
 
 **`POST {issuer}/token` with `grant_type=authorization_code`.** Checks, in
 order:
 
 1. Client authentication: a confidential client as above; a public client
    by `client_id` alone. Otherwise `invalid_client`.
-2. `take_code(digest)` (ADR-0012), which removes the code atomically.
-   `Unknown`: `invalid_grant`. `Redeemed { grant }`: the grant is revoked
-   (RFC 6749 section 4.1.2), and the answer is `invalid_grant`.
+2. `take_code(digest, grant, now)` (ADR-0012), with a new grant id
+   janiform made. In one atomic step the code moves to `Redeemed { grant
+   }` and a grant record with that id appears as `Pending`. `Unknown`:
+   `invalid_grant`. `Redeemed { grant }`: that grant is revoked (RFC 6749
+   section 4.1.2), and the answer is `invalid_grant`. Revocation is sticky
+   on a `Pending` grant. `AtCapacity` (the grant cap, [The
+   stores](#the-stores)): the code is spent, and no grant or token
+   results.
 3. The code was issued to this client; otherwise `invalid_grant`.
 4. `redirect_uri` is present and equals the code's (RFC 6749 section
    4.1.3); otherwise `invalid_grant`.
@@ -320,14 +343,25 @@ order:
    compared in constant time, with a verifier of 43 to 128 characters of
    RFC 7636's alphabet; otherwise `invalid_grant`.
 7. `resource`, if present, equals the code's; otherwise `invalid_target`.
-8. Issue the access token, and a refresh token if the client is
-   registered for the `refresh_token` grant (D11). The grant (with its
-   first refresh token) is stored before the response is sent.
+8. `activate_grant(grant, refresh)`: compare-and-set `Pending → Active`,
+   storing the first refresh token (if the client is registered for the
+   `refresh_token` grant, D11) in the same step. It fails on `Revoked`,
+   and the answer is then `invalid_grant` with no token. On `Activated`,
+   issue the access token and that refresh token. The grant is active
+   before the response is sent.
 
 Taking the code before the other checks means a stolen code presented by
 the wrong client is spent. It was compromised already, and taking first
 is what makes redemption single-use without a second round trip to the
 store.
+
+Reserving the grant at the take is what lets a replay win against the
+first redemption. A replay that arrives while the winner is between steps
+2 and 8 finds `Redeemed`, revokes the `Pending` grant, and the winner's
+activation then fails: neither request gets a token, and no live grant
+remains. Only the request that took the code activates its grant, so a
+grant left `Pending` by a later refusal or an audit `Reject` yields
+nothing.
 
 ### Refresh with rotation (increment 4)
 
@@ -337,16 +371,20 @@ rotates, for public and confidential clients alike (**Decision for review
 citing the OAuth 2.1 draft, section 4.3.1).
 
 1. Client authentication, as above.
-2. The refresh token's digest is read. Unknown, expired, of a revoked
-   grant, or of another client: `invalid_grant`.
-3. A used token: the grant is revoked, `invalid_grant`, audit reason
-   `refresh_reused`.
-4. `scope`, if present, is within the grant's scopes; `resource`, if
+2. The refresh token's digest is read. Unknown, of a revoked grant, or
+   of another client: `invalid_grant`.
+3. A used token: the grant family is revoked, `invalid_grant`, audit
+   reason `refresh_reused`. This runs before the expiry check, so a used
+   token that has since expired still revokes the family: an attacker
+   holding a stolen descendant is cut off when the ancestor turns up
+   late.
+4. The token's own expiry, on the host clock: expired, `invalid_grant`.
+5. `scope`, if present, is within the grant's scopes; `resource`, if
    present, is the grant's; otherwise `invalid_scope` or `invalid_target`.
    A refresh never widens a grant.
-5. The audit record is written, then `rotate_refresh(presented, next,
+6. The audit record is written, then `rotate_refresh(presented, next,
    now)`. `Rotated`: issue the access token and `next`. `Reused` (another
-   request rotated between 2 and 5): the store has revoked the grant;
+   request rotated between 2 and 6): the store has revoked the grant;
    `invalid_grant`, and a second record (`Rejected`, `refresh_reused`),
    as the callback writes a second record when its save fails
    (ADR-0006).
@@ -355,7 +393,9 @@ There is no grace window for a retried refresh (recommendation in D11): a
 client that loses the response to a refresh and retries with the old
 token loses the grant and signs in again. A refresh token expires at the
 earlier of its own lifetime (default 7 days) and the grant's absolute
-lifetime (default 30 days, D6).
+lifetime (default 30 days, D6). The digests of used refresh tokens are
+kept until the grant's absolute end, so step 3 can find any of them for
+as long as the grant could live.
 
 ### Revocation (increment 4)
 
@@ -383,6 +423,36 @@ A host can also revoke every grant of a principal (`revoke_subject`, new),
 for example when the company deprovisions a person; see
 [Threats](#threats-considered).
 
+### Cross-origin requests (D20)
+
+**Decided (D20).** A browser-based MCP client calls janiform from another
+origin, so some routes answer CORS:
+
+- **Token, revocation, key set and authorization server metadata** answer
+  CORS for any origin (`Access-Control-Allow-Origin: *`), never with
+  credentials, and answer an `OPTIONS` preflight allowing the
+  `Authorization` and `Content-Type` request headers. None of them reads
+  a cookie (invariant 27), so a foreign origin learns from them nothing a
+  direct request would not show.
+- **The consent routes never answer CORS.** They read the session and
+  pending-authorization cookies.
+- **No response carries `Access-Control-Allow-Credentials`.**
+- **The challenge is readable.** Janiform's layer always adds
+  `Access-Control-Expose-Headers: WWW-Authenticate` to the 401 and 403
+  challenges it writes (ADR-0011), so a browser client can read where to
+  sign in.
+- **The host's `/mcp` is the host's policy.** Allow-origin and preflight
+  there are not janiform's to choose. The rustdoc gives a short tower-http
+  `CorsLayer` recipe, without credentials, with the `CorsLayer` outermost:
+  outside janiform's layer and `require_principal()`. Mounted inside
+  them, a preflight, which carries no token, gets 401, and the
+  challenges lack an allow-origin header, so the browser hides them.
+- **The resource metadata route** of #29 (ADR-0011) gets the same CORS,
+  without credentials, in a follow-up PR after #29, which Lain owns,
+  together with a permanent CI browser test: two loopback origins, and
+  the test asserts that the foreign origin reads nothing it should not
+  and changes no grant.
+
 ## Access tokens
 
 ADR-0013 records this. Header and claims, exactly:
@@ -399,12 +469,24 @@ ADR-0013 records this. Header and claims, exactly:
 | claims | `scope` | granted names, space-separated, not expanded (D8) |
 | claims | `iat` | host clock at issuance, whole seconds |
 | claims | `exp` | `iat` + access token lifetime |
-| claims | `jti` | 16 random bytes, base64url |
+| claims | `jti` | 16 random bytes (128 bits), base64url; required, not tracked |
 | claims | `jf_idp` | user tokens only: the upstream issuer (ADR-0017) |
 
 No `nbf`, `crit`, `cty`, `auth_time`, `acr`, `amr` or personal data
 (name, email). RFC 9068 section 2.2 requires `iss`, `exp`, `aud`, `sub`,
-`client_id`, `iat` and `jti`.
+`client_id`, `iat` and `jti`, and janiform's issuer mints all seven:
+`client_id` is the client that made the token request, `jti` 128 random
+bits.
+
+**All seven are required by the validator** (Lain's PR, number to
+follow), for every access token it reads, janiform's own or an external
+authorization server's. A token missing any one is refused, and the
+challenge says `invalid_token` (RFC 6750 section 3.1). `jti` is required
+but not tracked: janiform keeps no record of the `jti`s it has seen, and
+whether to detect replay by `jti` is a separate matter, not decided
+here. On `main` (`70a7c38`), `Claims` in `src/bearer.rs` parses `iss`, `sub`,
+`aud`, `exp`, `nbf` and, when a scope is required, `scope`, so a token without `iat`, `jti` or `client_id` passes; that
+PR closes the gap against `main`, not one of the increments below.
 
 **Lifetimes are host settings** on `AuthorizationServerConfig`, each with
 a default and each refused at zero (**Decision for review (D6)**):
@@ -434,11 +516,39 @@ refusal tag `upstream`). `KeySet` today holds a `JsonWebKeySetUrl` and
 fetches over HTTP (`src/jwks.rs`); it gains a second source kind,
 internal, whose refresh re-reads the key store.
 
+**One enforcement path for access tokens.** Self-issued and external
+authorization server modes run the same code. They differ only in
+configuration: the expected `iss`, the key source, and whether `jf_idp`
+is honoured (self-issued) or ignored outright (external; ADR-0017). The
+order is fixed. RFC 9068 validation runs first, against the trusted
+configuration only: issuer, audience, algorithms and key source. Only
+after it succeeds does the mode's identity mapping run, which reads
+`jf_idp` in self-issued mode and nothing extra in external mode. So the
+validator holds two issuer fields (ADR-0017): the expected `iss`, which
+in self-issued mode is janiform's own issuer, and the principal's
+issuer, which for a user's token is the configured upstream `jf_idp`
+names. An external issuer cannot name a configured upstream and claim
+its users, because external mode never reads the claim.
+
+All three kinds of credential, a cookie session, an ID token at login
+(ADR-0005) and an access token, end in a verified `Principal`, and the
+same authorization checks run after that. They share crypto and parsing
+helpers, but the token profiles they accept stay distinct: the ID token
+path at the callback is deliberately separate from the access token path
+(RFC 8725 section 3.12), and neither accepts the other's tokens.
+
+The access token conformance tests are one table, run against both
+modes. For each of the seven required claims it has a case with the claim
+missing, one with it `null`, and one with a value of the wrong type
+(where a NumericDate is due for `iat` and `exp`, and a string for `jti`
+and `client_id`), each refused,
+beside a valid seven-claim token as the control, accepted.
+
 ## Signing keys and rotation
 
 ADR-0014 records this.
 
-- **Algorithm** (**Decision for review (D4)**): Ed25519 only, signed
+- **Algorithm** (**Decided (D4)**): Ed25519 only, signed
   through openidconnect's `CoreEdDsaPrivateSigningKey`, which the test
   provider already uses (`tests/common/fake_idp.rs`). No new dependency.
   RSA or ECDSA signing through `rsa` or `p256` would reopen the two
@@ -454,7 +564,8 @@ ADR-0014 records this.
   Current one, and the Next one.
 - **Key material**: the ring stores each private key as its 32-byte
   Ed25519 seed. Generating one moves the PKCS#8 wrapper `ed25519_pem` from
-  `tests/common/fake_idp.rs` into `src`: a random seed behind the fixed
+  `tests/common/fake_idp.rs` into `src`: a seed from the OS random number
+  generator (RFC 8725 section 3.5) behind the fixed
   16-byte DER prefix of an Ed25519 private key, as PEM, which
   `CoreEdDsaPrivateSigningKey::from_ed25519_pem` reads. `rand` and
   `base64` are already dependencies.
@@ -487,13 +598,42 @@ ADR-0014 records this.
   new key from its first token, unless an attacker has spent that
   instance's interval with forged unknown-`kid` tokens, which ADR-0010
   already accepts as a bound.
-- **A remote validator** (another process, `bearer_layer` over HTTP)
+- **A remote validator** (another process, a `resource_server` pointed
+  at this issuer over HTTP)
   sees the key set only through ADR-0008's refetch. The Retired window is
   what keeps live tokens verifiable after it refetches for a new key.
   Remote validation of janiform's tokens needs RFC 8414 discovery in
-  `bearer_layer`, which today reads only OpenID Connect discovery
+  `resource_server`, which today reads only OpenID Connect discovery
   (ADR-0010, Consequences); that is follow-up work, not in the increments
   below.
+
+**Decided (D28).** The window at another instance's validator
+(per-instance state, janiform#31) is closed this way:
+
+1. **Key ages are measured on a monotonic reading.** ADR-0004's host clock
+   gains one if it lacks it (it has only `now() -> SystemTime` today,
+   `src/clock.rs`): std `Instant` by default, drivable in tests. Janiform's
+   own key ring is reloaded once it is 5 minutes old. An external key set
+   is refreshed at 5 minutes, with a hard deadline at 15 minutes, both
+   host-configurable. The provider's `max-age` may cause an earlier
+   refresh, never a later one. The age counts from the last *successful*
+   load.
+2. **Past the deadline, fail closed.** Every request checks the deadline,
+   and a token is refused while the key set is past it. A failed refresh
+   never resets the age.
+3. **`iat` is required**, as part of the full RFC 9068 section 2.2 claim
+   set ([Access tokens](#access-tokens)): the RFC 9068 profile that `typ:
+   at+jwt` already demands. `Claims` in `src/bearer.rs` gains it in
+   Lain's PR (number to follow).
+4. **`exp − now ≤ access token lifetime + 60 s`.** This bounds the
+   remaining life of a token forged with a compromised key, whatever
+   `exp` it carries. `exp > iat` is kept as a sanity check. There is no
+   check against a future `iat`, since ADR-0010 allows zero skew.
+
+Tests: the wall clock rolls partly back while the monotonic reading
+advances, and the key set still expires after 5 real minutes; and a key
+is removed, the deadline passes with the store unavailable, and the token
+is refused.
 
 ## The scope declaration
 
@@ -533,22 +673,37 @@ impl Scopes {
 
 ## The stores
 
-ADR-0012 records this (**Decision for review (D2)**: two traits; **D3**:
-the browser leg in process). Both traits follow the existing seams:
-`Send + Sync + 'static`, methods returning `BoxFut`, held as
+ADR-0012 records this (**Decided (D2)**: two traits, `GrantStore` and
+`SigningKeyStore`, with one compare-and-set vocabulary; **Decided
+(D3)**: the browser leg in process). Both traits follow the existing
+seams: `Send + Sync + 'static`, methods returning `BoxFut`, held as
 `Arc<dyn ...>`, added to `tests/dyn_compat.rs`.
 
+**One compare-and-set vocabulary.** Every atomic step in both traits has
+the same shape: the caller names the state it expects (a generation, a
+code not yet redeemed, a current refresh token, a `Pending` grant), and
+the store writes only if that still holds, and says which way it went. A
+generic compare-and-set key/value adapter, on which both traits could be
+built, may come later.
+
+**Admission limits.** Authentication bounds who writes, not how often. A
+client or a signed-in principal could otherwise fill the store with live
+codes or grants. The store contract therefore includes a cap on live
+codes and on live grants, per principal and per client, and refuses a
+write once either is reached. It is part of the contract, not an
+in-process counter, so it holds across instances (janiform#31).
+
 `GrantStore` (new). Tokens and codes appear only as `TokenDigest`, the
-SHA-256 of the token.
+SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 
 | Operation | Atomicity required |
 |---|---|
-| `put_code(CodeRecord)` | none beyond a single write |
-| `take_code(digest, now) -> Fresh(CodeRecord) \| Redeemed { grant } \| Unknown` | linearizable remove: at most one caller gets `Fresh`; a tombstone naming the grant lives until the code's expiry |
-| `put_grant(GrantRecord, RefreshRecord)` | grant and first refresh token together |
+| `put_code(CodeRecord) -> Stored \| AtCapacity` | a single write, refused when the code's principal or client already holds the cap of live codes |
+| `take_code(digest, grant, now) -> Fresh(CodeRecord) \| Redeemed { grant } \| Unknown \| AtCapacity` | one linearizable step: at most one caller gets `Fresh`, and for it the code becomes a tombstone `Redeemed { grant }` and a grant record with that id appears as `Pending`; the tombstone lives until the code's expiry. `AtCapacity` when the principal or client already holds the cap of live grants: the code is spent and no grant appears (which error the endpoint then answers is not yet chosen) |
+| `activate_grant(grant, refresh) -> Activated \| Revoked` | compare-and-set `Pending → Active`, storing the first refresh token, if any, in the same step; fails on `Revoked` |
 | `refresh(digest) -> Option<RefreshView>` | a read, used for the early checks |
-| `rotate_refresh(presented, next, now) -> Rotated(grant) \| Reused { grant } \| Unknown` | one step: if `presented` is current, unused, unexpired and the grant live, mark it used and make `next` current; if it is a used token of a live grant, revoke the grant in the same step |
-| `revoke_grant(grant)` | after `Ok`, no rotation of that grant succeeds |
+| `rotate_refresh(presented, next, now) -> Rotated(grant) \| Reused { grant } \| Unknown` | one step: if `presented` is current, unused, unexpired and the grant live, mark it used and make `next` current; if it is a used token of a live grant, revoke the grant in the same step, whether or not the used token has expired. Used digests are kept until the grant's absolute end |
+| `revoke_grant(grant)` | after `Ok`, no rotation of that grant succeeds, and a `Pending` grant never activates: revocation is sticky |
 | `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant` |
 | `consent` / `put_consent` / `revoke_consent` | only with D13's remembered consent |
 
@@ -567,7 +722,8 @@ store can meet the contract with a transaction around a conditional
 `UPDATE ... WHERE used = false` and a check of the affected row count.
 
 Pre-registered clients are a value, not a store (ADR-0016, D15). The
-pending-authorization table is in process (D3).
+pending-authorization table is in process (D3), and so per instance
+(janiform#31).
 
 ## Audit
 
@@ -583,9 +739,10 @@ login. Write order, so that `Reject` can always prevent what it rejects
 
 - **Consent allow**: validate, write, then create the code. On `Reject`,
   no code and no redirect with one.
-- **Token, authorization code**: take the code (the code is spent either
-  way, as the callback's pending login is), validate, write, then store
-  the grant and answer. On `Reject`, no grant and no token.
+- **Token, authorization code**: take the code, which reserves the grant
+  as `Pending` (the code is spent either way, as the callback's pending
+  login is), validate, write, then activate the grant and answer. On
+  `Reject`, the grant stays `Pending`, so no live grant and no token.
 - **Token, client credentials**: validate, write, then answer.
 - **Token, refresh**: validate, write, then rotate. If the rotation finds
   reuse, a second record follows.
@@ -614,7 +771,10 @@ Each is stated so that a test can fail it, in the manner of ADR-0003.
    `alg`, `kid` (to an unpublished one), `iss`, `aud`, `exp` (to the host
    clock or earlier), `sub` (empty), `jf_idp` (another value), one
    signature byte, or the signing key (an unpublished one), is refused
-   with ADR-0010's or ADR-0017's tag for that check.
+   with ADR-0010's or ADR-0017's tag for that check. So is one that lacks
+   any of the seven claims RFC 9068 section 2.2 requires, or carries one
+   as `null` or with the wrong type (the validator: Lain's PR, number to
+   follow).
 4. `aud` is exactly the one resource the request named, verbatim, and
    that resource is configured. A request with none, several or an
    unconfigured one is refused with `invalid_target`.
@@ -642,7 +802,9 @@ Each is stated so that a test can fail it, in the manner of ADR-0003.
 **Codes**
 
 11. A code is redeemed at most once, under any concurrency; a second
-    redemption revokes the grant the first produced.
+    redemption revokes the grant the first reserved. If that happens
+    before the first redemption activates its grant, the activation fails:
+    no live grant remains, and neither redemption returns a token.
 12. A code is redeemed only by its client, with its redirect URI, for its
     resource, with a verifier whose S256 hash is its challenge, before its
     expiry on the host clock. The checks run in the order listed in
@@ -678,8 +840,9 @@ Each is stated so that a test can fail it, in the manner of ADR-0003.
 **Refresh and revocation**
 
 20. A refresh token is used at most once, under any concurrency.
-    Presenting a used one revokes its grant; no later refresh of that
-    grant succeeds.
+    Presenting a used one revokes its grant, even when that token has
+    since expired, until the grant's absolute end; no later refresh of
+    that grant succeeds.
 21. A revoked or expired grant never yields a token again.
 22. `/revoke` answers alike for a token that exists and one that does
     not, and changes only grants of the authenticated client.
@@ -691,6 +854,10 @@ Each is stated so that a test can fail it, in the manner of ADR-0003.
     for that grant; its token's `sub` is its `client_id` and it carries no
     `jf_idp`.
 24. Every user token carries `jf_idp`, and every client token does not.
+    `jf_idp` only ever names a configured upstream issuer, and a token
+    whose `jf_idp` names an unconfigured one is refused with `upstream`.
+    A token validated in external authorization server mode yields the
+    same principal whatever its `jf_idp` says (ADR-0017).
 
 **Time, transport and audit**
 
@@ -699,10 +866,46 @@ Each is stated so that a test can fail it, in the manner of ADR-0003.
 26. Token and revocation responses carry `Cache-Control: no-store`; no
     token or code is ever placed in a URL fragment, and no access or
     refresh token in any URL.
-27. The token and revocation endpoints never read a cookie.
+27. The token, revocation, key set and metadata routes never read a
+    cookie, and answer alike with and without a valid session cookie.
 28. Under `AuditMode::Required` with `Reject`, a rejected consent leaves
-    no code, a rejected token request leaves no grant and returns no
+    no code, a rejected token request leaves no live grant and returns no
     token, and a rejected revocation has still revoked.
+29. CORS headers appear only on routes that read no cookie (D20). No
+    response from the consent routes carries `Access-Control-Allow-Origin`,
+    whatever the `Origin` (foreign, `null`, a look-alike or the issuer's
+    own) and the method, and a cross-origin `POST` to the consent route is
+    refused with 403. No response janiform writes carries
+    `Access-Control-Allow-Credentials`.
+
+**Stores**
+
+30. Once a principal or a client holds the store's cap of live codes, or
+    of live grants, no further one is created for it, across every
+    instance sharing the store.
+
+**RFC 8725, JWT best current practices**
+
+One row per practice of RFC 8725 section 3, and the section 2 threats
+that bear on it. A row with no test yet is marked open.
+
+| Practice | How janiform meets it | Held by |
+|---|---|---|
+| §2.6 multiplicity of JSON encodings | header and claims must be JSON objects; a member given twice, however escaped, makes the token malformed (ADR-0010) | `tests/bearer_model.rs` (JSON shape, member twice) |
+| §2.8 cross-JWT confusion | see §3.11 and §3.12 | as there |
+| §2.9 indirect attacks on the server | see §3.10 | as there |
+| §2.3 to §2.5, §3.6 (encryption) | not applicable: janiform neither issues nor reads encrypted JWTs | none needed |
+| §3.1 algorithm verification | the header `alg` must be in `ASYMMETRIC_ALGS`, and the key must fit it; `none` and every HMAC algorithm are refused whatever the key set holds (ADR-0010 check 1) | AGENTS.md invariant 11; `an_hmac_token_is_refused_even_with_a_published_symmetric_key`, `a_symmetric_token_is_refused_even_when_advertised`; invariant 3 (`alg`) |
+| §3.2 appropriate algorithms | issuing: Ed25519 only (**Decided (D4)**, ADR-0014); validating: asymmetric only | invariant 1; `cargo deny check` in increment 1 |
+| §3.3 validate all cryptographic operations | every signature is verified before a claim is read (the reject-only precheck's result is never used as claims); `cty` is refused, so there is no nested JWT whose inner signature could go unchecked; `crit` is refused (ADR-0010 check 2) | invariant 3 (one signature byte, unpublished key); `tests/bearer_model.rs` (`crit`, `cty`) |
+| §3.4 validate cryptographic inputs | EdDSA is verified with ed25519-dalek's `verify_strict`, which refuses small-order public keys and a small-order `R`. Today openidconnect 4.0.1 calls plain `verify` (`core/crypto.rs:149`, from Lain's read of its source), which accepts them; increment 1 switches | increment 1: a small-order public key, and a small-order `R`, each refused under `verify_strict` and accepted under plain `verify` (open until then) |
+| §3.5 key entropy | Ed25519 seeds come from the OS random number generator (ADR-0014) | open |
+| §3.7 UTF-8 | nothing to choose: header and claims are read and written by `serde_json`, which accepts only UTF-8 | none needed |
+| §3.8 validate issuer and subject | `iss` is compared with the configured issuer, never read from the token into the principal; `sub` must be non-empty; `jf_idp` picks among configured upstreams only, and is ignored in external mode (**Decided (D1)**, ADR-0017) | invariants 3 and 24; ADR-0010's issuer and subject cases in `tests/bearer_model.rs`; the D1 proptests of increment 1 |
+| §3.9 use and validate audience | each token is issued for exactly one resource, compared verbatim (D7, ADR-0013); the validator requires `aud` to contain its resource | invariants 2 and 4; `tests/bearer_model.rs` (audience) |
+| §3.10 do not trust received claims | `kid` only selects among keys already fetched from the configured source; nothing from the header (`jku`, `x5u`, `jwk`) is fetched or copied in; a refusal logs a tag, never a value from the token | `tests/bearer_keys_model.rs`; `tests/bearer_trace.rs` |
+| §3.11 explicit typing | janiform issues `typ: at+jwt`; the validator refuses any other `typ` or none (ADR-0010 check 2) | invariants 1 and 3 (`typ`); `tests/bearer_model.rs` (`typ`) |
+| §3.12 mutually exclusive validation rules | access tokens have one enforcement path in both modes, which differ only in configuration; an ID token cannot pass it, by `typ` and because its `aud` is the client id, not a resource; the login callback's ID token path stays deliberately separate (ADR-0005). All seven RFC 9068 section 2.2 claims are required (Lain's PR, number to follow) | invariant 3; the conformance table run against both modes ([Access tokens](#access-tokens)); an ID-token-as-access-token case is open |
 
 ## Threats considered
 
@@ -722,7 +925,9 @@ Each is stated so that a test can fail it, in the manner of ADR-0003.
   another. One audience per token (4), compared verbatim by every
   janiform validator (2), and ADR-0010's refusal of a missing resource.
 - **Token confusion.** Janiform issues no ID tokens; its access tokens
-  carry `typ: at+jwt`, which ADR-0010 requires.
+  carry `typ: at+jwt`, which ADR-0010 requires (RFC 8725 sections 2.8,
+  3.11 and 3.12; see the table in [Security
+  invariants](#security-invariants)).
 - **Refresh token theft and reuse.** Rotation on every use, reuse
   revoking the family (20), digests in the store (13). The access tokens
   already issued live until `exp` (D12, D24).
@@ -755,27 +960,44 @@ Each is stated so that a test can fail it, in the manner of ADR-0003.
   It does yield private signing keys from the key store, which is why the
   key store is a separate trait (D2) a host can back with a secret
   manager.
+- **Store flooding.** Authentication bounds who writes, not how often: a
+  registered client, or a signed-in person, could otherwise create live
+  codes and grants without end. The store's cap per principal and per
+  client refuses them once reached (invariant 30), and holds across
+  instances because it is part of the store contract.
 - **Key compromise.** `rotate_signing_key(compromised)` stops every
   instance signing with the key from its next issuance (invariant 10), and
   stops janiform's validators accepting it at their next reload; remote
   validators stop at their next refetch.
-- **Denial of service.** The pending-authorization table is bounded (as
-  ADR-0005's), and hosts facing the internet rate-limit `/authorize` as
-  they should `/login`. The token endpoint's work per request is a hash,
-  a grant store read for the grants that have one and, when it issues, a
-  key store read. Forged unknown-`kid` tokens are bounded by ADR-0008's
-  interval. CIMD fetches are bounded in time, size and rate (increment 5).
+- **Denial of service, storage.** The pending-authorization table is
+  bounded, as ADR-0005's is, so a flood at `/authorize` cannot grow
+  janiform's memory past the cap. The cap is per instance (janiform#31).
+- **Denial of service, availability.** The cap bounds memory, not
+  availability. A flood at `/authorize` fills the table, entries are
+  never evicted early, and real sign-ins then get 503 until the flood's
+  entries reach `LOGIN_TTL`. `/login` behaves the same today (ADR-0005).
+  The defence is rate limiting at the host's edge, which hosts facing the
+  internet put in front of `/authorize` as they should in front of
+  `/login`.
+- **Denial of service, work per request.** The token endpoint's work per
+  request is a hash, a grant store read for the grants that have one and,
+  when it issues, a key store read. Forged unknown-`kid` tokens are
+  bounded by ADR-0008's interval. CIMD fetches are bounded in time, size
+  and rate (increment 5).
 - **Server-side request forgery** through CIMD: increment 5 (ADR-0016).
 - **Subject collision** between a service account's `client_id` and an
   upstream subject: janiform's validator tells them apart by `jf_idp`
-  (ADR-0017, invariant 24); for third-party resource servers, the host
-  chooses service-account ids that cannot collide.
+  (ADR-0017, invariant 24). Third-party resource servers are not a reader
+  janiform designs for (D1); a host that lets one read its tokens
+  anyway chooses service-account ids that cannot collide (ADR-0016).
 
 ## Increment plan
 
 Each increment is its own PR. Each starts with its invariants and
 red tests (ADR-0003), records a mutant per invariant in the model test's
 module doc, adds `CHANGELOG.md` entries, and amends the ADRs it changes.
+Every test named below is a permanent part of the suite, never an ad-hoc
+check.
 
 **1. Issuer core, no endpoints.** `Scopes`, `SigningKeyStore` and
 `MemorySigningKeyStore`, `AuthorizationServerConfig`,
@@ -806,7 +1028,24 @@ the validator half extends it. Tests prove:
   `["S256"]`, `scopes_supported` the declared names,
   `authorization_response_iss_parameter_supported` `true`, and no
   endpoint listed before it exists;
-- `cargo deny check` passes with no new ignore.
+- `cargo deny check` passes with no new ignore;
+- **D1's invariants** (24) as proptests, each with a mutant: every user
+  token carries `jf_idp`, no client token does, `jf_idp` only ever names
+  a configured issuer, and a token naming an unconfigured one is refused;
+- **the identity round trip** (Ari): issuing and then validating a user
+  token reproduces exactly the principal of the cookie session it came
+  from, upstream issuer included. Cases: equal `sub` strings from two
+  upstream issuers, and a user `sub` equal to a `client_id`. In each the
+  identities stay distinct, or the configuration is refused;
+- a mutant that honours `jf_idp` in external authorization server mode,
+  which the tests must catch;
+- the access token conformance table of [Access tokens](#access-tokens),
+  run against both modes;
+- EdDSA verification with `verify_strict`: a small-order public key and
+  a small-order `R`, each refused, and each accepted by plain `verify`, so
+  the test shows the switch matters (RFC 8725 section 3.4).
+
+Increment 1's PR gets all four review lenses.
 
 **2. Client credentials.** Pre-registered clients, `/token` for
 `client_credentials`, `/jwks`, the metadata route, the `Token` audit
@@ -828,7 +1067,26 @@ verifier, redirect or resource); a property that every `Location` from
 `/authorize` and `/consent` is a registered redirect URI or janiform's own
 login or consent route; positive flows against Dex as the upstream,
 negatives from the controlled provider, each beside a control that
-succeeds.
+succeeds. Also:
+- **the replay race** (Ari): the winner is paused after `take_code`, a
+  replay of the same code completes and revokes the `Pending` grant, and
+  the winner resumes; no live grant remains and no token is sent;
+- **the CORS boundary** (D20, invariants 27 and 29). A route table in
+  which each route declares whether it reads cookies, and CORS can be
+  attached only to a cookie-free route, enforced at compile time. A
+  cookie-blindness test: the token, revocation (once increment 4 adds
+  it), key set and metadata routes answer identically with and without a
+  valid session cookie. A property that the cookie routes never carry an
+  allow-origin header, across foreign, `null`, look-alike and same
+  origins and every method, and that a cross-origin `POST /consent` gets
+  403. A global property that no response carries
+  `Access-Control-Allow-Credentials`. Mutants: CORS on the consent
+  routes, `/token` reading the session cookie, allow-credentials on.
+  Each cookie-free route's own CORS and cookie-blindness cases land with
+  the increment that adds the route (`/token` in 2, `/revoke` in 4);
+  the route table and the consent properties land here;
+- the admission caps on live codes and live grants (invariant 30),
+  against `MemoryGrantStore`.
 
 **4. Refresh, grants and revocation.** `refresh_token` grant with
 rotation, `/revoke`, `revoke_subject`, the `Revoke` audit point, the
@@ -836,7 +1094,10 @@ rotation, `/revoke`, `revoke_subject`, the `Revoke` audit point, the
 22 and the rest of 28: a model test of grant families (refresh with the
 current or an old token, revoke either token kind, clock steps), and
 concurrency tests in which N refreshes of one token race and exactly one
-succeeds and the grant is then revoked.
+succeeds and the grant is then revoked. The model includes the boundary
+case of a used token presented after its own expiry: it revokes the
+family (`refresh_reused`), and is not answered as merely expired. The
+admission caps (invariant 30) are among the `GrantStore` contract tests.
 
 **5. Client registration.** CIMD first (fetch, SSRF bounds, cache,
 consent display); DCR as its own PR only if a named client needs it
@@ -844,14 +1105,16 @@ consent display); DCR as its own PR only if a named client needs it
 
 ## Decisions for review
 
-Each has a recommendation; the ADR or section named holds the reasoning.
+Each has a recommendation, or, once the maintainer has decided it, the
+decision, marked **Decided**. The ADR or section named holds the
+reasoning.
 
 | # | Question | Recommendation | Where |
 |---|---|---|---|
-| D1 | Which principal does an issued token name? | The same principal as the person's session (upstream subject and issuer, via a signed `jf_idp` claim); the authorization server's issuer for service accounts | ADR-0017 |
-| D2 | One store trait or two? | Two: `GrantStore` and `SigningKeyStore` | ADR-0012 |
-| D3 | Where does the browser leg's state live? | In process, bounded, cookie-bound, like pending logins; codes and grants in the store | ADR-0012 |
-| D4 | Signing algorithm | Ed25519 only, through openidconnect's existing signer | ADR-0014 |
+| D1 | Which principal does an issued token name? | **Decided:** the same principal as the person's session (upstream subject and issuer, via a signed `jf_idp` claim naming a configured upstream); for service accounts `sub` = `client_id`, no `jf_idp`, no `client:` prefix; `jf_idp` ignored in external mode | ADR-0017 |
+| D2 | One store trait or two? | **Decided:** two, `GrantStore` and `SigningKeyStore`, with one compare-and-set vocabulary across both | ADR-0012 |
+| D3 | Where does the browser leg's state live? | **Decided:** in process, bounded, cookie-bound, like pending logins; codes and grants in the store, under admission caps | ADR-0012 |
+| D4 | Signing algorithm | **Decided:** Ed25519 only, through openidconnect's existing signer | ADR-0014 |
 | D5 | Who rotates keys? | Janiform, lazily at issuance on the ring read from the store, compare-and-set; plus a host call for immediate rotation, seen by every instance's next issuance | ADR-0014 |
 | D6 | Default lifetimes | Access 5 min, code 60 s, refresh 7 d, grant 30 d, rotation 30 d, publish lead 1 h | Access tokens |
 | D7 | Resources per token | Exactly one; none or several refused with `invalid_target` | ADR-0013 |
@@ -864,10 +1127,10 @@ Each has a recommendation; the ADR or section named holds the reasoning.
 | D14 | Consent theming | Plain default page; optional host `ConsentRenderer`; no template engine | Request flows |
 | D15 | Registration order | Pre-registered (increment 2), CIMD (5), DCR only if needed; clients as a value until DCR | ADR-0016 |
 | D16 | Loopback redirect ports | Any port for a loopback IP literal (RFC 8252 section 7.3); `localhost` exact | ADR-0016 |
-| D17 | Upstream login continuation | An id in the pending login; callback redirects to the consent route; amend ADR-0005 | Request flows |
+| D17 | Upstream login continuation | **Decided:** an id in the pending login; callback redirects to the consent route; ADR-0005 amended by increment 3 | Request flows |
 | D18 | Reuse a live session at `/authorize` | Yes; no `prompt=login` or `max_age` at first | Request flows |
 | D19 | Mounting and URLs | Endpoints fixed under the issuer; metadata at the root; issuer origin equals the redirect URL's | Components |
-| D20 | CORS for browser-based clients | Token, revocation, key set and metadata answer CORS for any origin without credentials; never the consent routes. ADR-0011 serves its metadata without CORS; the two should agree | (this row) |
+| D20 | CORS for browser-based clients | **Decided:** token, revocation, key set and metadata answer CORS for any origin without credentials; never the consent routes; `WWW-Authenticate` exposed on janiform's challenges; `/mcp` CORS is the host's. ADR-0011's metadata gets the same CORS in a follow-up after #29 | Request flows, Cross-origin requests |
 | D21 | Client secrets | Host gives SHA-256 digests of 256-bit random secrets; Basic or post; no `private_key_jwt` yet | ADR-0016 |
 | D22 | How a host validates janiform's tokens | `resource_server` switches to the in-process issuer when one is configured; metadata names it | Host-facing surface |
 | D23 | `resource` at client credentials | Required, as at the code grant | ADR-0013 |
@@ -875,7 +1138,7 @@ Each has a recommendation; the ADR or section named holds the reasoning.
 | D25 | OpenID Connect discovery document | Not published; janiform is not an OpenID Provider; RFC 8414 metadata only | (this row) |
 | D26 | Public mint function | None | Host-facing surface |
 | D27 | New audit points and fields | `Authorize`, `Token`, `Revoke`; `client_id`, `grant_type`, `scope`, `resource` | Audit |
-| D28 | A compromised key at another instance's validator | Open: accept the window (it reloads on the first new-`kid` token it sees; one seeing only compromised-key tokens never does), or a bounded cache lifetime on the host clock. The compromise call reloads the caller's own validator either way | ADR-0014, Consequences |
+| D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring 5 min; an external key set refreshed at 5 min with a 15-min hard deadline, host-configurable, never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires
@@ -890,6 +1153,6 @@ clients.
 - `private_key_jwt` client authentication.
 - A management API for clients, grants and keys (design.md, "Open
   questions"), beyond `revoke_subject` and `rotate_signing_key`.
-- RFC 8414 discovery in `bearer_layer`, for remote janiform resource
+- RFC 8414 discovery in `resource_server`, for remote janiform resource
   servers.
 - Per-operation scopes (ADR-0015, Consequences).

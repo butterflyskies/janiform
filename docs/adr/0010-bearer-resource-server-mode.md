@@ -205,6 +205,17 @@ Two facts shaped the choices below.
   what bounds the fetches.
 - Every request verifies a signature. There is no cache of verified
   tokens, so a token is refused the instant it expires.
+- RFC 8725: check 1 meets sections 3.1 and 3.2; check 2 meets 3.11 and
+  3.12, and its `crit` and `cty` refusal 3.3; check 3 meets 3.3, and 3.10
+  (the `kid` only selects among fetched keys); checks 4 and 8 meet 3.8;
+  check 5 meets 3.9; the duplicate-member rule meets section 2.6. The
+  design for #25 (`docs/authorization-server.md`, Security invariants)
+  holds the full table.
+- Only `iss`, `aud`, `exp`, `nbf`, `sub` and, when a scope is required,
+  `scope` are read today, so a token
+  without `iat`, `jti` or `client_id` is accepted. Lain's PR (number to
+  follow) requires all seven claims of RFC 9068 section 2.2 and amends
+  this entry and "Other claims ... are not read" above.
 - Tests. Each refusal in `tests/bearer.rs` runs beside an accepted token
   in the same test; `tests/bearer_keys.rs` pins key selection with RSA
   (RS256, PS256), P-256 (ES256) and Ed25519 keys; `tests/bearer_trace.rs`
