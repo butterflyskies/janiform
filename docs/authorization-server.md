@@ -1137,7 +1137,7 @@ reasoning.
 | D6 | Default lifetimes | **Decided:** Access 5 min, code 60 s, refresh 7 d, grant 30 d, rotation 30 d, publish lead 1 h | Access tokens |
 | D7 | Resources per token | **Decided:** Exactly one; none or several refused with `invalid_target` | ADR-0013 |
 | D8 | `scope` claim expanded or not | **Decided:** Granted names, unexpanded | ADR-0015 |
-| D9 | Request with no scope | **Decided:** the host's declared default, else empty; a host may configure none explicitly | ADR-0015 |
+| D9 | Request with no scope | **Decided:** the host's default, a required choice: `DefaultScopes::Some(names)`, or `DefaultScopes::None` for an empty scope | ADR-0015 |
 | D10 | Unknown requested scope | **Decided:** refuse with `invalid_scope`; an unknown name is a configuration or protocol mismatch, so the client's intent cannot be known | ADR-0015 |
 | D11 | Refresh rotation and reuse | Rotate for every client; strict, no grace window | Request flows |
 | D12 | Revoking an access token | No effect before `exp`; documented | Request flows |

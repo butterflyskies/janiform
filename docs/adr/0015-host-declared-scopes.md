@@ -63,9 +63,9 @@ where a broader scope implies narrower ones".
   expands them with the declaration in force when the request arrives, so
   narrowing a hierarchy applies to tokens already issued.
 - **An empty request.** **Decided (D9):** a request with no
-  `scope` receives the host's declared default set. With no default
-  declared, the token carries an empty scope and authenticates its holder
-  only where no scope is required.
+  `scope` receives the host's declared default set. With
+  `DefaultScopes::None`, the token carries an empty scope and
+  authenticates its holder only where no scope is required.
   The default is a required choice, `DefaultScopes::None` or
   `DefaultScopes::Some(names)`, given to `Scopes::new`, so no host gets
   "none" by omission (maintainer, #30 design thread: "Required enum").
