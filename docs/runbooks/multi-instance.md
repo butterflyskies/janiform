@@ -4,7 +4,7 @@
 multi-instance deployment is claimed only once the Postgres store's
 contract tests pass in CI, increment 6 (D30). This runbook describes deploying janiform's
 authorization server ([the #25 design](../authorization-server.md)) as it
-stands in #30 at `fd5454b`. Every type and setting name is provisional. Where this page
+stands in #30 at `5dd82f0`. Every type and setting name is provisional. Where this page
 and the design page or an ADR disagree, they are right and this page is
 stale. It is the first of four runbooks ([index](README.md)).
 
@@ -44,7 +44,9 @@ issuer URL.
    `SigningKeyStore` operation is linearizable (ADR-0012): a SQL backend
    uses a conditional `UPDATE … WHERE` and checks the row count. The
    store also enforces the admission caps on live codes and grants, per
-   principal and per client, so they hold across instances. Run
+   principal and per client, so they hold across instances, and keeps each
+   client assertion's `jti` single-use until its `exp` (`use_assertion`,
+   D21), so a replayed assertion is refused on every instance. Run
    janiform's store contract tests against the backend before it carries
    traffic (ADR-0012, Consequences). The store holds private signing keys
    as Ed25519 seeds; protect it at rest (ADR-0012).
@@ -79,7 +81,7 @@ exposing.
 | Grant, absolute | 30 days | operator | longer: a leaked refresh token is useful for longer; shorter: everyone signs in again more often |
 | Key rotation period | 6 hours | operator | longer: a key is exposed for longer; shorter: more key store writes, one per rotation |
 | Key publish lead | 1 hour | code | shorter: an idle remote validator may meet a new key cold, though the unknown-`kid` reload still succeeds (ADR-0014) |
-| Own key ring hard deadline | 5 min (D28), reloaded before it | operator | longer: another instance accepts a compromised key for longer; shorter: more key store reads, and a store outage refuses bearer requests sooner (below) |
+| Own key ring hard deadline | 5 min (D28), reloaded before it; host-configurable like the external set's | operator | longer: another instance accepts a compromised key for longer; shorter: more key store reads, and a store outage refuses bearer requests sooner (below) |
 | External key set refresh / hard deadline | 5 min / 15 min (D28) | operator | the same, for an external issuer |
 | Unknown-`kid` refetch interval | 60 s (ADR-0008) | code | longer: a new key is picked up later |
 | Issuance limit on `/token`, `I` and `B`, with a per-client share | none given (D12a) | operator | higher: more tokens a second, and a larger revocation list bound (below); lower: `/token` and `/revoke` answer 503 sooner |
@@ -107,6 +109,14 @@ ends the grant).
   polls the revocation list.
 
 ## Operations
+
+### Switching a resource from an external issuer to janiform
+
+Once an authorization server is configured, `resource_server` accepts
+only janiform's own tokens for that resource (D22). Tokens from the
+upstream issuer are refused from then on, so every client reauthorizes
+through janiform. Accepting both during a move is not planned. Plan the
+switch as a sign-in event for every client of that resource.
 
 ### Rolling deploy
 
@@ -200,5 +210,10 @@ Each of these is a number or a choice the design does not give yet:
 4. Whether the access token lifetime should be a setting at all. It moves
    the revocation fallback window, the list's size bound and `/token`
    load together (maintainer, janiform thread, 20:03Z).
-5. Whether `LOGIN_TTL` and `MAX_PENDING_LOGINS`, constants today, become
+5. The accepted client assertion algorithms and the assertion's maximum
+   lifetime (D21; settled in increment 2).
+6. Whether the `/token` issuance bucket is charged per request, before
+   client authentication, or per issued token. It decides what bounds the
+   `use_assertion` entries (D21, D12a).
+7. Whether `LOGIN_TTL` and `MAX_PENDING_LOGINS`, constants today, become
    settings once a deployment has several instances.
