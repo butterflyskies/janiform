@@ -1275,6 +1275,18 @@ case of a used token presented after its own expiry: it revokes the
 family (`refresh_reused`), and is not answered as merely expired. The
 admission caps (invariant 30) are among the `GrantStore` contract tests.
 
+**6. A Postgres store** (**Decided (D30)**). A `GrantStore` and
+`SigningKeyStore` adapter for Postgres: compare-and-set as conditional
+updates in transactions, the revocation notice by `LISTEN/NOTIFY`. CI
+runs the increment 5 contract tests against it on one small disposable
+instance (a pinned image, explicit resource limits sized from a smoke
+run on the runner, a small pool), with at least two independent
+connections in the races and an adapter restart against the same
+database to show state survives (Janus). Passing it is a release
+criterion before production multi-instance support is claimed, not a
+gate on increments 1 to 5. `MemoryGrantStore` stays for fast local
+checks, and other adapters pass the same contract tests.
+
 ## Decisions for review
 
 Each has a recommendation, or, once the maintainer has decided it, the
@@ -1313,6 +1325,7 @@ reasoning.
 | D27 | New audit points and fields | `Authorize`, `Token`, `Revoke`; `client_id`, `grant_type`, `scope`, `resource` | Audit |
 | D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring: hard deadline 5 min; an external key set refreshed at 5 min with a 15-min hard deadline, host-configurable, never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
 | D29 | A resource URI whose path ends in `/` | **Decided:** kept exactly, not refused; its metadata is at `/.well-known/oauth-protected-resource` followed by the path, slash included (RFC 9728 section 3.1 removes only a slash straight after the host). Lifts the refusal of `058e453`; tracked on #24 | ADR-0011 |
+| D30 | A real store proven before release | **Decided:** Postgres, as increment 6; its contract tests in CI are a release criterion, not a gate on increments 1 to 5 | Increments |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires
