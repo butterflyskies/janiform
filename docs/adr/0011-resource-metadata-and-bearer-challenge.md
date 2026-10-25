@@ -41,9 +41,9 @@ function (ADR-0009), which must stay true when the answer grows a header.
   (`metadata()`), and its metadata URL (`metadata_url()`).
   `bearer_layer(resource)` stays, as `resource_server` with no scope,
   keeping only the layer.
-- **The resource URI must have a metadata URL.** It must be an `http` or
-  `https` URL with a host and no user information, query or fragment;
-  otherwise building fails with `OidcError::InvalidUrl { field:
+- **The resource URI must have a metadata URL.** It must be an `https`
+  URL with a host and no user information, query or fragment; otherwise
+  building fails with `OidcError::InvalidUrl { field:
   "resource" }`. The metadata URL is the URI's scheme and authority, then
   `/.well-known/oauth-protected-resource`, then its path, a path of `/`
   counting as none (RFC 9728, section 3.1). It is built from the parsed
@@ -61,6 +61,15 @@ function (ADR-0009), which must stay true when the answer grows a header.
     route syntax (it panics on the first two and captures on braces), and
     it has no way to register such a segment literally. Parsing already
     percent-encodes braces; they are checked anyway.
+- **`https`, except on loopback.** RFC 9728 defines a resource identifier
+  as a URL with the `https` scheme, and a client sends its token to that
+  URL, so plain `http` would put the token on the network in the clear.
+  `http` is accepted only when the host is this machine: the name
+  `localhost`, an IPv4 address in `127.0.0.0/8`, or `[::1]`, for local
+  development, where the token never leaves the machine. Any other `http`
+  URI is refused, a name that merely starts with `localhost`, such as
+  `localhost.example.com`, included. `https` on a loopback host is
+  accepted too.
 - **The metadata document** is served with `GET`, as
   `application/json`, with 200: `resource` (the configured URI,
   verbatim), `authorization_servers` (the configured `issuer_url`,
@@ -171,7 +180,8 @@ function (ADR-0009), which must stay true when the answer grows a header.
   `Result<Principal, StatusCode>` reads `PrincipalRejection::status()`
   instead. Its response is unchanged in cookie mode.
 - **Break:** a resource URI with a query or user information, one that
-  is not an `http` or `https` URL with a host (a URN, for example), one
+  is not an `http` or `https` URL with a host (a URN, for example), an
+  `http` one whose host is not loopback, one
   whose host holds `"` or `\`, and one with a path segment that begins
   with `:` or `*` are refused at build, by `bearer_layer` too, since no
   metadata URL that the challenge and the router can carry can be derived
@@ -198,8 +208,6 @@ function (ADR-0009), which must stay true when the answer grows a header.
 - A token that lacks the required scope yields no principal on any route
   under the bearer layer, guarded or not: an unguarded route sees no
   caller, as for a refused token.
-- `http` resource URIs are accepted, for local development; RFC 9728
-  names `https`. The host decides what it exposes.
 - Tests. Unit properties in `src/resource.rs` parse every accepted
   resource's challenge back to exactly the parameters meant, and build
   and fetch every accepted resource's metadata route.

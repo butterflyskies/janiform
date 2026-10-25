@@ -301,12 +301,29 @@ async fn a_bad_resource_is_refused_at_build() {
         .resource_server(&ProtectedResource::new(RESOURCE))
         .await
         .is_ok());
+    // Loopback hosts in each form, over http and https.
+    for ok in [
+        "http://localhost:8080/mcp",
+        "http://127.0.0.1:8080/mcp",
+        "http://[::1]:8080/mcp",
+        "https://localhost/mcp",
+    ] {
+        assert!(
+            jf.resource_server(&ProtectedResource::new(ok))
+                .await
+                .is_ok(),
+            "{ok}"
+        );
+    }
     for bad in [
         "https://mcp.test/mcp#frag",
         "https://mcp.test/mcp?tenant=a",
         "https://user@mcp.test/mcp",
         // A `"` in the host would end the challenge's quoted string.
         "https://x\",error=\"y/mcp",
+        // http only for a loopback host; its https twin is accepted below.
+        "http://mcp.test/mcp",
+        "http://localhost.example.com/mcp",
         // axum would read these segments as route syntax.
         "https://mcp.test/:mcp",
         "https://mcp.test/*mcp",

@@ -107,8 +107,9 @@ release has to change.
   `Result<Principal, PrincipalRejection>` and reads `status()`. See
   ADR-0011.
 - `bearer_layer(resource)` and `resource_server` refuse a resource URI
-  that is not an `http` or `https` URL with a host, that has a query or
-  user information, whose host holds `"` or `\`, or whose path has a
+  that is not an `https` URL with a host (or an `http` one whose host is
+  `localhost`, in `127.0.0.0/8` or `[::1]`), that has a query or user
+  information, whose host holds `"` or `\`, or whose path has a
   segment that begins with `:` or `*`, with `OidcError::InvalidUrl {
   field: "resource", .. }`, since no metadata URL that a challenge and a
   route can carry can be derived from it. See ADR-0011.

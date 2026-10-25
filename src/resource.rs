@@ -6,7 +6,7 @@
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use http::{header, HeaderValue, StatusCode};
-use openidconnect::url::{Position, Url};
+use openidconnect::url::{Host, Position, Url};
 
 use crate::layer::PrincipalLayer;
 use crate::oidc::OidcError;
@@ -32,8 +32,9 @@ impl ProtectedResource {
     /// for it from the configured issuer is accepted (ADR-0010).
     ///
     /// The URI is checked when the resource server is built: it must be an
-    /// `http` or `https` URL with a host and no user information, query or
-    /// fragment, no `"` or `\` in its host, and no path segment that begins
+    /// `https` URL, or an `http` one whose host is loopback (`localhost`,
+    /// `127.0.0.0/8` or `[::1]`), for local development, with a host and no
+    /// user information, query or fragment, no `"` or `\` in its host, and no path segment that begins
     /// with `:` or `*` (ADR-0011). It is compared with a token's `aud` verbatim, and
     /// published verbatim as the metadata's `resource`, so write it the way
     /// clients name it, without a trailing slash.
@@ -148,6 +149,14 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
             "a resource URI is an http or https URL with a host",
         ));
     }
+    // RFC 9728 names `https`; plain `http` is kept for local development,
+    // where the host is this machine.
+    if url.scheme() == "http" && !url.host().is_some_and(|h| is_loopback(&h)) {
+        return Err(invalid(
+            "a resource URI uses https, or http only with a loopback host \
+             (localhost, 127.0.0.0/8 or [::1])",
+        ));
+    }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(invalid("a resource URI has no user information"));
     }
@@ -192,6 +201,18 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
         metadata_url,
         metadata_path,
     })
+}
+
+/// Whether `host` is this machine: the name `localhost`, an IPv4 address
+/// in `127.0.0.0/8`, or `::1`. Parsing has already lowercased a domain and
+/// turned numeric hosts into addresses; no other name, such as
+/// `localhost.example.com`, counts.
+fn is_loopback(host: &Host<&str>) -> bool {
+    match host {
+        Host::Domain(d) => *d == "localhost",
+        Host::Ipv4(a) => a.is_loopback(),
+        Host::Ipv6(a) => a.is_loopback(),
+    }
 }
 
 /// Whether `b` may stand in a quoted string as it is, and in a URL: visible
@@ -411,6 +432,36 @@ mod tests {
                 .metadata_url,
             "https://x/.well-known/oauth-protected-resource/%22,error=%22y"
         );
+    }
+
+    #[test]
+    fn http_is_accepted_only_for_a_loopback_host() {
+        for ok in [
+            "http://localhost/mcp",
+            "http://localhost:8080/mcp",
+            "http://LOCALHOST:8080/mcp",
+            "http://127.0.0.1:3000/mcp",
+            "http://127.255.0.9/mcp",
+            "http://[::1]:3000/mcp",
+            "https://localhost/mcp",
+            "https://127.0.0.1/mcp",
+            "https://[::1]/mcp",
+            "https://mcp.example.com/mcp",
+        ] {
+            assert!(check_resource(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://mcp.example.com/mcp",
+            "http://localhost.example.com/mcp",
+            "http://localhost./mcp",
+            "http://mylocalhost/mcp",
+            "http://128.0.0.1/mcp",
+            "http://10.0.0.1/mcp",
+            "http://[::2]/mcp",
+            "http://[::ffff:127.0.0.1]/mcp",
+        ] {
+            assert!(check_resource(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -58,8 +58,9 @@ Two facts shaped the choices below.
   is this server's canonical URI, the value clients send as RFC 8707's
   `resource` parameter. It must be an absolute URI with no fragment, or
   `bearer_layer` fails with `OidcError::InvalidUrl { field: "resource" }`.
-  ADR-0011 narrows this to an `http` or `https` URL with a host and no
-  query or user information, so that its metadata URL can be derived.
+  ADR-0011 narrows this to an `https` URL (or `http` on a loopback host)
+  with a host and no query or user information, so that its metadata URL
+  can be derived.
   It is compared with `aud` as a string, not normalized: a trailing slash,
   a default port or a case difference names another resource, as RFC 8707
   treats them.

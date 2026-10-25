@@ -173,8 +173,7 @@ impl Janiform {
     /// # Errors
     ///
     /// [`OidcError::InvalidUrl`] when `issuer_url` is not a valid URL, or
-    /// the resource URI is not an `http` or `https` URL with a host and no
-    /// user information, query or fragment; [`OidcError::InvalidScope`]
+    /// the resource URI is not one [`ProtectedResource::new`] describes; [`OidcError::InvalidScope`]
     /// when the required scope is not one scope token or is
     /// `offline_access`; [`OidcError`] when discovery fails.
     pub async fn resource_server(
