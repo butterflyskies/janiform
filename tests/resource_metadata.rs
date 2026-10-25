@@ -307,6 +307,9 @@ async fn a_bad_resource_is_refused_at_build() {
         "https://user@mcp.test/mcp",
         // A `"` in the host would end the challenge's quoted string.
         "https://x\",error=\"y/mcp",
+        // axum would read these segments as route syntax.
+        "https://mcp.test/:mcp",
+        "https://mcp.test/*mcp",
         "urn:example:mcp",
         "/mcp",
     ] {

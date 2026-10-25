@@ -167,6 +167,21 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
     // string and let the configuration add parameters of its own. Such a
     // URI is refused rather than escaped: no client could use a URL that
     // needs escaping, and a refusal at build says so where it is made.
+    // The metadata path becomes an axum route, and axum reads a segment
+    // that begins with `:` or `*`, or one holding `{` or `}`, as route
+    // syntax: it would panic or capture instead of matching the path as
+    // written. axum offers no way to register such a segment literally
+    // (only `{{` and `}}` escape braces), so these paths are refused.
+    // Parsing percent-encodes `{` and `}`, so only `:` and `*` reach here
+    // in practice; braces are checked so the rule does not rest on that.
+    if metadata_path
+        .split('/')
+        .any(|seg| seg.starts_with([':', '*']) || seg.contains(['{', '}']))
+    {
+        return Err(invalid(
+            "a resource path has no segment that begins with ':' or '*' or holds '{' or '}'",
+        ));
+    }
     if !metadata_url.bytes().all(is_quotable) {
         return Err(invalid(
             "a resource URI's metadata URL is visible ASCII with no '\"' or '\\'",
@@ -395,6 +410,84 @@ mod tests {
                 .metadata_url,
             "https://x/.well-known/oauth-protected-resource/%22,error=%22y"
         );
+    }
+
+    #[test]
+    fn a_path_segment_axum_reads_as_route_syntax_is_refused() {
+        for bad in [
+            "https://h/:mcp",
+            "https://h/*mcp",
+            "https://h/a/:b",
+            "https://h/a/*",
+            "https://h/:",
+        ] {
+            assert!(check_resource(bad).is_err(), "{bad}");
+        }
+        // Near neighbours: `:` or `*` inside a segment, not at its start,
+        // and braces, which parsing percent-encodes.
+        for ok in [
+            "https://h/mcp:",
+            "https://h/m:cp",
+            "https://h/m*cp",
+            "https://h/a/b:c",
+            "https://h/{mcp}",
+        ] {
+            assert!(check_resource(ok).is_ok(), "{ok}");
+        }
+    }
+
+    mod literal_route {
+        //! Property: every accepted resource path is served at its metadata
+        //! path as written, and building its router never panics. Paths
+        //! are drawn from characters that are route syntax to axum, or
+        //! that parsing changes.
+        //!
+        //! Mutant checked by hand (ADR-0003): the route-syntax refusal
+        //! removed (axum panics on a segment that begins with `:` or `*`).
+
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use proptest::prelude::*;
+        use tower::ServiceExt;
+
+        use super::super::{check_resource, metadata_router};
+
+        const CHARS: &[char] = &[
+            'a', 'z', ':', '*', '{', '}', '/', '%', '.', '-', '_', '~', '"', ' ', '\\',
+        ];
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2048))]
+
+            #[test]
+            fn an_accepted_path_routes_literally(
+                path in prop::collection::vec(prop::sample::select(CHARS.to_vec()), 0..10)
+                    .prop_map(|v| v.into_iter().collect::<String>())
+            ) {
+                let resource = format!("https://h/{path}");
+                let Ok(checked) = check_resource(&resource) else {
+                    return Ok(());
+                };
+                let router = std::panic::catch_unwind(|| {
+                    metadata_router(&checked, b"{}".to_vec())
+                });
+                prop_assert!(router.is_ok(), "{} panicked", checked.metadata_path);
+                let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                let status = rt.block_on(async {
+                    router
+                        .unwrap()
+                        .oneshot(
+                            Request::get(checked.metadata_path.as_str())
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap()
+                        .status()
+                });
+                prop_assert_eq!(status, StatusCode::OK, "{}", checked.metadata_path);
+            }
+        }
     }
 
     #[test]
