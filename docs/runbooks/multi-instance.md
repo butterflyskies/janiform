@@ -1,6 +1,8 @@
 # Runbook: several instances on a shared store
 
-**Status: design, not built.** This runbook describes deploying janiform's
+**Status: design, not built, and not yet supported for production:** a
+multi-instance deployment is claimed only once the Postgres store's
+contract tests pass in CI, increment 6 (D30). This runbook describes deploying janiform's
 authorization server ([the #25 design](../authorization-server.md)) as it
 stands in #30 at `fd5454b`. Every type and setting name is provisional. Where this page
 and the design page or an ADR disagree, they are right and this page is
@@ -82,7 +84,7 @@ exposing.
 | Unknown-`kid` refetch interval | 60 s (ADR-0008) | code | longer: a new key is picked up later |
 | Issuance limit on `/token`, `I` and `B`, with a per-client share | none given (D12a) | operator | higher: more tokens a second, and a larger revocation list bound (below); lower: `/token` and `/revoke` answer 503 sooner |
 | Revocation-list trusted age | 30 s (D12) | code | longer: an instance runs on a stale list for longer before it counts as stale; shorter: store hiccups make it stale more often |
-| Stale revocation list | fall back to `exp` (D12) | operator | fail-closed instead: every bearer request is refused with 503 while the list is stale |
+| Stale revocation list | fall back to `exp` (D12) | operator | fail-closed instead: every bearer request is refused with 503 while the list is stale. Either way, the own key ring's 5-minute deadline still applies: the fallback never extends it (D28) |
 | Audit delivery | (ADR-0006) | code | `AuditMode::Required` with `OnAuditFailure::Reject` makes an audit write failure refuse the request |
 
 Not settable, by design: the signing algorithm (Ed25519, D4), the
@@ -159,6 +161,11 @@ retiring it (D5). Then:
 | at once | the consent step cannot issue a code (`put_code`). A plain sign-in to the host uses its `SessionStore`, not these stores |
 | 30 s | the revocation list is stale: unseen revocations fall back to `exp`, or every bearer request answers 503 if the host chose fail-closed (D12) |
 | 5 min | bearer requests are refused: the own key ring is past its hard deadline (D28, item 2) |
+
+One outage that takes both the revocation list and the key store stops
+bearer validation 5 minutes after the last good key load, whatever the
+stale-list setting: the `exp` fallback does not override the key deadline
+(D12, D28).
 
 Recovery is a complete reload, not a new sign-in, which is why the
 fail-closed refusals are 503 and not an invalid token (D12).
