@@ -107,13 +107,13 @@ from the issuer and checks the origin at build time. Hosts are advised to
 give the issuer a path (`https://app.example.com/auth`), so that their own
 routes at the root are untouched; janiform's paths are then all under it,
 and the `/.well-known/` metadata route is the only one at the root.
-Janiform owns its paths outright: each route claims every method
-(`any`, with the method checked inside) and answers 405 for the ones it
-does not serve, so an app route on the same path is refused when the
-router is built. axum alone refuses only a same-method overlap: an app
-`GET /token` beside janiform's `POST /token` builds quietly (Lain, on
-axum 0.8.9). Increment 1 tests both cases, same method and different
-method, through `nest` and `merge`.
+Janiform owns its paths outright, and an app route on one of them is
+refused. axum does not do this alone: it refuses only a same-method
+overlap, and an app `GET /token` beside janiform's `POST /token` builds
+quietly, as does any app route beside an `any` route (Lain, on axum
+0.8.9). How janiform refuses one is open (**Decision for review
+(D19a)**). Increment 1 tests the same-method and different-method cases,
+through `nest` and `merge`.
 
 ## Host-facing surface
 
@@ -1323,7 +1323,7 @@ reasoning.
 | D16 | Loopback redirect ports | **Decided:** any port for a loopback IP literal (RFC 8252 section 7.3); `localhost` exact | ADR-0016 |
 | D17 | Upstream login continuation | **Decided:** an id in the pending login; callback redirects to the consent route; ADR-0005 amended by increment 3 | Request flows |
 | D18 | Reuse a live session at `/authorize` | **Decided:** yes, the session's person goes straight to consent. `prompt=login` and `max_age` are open, not ruled out: a second upstream trip is no fresh sign-in unless the IdP enforces reauthentication and janiform verifies its result (Janus) | Request flows |
-| D19 | Mounting and URLs | **Decided:** endpoints fixed under the issuer (an issuer with a path advised); metadata at the root; issuer origin equals the redirect URL's; janiform owns its paths for every method, so a colliding app route fails at build | Components |
+| D19 | Mounting and URLs | **Decided:** endpoints fixed under the issuer (an issuer with a path advised); metadata at the root; issuer origin equals the redirect URL's; janiform owns its paths, and a colliding app route is refused (how: D19a) | Components |
 | D20 | CORS for browser-based clients | **Decided:** token, revocation, key set and metadata answer CORS for any origin without credentials; never the consent routes; `WWW-Authenticate` exposed on janiform's challenges; `/mcp` CORS is the host's. ADR-0011's metadata gets the same CORS in a follow-up after #29 | Request flows, Cross-origin requests |
 | D21 | Client secrets | Host gives SHA-256 digests of 256-bit random secrets; Basic or post; no `private_key_jwt` yet | ADR-0016 |
 | D22 | How a host validates janiform's tokens | `resource_server` switches to the in-process issuer when one is configured; metadata names it | Host-facing surface |
