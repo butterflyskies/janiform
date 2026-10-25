@@ -58,14 +58,16 @@ where a broader scope implies narrower ones".
     exact comparison, so a token granting a broader scope passes. Its
     metadata lists the advertised scopes, and its challenge still names the
     one required scope.
-- **Tokens carry what was granted, not the closure.** **Decision for
-  review (D8):** the `scope` claim lists the granted names. The validator
+- **Tokens carry what was granted, not the closure.** **Decided (D8):** the `scope` claim lists the granted names. The validator
   expands them with the declaration in force when the request arrives, so
   narrowing a hierarchy applies to tokens already issued.
-- **An empty request.** **Decision for review (D9):** a request with no
+- **An empty request.** **Decided (D9):** a request with no
   `scope` receives the host's declared default set. With no default
   declared, the token carries an empty scope and authenticates its holder
   only where no scope is required.
+  A host may configure the default to none explicitly
+  (`with_default([])`), which means the same as declaring no default; both
+  spellings are tested to agree (maintainer, #30 design thread).
 - **Janiform declares nothing.** It reserves no name beyond refusing
   `offline_access`, and does not interpret `openid`: refresh tokens follow
   the client's registered grant types (design, D11), and janiform issues

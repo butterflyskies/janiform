@@ -29,7 +29,7 @@ them).
     and replay detection by `jti` is a separate matter, not decided here.
   - `iat` is the host clock at issuance; `exp` is `iat` plus the access
     token lifetime, a host setting.
-- **One resource per token.** **Decision for review (D7):** an
+- **One resource per token.** **Decided (D7):** an
   authorization or token request must name exactly one `resource` (RFC
   8707, section 2), equal, as a string, to one of the resources the host
   configured. None, several, or an unknown one is refused with
@@ -48,7 +48,7 @@ them).
   validator (janiform#32), for janiform's own tokens and
   an external authorization server's alike: a token missing one is
   refused, and the challenge says `invalid_token`.
-- **Lifetimes are host settings with defaults.** **Decision for review
+- **Lifetimes are host settings with defaults.** **Decided
   (D6):** access token 5 minutes. Janiform refuses a zero lifetime, as
   `Janiform::new` refuses a zero `session_ttl`.
 - **No `nbf`.** Janiform's validator allows no clock skew (ADR-0010). An

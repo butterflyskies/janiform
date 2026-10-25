@@ -53,7 +53,7 @@ it are still live.
   and Retired key, each with `kty` `OKP`, `crv` `Ed25519`, `x`, `use`
   `sig`, `alg` `EdDSA` and `kid` (RFC 8037). It never holds a private
   member. ADR-0010's `fits` accepts such a key for an EdDSA token.
-- **Rotation is lazy and compare-and-set.** **Decision for review (D5):**
+- **Rotation is lazy and compare-and-set.** **Decided (D5):**
   there is no background task (ADR-0008 rejected one in a library).
   The signer keeps no copy of the ring: before each signing it reads the
   ring from the store with `load()`, one key store read per issued token
@@ -92,8 +92,20 @@ it are still live.
   interval on the host clock, one reload at a time, and the reload
   replaces the cache. No HTTP request is made. This cache is the
   validator's alone; the signer has none.
-- **Defaults** (**Decision for review (D6)**): rotation period 30 days,
+- **A signing budget bounds retention** (#30 design thread, Ari and
+  Lain). The signer fixes `iat` and `exp` from the clock at `load()`. If
+  more than a fixed budget (30 s) has passed by the time it signs, it
+  discards that attempt and retries from a fresh `load()`, so it never
+  signs with a key read before a rotation it did not see. A Retired key
+  therefore stays published for the access token lifetime plus the
+  budget after its retirement, which covers every token it signed.
+- **The publish lead does not guarantee preloading** (Janus). A
+  validator refreshes on its own schedule (D28) or on an unknown `kid`
+  (ADR-0008); an idle one meets the new key cold, and the unknown-`kid`
+  reload succeeds because the key is already published.
+- **Defaults** (**Decided (D6)**): rotation period 30 days,
   publish lead 1 hour. The Retired window is the access token lifetime
+  plus the signing budget (above)
   and is not configurable below it.
 - **Logging.** Rotation emits a `tracing` info event with the generation
   and key counts. It never carries a key id, so ADR-0008's rule needs no

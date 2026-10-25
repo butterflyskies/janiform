@@ -488,7 +488,7 @@ here. On `main` (`70a7c38`), `Claims` in `src/bearer.rs` parses `iss`, `sub`,
 PR closes the gap against `main`, not one of the increments below.
 
 **Lifetimes are host settings** on `AuthorizationServerConfig`, each with
-a default and each refused at zero (**Decision for review (D6)**):
+a default and each refused at zero (**Decided (D6)**):
 
 | Lifetime | Default |
 |---|---|
@@ -500,9 +500,9 @@ a default and each refused at zero (**Decision for review (D6)**):
 | key rotation period | 30 days |
 | key publish lead | 1 hour |
 
-The defaults are the proposal; the maintainer may prefer others. The
-Retired window of a key is the access token lifetime and cannot be set
-below it.
+The defaults are **Decided (D6)**. The Retired window of a key is the
+access token lifetime plus the 30 s signing budget (ADR-0014), and cannot
+be set below it.
 
 **How the validator sees them.** With an authorization server configured,
 `resource_server` (D22) builds the validator of `src/bearer.rs` with:
@@ -555,7 +555,7 @@ ADR-0014 records this.
   no private-key operation with those crates.
 - **States**: Next (published, not signing; at most one), Current
   (published, signing; exactly one), Retired (published until
-  `retired_at` + access token lifetime). The ring has a generation number.
+  `retired_at` + access token lifetime + signing budget). The ring has a generation number.
 - **The published key set** (`GET {issuer}/jwks`) holds the public half
   of every Next, Current and Retired key: `kty` `OKP`, `crv` `Ed25519`,
   `x`, `use` `sig`, `alg` `EdDSA`, `kid`. Never `d`. During a rotation it
@@ -581,7 +581,7 @@ ADR-0014 records this.
   The first key has no publish lead: there is no earlier key for it to
   overlap. Until then the published key set is empty.
 - **Rotation is lazy**, at issuance, with compare-and-set on the store
-  (**Decision for review (D5)**): a Next key is created a publish lead
+  (**Decided (D5)**): a Next key is created a publish lead
   before the rotation period ends; at the end, Next becomes Current and
   Current becomes Retired; expired Retired keys are dropped. Two
   instances racing write one ring; the loser uses the ring that won. The
@@ -1039,6 +1039,14 @@ the validator half extends it. Tests prove:
   which the tests must catch;
 - the access token conformance table of [Access tokens](#access-tokens),
   run against both modes;
+- **rotation under concurrency** (D5): a signer paused after `load()`
+  across one and then two rotations; within the 30 s budget the token
+  verifies through its `exp`, past it the signer retries on the new ring
+  and never signs with the stale key (Ari, Lain); an idle validator's
+  first new-key token triggers the unknown-`kid` reload and is accepted,
+  and a failed reload refuses (Janus);
+- `with_default([])` and no default declared give the same scope-less
+  token (D9);
 - EdDSA verification with `verify_strict`: a small-order public key and
   a small-order `R`, each refused, and each accepted by plain `verify`, so
   the test shows the switch matters (RFC 8725 section 3.4).
@@ -1113,11 +1121,11 @@ reasoning.
 | D2 | One store trait or two? | **Decided:** two, `GrantStore` and `SigningKeyStore`, with one compare-and-set vocabulary across both | ADR-0012 |
 | D3 | Where does the browser leg's state live? | **Decided:** in process, bounded, cookie-bound, like pending logins; codes and grants in the store, under admission caps | ADR-0012 |
 | D4 | Signing algorithm | **Decided:** Ed25519 only, through openidconnect's existing signer | ADR-0014 |
-| D5 | Who rotates keys? | Janiform, lazily at issuance on the ring read from the store, compare-and-set; plus a host call for immediate rotation, seen by every instance's next issuance | ADR-0014 |
-| D6 | Default lifetimes | Access 5 min, code 60 s, refresh 7 d, grant 30 d, rotation 30 d, publish lead 1 h | Access tokens |
-| D7 | Resources per token | Exactly one; none or several refused with `invalid_target` | ADR-0013 |
-| D8 | `scope` claim expanded or not | Granted names, unexpanded | ADR-0015 |
-| D9 | Request with no scope | The host's declared default, else empty | ADR-0015 |
+| D5 | Who rotates keys? | **Decided:** Janiform, lazily at issuance on the ring read from the store, compare-and-set; plus a host call for immediate rotation, seen by every instance's next issuance | ADR-0014 |
+| D6 | Default lifetimes | **Decided:** Access 5 min, code 60 s, refresh 7 d, grant 30 d, rotation 30 d, publish lead 1 h | Access tokens |
+| D7 | Resources per token | **Decided:** Exactly one; none or several refused with `invalid_target` | ADR-0013 |
+| D8 | `scope` claim expanded or not | **Decided:** Granted names, unexpanded | ADR-0015 |
+| D9 | Request with no scope | **Decided:** the host's declared default, else empty; a host may configure none explicitly | ADR-0015 |
 | D10 | Unknown requested scope | Refuse with `invalid_scope` | ADR-0015 |
 | D11 | Refresh rotation and reuse | Rotate for every client; strict, no grace window | Request flows |
 | D12 | Revoking an access token | No effect before `exp`; documented | Request flows |
