@@ -188,15 +188,20 @@ let app = jf.compose(app).await?; // new (D19a): janiform's routes and metadata 
   private, so a further method would be a new constructor, an addition
   and not a break.
 - **`resource_server` with an authorization server configured**
-  (**Decision for review (D22)**): the resource must be one the
+  (**Decided (D22)**): the resource must be one the
   authorization server issues for; the validator checks `iss` against
   the authorization server's issuer and reads keys from the key ring in
   process, with no discovery; the protected resource metadata names that
   issuer in `authorization_servers` (ADR-0011 names
   `ProviderConfig::issuer_url` there today); and the principal follows
-  ADR-0017. Recommendation: this, so a host has one entry point for a
-  resource and cannot point clients at one issuer while validating
-  another's tokens.
+  ADR-0017. A host has one entry point for a resource and cannot point
+  clients at one issuer while validating another's tokens. From the
+  switch on, a bearer token from the upstream IdP gets a 401 whose
+  challenge names janiform's metadata, and an MCP client reauthorizes
+  against janiform by itself: one reauthorization per client, a clean
+  cutover. Cookie sessions are janiform's own and are not affected.
+  Accepting a second issuer on one resource (during a migration) is not
+  planned; it is its own decision if a migration needs it (Lain).
 - **No public mint function** (**Decision for review (D26)**). Nothing
   lets the host create a token outside the grants. Increment 1 tests
   issuance from inside the crate (AGENTS.md section 5.2, unit tests that
@@ -1415,7 +1420,7 @@ reasoning.
 | D19a | How janiform keeps its paths | **Decided:** `compose(app)`: janiform's routes first, the app as fallback; the whole issuer prefix is reserved; no startup probe | Components |
 | D20 | CORS for browser-based clients | **Decided:** token, revocation, key set and metadata answer CORS for any origin without credentials; never the consent routes; `WWW-Authenticate` exposed on janiform's challenges; `/mcp` CORS is the host's. ADR-0011's metadata gets the same CORS in a follow-up after #29 | Request flows, Cross-origin requests |
 | D21 | Client authentication | **Decided:** `private_key_jwt` (RFC 7523) only, in increment 2: public keys registered inline with the client, `aud` the issuer alone, `jti` single-use until `exp` through `GrantStore::use_assertion`; no fallback between methods; clients built by constructors, the method enum private, no `#[non_exhaustive]`. Shared secrets not planned unless a named client needs them. mTLS and certificate-bound tokens (RFC 8705) in increment 7 | ADR-0016; Request flows |
-| D22 | How a host validates janiform's tokens | `resource_server` switches to the in-process issuer when one is configured; metadata names it | Host-facing surface |
+| D22 | How a host validates janiform's tokens | **Decided:** `resource_server` switches to the in-process issuer when one is configured; metadata names it; upstream IdP tokens are refused from then on (clients reauthorize); a second issuer per resource not planned | Host-facing surface |
 | D23 | `resource` at client credentials | Required, as at the code grant | ADR-0013 |
 | D24 | Store read per bearer request | **Decided:** none; the revocation list is read by each instance's poll or notice, not per request (D12). (Issuance reads the key store once per token, at `/token`, not per bearer request) | Request flows |
 | D25 | OpenID Connect discovery document | Not published; janiform is not an OpenID Provider; RFC 8414 metadata only | (this row) |
