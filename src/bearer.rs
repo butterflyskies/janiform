@@ -589,13 +589,26 @@ mod tests {
                     .prop_map(|v| v.into_iter().collect::<String>()),
             ];
             let trail = prop::sample::select(vec!["", "", "", " ", "\t"]);
-            (lead, scheme, sep, token, trail).prop_map(|(lead, scheme, sep, token, trail)| Parts {
-                lead,
-                scheme,
-                sep,
-                token,
-                trail,
+            (lead, scheme, sep, token, trail).prop_map(|(lead, scheme, sep, token, trail)| {
+                let (sep, token) = rebound(sep, token);
+                Parts {
+                    lead,
+                    scheme,
+                    sep,
+                    token,
+                    trail,
+                }
             })
+        }
+
+        /// Moves the token's leading spaces and tabs into the separator, so
+        /// the fields the model reads are the ones the rendered header has:
+        /// `sep = " "`, `token = " a"` renders as `Bearer  a`, whose
+        /// separator is two spaces and whose token is `a`.
+        fn rebound(sep: String, token: String) -> (String, String) {
+            let rest = token.trim_start_matches([' ', '\t']);
+            let moved = &token[..token.len() - rest.len()];
+            (sep + moved, rest.to_string())
         }
 
         /// Whether `t` is a `b64token`, by RFC 6750's grammar: one or more
@@ -622,6 +635,26 @@ mod tests {
                 && model_b64token(&p.token)
                 && p.trail.is_empty();
             accepted.then(|| p.token.clone())
+        }
+
+        #[test]
+        fn a_space_generated_at_the_token_start_belongs_to_the_separator() {
+            let (sep, token) = rebound(" ".to_string(), " a".to_string());
+            let p = Parts {
+                lead: "",
+                scheme: "Bearer",
+                sep,
+                token,
+                trail: "",
+            };
+            assert_eq!(p.value(), "Bearer  a");
+            let mut headers = HeaderMap::new();
+            headers.append(
+                header::AUTHORIZATION,
+                HeaderValue::from_bytes(p.value().as_bytes()).unwrap(),
+            );
+            assert_eq!(bearer_token(&headers), Some("a"));
+            assert_eq!(model(std::slice::from_ref(&p)), Some("a".to_string()));
         }
 
         proptest! {
