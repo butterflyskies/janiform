@@ -1,0 +1,79 @@
+# ADR-0016: Clients are pre-registered first, then Client ID Metadata Documents; DCR last, if at all
+
+## Status
+Proposed (#25). Nothing here is built.
+
+## Context
+A client needs a `client_id` the authorization server recognizes. The MCP
+specification (revision 2026-07-28) names three ways:
+
+- **Pre-registration**: the server's operator configures the client.
+- **Client ID Metadata Documents** (CIMD,
+  draft-ietf-oauth-client-id-metadata-document-00): the `client_id` is an
+  HTTPS URL, and the server fetches the client's metadata from it. The
+  specification says authorization servers and clients SHOULD support it.
+- **Dynamic Client Registration** (RFC 7591): the specification calls it
+  deprecated, retained for backwards compatibility, and MAY.
+
+Each brings risk of its own. CIMD makes janiform fetch URLs a stranger
+chose (server-side request forgery, amplification) and show a name the
+stranger wrote. DCR is an unauthenticated write to the host's storage.
+Service accounts (client credentials) need a secret, so they are
+pre-registered whatever else is supported.
+
+## Decision
+- **Order** (**Decision for review (D15)**):
+  1. Pre-registered clients, with increment 2: service accounts
+     (confidential, client-credentials grant) and the host's own public
+     or confidential clients.
+  2. CIMD, with increment 5.
+  3. DCR only when a named client needs it, as a separate increment.
+- **Pre-registered clients are a value, not a store.** The host passes
+  them when it wires janiform in, as it passes `ProviderConfig`. A change
+  needs a restart. A store trait for clients arrives with DCR, which
+  needs one.
+- **Client authentication.** A confidential client authenticates with
+  `client_secret_basic` or `client_secret_post`, not both in one request.
+  The host supplies the SHA-256 digest of a secret of at least 256 random
+  bits; janiform compares digests in constant time and never holds or
+  logs the secret (**Decision for review (D21)**). `private_key_jwt` is
+  deferred.
+- **Redirect URIs match exactly**, as strings, except that the port of a
+  loopback IP literal (`127.0.0.1`, `[::1]`) may differ, as RFC 8252
+  section 7.3 requires for native clients (**Decision for review
+  (D16)**). `localhost` by name matches exactly.
+- **CIMD, when built**, follows the MCP specification and the draft:
+  `https` with a path, the document's `client_id` equal to the URL, the
+  redirect URI among its `redirect_uris`, public clients only
+  (`token_endpoint_auth_method` `none`) at first. The fetch refuses
+  redirects and non-public addresses (resolved once and pinned for the
+  connection), bounds time and size, and is cached within bounds,
+  respecting HTTP cache headers. The consent page shows the redirect
+  host, marks the name as the client's own claim, and warns for a
+  localhost-only client, as the specification asks. Its details are
+  increment 5's design.
+
+## Alternatives considered
+- **CIMD first.** It is what the MCP specification prefers, but it brings
+  the fetch and its risks into the first browser flow. Pre-registration
+  needs nothing fetched and is what client credentials needs anyway.
+- **DCR with CIMD.** Deprecated by the specification, and an open
+  registration endpoint is a write path anyone can call.
+- **Clients in a store from the start.** No increment before DCR writes
+  clients at runtime.
+- **Plain secrets in configuration.** Secrets would sit in the host's
+  config in a form janiform must compare directly; a digest of a
+  high-entropy secret is as strong and keeps the secret out of janiform's
+  memory.
+- **Exact match for loopback ports too.** Native MCP clients listen on a
+  port chosen at run time and could not register it.
+
+## Consequences
+- Until increment 5, an MCP client needs a pre-registered `client_id`.
+  Clients that support only CIMD or DCR cannot use janiform until then.
+- The authorization server metadata advertises
+  `client_id_metadata_document_supported` and `registration_endpoint`
+  only once each exists.
+- Client ids are compared verbatim and are the `sub` of a client's own
+  token (ADR-0017), so a host should choose service-account ids that
+  cannot equal an upstream user's subject.

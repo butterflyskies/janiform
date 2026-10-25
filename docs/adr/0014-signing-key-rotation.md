@@ -1,0 +1,109 @@
+# ADR-0014: Ed25519 signing keys, rotated through the key store with overlap
+
+## Status
+Proposed (#25). Nothing here is built.
+
+## Context
+Issuing tokens (ADR-0013) means janiform holds private keys for the first
+time outside its tests. Two facts in the repository shape the choice:
+
+- `deny.toml` ignores two advisories, RUSTSEC-2023-0071 (the `rsa` crate)
+  and RUSTSEC-2026-0387 (`crypto-bigint` 0.5 under `p256`/`p384`), and
+  each ignore rests on janiform doing only public-key operations with
+  those crates. AGENTS.md section 5.5 says a private-key operation outside
+  the tests reopens every ignore that names that reason.
+- openidconnect 4.0.1, already a dependency, provides
+  `CoreEdDsaPrivateSigningKey`, which the test provider uses to sign
+  (`tests/common/fake_idp.rs`), and `ed25519-dalek` is already in
+  `Cargo.lock` through it. `ASYMMETRIC_ALGS` (`src/oidc.rs`) includes
+  `EdDsa`, and `tests/bearer_keys.rs` covers Ed25519 keys.
+
+Validators see keys through a published key set. ADR-0008 refetches it
+only for an unknown header `kid`, at most once per interval, and a refetch
+replaces the cached set. A key withdrawn from the set therefore stops
+verifying at any validator that refetches, whether or not tokens signed by
+it are still live.
+
+## Decision
+- **Algorithm.** **Decision for review (D4):** janiform signs with EdDSA
+  over Ed25519 only, through openidconnect's
+  `CoreEdDsaPrivateSigningKey`. No new dependency, and no RSA or ECDSA
+  private-key operation, so neither advisory ignore is reopened. Increment
+  1 runs `cargo deny check` to confirm that no advisory names the Ed25519
+  crates at the locked versions; this ADR has not checked it.
+- **Key ids** are the RFC 7638 thumbprint of the public key, so a `kid`
+  names one key wherever it is seen.
+- **The key ring.** The key store (ADR-0012) holds a ring with a
+  generation number and keys in three states:
+  - **Next**: published, not yet signing. At most one.
+  - **Current**: published and signing. Exactly one.
+  - **Retired**: published, no longer signing, until `retired_at` plus
+    the access token lifetime, then removed.
+- **The published key set** holds the public half of every Next, Current
+  and Retired key, each with `kty` `OKP`, `crv` `Ed25519`, `x`, `use`
+  `sig`, `alg` `EdDSA` and `kid` (RFC 8037). It never holds a private
+  member. ADR-0010's `fits` accepts such a key for an EdDSA token.
+- **Rotation is lazy and compare-and-set.** **Decision for review (D5):**
+  there is no background task (ADR-0008 rejected one in a library).
+  Before signing, janiform looks at the ring on the host clock:
+  - when the Current key is older than the rotation period less the
+    publish lead and there is no Next key, it creates one;
+  - when the Current key is older than the rotation period and the Next
+    key has been published for at least the publish lead, Next becomes
+    Current, Current becomes Retired, and expired Retired keys are dropped.
+
+  Each change is one `replace(expected_generation, ring)`. An instance
+  whose write loses reloads and uses the ring that won, so two instances
+  never sign with two Current keys of different rings.
+- **The host can rotate now.** A new method rotates at once. With
+  `compromised`, the Current key is dropped rather than retired, so tokens
+  it signed stop verifying at janiform's own validator at its next reload.
+- **Janiform's own validator reads the ring in process.** Its key source
+  is the key store, cached behind an `ArcSwap` like `KeySet`
+  (`src/jwks.rs`). An unknown `kid` reloads the ring from the store under
+  ADR-0008's rules: only after the reject-only precheck, at most once per
+  interval on the host clock, one reload at a time, and the reload
+  replaces the cache. No HTTP request is made.
+- **Defaults** (**Decision for review (D6)**): rotation period 30 days,
+  publish lead 1 hour. The Retired window is the access token lifetime
+  and is not configurable below it.
+- **Logging.** Rotation emits a `tracing` info event with the generation
+  and key counts. It never carries a key id, so ADR-0008's rule needs no
+  exception. Rotation is not an audit point.
+
+## Alternatives considered
+- **ES256 or RS256 through `p256` or `rsa`.** Wider support among
+  third-party JWT libraries, but each is a private-key operation with a
+  crate whose advisory janiform ignores on the ground that it never does
+  one.
+- **ES256 or RS256 through `ring`** (in the tree through `rustls`). It is
+  possible, as a new direct dependency. It can be added beside EdDSA if a
+  host needs a third-party validator without EdDSA support.
+- **Sign through the store** (a KMS or HSM signs; janiform never holds
+  the private key). Better key custody, but key-management services differ
+  in their Ed25519 support, and janiform would still need an in-process
+  signer for its memory store. It can be added as a second key-store
+  shape later.
+- **Rotation on a timer.** It needs a background task. Lazy rotation
+  needs only the issuance path and the host clock.
+- **Withdraw a key when it stops signing.** A validator that refetches
+  for the new key (ADR-0008 replaces the set) would then refuse live
+  tokens signed by the old one.
+- **A random `kid`.** Workable, but a thumbprint needs no extra state and
+  cannot name two keys.
+
+## Consequences
+- Janiform's own validator accepts tokens across a rotation with no
+  refusals, on every instance that shares the store; increment 1's model
+  test drives random rotations, issuances and clock moves against a model
+  of the three states.
+- A remote validator (another process using `bearer_layer`) learns a new
+  key only through ADR-0008's unknown-`kid` refetch, so one whose interval
+  an attacker keeps spending may refuse new-key tokens for up to an
+  interval after a rotation (ADR-0010, Consequences). The publish lead
+  helps only a validator that happens to refetch during it.
+- A compromised key keeps verifying at remote validators until they next
+  refetch. The short access token lifetime bounds the harm.
+- Third-party validators must support EdDSA.
+- The `deny.toml` ignore reasons stay true, and their wording should say
+  "RSA" and "ECDSA" private-key operations, which it already does.

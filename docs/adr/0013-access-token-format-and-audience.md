@@ -1,0 +1,83 @@
+# ADR-0013: Issued access tokens are RFC 9068 JWTs for exactly one resource
+
+## Status
+Proposed (#25). Nothing here is built.
+
+## Context
+Janiform already validates JWT access tokens as a resource server
+(ADR-0010, `src/bearer.rs`): an asymmetric algorithm from
+`ASYMMETRIC_ALGS`, `typ` `at+jwt`, no `crit` or `cty`, one fitting key,
+then `iss`, `aud` containing the resource verbatim, `exp` and `nbf` on the
+host clock, and a non-empty `sub`. As an authorization server it now
+issues them. The two halves have to agree exactly, and a token for one
+resource must not be usable at another (RFC 8707; the MCP specification,
+revision 2026-07-28, requires servers to accept only tokens issued for
+them).
+
+## Decision
+- **Format.** Every access token is a compact JWS. Its header is exactly
+  `alg` (`EdDSA`, ADR-0014), `typ` `at+jwt` and `kid`. Its claims are the
+  ones RFC 9068 section 2.2 requires: `iss`, `exp`, `aud`, `sub`,
+  `client_id`, `iat`, `jti`; plus `scope`, and for a user's token the
+  upstream claim of ADR-0017. No `nbf`, no `crit`, no `cty`, no other
+  claim.
+  - `iss` is the configured authorization-server issuer, verbatim.
+  - `aud` is one string: the resource the request named.
+  - `jti` is 16 bytes from a CSPRNG, base64url.
+  - `iat` is the host clock at issuance; `exp` is `iat` plus the access
+    token lifetime, a host setting.
+- **One resource per token.** **Decision for review (D7):** an
+  authorization or token request must name exactly one `resource` (RFC
+  8707, section 2), equal, as a string, to one of the resources the host
+  configured. None, several, or an unknown one is refused with
+  `invalid_target`, including at the client-credentials grant
+  (**Decision for review (D23)**). There is no default audience.
+- **The resource is compared verbatim**, as ADR-0010 compares it with
+  `aud`. When the host configures it, it is checked as a resource server
+  checks it: ADR-0010's `check_resource` (absolute, no fragment), and,
+  once ADR-0011 (in review, janiform#29) lands, its rule that the URI
+  must yield a metadata URL.
+- **The round trip is the contract.** Every token janiform issues is
+  accepted by janiform's own bearer validator (ADR-0010) for its resource,
+  and refused for any other. That validator is the same code in
+  `src/bearer.rs`, with an in-process key source (ADR-0014), not a second
+  validator.
+- **Lifetimes are host settings with defaults.** **Decision for review
+  (D6):** access token 5 minutes. Janiform refuses a zero lifetime, as
+  `Janiform::new` refuses a zero `session_ttl`.
+- **No `nbf`.** Janiform's validator allows no clock skew (ADR-0010). An
+  `nbf` equal to `iat` would make a resource server whose clock runs a
+  little behind refuse a fresh token; leaving it out costs nothing, since
+  `iat` already marks the start.
+
+## Alternatives considered
+- **Opaque tokens with introspection (RFC 7662).** Every request would
+  need a store read or a call to the authorization server. ADR-0010
+  validates locally and rejected introspection for now.
+- **`aud` as a list of every requested resource.** A token for several
+  resources can be replayed at any of them, which is the replay audience
+  binding exists to stop.
+- **A default audience when `resource` is missing.** It accepts clients
+  that ignore RFC 8707, which the MCP specification requires them to
+  send, and it hides the mistake.
+- **Normalizing resource URIs** (case, default port, trailing slash).
+  ADR-0010 compares verbatim; the issuer must agree with it, or a token
+  would be issued that janiform's own validator refuses.
+- **`nbf` set to `iat`.** See above.
+- **ID tokens as well.** Janiform would become an OpenID Provider. Nothing
+  in #25 asks for it, and issuing only `at+jwt` keeps ADR-0010's typ check
+  sufficient to separate the two.
+
+## Consequences
+- A token is usable at one resource. A client that talks to two of the
+  host's resources holds two tokens.
+- An access token cannot be revoked before `exp` at a validator that does
+  not consult the store (ADR-0010's does not); the short default lifetime
+  is the bound (design, D12 and D24).
+- Increment 1's model test issues tokens from random inputs and checks
+  that each is accepted for its resource with the expected principal, and
+  that each one-field change (typ, alg, kid, iss, aud, exp at the
+  boundary, sub, a signature byte, an unpublished key) is refused with
+  ADR-0010's tag for it.
+- Third-party resource servers must support EdDSA to verify janiform's
+  tokens (ADR-0014).
