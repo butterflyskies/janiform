@@ -939,7 +939,7 @@ pending-authorization table is in process (D3), and so per instance
 
 `AuditPoint` and `AuditRecord` (`src/audit.rs`) gain points and fields.
 Once Lain's repo-wide PR drops `#[non_exhaustive]`, each addition is a
-break, noted in the CHANGELOG. Proposed (**Decision for review
+break, noted in the CHANGELOG. Proposed (**Decided
 (D27)**): new points `Authorize` (the consent answer), `Token` (every
 token request outcome, each grant) and `Revoke`; and new optional record
 fields `client_id`, `grant_type`, `scope` and `resource`. A record never
@@ -959,11 +959,15 @@ login. Write order, so that `Reject` can always prevent what it rejects
 - **Token, refresh**: validate, write, then rotate. If the rotation finds
   reuse, a second record follows.
 - **Revoke**: revoke, then write, as logout does: a failing sink cannot
-  keep a grant alive.
+  keep a grant alive. `Revoke` also records the host's own
+  `revoke_grant` and `revoke_subject` calls, not only `/revoke`, so a
+  deprovisioning leaves a record (D27). These are not HTTP routes, so the
+  write follows the revocation and a failed write is returned to the
+  host, never undoing it.
 
 Refusals are audited with stable reason tags (`invalid_client`,
 `invalid_grant`, `invalid_scope`, `invalid_target`, `code_reused`,
-`refresh_reused`, `consent_forged`, `pending_expired`, ...), which hosts
+`refresh_reused`, `consent_forged`, `pending_expired`, `auth_stale` (D18a), ...), which hosts
 will match on (AGENTS.md invariant 12). Key rotation is logged at `info`
 with counts and the generation, not audited (ADR-0014).
 
@@ -1426,7 +1430,7 @@ reasoning.
 | D24 | Store read per bearer request | **Decided:** none; the revocation list is read by each instance's poll or notice, not per request (D12). (Issuance reads the key store once per token, at `/token`, not per bearer request) | Request flows |
 | D25 | OpenID Connect discovery document | **Decided:** not published; janiform is not an OpenID Provider; RFC 8414 metadata only (the MCP specification, 2026-07-28, requires servers to offer at least one and clients to support both: Lain, Ari) | (this row) |
 | D26 | Public mint function | **Decided:** none; every token comes through `/token`; internal jobs use a service account (D21) | Host-facing surface |
-| D27 | New audit points and fields | `Authorize`, `Token`, `Revoke`; `client_id`, `grant_type`, `scope`, `resource` | Audit |
+| D27 | New audit points and fields | **Decided:** `Authorize`, `Token`, `Revoke` (also the host's `revoke_grant` and `revoke_subject`); `client_id`, `grant_type`, `scope`, `resource`; refusal tag `auth_stale` for D18a; each addition a listed break | Audit |
 | D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring: hard deadline 5 min; an external key set refreshed at 5 min with a 15-min hard deadline, host-configurable, never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
 | D29 | A resource URI whose path ends in `/` | **Decided:** kept exactly, not refused; its metadata is at `/.well-known/oauth-protected-resource` followed by the path, slash included (RFC 9728 section 3.1 removes only a slash straight after the host). Lifts the refusal of `058e453`; tracked on #24 | ADR-0011 |
 | D30 | A real store proven before release | **Decided:** Postgres, as increment 6; its contract tests in CI are a release criterion, not a gate on increments 1 to 5 | Increments |
