@@ -122,6 +122,19 @@ impl EcKey {
     }
 }
 
+/// One RSA key per test binary, under no key id; [`RsaKey::jwk`] callers
+/// set the id they need.
+pub fn shared_rsa() -> &'static RsaKey {
+    static KEY: OnceLock<RsaKey> = OnceLock::new();
+    KEY.get_or_init(|| RsaKey::new("rsa"))
+}
+
+/// Two P-256 keys per test binary.
+pub fn shared_ec(i: usize) -> &'static EcKey {
+    static KEYS: OnceLock<[EcKey; 2]> = OnceLock::new();
+    &KEYS.get_or_init(|| [EcKey::new("ec"), EcKey::new("ec")])[i]
+}
+
 /// A compact JWS over `header` and `claims`, signed by `sign`.
 pub fn compact(header: &Value, claims: &Value, sign: impl FnOnce(&[u8]) -> Vec<u8>) -> String {
     let input = format!(

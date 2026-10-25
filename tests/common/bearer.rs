@@ -47,6 +47,8 @@ pub const T0: u64 = 2_000_000_000;
 /// nested service, guarded by `require_principal()`, that records whether
 /// an `Authorization` header reached it, and an unguarded route, `/open`,
 /// that records the same for every request, refused tokens included.
+/// `/observe`, also unguarded, records both the principal a request
+/// arrived with, if any, and whether it carried `Authorization`.
 pub struct Rs {
     pub idp: FakeIdp,
     pub router: Router,
@@ -58,7 +60,13 @@ pub struct Rs {
     pub mcp_saw_authorization: Arc<Mutex<Vec<bool>>>,
     /// For each request `/open` served, whether it carried `Authorization`.
     pub open_saw_authorization: Arc<Mutex<Vec<bool>>>,
+    /// For each request `/observe` served: its principal, and whether it
+    /// carried `Authorization`.
+    pub observed: Arc<Mutex<Vec<Observed>>>,
 }
+
+/// What `/observe` saw of one request.
+pub type Observed = (Option<Principal>, bool);
 
 /// A service that records, for each request, whether it carried an
 /// `Authorization` header, and answers 200.
@@ -114,11 +122,24 @@ pub async fn rs_for(idp: FakeIdp, provider: impl FnOnce(ProviderConfig) -> Provi
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mcp_saw_authorization = Arc::new(Mutex::new(Vec::new()));
     let open_saw_authorization = Arc::new(Mutex::new(Vec::new()));
+    let observed: Arc<Mutex<Vec<Observed>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = observed.clone();
+    let observe = tower::service_fn(move |req: Request<Body>| {
+        let log = log.clone();
+        async move {
+            log.lock().unwrap().push((
+                req.extensions().get::<Principal>().cloned(),
+                req.headers().contains_key(header::AUTHORIZATION),
+            ));
+            Ok::<_, Infallible>(Response::new(Body::empty()))
+        }
+    });
     let guarded = Router::new()
         .nest_service("/mcp", recorder(mcp_saw_authorization.clone()))
         .route_layer(require_principal());
     let router = Router::new()
         .route_service("/open", recorder(open_saw_authorization.clone()))
+        .route_service("/observe", observe)
         .route("/whoami", get(whoami))
         .with_state(seen.clone())
         .merge(guarded)
@@ -131,6 +152,7 @@ pub async fn rs_for(idp: FakeIdp, provider: impl FnOnce(ProviderConfig) -> Provi
         seen,
         mcp_saw_authorization,
         open_saw_authorization,
+        observed,
     }
 }
 

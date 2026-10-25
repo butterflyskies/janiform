@@ -225,6 +225,13 @@ impl FakeIdp {
         self.publish_jwk(json!({ "kty": "oct", "kid": kid, "k": k }));
     }
 
+    /// Makes `/jwks` publish exactly `jwks` from now on, and none of the
+    /// signing keys.
+    pub fn serve_only(&self, jwks: Vec<Value>) {
+        self.inner.published.lock().unwrap().clear();
+        *self.inner.extra.lock().unwrap() = jwks;
+    }
+
     /// Publishes `jwk` at `/jwks` beside the signing keys.
     pub fn publish_jwk(&self, jwk: Value) {
         self.inner.extra.lock().unwrap().push(jwk);

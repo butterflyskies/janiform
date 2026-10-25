@@ -529,4 +529,117 @@ mod tests {
         assert!(check_resource("https://mcp.example.com/mcp#x").is_err());
         assert!(check_resource("https://mcp.example.com/mcp#").is_err());
     }
+
+    mod header_property {
+        //! Property: a request's headers yield a token exactly when there is
+        //! one `Authorization` header, made of the scheme `Bearer` in any
+        //! case, one or more spaces and a `b64token`, with nothing before or
+        //! after; the token is then that `b64token`. The model decides from
+        //! the parts a header was generated from, not by parsing the value.
+        //!
+        //! Mutants checked by hand (ADR-0003): exactly one space required
+        //! (fails on two); tabs taken as separators (fails on a tab); any
+        //! non-whitespace run taken as the token (fails on `,`); the first
+        //! of two headers taken (fails on two).
+
+        use http::{header, HeaderMap, HeaderValue};
+        use proptest::prelude::*;
+
+        use super::super::bearer_token;
+
+        #[derive(Debug, Clone)]
+        struct Parts {
+            lead: &'static str,
+            scheme: &'static str,
+            sep: String,
+            token: String,
+            trail: &'static str,
+        }
+
+        impl Parts {
+            fn value(&self) -> String {
+                format!(
+                    "{}{}{}{}{}",
+                    self.lead, self.scheme, self.sep, self.token, self.trail
+                )
+            }
+        }
+
+        // The token's characters cannot spell a scheme, so a token cannot be
+        // mistaken for the scheme and its separator.
+        const TOKEN_CHARS: &[char] = &[
+            'a', 'Z', '0', '9', '-', '.', '_', '~', '+', '/', '=', ',', ';', '"', 'é', ' ', '\t',
+        ];
+        const B64: &str = "aZ09-._~+/";
+
+        fn parts() -> impl Strategy<Value = Parts> {
+            let lead = prop::sample::select(vec!["", "", "", " ", "\t"]);
+            let scheme = prop::sample::select(vec![
+                "Bearer", "Bearer", "bearer", "BEARER", "bEaReR", "Basic", "Bearerx", "Bear", "",
+                "Bearer:", "Béarer",
+            ]);
+            let sep = prop::collection::vec(prop::sample::select(vec![' ', ' ', ' ', '\t']), 0..4)
+                .prop_map(|v| v.into_iter().collect::<String>());
+            let token = prop_oneof![
+                // Mostly b64tokens, some with padding.
+                3 => (prop::collection::vec(prop::sample::select(B64.chars().collect::<Vec<_>>()), 1..8),
+                      0..3usize)
+                    .prop_map(|(body, pad)| body.into_iter().collect::<String>() + &"=".repeat(pad)),
+                2 => prop::collection::vec(prop::sample::select(TOKEN_CHARS.to_vec()), 0..8)
+                    .prop_map(|v| v.into_iter().collect::<String>()),
+            ];
+            let trail = prop::sample::select(vec!["", "", "", " ", "\t"]);
+            (lead, scheme, sep, token, trail).prop_map(|(lead, scheme, sep, token, trail)| Parts {
+                lead,
+                scheme,
+                sep,
+                token,
+                trail,
+            })
+        }
+
+        /// Whether `t` is a `b64token`, by RFC 6750's grammar: one or more
+        /// of the token characters, then only `=`.
+        fn model_b64token(t: &str) -> bool {
+            let chars: Vec<char> = t.chars().collect();
+            let first_pad = chars.iter().position(|&c| c == '=').unwrap_or(chars.len());
+            first_pad > 0
+                && chars[..first_pad].iter().all(|c| {
+                    c.is_ascii_uppercase()
+                        || c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || "-._~+/".contains(*c)
+                })
+                && chars[first_pad..].iter().all(|&c| c == '=')
+        }
+
+        fn model(all: &[Parts]) -> Option<String> {
+            let [p] = all else { return None };
+            let accepted = p.lead.is_empty()
+                && p.scheme.to_lowercase() == "bearer"
+                && !p.sep.is_empty()
+                && p.sep.chars().all(|c| c == ' ')
+                && model_b64token(&p.token)
+                && p.trail.is_empty();
+            accepted.then(|| p.token.clone())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2048))]
+
+            #[test]
+            fn the_header_yields_a_token_exactly_as_the_grammar_says(
+                all in prop::collection::vec(parts(), 0..3)
+            ) {
+                let mut headers = HeaderMap::new();
+                for p in &all {
+                    headers.append(
+                        header::AUTHORIZATION,
+                        HeaderValue::from_bytes(p.value().as_bytes()).unwrap(),
+                    );
+                }
+                prop_assert_eq!(bearer_token(&headers).map(str::to_string), model(&all));
+            }
+        }
+    }
 }
