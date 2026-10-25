@@ -494,10 +494,11 @@ a reader holding an old snapshot keeps it alive through later swaps
 membership check; it never escapes it and never crosses an `await`.
 Then a snapshot outlives a swap only by one lookup, and the snapshots
 alive are the current one plus those swapped out during the longest
-lookup. The per-slot size and the snapshot count are measured by a test
-under load against the real representation, not taken from this page;
-until then the byte figure is an estimate, and only the entry count is
-a bound. The list in memory carries no separate cap: a count
+lookup. A test under load measures the per-slot size and the snapshots
+observed, which checks the accounting; it does not bound what
+scheduling allows. So the entry count is the bound, and the byte figure
+stays an estimate unless retained snapshots get an enforced limit
+(Ari). The list in memory carries no separate cap: a count
 above `L × T + B` means the limiter failed, which is a bug, logged at
 error.
 
