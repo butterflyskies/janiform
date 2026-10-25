@@ -409,13 +409,13 @@ as long as the grant could live.
   refresh token in it.
 - A refresh token of another client, an unknown token, or garbage: no
   change.
-- An access token (**Decision for review (D12)**): its `(iss, jti)` is
+- An access token (**Decided (D12)**): its `(iss, jti)` is
   added to the revocation list, and janiform's validator refuses it from
   then on (below). RFC 7009 section 2 says implementations MUST support
   revoking refresh tokens and SHOULD support revoking access tokens;
   this supports both.
 
-**The revocation list** (**Decision for review (D12)**; maintainer's
+**The revocation list** (**Decided (D12)**; maintainer's
 direction, #30 design thread, with Ari, Janus and Lain). Every issued
 token carries its grant id (`jf_grant`, user tokens) and its subject's
 generation (`jf_gen`) beside `jti`. The store holds a list of three
@@ -1192,7 +1192,7 @@ reasoning.
 | D9 | Request with no scope | **Decided:** the host's default, a required choice: `DefaultScopes::Some(names)`, or `DefaultScopes::None` for an empty scope | ADR-0015 |
 | D10 | Unknown requested scope | **Decided:** refuse with `invalid_scope`; an unknown name is a configuration or protocol mismatch, so the client's intent cannot be known | ADR-0015 |
 | D11 | Refresh rotation and reuse | **Decided:** rotate for every client; strict, no grace window | Request flows |
-| D12 | Revoking an access token | A revocation list of `(iss, jti)`, grant and subject-generation entries, held in memory behind `ArcSwap`, fed by store notice or poll; stale or overflowing falls back to `exp` or fails closed, by host choice | Request flows |
+| D12 | Revoking an access token | **Decided:** a revocation list of `(iss, jti)`, grant and subject-generation entries, held in memory behind `ArcSwap`, fed by store notice or poll; stale or overflowing falls back to `exp` or fails closed, by host choice | Request flows |
 | D13 | Remembered consent | None in increment 3; later only for pre-registered clients | Request flows |
 | D14 | Consent theming | Plain default page; optional host `ConsentRenderer`; no template engine | Request flows |
 | D15 | Registration order | Pre-registered (increment 2), CIMD (5), DCR only if needed; clients as a value until DCR | ADR-0016 |
@@ -1204,7 +1204,7 @@ reasoning.
 | D21 | Client secrets | Host gives SHA-256 digests of 256-bit random secrets; Basic or post; no `private_key_jwt` yet | ADR-0016 |
 | D22 | How a host validates janiform's tokens | `resource_server` switches to the in-process issuer when one is configured; metadata names it | Host-facing surface |
 | D23 | `resource` at client credentials | Required, as at the code grant | ADR-0013 |
-| D24 | Store read per bearer request | None; the revocation list is read by each instance's poll or notice, not per request (D12). (Issuance reads the key store once per token, at `/token`, not per bearer request) | Request flows |
+| D24 | Store read per bearer request | **Decided:** none; the revocation list is read by each instance's poll or notice, not per request (D12). (Issuance reads the key store once per token, at `/token`, not per bearer request) | Request flows |
 | D25 | OpenID Connect discovery document | Not published; janiform is not an OpenID Provider; RFC 8414 metadata only | (this row) |
 | D26 | Public mint function | None | Host-facing surface |
 | D27 | New audit points and fields | `Authorize`, `Token`, `Revoke`; `client_id`, `grant_type`, `scope`, `resource` | Audit |
