@@ -563,10 +563,12 @@ cargo deny check                                      # advisories, bans, licens
   features in `[dependencies]`.
 - Duplicate versions are a warning, not an error (`multiple-versions =
   "warn"`). Do not add to them without reason.
-- Advisory ignores need a written reason and a review date. The only one is
-  RUSTSEC-2023-0071 (`rsa`, Marvin): janiform only verifies with public
-  keys, review by 2027-04-17 (`deny.toml`, commit `661ada3`). Never add an
-  ignore just to turn CI green.
+- Advisory ignores need a written reason and a review date, both in
+  `deny.toml`'s `[advisories] ignore` list, which is the one inventory of
+  them. Each ignore there rests on janiform doing only public-key
+  operations with the affected crate, so any change that adds a
+  private-key operation reopens every ignore that names that reason.
+  Never add an ignore just to turn CI green.
 - Dependencies use `default-features = false` with explicit features where
   the crate allows it (`Cargo.toml`: axum, tower, openidconnect, reqwest,
   chrono, cedar-policy, proptest). **Recommendation:** follow that, and
