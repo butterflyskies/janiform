@@ -40,7 +40,7 @@
 //! signing, through either handle, uses the key it retired or dropped.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -85,27 +85,32 @@ fn offset(t: SystemTime) -> i64 {
 /// before it is returned: a signer paused there while others write.
 pub(crate) type AfterLoad = Box<dyn FnOnce(&MemorySigningKeyStore) + Send>;
 
-/// A memory store that can be made to fail, to yield once inside `load`, so
-/// that two concurrent signers both read before either writes, and to run
-/// a hook between reading a snapshot and returning it.
+/// A memory store that can be made to fail, to yield once inside `load`
+/// after reading the snapshot and before returning it, so that two
+/// concurrent signers both read before either writes, and to run a hook
+/// between reading a snapshot and returning it. It counts the
+/// compare-and-sets that conflicted.
 #[derive(Default)]
 pub(crate) struct TestStore {
     pub(crate) inner: MemorySigningKeyStore,
     pub(crate) fail: AtomicBool,
     pub(crate) yield_in_load: AtomicBool,
     pub(crate) after_load: std::sync::Mutex<Option<AfterLoad>>,
+    pub(crate) conflicts: AtomicUsize,
 }
 
 impl SigningKeyStore for TestStore {
     fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
         Box::pin(async move {
-            if self.yield_in_load.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
             if self.fail.load(Ordering::SeqCst) {
                 return Err(KeyStoreError::Backend("store down".into()));
             }
             let snapshot = self.inner.load().await;
+            // After the read: the other signer reads the same snapshot
+            // before this one can write.
+            if self.yield_in_load.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
             let hook = self.after_load.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook(&self.inner);
@@ -123,7 +128,11 @@ impl SigningKeyStore for TestStore {
             if self.fail.load(Ordering::SeqCst) {
                 return Err(KeyStoreError::Backend("store down".into()));
             }
-            self.inner.replace(expected_generation, ring).await
+            let outcome = self.inner.replace(expected_generation, ring).await;
+            if matches!(outcome, Ok(CompareAndSet::Conflict)) {
+                self.conflicts.fetch_add(1, Ordering::SeqCst);
+            }
+            outcome
         })
     }
 }
@@ -420,12 +429,64 @@ async fn two_handles_signing_first_on_an_empty_store_make_exactly_one_key() {
     let (a, b) = (server(store.clone()), server(store.clone()));
     let (ra, rb) = tokio::join!(a.signing_ring(&clock), b.signing_ring(&clock));
     let (ra, rb) = (ra.unwrap().0, rb.unwrap().0);
+    // Both read the empty ring before either wrote, so one write lost.
+    assert_eq!(store.conflicts.load(Ordering::SeqCst), 1);
     let stored = store.inner.load().await.unwrap();
     assert_eq!(stored.keys().len(), 1, "{stored:?}");
     assert_eq!(stored.generation(), 1);
     let kid = stored.keys()[0].kid();
     assert_eq!(ra.current().unwrap().kid(), kid);
     assert_eq!(rb.current().unwrap().kid(), kid);
+}
+
+/// Two signers read the same ring, due for a Next key, before either
+/// writes: one write wins, the other's compare-and-set conflicts
+/// (`CompareAndSet::Conflict => continue` in `signing_ring`), and the loser
+/// reads the ring again and signs with the winner's ring, not its own.
+#[tokio::test]
+async fn a_signer_whose_write_conflicts_reads_again_and_signs_with_the_winners_ring() {
+    let store = Arc::new(TestStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let (a, b) = (server(store.clone()), server(store.clone()));
+    let (first, _) = a.signing_ring(&dyn_clock).await.unwrap();
+    // Due for a Next key: each signer plans one of its own.
+    clock.advance(Duration::from_secs((P - L) as u64));
+    store.yield_in_load.store(true, Ordering::SeqCst);
+    let (ra, rb) = tokio::join!(a.signing_ring(&dyn_clock), b.signing_ring(&dyn_clock));
+    let (ra, rb) = (ra.unwrap().0, rb.unwrap().0);
+    assert_eq!(store.conflicts.load(Ordering::SeqCst), 1, "no write lost");
+    let stored = store.inner.load().await.unwrap();
+    assert_eq!(stored.generation(), first.generation() + 1);
+    assert_eq!(stored.keys().len(), 2, "one Next key, not two: {stored:?}");
+    assert_eq!(ra, stored, "signer a");
+    assert_eq!(rb, stored, "signer b");
+    let kid = first.current().unwrap().kid();
+    assert_eq!(ra.current().unwrap().kid(), kid);
+    assert_eq!(rb.current().unwrap().kid(), kid);
+}
+
+/// Two host rotations read the same ring before either writes: one wins,
+/// the other's compare-and-set conflicts, it reads the ring again (the
+/// reload in `rotate`), finds the key it meant to move off already moved
+/// off, and returns the winner's ring without a second rotation.
+#[tokio::test]
+async fn a_rotation_whose_write_conflicts_reads_again_and_keeps_the_winners_ring() {
+    let store = Arc::new(TestStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let (a, b) = (server(store.clone()), server(store.clone()));
+    let (first, _) = a.signing_ring(&dyn_clock).await.unwrap();
+    store.yield_in_load.store(true, Ordering::SeqCst);
+    let (ra, rb) = tokio::join!(a.rotate(true, &dyn_clock), b.rotate(true, &dyn_clock));
+    let (ra, rb) = (ra.unwrap().unwrap(), rb.unwrap().unwrap());
+    assert_eq!(store.conflicts.load(Ordering::SeqCst), 1, "no write lost");
+    let stored = store.inner.load().await.unwrap();
+    assert_eq!(stored.generation(), first.generation() + 1, "rotated twice");
+    assert_eq!(ra, stored);
+    assert_eq!(rb, stored);
+    let old = first.current().unwrap().kid();
+    assert!(stored.keys().iter().all(|k| k.kid() != old), "{stored:?}");
 }
 
 #[tokio::test]
