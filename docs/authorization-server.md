@@ -436,8 +436,10 @@ kinds of entry:
   the store, not from clocks, so equal timestamps and a clock set back
   cannot misorder a grant and a revocation.
 
-An entry lives for one access token lifetime plus 60 s of skew from when
-it is written; after that no token it could match is still valid. The 60 s is the
+An entry lives until the newest token it could match has expired, plus
+60 s of skew: a `jti` entry until that token's `exp` + 60 s, a grant or
+subject entry until its record's `live_until` (D12a). After that no token
+it could match is still valid. The 60 s is the
 same allowance D28 gives `exp − now`, and it errs the safe way: ADR-0010
 allows no skew when *accepting* a token, because a key dropped early
 refuses (fails closed), but a revocation entry dropped early would
@@ -474,27 +476,43 @@ goes `Active → Revoked` or a token is revoked by name:
 | `/revoke` with an access token (rare: a service token, which has no refresh token) | client | `(iss, jti)` |
 | A grant reaching its absolute end | none | none; its tokens end by `exp` |
 
-**One limiter on every write** (**Decision for review (D12a)**). The
-store admits list entries through one token bucket for the deployment,
-rate `L` per second with burst `B` (host-set; defaults 10/s and 100),
-with a per-client share for client-initiated writes. Every writer goes
-through it:
+**Entries only for live tokens; limits on issuance** (**Decided (D12a)**;
+maintainer, #30 design thread, with Janus). A revoked grant or subject
+needs an entry only while a JWT it issued can still be accepted; one
+whose tokens have all expired is fully ended by its store record, since
+it can no longer refresh.
 
-- **Where the entry is the revocation** (`/revoke` with an access
-  token): over the limit, `/revoke` answers 503 with `Retry-After`. RFC
-  7009 section 2.2.1: the client "must assume the token still exists"
-  and "may retry after a reasonable delay". A refused revocation is
-  never reported as done.
-- **Where the entry only speeds up a revocation that is already durable**
-  (every grant and subject event: the grant is `Revoked` in the store
-  either way, and refreshes no more): over the limit, the grant
-  revocation still happens and the entry is skipped, logged at warn and
-  audited. That grant's live access tokens then end by `exp`, at most
-  the access token lifetime later. A theft or a deprovisioning is never
-  lost; only its acceleration is.
+- **`live_until`.** A grant record carries `live_until`, written in the
+  same compare-and-set step that issues a token (`activate_grant`,
+  `rotate_refresh`) as max(previous `live_until`, the new token's `exp`
+  + 60 s): a shortened lifetime never forgets an older token. A
+  subject's generation record carries the same field for tokens issued
+  to a service account (which have no grant). Revocation is a
+  compare-and-set on the same record, so it reads `live_until` in the
+  step that revokes; issue and revoke cannot interleave on one record.
+- **Grant and subject entries are always written** when `live_until` is
+  still ahead, and live until it; when it has passed, none is written.
+  A theft, a replay or a deprovisioning always ends live tokens at once
+  on the instance that revoked, and at the others' next notice or poll.
+  A subject's entry is replaced by its newest generation, never added
+  beside it.
+- **Issuance is limited** by a token bucket on `/token` across the
+  deployment (rate `I` per second, burst `B`; host-set), covering first
+  tokens, refreshes and service-account tokens alike, with a per-client
+  share. Over it, `/token` answers 503 with `Retry-After`.
+- **`/revoke` with an access token** writes its `(iss, jti)`, for a token
+  of janiform's own issuer that is still live. Over the per-client share
+  of the same limit it answers 503 with `Retry-After`; RFC 7009 section
+  2.2.1: the client "must assume the token still exists" and "may retry
+  after a reasonable delay". A refused revocation is never reported as
+  done.
 
-**The bound follows.** An entry lives `T` = access token lifetime + 60 s
-(360 s by default), so live entries ≤ `L × T + B` (3,700 by default).
+**The bound follows.** Every entry stands for at least one JWT that can
+still be accepted, and a JWT is covered by at most one entry of each
+kind (its `jti`, its grant, its subject), so live entries ≤ 3 × the JWTs
+issued in the last `T` = access token lifetime + 60 s, ≤ 3 × (`I` × `T` +
+`B`). The factor 3 is carried in the bound, not removed by
+deduplication in code (Janus).
 Entries are fixed-size: `(iss, jti)` holds janiform's own 16-byte `jti`
 (entries are written only for its own issuer), a grant id is 16 bytes,
 and a subject cutoff holds a 16-byte hash of `(iss, sub)` and a
@@ -511,7 +529,7 @@ observed, which checks the accounting; it does not bound what
 scheduling allows. So the entry count is the bound, and the byte figure
 stays an estimate unless retained snapshots get an enforced limit
 (Ari). The list in memory carries no separate cap: a count
-above `L × T + B` means the limiter failed, which is a bug, logged at
+above that bound means a limit failed, which is a bug, logged at
 error.
 
 **Freshness.** The list has a maximum trusted age (default 30 s): a
@@ -524,7 +542,7 @@ should know what it chooses: recovery is a complete reload, not a new
 sign-in, so the refusals are 503, never an invalid token that sends
 clients into a login loop. **Acceptance work for increment 4:** the
 backing store's own capacity under churn, using the host's existing
-limits where they suffice, and a test that tries to exceed `L × T + B`
+limits where they suffice, and a test that tries to exceed `3 × (I × T + B)`
 through issuance (Janus and Ari, #30 design thread).
 
 A remote resource server that validates by key set cannot see the list;
@@ -823,9 +841,9 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 |---|---|
 | `put_code(CodeRecord) -> Stored \| AtCapacity` | a single write, refused when the code's principal or client already holds the cap of live codes |
 | `take_code(digest, grant, now) -> Fresh(CodeRecord) \| Redeemed { grant } \| Unknown \| AtCapacity` | one linearizable step: at most one caller gets `Fresh`, and for it the code becomes a tombstone `Redeemed { grant }` and a grant record with that id appears as `Pending`; the tombstone lives until the code's expiry. `AtCapacity` when the principal or client already holds the cap of live grants: the code is spent and no grant appears (which error the endpoint then answers is not yet chosen) |
-| `activate_grant(grant, refresh) -> Activated \| Revoked` | compare-and-set `Pending → Active`, storing the first refresh token, if any, in the same step; fails on `Revoked` |
+| `activate_grant(grant, refresh, live_until) -> Activated \| Revoked` | compare-and-set `Pending → Active`, storing the first refresh token, if any, and `live_until` (D12a) in the same step; fails on `Revoked` |
 | `refresh(digest) -> Option<RefreshView>` | a read, used for the early checks |
-| `rotate_refresh(presented, next, now) -> Rotated(grant) \| Reused { grant } \| Unknown` | one step: if `presented` is current, unused, unexpired and the grant live, mark it used and make `next` current; if it is a used token of a live grant, revoke the grant in the same step, whether or not the used token has expired. Used digests are kept until the grant's absolute end |
+| `rotate_refresh(presented, next, now, live_until) -> Rotated(grant) \| Reused { grant } \| Unknown` | one step: if `presented` is current, unused, unexpired and the grant live, mark it used, make `next` current and raise `live_until` to the max of its old value and the new one (D12a); if it is a used token of a live grant, revoke the grant in the same step, whether or not the used token has expired. Used digests are kept until the grant's absolute end |
 | `revoke_grant(grant)` | after `Ok`, no rotation of that grant succeeds, and a `Pending` grant never activates: revocation is sticky |
 | `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12) |
 | `revoke_token(issuer, jti, until)` / `revocations_since(cursor)` | the revocation list: an entry is written with its expiry; the read returns entries after a cursor, for the poll (D12) |
@@ -1263,7 +1281,7 @@ reasoning.
 | D10 | Unknown requested scope | **Decided:** refuse with `invalid_scope`; an unknown name is a configuration or protocol mismatch, so the client's intent cannot be known | ADR-0015 |
 | D11 | Refresh rotation and reuse | **Decided:** rotate for every client; strict, no grace window | Request flows |
 | D12 | Revoking an access token | **Decided:** a revocation list of `(iss, jti)`, grant and subject-generation entries, held in memory behind `ArcSwap`, fed by store notice or poll; stale falls back to `exp` or fails closed, by host choice; size bounded by D12a | Request flows |
-| D12a | Limiting revocation-list writes | One token bucket for every writer (default 10/s, burst 100); `/revoke` of an access token answers 503 over it; a grant or subject revocation still happens and only its entry is skipped; the list's size follows as `L × T + B` | Request flows |
+| D12a | Bounding the revocation list | **Decided:** entries only for revocations with a live JWT (`live_until` on the grant and subject records, written atomically with issuance); grant and subject entries always written; issuance limited by a token bucket on `/token`, `/revoke` of an access token 503 over its share; entries ≤ 3 × JWTs issued in lifetime + 60 s | Request flows |
 | D13 | Remembered consent | None in increment 3; later only for pre-registered clients | Request flows |
 | D14 | Consent theming | Plain default page; optional host `ConsentRenderer`; no template engine | Request flows |
 | D15 | Registration order | Pre-registered (increment 2), CIMD (5), DCR only if needed; clients as a value until DCR | ADR-0016 |
