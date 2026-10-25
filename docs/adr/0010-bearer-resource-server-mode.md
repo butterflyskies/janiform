@@ -213,8 +213,7 @@ Two facts shaped the choices below.
   holds the full table.
 - Only `iss`, `aud`, `exp`, `nbf`, `sub` and, when a scope is required,
   `scope` are read today, so a token
-  without `iat`, `jti` or `client_id` is accepted. Lain's PR (number to
-  follow) requires all seven claims of RFC 9068 section 2.2 and amends
+  without `iat`, `jti` or `client_id` is accepted. janiform#32 requires all seven claims of RFC 9068 section 2.2 and amends
   this entry and "Other claims ... are not read" above.
 - Tests. Each refusal in `tests/bearer.rs` runs beside an accepted token
   in the same test; `tests/bearer_keys.rs` pins key selection with RSA

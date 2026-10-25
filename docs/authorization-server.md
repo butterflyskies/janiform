@@ -478,8 +478,7 @@ No `nbf`, `crit`, `cty`, `auth_time`, `acr`, `amr` or personal data
 `client_id` is the client that made the token request, `jti` 128 random
 bits.
 
-**All seven are required by the validator** (Lain's PR, number to
-follow), for every access token it reads, janiform's own or an external
+**All seven are required by the validator** (janiform#32), for every access token it reads, janiform's own or an external
 authorization server's. A token missing any one is refused, and the
 challenge says `invalid_token` (RFC 6750 section 3.1). `jti` is required
 but not tracked: janiform keeps no record of the `jti`s it has seen, and
@@ -624,7 +623,7 @@ ADR-0014 records this.
 3. **`iat` is required**, as part of the full RFC 9068 section 2.2 claim
    set ([Access tokens](#access-tokens)): the RFC 9068 profile that `typ:
    at+jwt` already demands. `Claims` in `src/bearer.rs` gains it in
-   Lain's PR (number to follow).
+   janiform#32.
 4. **`exp − now ≤ access token lifetime + 60 s`.** This bounds the
    remaining life of a token forged with a compromised key, whatever
    `exp` it carries. `exp > iat` is kept as a sanity check. There is no
@@ -773,8 +772,7 @@ Each is stated so that a test can fail it, in the manner of ADR-0003.
    signature byte, or the signing key (an unpublished one), is refused
    with ADR-0010's or ADR-0017's tag for that check. So is one that lacks
    any of the seven claims RFC 9068 section 2.2 requires, or carries one
-   as `null` or with the wrong type (the validator: Lain's PR, number to
-   follow).
+   as `null` or with the wrong type (the validator: janiform#32).
 4. `aud` is exactly the one resource the request named, verbatim, and
    that resource is configured. A request with none, several or an
    unconfigured one is refused with `invalid_target`.
@@ -905,7 +903,7 @@ that bear on it. A row with no test yet is marked open.
 | §3.9 use and validate audience | each token is issued for exactly one resource, compared verbatim (D7, ADR-0013); the validator requires `aud` to contain its resource | invariants 2 and 4; `tests/bearer_model.rs` (audience) |
 | §3.10 do not trust received claims | `kid` only selects among keys already fetched from the configured source; nothing from the header (`jku`, `x5u`, `jwk`) is fetched or copied in; a refusal logs a tag, never a value from the token | `tests/bearer_keys_model.rs`; `tests/bearer_trace.rs` |
 | §3.11 explicit typing | janiform issues `typ: at+jwt`; the validator refuses any other `typ` or none (ADR-0010 check 2) | invariants 1 and 3 (`typ`); `tests/bearer_model.rs` (`typ`) |
-| §3.12 mutually exclusive validation rules | access tokens have one enforcement path in both modes, which differ only in configuration; an ID token cannot pass it, by `typ` and because its `aud` is the client id, not a resource; the login callback's ID token path stays deliberately separate (ADR-0005). All seven RFC 9068 section 2.2 claims are required (Lain's PR, number to follow) | invariant 3; the conformance table run against both modes ([Access tokens](#access-tokens)); an ID-token-as-access-token case is open |
+| §3.12 mutually exclusive validation rules | access tokens have one enforcement path in both modes, which differ only in configuration; an ID token cannot pass it, by `typ` and because its `aud` is the client id, not a resource; the login callback's ID token path stays deliberately separate (ADR-0005). All seven RFC 9068 section 2.2 claims are required (janiform#32) | invariant 3; the conformance table run against both modes ([Access tokens](#access-tokens)); an ID-token-as-access-token case is open |
 
 ## Threats considered
 

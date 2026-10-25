@@ -45,7 +45,7 @@ them).
   and refused for any other. That validator is the same code in
   `src/bearer.rs`, with an in-process key source (ADR-0014), not a second
   validator. All seven RFC 9068 section 2.2 claims are required by the
-  validator (Lain's PR, number to follow), for janiform's own tokens and
+  validator (janiform#32), for janiform's own tokens and
   an external authorization server's alike: a token missing one is
   refused, and the challenge says `invalid_token`.
 - **Lifetimes are host settings with defaults.** **Decision for review
