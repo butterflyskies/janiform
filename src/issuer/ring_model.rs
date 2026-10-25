@@ -81,13 +81,19 @@ fn offset(t: SystemTime) -> i64 {
     }
 }
 
-/// A memory store that can be made to fail, and to yield once inside
-/// `load`, so that two concurrent signers both read before either writes.
+/// What runs once, inside the next `load`, after the snapshot is read and
+/// before it is returned: a signer paused there while others write.
+pub(crate) type AfterLoad = Box<dyn FnOnce(&MemorySigningKeyStore) + Send>;
+
+/// A memory store that can be made to fail, to yield once inside `load`, so
+/// that two concurrent signers both read before either writes, and to run
+/// a hook between reading a snapshot and returning it.
 #[derive(Default)]
 pub(crate) struct TestStore {
     pub(crate) inner: MemorySigningKeyStore,
     pub(crate) fail: AtomicBool,
     pub(crate) yield_in_load: AtomicBool,
+    pub(crate) after_load: std::sync::Mutex<Option<AfterLoad>>,
 }
 
 impl SigningKeyStore for TestStore {
@@ -99,7 +105,12 @@ impl SigningKeyStore for TestStore {
             if self.fail.load(Ordering::SeqCst) {
                 return Err(KeyStoreError::Backend("store down".into()));
             }
-            self.inner.load().await
+            let snapshot = self.inner.load().await;
+            let hook = self.after_load.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(&self.inner);
+            }
+            snapshot
         })
     }
 

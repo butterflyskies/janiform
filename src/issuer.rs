@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use base64::Engine as _;
 use openidconnect::url::Url;
 
 use crate::clock::Clock;
@@ -20,7 +21,6 @@ use crate::scopes::Scopes;
 /// on the monotonic reading. Past it, the attempt is discarded and the ring
 /// read again, so a signer never signs from an over-budget snapshot
 /// (ADR-0014, "a signing budget bounds staleness").
-#[allow(dead_code)] // inc1-later: read by issuance
 pub(crate) const SIGNING_BUDGET: Duration = Duration::from_secs(30);
 
 /// How many times the signer, or a rotation, reads the ring before it
@@ -48,7 +48,6 @@ pub enum SigningKeyError {
 }
 
 /// A configured authorization server, checked.
-#[allow(dead_code)] // inc1-later: `scopes` and `upstream` are read by issuance
 pub(crate) struct AuthorizationServer {
     pub(crate) config: AuthorizationServerConfig,
     pub(crate) scopes: Scopes,
@@ -117,7 +116,6 @@ impl AuthorizationServer {
     /// compare-and-set, and a writer that loses uses the ring that won. An
     /// attempt that overran [`SIGNING_BUDGET`] is discarded and the ring
     /// read again.
-    #[allow(dead_code)] // inc1-later: called by issuance
     pub(crate) async fn signing_ring(
         &self,
         clock: &Arc<dyn Clock>,
@@ -186,6 +184,150 @@ impl AuthorizationServer {
     }
 }
 
+/// Who a token is issued to (ADR-0017).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "built by /token from increment 2; tests build it now (D26)"
+    )
+)]
+pub(crate) enum Holder {
+    /// A person, signed in through the upstream provider: `sub` is the
+    /// upstream subject, and `jf_idp` names the upstream issuer.
+    User {
+        subject: String,
+        upstream: String,
+        /// The grant the token belongs to, carried as `jf_grant` (D12).
+        grant: String,
+    },
+    /// A client acting for itself: `sub` is its `client_id`, and the token
+    /// carries no `jf_idp` and no `jf_grant`.
+    Client,
+}
+
+/// What one access token is issued for. Every value comes from the grant
+/// the caller has already checked; issuance checks again only what keeps
+/// a token inside the configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TokenRequest {
+    pub(crate) holder: Holder,
+    pub(crate) client_id: String,
+    /// The one resource the request named, verbatim (D7).
+    pub(crate) resource: String,
+    /// The granted scope names, unexpanded (D8).
+    pub(crate) scope: Vec<String>,
+    /// The subject's generation when the grant (or, for a client, the
+    /// token) was made, carried as `jf_gen` (D12). Increment 1 has no
+    /// generation store: the caller supplies it.
+    pub(crate) generation: u64,
+}
+
+/// Why no token was issued.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum IssueError {
+    #[error(transparent)]
+    Keys(#[from] SigningKeyError),
+    /// The resource is not one the server issues for (`invalid_target`).
+    #[error("the resource is not configured")]
+    UnknownResource,
+    /// A scope name is not declared (`invalid_scope`).
+    #[error("a scope is not declared")]
+    UndeclaredScope,
+    /// A user's upstream issuer is not a configured one (ADR-0017).
+    #[error("the upstream issuer is not configured")]
+    UnknownUpstream,
+    /// The subject, client id or grant id is empty.
+    #[error("an identifier is empty")]
+    EmptyIdentifier,
+    /// The host clock reads before the epoch.
+    #[error("the host clock reads before 1970")]
+    Clock,
+}
+
+impl AuthorizationServer {
+    /// Issues one access token (ADR-0013): a compact JWS whose header is
+    /// exactly `alg` `EdDSA`, `typ` `at+jwt` and the Current key's `kid`,
+    /// and whose claims are exactly `iss`, `sub`, `aud` (one string),
+    /// `client_id`, `scope`, `iat` (the host clock, whole seconds), `exp`
+    /// (`iat` plus the access token lifetime), `jti` (16 random bytes,
+    /// base64url) and `jf_gen`, with `jf_idp` and `jf_grant` on a user's
+    /// token only. The ring is read, and lazily rotated, before the
+    /// signing (ADR-0014).
+    ///
+    /// Crate-internal: no public function mints a token (D26).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "called by /token from increment 2; tests call it now (D26)"
+        )
+    )]
+    pub(crate) async fn issue(
+        &self,
+        req: &TokenRequest,
+        clock: &Arc<dyn Clock>,
+    ) -> Result<String, IssueError> {
+        if !self.config.resources().contains(&req.resource) {
+            return Err(IssueError::UnknownResource);
+        }
+        if !req.scope.iter().all(|s| self.scopes.is_declared(s)) {
+            return Err(IssueError::UndeclaredScope);
+        }
+        if req.client_id.is_empty() {
+            return Err(IssueError::EmptyIdentifier);
+        }
+        let mut claims = serde_json::Map::new();
+        let subject = match &req.holder {
+            Holder::User {
+                subject,
+                upstream,
+                grant,
+            } => {
+                if *upstream != self.upstream {
+                    return Err(IssueError::UnknownUpstream);
+                }
+                if subject.is_empty() || grant.is_empty() {
+                    return Err(IssueError::EmptyIdentifier);
+                }
+                claims.insert("jf_idp".into(), upstream.clone().into());
+                claims.insert("jf_grant".into(), grant.clone().into());
+                subject.clone()
+            }
+            Holder::Client => req.client_id.clone(),
+        };
+        let (ring, now) = self.signing_ring(clock).await?;
+        let key = ring
+            .current()
+            .expect("the signing ring has a Current key: an empty one gains one first");
+        let iat = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|_| IssueError::Clock)?
+            .as_secs();
+        let exp = iat + self.config.access_token_ttl().as_secs();
+        let jti: [u8; 16] = rand::random();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        claims.insert("iss".into(), self.config.issuer().into());
+        claims.insert("sub".into(), subject.into());
+        claims.insert("aud".into(), req.resource.clone().into());
+        claims.insert("client_id".into(), req.client_id.clone().into());
+        claims.insert("scope".into(), req.scope.join(" ").into());
+        claims.insert("iat".into(), iat.into());
+        claims.insert("exp".into(), exp.into());
+        claims.insert("jti".into(), b64.encode(jti).into());
+        claims.insert("jf_gen".into(), req.generation.into());
+        let header = serde_json::json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": key.kid() });
+        let input = format!(
+            "{}.{}",
+            b64.encode(header.to_string()),
+            b64.encode(serde_json::Value::Object(claims).to_string())
+        );
+        let signature = key.sign(input.as_bytes());
+        Ok(format!("{input}.{}", b64.encode(signature)))
+    }
+}
+
 fn seed() -> Result<[u8; 32], SigningKeyError> {
     fresh_seed().map_err(|e| SigningKeyError::Random(Box::new(e)))
 }
@@ -214,6 +356,10 @@ fn check_issuer(issuer: &str, redirect_url: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+#[cfg(test)]
+mod issue_model;
+#[cfg(test)]
+mod oracle;
 #[cfg(test)]
 mod ring_model;
 

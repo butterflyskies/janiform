@@ -40,6 +40,11 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 # the RSA and P-256 tokens of the key selection tests.
 rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+# The independent oracle for issued access tokens: a second JOSE
+# implementation whose EdDSA verification runs on `ring` (already in the
+# tree through rustls), not on the ed25519-dalek code janiform signs with.
+# Dev-only: janiform's own code never calls it.
+jsonwebtoken = { version = "=9.3.1", default-features = false }
 
 # The signature, key and TLS code the tests run on every request and every
 # provider client: unoptimized, a 2048-bit RSA key takes minutes to

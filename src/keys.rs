@@ -139,7 +139,6 @@ impl SigningKey {
     }
 
     /// The EdDSA signature of `input` with this key.
-    #[allow(dead_code)] // inc1-later: used by issuance and the validator
     pub(crate) fn sign(&self, input: &[u8]) -> Vec<u8> {
         private_key(&self.seed)
             .sign(&CoreJwsSigningAlgorithm::EdDsa, input)
@@ -297,6 +296,15 @@ impl MemorySigningKeyStore {
     }
 }
 
+#[cfg(test)]
+impl MemorySigningKeyStore {
+    /// Overwrites the stored ring, for tests that stand in for another
+    /// writer.
+    pub(crate) fn set(&self, ring: KeyRing) {
+        *self.ring() = ring;
+    }
+}
+
 impl SigningKeyStore for MemorySigningKeyStore {
     fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
         let ring = self.ring().clone();
@@ -323,7 +331,6 @@ impl SigningKeyStore for MemorySigningKeyStore {
 
 /// The times rotation reads (ADR-0014; defaults D6).
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)] // inc1-later: read by `plan`, which issuance calls
 pub(crate) struct Rotation {
     /// How long a key is Current.
     pub(crate) period: Duration,
@@ -349,7 +356,6 @@ fn age(then: SystemTime, now: SystemTime) -> Duration {
 ///   Current becomes Retired.
 /// - Otherwise, when the Current key has been Current for the period less
 ///   the lead and there is no Next key, a Next key is made.
-#[allow(dead_code)] // inc1-later: called by issuance
 pub(crate) fn plan(
     ring: &KeyRing,
     now: SystemTime,
