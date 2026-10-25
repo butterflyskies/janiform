@@ -41,13 +41,15 @@ pub(crate) fn t0() -> SystemTime {
 }
 
 /// The declaration: `admin` implies `notes:write`, which implies
-/// `notes:read`, the one advertised.
+/// `notes:read`, the one advertised; `calendar:read` implies nothing, so
+/// it is a declared scope that does not grant `notes:read`.
 pub(crate) fn scopes() -> Scopes {
     Scopes::new(
         [
             Scope::new("notes:read", "Read your notes").advertised(),
             Scope::new("notes:write", "Change your notes").implies(["notes:read"]),
             Scope::new("admin", "Everything").implies(["notes:write"]),
+            Scope::new("calendar:read", "Read your calendar"),
         ],
         DefaultScopes::Some(vec!["notes:read".into()]),
     )

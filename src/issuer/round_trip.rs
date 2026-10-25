@@ -8,15 +8,17 @@
 //! The expected principal is written out from the request: a user's is
 //! `{ sub, the upstream issuer }`, a client's `{ client_id, janiform's
 //! issuer }`. The scope model: the first resource requires `notes:read`,
-//! which every declared scope implies, so a token passes there exactly
-//! when its scope list is not empty; otherwise it is answered 403.
+//! which `notes:read`, `notes:write` and `admin` imply and `calendar:read`
+//! does not, so a token passes there exactly when its scope list holds one
+//! of the first three; otherwise it is answered 403.
 //!
 //! Mutants this test is meant to catch (ADR-0003). NOT YET RECORDED: none
 //! has been applied and seen to fail; to be confirmed by the mutant run:
 //! - the principal's issuer taken from `iss` for a user token;
 //! - `jf_idp` copied into the principal instead of the configured value;
 //! - `jf_idp` honoured in external mode (`tests/bearer_upstream_claim.rs`);
-//! - the scope check reverted to an exact match (fails on `admin`).
+//! - the scope check reverted to an exact match (fails on `admin`);
+//! - any non-empty scope taken as satisfying (fails on `calendar:read`).
 
 use std::sync::Arc;
 
@@ -32,6 +34,10 @@ use super::ring_model::TestStore;
 use crate::bearer::Refusal;
 use crate::clock::ManualClock;
 use crate::keys::{KeyState, MemorySigningKeyStore, SigningKey};
+
+/// The declared scopes that imply the first resource's `notes:read`,
+/// written out from the declaration in `harness::scopes`.
+const IMPLY_REQUIRED: [&str; 3] = ["notes:read", "notes:write", "admin"];
 
 #[derive(Debug, Clone)]
 struct Case {
@@ -53,7 +59,10 @@ fn case() -> impl Strategy<Value = Case> {
         ])),
         prop::sample::select(vec!["desktop-mcp", "nightly-indexer"]),
         0..RESOURCES.len(),
-        prop::sample::subsequence(vec!["notes:read", "notes:write", "admin"], 0..=3),
+        prop::sample::subsequence(
+            vec!["notes:read", "notes:write", "admin", "calendar:read"],
+            0..=4,
+        ),
         0u64..100_000_000,
     )
         .prop_map(|(user, client_id, resource, scope, at)| Case {
@@ -96,7 +105,7 @@ async fn run(cases: Vec<Case>) -> Result<(), TestCaseError> {
             if i != c.resource {
                 prop_assert_eq!(got, Err(StatusCode::UNAUTHORIZED), "{:?} at {}", c, i);
                 prop_assert_eq!(h.refusal(i, &token).await, Some(Refusal::Audience));
-            } else if i == 0 && c.scope.is_empty() {
+            } else if i == 0 && !c.scope.iter().any(|s| IMPLY_REQUIRED.contains(s)) {
                 prop_assert_eq!(got, Err(StatusCode::FORBIDDEN), "{:?}", c);
                 prop_assert_eq!(h.refusal(i, &token).await, Some(Refusal::Scope));
             } else {
@@ -274,7 +283,7 @@ async fn the_metadata_and_the_key_set_are_the_documented_values() {
         h.server().metadata(),
         json!({
             "issuer": ISSUER,
-            "scopes_supported": ["admin", "notes:read", "notes:write"],
+            "scopes_supported": ["admin", "calendar:read", "notes:read", "notes:write"],
             "code_challenge_methods_supported": ["S256"],
             "authorization_response_iss_parameter_supported": true,
         })
@@ -397,4 +406,32 @@ async fn an_own_token_whose_exp_is_beyond_the_lifetime_and_60_s_is_refused() {
     assert_eq!(h.refusal(1, &token).await, None);
     clock.set(t0() - std::time::Duration::from_secs(61));
     assert_eq!(h.refusal(1, &token).await, Some(Refusal::Lifetime));
+}
+
+/// A declared scope that does not imply the required one does not satisfy
+/// it: a token granting only `calendar:read` is answered 403 at the
+/// resource requiring `notes:read`, beside one granting `notes:write`,
+/// which implies it, accepted. A check that took any non-empty scope as
+/// satisfying would pass the first.
+#[tokio::test]
+async fn a_declared_scope_that_does_not_imply_the_required_one_is_refused() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let h = host(
+        Arc::new(MemorySigningKeyStore::default()),
+        clock,
+        Settings::default(),
+    )
+    .await;
+    let implies = h
+        .issue(&client("nightly-indexer", RESOURCES[0], &["notes:write"]))
+        .await;
+    assert_eq!(
+        h.send(0, &implies).await,
+        Ok(("nightly-indexer".into(), ISSUER.into()))
+    );
+    let unrelated = h
+        .issue(&client("nightly-indexer", RESOURCES[0], &["calendar:read"]))
+        .await;
+    assert_eq!(h.send(0, &unrelated).await, Err(StatusCode::FORBIDDEN));
+    assert_eq!(h.refusal(0, &unrelated).await, Some(Refusal::Scope));
 }
