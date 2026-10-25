@@ -26,8 +26,11 @@ able to forget a route.
   unchanged.
 - **One rejection.** The layer and the extractor take their answer from the
   same function, so they cannot drift: a request the extractor would refuse
-  is refused by the layer with the same response (401, no body, no
-  detail), and a request it would accept is passed on.
+  is refused by the layer with the same response, and a request it would
+  accept is passed on. In cookie mode that response is 401 with no body
+  and no detail. In bearer mode it is the challenge of ADR-0011: 401 when
+  the token is missing or refused, and 403 with `insufficient_scope` when
+  a valid token lacks the required scope.
 - **It goes inside `Janiform::layer()`.** It reads the principal that the
   principal layer attached, so it must run after it. Because the principal
   layer strips any `Principal` it did not authenticate (ADR-0001), a value

@@ -1,0 +1,782 @@
+//! A resource server's public face (ADR-0011): its protected resource
+//! metadata (RFC 9728), served at the well-known URL formed from the
+//! resource (RFC 9728, section 3.1), and the
+//! `WWW-Authenticate` challenge its refusals carry.
+
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use http::{header, HeaderValue, StatusCode};
+use openidconnect::url::{Host, Position, Url};
+
+use crate::layer::PrincipalLayer;
+use crate::oidc::OidcError;
+
+/// The well-known path of protected resource metadata (RFC 9728, section
+/// 3). A resource with a path has its metadata at this path followed by
+/// the resource's path; only a resource named by a bare origin has its
+/// metadata at this path alone.
+pub const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
+
+/// What a resource server is: its canonical URI and, optionally, the one
+/// scope a token must grant. Passed to
+/// [`Janiform::resource_server`](crate::Janiform::resource_server).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtectedResource {
+    resource: String,
+    scope: Option<String>,
+}
+
+impl ProtectedResource {
+    /// A resource named by its canonical URI, for example
+    /// `https://mcp.example.com/mcp`, with no required scope: any token
+    /// for it from the configured issuer is accepted (ADR-0010).
+    ///
+    /// The URI is checked when the resource server is built: it must be an
+    /// `https` URL, or an `http` one whose host is loopback (`localhost`,
+    /// `127.0.0.0/8` or `[::1]`), for local development, with a host and no
+    /// user information, query or fragment, no `"` or `\` in its host, and no path segment that begins
+    /// with `:` or `*`, and a path, if it has one, that does not end in `/`
+    /// (ADR-0011). A bare origin may be written with or without its
+    /// terminating slash. The URI is compared with a token's `aud`
+    /// verbatim, and published verbatim as the metadata's `resource`, so
+    /// write it exactly as clients connect to it.
+    pub fn new(resource: impl Into<String>) -> Self {
+        Self {
+            resource: resource.into(),
+            scope: None,
+        }
+    }
+
+    /// Requires every token to grant `scope`: its `scope` claim, a list of
+    /// scopes separated by spaces, must contain it. A valid token that
+    /// does not is answered 403 with `error="insufficient_scope"`. The
+    /// scope is published in the metadata's `scopes_supported` and in every
+    /// challenge's `scope` (ADR-0011).
+    ///
+    /// The scope must be a non-empty RFC 6749 scope token, and must not be
+    /// `offline_access`, which names no access to a resource.
+    pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = Some(scope.into());
+        self
+    }
+
+    /// The resource's canonical URI, as given.
+    pub fn resource(&self) -> &str {
+        &self.resource
+    }
+
+    /// The scope a token must grant, if one is required.
+    pub fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
+    }
+}
+
+/// A resource server in bearer mode: the layer that authenticates its
+/// requests, and the metadata that tells a client where to get a token.
+/// Built by [`Janiform::resource_server`](crate::Janiform::resource_server).
+#[derive(Clone)]
+pub struct ResourceServer {
+    pub(crate) layer: PrincipalLayer,
+    pub(crate) metadata: axum::Router,
+    pub(crate) metadata_url: String,
+}
+
+impl ResourceServer {
+    /// The principal layer for this resource, in bearer mode (ADR-0010).
+    /// It never rejects. Inside it, [`require_principal`](crate::require_principal)
+    /// and the [`Principal`](crate::Principal) extractor answer a request
+    /// it did not authenticate with this resource's challenge (ADR-0011).
+    pub fn layer(&self) -> PrincipalLayer {
+        self.layer.clone()
+    }
+
+    /// The router that serves this resource's metadata, with `GET`, at the
+    /// path of [`ResourceServer::metadata_url`], and nowhere else. Merge it
+    /// at the root of the host's router, outside `require_principal()`: a
+    /// client fetches it before it has a token.
+    ///
+    /// The path follows RFC 9728, section 3.1: for a resource with a path,
+    /// such as `https://mcp.example.com/mcp`, it is
+    /// [`RESOURCE_METADATA_PATH`] followed by that path, and
+    /// [`RESOURCE_METADATA_PATH`] alone is not this resource's metadata.
+    /// Only a resource named by a bare origin, such as
+    /// `https://mcp.example.com`, is served at [`RESOURCE_METADATA_PATH`]
+    /// alone. So the metadata routers of several resources with different
+    /// paths on one origin merge into one router, and so do those of a
+    /// bare-origin resource and path resources. Two bare-origin resources
+    /// on one origin are one origin named twice: their routes overlap, and
+    /// merging both panics in axum, as any overlapping route does. One
+    /// origin is one bare-origin resource (ADR-0011).
+    pub fn metadata(&self) -> axum::Router {
+        self.metadata.clone()
+    }
+
+    /// The URL of this resource's metadata, named in every challenge as
+    /// `resource_metadata`: [`RESOURCE_METADATA_PATH`] inserted between the
+    /// resource's host and its path (RFC 9728, section 3.1).
+    pub fn metadata_url(&self) -> &str {
+        &self.metadata_url
+    }
+}
+
+/// A checked resource: its metadata URL, and the path of that URL.
+pub(crate) struct Checked {
+    pub(crate) metadata_url: String,
+    /// The one path its metadata is served at: [`RESOURCE_METADATA_PATH`]
+    /// followed by the resource's path, or alone when the resource has no
+    /// path.
+    pub(crate) metadata_path: String,
+}
+
+/// Checks the resource URI and derives its metadata URL.
+///
+/// The resource must be an absolute `http` or `https` URL with a host and
+/// no user information, query or fragment (RFC 8707, section 2; RFC 9728,
+/// section 1.2). The URI itself is not normalized, since `aud` is compared
+/// with it verbatim; the metadata URL is built from its parsed form.
+pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
+    let invalid = |reason: &str| OidcError::InvalidUrl {
+        field: "resource",
+        reason: reason.to_string(),
+    };
+    let url = Url::parse(resource).map_err(|e| invalid(&e.to_string()))?;
+    if url.fragment().is_some() {
+        return Err(invalid("a resource URI has no fragment"));
+    }
+    if url.query().is_some() {
+        return Err(invalid("a resource URI has no query"));
+    }
+    if !matches!(url.scheme(), "https" | "http") || url.host().is_none() {
+        return Err(invalid(
+            "a resource URI is an http or https URL with a host",
+        ));
+    }
+    // RFC 9728 names `https`; plain `http` is kept for local development,
+    // where the host is this machine.
+    if url.scheme() == "http" && !url.host().is_some_and(|h| is_loopback(&h)) {
+        return Err(invalid(
+            "a resource URI uses https, or http only with a loopback host \
+             (localhost, 127.0.0.0/8 or [::1])",
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid("a resource URI has no user information"));
+    }
+    // A path that ends in `/` names another resource than the same path
+    // without it, and only the host knows which one its clients use. A
+    // client compares the metadata's `resource` with the URL it connected
+    // to (RFC 9728, section 3.3), so the URI is refused rather than
+    // stripped. The slash that ends a bare origin is not part of a path:
+    // it is removed before the well-known path is inserted (RFC 9728,
+    // section 3.1), below.
+    if url.path() != "/" && url.path().ends_with('/') {
+        return Err(invalid(
+            "a resource URI does not end in '/'; use the exact URL clients connect to \
+             (RFC 9728, section 3.3, has clients compare it with the metadata's resource)",
+        ));
+    }
+    // The slash that ends a bare host is removed before the well-known
+    // path is inserted (RFC 9728, section 3.1).
+    let path = match url.path() {
+        "/" => None,
+        path => Some(path.to_string()),
+    };
+    let metadata_path = match path {
+        Some(p) => format!("{RESOURCE_METADATA_PATH}{p}"),
+        None => RESOURCE_METADATA_PATH.to_string(),
+    };
+    let metadata_url = format!("{}{}", &url[..Position::BeforePath], metadata_path);
+    // The metadata URL goes into the challenge as a quoted string. Parsing
+    // percent-encodes the path, but a host may still hold `"` (the URL
+    // standard does not forbid it in a domain), which would end the quoted
+    // string and let the configuration add parameters of its own. Such a
+    // URI is refused rather than escaped: no client could use a URL that
+    // needs escaping, and a refusal at build says so where it is made.
+    // The metadata path becomes an axum route, and axum reads a segment
+    // that begins with `:` or `*`, or one holding `{` or `}`, as route
+    // syntax: it would panic or capture instead of matching the path as
+    // written. axum offers no way to register such a segment literally
+    // (only `{{` and `}}` escape braces), so these paths are refused.
+    // Parsing percent-encodes `{` and `}`, so only `:` and `*` reach here
+    // in practice; braces are checked so the rule does not rest on that.
+    if metadata_path
+        .split('/')
+        .any(|seg| seg.starts_with([':', '*']) || seg.contains(['{', '}']))
+    {
+        return Err(invalid(
+            "a resource path has no segment that begins with ':' or '*' or holds '{' or '}'",
+        ));
+    }
+    if !metadata_url.bytes().all(is_quotable) {
+        return Err(invalid(
+            "a resource URI's metadata URL is visible ASCII with no '\"' or '\\'",
+        ));
+    }
+    Ok(Checked {
+        metadata_url,
+        metadata_path,
+    })
+}
+
+/// Whether `host` is this machine: the name `localhost`, an IPv4 address
+/// in `127.0.0.0/8`, or `::1`. Parsing has already lowercased a domain and
+/// turned numeric hosts into addresses; no other name, such as
+/// `localhost.example.com`, counts.
+fn is_loopback(host: &Host<&str>) -> bool {
+    match host {
+        Host::Domain(d) => *d == "localhost",
+        Host::Ipv4(a) => a.is_loopback(),
+        Host::Ipv6(a) => a.is_loopback(),
+    }
+}
+
+/// Whether `b` may stand in a quoted string as it is, and in a URL: visible
+/// ASCII other than `"` and `\` (RFC 9110, section 5.6.4: `qdtext` without
+/// the space, tab and non-ASCII it also allows).
+fn is_quotable(b: u8) -> bool {
+    (0x21..=0x7E).contains(&b) && b != b'"' && b != b'\\'
+}
+
+/// Checks a required scope: a non-empty RFC 6749 scope token (RFC 6749,
+/// section 3.3: `%x21 / %x23-5B / %x5D-7E`, so no space, `"` or `\`),
+/// other than `offline_access`.
+pub(crate) fn check_scope(scope: &str) -> Result<(), OidcError> {
+    let invalid = |reason: &str| OidcError::InvalidScope {
+        reason: reason.to_string(),
+    };
+    if scope.is_empty() {
+        return Err(invalid("a scope is not empty"));
+    }
+    if !scope
+        .bytes()
+        .all(|b| b == 0x21 || (0x23..=0x5B).contains(&b) || (0x5D..=0x7E).contains(&b))
+    {
+        return Err(invalid("a scope is visible ASCII with no '\"' or '\\'"));
+    }
+    if scope == "offline_access" {
+        return Err(invalid(
+            "offline_access asks for a refresh token, not access to a resource",
+        ));
+    }
+    Ok(())
+}
+
+/// The metadata document (RFC 9728, section 2): the resource verbatim, the
+/// configured issuer as its one authorization server, the header as the
+/// one way to send a token, and the required scope, if any.
+pub(crate) fn metadata_document(resource: &str, issuer: &str, scope: Option<&str>) -> Vec<u8> {
+    let mut doc = serde_json::json!({
+        "resource": resource,
+        "authorization_servers": [issuer],
+        "bearer_methods_supported": ["header"],
+    });
+    if let Some(scope) = scope {
+        doc["scopes_supported"] = serde_json::json!([scope]);
+    }
+    serde_json::to_vec(&doc).expect("a JSON value of strings serializes")
+}
+
+/// The router serving `document` at the resource's own well-known path
+/// only (RFC 9728, section 3.1): [`RESOURCE_METADATA_PATH`] alone belongs
+/// to a bare-origin resource, never to a resource with a path.
+pub(crate) fn metadata_router(checked: &Checked, document: Vec<u8>) -> axum::Router {
+    let document = axum::body::Bytes::from(document);
+    let serve = get(move || {
+        let document = document.clone();
+        async move { ([(header::CONTENT_TYPE, "application/json")], document) }
+    });
+    axum::Router::new().route(&checked.metadata_path, serve)
+}
+
+/// The challenges one resource server answers with, rendered once.
+#[derive(Clone)]
+pub(crate) struct Challenges {
+    /// No bearer token was presented.
+    missing: Challenge,
+    /// A bearer token was presented and refused.
+    invalid: Challenge,
+    /// A valid token lacks the required scope.
+    insufficient: Challenge,
+}
+
+impl Challenges {
+    pub(crate) fn new(metadata_url: &str, scope: Option<&str>) -> Self {
+        let make = |status, error| Challenge {
+            status,
+            value: HeaderValue::from_str(&www_authenticate(metadata_url, scope, error))
+                .expect("a URL and a scope token are visible ASCII"),
+        };
+        Self {
+            missing: make(StatusCode::UNAUTHORIZED, None),
+            invalid: make(StatusCode::UNAUTHORIZED, Some("invalid_token")),
+            insufficient: make(StatusCode::FORBIDDEN, Some("insufficient_scope")),
+        }
+    }
+
+    pub(crate) fn missing(&self) -> Challenge {
+        self.missing.clone()
+    }
+
+    pub(crate) fn invalid(&self) -> Challenge {
+        self.invalid.clone()
+    }
+
+    pub(crate) fn insufficient(&self) -> Challenge {
+        self.insufficient.clone()
+    }
+}
+
+/// The `WWW-Authenticate` value: the `Bearer` scheme, then
+/// `resource_metadata`, `scope` when one is required, and `error` when
+/// there is one, each once, as quoted strings (RFC 6750, section 3; RFC
+/// 9728, section 5.1). No value should hold `"` or `\`: the metadata URL
+/// is checked by [`check_resource`], a scope by [`check_scope`], and the
+/// error codes are janiform's own. Each value is still escaped by
+/// [`quoted`], so that a value those checks missed stays inside its quoted
+/// string instead of adding a parameter.
+fn www_authenticate(metadata_url: &str, scope: Option<&str>, error: Option<&str>) -> String {
+    let mut value = format!("Bearer resource_metadata={}", quoted(metadata_url));
+    if let Some(scope) = scope {
+        value.push_str(&format!(", scope={}", quoted(scope)));
+    }
+    if let Some(error) = error {
+        value.push_str(&format!(", error={}", quoted(error)));
+    }
+    value
+}
+
+/// `value` as a quoted string, with `"` and `\` escaped as quoted pairs
+/// (RFC 9110, section 5.6.4).
+fn quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+/// Why a bearer-mode request carries no principal, put on the request by
+/// the principal layer for the refusal to answer with. Only the layer
+/// inserts it, and it removes any it did not insert.
+#[derive(Clone, Debug)]
+pub(crate) struct Challenge {
+    pub(crate) status: StatusCode,
+    pub(crate) value: HeaderValue,
+}
+
+/// The answer to a request that carries no [`Principal`](crate::Principal):
+/// the rejection of both the extractor and
+/// [`require_principal`](crate::require_principal), so the two cannot
+/// drift (ADR-0009).
+///
+/// From the cookie layer it is a bare 401. From a bearer layer it carries
+/// the resource's `WWW-Authenticate` challenge: 401 when there was no
+/// token or it was refused, 403 with `error="insufficient_scope"` when a
+/// valid token lacks the required scope (ADR-0011). It never has a body.
+#[derive(Clone, Debug)]
+pub struct PrincipalRejection {
+    status: StatusCode,
+    challenge: Option<HeaderValue>,
+}
+
+impl PrincipalRejection {
+    pub(crate) fn new(challenge: Option<&Challenge>) -> Self {
+        match challenge {
+            Some(c) => Self {
+                status: c.status,
+                challenge: Some(c.value.clone()),
+            },
+            None => Self {
+                status: StatusCode::UNAUTHORIZED,
+                challenge: None,
+            },
+        }
+    }
+
+    /// The status the rejection answers with: 401, or 403 for a token
+    /// that lacks the required scope.
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// The `WWW-Authenticate` value the rejection carries, if any.
+    pub fn www_authenticate(&self) -> Option<&HeaderValue> {
+        self.challenge.as_ref()
+    }
+}
+
+impl IntoResponse for PrincipalRejection {
+    fn into_response(self) -> Response {
+        match self.challenge {
+            Some(value) => (self.status, [(header::WWW_AUTHENTICATE, value)]).into_response(),
+            None => self.status.into_response(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_resource, check_scope, quoted, www_authenticate, Challenges};
+
+    #[test]
+    fn a_quote_in_the_host_is_refused_and_cannot_add_a_parameter() {
+        // A `"` survives URL parsing in a host, where it would end the
+        // quoted metadata URL and add a parameter of the configuration's
+        // choosing to every challenge.
+        for bad in [
+            "https://x\",error=\"y/mcp",
+            "https://x\"/mcp",
+            "https://x\"",
+        ] {
+            assert!(check_resource(bad).is_err(), "{bad}");
+        }
+        // Near neighbours: the same host without the quote, and a quote
+        // in the path, which parsing percent-encodes.
+        assert_eq!(
+            check_resource("https://x/mcp").unwrap().metadata_url,
+            "https://x/.well-known/oauth-protected-resource/mcp"
+        );
+        assert_eq!(
+            check_resource("https://x/\",error=\"y")
+                .unwrap()
+                .metadata_url,
+            "https://x/.well-known/oauth-protected-resource/%22,error=%22y"
+        );
+    }
+
+    #[test]
+    fn a_path_ending_in_a_slash_is_refused_and_a_bare_origins_slash_is_not() {
+        assert!(check_resource("https://x/mcp/").is_err());
+        assert!(check_resource("https://x/a/mcp/").is_err());
+        assert!(check_resource("https://x//").is_err());
+        assert_eq!(
+            check_resource("https://x/mcp").unwrap().metadata_path,
+            "/.well-known/oauth-protected-resource/mcp"
+        );
+        for origin in ["https://x/", "https://x"] {
+            assert_eq!(
+                check_resource(origin).unwrap().metadata_path,
+                "/.well-known/oauth-protected-resource",
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_is_accepted_only_for_a_loopback_host() {
+        for ok in [
+            "http://localhost/mcp",
+            "http://localhost:8080/mcp",
+            "http://LOCALHOST:8080/mcp",
+            "http://127.0.0.1:3000/mcp",
+            "http://127.255.0.9/mcp",
+            "http://[::1]:3000/mcp",
+            "https://localhost/mcp",
+            "https://127.0.0.1/mcp",
+            "https://[::1]/mcp",
+            "https://mcp.example.com/mcp",
+        ] {
+            assert!(check_resource(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://mcp.example.com/mcp",
+            "http://localhost.example.com/mcp",
+            "http://localhost./mcp",
+            "http://mylocalhost/mcp",
+            "http://128.0.0.1/mcp",
+            "http://10.0.0.1/mcp",
+            "http://[::2]/mcp",
+            "http://[::ffff:127.0.0.1]/mcp",
+        ] {
+            assert!(check_resource(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_path_segment_axum_reads_as_route_syntax_is_refused() {
+        for bad in [
+            "https://h/:mcp",
+            "https://h/*mcp",
+            "https://h/a/:b",
+            "https://h/a/*",
+            "https://h/:",
+        ] {
+            assert!(check_resource(bad).is_err(), "{bad}");
+        }
+        // Near neighbours: `:` or `*` inside a segment, not at its start,
+        // and braces, which parsing percent-encodes.
+        for ok in [
+            "https://h/mcp:",
+            "https://h/m:cp",
+            "https://h/m*cp",
+            "https://h/a/b:c",
+            "https://h/{mcp}",
+        ] {
+            assert!(check_resource(ok).is_ok(), "{ok}");
+        }
+    }
+
+    mod literal_route {
+        //! Property: every accepted resource path is served at its metadata
+        //! path as written, and building its router never panics. Paths
+        //! are drawn from characters that are route syntax to axum, or
+        //! that parsing changes.
+        //!
+        //! Mutant checked by hand (ADR-0003): the route-syntax refusal
+        //! removed (axum panics on a segment that begins with `:` or `*`).
+
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use proptest::prelude::*;
+        use tower::ServiceExt;
+
+        use super::super::{check_resource, metadata_router};
+
+        const CHARS: &[char] = &[
+            'a', 'z', ':', '*', '{', '}', '/', '%', '.', '-', '_', '~', '"', ' ', '\\',
+        ];
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2048))]
+
+            #[test]
+            fn an_accepted_path_routes_literally(
+                path in prop::collection::vec(prop::sample::select(CHARS.to_vec()), 0..10)
+                    .prop_map(|v| v.into_iter().collect::<String>())
+            ) {
+                let resource = format!("https://h/{path}");
+                let Ok(checked) = check_resource(&resource) else {
+                    return Ok(());
+                };
+                let router = std::panic::catch_unwind(|| {
+                    metadata_router(&checked, b"{}".to_vec())
+                });
+                prop_assert!(router.is_ok(), "{} panicked", checked.metadata_path);
+                let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                let status = rt.block_on(async {
+                    router
+                        .unwrap()
+                        .oneshot(
+                            Request::get(checked.metadata_path.as_str())
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap()
+                        .status()
+                });
+                prop_assert_eq!(status, StatusCode::OK, "{}", checked.metadata_path);
+            }
+        }
+    }
+
+    #[test]
+    fn a_quoted_string_escapes_quotes_and_backslashes() {
+        assert_eq!(quoted("abc"), "\"abc\"");
+        assert_eq!(quoted("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(quoted(""), "\"\"");
+        // Escaping alone keeps an unchecked value inside its parameter.
+        assert_eq!(
+            www_authenticate("https://x\",error=\"y", None, None),
+            "Bearer resource_metadata=\"https://x\\\",error=\\\"y\""
+        );
+    }
+
+    mod challenge_shape {
+        //! Property: for any resource URI that is accepted, the challenge
+        //! parses, by RFC 9110's auth-param grammar, to exactly the
+        //! parameters janiform meant, in order, with the values it meant:
+        //! no host or path can add, remove or reshape a parameter. Hosts
+        //! and paths are drawn from characters that matter to a quoted
+        //! string or a parameter list.
+        //!
+        //! Mutants checked by hand (ADR-0003): the quotable check removed
+        //! together with the escaping in `quoted` fails here, on a `"` in
+        //! the host. Either one removed alone does not fail here, since the
+        //! other still keeps the shape: the check alone is pinned by
+        //! `a_quote_in_the_host_is_refused_and_cannot_add_a_parameter`, the
+        //! escaping alone by `a_quoted_string_escapes_quotes_and_backslashes`.
+
+        use proptest::prelude::*;
+
+        use super::super::{check_resource, www_authenticate};
+
+        /// Parses `Bearer name="value", name="value", ...`, undoing quoted
+        /// pairs; `None` if the value is not of that shape.
+        fn params(header: &str) -> Option<Vec<(String, String)>> {
+            let mut rest = header.strip_prefix("Bearer ")?;
+            let mut out = Vec::new();
+            loop {
+                let eq = rest.find('=')?;
+                let name = &rest[..eq];
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return None;
+                }
+                let mut chars = rest[eq + 1..].char_indices();
+                if chars.next()?.1 != '"' {
+                    return None;
+                }
+                let mut value = String::new();
+                let end = loop {
+                    let (i, c) = chars.next()?;
+                    match c {
+                        '\\' => value.push(chars.next()?.1),
+                        '"' => break eq + 1 + i + 1,
+                        c => value.push(c),
+                    }
+                };
+                out.push((name.to_string(), value));
+                rest = &rest[end..];
+                if rest.is_empty() {
+                    return Some(out);
+                }
+                rest = rest.strip_prefix(", ")?;
+            }
+        }
+
+        const CHARS: &[char] = &[
+            'a', 'z', '0', '.', '-', '"', '\\', ',', '=', ' ', ':', '*', '{', '}', '%', '/', '@',
+            '\'', ';', 'é', '\t',
+        ];
+
+        fn part() -> impl Strategy<Value = String> {
+            prop::collection::vec(prop::sample::select(CHARS.to_vec()), 0..10)
+                .prop_map(|v| v.into_iter().collect())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4096))]
+
+            #[test]
+            fn the_challenge_has_exactly_the_parameters_meant(
+                host in part(),
+                path in part(),
+                scope in prop::option::of(Just("mcp:tools")),
+                error in prop::option::of(Just("invalid_token")),
+            ) {
+                let resource = format!("https://h{host}/{path}");
+                let Ok(checked) = check_resource(&resource) else {
+                    return Ok(());
+                };
+                let header = www_authenticate(&checked.metadata_url, scope, error);
+                let mut expected = vec![("resource_metadata".to_string(), checked.metadata_url.clone())];
+                expected.extend(scope.map(|s| ("scope".to_string(), s.to_string())));
+                expected.extend(error.map(|e| ("error".to_string(), e.to_string())));
+                prop_assert_eq!(params(&header), Some(expected), "{}", header);
+                prop_assert!(http::HeaderValue::from_str(&header).is_ok(), "{}", header);
+            }
+        }
+
+        #[test]
+        fn the_parser_reads_the_written_out_shape() {
+            assert_eq!(
+                params("Bearer a=\"1\", b_c=\"x\\\"y\""),
+                Some(vec![
+                    ("a".into(), "1".into()),
+                    ("b_c".into(), "x\"y".into())
+                ])
+            );
+            for bad in [
+                "Bearer a=1",
+                "Bearer a=\"1\",b=\"2\"",
+                "Bearer a=\"1",
+                "Basic a=\"1\"",
+            ] {
+                assert_eq!(params(bad), None, "{bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_challenge_is_quoted_auth_params_in_a_fixed_order() {
+        let url = "https://mcp.test/.well-known/oauth-protected-resource/mcp";
+        assert_eq!(
+            www_authenticate(url, None, None),
+            "Bearer resource_metadata=\"https://mcp.test/.well-known/oauth-protected-resource/mcp\""
+        );
+        assert_eq!(
+            www_authenticate(url, Some("mcp:tools"), Some("invalid_token")),
+            "Bearer resource_metadata=\"https://mcp.test/.well-known/oauth-protected-resource/mcp\", \
+             scope=\"mcp:tools\", error=\"invalid_token\""
+        );
+        let c = Challenges::new(url, Some("mcp"));
+        assert_eq!(c.insufficient().status, http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            c.insufficient().value,
+            "Bearer resource_metadata=\"https://mcp.test/.well-known/oauth-protected-resource/mcp\", \
+             scope=\"mcp\", error=\"insufficient_scope\""
+        );
+    }
+
+    #[test]
+    fn the_metadata_url_inserts_the_well_known_path_after_the_host() {
+        let url = |r| check_resource(r).unwrap().metadata_url;
+        assert_eq!(
+            url("https://mcp.example.com/mcp"),
+            "https://mcp.example.com/.well-known/oauth-protected-resource/mcp"
+        );
+        assert_eq!(
+            url("https://mcp.example.com/server/mcp"),
+            "https://mcp.example.com/.well-known/oauth-protected-resource/server/mcp"
+        );
+        assert_eq!(
+            url("https://mcp.example.com:8443"),
+            "https://mcp.example.com:8443/.well-known/oauth-protected-resource"
+        );
+        // The slash that ends a bare host is removed (RFC 9728, 3.1).
+        assert_eq!(
+            url("https://mcp.example.com/"),
+            "https://mcp.example.com/.well-known/oauth-protected-resource"
+        );
+        assert_eq!(
+            url("http://127.0.0.1:3000/mcp"),
+            "http://127.0.0.1:3000/.well-known/oauth-protected-resource/mcp"
+        );
+        // A character a quoted string cannot hold is percent-encoded.
+        assert_eq!(
+            url("https://mcp.example.com/a\"b\\c d"),
+            "https://mcp.example.com/.well-known/oauth-protected-resource/a%22b/c%20d"
+        );
+    }
+
+    #[test]
+    fn a_resource_is_an_http_url_with_a_host_and_no_query_fragment_or_user() {
+        for ok in [
+            "https://mcp.example.com/mcp",
+            "https://mcp.example.com",
+            "http://localhost:8080/mcp",
+        ] {
+            assert!(check_resource(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "/mcp",
+            "mcp.example.com",
+            "https://mcp.example.com/mcp#x",
+            "https://mcp.example.com/mcp#",
+            "https://mcp.example.com/mcp?x=1",
+            "https://mcp.example.com/mcp?",
+            "https://user@mcp.example.com/mcp",
+            "https://user:pw@mcp.example.com/mcp",
+            "urn:example:mcp",
+            "ftp://mcp.example.com/mcp",
+        ] {
+            assert!(check_resource(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_scope_is_one_scope_token_and_never_offline_access() {
+        for ok in ["mcp", "mcp:tools", "files.read", "!#[]~", "offline_accessx"] {
+            assert!(check_scope(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "a b", "a\"b", "a\\b", "a\tb", "é", "offline_access"] {
+            assert!(check_scope(bad).is_err(), "{bad:?}");
+        }
+    }
+}

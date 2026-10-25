@@ -3,7 +3,9 @@
 //!
 //! This release has the public types, the session store and audit
 //! contracts, the principal layer, the [`Principal`] extractor and
-//! [`require_principal`], which gives a whole subtree its answer, the OpenID
+//! [`require_principal`], which gives a whole subtree its answer, a
+//! resource server's bearer layer and metadata
+//! ([`Janiform::resource_server`]), the OpenID
 //! Connect login, callback and logout routes ([`Janiform::routes`]), whose
 //! outcomes are audited through `tracing` and, with [`AuditMode::Required`],
 //! the host's [`AuditSink`], and Cedar policy checks ([`Janiform::check`]),
@@ -24,6 +26,7 @@ mod layer;
 mod oidc;
 mod policy;
 mod principal;
+mod resource;
 mod session;
 
 pub use audit::{
@@ -44,6 +47,7 @@ pub use policy::{
     MemoryPolicyStore, Policies, PolicyError, PolicyStore, PolicyStoreError, Probe, ReplaceError,
 };
 pub use principal::{IssuerId, Principal, SessionId, SubjectId};
+pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH};
 pub use session::{MemorySessionStore, SessionRecord, SessionStore, StoreError};
 
 /// A boxed, sendable future. Trait methods return it so the traits stay
@@ -96,34 +100,80 @@ impl Janiform {
         PrincipalLayer::new(self.sessions.clone(), self.clock.clone())
     }
 
-    /// Discovers the provider and builds the layer for a resource server:
-    /// it attaches a [`Principal`] to a request whose `Authorization:
-    /// Bearer` header carries a valid access token for `resource`, and
-    /// nothing otherwise. Like [`Janiform::layer`], it never rejects (see
-    /// ADR-0001, ADR-0010).
+    /// Discovers the provider and builds a resource server for `resource`:
+    /// its principal layer in bearer mode, and its protected resource
+    /// metadata (RFC 9728). See ADR-0010 and ADR-0011.
     ///
-    /// `resource` is this resource's canonical URI, the one clients name
-    /// when they ask for a token (RFC 8707), for example
-    /// `https://mcp.example.com/mcp`. It is compared with the token's `aud`
-    /// verbatim.
+    /// The layer attaches a [`Principal`] to a request whose `Authorization:
+    /// Bearer` header carries a valid access token for the resource, and
+    /// nothing otherwise; it never rejects. A token is accepted when its
+    /// header names an asymmetric algorithm and `typ` `at+jwt` (RFC 9068),
+    /// its signature verifies against the provider's published keys
+    /// (refetched on an unknown key id, as at the callback, ADR-0008), its
+    /// `iss` is [`ProviderConfig::issuer_url`], its `aud` contains the
+    /// resource URI verbatim, the host clock is before `exp` and not before
+    /// `nbf`, it names a `sub`, and, when the resource requires a scope,
+    /// its `scope` grants it. The principal is that `sub` and the
+    /// configured issuer, with no session. The token is never passed on,
+    /// and the session cookie and the query string are never read.
     ///
-    /// A token is accepted when its header names an asymmetric algorithm
-    /// and `typ` `at+jwt` (RFC 9068), its signature verifies against the
-    /// provider's published keys (refetched on an unknown key id, as at
-    /// the callback, ADR-0008), its `iss` is
-    /// [`ProviderConfig::issuer_url`], its `aud` contains `resource`, the
-    /// host clock is before `exp` and not before `nbf`, and it names a
-    /// `sub`. The principal is that `sub` and the configured issuer, with no
-    /// session. The token is never passed on, and the session cookie and
-    /// the query string are never read.
+    /// Inside the layer, [`require_principal`] and the [`Principal`]
+    /// extractor refuse a request it did not authenticate with a
+    /// `WWW-Authenticate: Bearer` challenge naming
+    /// [`ResourceServer::metadata_url`]: 401 when there is no token, with
+    /// `error="invalid_token"` when one was refused, and 403 with
+    /// `error="insufficient_scope"` when a valid token lacks the required
+    /// scope. The metadata names the resource and, as its one
+    /// authorization server, the configured issuer.
+    ///
+    /// ```
+    /// # use std::convert::Infallible;
+    /// # use axum::{body::Body, http::Request, response::Response, Router};
+    /// # async fn host(jf: &janiform::Janiform) -> Result<Router, janiform::OidcError> {
+    /// # let mcp = tower::service_fn(|_: Request<Body>| async {
+    /// #     Ok::<_, Infallible>(Response::new(Body::empty()))
+    /// # });
+    /// use janiform::{require_principal, ProtectedResource};
+    ///
+    /// let rs = jf
+    ///     .resource_server(&ProtectedResource::new("https://mcp.example.com/mcp").with_scope("mcp"))
+    ///     .await?;
+    /// let guarded = Router::new()
+    ///     .nest_service("/mcp", mcp)
+    ///     .route_layer(require_principal());
+    /// Ok(Router::new()
+    ///     .merge(rs.metadata()) // outside the guard: fetched before a token
+    ///     .merge(guarded)
+    ///     .layer(rs.layer()))
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
-    /// [`OidcError`] when `issuer_url` or `resource` is not a valid URL, a
-    /// resource URI has a fragment, or discovery fails.
-    pub async fn bearer_layer(&self, resource: &str) -> Result<PrincipalLayer, OidcError> {
-        let bearer = bearer::Bearer::discover(&self.config.provider, resource).await?;
-        Ok(PrincipalLayer::bearer(bearer, self.clock.clone()))
+    /// [`OidcError::InvalidUrl`] when `issuer_url` is not a valid URL, or
+    /// the resource URI is not one [`ProtectedResource::new`] describes; [`OidcError::InvalidScope`]
+    /// when the required scope is not one scope token or is
+    /// `offline_access`; [`OidcError`] when discovery fails.
+    pub async fn resource_server(
+        &self,
+        resource: &ProtectedResource,
+    ) -> Result<ResourceServer, OidcError> {
+        let checked = resource::check_resource(resource.resource())?;
+        if let Some(scope) = resource.scope() {
+            resource::check_scope(scope)?;
+        }
+        let challenges = resource::Challenges::new(&checked.metadata_url, resource.scope());
+        let bearer = bearer::Bearer::discover(&self.config.provider, resource, challenges).await?;
+        let document = resource::metadata_document(
+            resource.resource(),
+            &self.config.provider.issuer_url,
+            resource.scope(),
+        );
+        Ok(ResourceServer {
+            layer: PrincipalLayer::bearer(bearer, self.clock.clone()),
+            metadata: resource::metadata_router(&checked, document),
+            metadata_url: checked.metadata_url,
+        })
     }
 
     /// Discovers the provider and builds the router with janiform's routes:

@@ -7,13 +7,14 @@ use std::task::{Context, Poll};
 use axum::extract::FromRequestParts;
 use axum::response::{IntoResponse, Response};
 use http::request::Parts;
-use http::{Extensions, HeaderMap, Request, StatusCode};
+use http::{Extensions, HeaderMap, Request};
 use tower::{Layer, Service};
 
 use crate::bearer::Bearer;
 use crate::clock::Clock;
 use crate::cookie::single_cookie;
 use crate::principal::{Principal, SessionId};
+use crate::resource::{Challenge, PrincipalRejection};
 use crate::session::SessionStore;
 use crate::BoxFut;
 
@@ -27,15 +28,19 @@ pub const SESSION_COOKIE: &str = "__Host-janiform_session";
 /// A tower layer that attaches a [`Principal`] to the request extensions
 /// when the request authenticates, and attaches nothing otherwise. It never
 /// rejects a request; handlers that need a caller take [`Principal`] as an
-/// extractor, which answers 401.
+/// extractor. In cookie mode its rejection is a bare 401. In bearer mode it
+/// is the resource's challenge: 401 when the token is missing or refused,
+/// 403 with `insufficient_scope` when a valid token lacks the scope
+/// (ADR-0011).
 ///
 /// It runs in one of two modes, chosen by how it is made:
 ///
 /// - [`Janiform::layer`](crate::Janiform::layer): the session cookie must
 ///   map to a stored, unexpired session.
-/// - [`Janiform::bearer_layer`](crate::Janiform::bearer_layer): the
+/// - [`ResourceServer::layer`](crate::ResourceServer::layer), from
+///   [`Janiform::resource_server`](crate::Janiform::resource_server): the
 ///   `Authorization: Bearer` header must carry a valid access token for
-///   this resource (ADR-0010). The session cookie is not read.
+///   this resource (ADR-0010, ADR-0011). The session cookie is not read.
 #[derive(Clone)]
 pub struct PrincipalLayer {
     source: Source,
@@ -110,15 +115,23 @@ where
         Box::pin(async move {
             // This layer owns the Principal extension: a principal attached by an
             // earlier layer was not authenticated by this lookup, so it never survives.
+            // The same holds for the challenge a refusal answers with.
             req.extensions_mut().remove::<Principal>();
+            req.extensions_mut().remove::<Challenge>();
             let principal = match &source {
                 Source::Sessions(sessions) => resolve(&**sessions, &*clock, req.headers()).await,
                 Source::Bearer(bearer) => {
-                    let principal = bearer.principal(req.headers(), &clock).await;
+                    let outcome = bearer.principal(req.headers(), &clock).await;
                     // The token is janiform's to read and no one's to pass
                     // on: the inner service gets the Principal instead.
                     req.headers_mut().remove(http::header::AUTHORIZATION);
-                    principal
+                    match outcome {
+                        Ok(principal) => Some(principal),
+                        Err(challenge) => {
+                            req.extensions_mut().insert(challenge);
+                            None
+                        }
+                    }
                 }
             };
             if let Some(principal) = principal {
@@ -159,15 +172,16 @@ pub(crate) fn session_cookie(headers: &HeaderMap) -> Option<SessionId> {
 }
 
 /// The principal on a request, or the rejection both the extractor and
-/// [`RequirePrincipalLayer`] answer with, so the two cannot drift.
-fn attached(extensions: &Extensions) -> Result<&Principal, StatusCode> {
+/// [`RequirePrincipalLayer`] answer with, so the two cannot drift: a bare
+/// 401, or in bearer mode the challenge the layer left (ADR-0011).
+fn attached(extensions: &Extensions) -> Result<&Principal, PrincipalRejection> {
     extensions
         .get::<Principal>()
-        .ok_or(StatusCode::UNAUTHORIZED)
+        .ok_or_else(|| PrincipalRejection::new(extensions.get::<Challenge>()))
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Principal {
-    type Rejection = StatusCode;
+    type Rejection = PrincipalRejection;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         attached(&parts.extensions).cloned()
@@ -175,8 +189,11 @@ impl<S: Send + Sync> FromRequestParts<S> for Principal {
 }
 
 /// The layer that refuses any request carrying no [`Principal`], with the
-/// [`Principal`] extractor's own response (401), and passes every other
-/// request through unchanged.
+/// [`Principal`] extractor's own response, a [`PrincipalRejection`], and
+/// passes every other request through unchanged. Under
+/// [`Janiform::layer`](crate::Janiform::layer) that is a bare 401; under a
+/// bearer layer, the resource's `WWW-Authenticate` challenge, with 401, or
+/// 403 for a token that lacks the required scope (ADR-0011).
 ///
 /// A host puts it on a whole subtree, so that a nested service or a handler
 /// that never asks for a [`Principal`] is not served to anyone: a host

@@ -18,7 +18,7 @@ use axum::Router;
 use http::{header, Request, Response, StatusCode};
 use janiform::{
     require_principal, AuditMode, Config, IssuerId, Janiform, ManualClock, MemorySessionStore,
-    Principal, ProviderConfig, SubjectId,
+    Principal, ProtectedResource, ProviderConfig, SubjectId,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -27,6 +27,11 @@ use super::fake_idp::{By, FakeIdp, CLIENT_ID, REDIRECT_URL};
 
 /// This resource's canonical URI, the audience its tokens must name.
 pub const RESOURCE: &str = "https://mcp.test/mcp";
+/// Its metadata URL, written out: the well-known path between the host and
+/// the resource's path (RFC 9728, section 3.1).
+pub const METADATA_URL: &str = "https://mcp.test/.well-known/oauth-protected-resource/mcp";
+/// The scope [`rs_scoped`] requires.
+pub const SCOPE: &str = "mcp:tools";
 /// A human user's subject.
 pub const USER: &str = "user-7f3a";
 /// The client id of a client acting for no user (client credentials).
@@ -105,8 +110,33 @@ pub async fn rs_with(provider: impl FnOnce(ProviderConfig) -> ProviderConfig) ->
     rs_for(idp, provider).await
 }
 
-/// The resource server for an already started provider.
+/// The resource server for an already started provider, with no required
+/// scope, mounting only its layer, not its metadata routes.
 pub async fn rs_for(idp: FakeIdp, provider: impl FnOnce(ProviderConfig) -> ProviderConfig) -> Rs {
+    build(idp, provider, None).await
+}
+
+/// A resource server built with `resource_server`, for [`RESOURCE`] with
+/// `scope` required, if any, and its metadata routes merged at the root
+/// outside the guard.
+pub async fn rs_resource(scope: Option<&str>) -> Rs {
+    let mut resource = ProtectedResource::new(RESOURCE);
+    if let Some(scope) = scope {
+        resource = resource.with_scope(scope);
+    }
+    build(FakeIdp::start().await, |p| p, Some(resource)).await
+}
+
+/// [`rs_resource`] requiring [`SCOPE`].
+pub async fn rs_scoped() -> Rs {
+    rs_resource(Some(SCOPE)).await
+}
+
+async fn build(
+    idp: FakeIdp,
+    provider: impl FnOnce(ProviderConfig) -> ProviderConfig,
+    resource: Option<ProtectedResource>,
+) -> Rs {
     let sessions = Arc::new(MemorySessionStore::default());
     let clock = Arc::new(ManualClock::new(t0()));
     let jf = Janiform::new(
@@ -142,8 +172,22 @@ pub async fn rs_for(idp: FakeIdp, provider: impl FnOnce(ProviderConfig) -> Provi
         .route_service("/observe", observe)
         .route("/whoami", get(whoami))
         .with_state(seen.clone())
-        .merge(guarded)
-        .layer(jf.bearer_layer(RESOURCE).await.expect("bearer layer"));
+        .merge(guarded);
+    let router = match resource {
+        None => router.layer(
+            jf.resource_server(&ProtectedResource::new(RESOURCE))
+                .await
+                .expect("resource server")
+                .layer(),
+        ),
+        Some(resource) => {
+            let server = jf
+                .resource_server(&resource)
+                .await
+                .expect("resource server");
+            router.merge(server.metadata()).layer(server.layer())
+        }
+    };
     Rs {
         idp,
         router,
@@ -214,6 +258,42 @@ impl Rs {
             .status()
     }
 
+    /// Sends `GET path` with `headers`: the status, the `WWW-Authenticate`
+    /// values, and the body.
+    pub async fn get(&self, path: &str, headers: &[(&str, &str)]) -> Answer {
+        let mut req = Request::get(path);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let res = self
+            .router
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let challenges = res
+            .headers()
+            .get_all(header::WWW_AUTHENTICATE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        let content_type = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap().to_string());
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        Answer {
+            status,
+            challenges,
+            content_type,
+            body,
+        }
+    }
+
     /// `/whoami` with `Authorization: Bearer token`: the principal the
     /// handler saw, or the status.
     pub async fn bearer(&self, token: &str) -> Result<Principal, StatusCode> {
@@ -248,5 +328,27 @@ impl Rs {
     #[track_caller]
     pub fn accepted(&self, got: Result<Principal, StatusCode>, subject: &str) {
         assert_eq!(got, Ok(self.expected(subject)));
+    }
+}
+
+/// A response, as a client sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub status: StatusCode,
+    /// Every `WWW-Authenticate` value, in order.
+    pub challenges: Vec<String>,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+impl Answer {
+    /// A refusal with exactly one challenge, `challenge`, and no body.
+    pub fn refused(status: StatusCode, challenge: &str) -> Self {
+        Self {
+            status,
+            challenges: vec![challenge.to_string()],
+            content_type: None,
+            body: Vec::new(),
+        }
     }
 }

@@ -7,9 +7,30 @@ release has to change.
 ## Unreleased
 
 ### Added
-- `Janiform::bearer_layer(resource)` discovers the provider and returns a
-  `PrincipalLayer` for a resource server, such as an MCP endpoint. It
-  attaches a `Principal` when the request's one `Authorization: Bearer`
+- `Janiform::resource_server(&ProtectedResource)` builds a resource
+  server: its bearer-mode `PrincipalLayer` (`layer()`), a router serving
+  its protected resource metadata (RFC 9728) with `GET` at
+  `/.well-known/oauth-protected-resource/<resource path>`, or at
+  `/.well-known/oauth-protected-resource` alone only for a resource named
+  by a bare origin (`metadata()`, merged at the root, outside
+  `require_principal()`), and that metadata's URL (`metadata_url()`). The
+  metadata routers of several path resources on one origin merge into one
+  router. The document names the resource verbatim and
+  `ProviderConfig::issuer_url` as its authorization server.
+  `ProtectedResource::new(uri).with_scope(scope)` requires one scope of
+  every token, listed in `scopes_supported`; a scope that is not one scope
+  token, or is `offline_access`, fails with `OidcError::InvalidScope`.
+  `RESOURCE_METADATA_PATH` is the well-known path. See ADR-0011.
+- Under a bearer layer, `require_principal()` and the `Principal`
+  extractor answer with `WWW-Authenticate: Bearer
+  resource_metadata="<metadata URL>"`, plus `scope="<scope>"` when one is
+  required: 401 when the request has no bearer token, 401 with
+  `error="invalid_token"` when its token is refused, and 403 with
+  `error="insufficient_scope"` when a valid token's `scope` claim lacks
+  the required scope. Cookie mode still answers a bare 401. See ADR-0011.
+- `Janiform::resource_server(&ProtectedResource::new(resource))` discovers
+  the provider, and its `layer()` is a `PrincipalLayer` for a resource
+  server, such as an MCP endpoint. It attaches a `Principal` when the request's one `Authorization: Bearer`
   header (one or more spaces before the token) carries a JWT access token whose header names an asymmetric
   algorithm and `typ` `at+jwt` (or `application/at+jwt`, in any case),
   whose signature verifies against the provider's published keys
@@ -80,6 +101,23 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- The `Principal` extractor's rejection is `PrincipalRejection`, not
+  `StatusCode`, so that it can carry the bearer challenge. A host that
+  extracts `Result<Principal, StatusCode>` takes
+  `Result<Principal, PrincipalRejection>` and reads `status()`. See
+  ADR-0011.
+- `bearer_layer(resource)` is removed: build
+  `resource_server(&ProtectedResource::new(resource))` and mount its
+  `layer()`, merging its `metadata()` so the URL its challenges name is
+  served. See ADR-0011.
+- `resource_server` refuses a resource URI
+  that is not an `https` URL with a host (or an `http` one whose host is
+  `localhost`, in `127.0.0.0/8` or `[::1]`), that has a query or user
+  information, whose host holds `"` or `\`, whose path ends in `/` (a
+  bare origin may keep its terminating slash), or whose path has a
+  segment that begins with `:` or `*`, with `OidcError::InvalidUrl {
+  field: "resource", .. }`, since no metadata URL that a challenge and a
+  route can carry can be derived from it. See ADR-0011.
 - `Principal.session` is `Option<SessionId>`: `Some` for a principal from
   a session, `None` for one from a bearer access token, which has no
   session. A host that reads `principal.session`, or builds a `Principal`

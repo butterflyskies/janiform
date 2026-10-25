@@ -71,7 +71,9 @@ const AFTER_AUTH: &str = "/";
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum OidcError {
-    /// `issuer_url` or `redirect_url` is not a valid URL.
+    /// `issuer_url` or `redirect_url` is not a valid URL, or a resource
+    /// URI is not one a resource server can be named by (ADR-0010,
+    /// ADR-0011).
     #[error("invalid {field}: {reason}")]
     InvalidUrl {
         /// Which [`ProviderConfig`] field.
@@ -93,6 +95,13 @@ pub enum OidcError {
     /// Janiform will not fall back to `plain` (ADR-0002).
     #[error("the provider does not support PKCE S256")]
     PkceS256Unsupported,
+    /// The scope a resource server requires is not a single scope token,
+    /// or is `offline_access` (ADR-0011).
+    #[error("invalid scope: {reason}")]
+    InvalidScope {
+        /// Why it was rejected.
+        reason: String,
+    },
 }
 
 /// The one discovery field janiform reads beyond OpenID Connect Discovery
