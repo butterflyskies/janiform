@@ -437,7 +437,19 @@ kinds of entry:
   cannot misorder a grant and a revocation.
 
 An entry lives for one access token lifetime plus 60 s of skew from when
-it is written; after that no token it could match is still valid.
+it is written; after that no token it could match is still valid. The 60 s is the
+same allowance D28 gives `exp − now`, and it errs the safe way: ADR-0010
+allows no skew when *accepting* a token, because a key dropped early
+refuses (fails closed), but a revocation entry dropped early would
+accept (fail open), so its life is kept long enough to outlast every
+token it could match (Gwydion, review 2721).
+
+**Two boundaries** (Ari). A service account's token has no grant, so its
+`jf_gen` is read at issuance, and issuance and `revoke_subject` are
+ordered by the store as a grant's creation is; the race is tested from
+both sides. And `jf_grant` and `jf_gen` are read only from janiform's
+own tokens: in external authorization server mode, like `jf_idp`
+(ADR-0017), an outside issuer's claims of the same names are ignored.
 
 **Each instance holds the list in memory** behind an `ArcSwap`, so the
 validator reads no store on a request (D24). A revocation made on this
