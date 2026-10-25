@@ -107,7 +107,7 @@ it are still live.
   validator refreshes on its own schedule (D28) or on an unknown `kid`
   (ADR-0008); an idle one meets the new key cold, and the unknown-`kid`
   reload succeeds because the key is already published.
-- **Defaults** (**Decided (D6)**): rotation period 30 days,
+- **Defaults** (**Decided (D6)**): rotation period 6 hours (Dex's default),
   publish lead 1 hour. The Retired window is the access token lifetime
   (above) and is not configurable below it.
 - **Logging.** Rotation emits a `tracing` info event with the generation

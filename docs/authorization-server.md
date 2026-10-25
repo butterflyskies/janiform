@@ -370,7 +370,8 @@ nothing.
 
 `POST {issuer}/token` with `grant_type=refresh_token`. Every refresh
 rotates, for public and confidential clients alike (**Decided (D11)**;
-the MCP specification requires rotation for public clients, citing the OAuth 2.1 draft, section 4.3.1).
+the MCP specification requires rotation for public clients, citing the
+OAuth 2.1 draft, section 4.3.1).
 
 1. Client authentication, as above.
 2. The refresh token's digest is read. Unknown, of a revoked grant, or
@@ -499,7 +500,7 @@ a default and each refused at zero (**Decided (D6)**):
 | pending authorization (browser leg) | `LOGIN_TTL`, 10 minutes |
 | refresh token | 7 days |
 | grant, absolute | 30 days |
-| key rotation period | 30 days |
+| key rotation period | 6 hours |
 | key publish lead | 1 hour |
 
 The defaults are **Decided (D6)**. The Retired window of a key is the
@@ -1132,7 +1133,7 @@ reasoning.
 | D3 | Where does the browser leg's state live? | **Decided:** in process, bounded, cookie-bound, like pending logins; codes and grants in the store, under admission caps | ADR-0012 |
 | D4 | Signing algorithm | **Decided:** Ed25519 only, through openidconnect's existing signer | ADR-0014 |
 | D5 | Who rotates keys? | **Decided:** Janiform, lazily at issuance on the ring read from the store, compare-and-set; plus a host call for immediate rotation, seen by every instance's next issuance | ADR-0014 |
-| D6 | Default lifetimes | **Decided:** Access 5 min, code 60 s, refresh 7 d, grant 30 d, rotation 30 d, publish lead 1 h | Access tokens |
+| D6 | Default lifetimes | **Decided:** Access 5 min, code 60 s, refresh 7 d, grant 30 d, rotation 6 h (as Dex's default), publish lead 1 h | Access tokens |
 | D7 | Resources per token | **Decided:** Exactly one; none or several refused with `invalid_target` | ADR-0013 |
 | D8 | `scope` claim expanded or not | **Decided:** Granted names, unexpanded | ADR-0015 |
 | D9 | Request with no scope | **Decided:** the host's default, a required choice: `DefaultScopes::Some(names)`, or `DefaultScopes::None` for an empty scope | ADR-0015 |
