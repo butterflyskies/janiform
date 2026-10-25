@@ -457,6 +457,17 @@ lifetime), or, if the host chose fail-closed, every bearer request is
 refused until the list is fresh again. Overflow and staleness are logged
 at warn and audited.
 
+A fail-closed host should know what it is choosing: recovery is a
+complete reload, not a new sign-in, so the refusals are reported as the
+service being unavailable (503), never as an invalid token that sends
+clients into a login loop. And a client that can obtain and revoke many
+valid tokens, or create and revoke many grants, can fill the list; with
+the default fallback that buys at most the access token lifetime of
+revocation lag, but with fail-closed it is an outage lever. **Open for
+increment 4:** a combined bound on issuance and revocation churn that
+keeps the list under its cap, with a test that tries to overflow it
+through issuance (Janus, #30 design thread).
+
 A remote resource server that validates by key set cannot see the list;
 for it, `exp` is the bound.
 
