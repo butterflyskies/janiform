@@ -61,17 +61,17 @@ function (ADR-0009), which must stay true when the answer grows a header.
     route syntax (it panics on the first two and captures on braces), and
     it has no way to register such a segment literally. Parsing already
     percent-encodes braces; they are checked anyway.
-- **A path does not end in `/`.** A resource URI whose path ends in `/`,
-  such as `https://mcp.example.com/mcp/`, is refused at build. `/mcp` and
-  `/mcp/` are distinct URIs, and which one is the resource only the host
-  knows: it is the URL its clients connect to. A client compares the
-  metadata's `resource` with that URL (RFC 9728, section 3.3), and `aud`
-  is compared verbatim (ADR-0010), so silently stripping the slash would
-  publish a resource the clients did not name. The refusal makes the host
-  write the exact URL. A bare origin may still be written with its
-  terminating slash (`https://mcp.example.com/`): that slash is not a
-  path, RFC 9728, section 3.1, removes it before inserting the
-  well-known path, and the document keeps the URI as written.
+- **A path that ends in `/` is kept.** `https://mcp.example.com/mcp/`
+  and `https://mcp.example.com/mcp` are distinct URIs, and which one is
+  the resource only the host knows: it is the URL its clients connect
+  to. A client compares the metadata's `resource` with that URL (RFC
+  9728, section 3.3), and `aud` is compared verbatim (ADR-0010), so the
+  URI is published as written and its metadata is served at the
+  well-known path with the same trailing slash
+  (`/.well-known/oauth-protected-resource/mcp/`). RFC 9728, section 3.1,
+  removes only a slash that comes straight after the host, so a bare
+  origin may be written with or without its terminating slash and is
+  served at the root.
 - **`https`, except on loopback.** RFC 9728 defines a resource identifier
   as a URL with the `https` scheme, and a client sends its token to that
   URL, so plain `http` would put the token on the network in the clear.
@@ -177,9 +177,12 @@ function (ADR-0009), which must stay true when the answer grows a header.
 - **Normalize the resource URI**, for example by removing a trailing
   slash. `aud` is compared verbatim (ADR-0010), and RFC 9728 requires the
   document's `resource` to be identical to the URI the client used, so a
-  normalized URI may name a resource no client uses. A path ending in `/`
-  is refused instead, and the host writes the URI the way its clients
-  name it.
+  normalized URI may name a resource no client uses. The URI is kept
+  exactly as the host writes it.
+- **Refuse a path that ends in `/`.** It would avoid a pair of URIs that
+  differ only by a slash, but RFC 9728 permits such a path, and keeping
+  the URI exactly serves it with no normalization. Refusing it would be a
+  product limit with no protocol reason.
 
 ## Consequences
 - An MCP client with nothing but the server's URL can find the metadata,
@@ -194,7 +197,7 @@ function (ADR-0009), which must stay true when the answer grows a header.
   instead. Its response is unchanged in cookie mode.
 - **Break:** a resource URI with a query or user information, one that
   is not an `http` or `https` URL with a host (a URN, for example), an
-  `http` one whose host is not loopback, one whose path ends in `/`, one
+  `http` one whose host is not loopback, one
   whose host holds `"` or `\`, and one with a path segment that begins
   with `:` or `*` are refused at build, since no
   metadata URL that the challenge and the router can carry can be derived
