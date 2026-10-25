@@ -7,6 +7,58 @@ release has to change.
 ## Unreleased
 
 ### Added
+- The issuer core of janiform's own authorization server (#25, increment
+  1). `Janiform::with_authorization_server(AuthorizationServerConfig,
+  Scopes, Arc<dyn SigningKeyStore>)` configures it and checks the
+  configuration: an `https` issuer with no query or fragment, on the
+  origin of `ProviderConfig::redirect_url` and not equal to the upstream
+  issuer, at least one resource, each one `ProtectedResource::new`
+  accepts, and non-zero lifetimes. `AuthorizationServerConfig::new(issuer,
+  resources)` has `with_access_token_ttl` (default
+  `DEFAULT_ACCESS_TOKEN_TTL`, 5 minutes, whole seconds),
+  `with_key_rotation_period` (`DEFAULT_KEY_ROTATION_PERIOD`, 6 hours),
+  `with_key_publish_lead` (`DEFAULT_KEY_PUBLISH_LEAD`, 1 hour, shorter
+  than the period) and `with_key_ring_deadline`
+  (`DEFAULT_KEY_RING_DEADLINE`, 5 minutes). No endpoint issues tokens
+  yet, and no public function does (D26). See ADR-0012 to ADR-0017.
+- `SigningKeyStore` (`load`, and `replace(expected_generation, ring)`,
+  a compare-and-set answering `CompareAndSet::Replaced` or `Conflict`),
+  `KeyStoreError` and `MemorySigningKeyStore`. `KeyRing`, `SigningKey` and
+  `KeyState` (Next, Current, Retired) are valid by construction (one
+  Current key, at most one Next, no key twice), never show a seed in
+  `Debug`, and serialize for a host's store; the serialized form holds the
+  private seeds. Keys are Ed25519, made from 32-byte seeds from the
+  operating system's random number generator, with RFC 7638 thumbprints
+  as key ids. The ring rotates lazily at issuance (ADR-0014): a Next key
+  a publish lead before the period ends, then Next to Current and Current
+  to Retired; a Retired key is published until one access token lifetime
+  after its retirement. `Janiform::rotate_signing_key(compromised)`
+  rotates at once, dropping the Current key when `compromised`, and
+  returns `SigningKeyError` on failure.
+- `Scopes::new(entries, DefaultScopes)` declares the host's scopes, with
+  `Scope::new(name, description)`, `implies` and `advertised`, and
+  refuses a malformed or repeated name, `offline_access`, an undeclared
+  implied or default name, a cycle, and an empty default list
+  (`ScopeError`). `Scopes::satisfies(granted, required)` follows the
+  implications. See ADR-0015.
+- With an authorization server configured, `resource_server` validates
+  janiform's own tokens (D22): the authorization server's issuer, its key
+  ring read in process with no discovery, the required scope checked with
+  `Scopes::satisfies`, and the principal named by the token's `jf_idp`
+  among the configured upstream issuers (a user's, with that issuer), or,
+  with no `jf_idp`, the client's, with the authorization server as issuer
+  (ADR-0017). New refusal tags, logged at `debug`: `upstream` (a `jf_idp`
+  naming no configured upstream) and `stale_keys` (the validator's copy
+  of the key ring is past its deadline). The copy is reloaded from half
+  the deadline and on an unknown key id, measured on the clock's monotonic
+  reading, and a failed reload never resets its age (D28). The metadata
+  names the authorization server's issuer and the advertised scopes. The
+  resource must be one the authorization server issues for
+  (`OidcError::InvalidUrl`), and a required scope a declared one
+  (`OidcError::InvalidScope`).
+- `Clock::monotonic`, a monotonic reading with a default from `Instant`.
+  `ManualClock` drives it: `advance` moves it with the wall time, and
+  `set` moves the wall time only.
 - `Janiform::resource_server(&ProtectedResource)` builds a resource
   server: its bearer-mode `PrincipalLayer` (`layer()`), a router serving
   its protected resource metadata (RFC 9728) with `GET` at
@@ -101,6 +153,15 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `ConfigError` gains `ZeroDuration`, `FractionalAccessTokenTtl`,
+  `PublishLeadNotBelowRotation`, `InvalidIssuer`, `IssuerOrigin`,
+  `IssuerIsUpstream`, `NoResource` and `InvalidResource`. On this branch
+  `ConfigError` is still `#[non_exhaustive]`, so a host's `match` already
+  has a wildcard arm; once `#[non_exhaustive]` is dropped repo-wide, a
+  host that matches it exhaustively adds these arms.
+- A host's own `Clock` that drives `now()` in its tests and wants
+  janiform's key cache ages to follow implements `Clock::monotonic`;
+  without it the default reads `Instant`.
 - The `Principal` extractor's rejection is `PrincipalRejection`, not
   `StatusCode`, so that it can carry the bearer challenge. A host that
   extracts `Result<Principal, StatusCode>` takes

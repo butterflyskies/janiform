@@ -381,10 +381,23 @@ src/resource.rs   ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH, the
                   document and router, the WWW-Authenticate challenge, PrincipalRejection
                   (ADR-0011)
 src/cookie.rs     single_cookie(): exactly one cookie by name, or none
-src/clock.rs      Clock trait, SystemClock (default), ManualClock (set/advance)
+src/clock.rs      Clock trait (now, monotonic), SystemClock (default), ManualClock
+                  (set moves the wall time only; advance moves both)
+src/scopes.rs     Scope, Scopes (new, satisfies), DefaultScopes, ScopeError (ADR-0015)
+src/keys.rs       KeyRing, SigningKey, KeyState, SigningKeyStore, MemorySigningKeyStore,
+                  CompareAndSet, KeyStoreError; lazy rotation (plan), the host's
+                  rotation (rotate_away), the PKCS#8 wrapper and RFC 7638 key ids
+                  (ADR-0012, ADR-0014)
+src/issuer.rs     AuthorizationServer: config checks, the signer's ring read with the
+                  30 s budget, rotate, crate-internal issue (D26), the RFC 8414
+                  metadata and published key set as values, SigningKeyError;
+                  src/issuer/ holds its in-crate tests (models, oracle, round trip)
+src/own_keys.rs   OwnKeys: the validator's copy of the key ring, its monotonic
+                  deadline and reloads (D28)
 src/config.rs     Config, ProviderConfig (with_secret, with_timeouts,
                   with_jwks_refetch_interval; secret redacted in Debug), ConfigError,
-                  default timeouts and refetch interval
+                  default timeouts and refetch interval; AuthorizationServerConfig
+                  and its defaults
 src/audit.rs      AuditMode, AuditPoint, AuditOutcome, AuditRecord, AuditSink,
                   OnAuditFailure, OnFail, AuditError
 src/jwks.rs       KeySet: the cached signing key set (ArcSwap) and its refetch on an
