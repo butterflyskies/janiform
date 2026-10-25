@@ -369,9 +369,8 @@ nothing.
 ### Refresh with rotation (increment 4)
 
 `POST {issuer}/token` with `grant_type=refresh_token`. Every refresh
-rotates, for public and confidential clients alike (**Decision for review
-(D11)**; the MCP specification requires rotation for public clients,
-citing the OAuth 2.1 draft, section 4.3.1).
+rotates, for public and confidential clients alike (**Decided (D11)**;
+the MCP specification requires rotation for public clients, citing the OAuth 2.1 draft, section 4.3.1).
 
 1. Client authentication, as above.
 2. The refresh token's digest is read. Unknown, of a revoked grant, or
@@ -392,7 +391,7 @@ citing the OAuth 2.1 draft, section 4.3.1).
    as the callback writes a second record when its save fails
    (ADR-0006).
 
-There is no grace window for a retried refresh (recommendation in D11): a
+There is no grace window for a retried refresh (**Decided (D11)**): a
 client that loses the response to a refresh and retries with the old
 token loses the grant and signs in again. A refresh token expires at the
 earlier of its own lifetime (default 7 days) and the grant's absolute
@@ -1138,7 +1137,7 @@ reasoning.
 | D8 | `scope` claim expanded or not | **Decided:** Granted names, unexpanded | ADR-0015 |
 | D9 | Request with no scope | **Decided:** the host's default, a required choice: `DefaultScopes::Some(names)`, or `DefaultScopes::None` for an empty scope | ADR-0015 |
 | D10 | Unknown requested scope | **Decided:** refuse with `invalid_scope`; an unknown name is a configuration or protocol mismatch, so the client's intent cannot be known | ADR-0015 |
-| D11 | Refresh rotation and reuse | Rotate for every client; strict, no grace window | Request flows |
+| D11 | Refresh rotation and reuse | **Decided:** rotate for every client; strict, no grace window | Request flows |
 | D12 | Revoking an access token | No effect before `exp`; documented | Request flows |
 | D13 | Remembered consent | None in increment 3; later only for pre-registered clients | Request flows |
 | D14 | Consent theming | Plain default page; optional host `ConsentRenderer`; no template engine | Request flows |
