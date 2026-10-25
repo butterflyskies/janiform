@@ -14,6 +14,7 @@ use crate::config::{AuthorizationServerConfig, ConfigError, ProviderConfig};
 use crate::keys::{
     fresh_seed, plan, rotate_away, CompareAndSet, KeyRing, KeyStoreError, Rotation, SigningKeyStore,
 };
+use crate::own_keys::OwnKeys;
 use crate::resource::check_resource;
 use crate::scopes::Scopes;
 
@@ -55,6 +56,8 @@ pub(crate) struct AuthorizationServer {
     /// The one configured upstream issuer, `ProviderConfig::issuer_url`: the
     /// only value a user token's `jf_idp` may carry (ADR-0017).
     pub(crate) upstream: String,
+    /// This handle's validators' copy of the ring (D28).
+    pub(crate) own_keys: Arc<OwnKeys>,
 }
 
 impl AuthorizationServer {
@@ -94,12 +97,49 @@ impl AuthorizationServer {
                 reason: e.to_string(),
             })?;
         }
+        let own_keys = Arc::new(OwnKeys::new(
+            keys.clone(),
+            provider.jwks_refetch_interval,
+            config.key_ring_deadline(),
+        ));
         Ok(Self {
             config,
             scopes,
             keys,
             upstream: provider.issuer_url.clone(),
+            own_keys,
         })
+    }
+
+    /// The authorization server metadata (RFC 8414, section 2) as a value:
+    /// `issuer` verbatim, `scopes_supported` every declared name,
+    /// `code_challenge_methods_supported` `["S256"]` (ADR-0002) and
+    /// `authorization_response_iss_parameter_supported` `true` (RFC 9207).
+    /// No endpoint is listed before it exists: the endpoints, and the
+    /// members that describe them, are added by the increments that build
+    /// them.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "served by the metadata route from increment 2")
+    )]
+    pub(crate) fn metadata(&self) -> serde_json::Value {
+        serde_json::json!({
+            "issuer": self.config.issuer(),
+            "scopes_supported": self.scopes.names().collect::<Vec<_>>(),
+            "code_challenge_methods_supported": ["S256"],
+            "authorization_response_iss_parameter_supported": true,
+        })
+    }
+
+    /// The published key set (RFC 7517) as a value: the public half of
+    /// every Next, Current and Retired key in the stored ring, never a
+    /// private member (ADR-0014). Empty until the first key is made.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "served at {issuer}/jwks from increment 2")
+    )]
+    pub(crate) async fn published_keys(&self) -> Result<serde_json::Value, KeyStoreError> {
+        Ok(self.keys.load().await?.published())
     }
 
     pub(crate) fn rotation(&self) -> Rotation {
@@ -357,11 +397,17 @@ fn check_issuer(issuer: &str, redirect_url: &str) -> Result<(), ConfigError> {
 }
 
 #[cfg(test)]
+mod deadline_model;
+#[cfg(test)]
+mod harness;
+#[cfg(test)]
 mod issue_model;
 #[cfg(test)]
 mod oracle;
 #[cfg(test)]
 mod ring_model;
+#[cfg(test)]
+mod round_trip;
 
 #[cfg(test)]
 mod tests {

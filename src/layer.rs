@@ -70,6 +70,15 @@ impl PrincipalLayer {
             clock,
         }
     }
+
+    /// The bearer validator, for tests that read a refusal's tag.
+    #[cfg(test)]
+    pub(crate) fn validator(&self) -> Option<Arc<Bearer>> {
+        match &self.source {
+            Source::Bearer(b) => Some(b.clone()),
+            Source::Sessions(_) => None,
+        }
+    }
 }
 
 impl<S> Layer<S> for PrincipalLayer {

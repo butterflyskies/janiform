@@ -120,7 +120,6 @@ impl SigningKey {
 
     /// The public half as a published JWK (RFC 8037): `kty` `OKP`, `crv`
     /// `Ed25519`, `x`, `use` `sig`, `alg` `EdDSA` and `kid`. Never `d`.
-    #[allow(dead_code)] // inc1-later: used by issuance and the validator
     pub(crate) fn public_jwk(&self) -> serde_json::Value {
         serde_json::json!({
             "kty": "OKP",
@@ -133,7 +132,6 @@ impl SigningKey {
     }
 
     /// The public half as the validator reads it.
-    #[allow(dead_code)] // inc1-later: used by issuance and the validator
     pub(crate) fn verification_key(&self) -> CoreJsonWebKey {
         serde_json::from_value(self.public_jwk()).expect("a written-out OKP JWK parses")
     }
@@ -232,7 +230,10 @@ impl KeyRing {
 
     /// The published key set (RFC 7517): the public half of every key in
     /// the ring, Next, Current and Retired.
-    #[allow(dead_code)] // inc1-later: used by issuance and the validator
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "served at {issuer}/jwks from increment 2")
+    )]
     pub(crate) fn published(&self) -> serde_json::Value {
         let keys: Vec<_> = self.keys.iter().map(SigningKey::public_jwk).collect();
         serde_json::json!({ "keys": keys })

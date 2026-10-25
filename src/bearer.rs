@@ -9,6 +9,14 @@
 //! when the resource requires one, the scope (ADR-0011). A token that fails
 //! any of them yields no principal, and the request carries the challenge
 //! its refusal answers with instead.
+//!
+//! With janiform's own authorization server configured (D22), the same
+//! checks run on its tokens with two differences of configuration: the key
+//! set is the key ring, read in process and refused past its deadline
+//! (D28), and the scope check uses the declaration's hierarchy (ADR-0015).
+//! After every other check the principal is mapped by `jf_idp` (ADR-0017):
+//! a configured upstream gives the user's principal, no claim gives the
+//! client's, and anything else is refused.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -26,8 +34,10 @@ use crate::clock::Clock;
 use crate::config::ProviderConfig;
 use crate::jwks::{holds, KeySet};
 use crate::oidc::{discover, issuer_url, provider_client, OidcError, ASYMMETRIC_ALGS};
+use crate::own_keys::OwnKeys;
 use crate::principal::{IssuerId, Principal, SubjectId};
 use crate::resource::{Challenge, Challenges, ProtectedResource};
+use crate::scopes::Scopes;
 
 /// Why a token was refused. Logged at `debug` by its tag, never with the
 /// token or anything read from it.
@@ -59,6 +69,12 @@ pub(crate) enum Refusal {
     /// The token is valid but its `scope` does not grant the one the
     /// resource requires.
     Scope,
+    /// Janiform's own key ring copy is past its deadline (D28): every
+    /// token is refused until a reload succeeds.
+    StaleKeys,
+    /// One of janiform's own tokens whose `jf_idp` names no configured
+    /// upstream issuer, or is not a string (ADR-0017).
+    Upstream,
 }
 
 impl Refusal {
@@ -76,6 +92,8 @@ impl Refusal {
             Refusal::NotYetValid => "not_yet_valid",
             Refusal::Subject => "subject",
             Refusal::Scope => "scope",
+            Refusal::StaleKeys => "stale_keys",
+            Refusal::Upstream => "upstream",
         }
     }
 }
@@ -120,12 +138,51 @@ struct Claims {
     /// string, so a token whose `scope` has another shape is not malformed:
     /// it grants no scope.
     scope: Option<serde_json::Value>,
+    /// Read only for janiform's own tokens (ADR-0017), and of any type, so
+    /// that a wrong type is refused as `upstream`, not as malformed.
+    jf_idp: Option<serde_json::Value>,
 }
 
-/// What the claims checks pass on: the subject, and the `scope` claim.
+/// What the claims checks pass on: the subject, the `scope` claim, and,
+/// for janiform's own tokens only, the `jf_idp` claim.
 struct Valid {
     subject: String,
     scope: Option<serde_json::Value>,
+    upstream: Upstream,
+}
+
+/// The `jf_idp` claim of one of janiform's own tokens. It is never read
+/// from an external authorization server's token (ADR-0017).
+enum Upstream {
+    /// No such claim, or a token from an external authorization server.
+    Absent,
+    /// A string.
+    Named(String),
+    /// Present with another type, `null` included.
+    Other,
+}
+
+/// Where the validator's keys come from.
+enum Source {
+    /// The provider's published key set, fetched over HTTP (ADR-0008).
+    Remote { keys: KeySet, http: reqwest::Client },
+    /// Janiform's own key ring, read in process (ADR-0014, D28).
+    Own(Arc<OwnKeys>),
+}
+
+/// How a token's principal is found, after every check has passed.
+enum Mode {
+    /// An external authorization server: the principal's issuer is the
+    /// configured issuer, and `jf_idp` is never read (ADR-0010, ADR-0017).
+    External,
+    /// Janiform's own: `jf_idp` names the user's upstream, or its absence
+    /// makes the token a client's (ADR-0017).
+    Own {
+        /// The configured upstream issuers a `jf_idp` may name.
+        upstreams: Vec<String>,
+        /// The declaration the required scope is checked against.
+        scopes: Scopes,
+    },
 }
 
 /// Whether a `scope` claim grants `required`: it is a string, a list of
@@ -147,10 +204,10 @@ struct Jws<'t> {
 
 /// The bearer token validator for one resource.
 pub(crate) struct Bearer {
-    keys: KeySet,
-    http: reqwest::Client,
-    /// The configured issuer, verbatim: `iss` must equal it, and the
-    /// principal's issuer is it.
+    keys: Source,
+    mode: Mode,
+    /// The configured issuer, verbatim: `iss` must equal it. In external
+    /// mode the principal's issuer is it, and so is a client's in own mode.
     issuer: String,
     /// This resource's canonical URI, verbatim: `aud` must contain it.
     resource: String,
@@ -172,17 +229,42 @@ impl Bearer {
         let http = provider_client(provider)?;
         let metadata = discover(issuer, &http).await?;
         Ok(Self {
-            keys: KeySet::new(
-                metadata.jwks_uri().clone(),
-                metadata.jwks().clone(),
-                provider.jwks_refetch_interval,
-            ),
-            http,
+            keys: Source::Remote {
+                keys: KeySet::new(
+                    metadata.jwks_uri().clone(),
+                    metadata.jwks().clone(),
+                    provider.jwks_refetch_interval,
+                ),
+                http,
+            },
+            mode: Mode::External,
             issuer: provider.issuer_url.clone(),
             resource: resource.resource().to_string(),
             scope: resource.scope().map(str::to_string),
             challenges,
         })
+    }
+
+    /// The validator for janiform's own tokens for `resource` (D22): `iss`
+    /// is the authorization server's issuer, the keys are the ring's copy
+    /// `keys`, a required scope is checked with `scopes`, and `upstreams`
+    /// are the issuers a user token's `jf_idp` may name.
+    pub(crate) fn own(
+        issuer: &str,
+        keys: Arc<OwnKeys>,
+        upstreams: Vec<String>,
+        scopes: Scopes,
+        resource: &ProtectedResource,
+        challenges: Challenges,
+    ) -> Self {
+        Self {
+            keys: Source::Own(keys),
+            mode: Mode::Own { upstreams, scopes },
+            issuer: issuer.to_string(),
+            resource: resource.resource().to_string(),
+            scope: resource.scope().map(str::to_string),
+            challenges,
+        }
     }
 
     /// The principal for the request's bearer token, or, when it carries
@@ -199,11 +281,7 @@ impl Bearer {
             return Err(self.challenges.missing());
         };
         match self.verify(token, clock).await {
-            Ok(subject) => Ok(Principal {
-                subject: SubjectId::new(subject),
-                issuer: IssuerId::new(&self.issuer),
-                session: None,
-            }),
+            Ok(principal) => Ok(principal),
             Err(refusal) => {
                 tracing::debug!(reason = refusal.tag(), "bearer token refused");
                 Err(match refusal {
@@ -214,10 +292,18 @@ impl Bearer {
         }
     }
 
-    /// Verifies `token` and returns its subject.
-    async fn verify(&self, token: &str, clock: &Arc<dyn Clock>) -> Result<String, Refusal> {
+    /// Verifies `token` and returns its principal.
+    pub(crate) async fn verify(
+        &self,
+        token: &str,
+        clock: &Arc<dyn Clock>,
+    ) -> Result<Principal, Refusal> {
         let jws = parse(token)?;
-        let cached = self.keys.load();
+        let cached = match &self.keys {
+            Source::Remote { keys, .. } => keys.load(),
+            // Past its deadline the copy refuses every token (D28).
+            Source::Own(own) => own.fresh(clock).await.ok_or(Refusal::StaleKeys)?,
+        };
         let key = match signing_key(&cached, &jws) {
             Ok(key) => key.clone(),
             Err(refusal) => {
@@ -231,10 +317,22 @@ impl Bearer {
                     return Err(refusal);
                 }
                 tracing::debug!("unknown signing key id; refreshing the key set");
-                if !self.keys.refresh(kid, &self.http, clock).await {
+                let reloaded = match &self.keys {
+                    Source::Remote { keys, http } => {
+                        keys.refresh(kid, http, clock).await.then(|| keys.load())
+                    }
+                    Source::Own(own) => {
+                        if own.refresh(kid, clock).await {
+                            own.current()
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let Some(reloaded) = reloaded else {
                     return Err(refusal);
-                }
-                signing_key(&self.keys.load(), &jws)?.clone()
+                };
+                signing_key(&reloaded, &jws)?.clone()
             }
         };
         key.verify_signature(&jws.alg, jws.signing_input.as_bytes(), &jws.signature)
@@ -244,17 +342,43 @@ impl Bearer {
         // Not part of `claims`, so a token signed by a new key that lacks
         // only the scope still triggers a refetch, and is answered 403.
         if let Some(required) = &self.scope {
-            if !grants(valid.scope.as_ref(), required) {
+            let granted = match &self.mode {
+                Mode::External => grants(valid.scope.as_ref(), required),
+                Mode::Own { scopes, .. } => {
+                    let names: Vec<&str> = match &valid.scope {
+                        Some(serde_json::Value::String(s)) => s.split(' ').collect(),
+                        _ => Vec::new(),
+                    };
+                    scopes.satisfies(&names, &[required.as_str()])
+                }
+            };
+            if !granted {
                 return Err(Refusal::Scope);
             }
         }
-        Ok(valid.subject)
+        // The identity mapping runs only after every check against the
+        // trusted configuration has passed (ADR-0017).
+        let issuer = match (&self.mode, valid.upstream) {
+            (Mode::External, _) => self.issuer.clone(),
+            (Mode::Own { .. }, Upstream::Absent) => self.issuer.clone(),
+            (Mode::Own { upstreams, .. }, Upstream::Named(named)) => upstreams
+                .iter()
+                .find(|u| **u == named)
+                .cloned()
+                .ok_or(Refusal::Upstream)?,
+            (Mode::Own { .. }, Upstream::Other) => return Err(Refusal::Upstream),
+        };
+        Ok(Principal {
+            subject: SubjectId::new(valid.subject),
+            issuer: IssuerId::new(issuer),
+            session: None,
+        })
     }
 
     /// Checks the claims in order: issuer, audience, expiry, not-before,
     /// subject. Returns the subject and the `scope` claim.
     fn claims(&self, payload: &[u8], now: SystemTime) -> Result<Valid, Refusal> {
-        let (claims, _): (Claims, _) = object(payload).ok_or(Refusal::Malformed)?;
+        let (claims, names): (Claims, _) = object(payload).ok_or(Refusal::Malformed)?;
         if claims.iss.as_deref() != Some(self.issuer.as_str()) {
             return Err(Refusal::Issuer);
         }
@@ -276,6 +400,12 @@ impl Bearer {
             Some(sub) if !sub.is_empty() => Ok(Valid {
                 subject: sub,
                 scope: claims.scope,
+                upstream: match (&self.mode, claims.jf_idp) {
+                    (Mode::External, _) => Upstream::Absent,
+                    (Mode::Own { .. }, _) if !names.contains("jf_idp") => Upstream::Absent,
+                    (Mode::Own { .. }, Some(serde_json::Value::String(s))) => Upstream::Named(s),
+                    (Mode::Own { .. }, _) => Upstream::Other,
+                },
             }),
             _ => Err(Refusal::Subject),
         }

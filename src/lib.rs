@@ -26,6 +26,7 @@ mod jwks;
 mod keys;
 mod layer;
 mod oidc;
+mod own_keys;
 mod policy;
 mod principal;
 mod resource;
@@ -162,7 +163,9 @@ impl Janiform {
             .authorization_server
             .as_ref()
             .ok_or(SigningKeyError::NotConfigured)?;
-        server.rotate(compromised, &self.clock).await?;
+        if let Some(ring) = server.rotate(compromised, &self.clock).await? {
+            server.own_keys.take(&ring, &self.clock);
+        }
         Ok(())
     }
 
@@ -198,6 +201,23 @@ impl Janiform {
     /// scope. The metadata names the resource and, as its one
     /// authorization server, the configured issuer.
     ///
+    /// With [`Janiform::with_authorization_server`], the resource server
+    /// validates janiform's own tokens instead (D22), with no discovery: the
+    /// resource must be one the authorization server issues for, and its
+    /// required scope a declared one; `iss` must be the authorization
+    /// server's issuer; the keys are its key ring, read from the key store
+    /// in process; a required scope is granted by any scope that implies it
+    /// ([`Scopes::satisfies`]); and the principal is the user's, named by
+    /// the token's `jf_idp` among the configured upstream issuers, or with
+    /// no `jf_idp` the client's, with the authorization server as issuer
+    /// (ADR-0017). A token naming another upstream is refused. The ring's
+    /// copy is reloaded from half its deadline
+    /// ([`AuthorizationServerConfig::with_key_ring_deadline`]) and on an
+    /// unknown key id, and past the deadline every token is refused until
+    /// a reload succeeds (D28). The metadata names the authorization
+    /// server's issuer and the advertised scopes. Tokens from the upstream
+    /// provider are not accepted.
+    ///
     /// ```
     /// # use std::convert::Infallible;
     /// # use axum::{body::Body, http::Request, response::Response, Router};
@@ -225,7 +245,10 @@ impl Janiform {
     /// [`OidcError::InvalidUrl`] when `issuer_url` is not a valid URL, or
     /// the resource URI is not one [`ProtectedResource::new`] describes; [`OidcError::InvalidScope`]
     /// when the required scope is not one scope token or is
-    /// `offline_access`; [`OidcError`] when discovery fails.
+    /// `offline_access`; [`OidcError`] when discovery fails. With an
+    /// authorization server: [`OidcError::InvalidUrl`] when the resource is
+    /// not one it issues for, and [`OidcError::InvalidScope`] when the
+    /// required scope is not declared.
     pub async fn resource_server(
         &self,
         resource: &ProtectedResource,
@@ -235,12 +258,57 @@ impl Janiform {
             resource::check_scope(scope)?;
         }
         let challenges = resource::Challenges::new(&checked.metadata_url, resource.scope());
-        let bearer = bearer::Bearer::discover(&self.config.provider, resource, challenges).await?;
-        let document = resource::metadata_document(
-            resource.resource(),
-            &self.config.provider.issuer_url,
-            resource.scope(),
-        );
+        let (bearer, document) = match &self.authorization_server {
+            // Janiform's own authorization server (D22): its issuer, its key
+            // ring in process, no discovery.
+            Some(server) => {
+                if !server
+                    .config
+                    .resources()
+                    .contains(&resource.resource().to_string())
+                {
+                    return Err(OidcError::InvalidUrl {
+                        field: "resource",
+                        reason: "not a resource the authorization server issues for".into(),
+                    });
+                }
+                if let Some(scope) = resource.scope() {
+                    if !server.scopes.is_declared(scope) {
+                        return Err(OidcError::InvalidScope {
+                            reason: "not a scope the declaration names".into(),
+                        });
+                    }
+                }
+                // A copy that cannot be loaded now starts past its
+                // deadline, and the first request tries again.
+                server.own_keys.load_now(&self.clock).await;
+                let advertised: Vec<&str> = server.scopes.advertised().collect();
+                let document = resource::metadata_document(
+                    resource.resource(),
+                    server.config.issuer(),
+                    &advertised,
+                );
+                let bearer = bearer::Bearer::own(
+                    server.config.issuer(),
+                    server.own_keys.clone(),
+                    vec![server.upstream.clone()],
+                    server.scopes.clone(),
+                    resource,
+                    challenges,
+                );
+                (bearer, document)
+            }
+            None => {
+                let bearer =
+                    bearer::Bearer::discover(&self.config.provider, resource, challenges).await?;
+                let document = resource::metadata_document(
+                    resource.resource(),
+                    &self.config.provider.issuer_url,
+                    resource.scope().as_slice(),
+                );
+                (bearer, document)
+            }
+        };
         Ok(ResourceServer {
             layer: PrincipalLayer::bearer(bearer, self.clock.clone()),
             metadata: resource::metadata_router(&checked, document),
