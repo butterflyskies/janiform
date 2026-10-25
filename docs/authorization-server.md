@@ -122,6 +122,15 @@ same-method overlap, and an app `GET /token` beside janiform's
 finds a collision has already run the app's handler (Janus). Increment 1
 tests these cases.
 
+**A root issuer** (**Decided (D19b)**). `compose(app)` refuses an
+issuer with no path (`https://example.com`) with a named `ConfigError`,
+raised before axum's own panic ("Nesting at the root is no longer
+supported. Use merge instead."), which would point the host at `merge`,
+where nothing is reserved (Lain, on axum 0.8.9). A deployment that wants
+janiform on its own origin (`https://auth.example.com`) mounts janiform
+alone there, with no app to compose; the `__Host-` cookie rule ties
+`redirect_url` to that origin.
+
 ## Host-facing surface
 
 This is the outline AGENTS.md section 5.1 asks for before code. Every name
@@ -1432,6 +1441,7 @@ reasoning.
 | D18a | Freshness for sensitive grants | **Decided:** an optional host maximum authentication age, by OIDC `max_age` with the signed `auth_time` verified (missing or old refused); no `prompt=login` alone; checked before remembered consent; the session records `auth_time`; increment 3 | Request flows |
 | D19 | Mounting and URLs | **Decided:** endpoints fixed under the issuer (an issuer with a path advised); metadata at the root; issuer origin equals the redirect URL's; janiform owns its whole issuer prefix, so a colliding app route is shadowed, never served (how: D19a) | Components |
 | D19a | How janiform keeps its paths | **Decided:** `compose(app)`: janiform's routes first, the app as fallback; the whole issuer prefix is reserved; no startup probe | Components |
+| D19b | A root issuer | **Decided:** `compose(app)` refuses an issuer with no path with a named `ConfigError`, before axum's panic; janiform alone on its own origin is supported | Components |
 | D20 | CORS for browser-based clients | **Decided:** token, revocation, key set and metadata answer CORS for any origin without credentials; never the consent routes; `WWW-Authenticate` exposed on janiform's challenges; `/mcp` CORS is the host's. ADR-0011's metadata gets the same CORS in a follow-up after #29 | Request flows, Cross-origin requests |
 | D21 | Client authentication | **Decided:** `private_key_jwt` (RFC 7523) only, in increment 2: public keys registered inline with the client, `aud` the issuer alone, `jti` single-use until `exp` through `GrantStore::use_assertion`; no fallback between methods; clients built by constructors, the method enum private, no `#[non_exhaustive]`. Shared secrets not planned unless a named client needs them. mTLS and certificate-bound tokens (RFC 8705) in increment 7 | ADR-0016; Request flows |
 | D22 | How a host validates janiform's tokens | **Decided:** `resource_server` switches to the in-process issuer when one is configured; metadata names it; upstream IdP tokens are refused from then on (clients reauthorize); a second issuer per resource not planned | Host-facing surface |
