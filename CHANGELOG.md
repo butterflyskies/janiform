@@ -7,6 +7,25 @@ release has to change.
 ## Unreleased
 
 ### Added
+- `Janiform::resource_server(&ProtectedResource)` builds a resource
+  server: its bearer-mode `PrincipalLayer` (`layer()`), a router serving
+  its protected resource metadata (RFC 9728) with `GET` at both
+  `/.well-known/oauth-protected-resource/<resource path>` and
+  `/.well-known/oauth-protected-resource` (`metadata()`, merged at the
+  root, outside `require_principal()`), and that metadata's URL
+  (`metadata_url()`). The document names the resource verbatim and
+  `ProviderConfig::issuer_url` as its authorization server.
+  `ProtectedResource::new(uri).with_scope(scope)` requires one scope of
+  every token, listed in `scopes_supported`; a scope that is not one scope
+  token, or is `offline_access`, fails with `OidcError::InvalidScope`.
+  `RESOURCE_METADATA_PATH` is the well-known path. See ADR-0011.
+- Under a bearer layer, `require_principal()` and the `Principal`
+  extractor answer with `WWW-Authenticate: Bearer
+  resource_metadata="<metadata URL>"`, plus `scope="<scope>"` when one is
+  required: 401 when the request has no bearer token, 401 with
+  `error="invalid_token"` when its token is refused, and 403 with
+  `error="insufficient_scope"` when a valid token's `scope` claim lacks
+  the required scope. Cookie mode still answers a bare 401. See ADR-0011.
 - `Janiform::bearer_layer(resource)` discovers the provider and returns a
   `PrincipalLayer` for a resource server, such as an MCP endpoint. It
   attaches a `Principal` when the request's one `Authorization: Bearer`
@@ -80,6 +99,15 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- The `Principal` extractor's rejection is `PrincipalRejection`, not
+  `StatusCode`, so that it can carry the bearer challenge. A host that
+  extracts `Result<Principal, StatusCode>` takes
+  `Result<Principal, PrincipalRejection>` and reads `status()`. See
+  ADR-0011.
+- `bearer_layer(resource)` refuses a resource URI that is not an `http`
+  or `https` URL with a host, or that has a query or user information,
+  with `OidcError::InvalidUrl { field: "resource", .. }`, since its
+  metadata URL cannot be derived. See ADR-0011.
 - `Principal.session` is `Option<SessionId>`: `Some` for a principal from
   a session, `None` for one from a bearer access token, which has no
   session. A host that reads `principal.session`, or builds a `Principal`

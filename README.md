@@ -27,7 +27,10 @@ enforcement of each decision and its audit pipeline.
   `typ: at+jwt`, signed by the provider's published keys, from the
   configured issuer, for this resource, and unexpired. Service clients
   with no user are accepted the same way. The token never reaches the
-  handler.
+  handler. `resource_server` also serves the resource's protected
+  resource metadata, so an MCP client can find where to sign in, and its
+  refusals carry the `WWW-Authenticate: Bearer` challenge, with 403 for a
+  token that lacks a required scope.
 - **Policy.** `Janiform::check` evaluates [Cedar](https://www.cedarpolicy.com/)
   policies, validated against a schema, for a principal, an action, a
   resource and the facts the host supplies. A policy that errors denies,
@@ -126,6 +129,14 @@ token. See ADR-0010. The test
 `tests/check_host.rs` runs the same shape end to end against a
 controlled fake OpenID Connect provider, with required audit delivery.
 
+To let MCP clients discover where to sign in, a resource server builds
+`jf.resource_server(&ProtectedResource::new(uri))` instead of
+`bearer_layer`, optionally `.with_scope(scope)`, mounts its `layer()` the
+same way and merges its `metadata()` at the root of the router, outside
+the guard. The metadata is served at both well-known paths, and the guard
+and the extractor answer with a `WWW-Authenticate` challenge that names
+it. See ADR-0011.
+
 `Decision::Allow` says the operation is permitted, not that it was
 performed: whether it happened is the host's to record.
 
@@ -133,10 +144,10 @@ performed: whether it happened is the host's to record.
 
 Early, and not yet published to crates.io (version `0.0.0`). Identity,
 sessions, the OpenID Connect routes, bearer access tokens for a resource
-server, Cedar policy checks and both audit modes are built and tested.
-Still open: protected resource metadata and the `WWW-Authenticate`
-challenge for bearer mode, storage for tokens, retrying and
-buffering in the audit sink, and a management API, whose shape is not yet
+server with its protected resource metadata, Cedar policy checks and
+both audit modes are built and tested. Still open: more than one scope
+for a resource, storage for tokens, retrying and buffering in the audit
+sink, and a management API, whose shape is not yet
 designed.
 
 The repository is to be public, at

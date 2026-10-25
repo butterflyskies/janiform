@@ -32,7 +32,7 @@ The design page splits the work into four concerns (`docs/design.md`,
 
 | Concern | In janiform | State on `main` |
 |---|---|---|
-| Authentication | OIDC code flow with PKCE S256, `Principal`; bearer access tokens for a resource server | merged (ADR-0002, ADR-0005, ADR-0010) |
+| Authentication | OIDC code flow with PKCE S256, `Principal`; bearer access tokens for a resource server, its metadata and challenge | merged (ADR-0002, ADR-0005, ADR-0010, ADR-0011) |
 | Sessions | `SessionStore`, `PrincipalLayer`, expiry against a host clock | merged (ADR-0001, ADR-0004) |
 | Authorization | `Janiform::check(principal, action, resource, facts)`, Cedar policies | merged (ADR-0007) |
 | Audit | `tracing` events, plus `AuditSink` under `AuditMode::Required` | merged (ADR-0006; at check, ADR-0007) |
@@ -64,7 +64,7 @@ agreement, and it cannot be slipped in as a refactor.
 2. **The principal layer never rejects a request.** On a missing,
    ambiguous, unknown, revoked or expired session, or a store error, it
    attaches nothing. Access is enforced by the `Principal` extractor, which
-   answers 401 (ADR-0001). A protected handler must take `Principal`. The
+   answers 401, or in bearer mode the challenge of 36 (ADR-0001, ADR-0011). A protected handler must take `Principal`. The
    type system cannot catch one that forgets, so tests should hit protected
    routes without a session (ADR-0001, Consequences). For a whole subtree,
    nested services included, a host adds `require_principal()` with
@@ -340,21 +340,44 @@ here weakens what a refusal, a forged logout or a full table may change.
     token or anything read from it, and the bearer layer, like the cookie
     layer, never rejects and is not an audit point (`src/layer.rs`;
     `tests/bearer.rs`, `tests/bearer_trace.rs`).
+36. **A bearer-mode refusal names the metadata, and only the innermost
+    layer's answer counts** (ADR-0011). Under a bearer layer, the
+    extractor and `require_principal()` answer from one
+    `PrincipalRejection`: `WWW-Authenticate: Bearer
+    resource_metadata="<url>"`, then `scope="<scope>"` when one is
+    required, then `error`: none with no bearer token (401),
+    `invalid_token` for a refused token (401), `insufficient_scope` for a
+    token that passes every check of 34 but whose `scope` string lacks the
+    required scope as a whole entry (403). The scope check runs last and
+    outside the refetch precheck. Every principal layer removes a
+    challenge it did not set, as it removes a `Principal`; cookie mode
+    answers a bare 401. The metadata (`resource` verbatim, the configured
+    issuer, `bearer_methods_supported: ["header"]`, the scope if any) is
+    served at both the path-suffixed and the root well-known path. A
+    required scope is one scope token and never `offline_access`
+    (`src/resource.rs`, `src/bearer.rs`, `src/layer.rs`;
+    `tests/bearer_challenge.rs`, `tests/bearer_challenge_model.rs`,
+    `tests/resource_metadata.rs`).
 
 ## 3. Repo map
 
 ```
-src/lib.rs        Janiform handle: new(), with_clock(), layer(), bearer_layer(), routes();
+src/lib.rs        Janiform handle: new(), with_clock(), layer(), bearer_layer(),
+                  resource_server(), routes();
                   BoxFut; re-exports
                   (with_policies() and check() are on the handle, in check.rs)
 src/principal.rs  Principal, SubjectId, IssuerId, SessionId (redacted Debug)
 src/session.rs    SessionStore trait, SessionRecord (is_live_at, principal), StoreError,
                   MemorySessionStore (in-process; tests and examples)
 src/layer.rs      PrincipalLayer/PrincipalService (session or bearer source), SESSION_COOKIE,
-                  Principal extractor (401), require_principal():
+                  Principal extractor (PrincipalRejection), require_principal():
                   RequirePrincipalLayer/RequirePrincipalService (ADR-0009)
-src/bearer.rs     Bearer: the Authorization header, access-token checks in order, refusal
-                  tags (ADR-0010); Janiform::bearer_layer() is in lib.rs
+src/bearer.rs     Bearer: the Authorization header, access-token checks in order, the
+                  required scope, refusal tags (ADR-0010, ADR-0011); Janiform::bearer_layer()
+                  and resource_server() are in lib.rs
+src/resource.rs   ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH, the metadata
+                  document and router, the WWW-Authenticate challenge, PrincipalRejection
+                  (ADR-0011)
 src/cookie.rs     single_cookie(): exactly one cookie by name, or none
 src/clock.rs      Clock trait, SystemClock (default), ManualClock (set/advance)
 src/config.rs     Config, ProviderConfig (with_secret, with_timeouts,
@@ -383,7 +406,7 @@ tests/common/     shared harness: mod.rs (host App, Browser, counting Store),
                   policy.rs (a host Cedar schema, policies and callers for check tests)
 tests/*.rs        integration tests, one file per concern (names say which)
 docs/design.md    design direction: concerns, host/janiform split, audit boundary, policy
-docs/adr/         ADR-0001 to ADR-0010
+docs/adr/         ADR-0001 to ADR-0011
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI
@@ -645,7 +668,10 @@ review. An agent should not decide that question alone.
 - Bearer validation: the header read, the algorithm list and `typ`
   check, key selection, the order of the claim checks, the removal of the
   `Authorization` header, and what is logged (`src/bearer.rs`, `src/layer.rs`;
-  ADR-0010).
+  ADR-0010). The scope check, its place after every other check and
+  outside the refetch precheck, the challenge on the request and its
+  removal by each layer, and the quoting of the challenge
+  (`src/resource.rs`; ADR-0011).
 - Anything that produces or holds a secret: session ids, PKCE verifiers,
   nonces, the client secret.
 - `deny.toml` advisory ignores, and CI action pins.
