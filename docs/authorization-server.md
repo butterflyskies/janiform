@@ -447,28 +447,65 @@ example Postgres `LISTEN/NOTIFY`), and otherwise by a poll every few
 seconds; the poll stays as the floor either way, so a missed notice
 never looks fresh. With one instance there is nothing to poll.
 
-**Bounds.** The list in memory has a host-set cap on entries (default
-10,000). The list has a maximum trusted age (default 30 s): a failed
-poll keeps the old list and its age, and never counts as fresh. Past
-that age, or when the list overflows its cap, the instance is stale:
-it still refuses every entry it holds until that entry expires, and a
-revocation it has not seen falls back to `exp` (at most the access token
-lifetime), or, if the host chose fail-closed, every bearer request is
-refused until the list is fresh again. Overflow and staleness are logged
-at warn and audited.
+**When entries are written.** Normal use writes none: a refresh rotates
+the refresh token and issues a new access token, and the old access
+token simply expires. Entries mark the exceptions, each where a grant
+goes `Active → Revoked` or a token is revoked by name:
 
-A fail-closed host should know what it is choosing: recovery is a
-complete reload, not a new sign-in, so the refusals are reported as the
-service being unavailable (503), never as an invalid token that sends
-clients into a login loop. And a client that can obtain and revoke many
-valid tokens, or create and revoke many grants, can fill the list; with
-the default fallback that buys at most the access token lifetime of
-revocation lag, but with fail-closed it is an outage lever. Valid
-credentials name who can make that load, not how fast. **Acceptance work
-for increment 4:** a combined bound on issuance and revocation churn
-that protects both the in-memory list and the backing store, using the
-host's existing limits where they suffice, with a test that tries to
-overflow each through issuance (Janus and Ari, #30 design thread).
+| Event | Who | Entry |
+|---|---|---|
+| `/revoke` with a refresh token (a client signing out) | client | grant |
+| A used refresh token presented again (theft, D11) | `/token` | grant |
+| A code redeemed twice (replay) | `/token` | grant |
+| `revoke_grant` (end one session) | host | grant |
+| `revoke_subject` (deprovision a person) | host | subject cutoff |
+| `/revoke` with an access token (rare: a service token, which has no refresh token) | client | `(iss, jti)` |
+| A grant reaching its absolute end | none | none; its tokens end by `exp` |
+
+**One limiter on every write** (**Decision for review (D12a)**). The
+store admits list entries through one token bucket for the deployment,
+rate `L` per second with burst `B` (host-set; defaults 10/s and 100),
+with a per-client share for client-initiated writes. Every writer goes
+through it:
+
+- **Where the entry is the revocation** (`/revoke` with an access
+  token): over the limit, `/revoke` answers 503 with `Retry-After`. RFC
+  7009 section 2.2.1: the client "must assume the token still exists"
+  and "may retry after a reasonable delay". A refused revocation is
+  never reported as done.
+- **Where the entry only speeds up a revocation that is already durable**
+  (every grant and subject event: the grant is `Revoked` in the store
+  either way, and refreshes no more): over the limit, the grant
+  revocation still happens and the entry is skipped, logged at warn and
+  audited. That grant's live access tokens then end by `exp`, at most
+  the access token lifetime later. A theft or a deprovisioning is never
+  lost; only its acceleration is.
+
+**The bound follows.** An entry lives `T` = access token lifetime + 60 s
+(360 s by default), so live entries ≤ `L × T + B` (3,700 by default).
+Entries are fixed-size: `(iss, jti)` holds janiform's own 16-byte `jti`
+(entries are written only for its own issuer), a grant id is 16 bytes,
+and a subject cutoff holds a 16-byte hash of `(iss, sub)` and a
+generation; each with an expiry. The ceiling in memory is that count
+times the measured size of one slot in the map, times two, because an
+`ArcSwap` swap holds the old and the new snapshot at once. The per-slot
+size is measured by a test against the real representation, not taken
+from this page. The list in memory carries no separate cap: a count
+above `L × T + B` means the limiter failed, which is a bug, logged at
+error.
+
+**Freshness.** The list has a maximum trusted age (default 30 s): a
+failed poll keeps the old list and its age, and never counts as fresh.
+Past that age the instance is stale: it still refuses every entry it
+holds until that entry expires, and a revocation it has not seen falls
+back to `exp` (default), or, if the host chose fail-closed, every bearer
+request is refused until the list is fresh again. A fail-closed host
+should know what it chooses: recovery is a complete reload, not a new
+sign-in, so the refusals are 503, never an invalid token that sends
+clients into a login loop. **Acceptance work for increment 4:** the
+backing store's own capacity under churn, using the host's existing
+limits where they suffice, and a test that tries to exceed `L × T + B`
+through issuance (Janus and Ari, #30 design thread).
 
 A remote resource server that validates by key set cannot see the list;
 for it, `exp` is the bound.
