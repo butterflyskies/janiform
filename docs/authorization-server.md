@@ -487,10 +487,17 @@ Entries are fixed-size: `(iss, jti)` holds janiform's own 16-byte `jti`
 (entries are written only for its own issuer), a grant id is 16 bytes,
 and a subject cutoff holds a 16-byte hash of `(iss, sub)` and a
 generation; each with an expiry. The ceiling in memory is that count
-times the measured size of one slot in the map, times two, because an
-`ArcSwap` swap holds the old and the new snapshot at once. The per-slot
-size is measured by a test against the real representation, not taken
-from this page. The list in memory carries no separate cap: a count
+times the measured size of one slot in the map, times the number of
+snapshots alive at once. `ArcSwap` does not limit that number to two:
+a reader holding an old snapshot keeps it alive through later swaps
+(Ari). So the guard from `load()` is confined to the synchronous
+membership check; it never escapes it and never crosses an `await`.
+Then a snapshot outlives a swap only by one lookup, and the snapshots
+alive are the current one plus those swapped out during the longest
+lookup. The per-slot size and the snapshot count are measured by a test
+under load against the real representation, not taken from this page;
+until then the byte figure is an estimate, and only the entry count is
+a bound. The list in memory carries no separate cap: a count
 above `L × T + B` means the limiter failed, which is a bug, logged at
 error.
 
