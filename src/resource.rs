@@ -35,9 +35,11 @@ impl ProtectedResource {
     /// `https` URL, or an `http` one whose host is loopback (`localhost`,
     /// `127.0.0.0/8` or `[::1]`), for local development, with a host and no
     /// user information, query or fragment, no `"` or `\` in its host, and no path segment that begins
-    /// with `:` or `*` (ADR-0011). It is compared with a token's `aud` verbatim, and
-    /// published verbatim as the metadata's `resource`, so write it the way
-    /// clients name it, without a trailing slash.
+    /// with `:` or `*`, and a path, if it has one, that does not end in `/`
+    /// (ADR-0011). A bare origin may be written with or without its
+    /// terminating slash. The URI is compared with a token's `aud`
+    /// verbatim, and published verbatim as the metadata's `resource`, so
+    /// write it exactly as clients connect to it.
     pub fn new(resource: impl Into<String>) -> Self {
         Self {
             resource: resource.into(),
@@ -159,6 +161,19 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(invalid("a resource URI has no user information"));
+    }
+    // A path that ends in `/` names another resource than the same path
+    // without it, and only the host knows which one its clients use. A
+    // client compares the metadata's `resource` with the URL it connected
+    // to (RFC 9728, section 3.3), so the URI is refused rather than
+    // stripped. The slash that ends a bare origin is not part of a path:
+    // it is removed before the well-known path is inserted (RFC 9728,
+    // section 3.1), below.
+    if url.path() != "/" && url.path().ends_with('/') {
+        return Err(invalid(
+            "a resource URI does not end in '/'; use the exact URL clients connect to \
+             (RFC 9728, section 3.3, has clients compare it with the metadata's resource)",
+        ));
     }
     // The slash that ends a bare host is removed before the well-known
     // path is inserted (RFC 9728, section 3.1).
@@ -432,6 +447,24 @@ mod tests {
                 .metadata_url,
             "https://x/.well-known/oauth-protected-resource/%22,error=%22y"
         );
+    }
+
+    #[test]
+    fn a_path_ending_in_a_slash_is_refused_and_a_bare_origins_slash_is_not() {
+        assert!(check_resource("https://x/mcp/").is_err());
+        assert!(check_resource("https://x/a/mcp/").is_err());
+        assert!(check_resource("https://x//").is_err());
+        assert_eq!(
+            check_resource("https://x/mcp").unwrap().metadata_path,
+            "/.well-known/oauth-protected-resource/mcp"
+        );
+        for origin in ["https://x/", "https://x"] {
+            assert_eq!(
+                check_resource(origin).unwrap().metadata_path,
+                "/.well-known/oauth-protected-resource",
+                "{origin}"
+            );
+        }
     }
 
     #[test]

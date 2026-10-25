@@ -61,6 +61,17 @@ function (ADR-0009), which must stay true when the answer grows a header.
     route syntax (it panics on the first two and captures on braces), and
     it has no way to register such a segment literally. Parsing already
     percent-encodes braces; they are checked anyway.
+- **A path does not end in `/`.** A resource URI whose path ends in `/`,
+  such as `https://mcp.example.com/mcp/`, is refused at build. `/mcp` and
+  `/mcp/` are distinct URIs, and which one is the resource only the host
+  knows: it is the URL its clients connect to. A client compares the
+  metadata's `resource` with that URL (RFC 9728, section 3.3), and `aud`
+  is compared verbatim (ADR-0010), so silently stripping the slash would
+  publish a resource the clients did not name. The refusal makes the host
+  write the exact URL. A bare origin may still be written with its
+  terminating slash (`https://mcp.example.com/`): that slash is not a
+  path, RFC 9728, section 3.1, removes it before inserting the
+  well-known path, and the document keeps the URI as written.
 - **`https`, except on loopback.** RFC 9728 defines a resource identifier
   as a URL with the `https` scheme, and a client sends its token to that
   URL, so plain `http` would put the token on the network in the clear.
@@ -165,8 +176,10 @@ function (ADR-0009), which must stay true when the answer grows a header.
   already gives every client the right URL.
 - **Normalize the resource URI**, for example by removing a trailing
   slash. `aud` is compared verbatim (ADR-0010), and RFC 9728 requires the
-  document's `resource` to be identical to the URI the client used. The
-  host writes the URI the way its clients name it.
+  document's `resource` to be identical to the URI the client used, so a
+  normalized URI may name a resource no client uses. A path ending in `/`
+  is refused instead, and the host writes the URI the way its clients
+  name it.
 
 ## Consequences
 - An MCP client with nothing but the server's URL can find the metadata,
@@ -181,7 +194,7 @@ function (ADR-0009), which must stay true when the answer grows a header.
   instead. Its response is unchanged in cookie mode.
 - **Break:** a resource URI with a query or user information, one that
   is not an `http` or `https` URL with a host (a URN, for example), an
-  `http` one whose host is not loopback, one
+  `http` one whose host is not loopback, one whose path ends in `/`, one
   whose host holds `"` or `\`, and one with a path segment that begins
   with `:` or `*` are refused at build, by `bearer_layer` too, since no
   metadata URL that the challenge and the router can carry can be derived
