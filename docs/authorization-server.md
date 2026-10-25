@@ -78,7 +78,7 @@ to the consent step instead of to `/` (D17).
 |---|---|---|
 | **Issuer core** | the key ring and its rotation, signing, the published key set, the authorization server metadata document | speak HTTP; it is called by the routes and the validator |
 | **Scope declaration** (`Scopes`) | names, descriptions, implications, the closure and `satisfies` | decide policy; scopes say what a client may ask for, Cedar decides each operation |
-| **Client registry** | pre-registered clients, and later CIMD resolution and DCR | store secrets in clear |
+| **Client registry** | pre-registered clients with their public keys, and later CIMD resolution and DCR | hold a shared client secret or a client's private key |
 | **Authorization endpoint** (`/authorize`, consent) | request validation, the pending-request table, the consent page and its answer, code creation | authenticate the person; the upstream login does |
 | **Token endpoint** (`/token`) | client authentication, the three grants, issuance | read cookies |
 | **Revocation endpoint** (`/revoke`) | RFC 7009 | read cookies |
@@ -139,11 +139,12 @@ let scopes = Scopes::new(
     DefaultScopes::Some(vec!["notes:read".into()]),
 )?;
 
-// New. Pre-registered clients (ADR-0016). Secrets are given as SHA-256
-// digests of 256-bit random secrets.
+// New. Pre-registered clients (ADR-0016). A confidential client is given
+// its public keys, an inline JWKS; it authenticates by `private_key_jwt`
+// (D21).
 let clients = Clients::new([
     Client::public("desktop-mcp", ["http://127.0.0.1/callback"]),
-    Client::service("nightly-indexer", indexer_secret_digest)
+    Client::private_key_jwt("nightly-indexer", indexer_public_jwks)
         .scopes(["notes:read"])
         .resources(["https://app.example.com/mcp"]),
 ])?;
@@ -181,6 +182,11 @@ let app = jf.compose(app).await?; // new (D19a): janiform's routes and metadata 
   a plain enum: a new variant is a break, taken when needed and noted in
   the CHANGELOG (maintainer: "We can break the API later"; janiform
   drops `#[non_exhaustive]` repo-wide, Lain's PR).
+- **Clients are built by constructors** (**Decided (D21)**):
+  `Client::public(id, redirect_uris)` and
+  `Client::private_key_jwt(id, keys)`. The authentication method enum is
+  private, so a further method would be a new constructor, an addition
+  and not a break.
 - **`resource_server` with an authorization server configured**
   (**Decision for review (D22)**): the resource must be one the
   authorization server issues for; the validator checks `iss` against
@@ -211,11 +217,35 @@ no consent, no refresh token.
 `POST {issuer}/token` with `grant_type=client_credentials`, `resource`,
 and optionally `scope`. Checks, in order:
 
-1. The client authenticates with `client_secret_basic` or
-   `client_secret_post`, not both, and is a registered service account:
-   SHA-256 of the presented secret equals the stored digest, compared in
-   constant time. Otherwise `invalid_client` (401 with a `Basic`
-   challenge when Basic was used, RFC 6749 section 5.2).
+1. The client authenticates by `private_key_jwt` (RFC 7523 section 3,
+   **Decided (D21)**) and is a registered service account. The request
+   carries `client_assertion_type`
+   `urn:ietf:params:oauth:client-assertion-type:jwt-bearer` and
+   `client_assertion`, a JWT that passes every check below; otherwise
+   `invalid_client` (401, RFC 6749 section 5.2):
+   - its signature verifies with one of that client's registered public
+     keys;
+   - `iss` and `sub` both equal the `client_id`;
+   - `aud` is exactly janiform's issuer identifier, as the sole audience
+     (draft-ietf-oauth-rfc7523bis-11, against audience injection);
+   - `exp` is present, after the host clock, and within a short maximum
+     lifetime of it;
+   - `jti` is present, and `use_assertion` (below) has not seen it: each
+     `jti` is kept until its assertion's `exp` and a second use is
+     refused. RFC 7523 leaves replay protection optional; janiform
+     requires it.
+
+   A client uses only its registered method; there is no fallback from
+   one method to another (Janus). Shared client secrets
+   (`client_secret_basic`, `client_secret_post`) are not planned.
+
+   The metadata advertises `token_endpoint_auth_methods_supported`
+   `["private_key_jwt", "none"]` (`none` for public clients) and, in
+   `token_endpoint_auth_signing_alg_values_supported`, the assertion
+   algorithms accepted. Which algorithms are accepted is an open item,
+   settled in increment 2. Scripts and CI can make an assertion in one
+   command: Lain checked that `step crypto jwt sign` (step CLI 0.31.0)
+   produces a valid one with an Ed25519 key.
 2. The client is registered for `client_credentials`; otherwise
    `unauthorized_client`.
 3. Exactly one `resource`, one the authorization server issues for and
@@ -869,6 +899,7 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 | `revoke_grant(grant)` | after `Ok`, no rotation of that grant succeeds, and a `Pending` grant never activates: revocation is sticky |
 | `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12) |
 | `revoke_token(issuer, jti, until)` / `revocations_since(cursor)` | the revocation list: an entry is written with its expiry; the read returns entries after a cursor, for the poll (D12) |
+| `use_assertion(client, jti, exp, now) -> Fresh \| Replayed` | compare-and-set: at most one caller gets `Fresh` for a client's `jti`, which is then kept until `exp` and refused as `Replayed` until then (D21). Entries are bounded by the assertion lifetime |
 | `consent` / `put_consent` / `revoke_consent` | remembered consent (D13): a read, and two single writes keyed by principal, client and resource; `put_consent` only for a pre-registered client |
 
 `SigningKeyStore` (new):
@@ -897,7 +928,8 @@ break, noted in the CHANGELOG. Proposed (**Decision for review
 (D27)**): new points `Authorize` (the consent answer), `Token` (every
 token request outcome, each grant) and `Revoke`; and new optional record
 fields `client_id`, `grant_type`, `scope` and `resource`. A record never
-carries a code, a token, a digest, a secret or a key id. Each new point
+carries a code, a token, a digest, a secret, a client assertion, a key or
+a key id. Each new point
 is an HTTP route, so `OnAuditFailure` decides on a failed write, as at
 login. Write order, so that `Reject` can always prevent what it rejects
 (ADR-0006):
@@ -976,7 +1008,7 @@ Each is stated so that a test can fail it, in the manner of ADR-0003.
     and each position is tested.
 13. Codes, refresh tokens and pending-authorization ids are 256 bits from
     a CSPRNG. Codes and refresh tokens reach the store only as SHA-256
-    digests. None of them, nor a client secret or an access token,
+    digests. None of them, nor a client assertion or an access token,
     appears in a log line, an audit record, an error, a response body
     other than the one that hands it to its client, or a `Debug` output.
 
@@ -1013,10 +1045,18 @@ Each is stated so that a test can fail it, in the manner of ADR-0003.
 
 **Clients**
 
-23. Client secrets are compared as SHA-256 digests in constant time;
-    client credentials are issued only to a confidential client registered
-    for that grant; its token's `sub` is its `client_id` and it carries no
-    `jf_idp`.
+23. A confidential client authenticates only by a `private_key_jwt`
+    assertion signed with one of its own registered keys, with `iss` =
+    `sub` = its `client_id`, `aud` exactly the issuer and nothing else,
+    `exp` present and within the maximum lifetime, and `jti` present. An
+    assertion that differs in exactly one of these, or uses another
+    client's key, or another authentication method, is refused with
+    `invalid_client`. A `jti` is accepted at most once per client until its
+    assertion's `exp`, under any concurrency and across instances sharing a
+    store (`use_assertion`). A failed client authentication is audited
+    with `invalid_client`. Client credentials are issued only to a
+    confidential client registered for that grant; its token's `sub` is
+    its `client_id` and it carries no `jf_idp`.
 24. Every user token carries `jf_idp`, and every client token does not.
     `jf_idp` only ever names a configured upstream issuer, and a token
     whose `jf_idp` names an unconfigured one is refused with `upstream`.
@@ -1106,6 +1146,13 @@ that bear on it. A row with no test yet is marked open.
   origin check, the cookie-bound form token, single use, the frame
   headers, and no code from a `GET` (17, 18). Remembered consent, if
   adopted, is restricted to pre-registered clients (D13).
+- **Client assertion theft and replay.** An assertion seen in transit or
+  in a log is used again, or one made for another server is presented
+  here. `jti` is single-use until `exp`, across instances, and the
+  assertion's lifetime is short; `aud` must be janiform's issuer alone,
+  so an assertion for any other audience, or for several, is refused
+  (invariant 23). Janiform holds only public keys, so the client registry
+  yields nothing that could make an assertion.
 - **Client impersonation.** A malicious app claims a well-known client's
   name. Pre-registered clients are the host's own; CIMD names are shown
   as the client's claim with the redirect host and a localhost warning
@@ -1151,8 +1198,11 @@ that bear on it. A row with no test yet is marked open.
   internet put in front of `/authorize` as they should in front of
   `/login`.
 - **Denial of service, work per request.** The token endpoint's work per
-  request is a hash, a grant store read for the grants that have one and,
-  when it issues, a key store read. Forged unknown-`kid` tokens are
+  request is a hash (for a confidential client, also an assertion's
+  signature check and a `use_assertion` write), a grant store read for
+  the grants that have one and, when it issues, a key store read. A
+  `use_assertion` write follows a valid signature only, so only a
+  registered client's key can make one. Forged unknown-`kid` tokens are
   bounded by ADR-0008's interval. CIMD fetches are bounded in time, size
   and rate (increment 4).
 - **Server-side request forgery** through CIMD: increment 4 (ADR-0016).
@@ -1235,11 +1285,19 @@ Increment 1's PR gets all four review lenses.
 
 **2. Client credentials.** Pre-registered clients, `/token` for
 `client_credentials`, `/jwks`, the metadata route, the `Token` audit
-point. Tests prove invariants 4, 6, 23, 26, 27 and the token half of 28,
-with a model test over random token requests (client, secret, method,
-both methods, grant type, scopes, resources), and end to end: a token
-from `/token` opens `/mcp` through the real layer; a log-capture test
-that no secret or token appears in any event.
+point, `private_key_jwt` client authentication (D21) and `use_assertion`
+in `GrantStore` and `MemoryGrantStore`. Tests prove invariants 4, 6, 23,
+26, 27 and the token half of 28, with a model test over random token
+requests (client, grant type, scopes, resources) and random assertions:
+wrong `aud` (another value, or the issuer beside a second audience),
+wrong `iss` or `sub`, expired, missing `exp` or `jti`, a replayed `jti`,
+a wrong key, another client's key, and a shared-secret or other method
+in place of the assertion; and end to end: a token from `/token` opens
+`/mcp` through the real layer; a log-capture test that no assertion,
+key or token appears in any event. `use_assertion` is among the
+`GrantStore` contract tests, with concurrent uses of one `jti` of which
+exactly one is `Fresh`, through two handles sharing one store. The
+accepted assertion algorithms are settled here.
 
 **3. Authorization code.** `/authorize`, the pending table, the upstream
 continuation (D17) and the shared `Oidc`, the consent page and renderer
@@ -1305,6 +1363,15 @@ criterion before production multi-instance support is claimed, not a
 gate on increments 1 to 5. `MemoryGrantStore` stays for fast local
 checks, and other adapters pass the same contract tests.
 
+**7. mTLS and certificate-bound tokens** (**Decided (D21)**: planned,
+not yet designed). Mutual-TLS client authentication and
+certificate-bound access tokens (RFC 8705). With TLS passthrough the host
+terminates TLS, so janiform needs a seam: the host's acceptor puts the
+verified peer certificate into the request, and janiform reads it only
+from there, never from a header. Bound tokens also need the check on the
+resource side, in janiform's validator. Each client still uses only its
+registered method.
+
 ## Decisions for review
 
 Each has a recommendation, or, once the maintainer has decided it, the
@@ -1335,7 +1402,7 @@ reasoning.
 | D19 | Mounting and URLs | **Decided:** endpoints fixed under the issuer (an issuer with a path advised); metadata at the root; issuer origin equals the redirect URL's; janiform owns its paths, and a colliding app route is refused (how: D19a) | Components |
 | D19a | How janiform keeps its paths | **Decided:** `compose(app)`: janiform's routes first, the app as fallback; the whole issuer prefix is reserved; no startup probe | Components |
 | D20 | CORS for browser-based clients | **Decided:** token, revocation, key set and metadata answer CORS for any origin without credentials; never the consent routes; `WWW-Authenticate` exposed on janiform's challenges; `/mcp` CORS is the host's. ADR-0011's metadata gets the same CORS in a follow-up after #29 | Request flows, Cross-origin requests |
-| D21 | Client secrets | Host gives SHA-256 digests of 256-bit random secrets; Basic or post; no `private_key_jwt` yet | ADR-0016 |
+| D21 | Client authentication | **Decided:** `private_key_jwt` (RFC 7523) only, in increment 2: public keys registered inline with the client, `aud` the issuer alone, `jti` single-use until `exp` through `GrantStore::use_assertion`; no fallback between methods; clients built by constructors, the method enum private, no `#[non_exhaustive]`. Shared secrets not planned unless a named client needs them. mTLS and certificate-bound tokens (RFC 8705) in increment 7 | ADR-0016; Request flows |
 | D22 | How a host validates janiform's tokens | `resource_server` switches to the in-process issuer when one is configured; metadata names it | Host-facing surface |
 | D23 | `resource` at client credentials | Required, as at the code grant | ADR-0013 |
 | D24 | Store read per bearer request | **Decided:** none; the revocation list is read by each instance's poll or notice, not per request (D12). (Issuance reads the key store once per token, at `/token`, not per bearer request) | Request flows |
@@ -1354,9 +1421,11 @@ clients.
 ## What this page does not cover
 
 - SAML upstream login (later; ADR-0017 leaves room for it).
-- Sender-constrained tokens (DPoP, mTLS), pushed authorization requests,
-  token exchange, introspection.
-- `private_key_jwt` client authentication.
+- DPoP, pushed authorization requests, token exchange, introspection.
+  (mTLS and certificate-bound tokens are increment 7, D21.)
+- Shared client secrets (`client_secret_basic`, `client_secret_post`):
+  not planned, unless a named client needs them (D21).
+- A `jwks_uri` for a client's keys; increment 2 registers them inline.
 - A management API for clients, grants and keys (design.md, "Open
   questions"), beyond `revoke_subject` and `rotate_signing_key`.
 - RFC 8414 discovery in `resource_server`, for remote janiform resource

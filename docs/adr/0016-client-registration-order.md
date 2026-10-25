@@ -18,8 +18,9 @@ specification (revision 2026-07-28) names three ways:
 Each brings risk of its own. CIMD makes janiform fetch URLs a stranger
 chose (server-side request forgery, amplification) and show a name the
 stranger wrote. DCR is an unauthenticated write to the host's storage.
-Service accounts (client credentials) need a secret, so they are
-pre-registered whatever else is supported.
+Service accounts (client credentials) need a credential, a key pair whose
+public half janiform holds, so they are pre-registered whatever else is
+supported.
 
 ## Decision
 - **Order** (**Decided (D15)**):
@@ -33,12 +34,25 @@ pre-registered whatever else is supported.
   them when it wires janiform in, as it passes `ProviderConfig`. A change
   needs a restart. A store trait for clients arrives with DCR, which
   needs one.
-- **Client authentication.** A confidential client authenticates with
-  `client_secret_basic` or `client_secret_post`, not both in one request.
-  The host supplies the SHA-256 digest of a secret of at least 256 random
-  bits; janiform compares digests in constant time and never holds or
-  logs the secret (**Decision for review (D21)**). `private_key_jwt` is
-  deferred.
+- **Client authentication** (**Decided (D21)**, maintainer, janiform
+  thread). In increment 2 the only method for a confidential client is
+  `private_key_jwt` (RFC 7523 section 3): at `/token` it presents a JWT
+  signed with its private key. Its public keys are registered with it, an
+  inline JWKS in the client value (`Client::private_key_jwt(id, keys)`);
+  a `jwks_uri` is not in increment 2. Janiform checks the signature
+  against that client's keys, `iss` = `sub` = `client_id`, `aud` exactly
+  its issuer identifier as the sole audience
+  (draft-ietf-oauth-rfc7523bis-11), `exp` present and short, and `jti`
+  present. Each `jti` is kept until its `exp` and a second use refused,
+  by a compare-and-set `GrantStore` operation in the store contract
+  tests, so it holds across instances; RFC 7523 leaves this optional.
+  A client uses only its registered method, with no fallback. Clients are
+  built by constructors and the method enum is private, so a further
+  method is an addition. Shared secrets (`client_secret_basic`,
+  `client_secret_post`) are not planned. mTLS client authentication with
+  certificate-bound tokens (RFC 8705) is increment 7: the host's TLS
+  acceptor passes the verified peer certificate into the request, never a
+  header.
 - **Redirect URIs match exactly**, as strings, except that the port of a
   loopback IP literal (`127.0.0.1`, `[::1]`) may differ, as RFC 8252
   section 7.3 requires for native clients (**Decided (D16)**). `localhost` by name matches exactly.
@@ -61,10 +75,15 @@ pre-registered whatever else is supported.
   registration endpoint is a write path anyone can call.
 - **Clients in a store from the start.** No increment before DCR writes
   clients at runtime.
-- **Plain secrets in configuration.** Secrets would sit in the host's
-  config in a form janiform must compare directly; a digest of a
-  high-entropy secret is as strong and keeps the secret out of janiform's
-  memory.
+- **Shared client secrets** (`client_secret_basic`,
+  `client_secret_post`), as plain values or as digests in the host's
+  configuration. Not planned (D21). RFC 9700 section 2.5: "It is
+  RECOMMENDED to use asymmetric cryptography for client authentication,
+  such as mutual TLS for OAuth 2.0 [RFC8705] or signed JWTs ("Private Key
+  JWT")" (Lain opened it). Secrets are not prohibited; with asymmetric
+  keys janiform holds nothing that can authenticate as the client.
+  Reconsidered only if a named client needs them; adding them is
+  contained work, a new constructor and its tests.
 - **Exact match for loopback ports too.** Native MCP clients listen on a
   port chosen at run time and could not register it.
 
