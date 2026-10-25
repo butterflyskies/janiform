@@ -759,9 +759,12 @@ ADR-0014 records this.
   `retired_at` + access token lifetime). The ring has a generation number.
 - **The published key set** (`GET {issuer}/jwks`) holds the public half
   of every Next, Current and Retired key: `kty` `OKP`, `crv` `Ed25519`,
-  `x`, `use` `sig`, `alg` `EdDSA`, `kid`. Never `d`. During a rotation it
-  holds up to three keys: the Retired one tokens may still carry, the
-  Current one, and the Next one.
+  `x`, `use` `sig`, `alg` `EdDSA`, `kid`. Never `d`. In normal rotation
+  (periods longer than the Retired window) it holds up to three keys: the
+  Retired one tokens may still carry, the Current one, and the Next one.
+  A manual rotation inside the Retired window of an earlier one keeps
+  each Retired key published until its own window ends, so the set may
+  then hold several Retired keys (Ari).
 - **Key material**: the ring stores each private key as its 32-byte
   Ed25519 seed. Generating one moves the PKCS#8 wrapper `ed25519_pem` from
   `tests/common/fake_idp.rs` into `src`: a seed from the OS random number
@@ -976,7 +979,11 @@ with counts and the generation, not audited (ADR-0014).
 ## Security invariants
 
 Each is stated so that a test can fail it, in the manner of ADR-0003.
-"Refused" means no token, no code and no stored state.
+"Refused" means no token or code is issued and no state changes but
+those the flow makes on every outcome: a code taken is spent, a grant
+reserved by it stays `Pending`, and a refresh that the audit rejects
+leaves the existing grant as it was, unless the reuse or revocation
+rule ends it (Ari).
 
 **Tokens**
 
