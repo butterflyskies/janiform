@@ -127,6 +127,13 @@ pub enum ConfigError {
     /// Next key would be made as soon as its Current key.
     #[error("the key publish lead must be shorter than the key rotation period")]
     PublishLeadNotBelowRotation,
+    /// [`ProviderConfig::jwks_refetch_interval`], which also spaces the
+    /// reloads of janiform's own validator's copy of the key ring, is not
+    /// shorter than half the key ring deadline: the copy is reloaded from
+    /// half its deadline, so a reload could then be held back until the
+    /// copy was past its deadline, and every own token refused (D28).
+    #[error("jwks_refetch_interval must be shorter than half the key ring deadline")]
+    RefetchIntervalNotBelowHalfDeadline,
     /// The authorization server's issuer is not an `https` URL with a host
     /// and no user information, query or fragment (RFC 8414, section 2).
     #[error("invalid authorization server issuer: {reason}")]
@@ -229,7 +236,9 @@ impl AuthorizationServerConfig {
     /// key ring ([`DEFAULT_KEY_RING_DEADLINE`] by default): measured on the
     /// clock's monotonic reading from the last successful load, it refuses
     /// every bearer token once the copy is that old, until a reload
-    /// succeeds, and it reloads from half that age (D28). Not zero.
+    /// succeeds, and it reloads from half that age (D28). Not zero, and
+    /// more than twice [`ProviderConfig::jwks_refetch_interval`], which
+    /// spaces those reloads.
     pub fn with_key_ring_deadline(mut self, deadline: Duration) -> Self {
         self.key_ring_deadline = deadline;
         self

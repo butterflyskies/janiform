@@ -123,7 +123,10 @@ impl Janiform {
     /// [`ConfigError::FractionalAccessTokenTtl`] for an access token
     /// lifetime that is not whole seconds;
     /// [`ConfigError::PublishLeadNotBelowRotation`] when the publish lead is
-    /// not shorter than the rotation period; [`ConfigError::InvalidIssuer`]
+    /// not shorter than the rotation period;
+    /// [`ConfigError::RefetchIntervalNotBelowHalfDeadline`] when
+    /// [`ProviderConfig::jwks_refetch_interval`] is not shorter than half
+    /// the key ring deadline; [`ConfigError::InvalidIssuer`]
     /// for an issuer that is not an `https` URL with a host and no user
     /// information, query or fragment; [`ConfigError::IssuerOrigin`] when its
     /// origin is not [`ProviderConfig::redirect_url`]'s;

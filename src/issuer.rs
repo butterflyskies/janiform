@@ -84,6 +84,11 @@ impl AuthorizationServer {
         if config.key_publish_lead() >= config.key_rotation_period() {
             return Err(ConfigError::PublishLeadNotBelowRotation);
         }
+        // The copy is due a reload from half its deadline; a reload held
+        // back by the interval past the other half would leave it stale.
+        if provider.jwks_refetch_interval >= config.key_ring_deadline() / 2 {
+            return Err(ConfigError::RefetchIntervalNotBelowHalfDeadline);
+        }
         check_issuer(config.issuer(), &provider.redirect_url)?;
         if config.issuer() == provider.issuer_url {
             return Err(ConfigError::IssuerIsUpstream);
@@ -479,6 +484,35 @@ mod tests {
             config()
                 .with_key_rotation_period(p)
                 .with_key_publish_lead(p - Duration::from_secs(1))
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_refetch_interval_not_below_half_the_key_ring_deadline_is_refused() {
+        let with = |interval: Duration, deadline: Duration| {
+            AuthorizationServer::new(
+                config().with_key_ring_deadline(deadline),
+                Scopes::new([], DefaultScopes::None).unwrap(),
+                Arc::new(MemorySigningKeyStore::default()),
+                &provider().with_jwks_refetch_interval(interval),
+            )
+        };
+        let d = Duration::from_secs(300);
+        for interval in [d / 2, d / 2 + Duration::from_nanos(1), d, d * 2] {
+            assert_eq!(
+                with(interval, d).err(),
+                Some(ConfigError::RefetchIntervalNotBelowHalfDeadline),
+                "{interval:?}"
+            );
+        }
+        for interval in [d / 2 - Duration::from_nanos(1), Duration::ZERO] {
+            assert!(with(interval, d).is_ok(), "{interval:?}");
+        }
+        // The defaults, 60 s against 300 s, are accepted.
+        assert!(with(
+            crate::config::DEFAULT_JWKS_REFETCH_INTERVAL,
+            crate::config::DEFAULT_KEY_RING_DEADLINE
         )
         .is_ok());
     }
