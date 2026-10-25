@@ -353,7 +353,9 @@ here weakens what a refusal, a forged logout or a full table may change.
     challenge it did not set, as it removes a `Principal`; cookie mode
     answers a bare 401. The metadata (`resource` verbatim, the configured
     issuer, `bearer_methods_supported: ["header"]`, the scope if any) is
-    served at both the path-suffixed and the root well-known path. A
+    served only at the metadata URL's path: the well-known path followed
+    by the resource's path, or the well-known path alone (the root) only
+    for a resource named by a bare origin (RFC 9728, section 3.1). A
     required scope is one scope token and never `offline_access`
     (`src/resource.rs`, `src/bearer.rs`, `src/layer.rs`;
     `tests/bearer_challenge.rs`, `tests/bearer_challenge_model.rs`,

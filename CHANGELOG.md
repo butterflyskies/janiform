@@ -9,11 +9,13 @@ release has to change.
 ### Added
 - `Janiform::resource_server(&ProtectedResource)` builds a resource
   server: its bearer-mode `PrincipalLayer` (`layer()`), a router serving
-  its protected resource metadata (RFC 9728) with `GET` at both
-  `/.well-known/oauth-protected-resource/<resource path>` and
-  `/.well-known/oauth-protected-resource` (`metadata()`, merged at the
-  root, outside `require_principal()`), and that metadata's URL
-  (`metadata_url()`). The document names the resource verbatim and
+  its protected resource metadata (RFC 9728) with `GET` at
+  `/.well-known/oauth-protected-resource/<resource path>`, or at
+  `/.well-known/oauth-protected-resource` alone only for a resource named
+  by a bare origin (`metadata()`, merged at the root, outside
+  `require_principal()`), and that metadata's URL (`metadata_url()`). The
+  metadata routers of several path resources on one origin merge into one
+  router. The document names the resource verbatim and
   `ProviderConfig::issuer_url` as its authorization server.
   `ProtectedResource::new(uri).with_scope(scope)` requires one scope of
   every token, listed in `scopes_supported`; a scope that is not one scope

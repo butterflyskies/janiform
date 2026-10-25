@@ -18,10 +18,10 @@ document naming the resource and its authorization servers. Revision
 2025-06-18 finds the document through the `resource_metadata` parameter
 of a `WWW-Authenticate: Bearer` challenge on the 401, so the header is
 required there. Revision 2026-07-28 accepts the header, or probes the
-well-known locations directly: the path-suffixed one RFC 9728 defines
+well-known locations directly: the one RFC 9728 defines
 (`/.well-known/oauth-protected-resource` inserted between the host and
-the resource's path) and the root one (`/.well-known/oauth-protected-resource`
-alone). It also asks the server to name the required scope in the
+the resource's path) and, as a fallback, the root one
+(`/.well-known/oauth-protected-resource` alone). It also asks the server to name the required scope in the
 challenge, to answer a valid token that lacks a scope with 403 and
 `error="insufficient_scope"`, to account for scope hierarchies, and never
 to list `offline_access`, which asks for a refresh token rather than for
@@ -49,15 +49,25 @@ function (ADR-0009), which must stay true when the answer grows a header.
   counting as none (RFC 9728, section 3.1). It is built from the parsed
   URL, so it is percent-encoded and can hold no `"` or `\`. The resource
   URI itself is still used verbatim, against `aud` and in the document.
-- **The metadata document** is served with `GET` at both well-known
-  locations, as `application/json`, with 200:
-  `resource` (the configured URI, verbatim), `authorization_servers` (the
-  configured `issuer_url`, verbatim, alone), `bearer_methods_supported`
-  (`["header"]`, the one method janiform reads) and, when a scope is
-  required, `scopes_supported` (that scope alone). For a resource with no
-  path the two locations are one. The host merges the router at its root,
-  outside `require_principal()`, since a client fetches it before it has
-  a token.
+- **The metadata document** is served with `GET`, as
+  `application/json`, with 200: `resource` (the configured URI,
+  verbatim), `authorization_servers` (the configured `issuer_url`,
+  verbatim, alone), `bearer_methods_supported` (`["header"]`, the one
+  method janiform reads) and, when a scope is required, `scopes_supported`
+  (that scope alone). The host merges the router at its root, outside
+  `require_principal()`, since a client fetches it before it has a token.
+- **It is served at the metadata URL's path, and nowhere else.** RFC
+  9728, section 3.1, forms the well-known URI by inserting the well-known
+  segment between the host and the path of the resource identifier. For
+  a resource with a path, such as `https://mcp.example.com/mcp`, that is
+  `/.well-known/oauth-protected-resource/mcp`, and the root location is
+  not its metadata: janiform does not serve it there. The root location
+  `/.well-known/oauth-protected-resource` is the metadata of a resource
+  identified by a bare origin, such as `https://mcp.example.com`, and only
+  such a resource is served there. An MCP client that falls back to the
+  root for a path resource finds nothing there, but it has the
+  `resource_metadata` URL from the 401's challenge, which names the
+  path-suffixed location.
 - **The challenge travels on the request.** In bearer mode the layer, when
   it attaches no principal, attaches instead the challenge the refusal is
   to answer with, in a type private to janiform. As with the `Principal`,
@@ -126,9 +136,12 @@ function (ADR-0009), which must stay true when the answer grows a header.
 - **A required scope that refuses with 401.** 401 tells the client its
   token is no good; 403 with `insufficient_scope` tells it to ask for more
   scope, which is the step-up flow the specification describes.
-- **Serve only the path-suffixed location**, which is RFC 9728's. Clients
-  of revision 2026-07-28 may probe the root one too. Serving both is
-  cheap; the cost is that the root location is one per host (below).
+- **Serve a path resource at the root location as well**, for clients
+  that probe the root first. The root then claims to describe a resource
+  it does not name, which RFC 9728's construction does not allow, and two
+  path resources on one origin would both claim it, so their metadata
+  routers could not be merged into one router. The 401's challenge
+  already gives every client the right URL.
 - **Normalize the resource URI**, for example by removing a trailing
   slash. `aud` is compared verbatim (ADR-0010), and RFC 9728 requires the
   document's `resource` to be identical to the URI the client used. The
@@ -136,10 +149,11 @@ function (ADR-0009), which must stay true when the answer grows a header.
 
 ## Consequences
 - An MCP client with nothing but the server's URL can find the metadata,
-  from the 401's challenge or from either well-known location, and from
-  it the authorization server and the scope to ask for. The discovery
-  test in `tests/resource_metadata.rs` follows both routes with no
-  `Authorization` header.
+  from the 401's challenge or from the well-known URL it forms from the
+  resource, and from it the authorization server and the scope to ask
+  for. The discovery test in `tests/resource_metadata.rs` follows both
+  routes with no `Authorization` header, and checks that the root is not
+  a path resource's metadata.
 - **Break:** the `Principal` extractor's rejection is
   `PrincipalRejection`, not `StatusCode`. A host that names
   `Result<Principal, StatusCode>` reads `PrincipalRejection::status()`
@@ -151,12 +165,20 @@ function (ADR-0009), which must stay true when the answer grows a header.
 - `bearer_layer` refusals name a metadata URL the host does not serve
   unless it builds the resource server instead. A host that wants
   discovery uses `resource_server`.
-- **One resource server's metadata per host router.** The root location
-  is fixed, so merging the metadata of two resource servers into one
-  router panics in axum, as any overlapping route does. A host that
-  serves several resources from one origin serves their metadata itself,
-  for example from `metadata_url()`, or mounts each resource server on its
-  own host.
+- **Several resources on one origin.** Resources with different paths on
+  one origin, each with its own audience, have different metadata paths,
+  so their metadata routers merge into one host router, beside at most
+  one bare-origin resource. Two bare-origin resources on one origin are
+  one origin named twice: their routes overlap, and merging both panics in
+  axum, as any overlapping route does. One origin is one bare-origin
+  resource.
+- **One audience is not one permission set.** A host that wants one
+  audience across several paths names one resource by its bare origin,
+  and every token for that audience passes the audience check on every
+  path under it. Paths can still need different scopes or different
+  application policy: passing the audience check alone must not open a
+  privileged path, which the host guards with `check()` or a separate
+  resource server.
 - The metadata is not served with CORS headers. A client running in a
   browser on another origin cannot read it unless the host adds them.
 - A token that lacks the required scope yields no principal on any route

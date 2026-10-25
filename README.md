@@ -133,9 +133,10 @@ To let MCP clients discover where to sign in, a resource server builds
 `jf.resource_server(&ProtectedResource::new(uri))` instead of
 `bearer_layer`, optionally `.with_scope(scope)`, mounts its `layer()` the
 same way and merges its `metadata()` at the root of the router, outside
-the guard. The metadata is served at both well-known paths, and the guard
-and the extractor answer with a `WWW-Authenticate` challenge that names
-it. See ADR-0011.
+the guard. The metadata is served at the well-known path followed by the
+resource's path (at the well-known path alone only for a resource named
+by a bare origin), and the guard and the extractor answer with a
+`WWW-Authenticate` challenge that names it. See ADR-0011.
 
 `Decision::Allow` says the operation is permitted, not that it was
 performed: whether it happened is the host's to record.
