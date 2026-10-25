@@ -9,6 +9,9 @@
 //! ADR-0008's rules: one reload at a time, at most one attempt per interval
 //! on the host clock, the reload replacing the copy. The periodic reload and
 //! the unknown-`kid` reload share that one interval.
+//!
+//! The copy only moves forward in the ring's generation: a ring older than
+//! the one it holds is never taken (see [`OwnKeys::take`]).
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -23,6 +26,8 @@ use crate::keys::{KeyRing, SigningKeyStore};
 /// One loaded copy of the published keys.
 struct Snapshot {
     set: Arc<CoreJsonWebKeySet>,
+    /// The ring's generation: the copy only moves forward in it.
+    generation: u64,
     /// The monotonic reading when it was loaded.
     loaded_at: Duration,
 }
@@ -57,17 +62,41 @@ impl OwnKeys {
         }
     }
 
-    /// Takes `ring` as the copy, loaded now: the ring this handle has just
-    /// written.
-    pub(crate) fn take(&self, ring: &KeyRing, clock: &Arc<dyn Clock>) {
-        self.snapshot.store(Some(Arc::new(Snapshot {
+    /// Takes `ring` as the copy, loaded now: a ring this handle has just
+    /// written or read from the store.
+    ///
+    /// The copy only moves forward in generation. A ring of an older
+    /// generation than the copy's is ignored, and the copy and its age stay
+    /// as they were: a handle's late `take` of a ring it read or wrote
+    /// before a reload brought in a newer one must not put back a key the
+    /// newer ring dropped (a compromise rotation), nor reset the age. A
+    /// ring of the same generation refreshes the age: the store writes one
+    /// ring per generation by compare-and-set, so it is the ring the copy
+    /// holds, just seen again in the store. Returns whether the copy took
+    /// it.
+    pub(crate) fn take(&self, ring: &KeyRing, clock: &Arc<dyn Clock>) -> bool {
+        let fresh = Arc::new(Snapshot {
             set: Arc::new(published(ring)),
+            generation: ring.generation(),
             loaded_at: clock.monotonic(),
-        })));
+        });
+        let mut taken = false;
+        self.snapshot.rcu(|held| match held {
+            Some(held) if held.generation > fresh.generation => {
+                taken = false;
+                Some(held.clone())
+            }
+            _ => {
+                taken = true;
+                Some(fresh.clone())
+            }
+        });
+        taken
     }
 
     /// Loads the ring now, whatever its age and the interval. Returns
-    /// whether it succeeded; on failure the copy is unchanged.
+    /// whether the load succeeded; on failure the copy is unchanged, and a
+    /// ring older than the copy is ignored ([`OwnKeys::take`]).
     pub(crate) async fn load_now(&self, clock: &Arc<dyn Clock>) -> bool {
         match self.store.load().await {
             Ok(ring) => {
@@ -157,4 +186,61 @@ impl OwnKeys {
 /// The ring's published keys, as the validator reads them.
 fn published(ring: &KeyRing) -> CoreJsonWebKeySet {
     CoreJsonWebKeySet::new(ring.keys().iter().map(|k| k.verification_key()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    use super::OwnKeys;
+    use crate::clock::{Clock, ManualClock};
+    use crate::jwks::holds;
+    use crate::keys::{KeyRing, KeyState, MemorySigningKeyStore, SigningKey};
+
+    fn t0() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)
+    }
+
+    /// A reload brings in generation N+1, in which a compromise rotation
+    /// dropped the key of generation N; a late `take` of generation N then
+    /// changes nothing: the dropped key is not put back and the age is not
+    /// reset. The same generation again refreshes the age.
+    #[tokio::test]
+    async fn a_late_take_of_an_older_ring_never_replaces_a_newer_copy() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let old_key = SigningKey::new([1; 32], t0(), KeyState::Current { since: t0() });
+        let new_key = SigningKey::new([2; 32], t0(), KeyState::Current { since: t0() });
+        let n = KeyRing::checked(4, vec![old_key.clone()]).unwrap();
+        let n1 = KeyRing::checked(5, vec![new_key.clone()]).unwrap();
+        let store = Arc::new(MemorySigningKeyStore::default());
+        store.set(n1.clone());
+        let own = OwnKeys::new(
+            store.clone(),
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+        );
+
+        assert!(own.load_now(&dyn_clock).await);
+        clock.advance(Duration::from_secs(100));
+        assert!(!own.take(&n, &dyn_clock), "an older generation is taken");
+        let copy = own.current().unwrap();
+        assert!(holds(&copy, new_key.kid()));
+        assert!(!holds(&copy, old_key.kid()), "the dropped key came back");
+        assert_eq!(own.age(&dyn_clock), Some(Duration::from_secs(100)));
+
+        // A store read that returns the older ring is ignored the same way.
+        store.set(n.clone());
+        assert!(own.load_now(&dyn_clock).await);
+        assert!(!holds(&own.current().unwrap(), old_key.kid()));
+        assert_eq!(own.age(&dyn_clock), Some(Duration::from_secs(100)));
+
+        // The same generation refreshes the age; a newer one is taken.
+        assert!(own.take(&n1, &dyn_clock));
+        assert_eq!(own.age(&dyn_clock), Some(Duration::ZERO));
+        let n2 = KeyRing::checked(6, vec![old_key.clone()]).unwrap();
+        assert!(own.take(&n2, &dyn_clock));
+        assert!(holds(&own.current().unwrap(), old_key.kid()));
+    }
 }
