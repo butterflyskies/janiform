@@ -1095,8 +1095,13 @@ that bear on it. A row with no test yet is marked open.
   of a resource server's lengthens tokens' life there by the difference;
   one behind shortens it. A host clock that steps back extends codes,
   pending authorizations and refresh tokens by the step, as it extends
-  sessions (ADR-0004), and rotation sees keys as younger. The host keeps
-  its clock right; tests pin every boundary with `ManualClock`.
+  sessions (ADR-0004), and rotation sees keys as younger. With several
+  instances, D28's bound (`exp − now` ≤ access lifetime + 60 s) turns
+  skew into refusals: an issuer whose clock runs Δ ahead of a validator
+  mints tokens with `exp − now` = lifetime + Δ there, refused once Δ
+  exceeds 60 s. So clocks within 60 s of each other (NTP on every
+  instance) are a deployment requirement (Gwydion, janiform#33). The host
+  keeps its clock right; tests pin every boundary with `ManualClock`.
 - **Upstream deprovisioning.** Janiform keeps no upstream refresh token,
   so a grant outlives the person's upstream account. Bounded by the
   grant's absolute lifetime, and by `revoke_subject` for a host that
