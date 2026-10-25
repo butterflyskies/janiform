@@ -34,12 +34,12 @@ them).
   8707, section 2), equal, as a string, to one of the resources the host
   configured. None, several, or an unknown one is refused with
   `invalid_target`, including at the client-credentials grant
-  (**Decision for review (D23)**). There is no default audience.
+  (**Decided (D23)**). There is no default audience.
 - **The resource is compared verbatim**, as ADR-0010 compares it with
   `aud`. When the host configures it, it is checked as a resource server
   checks it: with `check_resource` (ADR-0011, janiform#29, merged as
   `70a7c38`), applied whole: `https`, or `http` only for a loopback
-  host, and no trailing slash, as well as yielding a metadata URL.
+  host, a trailing slash kept as written (D29), as well as yielding a metadata URL.
 - **The round trip is the contract.** Every token janiform issues is
   accepted by janiform's own bearer validator (ADR-0010) for its resource,
   and refused for any other. That validator is the same code in
