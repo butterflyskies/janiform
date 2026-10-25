@@ -1242,7 +1242,8 @@ reasoning.
 | D9 | Request with no scope | **Decided:** the host's default, a required choice: `DefaultScopes::Some(names)`, or `DefaultScopes::None` for an empty scope | ADR-0015 |
 | D10 | Unknown requested scope | **Decided:** refuse with `invalid_scope`; an unknown name is a configuration or protocol mismatch, so the client's intent cannot be known | ADR-0015 |
 | D11 | Refresh rotation and reuse | **Decided:** rotate for every client; strict, no grace window | Request flows |
-| D12 | Revoking an access token | **Decided:** a revocation list of `(iss, jti)`, grant and subject-generation entries, held in memory behind `ArcSwap`, fed by store notice or poll; stale or overflowing falls back to `exp` or fails closed, by host choice | Request flows |
+| D12 | Revoking an access token | **Decided:** a revocation list of `(iss, jti)`, grant and subject-generation entries, held in memory behind `ArcSwap`, fed by store notice or poll; stale falls back to `exp` or fails closed, by host choice; size bounded by D12a | Request flows |
+| D12a | Limiting revocation-list writes | One token bucket for every writer (default 10/s, burst 100); `/revoke` of an access token answers 503 over it; a grant or subject revocation still happens and only its entry is skipped; the list's size follows as `L × T + B` | Request flows |
 | D13 | Remembered consent | None in increment 3; later only for pre-registered clients | Request flows |
 | D14 | Consent theming | Plain default page; optional host `ConsentRenderer`; no template engine | Request flows |
 | D15 | Registration order | Pre-registered (increment 2), CIMD (5), DCR only if needed; clients as a value until DCR | ADR-0016 |
