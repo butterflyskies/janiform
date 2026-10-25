@@ -298,11 +298,13 @@ job, and the rustdoc says so. Janiform sets the headers above whoever
 renders. No template engine. Recommendation: as stated, the scope note's
 default.
 
-**Remembered consent** (**Decision for review (D13)**). Recommendation:
-none in increment 3; every authorization shows the page. Later, consent
-may be remembered per principal, client and resource, for pre-registered
-clients only, and skipped when the requested scopes are within the
-remembered ones.
+**Remembered consent** (**Decided (D13)**: in increment 3, for
+pre-registered clients only). Consent is remembered per principal,
+client and resource, with the scopes approved; the page is skipped only
+when the requested scopes are within the remembered ones, and the host
+can revoke a remembered consent. A CIMD client (increment 5) always sees
+the page: its metadata describes it, and does not mean the host vouches
+for it (Janus); remembering for CIMD clients would be its own decision.
 
 **`POST {issuer}/consent`** with `decision=allow|deny` and the form
 token. Checks, in order:
@@ -847,7 +849,7 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 | `revoke_grant(grant)` | after `Ok`, no rotation of that grant succeeds, and a `Pending` grant never activates: revocation is sticky |
 | `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12) |
 | `revoke_token(issuer, jti, until)` / `revocations_since(cursor)` | the revocation list: an entry is written with its expiry; the read returns entries after a cursor, for the poll (D12) |
-| `consent` / `put_consent` / `revoke_consent` | only with D13's remembered consent |
+| `consent` / `put_consent` / `revoke_consent` | remembered consent (D13): a read, and two single writes keyed by principal, client and resource; `put_consent` only for a pre-registered client |
 
 `SigningKeyStore` (new):
 
@@ -1215,7 +1217,8 @@ that no secret or token appears in any event.
 
 **3. Authorization code.** `/authorize`, the pending table, the upstream
 continuation (D17) and the shared `Oidc`, the consent page and renderer
-trait, the consent `POST`, codes in `GrantStore`, code redemption, RFC
+trait, the consent `POST`, remembered consent for pre-registered clients
+(D13), codes in `GrantStore`, code redemption, RFC
 9207 `iss`, the `Authorize` audit point; ADR-0005 amended. Tests prove
 invariants 11 to 19: a model test of authorization sequences (valid and
 invalid clients, redirects, challenges, resources, scopes; sessions live
@@ -1282,7 +1285,7 @@ reasoning.
 | D11 | Refresh rotation and reuse | **Decided:** rotate for every client; strict, no grace window | Request flows |
 | D12 | Revoking an access token | **Decided:** a revocation list of `(iss, jti)`, grant and subject-generation entries, held in memory behind `ArcSwap`, fed by store notice or poll; stale falls back to `exp` or fails closed, by host choice; size bounded by D12a | Request flows |
 | D12a | Bounding the revocation list | **Decided:** entries only for revocations with a live JWT (`live_until` on the grant and subject records, written atomically with issuance); grant and subject entries always written; issuance limited by a token bucket on `/token`, `/revoke` of an access token 503 over its share; entries ≤ 3 × JWTs issued in lifetime + 60 s | Request flows |
-| D13 | Remembered consent | None in increment 3; later only for pre-registered clients | Request flows |
+| D13 | Remembered consent | **Decided:** in increment 3, for pre-registered clients only; CIMD clients always see the page | Request flows |
 | D14 | Consent theming | Plain default page; optional host `ConsentRenderer`; no template engine | Request flows |
 | D15 | Registration order | Pre-registered (increment 2), CIMD (5), DCR only if needed; clients as a value until DCR | ADR-0016 |
 | D16 | Loopback redirect ports | Any port for a loopback IP literal (RFC 8252 section 7.3); `localhost` exact | ADR-0016 |
