@@ -47,8 +47,20 @@ function (ADR-0009), which must stay true when the answer grows a header.
   "resource" }`. The metadata URL is the URI's scheme and authority, then
   `/.well-known/oauth-protected-resource`, then its path, a path of `/`
   counting as none (RFC 9728, section 3.1). It is built from the parsed
-  URL, so it is percent-encoded and can hold no `"` or `\`. The resource
-  URI itself is still used verbatim, against `aud` and in the document.
+  URL, so its path is percent-encoded. The resource URI itself is still
+  used verbatim, against `aud` and in the document. Two more rules hold
+  the metadata URL to what the challenge and the router can carry:
+  - It must be visible ASCII with no `"` or `\`. Parsing keeps a `"` in a
+    host, where it would end the challenge's quoted string and add a
+    parameter of the configuration's choosing. Such a URI is refused
+    rather than escaped: no client could use a URL that needs escaping.
+    The challenge renderer escapes `"` and `\` as quoted pairs as well, so
+    a value the checks missed stays inside its parameter.
+  - No path segment may begin with `:` or `*`, or hold `{` or `}`. The
+    metadata path is registered as an axum route, axum reads those as
+    route syntax (it panics on the first two and captures on braces), and
+    it has no way to register such a segment literally. Parsing already
+    percent-encodes braces; they are checked anyway.
 - **The metadata document** is served with `GET`, as
   `application/json`, with 200: `resource` (the configured URI,
   verbatim), `authorization_servers` (the configured `issuer_url`,
@@ -158,10 +170,12 @@ function (ADR-0009), which must stay true when the answer grows a header.
   `PrincipalRejection`, not `StatusCode`. A host that names
   `Result<Principal, StatusCode>` reads `PrincipalRejection::status()`
   instead. Its response is unchanged in cookie mode.
-- **Break:** a resource URI with a query or user information, or one that
-  is not an `http` or `https` URL with a host (a URN, for example), is
-  refused at build, by `bearer_layer` too, since no metadata URL can be
-  derived from it.
+- **Break:** a resource URI with a query or user information, one that
+  is not an `http` or `https` URL with a host (a URN, for example), one
+  whose host holds `"` or `\`, and one with a path segment that begins
+  with `:` or `*` are refused at build, by `bearer_layer` too, since no
+  metadata URL that the challenge and the router can carry can be derived
+  from it.
 - `bearer_layer` refusals name a metadata URL the host does not serve
   unless it builds the resource server instead. A host that wants
   discovery uses `resource_server`.
@@ -186,7 +200,10 @@ function (ADR-0009), which must stay true when the answer grows a header.
   caller, as for a refused token.
 - `http` resource URIs are accepted, for local development; RFC 9728
   names `https`. The host decides what it exposes.
-- Tests. `tests/bearer_challenge.rs` pins each challenge as an exact
+- Tests. Unit properties in `src/resource.rs` parse every accepted
+  resource's challenge back to exactly the parameters meant, and build
+  and fetch every accepted resource's metadata route.
+  `tests/bearer_challenge.rs` pins each challenge as an exact
   string, beside an accepted token in the same test, through both the
   guard and the extractor. `tests/bearer_challenge_model.rs` compares
   random requests against a model that writes the expected status and

@@ -106,10 +106,12 @@ release has to change.
   extracts `Result<Principal, StatusCode>` takes
   `Result<Principal, PrincipalRejection>` and reads `status()`. See
   ADR-0011.
-- `bearer_layer(resource)` refuses a resource URI that is not an `http`
-  or `https` URL with a host, or that has a query or user information,
-  with `OidcError::InvalidUrl { field: "resource", .. }`, since its
-  metadata URL cannot be derived. See ADR-0011.
+- `bearer_layer(resource)` and `resource_server` refuse a resource URI
+  that is not an `http` or `https` URL with a host, that has a query or
+  user information, whose host holds `"` or `\`, or whose path has a
+  segment that begins with `:` or `*`, with `OidcError::InvalidUrl {
+  field: "resource", .. }`, since no metadata URL that a challenge and a
+  route can carry can be derived from it. See ADR-0011.
 - `Principal.session` is `Option<SessionId>`: `Some` for a principal from
   a session, `None` for one from a bearer access token, which has no
   session. A host that reads `principal.session`, or builds a `Principal`

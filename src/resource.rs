@@ -33,7 +33,8 @@ impl ProtectedResource {
     ///
     /// The URI is checked when the resource server is built: it must be an
     /// `http` or `https` URL with a host and no user information, query or
-    /// fragment. It is compared with a token's `aud` verbatim, and
+    /// fragment, no `"` or `\` in its host, and no path segment that begins
+    /// with `:` or `*` (ADR-0011). It is compared with a token's `aud` verbatim, and
     /// published verbatim as the metadata's `resource`, so write it the way
     /// clients name it, without a trailing slash.
     pub fn new(resource: impl Into<String>) -> Self {
