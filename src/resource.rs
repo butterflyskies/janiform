@@ -161,10 +161,28 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
         None => RESOURCE_METADATA_PATH.to_string(),
     };
     let metadata_url = format!("{}{}", &url[..Position::BeforePath], metadata_path);
+    // The metadata URL goes into the challenge as a quoted string. Parsing
+    // percent-encodes the path, but a host may still hold `"` (the URL
+    // standard does not forbid it in a domain), which would end the quoted
+    // string and let the configuration add parameters of its own. Such a
+    // URI is refused rather than escaped: no client could use a URL that
+    // needs escaping, and a refusal at build says so where it is made.
+    if !metadata_url.bytes().all(is_quotable) {
+        return Err(invalid(
+            "a resource URI's metadata URL is visible ASCII with no '\"' or '\\'",
+        ));
+    }
     Ok(Checked {
         metadata_url,
         metadata_path,
     })
+}
+
+/// Whether `b` may stand in a quoted string as it is, and in a URL: visible
+/// ASCII other than `"` and `\` (RFC 9110, section 5.6.4: `qdtext` without
+/// the space, tab and non-ASCII it also allows).
+fn is_quotable(b: u8) -> bool {
+    (0x21..=0x7E).contains(&b) && b != b'"' && b != b'\\'
 }
 
 /// Checks a required scope: a non-empty RFC 6749 scope token (RFC 6749,
@@ -259,18 +277,35 @@ impl Challenges {
 /// The `WWW-Authenticate` value: the `Bearer` scheme, then
 /// `resource_metadata`, `scope` when one is required, and `error` when
 /// there is one, each once, as quoted strings (RFC 6750, section 3; RFC
-/// 9728, section 5.1). No value can hold `"` or `\`: a serialized URL has
-/// neither, a scope is checked by [`check_scope`], and the error codes are
-/// janiform's own.
+/// 9728, section 5.1). No value should hold `"` or `\`: the metadata URL
+/// is checked by [`check_resource`], a scope by [`check_scope`], and the
+/// error codes are janiform's own. Each value is still escaped by
+/// [`quoted`], so that a value those checks missed stays inside its quoted
+/// string instead of adding a parameter.
 fn www_authenticate(metadata_url: &str, scope: Option<&str>, error: Option<&str>) -> String {
-    let mut value = format!("Bearer resource_metadata=\"{metadata_url}\"");
+    let mut value = format!("Bearer resource_metadata={}", quoted(metadata_url));
     if let Some(scope) = scope {
-        value.push_str(&format!(", scope=\"{scope}\""));
+        value.push_str(&format!(", scope={}", quoted(scope)));
     }
     if let Some(error) = error {
-        value.push_str(&format!(", error=\"{error}\""));
+        value.push_str(&format!(", error={}", quoted(error)));
     }
     value
+}
+
+/// `value` as a quoted string, with `"` and `\` escaped as quoted pairs
+/// (RFC 9110, section 5.6.4).
+fn quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
 }
 
 /// Why a bearer-mode request carries no principal, put on the request by
@@ -334,7 +369,151 @@ impl IntoResponse for PrincipalRejection {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_resource, check_scope, www_authenticate, Challenges};
+    use super::{check_resource, check_scope, quoted, www_authenticate, Challenges};
+
+    #[test]
+    fn a_quote_in_the_host_is_refused_and_cannot_add_a_parameter() {
+        // A `"` survives URL parsing in a host, where it would end the
+        // quoted metadata URL and add a parameter of the configuration's
+        // choosing to every challenge.
+        for bad in [
+            "https://x\",error=\"y/mcp",
+            "https://x\"/mcp",
+            "https://x\"",
+        ] {
+            assert!(check_resource(bad).is_err(), "{bad}");
+        }
+        // Near neighbours: the same host without the quote, and a quote
+        // in the path, which parsing percent-encodes.
+        assert_eq!(
+            check_resource("https://x/mcp").unwrap().metadata_url,
+            "https://x/.well-known/oauth-protected-resource/mcp"
+        );
+        assert_eq!(
+            check_resource("https://x/\",error=\"y")
+                .unwrap()
+                .metadata_url,
+            "https://x/.well-known/oauth-protected-resource/%22,error=%22y"
+        );
+    }
+
+    #[test]
+    fn a_quoted_string_escapes_quotes_and_backslashes() {
+        assert_eq!(quoted("abc"), "\"abc\"");
+        assert_eq!(quoted("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(quoted(""), "\"\"");
+        // Escaping alone keeps an unchecked value inside its parameter.
+        assert_eq!(
+            www_authenticate("https://x\",error=\"y", None, None),
+            "Bearer resource_metadata=\"https://x\\\",error=\\\"y\""
+        );
+    }
+
+    mod challenge_shape {
+        //! Property: for any resource URI that is accepted, the challenge
+        //! parses, by RFC 9110's auth-param grammar, to exactly the
+        //! parameters janiform meant, in order, with the values it meant:
+        //! no host or path can add, remove or reshape a parameter. Hosts
+        //! and paths are drawn from characters that matter to a quoted
+        //! string or a parameter list.
+        //!
+        //! Mutants checked by hand (ADR-0003): the quotable check removed
+        //! together with the escaping in `quoted` fails here, on a `"` in
+        //! the host. Either one removed alone does not fail here, since the
+        //! other still keeps the shape: the check alone is pinned by
+        //! `a_quote_in_the_host_is_refused_and_cannot_add_a_parameter`, the
+        //! escaping alone by `a_quoted_string_escapes_quotes_and_backslashes`.
+
+        use proptest::prelude::*;
+
+        use super::super::{check_resource, www_authenticate};
+
+        /// Parses `Bearer name="value", name="value", ...`, undoing quoted
+        /// pairs; `None` if the value is not of that shape.
+        fn params(header: &str) -> Option<Vec<(String, String)>> {
+            let mut rest = header.strip_prefix("Bearer ")?;
+            let mut out = Vec::new();
+            loop {
+                let eq = rest.find('=')?;
+                let name = &rest[..eq];
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return None;
+                }
+                let mut chars = rest[eq + 1..].char_indices();
+                if chars.next()?.1 != '"' {
+                    return None;
+                }
+                let mut value = String::new();
+                let end = loop {
+                    let (i, c) = chars.next()?;
+                    match c {
+                        '\\' => value.push(chars.next()?.1),
+                        '"' => break eq + 1 + i + 1,
+                        c => value.push(c),
+                    }
+                };
+                out.push((name.to_string(), value));
+                rest = &rest[end..];
+                if rest.is_empty() {
+                    return Some(out);
+                }
+                rest = rest.strip_prefix(", ")?;
+            }
+        }
+
+        const CHARS: &[char] = &[
+            'a', 'z', '0', '.', '-', '"', '\\', ',', '=', ' ', ':', '*', '{', '}', '%', '/', '@',
+            '\'', ';', 'é', '\t',
+        ];
+
+        fn part() -> impl Strategy<Value = String> {
+            prop::collection::vec(prop::sample::select(CHARS.to_vec()), 0..10)
+                .prop_map(|v| v.into_iter().collect())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4096))]
+
+            #[test]
+            fn the_challenge_has_exactly_the_parameters_meant(
+                host in part(),
+                path in part(),
+                scope in prop::option::of(Just("mcp:tools")),
+                error in prop::option::of(Just("invalid_token")),
+            ) {
+                let resource = format!("https://h{host}/{path}");
+                let Ok(checked) = check_resource(&resource) else {
+                    return Ok(());
+                };
+                let header = www_authenticate(&checked.metadata_url, scope, error);
+                let mut expected = vec![("resource_metadata".to_string(), checked.metadata_url.clone())];
+                expected.extend(scope.map(|s| ("scope".to_string(), s.to_string())));
+                expected.extend(error.map(|e| ("error".to_string(), e.to_string())));
+                prop_assert_eq!(params(&header), Some(expected), "{}", header);
+                prop_assert!(http::HeaderValue::from_str(&header).is_ok(), "{}", header);
+            }
+        }
+
+        #[test]
+        fn the_parser_reads_the_written_out_shape() {
+            assert_eq!(
+                params("Bearer a=\"1\", b_c=\"x\\\"y\""),
+                Some(vec![
+                    ("a".into(), "1".into()),
+                    ("b_c".into(), "x\"y".into())
+                ])
+            );
+            for bad in [
+                "Bearer a=1",
+                "Bearer a=\"1\",b=\"2\"",
+                "Bearer a=\"1",
+                "Basic a=\"1\"",
+            ] {
+                assert_eq!(params(bad), None, "{bad}");
+            }
+        }
+    }
 
     #[test]
     fn the_challenge_is_quoted_auth_params_in_a_fixed_order() {

@@ -305,6 +305,8 @@ async fn a_bad_resource_is_refused_at_build() {
         "https://mcp.test/mcp#frag",
         "https://mcp.test/mcp?tenant=a",
         "https://user@mcp.test/mcp",
+        // A `"` in the host would end the challenge's quoted string.
+        "https://x\",error=\"y/mcp",
         "urn:example:mcp",
         "/mcp",
     ] {
