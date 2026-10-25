@@ -75,7 +75,8 @@ it are still live.
 - **The host can rotate now.** A new method rotates at once, through the
   same `replace`. With `compromised`, the Current key is dropped rather
   than retired, so tokens it signed stop verifying at janiform's own
-  validator at its next reload. Because every signing starts from
+  validator at its next reload; the call reloads the calling handle's
+  validator itself (other instances: Consequences, D28). Because every signing starts from
   `load()`, every instance sharing the store, not only the one the host
   called, signs with the new key from its next issuance. A signer that
   cached the ring would keep signing with the old key, a compromised one
@@ -138,7 +139,20 @@ it are still live.
   interval after a rotation (ADR-0010, Consequences). The publish lead
   helps only a validator that happens to refetch during it.
 - A compromised key keeps verifying at remote validators until they next
-  refetch. The short access token lifetime bounds the harm.
+  refetch. The short access token lifetime bounds the harm only for tokens
+  the compromised key signed before the rotation: whoever holds the key can
+  sign new tokens with any `exp`.
+- **The same holds for janiform's own validator on another instance.** The
+  compromise call reloads the calling handle's validator at once. Every
+  other instance drops the compromised key only when its cache reloads,
+  and it reloads only on an unknown `kid`: in practice the first token
+  signed with the new key that reaches it, subject to ADR-0008's interval.
+  An instance that sees only tokens signed with the compromised key does
+  not reload and keeps accepting them. **Decision for review (D28):**
+  accept this window and say so, or give the in-process key source a
+  bounded cache lifetime on the host clock (a reload at most once per
+  interval whatever the `kid`), which closes it at the cost of a periodic
+  store read per instance.
 - Third-party validators must support EdDSA.
 - The `deny.toml` ignore reasons stay true, and their wording should say
   "RSA" and "ECDSA" private-key operations, which it already does.

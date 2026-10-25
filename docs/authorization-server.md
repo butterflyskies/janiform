@@ -875,6 +875,7 @@ Each has a recommendation; the ADR or section named holds the reasoning.
 | D25 | OpenID Connect discovery document | Not published; janiform is not an OpenID Provider; RFC 8414 metadata only | (this row) |
 | D26 | Public mint function | None | Host-facing surface |
 | D27 | New audit points and fields | `Authorize`, `Token`, `Revoke`; `client_id`, `grant_type`, `scope`, `resource` | Audit |
+| D28 | A compromised key at another instance's validator | Open: accept the window (it reloads on the first new-`kid` token it sees; one seeing only compromised-key tokens never does), or a bounded cache lifetime on the host clock. The compromise call reloads the caller's own validator either way | ADR-0014, Consequences |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires
