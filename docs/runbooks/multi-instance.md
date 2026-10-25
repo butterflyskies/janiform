@@ -4,7 +4,7 @@
 multi-instance deployment is claimed only once the Postgres store's
 contract tests pass in CI, increment 6 (D30). This runbook describes deploying janiform's
 authorization server ([the #25 design](../authorization-server.md)) as it
-stands in #30 at `5dd82f0`. Every type and setting name is provisional. Where this page
+stands in #30 at `44e328a`. Every type and setting name is provisional. Where this page
 and the design page or an ADR disagree, they are right and this page is
 stale. It is the first of four runbooks ([index](README.md)).
 
@@ -102,8 +102,10 @@ ends the grant).
   `T` = access token lifetime + 60 s (360 s by default). The design gives
   no default for `I` or `B`, so there is no default figure yet. A changed
   access token lifetime moves `T`, and with it the bound.
-- **Published key set:** at most three keys, Retired, Current and Next
-  (ADR-0014).
+- **Published key set:** up to three keys in normal rotation, Retired,
+  Current and Next. A manual rotation inside an earlier key's Retired
+  window keeps each Retired key until its own window ends, so there may
+  be more for a while (ADR-0014).
 - **Store reads:** one key store read per token issued; none per bearer
   request (D24). Each instance also reloads its ring every 5 minutes and
   polls the revocation list.
