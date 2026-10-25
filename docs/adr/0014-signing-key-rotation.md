@@ -150,12 +150,14 @@ it are still live.
   and it reloads only on an unknown `kid`: in practice the first token
   signed with the new key that reaches it, subject to ADR-0008's interval.
   An instance that sees only tokens signed with the compromised key does
-  not reload and keeps accepting them. **Decision for review (D28):**
-  accept this window and say so, or give the in-process key source a
-  bounded cache lifetime on the host clock (a reload at most once per
-  interval whatever the `kid`), which closes it at the cost of a periodic
-  store read per instance. The second is **Decided (D28)**; its shape is
-  on the design page (Signing keys and rotation).
+  not reload and keeps accepting them. **Decided (D28):**
+  the in-process key source gets a bounded cache age, measured on a
+  monotonic reading (not the host's wall clock, so stepping the clock
+  back cannot extend it): a reload once the ring is older than the age,
+  whatever the `kid`, and fail closed past the hard deadline. It costs a
+  periodic store read per instance. Accepting the window was the
+  alternative. The full shape is on the design page (Signing keys and
+  rotation).
 - Third-party validators must support EdDSA.
 - The `deny.toml` ignore reasons stay true, and their wording should say
   "RSA" and "ECDSA" private-key operations, which it already does.

@@ -90,8 +90,11 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
 - **Errors are not answers.** A store error fails the request: the token
   endpoint answers 500 (baseline, ADR-0006 may replace it), never a token
   and never `invalid_grant`. The layer's local key cache keeps its last
-  ring when a reload fails, so a key store outage does not refuse tokens
-  already verifiable. The signer has no such cache: it reads the ring
+  ring when a reload fails only until that ring's hard deadline (D28,
+  ADR-0014): within it, a key store outage does not refuse tokens
+  already verifiable; past it, the layer fails closed and refuses every
+  bearer token until a reload succeeds. A failed reload never resets
+  the ring's age. The signer has no such cache: it reads the ring
   before each signing (ADR-0014), so a key store outage stops issuance.
 - **Browser-leg state stays in process.** **Decided (D3):** a
   pending authorization request (from `/authorize` to the consent answer)
