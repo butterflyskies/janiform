@@ -5,8 +5,10 @@
 //! checks run in a fixed order: the JOSE header (an asymmetric algorithm,
 //! `typ` of `at+jwt`, no `crit` or `cty`), the signature against the
 //! issuer's key set (refetched on an unknown key id, ADR-0008), then `iss`,
-//! then `aud`, then `exp` and `nbf` on the host clock, then `sub`. A token
-//! that fails any of them yields no principal.
+//! then `aud`, then `exp` and `nbf` on the host clock, then `sub`, and,
+//! when the resource requires one, the scope (ADR-0011). A token that fails
+//! any of them yields no principal, and the request carries the challenge
+//! its refusal answers with instead.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -25,6 +27,7 @@ use crate::config::ProviderConfig;
 use crate::jwks::{holds, KeySet};
 use crate::oidc::{discover, issuer_url, provider_client, OidcError, ASYMMETRIC_ALGS};
 use crate::principal::{IssuerId, Principal, SubjectId};
+use crate::resource::{Challenge, Challenges, ProtectedResource};
 
 /// Why a token was refused. Logged at `debug` by its tag, never with the
 /// token or anything read from it.
@@ -53,6 +56,9 @@ pub(crate) enum Refusal {
     NotYetValid,
     /// `sub` is missing or empty.
     Subject,
+    /// The token is valid but its `scope` does not grant the one the
+    /// resource requires.
+    Scope,
 }
 
 impl Refusal {
@@ -69,6 +75,7 @@ impl Refusal {
             Refusal::Expired => "expired",
             Refusal::NotYetValid => "not_yet_valid",
             Refusal::Subject => "subject",
+            Refusal::Scope => "scope",
         }
     }
 }
@@ -109,6 +116,24 @@ struct Claims {
     aud: Option<Audience>,
     exp: Option<f64>,
     nbf: Option<f64>,
+    /// Read only when the resource requires a scope, and then only as a
+    /// string, so a token whose `scope` has another shape is not malformed:
+    /// it grants no scope.
+    scope: Option<serde_json::Value>,
+}
+
+/// What the claims checks pass on: the subject, and the `scope` claim.
+struct Valid {
+    subject: String,
+    scope: Option<serde_json::Value>,
+}
+
+/// Whether a `scope` claim grants `required`: it is a string, a list of
+/// scopes separated by spaces (RFC 9068, section 2.2.3; RFC 6749, section
+/// 3.3), and one of them is `required`, compared as a string. With one
+/// scope there is no hierarchy to follow (ADR-0011).
+fn grants(claim: Option<&serde_json::Value>, required: &str) -> bool {
+    matches!(claim, Some(serde_json::Value::String(s)) if s.split(' ').any(|t| t == required))
 }
 
 /// A compact JWS split into its parts. Nothing in it is verified.
@@ -129,16 +154,20 @@ pub(crate) struct Bearer {
     issuer: String,
     /// This resource's canonical URI, verbatim: `aud` must contain it.
     resource: String,
+    /// The scope a token must grant, if any.
+    scope: Option<String>,
+    /// What a refusal answers with.
+    challenges: Challenges,
 }
 
 impl Bearer {
     /// Discovers the issuer's key set and builds the validator for
-    /// `resource`.
+    /// `resource`, which the caller has checked.
     pub(crate) async fn discover(
         provider: &ProviderConfig,
-        resource: &str,
+        resource: &ProtectedResource,
+        challenges: Challenges,
     ) -> Result<Self, OidcError> {
-        check_resource(resource)?;
         let issuer = issuer_url(provider)?;
         let http = provider_client(provider)?;
         let metadata = discover(issuer, &http).await?;
@@ -150,27 +179,37 @@ impl Bearer {
             ),
             http,
             issuer: provider.issuer_url.clone(),
-            resource: resource.to_string(),
+            resource: resource.resource().to_string(),
+            scope: resource.scope().map(str::to_string),
+            challenges,
         })
     }
 
-    /// The principal for the request's bearer token, or `None` when it
-    /// carries none or the token is refused.
+    /// The principal for the request's bearer token, or, when it carries
+    /// none or the token is refused, the challenge to answer with: with no
+    /// error code when there was no token (RFC 6750, section 3.1),
+    /// `insufficient_scope` for a valid token without the required scope,
+    /// and `invalid_token` for any other refusal.
     pub(crate) async fn principal(
         &self,
         headers: &HeaderMap,
         clock: &Arc<dyn Clock>,
-    ) -> Option<Principal> {
-        let token = bearer_token(headers)?;
+    ) -> Result<Principal, Challenge> {
+        let Some(token) = bearer_token(headers) else {
+            return Err(self.challenges.missing());
+        };
         match self.verify(token, clock).await {
-            Ok(subject) => Some(Principal {
+            Ok(subject) => Ok(Principal {
                 subject: SubjectId::new(subject),
                 issuer: IssuerId::new(&self.issuer),
                 session: None,
             }),
             Err(refusal) => {
                 tracing::debug!(reason = refusal.tag(), "bearer token refused");
-                None
+                Err(match refusal {
+                    Refusal::Scope => self.challenges.insufficient(),
+                    _ => self.challenges.invalid(),
+                })
             }
         }
     }
@@ -200,12 +239,21 @@ impl Bearer {
         };
         key.verify_signature(&jws.alg, jws.signing_input.as_bytes(), &jws.signature)
             .map_err(|_| Refusal::Signature)?;
-        self.claims(&jws.payload, clock.now())
+        let valid = self.claims(&jws.payload, clock.now())?;
+        // Last, so that 403 means the token is valid in every other way.
+        // Not part of `claims`, so a token signed by a new key that lacks
+        // only the scope still triggers a refetch, and is answered 403.
+        if let Some(required) = &self.scope {
+            if !grants(valid.scope.as_ref(), required) {
+                return Err(Refusal::Scope);
+            }
+        }
+        Ok(valid.subject)
     }
 
     /// Checks the claims in order: issuer, audience, expiry, not-before,
-    /// subject. Returns the subject.
-    fn claims(&self, payload: &[u8], now: SystemTime) -> Result<String, Refusal> {
+    /// subject. Returns the subject and the `scope` claim.
+    fn claims(&self, payload: &[u8], now: SystemTime) -> Result<Valid, Refusal> {
         let (claims, _): (Claims, _) = object(payload).ok_or(Refusal::Malformed)?;
         if claims.iss.as_deref() != Some(self.issuer.as_str()) {
             return Err(Refusal::Issuer);
@@ -225,7 +273,10 @@ impl Bearer {
             }
         }
         match claims.sub {
-            Some(sub) if !sub.is_empty() => Ok(sub),
+            Some(sub) if !sub.is_empty() => Ok(Valid {
+                subject: sub,
+                scope: claims.scope,
+            }),
             _ => Err(Refusal::Subject),
         }
     }
@@ -236,20 +287,6 @@ impl Bearer {
 fn instant(secs: f64) -> Option<SystemTime> {
     let d = Duration::try_from_secs_f64(secs).ok()?;
     SystemTime::UNIX_EPOCH.checked_add(d)
-}
-
-/// The resource must be an absolute URI with no fragment (RFC 8707,
-/// section 2). It is compared with `aud` verbatim, so it is not normalized.
-fn check_resource(resource: &str) -> Result<(), OidcError> {
-    let invalid = |reason: &str| OidcError::InvalidUrl {
-        field: "resource",
-        reason: reason.to_string(),
-    };
-    let url = openidconnect::url::Url::parse(resource).map_err(|e| invalid(&e.to_string()))?;
-    if url.fragment().is_some() {
-        return Err(invalid("a resource URI has no fragment"));
-    }
-    Ok(())
 }
 
 /// The token of the request's one `Authorization: Bearer` header: the
@@ -416,7 +453,7 @@ fn fits(key: &CoreJsonWebKey, alg: &CoreJwsSigningAlgorithm) -> bool {
 mod tests {
     use http::{header, HeaderMap, HeaderValue};
 
-    use super::{bearer_token, check_resource, is_access_token_type, object, Claims, Header};
+    use super::{bearer_token, grants, is_access_token_type, object, Claims, Header};
 
     fn headers(values: &[&str]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -522,12 +559,26 @@ mod tests {
     }
 
     #[test]
-    fn a_resource_is_an_absolute_uri_with_no_fragment() {
-        assert!(check_resource("https://mcp.example.com/mcp").is_ok());
-        assert!(check_resource("https://mcp.example.com").is_ok());
-        assert!(check_resource("/mcp").is_err());
-        assert!(check_resource("https://mcp.example.com/mcp#x").is_err());
-        assert!(check_resource("https://mcp.example.com/mcp#").is_err());
+    fn a_scope_claim_grants_a_scope_it_lists_whole() {
+        use serde_json::json;
+        for ok in ["mcp", "a mcp", "mcp b", "a mcp b", "mcp mcp", " mcp"] {
+            assert!(grants(Some(&json!(ok)), "mcp"), "{ok}");
+        }
+        for bad in [
+            json!(""),
+            json!("mc"),
+            json!("mcpx"),
+            json!("xmcp"),
+            json!("MCP"),
+            json!("a\tmcp"),
+            json!("a,mcp"),
+            json!(["mcp"]),
+            json!(null),
+            json!(1),
+        ] {
+            assert!(!grants(Some(&bad), "mcp"), "{bad}");
+        }
+        assert!(!grants(None, "mcp"));
     }
 
     mod header_property {

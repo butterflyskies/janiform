@@ -591,7 +591,7 @@ async fn a_principal_attached_further_out_is_dropped() {
 }
 
 #[tokio::test]
-async fn a_resource_with_a_fragment_or_no_scheme_is_refused_at_build() {
+async fn a_resource_with_a_fragment_query_or_no_host_is_refused_at_build() {
     let idp = FakeIdp::start().await;
     let jf = Janiform::new(
         Config {
@@ -607,7 +607,13 @@ async fn a_resource_with_a_fragment_or_no_scheme_is_refused_at_build() {
     )
     .unwrap();
     assert!(jf.bearer_layer(RESOURCE).await.is_ok());
-    for bad in ["https://mcp.test/mcp#frag", "/mcp", "mcp.test"] {
+    for bad in [
+        "https://mcp.test/mcp#frag",
+        "/mcp",
+        "mcp.test",
+        "https://mcp.test/mcp?x=1",
+        "urn:example:mcp",
+    ] {
         let err = jf.bearer_layer(bad).await.err();
         assert!(
             matches!(
