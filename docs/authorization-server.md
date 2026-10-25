@@ -1138,7 +1138,7 @@ reasoning.
 | D7 | Resources per token | **Decided:** Exactly one; none or several refused with `invalid_target` | ADR-0013 |
 | D8 | `scope` claim expanded or not | **Decided:** Granted names, unexpanded | ADR-0015 |
 | D9 | Request with no scope | **Decided:** the host's declared default, else empty; a host may configure none explicitly | ADR-0015 |
-| D10 | Unknown requested scope | Refuse with `invalid_scope` | ADR-0015 |
+| D10 | Unknown requested scope | **Decided:** refuse with `invalid_scope`; an unknown name is a configuration or protocol mismatch, so the client's intent cannot be known | ADR-0015 |
 | D11 | Refresh rotation and reuse | Rotate for every client; strict, no grace window | Request flows |
 | D12 | Revoking an access token | No effect before `exp`; documented | Request flows |
 | D13 | Remembered consent | None in increment 3; later only for pre-registered clients | Request flows |

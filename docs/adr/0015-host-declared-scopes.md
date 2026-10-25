@@ -48,8 +48,9 @@ where a broader scope implies narrower ones".
   - the consent page lists each requested scope with its description, and
     under it the scopes it implies;
   - the token endpoint refuses a requested name that is not declared with
-    `invalid_scope` (**Decision for review (D10)**), and grants no scope
-    outside the declaration;
+    `invalid_scope` (**Decided (D10)**: an unknown name is a configuration
+    or protocol mismatch, and the client's intent cannot be known), and
+    grants no scope outside the declaration;
   - `scopes_supported` in the authorization server metadata is every
     declared name;
   - a `ProtectedResource` whose required scope is set on a janiform with a
