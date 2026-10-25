@@ -65,9 +65,10 @@ where a broader scope implies narrower ones".
   `scope` receives the host's declared default set. With no default
   declared, the token carries an empty scope and authenticates its holder
   only where no scope is required.
-  A host may configure the default to none explicitly
-  (`with_default([])`), which means the same as declaring no default; both
-  spellings are tested to agree (maintainer, #30 design thread).
+  The default is a required choice, `DefaultScopes::None` or
+  `DefaultScopes::Some(names)`, given to `Scopes::new`, so no host gets
+  "none" by omission (maintainer, #30 design thread: "Required enum").
+  `Some` with an empty list is refused, since `None` says that.
 - **Janiform declares nothing.** It reserves no name beyond refusing
   `offline_access`, and does not interpret `openid`: refresh tokens follow
   the client's registered grant types (design, D11), and janiform issues

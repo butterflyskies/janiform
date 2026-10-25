@@ -114,11 +114,14 @@ section 5.4); the authorization server arrives as a `with_*` builder.
 
 ```rust
 // New. Validated at construction (ADR-0015).
-let scopes = Scopes::new([
-    Scope::new("notes:read", "Read your notes").advertised(),
-    Scope::new("notes:write", "Create and change your notes").implies(["notes:read"]),
-])?
-.with_default(["notes:read"])?;
+// The default for a request with no `scope` is a required choice (D9).
+let scopes = Scopes::new(
+    [
+        Scope::new("notes:read", "Read your notes").advertised(),
+        Scope::new("notes:write", "Create and change your notes").implies(["notes:read"]),
+    ],
+    DefaultScopes::Some(vec!["notes:read".into()]),
+)?;
 
 // New. Pre-registered clients (ADR-0016). Secrets are given as SHA-256
 // digests of 256-bit random secrets.
@@ -646,10 +649,18 @@ impl Scope {
     pub fn implies<I: IntoIterator<Item = S>, S: Into<String>>(self, names: I) -> Self;
     pub fn advertised(self) -> Self;
 }
+/// What a request with no `scope` receives (D9). Required at construction,
+/// so no host gets "none" by omission.
+pub enum DefaultScopes {
+    /// The token carries an empty scope: it identifies its holder and passes
+    /// only where no scope is required.
+    None,
+    /// These declared names; an undeclared or empty list is a `ScopeError`.
+    Some(Vec<String>),
+}
 pub struct Scopes { /* validated; no public constructor besides new */ }
 impl Scopes {
-    pub fn new(entries: impl IntoIterator<Item = Scope>) -> Result<Self, ScopeError>;
-    pub fn with_default<I: IntoIterator<Item = S>, S: Into<String>>(self, names: I) -> Result<Self, ScopeError>;
+    pub fn new(entries: impl IntoIterator<Item = Scope>, default: DefaultScopes) -> Result<Self, ScopeError>;
     pub fn satisfies(&self, granted: &[&str], required: &[&str]) -> bool;
 }
 ```
@@ -1045,8 +1056,9 @@ the validator half extends it. Tests prove:
   and never signs with the stale key (Ari, Lain); an idle validator's
   first new-key token triggers the unknown-`kid` reload and is accepted,
   and a failed reload refuses (Janus);
-- `with_default([])` and no default declared give the same scope-less
-  token (D9);
+- `DefaultScopes::None` gives a scope-less token that passes only routes
+  requiring no scope, and `DefaultScopes::Some(vec![])` is refused at
+  construction (D9);
 - EdDSA verification with `verify_strict`: a small-order public key and
   a small-order `R`, each refused, and each accepted by plain `verify`, so
   the test shows the switch matters (RFC 8725 section 3.4).
