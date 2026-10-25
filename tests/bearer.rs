@@ -68,6 +68,7 @@ async fn a_client_credentials_token_yields_a_principal_for_the_client() {
             "exp": T0 + LIFETIME,
             "iat": T0,
             "client_id": SERVICE,
+            "jti": "jti-cc",
         });
     });
     rs.accepted(rs.bearer(&token).await, SERVICE);
