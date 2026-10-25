@@ -295,14 +295,14 @@ plain default page, with every string HTML-escaped. A host may supply a
 entries for this request, a view of the client, the resource and the form
 fields janiform requires, and returns HTML; escaping is then the host's
 job, and the rustdoc says so. Janiform sets the headers above whoever
-renders. No template engine, for now (maintainer: "for meow"); a built-in
+renders. No template engine, for now; a built-in
 engine would be its own decision.
 
 **Remembered consent** (**Decided (D13)**: in increment 3, for
 pre-registered clients only). Consent is remembered per principal,
 client and resource, with the scopes approved; the page is skipped only
 when the requested scopes are within the remembered ones, and the host
-can revoke a remembered consent. A CIMD client (increment 5) always sees
+can revoke a remembered consent. A CIMD client (increment 4) always sees
 the page: its metadata describes it, and does not mean the host vouches
 for it (Janus); remembering for CIMD clients would be its own decision.
 
@@ -368,7 +368,7 @@ remains. Only the request that took the code activates its grant, so a
 grant left `Pending` by a later refusal or an audit `Reject` yields
 nothing.
 
-### Refresh with rotation (increment 4)
+### Refresh with rotation (increment 5)
 
 `POST {issuer}/token` with `grant_type=refresh_token`. Every refresh
 rotates, for public and confidential clients alike (**Decided (D11)**;
@@ -402,7 +402,7 @@ lifetime (default 30 days, D6). The digests of used refresh tokens are
 kept until the grant's absolute end, so step 3 can find any of them for
 as long as the grant could live.
 
-### Revocation (increment 4)
+### Revocation (increment 5)
 
 `POST {issuer}/revoke` (RFC 7009) with `token` and optionally
 `token_type_hint`. The client authenticates as at the token endpoint.
@@ -542,7 +542,7 @@ back to `exp` (default), or, if the host chose fail-closed, every bearer
 request is refused until the list is fresh again. A fail-closed host
 should know what it chooses: recovery is a complete reload, not a new
 sign-in, so the refusals are 503, never an invalid token that sends
-clients into a login loop. **Acceptance work for increment 4:** the
+clients into a login loop. **Acceptance work for increment 5:** the
 backing store's own capacity under churn, using the host's existing
 limits where they suffice, and a test that tries to exceed `3 × (I × T + B)`
 through issuance (Janus and Ari, #30 design thread).
@@ -1128,8 +1128,8 @@ that bear on it. A row with no test yet is marked open.
   request is a hash, a grant store read for the grants that have one and,
   when it issues, a key store read. Forged unknown-`kid` tokens are
   bounded by ADR-0008's interval. CIMD fetches are bounded in time, size
-  and rate (increment 5).
-- **Server-side request forgery** through CIMD: increment 5 (ADR-0016).
+  and rate (increment 4).
+- **Server-side request forgery** through CIMD: increment 4 (ADR-0016).
 - **Subject collision** between a service account's `client_id` and an
   upstream subject: janiform's validator tells them apart by `jf_idp`
   (ADR-0017, invariant 24). Third-party resource servers are not a reader
@@ -1235,7 +1235,7 @@ succeeds. Also:
 - **the CORS boundary** (D20, invariants 27 and 29). A route table in
   which each route declares whether it reads cookies, and CORS can be
   attached only to a cookie-free route, enforced at compile time. A
-  cookie-blindness test: the token, revocation (once increment 4 adds
+  cookie-blindness test: the token, revocation (once increment 5 adds
   it), key set and metadata routes answer identically with and without a
   valid session cookie. A property that the cookie routes never carry an
   allow-origin header, across foreign, `null`, look-alike and same
@@ -1249,7 +1249,14 @@ succeeds. Also:
 - the admission caps on live codes and live grants (invariant 30),
   against `MemoryGrantStore`.
 
-**4. Refresh, grants and revocation.** `refresh_token` grant with
+**4. Client registration by CIMD.** Straight after 3, as its own PR so 3
+stays reviewable (D15): the metadata fetch (SSRF bounds, size cap,
+cache), the client's name and logo on the consent page, and the CIMD
+client always seeing the page (D13). From here real MCP clients connect
+without pre-registration. DCR as its own PR only if a named client
+needs it.
+
+**5. Refresh, grants and revocation.** `refresh_token` grant with
 rotation, `/revoke`, `revoke_subject`, the `Revoke` audit point, the
 `GrantStore` contract tests a host can run. Tests prove invariants 20 to
 22 and the rest of 28: a model test of grant families (refresh with the
@@ -1259,10 +1266,6 @@ succeeds and the grant is then revoked. The model includes the boundary
 case of a used token presented after its own expiry: it revokes the
 family (`refresh_reused`), and is not answered as merely expired. The
 admission caps (invariant 30) are among the `GrantStore` contract tests.
-
-**5. Client registration.** CIMD first (fetch, SSRF bounds, cache,
-consent display); DCR as its own PR only if a named client needs it
-(D15).
 
 ## Decisions for review
 
@@ -1287,7 +1290,7 @@ reasoning.
 | D12a | Bounding the revocation list | **Decided:** entries only for revocations with a live JWT (`live_until` on the grant and subject records, written atomically with issuance); grant and subject entries always written; issuance limited by a token bucket on `/token`, `/revoke` of an access token 503 over its share; entries ≤ 3 × JWTs issued in lifetime + 60 s | Request flows |
 | D13 | Remembered consent | **Decided:** in increment 3, for pre-registered clients only; CIMD clients always see the page | Request flows |
 | D14 | Consent theming | **Decided:** plain default page; optional host `ConsentRenderer`; no template engine for now | Request flows |
-| D15 | Registration order | Pre-registered (increment 2), CIMD (5), DCR only if needed; clients as a value until DCR | ADR-0016 |
+| D15 | Registration order | **Decided:** pre-registered (increment 2), CIMD straight after the authorization code (increment 4), DCR only if a named client needs it; clients as a value until DCR | ADR-0016 |
 | D16 | Loopback redirect ports | Any port for a loopback IP literal (RFC 8252 section 7.3); `localhost` exact | ADR-0016 |
 | D17 | Upstream login continuation | **Decided:** an id in the pending login; callback redirects to the consent route; ADR-0005 amended by increment 3 | Request flows |
 | D18 | Reuse a live session at `/authorize` | Yes; no `prompt=login` or `max_age` at first | Request flows |

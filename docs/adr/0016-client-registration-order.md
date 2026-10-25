@@ -22,11 +22,12 @@ Service accounts (client credentials) need a secret, so they are
 pre-registered whatever else is supported.
 
 ## Decision
-- **Order** (**Decision for review (D15)**):
+- **Order** (**Decided (D15)**):
   1. Pre-registered clients, with increment 2: service accounts
      (confidential, client-credentials grant) and the host's own public
      or confidential clients.
-  2. CIMD, with increment 5.
+  2. CIMD, with increment 4, straight after the authorization code
+     (maintainer: "Go with your lean"; it was increment 5).
   3. DCR only when a named client needs it, as a separate increment.
 - **Pre-registered clients are a value, not a store.** The host passes
   them when it wires janiform in, as it passes `ProviderConfig`. A change
@@ -51,7 +52,7 @@ pre-registered whatever else is supported.
   respecting HTTP cache headers. The consent page shows the redirect
   host, marks the name as the client's own claim, and warns for a
   localhost-only client, as the specification asks. Its details are
-  increment 5's design.
+  increment 4's design.
 
 ## Alternatives considered
 - **CIMD first.** It is what the MCP specification prefers, but it brings
@@ -69,7 +70,7 @@ pre-registered whatever else is supported.
   port chosen at run time and could not register it.
 
 ## Consequences
-- Until increment 5, an MCP client needs a pre-registered `client_id`.
+- Until increment 4, an MCP client needs a pre-registered `client_id`.
   Clients that support only CIMD or DCR cannot use janiform until then.
 - The authorization server metadata advertises
   `client_id_metadata_document_supported` and `registration_endpoint`
