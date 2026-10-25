@@ -55,7 +55,7 @@ With #25 it gains a third role, an authorization server for the host's
 own resources, "batteries included". An MCP client registers (or is
 registered), sends the user's browser to janiform's `/authorize`, and
 redeems a code at janiform's `/token`. Janiform signs the person in
-through the same upstream OpenID Connect login (later SAML) and asks for
+through the same upstream OpenID Connect login (SAML not planned) and asks for
 consent. Janiform never stores a password: the upstream provider remains
 the only place a person authenticates.
 
@@ -815,7 +815,7 @@ ADR-0014 records this.
    `src/clock.rs`): std `Instant` by default, drivable in tests. Janiform's
    own key ring has a hard deadline at 5 minutes (it is reloaded before
    it reaches it). An external key set is refreshed at 5 minutes, with a
-   hard deadline at 15 minutes. All are host-configurable. The provider's `max-age` may cause an earlier
+   hard deadline at 15 minutes, both host-configurable. The provider's `max-age` may cause an earlier
    refresh, never a later one. The age counts from the last *successful*
    load.
 2. **Past the deadline, fail closed.** Every request checks the deadline,
@@ -914,7 +914,7 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 | `revoke_grant(grant)` | after `Ok`, no rotation of that grant succeeds, and a `Pending` grant never activates: revocation is sticky |
 | `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12) |
 | `revoke_token(issuer, jti, until)` / `revocations_since(cursor)` | the revocation list: an entry is written with its expiry; the read returns entries after a cursor, for the poll (D12) |
-| `use_assertion(client, jti, exp, now) -> Fresh \| Replayed` | compare-and-set: at most one caller gets `Fresh` for a client's `jti`, which is then kept until `exp` and refused as `Replayed` until then (D21). Entries are bounded by the assertion lifetime |
+| `use_assertion(client, jti, exp, now) -> Fresh \| Replayed` | compare-and-set: at most one caller gets `Fresh` for a client's `jti`, which is then kept until `exp` and refused as `Replayed` until then (D21). Entries are bounded by the assertions accepted within the maximum assertion lifetime; whether the `/token` bucket (D12a) is charged per request, before client authentication, or per issued token, and so the bound under load, is settled in increment 2 |
 | `consent` / `put_consent` / `revoke_consent` | remembered consent (D13): a read, and two single writes keyed by principal, client and resource; `put_consent` only for a pre-registered client |
 
 `SigningKeyStore` (new):
@@ -939,7 +939,7 @@ pending-authorization table is in process (D3), and so per instance
 
 `AuditPoint` and `AuditRecord` (`src/audit.rs`) gain points and fields.
 Once Lain's repo-wide PR drops `#[non_exhaustive]`, each addition is a
-break, noted in the CHANGELOG. Proposed (**Decided
+break, noted in the CHANGELOG. (**Decided
 (D27)**): new points `Authorize` (the consent answer), `Token` (every
 token request outcome, each grant) and `Revoke`; and new optional record
 fields `client_id`, `grant_type`, `scope` and `resource`. A record never
@@ -1421,7 +1421,7 @@ reasoning.
 | D17 | Upstream login continuation | **Decided:** an id in the pending login; callback redirects to the consent route; ADR-0005 amended by increment 3 | Request flows |
 | D18 | Reuse a live session at `/authorize` | **Decided:** yes, the session's person goes straight to consent | Request flows |
 | D18a | Freshness for sensitive grants | **Decided:** an optional host maximum authentication age, by OIDC `max_age` with the signed `auth_time` verified (missing or old refused); no `prompt=login` alone; checked before remembered consent; the session records `auth_time`; increment 3 | Request flows |
-| D19 | Mounting and URLs | **Decided:** endpoints fixed under the issuer (an issuer with a path advised); metadata at the root; issuer origin equals the redirect URL's; janiform owns its paths, and a colliding app route is refused (how: D19a) | Components |
+| D19 | Mounting and URLs | **Decided:** endpoints fixed under the issuer (an issuer with a path advised); metadata at the root; issuer origin equals the redirect URL's; janiform owns its whole issuer prefix, so a colliding app route is shadowed, never served (how: D19a) | Components |
 | D19a | How janiform keeps its paths | **Decided:** `compose(app)`: janiform's routes first, the app as fallback; the whole issuer prefix is reserved; no startup probe | Components |
 | D20 | CORS for browser-based clients | **Decided:** token, revocation, key set and metadata answer CORS for any origin without credentials; never the consent routes; `WWW-Authenticate` exposed on janiform's challenges; `/mcp` CORS is the host's. ADR-0011's metadata gets the same CORS in a follow-up after #29 | Request flows, Cross-origin requests |
 | D21 | Client authentication | **Decided:** `private_key_jwt` (RFC 7523) only, in increment 2: public keys registered inline with the client, `aud` the issuer alone, `jti` single-use until `exp` through `GrantStore::use_assertion`; no fallback between methods; clients built by constructors, the method enum private, no `#[non_exhaustive]`. Shared secrets not planned unless a named client needs them. mTLS and certificate-bound tokens (RFC 8705) in increment 7 | ADR-0016; Request flows |
