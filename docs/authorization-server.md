@@ -992,10 +992,10 @@ that bear on it. A row with no test yet is marked open.
 ## Increment plan
 
 Each increment is its own PR. Each starts with its invariants and
-red tests (ADR-0003), records a mutant per invariant in the model test's
-module doc, adds `CHANGELOG.md` entries, and amends the ADRs it changes.
-Every test named below is a permanent part of the suite, never an ad-hoc
-check.
+red tests, tested as ADR-0003 says: tier-1 invariants record a mutant in
+the model test's module doc. Each increment adds `CHANGELOG.md` entries
+and amends the ADRs it changes. Every test named below is a permanent
+part of the suite, never an ad-hoc check.
 
 **1. Issuer core, no endpoints.** `Scopes`, `SigningKeyStore` and
 `MemorySigningKeyStore`, `AuthorizationServerConfig`,

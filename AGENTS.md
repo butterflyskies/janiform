@@ -499,9 +499,11 @@ cargo deny check                                      # advisories, bans, licens
   the acceptance cases"; its "Acceptance cases" section is the model).
   **Recommendation:** put that scope in the PR description, as a short card
   with done-when cases, before the first code commit.
-- Each change that adds or alters behaviour first states the invariants it
-  relies on or establishes, then tests them with property-based or
-  model-based tests (proptest). Example tests follow (ADR-0003).
+- Each change that adds or alters behaviour states the invariants it
+  preserves or alters, and which test tier it is in and why. Tier-1
+  invariants get property or model tests (proptest) and recorded mutants;
+  the rest may be pinned by example tests. ADR-0003 is the source of this
+  rule and lists the tier-1 areas.
 - A decision that fixes behaviour, chooses between alternatives, or accepts
   a limit is recorded as an ADR in `docs/adr/`. Number them in sequence.
   Each has sections Status, Context, Decision, Alternatives considered and
@@ -511,7 +513,11 @@ cargo deny check                                      # advisories, bans, licens
 
 ### 5.2 Tests (ADR-0003, and the conventions in `tests/`)
 
-- **Invariant-led.** A model-based test drives the real component through
+- **Risk-led.** ADR-0003 holds the rule: tier-1 invariants are tested by
+  model or property tests with recorded mutants, the rest may be tested by
+  examples, and every test is permanent and runs in CI. What follows are
+  the conventions that apply it here.
+- **Model-based tests.** A model-based test drives the real component through
   its public API and an in-process router, with random operation sequences,
   and compares every step against a small model (`tests/session_model.rs`,
   `tests/oidc_model.rs`). `tests/check_model.rs` compares generated
@@ -521,10 +527,10 @@ cargo deny check                                      # advisories, bans, licens
   `tests/session_model.rs` is "written out field by field so that it does
   not go through `SessionRecord::principal`". `dex::subject` computes Dex's
   `sub` encoding itself (`tests/common/dex.rs`).
-- **Mutants are recorded.** For each invariant, a mutant is applied, the
-  test is seen to fail, and the mutant is reverted. The model test's module
-  doc lists one mutant per invariant (ADR-0003; see the header of
-  `tests/session_model.rs`). A new invariant adds its line there.
+- **Mutants are recorded for tier 1.** For each tier-1 invariant, a mutant
+  is applied, the test is seen to fail, and the mutant is reverted. The
+  model test's module doc lists one mutant per invariant (see the header of
+  `tests/session_model.rs`). A new tier-1 invariant adds its line there.
 - **Tests are named by the case they pin**, as sentences:
   `a_callback_is_single_use`, `logout_revokes_before_its_write_and_a_reject_still_clears_the_cookie`.
   Each test file opens with a `//!` paragraph saying what it covers. A
