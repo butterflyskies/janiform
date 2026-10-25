@@ -11,9 +11,9 @@ use crate::layer::PrincipalLayer;
 use crate::oidc::OidcError;
 
 /// The well-known path of protected resource metadata (RFC 9728, section
-/// 3). A resource's own metadata is at this path followed by the
-/// resource's path, and [`ResourceServer::metadata`] serves it at this path
-/// alone as well.
+/// 3). A resource with a path has its metadata at this path followed by
+/// the resource's path; only a resource named by a bare origin has its
+/// metadata at this path alone.
 pub const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 
 /// What a resource server is: its canonical URI and, optionally, the one
@@ -85,15 +85,23 @@ impl ResourceServer {
         self.layer.clone()
     }
 
-    /// The router that serves this resource's metadata, with `GET`, at both
-    /// locations clients look: the resource's own well-known URL
-    /// ([`ResourceServer::metadata_url`]) and [`RESOURCE_METADATA_PATH`]
-    /// alone. Merge it at the root of the host's router, outside
-    /// `require_principal()`: a client fetches it before it has a token.
+    /// The router that serves this resource's metadata, with `GET`, at the
+    /// path of [`ResourceServer::metadata_url`], and nowhere else. Merge it
+    /// at the root of the host's router, outside `require_principal()`: a
+    /// client fetches it before it has a token.
     ///
-    /// Both paths are fixed, so one host router can hold the metadata of
-    /// only one resource server; merging a second panics in axum, as any
-    /// overlapping route does (ADR-0011).
+    /// The path follows RFC 9728, section 3.1: for a resource with a path,
+    /// such as `https://mcp.example.com/mcp`, it is
+    /// [`RESOURCE_METADATA_PATH`] followed by that path, and
+    /// [`RESOURCE_METADATA_PATH`] alone is not this resource's metadata.
+    /// Only a resource named by a bare origin, such as
+    /// `https://mcp.example.com`, is served at [`RESOURCE_METADATA_PATH`]
+    /// alone. So the metadata routers of several resources with different
+    /// paths on one origin merge into one router, and so do those of a
+    /// bare-origin resource and path resources. Two bare-origin resources
+    /// on one origin are one origin named twice: their routes overlap, and
+    /// merging both panics in axum, as any overlapping route does. One
+    /// origin is one bare-origin resource (ADR-0011).
     pub fn metadata(&self) -> axum::Router {
         self.metadata.clone()
     }
@@ -109,9 +117,10 @@ impl ResourceServer {
 /// A checked resource: its metadata URL, and the path of that URL.
 pub(crate) struct Checked {
     pub(crate) metadata_url: String,
-    /// The resource's own well-known path; `None` when the resource has no
-    /// path, so that its metadata is at [`RESOURCE_METADATA_PATH`] alone.
-    pub(crate) suffixed_path: Option<String>,
+    /// The one path its metadata is served at: [`RESOURCE_METADATA_PATH`]
+    /// followed by the resource's path, or alone when the resource has no
+    /// path.
+    pub(crate) metadata_path: String,
 }
 
 /// Checks the resource URI and derives its metadata URL.
@@ -146,15 +155,14 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
         "/" => None,
         path => Some(path.to_string()),
     };
-    let suffixed_path = path.map(|p| format!("{RESOURCE_METADATA_PATH}{p}"));
-    let metadata_url = format!(
-        "{}{}",
-        &url[..Position::BeforePath],
-        suffixed_path.as_deref().unwrap_or(RESOURCE_METADATA_PATH)
-    );
+    let metadata_path = match path {
+        Some(p) => format!("{RESOURCE_METADATA_PATH}{p}"),
+        None => RESOURCE_METADATA_PATH.to_string(),
+    };
+    let metadata_url = format!("{}{}", &url[..Position::BeforePath], metadata_path);
     Ok(Checked {
         metadata_url,
-        suffixed_path,
+        metadata_path,
     })
 }
 
@@ -197,19 +205,16 @@ pub(crate) fn metadata_document(resource: &str, issuer: &str, scope: Option<&str
     serde_json::to_vec(&doc).expect("a JSON value of strings serializes")
 }
 
-/// The router serving `document` at the resource's own well-known path and
-/// at [`RESOURCE_METADATA_PATH`].
+/// The router serving `document` at the resource's own well-known path
+/// only (RFC 9728, section 3.1): [`RESOURCE_METADATA_PATH`] alone belongs
+/// to a bare-origin resource, never to a resource with a path.
 pub(crate) fn metadata_router(checked: &Checked, document: Vec<u8>) -> axum::Router {
     let document = axum::body::Bytes::from(document);
     let serve = get(move || {
         let document = document.clone();
         async move { ([(header::CONTENT_TYPE, "application/json")], document) }
     });
-    let mut router = axum::Router::new().route(RESOURCE_METADATA_PATH, serve.clone());
-    if let Some(path) = &checked.suffixed_path {
-        router = router.route(path, serve);
-    }
-    router
+    axum::Router::new().route(&checked.metadata_path, serve)
 }
 
 /// The challenges one resource server answers with, rendered once.
