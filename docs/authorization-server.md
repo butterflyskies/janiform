@@ -119,8 +119,9 @@ axum's own overlap check would not give this: it refuses only a
 same-method overlap, and an app `GET /token` beside janiform's
 `POST /token`, or any app route beside an `any` route, builds quietly.
 `compose` starts nothing and sends nothing; it is the tested recipe in one call, and a host that re-wraps its result can still undo it, so the docs state the prefix's ownership too (Janus). Probing the composed router at startup was rejected, since a probe that
-finds a collision has already run the app's handler (Janus). Increment 1
-tests these cases.
+finds a collision has already run the app's handler (Janus). Increment 2
+tests these cases, as the first routes arrive; increment 3 adds its own
+(D31).
 
 **A root issuer** (**Decided (D19b)**). `compose(app)` refuses an
 issuer with no path (`https://example.com`) with a named `ConfigError`,
@@ -1156,7 +1157,7 @@ that bear on it. A row with no test yet is marked open.
 | §3.1 algorithm verification | the header `alg` must be in `ASYMMETRIC_ALGS`, and the key must fit it; `none` and every HMAC algorithm are refused whatever the key set holds (ADR-0010 check 1) | AGENTS.md invariant 11; `an_hmac_token_is_refused_even_with_a_published_symmetric_key`, `a_symmetric_token_is_refused_even_when_advertised`; invariant 3 (`alg`) |
 | §3.2 appropriate algorithms | issuing: Ed25519 only (**Decided (D4)**, ADR-0014); validating: asymmetric only | invariant 1; `cargo deny check` in increment 1 |
 | §3.3 validate all cryptographic operations | every signature is verified before a claim is read (the reject-only precheck's result is never used as claims); `cty` is refused, so there is no nested JWT whose inner signature could go unchecked; `crit` is refused (ADR-0010 check 2) | invariant 3 (one signature byte, unpublished key); `tests/bearer_model.rs` (`crit`, `cty`) |
-| §3.4 validate cryptographic inputs | EdDSA is verified with ed25519-dalek's `verify_strict`, which refuses small-order public keys and a small-order `R`. Today openidconnect 4.0.1 calls plain `verify` (`core/crypto.rs:149`, from Lain's read of its source), which accepts them; increment 1 switches | increment 1: a small-order public key, and a small-order `R`, each refused under `verify_strict` and accepted under plain `verify` (open until then) |
+| §3.4 validate cryptographic inputs | EdDSA is verified with ed25519-dalek's `verify_strict`, which refuses small-order public keys and a small-order `R`. Today openidconnect 4.0.1 calls plain `verify` (`core/crypto.rs:149`, from Lain's read of its source), which accepts them; increment 1 switches janiform's own tokens, and upstream tokens wait on a strict hook in openidconnect (D32) | increment 1, own tokens: a small-order public key, and a small-order `R`, each refused under `verify_strict` and accepted under plain `verify` (open until then) |
 | §3.5 key entropy | Ed25519 seeds come from the OS random number generator (ADR-0014) | open |
 | §3.7 UTF-8 | nothing to choose: header and claims are read and written by `serde_json`, which accepts only UTF-8 | none needed |
 | §3.8 validate issuer and subject | `iss` is compared with the configured issuer, never read from the token into the principal; `sub` must be non-empty; `jf_idp` picks among configured upstreams only, and is ignored in external mode (**Decided (D1)**, ADR-0017) | invariants 3 and 24; ADR-0010's issuer and subject cases in `tests/bearer_model.rs`; the D1 proptests of increment 1 |
@@ -1274,6 +1275,12 @@ the model test's module doc. Each increment adds `CHANGELOG.md` entries
 and amends the ADRs it changes. Every test named below is a permanent
 part of the suite, never an ad-hoc check.
 
+**Each increment proves only what it builds** (**Decided (D31)**,
+Lina). A test lives in the increment whose code it exercises;
+cross-increment contracts are added as their pieces land. Increment 1
+proves signing, validation, key rotation and the deadline, scope
+closure, and issuer configuration.
+
 **1. Issuer core, no endpoints.** `Scopes`, `SigningKeyStore` and
 `MemorySigningKeyStore`, `AuthorizationServerConfig`,
 `with_authorization_server` (with the stores and clients it will need,
@@ -1314,14 +1321,6 @@ the validator half extends it. Tests prove:
   identities stay distinct, or the configuration is refused;
 - a mutant that honours `jf_idp` in external authorization server mode,
   which the tests must catch;
-- the access token conformance table of [Access tokens](#access-tokens),
-  run against both modes;
-- **revocation ordering** (D12), per store backend: a sign-in and a
-  `revoke_subject` racing, a refresh in flight across `revoke_subject`,
-  two grants made in the same millisecond, and a clock set back across
-  a revocation; each ordered by the subject generation, never by a
-  timestamp. Also a stale list (keeps refusing what it holds, falls back
-  to `exp` or fails closed, as configured) and an overflowing one;
 - **rotation under concurrency** (D5): a signer paused after `load()`
   across one and then two rotations; within the 30 s budget the token
   verifies through its `exp`, past it the signer retries on the new ring
@@ -1331,9 +1330,18 @@ the validator half extends it. Tests prove:
 - `DefaultScopes::None` gives a scope-less token that passes only routes
   requiring no scope, and `DefaultScopes::Some(vec![])` is refused at
   construction (D9);
-- EdDSA verification with `verify_strict`: a small-order public key and
-  a small-order `R`, each refused, and each accepted by plain `verify`, so
-  the test shows the switch matters (RFC 8725 section 3.4).
+- EdDSA verification of janiform's own tokens with `verify_strict`: a
+  small-order public key and a small-order `R`, each refused, and each
+  accepted by plain `verify`, so the test shows the switch matters (RFC
+  8725 section 3.4). Upstream tokens stay on openidconnect's plain
+  `verify`, which has no strict hook; an issue upstream asks for one
+  (**Decided (D32)**, Lina; Dex signs only RS256 or ES256, Lain).
+
+Moved out by D31: the access token conformance table to the first
+increment after #32 merges, since it needs #32's claim set; the
+`compose` cases (D19a) to increment 2, where the first routes arrive,
+with increment 3 adding its own; revocation ordering (D12) to
+increment 5.
 
 Increment 1's PR gets all four review lenses.
 
@@ -1352,7 +1360,7 @@ key or token appears in any event. `use_assertion` is among the
 `GrantStore` contract tests, with concurrent uses of one `jti` of which
 exactly one is `Fresh`, through two handles sharing one store. The
 accepted assertion algorithms and the assertion's maximum lifetime are
-settled here.
+settled here. Also the `compose` cases of D19a (moved here by D31).
 
 **3. Authorization code.** `/authorize`, the pending table, the upstream
 continuation (D17) and the shared `Oidc`, the consent page and renderer
@@ -1406,6 +1414,13 @@ succeeds and the grant is then revoked. The model includes the boundary
 case of a used token presented after its own expiry: it revokes the
 family (`refresh_reused`), and is not answered as merely expired. The
 admission caps (invariant 30) are among the `GrantStore` contract tests.
+Also **revocation ordering** (D12, moved here by D31), per store
+backend: a sign-in and a `revoke_subject` racing, a refresh in flight
+across `revoke_subject`, two grants made in the same millisecond, and a
+clock set back across a revocation; each ordered by the subject
+generation, never by a timestamp. Also a stale list (keeps refusing
+what it holds, falls back to `exp` or fails closed, as configured) and
+an overflowing one.
 
 **6. A Postgres store** (**Decided (D30)**). A `GrantStore` and
 `SigningKeyStore` adapter for Postgres: compare-and-set as conditional
@@ -1471,6 +1486,8 @@ reasoning.
 | D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring: hard deadline 5 min; an external key set refreshed at 5 min with a 15-min hard deadline; all host-configurable, alike for both key sources; never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
 | D29 | A resource URI whose path ends in `/` | **Decided:** kept exactly, not refused; its metadata is at `/.well-known/oauth-protected-resource` followed by the path, slash included (RFC 9728 section 3.1 removes only a slash straight after the host). Lifts the refusal of `058e453`; tracked on #24 | ADR-0011 |
 | D30 | A real store proven before release | **Decided:** Postgres, as increment 6; its contract tests in CI are a release criterion, not a gate on increments 1 to 5 | Increments |
+| D31 | What each increment proves | **Decided:** only what it builds; a test lives in the increment whose code it exercises; cross-increment contracts as their pieces land | Increments |
+| D32 | `verify_strict` scope | **Decided:** janiform's own tokens in increment 1; upstream stays on openidconnect's plain `verify` until it has a strict hook (issue upstream) | Increments |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires
