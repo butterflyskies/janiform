@@ -565,9 +565,10 @@ cargo deny check                                      # advisories, bans, licens
   "warn"`). Do not add to them without reason.
 - Advisory ignores need a written reason and a review date, both in
   `deny.toml`'s `[advisories] ignore` list, which is the one inventory of
-  them. Each ignore there rests on janiform doing only public-key
-  operations with the affected crate, so any change that adds a
-  private-key operation reopens every ignore that names that reason.
+  them. Each ignore there rests on janiform's own code (not its tests)
+  doing only public-key operations with the affected crate, so a change
+  that adds a private-key operation outside the tests reopens every ignore
+  that names that reason.
   Never add an ignore just to turn CI green.
 - Dependencies use `default-features = false` with explicit features where
   the crate allows it (`Cargo.toml`: axum, tower, openidconnect, reqwest,
