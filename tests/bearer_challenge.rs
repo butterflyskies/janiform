@@ -28,7 +28,10 @@ use axum::routing::get;
 use axum::Router;
 use common::bearer::{rs, rs_resource, rs_scoped, Answer, Rs, METADATA_URL, SCOPE, T0, USER};
 use http::{Request, StatusCode};
-use janiform::{require_principal, AuditMode, Config, Janiform, MemorySessionStore, Principal};
+use janiform::{
+    require_principal, AuditMode, Config, Janiform, MemorySessionStore, Principal,
+    ProtectedResource,
+};
 use serde_json::json;
 use tower::ServiceExt;
 
@@ -126,7 +129,7 @@ async fn a_refused_token_is_answered_401_invalid_token() {
 }
 
 #[tokio::test]
-async fn a_resource_server_without_a_scope_answers_as_bearer_layer_does() {
+async fn a_resource_server_with_its_metadata_merged_answers_the_same() {
     let rs = rs_resource(None).await;
     assert_refused(&rs, None, StatusCode::UNAUTHORIZED, BARE).await;
     let expired = rs.with(|_, c| c["exp"] = json!(T0));
@@ -298,9 +301,12 @@ async fn the_cookie_layer_drops_a_challenge_set_further_out() {
         .route("/whoami", get(whoami))
         .route_layer(require_principal())
         .layer(jf.layer());
-    let outer = inner
-        .clone()
-        .layer(jf.bearer_layer(common::bearer::RESOURCE).await.unwrap());
+    let outer = inner.clone().layer(
+        jf.resource_server(&ProtectedResource::new(common::bearer::RESOURCE))
+            .await
+            .unwrap()
+            .layer(),
+    );
     let send = |router: Router| async move {
         let res = router
             .oneshot(Request::get("/whoami").body(Body::empty()).unwrap())
@@ -318,7 +324,12 @@ async fn the_cookie_layer_drops_a_challenge_set_further_out() {
     let alone = Router::new()
         .route("/whoami", get(whoami))
         .route_layer(require_principal())
-        .layer(jf.bearer_layer(common::bearer::RESOURCE).await.unwrap());
+        .layer(
+            jf.resource_server(&ProtectedResource::new(common::bearer::RESOURCE))
+                .await
+                .unwrap()
+                .layer(),
+        );
     assert_eq!(
         send(alone).await,
         (StatusCode::UNAUTHORIZED, Some(BARE.to_string()))

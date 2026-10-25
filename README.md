@@ -22,7 +22,7 @@ enforcement of each decision and its audit pipeline.
   for a whole subtree, nested services included. Sessions expire and can be revoked;
   storage sits behind a `SessionStore` trait the host implements.
 - **Bearer tokens.** For an MCP endpoint or another OAuth resource server,
-  `bearer_layer(resource)` attaches the same `Principal` from an
+  `resource_server(resource)` gives a layer that attaches the same `Principal` from an
   `Authorization: Bearer` access token instead of a session: a JWT with
   `typ: at+jwt`, signed by the provider's published keys, from the
   configured issuer, for this resource, and unexpired. Service clients
@@ -121,19 +121,19 @@ the guard placed outside `jf.layer()` would refuse everyone. See ADR-0001
 and ADR-0009.
 
 A resource server, such as an MCP endpoint that clients reach with an
-access token, mounts `jf.bearer_layer("https://mcp.example.com/mcp").await?`
-in place of `jf.layer()` on that subtree, with `require_principal()` inside
-it as before. It reads only the `Authorization: Bearer` header, never a
+access token, builds
+`let rs = jf.resource_server(&ProtectedResource::new("https://mcp.example.com/mcp")).await?`
+and mounts `rs.layer()` in place of `jf.layer()` on that subtree, with
+`require_principal()` inside it as before. It reads only the `Authorization: Bearer` header, never a
 cookie or the query string, and refuses an ID token presented as an access
 token. See ADR-0010. The test
 `tests/check_host.rs` runs the same shape end to end against a
 controlled fake OpenID Connect provider, with required audit delivery.
 
-To let MCP clients discover where to sign in, a resource server builds
-`jf.resource_server(&ProtectedResource::new(uri))` instead of
-`bearer_layer`, optionally `.with_scope(scope)`, mounts its `layer()` the
-same way and merges its `metadata()` at the root of the router, outside
-the guard. The metadata is served at the well-known path followed by the
+To let MCP clients discover where to sign in, the resource server
+optionally requires a scope with `.with_scope(scope)` on its
+`ProtectedResource`, and merges `rs.metadata()` at the root of the router,
+outside the guard. The metadata is served at the well-known path followed by the
 resource's path (at the well-known path alone only for a resource named
 by a bare origin), and the guard and the extractor answer with a
 `WWW-Authenticate` challenge that names it. See ADR-0011.

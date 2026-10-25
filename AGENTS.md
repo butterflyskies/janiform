@@ -319,7 +319,7 @@ here weakens what a refusal, a forged logout or a full table may change.
 ### 2.7 Bearer access tokens (ADR-0010)
 
 34. **A bearer request yields a principal exactly when its token passes
-    every check, in order.** `Janiform::bearer_layer(resource)` reads only
+    every check, in order.** The layer from `Janiform::resource_server(resource)` reads only
     the one `Authorization: Bearer` header (scheme in any case, one or
     more spaces, a `b64token`; two `Authorization` headers yield nothing), never the query string, a
     cookie or the session cookie. The token's header must name an
@@ -364,8 +364,8 @@ here weakens what a refusal, a forged logout or a full table may change.
 ## 3. Repo map
 
 ```
-src/lib.rs        Janiform handle: new(), with_clock(), layer(), bearer_layer(),
-                  resource_server(), routes();
+src/lib.rs        Janiform handle: new(), with_clock(), layer(), resource_server(),
+                  routes();
                   BoxFut; re-exports
                   (with_policies() and check() are on the handle, in check.rs)
 src/principal.rs  Principal, SubjectId, IssuerId, SessionId (redacted Debug)
@@ -375,8 +375,8 @@ src/layer.rs      PrincipalLayer/PrincipalService (session or bearer source), SE
                   Principal extractor (PrincipalRejection), require_principal():
                   RequirePrincipalLayer/RequirePrincipalService (ADR-0009)
 src/bearer.rs     Bearer: the Authorization header, access-token checks in order, the
-                  required scope, refusal tags (ADR-0010, ADR-0011); Janiform::bearer_layer()
-                  and resource_server() are in lib.rs
+                  required scope, refusal tags (ADR-0010, ADR-0011); Janiform::resource_server()
+                  is in lib.rs
 src/resource.rs   ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH, the metadata
                   document and router, the WWW-Authenticate challenge, PrincipalRejection
                   (ADR-0011)

@@ -34,9 +34,10 @@ pub const SESSION_COOKIE: &str = "__Host-janiform_session";
 ///
 /// - [`Janiform::layer`](crate::Janiform::layer): the session cookie must
 ///   map to a stored, unexpired session.
-/// - [`Janiform::bearer_layer`](crate::Janiform::bearer_layer): the
+/// - [`ResourceServer::layer`](crate::ResourceServer::layer), from
+///   [`Janiform::resource_server`](crate::Janiform::resource_server): the
 ///   `Authorization: Bearer` header must carry a valid access token for
-///   this resource (ADR-0010). The session cookie is not read.
+///   this resource (ADR-0010, ADR-0011). The session cookie is not read.
 #[derive(Clone)]
 pub struct PrincipalLayer {
     source: Source,

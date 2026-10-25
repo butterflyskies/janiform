@@ -40,8 +40,8 @@ use common::bearer::{rs, LIFETIME, RESOURCE, SERVICE, T0, USER};
 use common::fake_idp::{By, FakeIdp, KIDS};
 use http::StatusCode;
 use janiform::{
-    AuditMode, Config, IssuerId, Janiform, MemorySessionStore, OidcError, ProviderConfig,
-    SessionId, SessionRecord, SessionStore, SubjectId, SESSION_COOKIE,
+    AuditMode, Config, IssuerId, Janiform, MemorySessionStore, OidcError, ProtectedResource,
+    ProviderConfig, SessionId, SessionRecord, SessionStore, SubjectId, SESSION_COOKIE,
 };
 use serde_json::json;
 
@@ -606,7 +606,10 @@ async fn a_resource_with_a_fragment_query_or_no_host_is_refused_at_build() {
         AuditMode::DiagnosticOnly,
     )
     .unwrap();
-    assert!(jf.bearer_layer(RESOURCE).await.is_ok());
+    assert!(jf
+        .resource_server(&ProtectedResource::new(RESOURCE))
+        .await
+        .is_ok());
     for bad in [
         "https://mcp.test/mcp#frag",
         "/mcp",
@@ -614,7 +617,7 @@ async fn a_resource_with_a_fragment_query_or_no_host_is_refused_at_build() {
         "https://mcp.test/mcp?x=1",
         "urn:example:mcp",
     ] {
-        let err = jf.bearer_layer(bad).await.err();
+        let err = jf.resource_server(&ProtectedResource::new(bad)).await.err();
         assert!(
             matches!(
                 err,

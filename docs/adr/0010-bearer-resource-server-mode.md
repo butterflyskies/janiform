@@ -45,8 +45,9 @@ Two facts shaped the choices below.
   the same validator.
 
 ## Decision
-- **A layer per mode, one `Principal`.** `Janiform::bearer_layer(resource)`
-  discovers the provider and returns a `PrincipalLayer` that reads the
+- **A layer per mode, one `Principal`.** A resource server's layer
+  (`Janiform::resource_server(resource)`, then `layer()`, ADR-0011)
+  discovers the provider and is a `PrincipalLayer` that reads the
   `Authorization: Bearer` header. `Janiform::layer()` is unchanged and
   reads the session cookie. The host chooses the mode by which one it
   mounts, and may mount both on different subtrees: for example the bearer
@@ -57,7 +58,7 @@ Two facts shaped the choices below.
 - **The resource is named by the host, and compared verbatim.** `resource`
   is this server's canonical URI, the value clients send as RFC 8707's
   `resource` parameter. It must be an absolute URI with no fragment, or
-  `bearer_layer` fails with `OidcError::InvalidUrl { field: "resource" }`.
+  building fails with `OidcError::InvalidUrl { field: "resource" }`.
   ADR-0011 narrows this to an `https` URL (or `http` on a loopback host)
   with a host and no query or user information, so that its metadata URL
   can be derived.
@@ -188,7 +189,7 @@ Two facts shaped the choices below.
   its OpenID Connect discovery document, with the resource URI in `aud`.
   A provider that issues opaque tokens, puts the client id in `aud`, or
   omits `typ` is refused, token by token.
-- `bearer_layer` uses OpenID Connect discovery
+- Bearer mode uses OpenID Connect discovery
   (`/.well-known/openid-configuration`), as `routes()` does. An
   authorization server that publishes only OAuth 2.0 authorization server
   metadata (RFC 8414) is not supported yet.

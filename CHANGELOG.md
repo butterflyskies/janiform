@@ -28,9 +28,9 @@ release has to change.
   `error="invalid_token"` when its token is refused, and 403 with
   `error="insufficient_scope"` when a valid token's `scope` claim lacks
   the required scope. Cookie mode still answers a bare 401. See ADR-0011.
-- `Janiform::bearer_layer(resource)` discovers the provider and returns a
-  `PrincipalLayer` for a resource server, such as an MCP endpoint. It
-  attaches a `Principal` when the request's one `Authorization: Bearer`
+- `Janiform::resource_server(&ProtectedResource::new(resource))` discovers
+  the provider, and its `layer()` is a `PrincipalLayer` for a resource
+  server, such as an MCP endpoint. It attaches a `Principal` when the request's one `Authorization: Bearer`
   header (one or more spaces before the token) carries a JWT access token whose header names an asymmetric
   algorithm and `typ` `at+jwt` (or `application/at+jwt`, in any case),
   whose signature verifies against the provider's published keys
@@ -106,7 +106,11 @@ release has to change.
   extracts `Result<Principal, StatusCode>` takes
   `Result<Principal, PrincipalRejection>` and reads `status()`. See
   ADR-0011.
-- `bearer_layer(resource)` and `resource_server` refuse a resource URI
+- `bearer_layer(resource)` is removed: build
+  `resource_server(&ProtectedResource::new(resource))` and mount its
+  `layer()`, merging its `metadata()` so the URL its challenges name is
+  served. See ADR-0011.
+- `resource_server` refuses a resource URI
   that is not an `https` URL with a host (or an `http` one whose host is
   `localhost`, in `127.0.0.0/8` or `[::1]`), that has a query or user
   information, whose host holds `"` or `\`, whose path ends in `/` (a

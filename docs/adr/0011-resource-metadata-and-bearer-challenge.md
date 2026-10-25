@@ -35,12 +35,12 @@ function (ADR-0009), which must stay true when the answer grows a header.
 ## Decision
 - **A resource server is configured as a `ProtectedResource`**: its
   canonical URI, and optionally one scope (`with_scope`).
-  `Janiform::resource_server(&resource)` discovers the provider, as
-  `bearer_layer` did, and returns a `ResourceServer` with three parts: its
-  bearer-mode `PrincipalLayer` (`layer()`), a router serving its metadata
-  (`metadata()`), and its metadata URL (`metadata_url()`).
-  `bearer_layer(resource)` stays, as `resource_server` with no scope,
-  keeping only the layer.
+  `Janiform::resource_server(&resource)` discovers the provider and
+  returns a `ResourceServer` with three parts: its bearer-mode
+  `PrincipalLayer` (`layer()`), a router serving its metadata
+  (`metadata()`), and its metadata URL (`metadata_url()`). It is the one
+  way to build bearer mode: a layer-only constructor would answer with a
+  challenge naming metadata the host does not serve.
 - **The resource URI must have a metadata URL.** It must be an `https`
   URL with a host and no user information, query or fragment; otherwise
   building fails with `OidcError::InvalidUrl { field:
@@ -196,12 +196,14 @@ function (ADR-0009), which must stay true when the answer grows a header.
   is not an `http` or `https` URL with a host (a URN, for example), an
   `http` one whose host is not loopback, one whose path ends in `/`, one
   whose host holds `"` or `\`, and one with a path segment that begins
-  with `:` or `*` are refused at build, by `bearer_layer` too, since no
+  with `:` or `*` are refused at build, since no
   metadata URL that the challenge and the router can carry can be derived
   from it.
-- `bearer_layer` refusals name a metadata URL the host does not serve
-  unless it builds the resource server instead. A host that wants
-  discovery uses `resource_server`.
+- **Break:** the layer-only constructor ADR-0010 named is removed. A
+  host builds
+  `resource_server(&ProtectedResource::new(resource))` and mounts its
+  `layer()`, and merges its `metadata()` so that the URL its challenges
+  name is served.
 - **Several resources on one origin.** Resources with different paths on
   one origin, each with its own audience, have different metadata paths,
   so their metadata routers merge into one host router, beside at most

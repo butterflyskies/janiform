@@ -100,28 +100,6 @@ impl Janiform {
         PrincipalLayer::new(self.sessions.clone(), self.clock.clone())
     }
 
-    /// Discovers the provider and builds the layer for a resource server:
-    /// it attaches a [`Principal`] to a request whose `Authorization:
-    /// Bearer` header carries a valid access token for `resource`, and
-    /// nothing otherwise. Like [`Janiform::layer`], it never rejects (see
-    /// ADR-0001, ADR-0010).
-    ///
-    /// The same as [`Janiform::resource_server`] for
-    /// `ProtectedResource::new(resource)`, keeping only its layer. A host
-    /// that uses it serves no metadata, though its refusals name the
-    /// metadata URL; [`Janiform::resource_server`] gives the metadata
-    /// routes as well.
-    ///
-    /// # Errors
-    ///
-    /// As [`Janiform::resource_server`].
-    pub async fn bearer_layer(&self, resource: &str) -> Result<PrincipalLayer, OidcError> {
-        Ok(self
-            .resource_server(&ProtectedResource::new(resource))
-            .await?
-            .layer())
-    }
-
     /// Discovers the provider and builds a resource server for `resource`:
     /// its principal layer in bearer mode, and its protected resource
     /// metadata (RFC 9728). See ADR-0010 and ADR-0011.

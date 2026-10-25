@@ -110,8 +110,8 @@ pub async fn rs_with(provider: impl FnOnce(ProviderConfig) -> ProviderConfig) ->
     rs_for(idp, provider).await
 }
 
-/// The resource server for an already started provider, built with
-/// `bearer_layer`, so with no required scope and no metadata routes.
+/// The resource server for an already started provider, with no required
+/// scope, mounting only its layer, not its metadata routes.
 pub async fn rs_for(idp: FakeIdp, provider: impl FnOnce(ProviderConfig) -> ProviderConfig) -> Rs {
     build(idp, provider, None).await
 }
@@ -174,7 +174,12 @@ async fn build(
         .with_state(seen.clone())
         .merge(guarded);
     let router = match resource {
-        None => router.layer(jf.bearer_layer(RESOURCE).await.expect("bearer layer")),
+        None => router.layer(
+            jf.resource_server(&ProtectedResource::new(RESOURCE))
+                .await
+                .expect("resource server")
+                .layer(),
+        ),
         Some(resource) => {
             let server = jf
                 .resource_server(&resource)
