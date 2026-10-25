@@ -463,10 +463,12 @@ service being unavailable (503), never as an invalid token that sends
 clients into a login loop. And a client that can obtain and revoke many
 valid tokens, or create and revoke many grants, can fill the list; with
 the default fallback that buys at most the access token lifetime of
-revocation lag, but with fail-closed it is an outage lever. **Open for
-increment 4:** a combined bound on issuance and revocation churn that
-keeps the list under its cap, with a test that tries to overflow it
-through issuance (Janus, #30 design thread).
+revocation lag, but with fail-closed it is an outage lever. Valid
+credentials name who can make that load, not how fast. **Acceptance work
+for increment 4:** a combined bound on issuance and revocation churn
+that protects both the in-memory list and the backing store, using the
+host's existing limits where they suffice, with a test that tries to
+overflow each through issuance (Janus and Ari, #30 design thread).
 
 A remote resource server that validates by key set cannot see the list;
 for it, `exp` is the bound.
