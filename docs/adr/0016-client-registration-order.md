@@ -41,8 +41,7 @@ pre-registered whatever else is supported.
   deferred.
 - **Redirect URIs match exactly**, as strings, except that the port of a
   loopback IP literal (`127.0.0.1`, `[::1]`) may differ, as RFC 8252
-  section 7.3 requires for native clients (**Decision for review
-  (D16)**). `localhost` by name matches exactly.
+  section 7.3 requires for native clients (**Decided (D16)**). `localhost` by name matches exactly.
 - **CIMD, when built**, follows the MCP specification and the draft:
   `https` with a path, the document's `client_id` equal to the URL, the
   redirect URI among its `redirect_uris`, public clients only

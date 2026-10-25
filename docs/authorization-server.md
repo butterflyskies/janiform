@@ -1291,7 +1291,7 @@ reasoning.
 | D13 | Remembered consent | **Decided:** in increment 3, for pre-registered clients only; CIMD clients always see the page | Request flows |
 | D14 | Consent theming | **Decided:** plain default page; optional host `ConsentRenderer`; no template engine for now | Request flows |
 | D15 | Registration order | **Decided:** pre-registered (increment 2), CIMD straight after the authorization code (increment 4), DCR only if a named client needs it; clients as a value until DCR | ADR-0016 |
-| D16 | Loopback redirect ports | Any port for a loopback IP literal (RFC 8252 section 7.3); `localhost` exact | ADR-0016 |
+| D16 | Loopback redirect ports | **Decided:** any port for a loopback IP literal (RFC 8252 section 7.3); `localhost` exact | ADR-0016 |
 | D17 | Upstream login continuation | **Decided:** an id in the pending login; callback redirects to the consent route; ADR-0005 amended by increment 3 | Request flows |
 | D18 | Reuse a live session at `/authorize` | Yes; no `prompt=login` or `max_age` at first | Request flows |
 | D19 | Mounting and URLs | Endpoints fixed under the issuer; metadata at the root; issuer origin equals the redirect URL's | Components |
