@@ -323,6 +323,23 @@ evidence of a fresh sign-in (the IdP may answer from its own session,
 Janus), so it is not offered on its own. The check runs **before** the
 remembered-consent shortcut (D13), and if reauthentication returns a
 different person, the pending consent is discarded, never carried over.
+**When freshness is measured** (**Decided (D18b)**, Lina's 🤘 on the
+text below; from Lain's read of Dex, Authelia and Hydra, ChatGPT's
+contract, and Janus's anchor):
+
+> `max_age` is evaluated against the server-recorded creation time of the
+> authorization request. Consent must complete within the configured
+> request lifetime. Freshness is not re-evaluated on refresh. So at
+> initial grant authorization, the authentication is at most `max_age` +
+> the request lifetime old; a host that needs a tighter bound shortens the
+> request lifetime.
+
+In janiform the request lifetime is the pending authorization's
+`LOGIN_TTL` (the lifetimes table, below). Refreshes do not renew the
+authentication, so a grant's tokens rest on an authentication up to the
+grant's absolute lifetime old (Gwydion). OIDC Core §3.1.2.1 does not say
+what the elapsed time is measured to; this is the reading Authelia and
+Hydra implement.
 ADR-0005's session record gains the upstream `auth_time`, since neither
 the callback's time nor the cookie's age stands for it. Built in
 increment 3. Otherwise
@@ -1439,6 +1456,7 @@ reasoning.
 | D17 | Upstream login continuation | **Decided:** an id in the pending login; callback redirects to the consent route; ADR-0005 amended by increment 3 | Request flows |
 | D18 | Reuse a live session at `/authorize` | **Decided:** yes, the session's person goes straight to consent | Request flows |
 | D18a | Freshness for sensitive grants | **Decided:** an optional host maximum authentication age, by OIDC `max_age` with the signed `auth_time` verified (missing or old refused); no `prompt=login` alone; checked before remembered consent; the session records `auth_time`; increment 3 | Request flows |
+| D18b | When freshness is measured | **Decided:** against the authorization request's creation time; consent within the request lifetime (`LOGIN_TTL`); not re-evaluated on refresh; bound at initial grant: `max_age` + request lifetime | Request flows |
 | D19 | Mounting and URLs | **Decided:** endpoints fixed under the issuer (an issuer with a path advised); metadata at the root; issuer origin equals the redirect URL's; janiform owns its whole issuer prefix, so a colliding app route is shadowed, never served (how: D19a) | Components |
 | D19a | How janiform keeps its paths | **Decided:** `compose(app)`: janiform's routes first, the app as fallback; the whole issuer prefix is reserved; no startup probe | Components |
 | D19b | A root issuer | **Decided:** `compose(app)` refuses an issuer with no path with a named `ConfigError`, before axum's panic; janiform alone on its own origin is supported | Components |
