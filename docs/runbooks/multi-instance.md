@@ -2,7 +2,7 @@
 
 **Status: design, not built.** This runbook describes deploying janiform's
 authorization server ([the #25 design](../authorization-server.md)) as it
-stands in #30 at `eca5559`. Every type and setting name is provisional. Where this page
+stands in #30 at `fd5454b`. Every type and setting name is provisional. Where this page
 and the design page or an ADR disagree, they are right and this page is
 stale. It is the first of four runbooks ([index](README.md)).
 
@@ -36,7 +36,9 @@ issuer URL.
    3). Bind the route to the session or login cookie. `/token`, `/revoke`,
    `/jwks`, the metadata documents and the protected resource need no
    stickiness.
-2. **A store that keeps the contract.** Every `GrantStore` and
+2. **A store that keeps the contract.** The reference backend is
+   Postgres, planned as increment 6, with its contract tests in CI as a
+   release criterion (D30). Every `GrantStore` and
    `SigningKeyStore` operation is linearizable (ADR-0012): a SQL backend
    uses a conditional `UPDATE … WHERE` and checks the row count. The
    store also enforces the admission caps on live codes and grants, per
@@ -75,7 +77,7 @@ exposing.
 | Grant, absolute | 30 days | operator | longer: a leaked refresh token is useful for longer; shorter: everyone signs in again more often |
 | Key rotation period | 6 hours | operator | longer: a key is exposed for longer; shorter: more key store writes, one per rotation |
 | Key publish lead | 1 hour | code | shorter: an idle remote validator may meet a new key cold, though the unknown-`kid` reload still succeeds (ADR-0014) |
-| Own key ring reload age | 5 min (D28) | code | longer: another instance accepts a compromised key for longer; shorter: more key store reads |
+| Own key ring hard deadline | 5 min (D28), reloaded before it | operator | longer: another instance accepts a compromised key for longer; shorter: more key store reads, and a store outage refuses bearer requests sooner (below) |
 | External key set refresh / hard deadline | 5 min / 15 min (D28) | operator | the same, for an external issuer |
 | Unknown-`kid` refetch interval | 60 s (ADR-0008) | code | longer: a new key is picked up later |
 | Issuance limit on `/token`, `I` and `B`, with a per-client share | none given (D12a) | operator | higher: more tokens a second, and a larger revocation list bound (below); lower: `/token` and `/revoke` answer 503 sooner |
@@ -142,8 +144,8 @@ retiring it (D5). Then:
   instance that made the call reloads its validator at once (ADR-0014);
 - a signer that loaded the old ring under 30 s ago may still sign one
   token with it (the signing budget, ADR-0014);
-- each instance's validator drops the old key when its ring is next
-  reloaded, within 5 minutes (D28);
+- each instance's validator drops the old key at its next ring reload,
+  within its 5-minute hard deadline (D28);
 - a remote validator drops it at its next key set refresh, within its
   deadline;
 - a token forged with the old key lives at most the access token lifetime
@@ -156,7 +158,7 @@ retiring it (D5). Then:
 | at once | `/token` answers 500: the signer keeps no ring to fall back to (ADR-0012, ADR-0014). No token is issued or refreshed. |
 | at once | the consent step cannot issue a code (`put_code`). A plain sign-in to the host uses its `SessionStore`, not these stores |
 | 30 s | the revocation list is stale: unseen revocations fall back to `exp`, or every bearer request answers 503 if the host chose fail-closed (D12) |
-| own ring's deadline | bearer requests are refused: the key set is past its deadline (D28, item 2) |
+| 5 min | bearer requests are refused: the own key ring is past its hard deadline (D28, item 2) |
 
 Recovery is a complete reload, not a new sign-in, which is why the
 fail-closed refusals are 503 and not an invalid token (D12).
@@ -182,16 +184,14 @@ entry is always written while it has live tokens.
 
 ## Open in the design
 
-Each of these is a number or a choice this runbook could not fill in:
+Each of these is a number or a choice the design does not give yet:
 
 1. The poll interval for the revocation list ("every few seconds", D12).
 2. Defaults for the admission caps on codes and grants (ADR-0012).
 3. Defaults for the issuance limit, `I` and `B`, and its per-client share
    (D12a).
-4. The own key ring's hard deadline (D28 gives the 5-minute reload age,
-   and a test with the deadline passing, but no value).
-5. Whether the access token lifetime should be a setting at all. It moves
+4. Whether the access token lifetime should be a setting at all. It moves
    the revocation fallback window, the list's size bound and `/token`
    load together (maintainer, janiform thread, 20:03Z).
-6. Whether `LOGIN_TTL` and `MAX_PENDING_LOGINS`, constants today, become
+5. Whether `LOGIN_TTL` and `MAX_PENDING_LOGINS`, constants today, become
    settings once a deployment has several instances.
