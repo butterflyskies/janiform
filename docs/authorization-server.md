@@ -289,14 +289,14 @@ pending authorization for the cookie (none, used, or older than
 sets `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options:
 DENY`, `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
 
-**Consent theming** (**Decision for review (D14)**). Janiform renders a
+**Consent theming** (**Decided (D14)**). Janiform renders a
 plain default page, with every string HTML-escaped. A host may supply a
 `ConsentRenderer` (new trait) that receives the scope declaration's
 entries for this request, a view of the client, the resource and the form
 fields janiform requires, and returns HTML; escaping is then the host's
 job, and the rustdoc says so. Janiform sets the headers above whoever
-renders. No template engine. Recommendation: as stated, the scope note's
-default.
+renders. No template engine, for now (maintainer: "for meow"); a built-in
+engine would be its own decision.
 
 **Remembered consent** (**Decided (D13)**: in increment 3, for
 pre-registered clients only). Consent is remembered per principal,
@@ -1286,7 +1286,7 @@ reasoning.
 | D12 | Revoking an access token | **Decided:** a revocation list of `(iss, jti)`, grant and subject-generation entries, held in memory behind `ArcSwap`, fed by store notice or poll; stale falls back to `exp` or fails closed, by host choice; size bounded by D12a | Request flows |
 | D12a | Bounding the revocation list | **Decided:** entries only for revocations with a live JWT (`live_until` on the grant and subject records, written atomically with issuance); grant and subject entries always written; issuance limited by a token bucket on `/token`, `/revoke` of an access token 503 over its share; entries ≤ 3 × JWTs issued in lifetime + 60 s | Request flows |
 | D13 | Remembered consent | **Decided:** in increment 3, for pre-registered clients only; CIMD clients always see the page | Request flows |
-| D14 | Consent theming | Plain default page; optional host `ConsentRenderer`; no template engine | Request flows |
+| D14 | Consent theming | **Decided:** plain default page; optional host `ConsentRenderer`; no template engine for now | Request flows |
 | D15 | Registration order | Pre-registered (increment 2), CIMD (5), DCR only if needed; clients as a value until DCR | ADR-0016 |
 | D16 | Loopback redirect ports | Any port for a loopback IP literal (RFC 8252 section 7.3); `localhost` exact | ADR-0016 |
 | D17 | Upstream login continuation | **Decided:** an id in the pending login; callback redirects to the consent route; ADR-0005 amended by increment 3 | Request flows |
