@@ -20,8 +20,10 @@
 //!   reloads the copy under the same interval but its own stamp: a
 //!   periodic attempt never spends the unknown-`kid` interval, nor the
 //!   reverse;
-//! - a token is accepted when its key is in the copy and the wall clock is
-//!   before its `exp`;
+//! - a token is accepted when its key is in the copy, the wall clock is
+//!   before its `exp`, and `exp` is at most the access token lifetime plus
+//!   60 s after the wall clock (D28: a wall clock stepped back far enough
+//!   refuses a token issued before the step);
 //! - a rotation through A replaces A's copy with the ring it wrote, at once;
 //!   B learns of it only by a reload.
 //!
@@ -139,7 +141,7 @@ impl Model {
         if self.age(&self.copies[h]).is_none_or(|a| a >= D) {
             return false;
         }
-        let live = self.wall < exp;
+        let live = self.wall < exp && exp - self.wall <= TTL + 60;
         if self.copies[h].keys.as_ref().unwrap().contains(kid) {
             return live;
         }

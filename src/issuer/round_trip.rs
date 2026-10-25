@@ -364,3 +364,37 @@ async fn resource_server_refuses_a_resource_or_scope_the_server_does_not_know() 
         Some(crate::OidcError::InvalidScope { .. })
     ));
 }
+
+/// D28, point 4: for janiform's own tokens, `exp − now ≤ access token
+/// lifetime + 60 s`, whatever `exp` a token carries. At the bound it is
+/// accepted; one second past it, refused with tag `lifetime`, whether the
+/// token was signed with a far `exp` or the host clock has stepped back
+/// since it was issued.
+#[tokio::test]
+async fn an_own_token_whose_exp_is_beyond_the_lifetime_and_60_s_is_refused() {
+    let store = Arc::new(MemorySigningKeyStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let h = host(store.clone(), clock.clone(), Settings::default()).await;
+    let ttl = Settings::default().ttl;
+    let token = h.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
+    let key = current_key(&*store).await;
+    let (header, claims) = parts(&token);
+    let with_exp = |exp: u64| {
+        let mut c = claims.clone();
+        c["exp"] = json!(exp);
+        sign(&header, &c, &key)
+    };
+    let now = super::harness::T0;
+    let at_bound = with_exp(now + ttl + 60);
+    let past_bound = with_exp(now + ttl + 61);
+    assert_eq!(h.refusal(1, &at_bound).await, None);
+    assert!(h.send(1, &at_bound).await.is_ok());
+    assert_eq!(h.refusal(1, &past_bound).await, Some(Refusal::Lifetime));
+    assert_eq!(h.send(1, &past_bound).await, Err(StatusCode::UNAUTHORIZED));
+    // An issued token, `exp − iat` the lifetime: a wall clock stepped back
+    // 60 s keeps it, 61 s refuses it.
+    clock.set(t0() - std::time::Duration::from_secs(60));
+    assert_eq!(h.refusal(1, &token).await, None);
+    clock.set(t0() - std::time::Duration::from_secs(61));
+    assert_eq!(h.refusal(1, &token).await, Some(Refusal::Lifetime));
+}

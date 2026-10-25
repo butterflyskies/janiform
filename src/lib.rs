@@ -209,7 +209,9 @@ impl Janiform {
     /// resource must be one the authorization server issues for, and its
     /// required scope a declared one; `iss` must be the authorization
     /// server's issuer; the keys are its key ring, read from the key store
-    /// in process; a required scope is granted by any scope that implies it
+    /// in process; `exp` may be at most the access token lifetime plus 60 s
+    /// after the host clock (D28), so a token signed with a compromised key
+    /// cannot carry a longer life; a required scope is granted by any scope that implies it
     /// ([`Scopes::satisfies`]); and the principal is the user's, named by
     /// the token's `jf_idp` among the configured upstream issuers, or with
     /// no `jf_idp` the client's, with the authorization server as issuer
@@ -296,6 +298,7 @@ impl Janiform {
                     server.own_keys.clone(),
                     vec![server.upstream.clone()],
                     server.scopes.clone(),
+                    server.config.access_token_ttl(),
                     resource,
                     challenges,
                 );

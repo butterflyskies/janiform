@@ -11,9 +11,11 @@
 //! its refusal answers with instead.
 //!
 //! With janiform's own authorization server configured (D22), the same
-//! checks run on its tokens with two differences of configuration: the key
-//! set is the key ring, read in process and refused past its deadline
-//! (D28), and the scope check uses the declaration's hierarchy (ADR-0015).
+//! checks run on its tokens with three differences of configuration: the
+//! key set is the key ring, read in process and refused past its deadline
+//! (D28), `exp` may be at most the access token lifetime plus 60 s after
+//! the host clock (D28), and the scope check uses the declaration's
+//! hierarchy (ADR-0015).
 //! After every other check the principal is mapped by `jf_idp` (ADR-0017):
 //! a configured upstream gives the user's principal, no claim gives the
 //! client's, and anything else is refused.
@@ -75,6 +77,11 @@ pub(crate) enum Refusal {
     /// One of janiform's own tokens whose `jf_idp` names no configured
     /// upstream issuer, or is not a string (ADR-0017).
     Upstream,
+    /// One of janiform's own tokens whose `exp` is further from the host
+    /// clock than the access token lifetime plus 60 s (D28): a token signed
+    /// with a compromised key may carry any `exp`, and this bounds what is
+    /// left of its life.
+    Lifetime,
 }
 
 impl Refusal {
@@ -94,6 +101,7 @@ impl Refusal {
             Refusal::Scope => "scope",
             Refusal::StaleKeys => "stale_keys",
             Refusal::Upstream => "upstream",
+            Refusal::Lifetime => "lifetime",
         }
     }
 }
@@ -182,6 +190,9 @@ enum Mode {
         upstreams: Vec<String>,
         /// The declaration the required scope is checked against.
         scopes: Scopes,
+        /// The most `exp − now` may be: the access token lifetime plus
+        /// 60 s (D28).
+        max_remaining: Duration,
     },
 }
 
@@ -247,19 +258,25 @@ impl Bearer {
 
     /// The validator for janiform's own tokens for `resource` (D22): `iss`
     /// is the authorization server's issuer, the keys are the ring's copy
-    /// `keys`, a required scope is checked with `scopes`, and `upstreams`
-    /// are the issuers a user token's `jf_idp` may name.
+    /// `keys`, a required scope is checked with `scopes`, `upstreams` are
+    /// the issuers a user token's `jf_idp` may name, and `exp` may be at
+    /// most `access_token_ttl` plus 60 s after the host clock (D28).
     pub(crate) fn own(
         issuer: &str,
         keys: Arc<OwnKeys>,
         upstreams: Vec<String>,
         scopes: Scopes,
+        access_token_ttl: Duration,
         resource: &ProtectedResource,
         challenges: Challenges,
     ) -> Self {
         Self {
             keys: Source::Own(keys),
-            mode: Mode::Own { upstreams, scopes },
+            mode: Mode::Own {
+                upstreams,
+                scopes,
+                max_remaining: access_token_ttl + EXP_ALLOWANCE,
+            },
             issuer: issuer.to_string(),
             resource: resource.resource().to_string(),
             scope: resource.scope().map(str::to_string),
@@ -390,6 +407,16 @@ impl Bearer {
         if now >= exp {
             return Err(Refusal::Expired);
         }
+        // D28: `exp − now ≤ access token lifetime + 60 s`, for janiform's
+        // own tokens, whatever `exp` a forged one carries.
+        if let Mode::Own { max_remaining, .. } = &self.mode {
+            if exp
+                .duration_since(now)
+                .is_ok_and(|left| left > *max_remaining)
+            {
+                return Err(Refusal::Lifetime);
+            }
+        }
         if let Some(nbf) = claims.nbf {
             let nbf = instant(nbf).ok_or(Refusal::NotYetValid)?;
             if now < nbf {
@@ -411,6 +438,10 @@ impl Bearer {
         }
     }
 }
+
+/// What D28 allows `exp − now` beyond the access token lifetime, for
+/// janiform's own tokens: 60 s.
+pub(crate) const EXP_ALLOWANCE: Duration = Duration::from_secs(60);
 
 /// The instant `secs` seconds after the epoch (a JWT NumericDate). `None`
 /// for a negative or non-finite value.
