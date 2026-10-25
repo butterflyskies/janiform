@@ -815,7 +815,9 @@ ADR-0014 records this.
    `src/clock.rs`): std `Instant` by default, drivable in tests. Janiform's
    own key ring has a hard deadline at 5 minutes (it is reloaded before
    it reaches it). An external key set is refreshed at 5 minutes, with a
-   hard deadline at 15 minutes, both host-configurable. The provider's `max-age` may cause an earlier
+   hard deadline at 15 minutes. All are host-configurable, the own ring's
+   as the external set's, so both key sources behave alike (maintainer,
+   janiform thread 1564045580265590995). The provider's `max-age` may cause an earlier
    refresh, never a later one. The age counts from the last *successful*
    load.
 2. **Past the deadline, fail closed.** Every request checks the deadline,
@@ -1431,7 +1433,7 @@ reasoning.
 | D25 | OpenID Connect discovery document | **Decided:** not published; janiform is not an OpenID Provider; RFC 8414 metadata only (the MCP specification, 2026-07-28, requires servers to offer at least one and clients to support both: Lain, Ari) | (this row) |
 | D26 | Public mint function | **Decided:** none; every token comes through `/token`; internal jobs use a service account (D21) | Host-facing surface |
 | D27 | New audit points and fields | **Decided:** `Authorize`, `Token`, `Revoke` (also the host's `revoke_grant` and `revoke_subject`); `client_id`, `grant_type`, `scope`, `resource`; refusal tag `auth_stale` for D18a; each addition a listed break | Audit |
-| D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring: hard deadline 5 min; an external key set refreshed at 5 min with a 15-min hard deadline, host-configurable, never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
+| D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring: hard deadline 5 min; an external key set refreshed at 5 min with a 15-min hard deadline; all host-configurable, alike for both key sources; never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
 | D29 | A resource URI whose path ends in `/` | **Decided:** kept exactly, not refused; its metadata is at `/.well-known/oauth-protected-resource` followed by the path, slash included (RFC 9728 section 3.1 removes only a slash straight after the host). Lifts the refusal of `058e453`; tracked on #24 | ADR-0011 |
 | D30 | A real store proven before release | **Decided:** Postgres, as increment 6; its contract tests in CI are a release criterion, not a gate on increments 1 to 5 | Increments |
 
