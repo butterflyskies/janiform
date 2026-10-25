@@ -11,13 +11,15 @@
 //! - each instance's copy has an age on the monotonic reading, from its
 //!   last successful load; a copy never loaded counts as past its deadline;
 //! - a request finding the copy half its deadline old or more reloads it,
-//!   if the interval has passed on the host clock since the last attempt
-//!   (or the wall clock has stepped back before it); the attempt is
+//!   if the interval has passed on the host clock since the last periodic
+//!   attempt (or the wall clock has stepped back before it); the attempt is
 //!   stamped whether or not the load succeeds, and a failed load leaves
 //!   the copy and its age as they were;
 //! - then, if the copy is at its deadline or past it, the token is refused;
 //! - a token whose key id the copy lacks, and whose claims could pass,
-//!   reloads the copy under the same interval and stamp;
+//!   reloads the copy under the same interval but its own stamp: a
+//!   periodic attempt never spends the unknown-`kid` interval, nor the
+//!   reverse;
 //! - a token is accepted when its key is in the copy and the wall clock is
 //!   before its `exp`;
 //! - a rotation through A replaces A's copy with the ring it wrote, at once;
@@ -33,7 +35,8 @@
 //! - a failed reload resetting the age;
 //! - no deadline (a stale copy kept for ever);
 //! - the deadline compared with `>` instead of `>=`;
-//! - a reload on every request (no interval).
+//! - a reload on every request (no interval);
+//! - one stamp shared by the periodic and the unknown-`kid` reload.
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -95,8 +98,10 @@ struct Copy {
     keys: Option<HashSet<String>>,
     /// The monotonic reading of its last successful load.
     loaded: i64,
-    /// The wall time of the last attempt to load it.
-    last: Option<i64>,
+    /// The wall time of the last periodic attempt to load it.
+    last_due: Option<i64>,
+    /// The wall time of the last unknown-`kid` attempt to load it.
+    last_kid: Option<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -108,18 +113,16 @@ struct Model {
 }
 
 impl Model {
-    fn interval_passed(&self, c: &Copy) -> bool {
-        c.last
-            .is_none_or(|l| self.wall < l || self.wall - l >= INTERVAL)
+    fn interval_passed(&self, last: Option<i64>) -> bool {
+        last.is_none_or(|l| self.wall < l || self.wall - l >= INTERVAL)
     }
 
     fn age(&self, c: &Copy) -> Option<i64> {
         c.keys.as_ref().map(|_| self.mono - c.loaded)
     }
 
-    /// One attempt to load copy `h` from `published`, stamped.
+    /// One attempt to load copy `h` from `published`. The caller stamps it.
     fn attempt(&mut self, h: usize, published: &HashSet<String>) {
-        self.copies[h].last = Some(self.wall);
         if !self.fail {
             self.copies[h].keys = Some(published.clone());
             self.copies[h].loaded = self.mono;
@@ -129,7 +132,8 @@ impl Model {
     /// Whether instance `h` accepts a token signed by `kid` with `exp`.
     fn send(&mut self, h: usize, kid: &str, exp: i64, published: &HashSet<String>) -> bool {
         let due = self.age(&self.copies[h]).is_none_or(|a| a >= D / 2);
-        if due && self.interval_passed(&self.copies[h]) {
+        if due && self.interval_passed(self.copies[h].last_due) {
+            self.copies[h].last_due = Some(self.wall);
             self.attempt(h, published);
         }
         if self.age(&self.copies[h]).is_none_or(|a| a >= D) {
@@ -139,9 +143,10 @@ impl Model {
         if self.copies[h].keys.as_ref().unwrap().contains(kid) {
             return live;
         }
-        if !live || !self.interval_passed(&self.copies[h]) {
+        if !live || !self.interval_passed(self.copies[h].last_kid) {
             return false;
         }
+        self.copies[h].last_kid = Some(self.wall);
         self.attempt(h, published);
         live && self.copies[h].keys.as_ref().unwrap().contains(kid)
     }
@@ -333,4 +338,38 @@ async fn a_new_keys_first_token_reloads_an_idle_copy_and_a_failed_reload_refuses
     store.fail.store(true, Ordering::SeqCst);
     assert_eq!(b.refusal(1, &third).await, Some(Refusal::NoKey));
     assert!(b.send(1, &first).await.is_ok(), "the copy is unchanged");
+}
+
+/// A routine reload does not spend the unknown-`kid` interval (ADR-0014:
+/// every instance accepts a new key from its first token unless forged
+/// tokens have spent that instance's interval). B reloads from half its
+/// deadline at 150 s; A rotates, with no Next key, at 160 s; B accepts the
+/// new key's first token at 170 s, inside the interval since its routine
+/// reload.
+#[tokio::test]
+async fn a_routine_reload_does_not_spend_the_unknown_kid_interval() {
+    let store = Arc::new(TestStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let a = host(store.clone(), clock.clone(), settings()).await;
+    let b = host(store.clone(), clock.clone(), settings()).await;
+    let first = a.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
+    // B's copy, loaded empty when it was built, learns the first key by
+    // the unknown-`kid` reload; its age then counts from now.
+    assert!(b.send(1, &first).await.is_ok());
+    clock.advance(Duration::from_secs(D as u64 / 2));
+    // A routine reload, from half the deadline: the copy's age is reset.
+    assert!(b.send(1, &first).await.is_ok());
+    assert_eq!(
+        b.server().own_keys.age(&b.clock),
+        Some(Duration::ZERO),
+        "no routine reload ran"
+    );
+    clock.advance(Duration::from_secs(10));
+    a.jf.rotate_signing_key(false).await.unwrap();
+    clock.advance(Duration::from_secs(10));
+    let second = a.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
+    assert!(
+        b.send(1, &second).await.is_ok(),
+        "the new key's first token is refused: the routine reload spent the interval"
+    );
 }

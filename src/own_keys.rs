@@ -8,7 +8,11 @@
 //! reload never resets the age. An unknown `kid` reloads it too, under
 //! ADR-0008's rules: one reload at a time, at most one attempt per interval
 //! on the host clock, the reload replacing the copy. The periodic reload and
-//! the unknown-`kid` reload share that one interval.
+//! the unknown-`kid` reload are each limited to one attempt per interval,
+//! on stamps of their own: a routine reload does not spend the unknown-`kid`
+//! interval, so every instance accepts a new key from its first token
+//! unless forged unknown-`kid` tokens have spent it (ADR-0014), and forged
+//! tokens cannot hold back the periodic reload.
 //!
 //! The copy only moves forward in the ring's generation: a ring older than
 //! the one it holds is never taken (see [`OwnKeys::take`]).
@@ -22,6 +26,15 @@ use openidconnect::core::CoreJsonWebKeySet;
 use crate::clock::Clock;
 use crate::jwks::holds;
 use crate::keys::{KeyRing, SigningKeyStore};
+
+/// The last attempt of each kind of reload, on the host clock.
+#[derive(Default)]
+struct Attempts {
+    /// The reload from half the deadline.
+    periodic: Option<SystemTime>,
+    /// The reload for a token whose key id the copy lacks.
+    unknown_kid: Option<SystemTime>,
+}
 
 /// One loaded copy of the published keys.
 struct Snapshot {
@@ -39,10 +52,10 @@ pub(crate) struct OwnKeys {
     /// `None` until the first successful load: a copy never loaded is past
     /// its deadline.
     snapshot: ArcSwapOption<Snapshot>,
-    /// When a reload was last attempted, failed or not, on the host clock.
-    /// The lock is held across the decision and the load, so one reload
-    /// runs at a time.
-    last_attempt: tokio::sync::Mutex<Option<SystemTime>>,
+    /// When each kind of reload was last attempted, failed or not, on the
+    /// host clock. The lock is held across the decision and the load, so
+    /// one reload of either kind runs at a time.
+    last_attempt: tokio::sync::Mutex<Attempts>,
     interval: Duration,
     deadline: Duration,
 }
@@ -56,7 +69,7 @@ impl OwnKeys {
         Self {
             store,
             snapshot: ArcSwapOption::empty(),
-            last_attempt: tokio::sync::Mutex::new(None),
+            last_attempt: tokio::sync::Mutex::new(Attempts::default()),
             interval,
             deadline,
         }
@@ -110,7 +123,9 @@ impl OwnKeys {
         }
     }
 
-    fn age(&self, clock: &Arc<dyn Clock>) -> Option<Duration> {
+    /// The copy's age on the monotonic reading, `None` before its first
+    /// successful load.
+    pub(crate) fn age(&self, clock: &Arc<dyn Clock>) -> Option<Duration> {
         self.snapshot
             .load()
             .as_ref()
@@ -135,8 +150,8 @@ impl OwnKeys {
             if let Some(mut last) = guard {
                 // Another request may have reloaded while this one waited.
                 let still_due = self.age(clock).is_none_or(|age| age >= self.deadline / 2);
-                if still_due && self.interval_passed(*last, clock.now()) {
-                    *last = Some(clock.now());
+                if still_due && self.interval_passed(last.periodic, clock.now()) {
+                    last.periodic = Some(clock.now());
                     self.load_now(clock).await;
                 }
             }
@@ -150,8 +165,9 @@ impl OwnKeys {
 
     /// Reloads the copy for a token whose header names `kid`, which the copy
     /// lacks, unless another request already brought it in while this one
-    /// waited, or the interval since the last attempt has not passed.
-    /// Returns whether the copy may now verify the token.
+    /// waited, or the interval since the last unknown-`kid` attempt has not
+    /// passed. A periodic reload does not count against it. Returns whether
+    /// the copy may now verify the token.
     pub(crate) async fn refresh(&self, kid: &str, clock: &Arc<dyn Clock>) -> bool {
         let mut last = self.last_attempt.lock().await;
         if self
@@ -162,11 +178,11 @@ impl OwnKeys {
         {
             return true;
         }
-        if !self.interval_passed(*last, clock.now()) {
+        if !self.interval_passed(last.unknown_kid, clock.now()) {
             return false;
         }
         // Stamped before the load is awaited, as ADR-0008 stamps a fetch.
-        *last = Some(clock.now());
+        last.unknown_kid = Some(clock.now());
         self.load_now(clock).await
     }
 
