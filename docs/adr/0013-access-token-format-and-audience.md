@@ -77,9 +77,10 @@ them).
 ## Consequences
 - A token is usable at one resource. A client that talks to two of the
   host's resources holds two tokens.
-- An access token cannot be revoked before `exp` at a validator that does
-  not consult the store (ADR-0010's does not); the short default lifetime
-  is the bound (design, D12 and D24).
+- An access token is revoked through janiform's revocation list, held
+  in memory at each instance (design, D12 and D24). A validator that
+  cannot see the list, or whose list is past its trusted age, has the
+  short default lifetime as its bound.
 - Increment 1's model test issues tokens from random inputs and checks
   that each is accepted for its resource with the expected principal, and
   that each one-field change (typ, alg, kid, iss, aud, exp at the

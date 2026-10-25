@@ -76,6 +76,10 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
   - `revoke_grant(grant)`: once it returns `Ok`, no `rotate_refresh` on
     that grant succeeds, and a `Pending` grant never activates.
     Revocation is sticky.
+  - `revoke_subject(issuer, subject)` revokes every grant of that
+    principal and advances the subject's generation in one step; a grant
+    reserved by `take_code` records the generation in its own
+    linearizable step, so the two are ordered by the store (design, D12).
   - **Admission limits.** Authentication bounds who writes, not how
     often. The store holds a cap on live codes and on live grants, per
     principal and per client: `put_code`, and the grant reservation in

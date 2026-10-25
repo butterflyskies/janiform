@@ -409,14 +409,56 @@ as long as the grant could live.
   refresh token in it.
 - A refresh token of another client, an unknown token, or garbage: no
   change.
-- An access token (**Decision for review (D12)**): recommendation, no
-  change. It stays valid until `exp` at every validator, including
-  janiform's, which consults no store per request (D24). RFC 7009
-  section 2 says implementations MUST support revoking refresh tokens and
-  SHOULD support revoking access tokens, so this recommendation departs
-  from a SHOULD; the short access token lifetime is the bound. The
-  alternative, a grant reference in the token and a store read on every
-  bearer request, can come later.
+- An access token (**Decision for review (D12)**): its `(iss, jti)` is
+  added to the revocation list, and janiform's validator refuses it from
+  then on (below). RFC 7009 section 2 says implementations MUST support
+  revoking refresh tokens and SHOULD support revoking access tokens;
+  this supports both.
+
+**The revocation list** (**Decision for review (D12)**; maintainer's
+direction, #30 design thread, with Ari, Janus and Lain). Every issued
+token carries its grant id (`jf_grant`, user tokens) and its subject's
+generation (`jf_gen`) beside `jti`. The store holds a list of three
+kinds of entry:
+
+- `(iss, jti)`: one access token, written by `/revoke`. Keyed by issuer
+  as well, since `jti` is unique only per issuer (RFC 9068), and written
+  only for janiform's own issuer.
+- a grant id: written when a grant is revoked (`/revoke` with a refresh
+  token, refresh reuse, `revoke_grant`). It refuses every token of that
+  grant, with no time test.
+- a subject's cutoff generation: written by `revoke_subject`, which
+  advances the subject's generation in the store in the same step as it
+  revokes the subject's grants. A grant records the generation current
+  when it is created, and its tokens carry it; a token whose generation
+  is below the cutoff is refused. A new sign-in after the revocation
+  makes a grant at the new generation and passes. The order comes from
+  the store, not from clocks, so equal timestamps and a clock set back
+  cannot misorder a grant and a revocation.
+
+An entry lives for one access token lifetime plus 60 s of skew from when
+it is written; after that no token it could match is still valid.
+
+**Each instance holds the list in memory** behind an `ArcSwap`, so the
+validator reads no store on a request (D24). A revocation made on this
+instance is swapped in at once. Revocations made on another instance
+arrive by the store's change notice where the backend has one (for
+example Postgres `LISTEN/NOTIFY`), and otherwise by a poll every few
+seconds; the poll stays as the floor either way, so a missed notice
+never looks fresh. With one instance there is nothing to poll.
+
+**Bounds.** The list in memory has a host-set cap on entries (default
+10,000). The list has a maximum trusted age (default 30 s): a failed
+poll keeps the old list and its age, and never counts as fresh. Past
+that age, or when the list overflows its cap, the instance is stale:
+it still refuses every entry it holds until that entry expires, and a
+revocation it has not seen falls back to `exp` (at most the access token
+lifetime), or, if the host chose fail-closed, every bearer request is
+refused until the list is fresh again. Overflow and staleness are logged
+at warn and audited.
+
+A remote resource server that validates by key set cannot see the list;
+for it, `exp` is the bound.
 
 The answer is 200 with an empty body in every case above (RFC 7009
 section 2.2), so the endpoint does not reveal whether a token existed.
@@ -474,6 +516,8 @@ ADR-0013 records this. Header and claims, exactly:
 | claims | `exp` | `iat` + access token lifetime |
 | claims | `jti` | 16 random bytes (128 bits), base64url; required, not tracked |
 | claims | `jf_idp` | user tokens only: the upstream issuer (ADR-0017) |
+| claims | `jf_grant` | user tokens only: the grant's id, opaque (D12) |
+| claims | `jf_gen` | the subject's generation when the grant (or, for a service, the token) was made (D12) |
 
 No `nbf`, `crit`, `cty`, `auth_time`, `acr`, `amr` or personal data
 (name, email). RFC 9068 section 2.2 requires `iss`, `exp`, `aud`, `sub`,
@@ -713,7 +757,8 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 | `refresh(digest) -> Option<RefreshView>` | a read, used for the early checks |
 | `rotate_refresh(presented, next, now) -> Rotated(grant) \| Reused { grant } \| Unknown` | one step: if `presented` is current, unused, unexpired and the grant live, mark it used and make `next` current; if it is a used token of a live grant, revoke the grant in the same step, whether or not the used token has expired. Used digests are kept until the grant's absolute end |
 | `revoke_grant(grant)` | after `Ok`, no rotation of that grant succeeds, and a `Pending` grant never activates: revocation is sticky |
-| `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant` |
+| `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12) |
+| `revoke_token(issuer, jti, until)` / `revocations_since(cursor)` | the revocation list: an entry is written with its expiry; the read returns entries after a cursor, for the poll (D12) |
 | `consent` / `put_consent` / `revoke_consent` | only with D13's remembered consent |
 
 `SigningKeyStore` (new):
@@ -937,8 +982,10 @@ that bear on it. A row with no test yet is marked open.
   3.11 and 3.12; see the table in [Security
   invariants](#security-invariants)).
 - **Refresh token theft and reuse.** Rotation on every use, reuse
-  revoking the family (20), digests in the store (13). The access tokens
-  already issued live until `exp` (D12, D24).
+  revoking the family (20), digests in the store (13). The family's
+  access tokens are refused through the revocation list (D12); at a
+  remote validator, or past a stale list's deadline, they live until
+  `exp`.
 - **Open redirect.** Exact redirect matching (14); errors before the
   redirect is trusted go to janiform's own page; the upstream login's
   continuation is an id janiform holds, never a URL (D17); no
@@ -1049,6 +1096,12 @@ the validator half extends it. Tests prove:
   which the tests must catch;
 - the access token conformance table of [Access tokens](#access-tokens),
   run against both modes;
+- **revocation ordering** (D12), per store backend: a sign-in and a
+  `revoke_subject` racing, a refresh in flight across `revoke_subject`,
+  two grants made in the same millisecond, and a clock set back across
+  a revocation; each ordered by the subject generation, never by a
+  timestamp. Also a stale list (keeps refusing what it holds, falls back
+  to `exp` or fails closed, as configured) and an overflowing one;
 - **rotation under concurrency** (D5): a signer paused after `load()`
   across one and then two rotations; within the 30 s budget the token
   verifies through its `exp`, past it the signer retries on the new ring
@@ -1139,7 +1192,7 @@ reasoning.
 | D9 | Request with no scope | **Decided:** the host's default, a required choice: `DefaultScopes::Some(names)`, or `DefaultScopes::None` for an empty scope | ADR-0015 |
 | D10 | Unknown requested scope | **Decided:** refuse with `invalid_scope`; an unknown name is a configuration or protocol mismatch, so the client's intent cannot be known | ADR-0015 |
 | D11 | Refresh rotation and reuse | **Decided:** rotate for every client; strict, no grace window | Request flows |
-| D12 | Revoking an access token | No effect before `exp`; documented | Request flows |
+| D12 | Revoking an access token | A revocation list of `(iss, jti)`, grant and subject-generation entries, held in memory behind `ArcSwap`, fed by store notice or poll; stale or overflowing falls back to `exp` or fails closed, by host choice | Request flows |
 | D13 | Remembered consent | None in increment 3; later only for pre-registered clients | Request flows |
 | D14 | Consent theming | Plain default page; optional host `ConsentRenderer`; no template engine | Request flows |
 | D15 | Registration order | Pre-registered (increment 2), CIMD (5), DCR only if needed; clients as a value until DCR | ADR-0016 |
@@ -1151,7 +1204,7 @@ reasoning.
 | D21 | Client secrets | Host gives SHA-256 digests of 256-bit random secrets; Basic or post; no `private_key_jwt` yet | ADR-0016 |
 | D22 | How a host validates janiform's tokens | `resource_server` switches to the in-process issuer when one is configured; metadata names it | Host-facing surface |
 | D23 | `resource` at client credentials | Required, as at the code grant | ADR-0013 |
-| D24 | Store read per bearer request | None; grant revocation does not end live access tokens. (Issuance reads the key store once per token, at `/token`, not per bearer request) | Request flows |
+| D24 | Store read per bearer request | None; the revocation list is read by each instance's poll or notice, not per request (D12). (Issuance reads the key store once per token, at `/token`, not per bearer request) | Request flows |
 | D25 | OpenID Connect discovery document | Not published; janiform is not an OpenID Provider; RFC 8414 metadata only | (this row) |
 | D26 | Public mint function | None | Host-facing surface |
 | D27 | New audit points and fields | `Authorize`, `Token`, `Revoke`; `client_id`, `grant_type`, `scope`, `resource` | Audit |
