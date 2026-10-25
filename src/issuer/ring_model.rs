@@ -53,7 +53,7 @@ use crate::config::{AuthorizationServerConfig, ProviderConfig};
 use crate::keys::{
     CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningKeyStore,
 };
-use crate::scopes::{DefaultScopes, Scopes};
+use crate::scopes::{DefaultScopes, Scope, Scopes};
 use crate::BoxFut;
 
 /// The rotation period, publish lead and access token lifetime, in
@@ -134,7 +134,13 @@ pub(crate) fn server(store: Arc<TestStore>) -> AuthorizationServer {
             .with_access_token_ttl(Duration::from_secs(A as u64))
             .with_key_rotation_period(Duration::from_secs(P as u64))
             .with_key_publish_lead(Duration::from_secs(L as u64)),
-        Scopes::new([], DefaultScopes::None).unwrap(),
+        // The scopes `issue_model` treats as declared; the ring model
+        // issues with none and does not read them.
+        Scopes::new(
+            ["notes:read", "notes:write", "admin"].map(|n| Scope::new(n, n)),
+            DefaultScopes::None,
+        )
+        .unwrap(),
         store,
         &ProviderConfig::new("https://idp.test", "app", "https://app.test/auth/callback"),
     )
