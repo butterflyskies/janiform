@@ -24,6 +24,9 @@ cedar-policy = { version = "4.14.0", default-features = false, features = ["deci
 arc-swap = "1.9.3"
 serde_json = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", default-features = false, features = ["sync"] }
+# Already in the tree through openidconnect: the RFC 7638 key thumbprint of
+# a signing key (ADR-0014).
+sha2 = { version = "0.10", default-features = false }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["query", "json", "tokio", "http1"] }

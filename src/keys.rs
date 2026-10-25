@@ -1,0 +1,576 @@
+//! The authorization server's signing keys (ADR-0014): the key ring and its
+//! states, the host-supplied store that holds it (ADR-0012), and the lazy
+//! rotation janiform runs on it.
+//!
+//! A key is Next (published, not signing; at most one), Current (published
+//! and signing; exactly one in a ring that has keys) or Retired (published
+//! until its retirement plus the access token lifetime). The ring carries a
+//! generation, and every change is one compare-and-set on it.
+
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+use base64::Engine as _;
+use openidconnect::core::{CoreEdDsaPrivateSigningKey, CoreJsonWebKey, CoreJwsSigningAlgorithm};
+use openidconnect::PrivateSigningKey as _;
+use rand::TryRngCore as _;
+use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
+
+use crate::BoxFut;
+
+/// The fixed 16-byte PKCS#8 DER prefix of an Ed25519 private key (RFC 8410,
+/// section 7); the 32-byte seed follows it.
+const PKCS8_ED25519_PREFIX: [u8; 16] = [
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+
+/// Where a key stands in its ring (ADR-0014).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum KeyState {
+    /// Published, not yet signing.
+    Next,
+    /// Published and signing, since `since` on the host clock.
+    Current {
+        /// When the key became Current.
+        since: SystemTime,
+    },
+    /// Published, no longer signing, since `at` on the host clock; dropped
+    /// once the access token lifetime has passed since then.
+    Retired {
+        /// When the key was retired.
+        at: SystemTime,
+    },
+}
+
+/// One Ed25519 signing key of a [`KeyRing`]: its 32-byte seed, when it was
+/// made, and its state. Its `Debug` output never shows the seed.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StoredKey", into = "StoredKey")]
+pub struct SigningKey {
+    seed: [u8; 32],
+    created_at: SystemTime,
+    state: KeyState,
+    /// The public key, base64url, as the published key set's `x`.
+    x: String,
+    /// The RFC 7638 thumbprint of the public key.
+    kid: String,
+}
+
+/// A [`SigningKey`] as it is stored: its seed base64url.
+#[derive(Serialize, Deserialize)]
+struct StoredKey {
+    seed: String,
+    created_at: SystemTime,
+    state: KeyState,
+}
+
+impl TryFrom<StoredKey> for SigningKey {
+    type Error = String;
+
+    fn try_from(stored: StoredKey) -> Result<Self, String> {
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&stored.seed)
+            .map_err(|_| "a key's seed is base64url".to_string())?;
+        let seed: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| "a key's seed is 32 bytes".to_string())?;
+        Ok(SigningKey::new(seed, stored.created_at, stored.state))
+    }
+}
+
+impl From<SigningKey> for StoredKey {
+    fn from(key: SigningKey) -> Self {
+        StoredKey {
+            seed: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.seed),
+            created_at: key.created_at,
+            state: key.state,
+        }
+    }
+}
+
+impl SigningKey {
+    pub(crate) fn new(seed: [u8; 32], created_at: SystemTime, state: KeyState) -> Self {
+        let x = public_x(&seed);
+        let kid = thumbprint(&x);
+        Self {
+            seed,
+            created_at,
+            state,
+            x,
+            kid,
+        }
+    }
+
+    /// The key id: the RFC 7638 thumbprint of the public key, base64url.
+    pub fn kid(&self) -> &str {
+        &self.kid
+    }
+
+    /// The key's state.
+    pub fn state(&self) -> KeyState {
+        self.state
+    }
+
+    /// When the key was made, on the host clock.
+    pub fn created_at(&self) -> SystemTime {
+        self.created_at
+    }
+
+    /// The public half as a published JWK (RFC 8037): `kty` `OKP`, `crv`
+    /// `Ed25519`, `x`, `use` `sig`, `alg` `EdDSA` and `kid`. Never `d`.
+    #[allow(dead_code)] // inc1-later: used by issuance and the validator
+    pub(crate) fn public_jwk(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": self.x,
+            "use": "sig",
+            "alg": "EdDSA",
+            "kid": self.kid,
+        })
+    }
+
+    /// The public half as the validator reads it.
+    #[allow(dead_code)] // inc1-later: used by issuance and the validator
+    pub(crate) fn verification_key(&self) -> CoreJsonWebKey {
+        serde_json::from_value(self.public_jwk()).expect("a written-out OKP JWK parses")
+    }
+
+    /// The EdDSA signature of `input` with this key.
+    #[allow(dead_code)] // inc1-later: used by issuance and the validator
+    pub(crate) fn sign(&self, input: &[u8]) -> Vec<u8> {
+        private_key(&self.seed)
+            .sign(&CoreJwsSigningAlgorithm::EdDsa, input)
+            .expect("an Ed25519 key signs with EdDSA")
+    }
+}
+
+impl std::fmt::Debug for SigningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SigningKey")
+            .field("kid", &self.kid)
+            .field("state", &self.state)
+            .field("created_at", &self.created_at)
+            .field("seed", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The authorization server's signing keys, with the generation the
+/// store's compare-and-set reads (ADR-0012, ADR-0014).
+///
+/// A ring with keys has exactly one Current key and at most one Next key,
+/// with no key id twice; no other ring can be built or read back, so a
+/// store cannot hand janiform one. [`KeyRing::default`] is the empty ring
+/// of a store never written, generation 0. A host's store persists a ring
+/// through its `Serialize` and `Deserialize` implementations, which carry
+/// the private seeds: the host protects them at rest. Its `Debug` output
+/// never shows a seed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StoredRing")]
+pub struct KeyRing {
+    generation: u64,
+    keys: Vec<SigningKey>,
+}
+
+#[derive(Deserialize)]
+struct StoredRing {
+    generation: u64,
+    keys: Vec<SigningKey>,
+}
+
+impl TryFrom<StoredRing> for KeyRing {
+    type Error = String;
+
+    fn try_from(stored: StoredRing) -> Result<Self, String> {
+        KeyRing::checked(stored.generation, stored.keys)
+    }
+}
+
+impl KeyRing {
+    /// The ring, if its keys are a valid ring: none, or exactly one
+    /// Current, at most one Next, and no key id twice.
+    pub(crate) fn checked(generation: u64, keys: Vec<SigningKey>) -> Result<Self, String> {
+        if !keys.is_empty() {
+            let current = keys
+                .iter()
+                .filter(|k| matches!(k.state, KeyState::Current { .. }))
+                .count();
+            if current != 1 {
+                return Err("a ring with keys has exactly one Current key".into());
+            }
+            if keys.iter().filter(|k| k.state == KeyState::Next).count() > 1 {
+                return Err("a ring has at most one Next key".into());
+            }
+            for (i, k) in keys.iter().enumerate() {
+                if keys[..i].iter().any(|o| o.kid == k.kid) {
+                    return Err("a ring holds each key once".into());
+                }
+            }
+        }
+        Ok(Self { generation, keys })
+    }
+
+    /// The generation the store compares on: 0 for a store never written,
+    /// one more on every change janiform writes.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The keys, Next, Current and Retired, in no particular order.
+    pub fn keys(&self) -> &[SigningKey] {
+        &self.keys
+    }
+
+    /// The Current key, if the ring has keys.
+    pub(crate) fn current(&self) -> Option<&SigningKey> {
+        self.keys
+            .iter()
+            .find(|k| matches!(k.state, KeyState::Current { .. }))
+    }
+
+    /// The published key set (RFC 7517): the public half of every key in
+    /// the ring, Next, Current and Retired.
+    #[allow(dead_code)] // inc1-later: used by issuance and the validator
+    pub(crate) fn published(&self) -> serde_json::Value {
+        let keys: Vec<_> = self.keys.iter().map(SigningKey::public_jwk).collect();
+        serde_json::json!({ "keys": keys })
+    }
+}
+
+/// The outcome of [`SigningKeyStore::replace`]: whether the stored ring
+/// still had the expected generation, and so was replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareAndSet {
+    /// The stored ring had the expected generation and was replaced.
+    Replaced,
+    /// The stored ring had another generation and is unchanged.
+    Conflict,
+}
+
+/// A key store backend failed.
+#[derive(Debug, thiserror::Error)]
+pub enum KeyStoreError {
+    /// The backend reported an error.
+    #[error("signing key store backend error: {0}")]
+    Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// Host-supplied storage for the authorization server's key ring
+/// (ADR-0012). Every instance of the host shares one.
+///
+/// Methods return boxed futures so the trait is dyn-compatible and can be
+/// held as `Arc<dyn SigningKeyStore>`.
+pub trait SigningKeyStore: Send + Sync + 'static {
+    /// A consistent snapshot of the ring. A store never written returns
+    /// [`KeyRing::default`], the empty ring with generation 0. Janiform
+    /// calls it before every signing.
+    fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>>;
+
+    /// Stores `ring` only if the stored ring still has generation
+    /// `expected_generation`, in one linearizable step, and says which way
+    /// it went.
+    fn replace(
+        &self,
+        expected_generation: u64,
+        ring: KeyRing,
+    ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>>;
+}
+
+/// An in-process key store for tests and examples. Its keys do not survive
+/// a restart and are not shared between processes.
+#[derive(Debug, Default)]
+pub struct MemorySigningKeyStore {
+    ring: Mutex<KeyRing>,
+}
+
+impl MemorySigningKeyStore {
+    fn ring(&self) -> std::sync::MutexGuard<'_, KeyRing> {
+        // A panic while holding the lock cannot leave the ring half-written:
+        // every critical section is one clone, or one comparison and one
+        // assignment.
+        self.ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl SigningKeyStore for MemorySigningKeyStore {
+    fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
+        let ring = self.ring().clone();
+        Box::pin(async move { Ok(ring) })
+    }
+
+    fn replace(
+        &self,
+        expected_generation: u64,
+        ring: KeyRing,
+    ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
+        let outcome = {
+            let mut stored = self.ring();
+            if stored.generation == expected_generation {
+                *stored = ring;
+                CompareAndSet::Replaced
+            } else {
+                CompareAndSet::Conflict
+            }
+        };
+        Box::pin(async move { Ok(outcome) })
+    }
+}
+
+/// The times rotation reads (ADR-0014; defaults D6).
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)] // inc1-later: read by `plan`, which issuance calls
+pub(crate) struct Rotation {
+    /// How long a key is Current.
+    pub(crate) period: Duration,
+    /// How long a Next key is published before it becomes Current.
+    pub(crate) lead: Duration,
+    /// How long a Retired key stays published: the access token lifetime.
+    pub(crate) retired_window: Duration,
+}
+
+/// How long ago `then` was at `now`; zero when the clock has stepped back
+/// before it.
+fn age(then: SystemTime, now: SystemTime) -> Duration {
+    now.duration_since(then).unwrap_or(Duration::ZERO)
+}
+
+/// The ring lazy rotation writes at `now`, or `None` when it has nothing to
+/// change (ADR-0014). `seed` is used for a new key, if one is made.
+///
+/// - An empty ring gains a Current key, with no publish lead.
+/// - Retired keys whose window has passed are dropped.
+/// - When the Current key has been Current for the rotation period and the
+///   Next key has been published for the lead, Next becomes Current and
+///   Current becomes Retired.
+/// - Otherwise, when the Current key has been Current for the period less
+///   the lead and there is no Next key, a Next key is made.
+#[allow(dead_code)] // inc1-later: called by issuance
+pub(crate) fn plan(
+    ring: &KeyRing,
+    now: SystemTime,
+    r: &Rotation,
+    seed: [u8; 32],
+) -> Option<KeyRing> {
+    let mut keys = ring.keys.clone();
+    if keys.is_empty() {
+        keys.push(SigningKey::new(seed, now, KeyState::Current { since: now }));
+        return Some(next_generation(ring, keys));
+    }
+    let before = keys.len();
+    keys.retain(
+        |k| !matches!(k.state, KeyState::Retired { at } if age(at, now) >= r.retired_window),
+    );
+    let mut changed = keys.len() != before;
+    let since = match ring.current().map(|k| k.state) {
+        Some(KeyState::Current { since }) => since,
+        _ => unreachable!("a ring with keys has a Current key"),
+    };
+    let next = keys.iter().position(|k| k.state == KeyState::Next);
+    let current_age = age(since, now);
+    match next {
+        Some(n) if current_age >= r.period && age(keys[n].created_at, now) >= r.lead => {
+            for k in &mut keys {
+                if matches!(k.state, KeyState::Current { .. }) {
+                    k.state = KeyState::Retired { at: now };
+                }
+            }
+            keys[n].state = KeyState::Current { since: now };
+            changed = true;
+        }
+        None if current_age >= r.period.saturating_sub(r.lead) => {
+            keys.push(SigningKey::new(seed, now, KeyState::Next));
+            changed = true;
+        }
+        _ => {}
+    }
+    changed.then(|| next_generation(ring, keys))
+}
+
+/// The ring after the host's immediate rotation away from the key `from`
+/// (ADR-0014), or `None` when there is nothing left to do.
+///
+/// When `from` is still Current, the Next key becomes Current, or with no
+/// Next key a new key made from `seed` does; `from` is retired, or dropped
+/// when `compromised`. When `from` is no longer Current, another rotation
+/// has already moved off it: with `compromised` it is dropped if the ring
+/// still holds it, and otherwise nothing is left to do. Expired Retired
+/// keys are dropped in any write.
+pub(crate) fn rotate_away(
+    ring: &KeyRing,
+    from: &str,
+    compromised: bool,
+    now: SystemTime,
+    r: &Rotation,
+    seed: [u8; 32],
+) -> Option<KeyRing> {
+    let held = ring.keys.iter().find(|k| k.kid == from)?;
+    let is_current = matches!(held.state, KeyState::Current { .. });
+    if !is_current && !compromised {
+        return None;
+    }
+    let mut keys: Vec<SigningKey> = ring
+        .keys
+        .iter()
+        .filter(
+            |k| !matches!(k.state, KeyState::Retired { at } if age(at, now) >= r.retired_window),
+        )
+        .cloned()
+        .collect();
+    if compromised {
+        keys.retain(|k| k.kid != from);
+    }
+    if is_current {
+        for k in &mut keys {
+            if matches!(k.state, KeyState::Current { .. }) {
+                k.state = KeyState::Retired { at: now };
+            }
+        }
+        match keys.iter_mut().find(|k| k.state == KeyState::Next) {
+            Some(next) => next.state = KeyState::Current { since: now },
+            None => keys.push(SigningKey::new(seed, now, KeyState::Current { since: now })),
+        }
+    }
+    Some(next_generation(ring, keys))
+}
+
+fn next_generation(ring: &KeyRing, keys: Vec<SigningKey>) -> KeyRing {
+    KeyRing {
+        generation: ring.generation + 1,
+        keys,
+    }
+}
+
+/// A fresh 32-byte seed from the operating system's random number
+/// generator (RFC 8725, section 3.5; ADR-0014).
+pub(crate) fn fresh_seed() -> Result<[u8; 32], rand::rand_core::OsError> {
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.try_fill_bytes(&mut seed)?;
+    Ok(seed)
+}
+
+/// `seed` as an Ed25519 private key in PKCS#8 PEM: the fixed DER prefix,
+/// then the seed, base64 in a `PRIVATE KEY` block (ADR-0014).
+pub(crate) fn ed25519_pem(seed: &[u8; 32]) -> String {
+    let mut der = PKCS8_ED25519_PREFIX.to_vec();
+    der.extend_from_slice(seed);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    format!("-----BEGIN PRIVATE KEY-----\n{b64}\n-----END PRIVATE KEY-----\n")
+}
+
+fn private_key(seed: &[u8; 32]) -> CoreEdDsaPrivateSigningKey {
+    CoreEdDsaPrivateSigningKey::from_ed25519_pem(&ed25519_pem(seed), None)
+        .expect("the PKCS#8 wrapper of a 32-byte seed is a valid Ed25519 key")
+}
+
+/// The public key of `seed`, base64url, read from the verification key
+/// openidconnect derives.
+fn public_x(seed: &[u8; 32]) -> String {
+    let jwk =
+        serde_json::to_value(private_key(seed).as_verification_key()).expect("a JWK serializes");
+    jwk["x"]
+        .as_str()
+        .expect("an Ed25519 verification key has x")
+        .to_string()
+}
+
+/// The RFC 7638 thumbprint of an Ed25519 public key: SHA-256 over its
+/// required members in lexicographic order, with no whitespace, base64url.
+fn thumbprint(x: &str) -> String {
+    let canonical = format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x}"}}"#);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(canonical))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::{ed25519_pem, KeyRing, KeyState, SigningKey};
+
+    fn t0() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)
+    }
+
+    #[test]
+    fn the_pkcs8_wrapper_is_the_fixed_prefix_and_the_seed() {
+        use base64::Engine as _;
+        let seed = [7u8; 32];
+        let pem = ed25519_pem(&seed);
+        let b64 = pem
+            .strip_prefix("-----BEGIN PRIVATE KEY-----\n")
+            .and_then(|p| p.strip_suffix("\n-----END PRIVATE KEY-----\n"))
+            .unwrap();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        assert_eq!(der.len(), 48);
+        assert_eq!(&der[16..], &seed);
+    }
+
+    // RFC 8037, appendix A.1 and A.3: the Ed25519 key whose seed is
+    // 9d61b19d…7f60 has x = 11qYAYKx…Nyo and thumbprint kPrK_qmx…Ec2s.
+    #[test]
+    fn the_key_id_is_the_rfc_7638_thumbprint_of_rfc_8037s_example() {
+        let seed: [u8; 32] = [
+            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
+            0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03,
+            0x1c, 0xae, 0x7f, 0x60,
+        ];
+        let key = SigningKey::new(seed, t0(), KeyState::Next);
+        assert_eq!(key.x, "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo");
+        assert_eq!(key.kid(), "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k");
+    }
+
+    #[test]
+    fn no_debug_output_or_published_key_carries_the_seed() {
+        let seed = [0xA5u8; 32];
+        let key = SigningKey::new(seed, t0(), KeyState::Current { since: t0() });
+        let ring = KeyRing::checked(1, vec![key.clone()]).unwrap();
+        let shown = format!("{ring:?} {key:?}");
+        use base64::Engine as _;
+        for enc in [
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(seed),
+            base64::engine::general_purpose::STANDARD.encode(seed),
+            format!("{:?}", seed),
+            "165, 165".to_string(),
+        ] {
+            assert!(!shown.contains(&enc), "{shown}");
+        }
+        let published = ring.published();
+        let jwk = published["keys"][0].as_object().unwrap();
+        let mut members: Vec<_> = jwk.keys().cloned().collect();
+        members.sort();
+        assert_eq!(members, ["alg", "crv", "kid", "kty", "use", "x"]);
+        assert_eq!(jwk["kty"], "OKP");
+        assert_eq!(jwk["crv"], "Ed25519");
+        assert_eq!(jwk["use"], "sig");
+        assert_eq!(jwk["alg"], "EdDSA");
+    }
+
+    #[test]
+    fn only_a_valid_ring_can_be_built_or_read_back() {
+        let k = |b: u8, state| SigningKey::new([b; 32], t0(), state);
+        let cur = |b| k(b, KeyState::Current { since: t0() });
+        assert!(KeyRing::checked(0, vec![]).is_ok());
+        assert!(KeyRing::checked(3, vec![cur(1), k(2, KeyState::Next)]).is_ok());
+        assert!(KeyRing::checked(3, vec![k(2, KeyState::Next)]).is_err());
+        assert!(KeyRing::checked(3, vec![cur(1), cur(2)]).is_err());
+        assert!(
+            KeyRing::checked(3, vec![cur(1), k(2, KeyState::Next), k(3, KeyState::Next)]).is_err()
+        );
+        assert!(KeyRing::checked(3, vec![cur(1), k(1, KeyState::Retired { at: t0() })]).is_err());
+
+        let ring = KeyRing::checked(4, vec![cur(1), k(2, KeyState::Retired { at: t0() })]).unwrap();
+        let json = serde_json::to_string(&ring).unwrap();
+        let back: KeyRing = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ring);
+        // Two Current keys written by hand are refused on the way back in.
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["keys"][1]["state"] = v["keys"][0]["state"].clone();
+        assert!(serde_json::from_value::<KeyRing>(v).is_err());
+    }
+}
