@@ -1133,6 +1133,8 @@ dependencies = [
  "base64 0.22.1",
  "cedar-policy",
  "chrono",
+ "curve25519-dalek",
+ "ed25519-dalek",
  "http",
  "openidconnect",
  "p256",

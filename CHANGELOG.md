@@ -63,7 +63,11 @@ release has to change.
   names the authorization server's issuer and the advertised scopes. The
   resource must be one the authorization server issues for
   (`OidcError::InvalidUrl`), and a required scope a declared one
-  (`OidcError::InvalidScope`).
+  (`OidcError::InvalidScope`). Its EdDSA signatures are verified with
+  ed25519-dalek's `verify_strict`, which refuses a small-order public key
+  or `R` (D32, RFC 8725 section 3.4), and a refusal is tagged `signature`
+  as before; an external authorization server's tokens stay on
+  openidconnect's plain `verify`.
 - `Clock::monotonic`, a monotonic reading with a default from `Instant`.
   `ManualClock` drives it: `advance` moves it with the wall time, and
   `set` moves the wall time only.

@@ -8,9 +8,11 @@ compare-and-set before each signing with the 30 s signing budget, and
 the own validator's copy of the ring (`src/own_keys.rs`): reloaded from
 half its deadline and on an unknown `kid`, each on its own stamp of the
 interval, refused past its hard deadline on the monotonic reading (D28),
-and moving only forward in generation. EdDSA is still verified by
-openidconnect's plain `verify`, not `verify_strict` (design, RFC 8725
-section 3.4), and the published key set has no route yet.
+and moving only forward in generation. The own validator verifies
+EdDSA with ed25519-dalek's `verify_strict` (D32, RFC 8725 section 3.4;
+`src/bearer.rs`), refusing a small-order public key or `R`; an external
+authorization server's tokens stay on openidconnect's plain `verify`.
+The published key set has no route yet.
 
 ## Context
 Issuing tokens (ADR-0013) means janiform holds private keys for the first

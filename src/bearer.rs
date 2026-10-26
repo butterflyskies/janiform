@@ -11,9 +11,12 @@
 //! its refusal answers with instead.
 //!
 //! With janiform's own authorization server configured (D22), the same
-//! checks run on its tokens with three differences of configuration: the
-//! key set is the key ring, read in process and refused past its deadline
-//! (D28), `exp` may be at most the access token lifetime plus 60 s after
+//! checks run on its tokens with four differences: the key set is the key
+//! ring, read in process and refused past its deadline (D28), the EdDSA
+//! signature is verified with ed25519-dalek's `verify_strict`, which
+//! refuses a small-order public key or `R` that openidconnect's plain
+//! `verify` accepts (D32; an external server's tokens stay on the plain
+//! one), `exp` may be at most the access token lifetime plus 60 s after
 //! the host clock (D28), and the scope check uses the declaration's
 //! hierarchy (ADR-0015).
 //! After every other check the principal is mapped by `jf_idp` (ADR-0017):
@@ -352,8 +355,15 @@ impl Bearer {
                 signing_key(&reloaded, &jws)?.clone()
             }
         };
-        key.verify_signature(&jws.alg, jws.signing_input.as_bytes(), &jws.signature)
-            .map_err(|_| Refusal::Signature)?;
+        match &self.keys {
+            // An external authorization server's token: openidconnect's
+            // check, whose EdDSA is ed25519-dalek's plain `verify` (D32).
+            Source::Remote { .. } => key
+                .verify_signature(&jws.alg, jws.signing_input.as_bytes(), &jws.signature)
+                .map_err(|_| Refusal::Signature)?,
+            // Janiform's own: `verify_strict` (D32; RFC 8725, section 3.4).
+            Source::Own(_) => verify_strict(&key, &jws)?,
+        }
         let valid = self.claims(&jws.payload, clock.now())?;
         // Last, so that 403 means the token is valid in every other way.
         // Not part of `claims`, so a token signed by a new key that lacks
@@ -593,6 +603,40 @@ fn signing_key<'s>(
         (Some(key), None) => Ok(key),
         _ => Err(Refusal::NoKey),
     }
+}
+
+/// Verifies the signature of one of janiform's own tokens with
+/// ed25519-dalek's `verify_strict` (D32), in place of openidconnect's
+/// check, whose plain `verify` accepts a small-order public key or a
+/// small-order `R` (RFC 8725, section 3.4). `key` is the one
+/// [`signing_key`] chose, so it fits the token's algorithm; the algorithm
+/// must still be EdDSA and the key an `OKP` `Ed25519` key with a 32-byte
+/// `x`. Any failure is a [`Refusal::Signature`], as openidconnect's is.
+fn verify_strict(key: &CoreJsonWebKey, jws: &Jws<'_>) -> Result<(), Refusal> {
+    if jws.alg != CoreJwsSigningAlgorithm::EdDsa {
+        return Err(Refusal::Signature);
+    }
+    // openidconnect keeps a key's members to itself; its serialized form
+    // is the JWK (RFC 8037, section 2).
+    let jwk = serde_json::to_value(key).map_err(|_| Refusal::Signature)?;
+    let member = |name: &str| jwk.get(name).and_then(serde_json::Value::as_str);
+    if member("kty") != Some("OKP") || member("crv") != Some("Ed25519") {
+        return Err(Refusal::Signature);
+    }
+    let x: [u8; 32] = member("x")
+        .and_then(|x| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(x)
+                .ok()
+        })
+        .and_then(|x| x.try_into().ok())
+        .ok_or(Refusal::Signature)?;
+    let public = ed25519_dalek::VerifyingKey::from_bytes(&x).map_err(|_| Refusal::Signature)?;
+    let signature =
+        ed25519_dalek::Signature::from_slice(&jws.signature).map_err(|_| Refusal::Signature)?;
+    public
+        .verify_strict(jws.signing_input.as_bytes(), &signature)
+        .map_err(|_| Refusal::Signature)
 }
 
 /// Whether `key` may verify a signature made with `alg`.
