@@ -101,6 +101,12 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- No public type is `#[non_exhaustive]` any more: `AuditPoint`,
+  `AuditOutcome`, `AuditRecord`, `ProviderConfig`, `FactValue`, `Checked`
+  and every error enum. A host's `match` on them can be exhaustive, and a
+  wildcard arm that now covers nothing draws an `unreachable_patterns`
+  warning. From now on, a new variant or field on these types is a
+  breaking change and is listed here.
 - The `Principal` extractor's rejection is `PrincipalRejection`, not
   `StatusCode`, so that it can carry the bearer challenge. A host that
   extracts `Result<Principal, StatusCode>` takes

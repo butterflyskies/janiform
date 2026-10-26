@@ -432,15 +432,12 @@ CHANGELOG.md      public API changes, newest first, with a Breaks section
   (`src/config.rs`).
   `Janiform::with_policies` has no default store: without it, `check`
   returns `CheckError::NotConfigured` (`src/check.rs`; ADR-0007).
-- **`#[non_exhaustive]`** is on `AuditPoint`, `AuditOutcome`, `AuditRecord`,
-  `ProviderConfig`, `FactValue`, `Checked` and every error enum
-  (`StoreError`, `AuditError`, `OidcError`, `ConfigError`, `CheckError`,
-  `PolicyError`, `PolicyStoreError`, `ReplaceError`). Those structs are
-  built through constructors (`AuditRecord::new`, `ProviderConfig::new`),
-  or by janiform (`Checked`). `Config`, `Principal`, `SessionRecord`,
-  `AuditMode`, `OnFail` and `Decision` are not non-exhaustive, so
-  adding a field or variant to them breaks hosts that build or match them
-  with literals.
+- **No `#[non_exhaustive]`.** Public enums and structs are plain, so a
+  host's `match` is exhaustive and its compiler names every new variant.
+  Adding a field or variant is a breaking change: take it deliberately and
+  record it under **Breaks** in the CHANGELOG. `AuditRecord::new` and
+  `ProviderConfig::new` remain the documented way to build those structs;
+  `Checked` is built by janiform.
 - **`MemorySessionStore`** is for tests and examples. Its sessions do not
   survive a restart and are not shared between processes
   (`src/session.rs`).
@@ -566,7 +563,7 @@ cargo deny check                                      # advisories, bans, licens
 
 ### 5.3 Code conventions (from `src/`)
 
-- **Errors** are `thiserror` enums, `#[non_exhaustive]`, wrapping backend
+- **Errors** are `thiserror` enums, wrapping backend
   errors as `#[source] Box<dyn std::error::Error + Send + Sync>`
   (`StoreError`, `AuditError`). Public fallible functions carry a
   `# Errors` doc section (`Janiform::new`, `Janiform::routes`).

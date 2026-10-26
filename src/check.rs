@@ -97,7 +97,6 @@ impl EntityRef {
 
 /// One fact value: a Cedar string, long, boolean, entity reference or set.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum FactValue {
     /// A Cedar `String`.
     String(String),
@@ -242,7 +241,6 @@ pub enum Decision {
 /// [`Decision::Allow`] says that the caller may perform the operation. It
 /// does not say that the operation was performed or committed.
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct Checked {
     /// The policies' answer.
     pub decision: Decision,
@@ -258,7 +256,6 @@ pub struct Checked {
 /// A check could not be completed, or its Allow could not be audited. No
 /// decision is returned, so the host treats it as a refusal.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum CheckError {
     /// The policy store could not supply the current policies.
     #[error("policy store failed: {0}")]
