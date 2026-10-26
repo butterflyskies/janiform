@@ -372,20 +372,12 @@ pub(crate) fn plan<E>(
     r: &Rotation,
     seed: impl FnOnce() -> Result<[u8; 32], E>,
 ) -> Result<Option<KeyRing>, E> {
-    let mut keys = ring.keys.clone();
-    if keys.is_empty() {
-        keys.push(SigningKey::new(
-            seed()?,
-            now,
-            KeyState::Current { since: now },
-        ));
-        return Ok(Some(next_generation(ring, keys)));
+    if ring.keys.is_empty() {
+        let first = SigningKey::new(seed()?, now, KeyState::Current { since: now });
+        return Ok(Some(next_generation(ring, vec![first])));
     }
-    let before = keys.len();
-    keys.retain(
-        |k| !matches!(k.state, KeyState::Retired { at } if age(at, now) >= r.retired_window),
-    );
-    let mut changed = keys.len() != before;
+    let mut keys = unexpired(ring, now, r);
+    let mut changed = keys.len() != ring.keys.len();
     let since = match ring.current().map(|k| k.state) {
         Some(KeyState::Current { since }) => since,
         _ => unreachable!("a ring with keys has a Current key"),
@@ -394,11 +386,7 @@ pub(crate) fn plan<E>(
     let current_age = age(since, now);
     match next {
         Some(n) if current_age >= r.period && age(keys[n].created_at, now) >= r.lead => {
-            for k in &mut keys {
-                if matches!(k.state, KeyState::Current { .. }) {
-                    k.state = KeyState::Retired { at: now };
-                }
-            }
+            retire_current(&mut keys, now);
             keys[n].state = KeyState::Current { since: now };
             changed = true;
         }
@@ -431,11 +419,7 @@ pub(crate) fn rotate_away(
         return None;
     }
     let mut keys = unexpired(ring, now, r);
-    for k in &mut keys {
-        if matches!(k.state, KeyState::Current { .. }) {
-            k.state = KeyState::Retired { at: now };
-        }
-    }
+    retire_current(&mut keys, now);
     match keys.iter_mut().find(|k| k.state == KeyState::Next) {
         Some(next) => next.state = KeyState::Current { since: now },
         None => keys.push(SigningKey::new(seed, now, KeyState::Current { since: now })),
@@ -474,6 +458,15 @@ pub(crate) fn drop_compromised(
         keys.push(SigningKey::new(seed, now, KeyState::Current { since: now }));
     }
     Some(next_generation(ring, keys))
+}
+
+/// Retires the Current key of `keys` at `now`.
+fn retire_current(keys: &mut [SigningKey], now: SystemTime) {
+    for k in keys {
+        if matches!(k.state, KeyState::Current { .. }) {
+            k.state = KeyState::Retired { at: now };
+        }
+    }
 }
 
 /// The ring's keys without the Retired keys whose window has passed at
