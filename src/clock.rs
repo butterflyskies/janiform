@@ -20,10 +20,17 @@ pub trait Clock: Send + Sync + 'static {
     /// differences between two readings mean anything, and only within one
     /// process.
     ///
+    /// It must advance with real time. A reading that stops, or stays at
+    /// zero, never lets the cached keys age, so their hard deadline never
+    /// passes and a compromised key dropped from the store keeps verifying
+    /// at this process: the deadline fails open. Only a test clock that
+    /// moves time by hand, as [`ManualClock`] does, may hold it still.
+    ///
     /// The default reads [`Instant::now`], measured from the first reading
     /// in the process. A host clock that drives [`Clock::now`] in tests and
     /// wants the cache ages driven too overrides it, as [`ManualClock`]
-    /// does.
+    /// does; a host clock for production that overrides [`Clock::now`]
+    /// should keep this default.
     fn monotonic(&self) -> Duration {
         static ORIGIN: OnceLock<Instant> = OnceLock::new();
         ORIGIN.get_or_init(Instant::now).elapsed()
