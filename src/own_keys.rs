@@ -75,6 +75,23 @@ impl OwnKeys {
         }
     }
 
+    /// A copy holding `set`, loaded now, over an empty store: for a test of
+    /// a key no ring could publish, such as a small-order public key (D32).
+    #[cfg(test)]
+    pub(crate) fn holding(set: CoreJsonWebKeySet, clock: &Arc<dyn Clock>) -> Self {
+        let own = Self::new(
+            Arc::new(crate::keys::MemorySigningKeyStore::default()),
+            Duration::from_secs(60),
+            Duration::from_secs(3600),
+        );
+        own.snapshot.store(Some(Arc::new(Snapshot {
+            set: Arc::new(set),
+            generation: 0,
+            loaded_at: clock.monotonic(),
+        })));
+        own
+    }
+
     /// Takes `ring` as the copy, loaded now: a ring this handle has just
     /// written or read from the store.
     ///

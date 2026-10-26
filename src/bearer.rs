@@ -932,3 +932,176 @@ mod tests {
         }
     }
 }
+
+/// D32: janiform's own tokens are verified with `verify_strict`. Each
+/// small-order input below is accepted by openidconnect's check, the plain
+/// `verify` an external authorization server's token still gets, and
+/// refused on the own-token path, so the tests see that the switch matters
+/// (RFC 8725, section 3.4).
+#[cfg(test)]
+mod strict {
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    use base64::Engine as _;
+    use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+    use curve25519_dalek::scalar::Scalar;
+    use curve25519_dalek::traits::Identity as _;
+    use openidconnect::core::{CoreJsonWebKey, CoreJsonWebKeySet, CoreJwsSigningAlgorithm};
+    use openidconnect::JsonWebKey as _;
+    use serde_json::json;
+    use sha2::{Digest as _, Sha512};
+
+    use super::{Bearer, Refusal};
+    use crate::clock::{Clock, ManualClock};
+    use crate::keys::{KeyState, SigningKey};
+    use crate::own_keys::OwnKeys;
+    use crate::resource::{check_resource, Challenges, ProtectedResource};
+    use crate::scopes::{DefaultScopes, Scopes};
+
+    const ISSUER: &str = "https://app.test/oauth";
+    const RESOURCE: &str = "https://app.test/mcp";
+    const KID: &str = "test-key";
+    const T0: u64 = 2_000_000_000;
+
+    /// The identity point (0, 1), encoded as RFC 8032, section 5.1.2
+    /// encodes a point: `y` = 1 little-endian, with the sign bit of `x` = 0
+    /// clear. It has order 1, so it is small-order: ed25519-dalek 2.2.0's
+    /// `verify_strict` refuses it as a public key or as `R`
+    /// (`src/verifying.rs`, line 370), and its plain `verify` does not.
+    const IDENTITY: [u8; 32] = {
+        let mut b = [0; 32];
+        b[0] = 1;
+        b
+    };
+
+    fn b64(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    /// The signing input of a token that passes every check but the
+    /// signature: header, then claims, each base64url.
+    fn signing_input(kid: &str) -> String {
+        let header = json!({"alg": "EdDSA", "typ": "at+jwt", "kid": kid});
+        let claims = json!({
+            "iss": ISSUER,
+            "sub": "user-1",
+            "aud": RESOURCE,
+            "exp": T0 + 30,
+        });
+        format!(
+            "{}.{}",
+            b64(header.to_string().as_bytes()),
+            b64(claims.to_string().as_bytes())
+        )
+    }
+
+    /// A published-shape `OKP` `Ed25519` JWK with public key `x`.
+    fn jwk(x: &[u8; 32]) -> CoreJsonWebKey {
+        serde_json::from_value(json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": b64(x),
+            "use": "sig",
+            "alg": "EdDSA",
+            "kid": KID,
+        }))
+        .unwrap()
+    }
+
+    /// `R ‖ S`, the 64-byte Ed25519 signature (RFC 8032, section 5.1.6).
+    fn signature(r: &[u8; 32], s: &Scalar) -> Vec<u8> {
+        [&r[..], &s.to_bytes()[..]].concat()
+    }
+
+    /// Whether openidconnect's check, ed25519-dalek's plain `verify`
+    /// (openidconnect 4.0.1, `core/crypto.rs`, line 164), accepts it.
+    fn plain(key: &CoreJsonWebKey, input: &str, sig: &[u8]) -> bool {
+        key.verify_signature(&CoreJwsSigningAlgorithm::EdDsa, input.as_bytes(), sig)
+            .is_ok()
+    }
+
+    /// Janiform's own validator, holding only `key`, on the token
+    /// `input.sig`.
+    async fn own(key: CoreJsonWebKey, input: &str, sig: &[u8]) -> Result<(), Refusal> {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(T0);
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(t0));
+        let keys = Arc::new(OwnKeys::holding(CoreJsonWebKeySet::new(vec![key]), &clock));
+        let checked = check_resource(RESOURCE).unwrap();
+        let bearer = Bearer::own(
+            ISSUER,
+            keys,
+            Vec::new(),
+            Scopes::new([], DefaultScopes::None).unwrap(),
+            Duration::from_secs(60),
+            &ProtectedResource::new(RESOURCE),
+            Challenges::new(&checked.metadata_url, None),
+        );
+        let token = format!("{input}.{}", b64(sig));
+        bearer.verify(&token, &clock).await.map(|_| ())
+    }
+
+    /// A small-order public key: the identity `A`. With `R` = [r]B and
+    /// S = r, plain `verify`'s check [S]B = R + [k]A holds for any message,
+    /// since [k]A is the identity. `R` is of prime order, so only the key
+    /// is at fault.
+    #[tokio::test]
+    async fn a_small_order_public_key_is_refused_though_plain_verify_accepts_it() {
+        assert_eq!(EdwardsPoint::identity().compress().to_bytes(), IDENTITY);
+        let a = CompressedEdwardsY(IDENTITY).decompress().unwrap();
+        assert!(a.is_small_order());
+        let r = Scalar::from_bytes_mod_order([7; 32]);
+        let big_r = EdwardsPoint::mul_base(&r);
+        assert!(!big_r.is_small_order());
+        let sig = signature(&big_r.compress().to_bytes(), &r);
+        let key = jwk(&IDENTITY);
+        let input = signing_input(KID);
+
+        assert!(plain(&key, &input, &sig), "plain verify refuses it");
+        assert_eq!(own(key, &input, &sig).await, Err(Refusal::Signature));
+    }
+
+    /// A small-order `R`: the identity. With A = [a]B for a known `a`, and
+    /// S = k·a where k = SHA-512(R ‖ A ‖ M) mod ℓ (RFC 8032, section
+    /// 5.1.7), plain `verify`'s check [S]B = R + [k]A holds: both sides are
+    /// [k·a]B. `A` is of prime order, so only `R` is at fault.
+    #[tokio::test]
+    async fn a_small_order_r_is_refused_though_plain_verify_accepts_it() {
+        let a = Scalar::from_bytes_mod_order([9; 32]);
+        let big_a = EdwardsPoint::mul_base(&a);
+        assert!(!big_a.is_small_order());
+        let public = big_a.compress().to_bytes();
+        let input = signing_input(KID);
+        let k = Scalar::from_bytes_mod_order_wide(
+            &Sha512::new()
+                .chain_update(IDENTITY)
+                .chain_update(public)
+                .chain_update(input.as_bytes())
+                .finalize()
+                .into(),
+        );
+        let sig = signature(&IDENTITY, &(k * a));
+        let key = jwk(&public);
+
+        assert!(plain(&key, &input, &sig), "plain verify refuses it");
+        assert_eq!(own(key, &input, &sig).await, Err(Refusal::Signature));
+    }
+
+    /// An ordinary token, signed by a ring key as the issuer signs, is
+    /// still accepted.
+    #[tokio::test]
+    async fn an_ordinary_own_token_is_still_accepted() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(T0);
+        let signer = SigningKey::new([3; 32], t0, KeyState::Current { since: t0 });
+        let input = signing_input(signer.kid());
+        let sig = signer.sign(input.as_bytes());
+        let key = signer.verification_key();
+
+        assert!(plain(&key, &input, &sig));
+        assert_eq!(own(key.clone(), &input, &sig).await, Ok(()));
+        // And one changed byte of it is refused.
+        let mut bad = sig.clone();
+        bad[40] ^= 1;
+        assert_eq!(own(key, &input, &bad).await, Err(Refusal::Signature));
+    }
+}
