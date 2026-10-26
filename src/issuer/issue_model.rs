@@ -26,6 +26,8 @@
 //! - `exp` as `iat` plus the lifetime plus one second, or `iat` rounded up;
 //! - the scope names expanded or reordered;
 //! - an undeclared scope or an unconfigured resource issued.
+//! - a refusal reported as another kind (review 2740, P3: the model now
+//!   names the kind it expects, in the order issuance checks).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -123,15 +125,40 @@ fn case() -> impl Strategy<Value = Case> {
         )
 }
 
-/// What the model expects: no token, or exactly these claims (with `jti`
-/// left out: it is random, and checked for its form).
-fn expected(c: &Case) -> Option<Map<String, Value>> {
+/// Why the model expects no token: the first rule the request breaks, in
+/// the order issuance checks them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    UnknownResource,
+    UndeclaredScope,
+    UnknownUpstream,
+    EmptyIdentifier,
+}
+
+/// The kind of an issuance error, or `None` for one the model never
+/// expects (a key store or clock failure).
+fn kind(e: &IssueError) -> Option<Refused> {
+    match e {
+        IssueError::UnknownResource => Some(Refused::UnknownResource),
+        IssueError::UndeclaredScope => Some(Refused::UndeclaredScope),
+        IssueError::UnknownUpstream => Some(Refused::UnknownUpstream),
+        IssueError::EmptyIdentifier => Some(Refused::EmptyIdentifier),
+        IssueError::Keys(_) | IssueError::Clock => None,
+    }
+}
+
+/// What the model expects: a refusal of one kind, or exactly these claims
+/// (with `jti` left out: it is random, and checked for its form).
+fn expected(c: &Case) -> Result<Map<String, Value>, Refused> {
     if c.resource != RESOURCE {
-        return None;
+        return Err(Refused::UnknownResource);
     }
     let declared = ["notes:read", "notes:write", "admin"];
-    if c.scope.iter().any(|s| !declared.contains(&s.as_str())) || c.client_id.is_empty() {
-        return None;
+    if c.scope.iter().any(|s| !declared.contains(&s.as_str())) {
+        return Err(Refused::UndeclaredScope);
+    }
+    if c.client_id.is_empty() {
+        return Err(Refused::EmptyIdentifier);
     }
     let iat = T0 + c.at / 1_000_000_000;
     let mut claims = json!({
@@ -149,8 +176,11 @@ fn expected(c: &Case) -> Option<Map<String, Value>> {
             upstream,
             grant,
         } => {
-            if upstream != UPSTREAM || subject.is_empty() || grant.is_empty() {
-                return None;
+            if upstream != UPSTREAM {
+                return Err(Refused::UnknownUpstream);
+            }
+            if subject.is_empty() || grant.is_empty() {
+                return Err(Refused::EmptyIdentifier);
             }
             claims["sub"] = json!(subject);
             claims["jf_idp"] = json!(UPSTREAM);
@@ -159,7 +189,7 @@ fn expected(c: &Case) -> Option<Map<String, Value>> {
         Holder::Client => claims["sub"] = json!(c.client_id),
     }
     match claims {
-        Value::Object(m) => Some(m),
+        Value::Object(m) => Ok(m),
         _ => unreachable!(),
     }
 }
@@ -203,11 +233,11 @@ async fn run(cases: Vec<Case>) -> Result<(), TestCaseError> {
         let want = expected(&c);
         let got = s.issue(&request(&c), &dyn_clock).await;
         let token = match (got, want) {
-            (Err(e), None) => {
-                prop_assert!(!matches!(e, IssueError::Keys(_)), "{:?}", e);
+            (Err(e), Err(refused)) => {
+                prop_assert_eq!(kind(&e), Some(refused), "{:?}: {:?}", c, e);
                 continue;
             }
-            (Ok(t), Some(w)) => (t, w),
+            (Ok(t), Ok(w)) => (t, w),
             (got, want) => {
                 return Err(TestCaseError::fail(format!(
                     "{c:?}: got {got:?}, want {want:?}"
@@ -267,6 +297,27 @@ fn issued_tokens_match_the_model_and_pass_the_oracle() {
     if let Err(err) = result {
         panic!("{err}");
     }
+}
+
+/// A host clock that reads before 1970 gives no `iat`, so issuance is
+/// refused as `Clock` rather than signing a token with a wrapped time
+/// (review 2740, P3: the error was never reached).
+#[tokio::test]
+async fn a_host_clock_before_the_epoch_refuses_issuance_as_a_clock_error() {
+    let store = Arc::new(TestStore::default());
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(
+        SystemTime::UNIX_EPOCH - Duration::from_secs(1),
+    ));
+    let s = server(store);
+    let req = TokenRequest {
+        holder: Holder::Client,
+        client_id: "nightly-indexer".into(),
+        resource: RESOURCE.into(),
+        scope: vec![],
+        generation: 0,
+    };
+    let got = s.issue(&req, &clock).await;
+    assert!(matches!(got, Err(IssueError::Clock)), "{got:?}");
 }
 
 #[tokio::test]
