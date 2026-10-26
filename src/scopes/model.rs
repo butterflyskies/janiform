@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use janiform::{DefaultScopes, Scope, ScopeError, Scopes};
+use super::{DefaultScopes, Scope, ScopeError, Scopes};
 use proptest::prelude::*;
 
 const NAMES: &[&str] = &["a", "b", "c", "d", "notes:read"];

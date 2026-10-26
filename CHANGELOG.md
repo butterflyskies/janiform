@@ -27,7 +27,11 @@ release has to change.
   `KeyState` (Next, Current, Retired) are valid by construction (one
   Current key, at most one Next, no key twice), never show a seed in
   `Debug`, and serialize for a host's store; the serialized form holds the
-  private seeds. Keys are Ed25519, made from 32-byte seeds from the
+  private seeds. A host reads a ring through `KeyRing::generation` and
+  `KeyRing::keys`, and each key through `SigningKey::kid`,
+  `SigningKey::state` and `SigningKey::created_at`, for example to confirm
+  that a compromise rotation left no key it meant to drop; none of them
+  shows a seed. Keys are Ed25519, made from 32-byte seeds from the
   operating system's random number generator, with RFC 7638 thumbprints
   as key ids. The ring rotates lazily at issuance (ADR-0014): a Next key
   a publish lead before the period ends, then Next to Current and Current

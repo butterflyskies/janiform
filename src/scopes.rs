@@ -42,12 +42,14 @@ impl Scope {
     }
 
     /// The scope's name.
-    pub fn name(&self) -> &str {
+    #[allow(dead_code, reason = "read by the consent page from increment 3 (D14)")]
+    pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
     /// The scope's description.
-    pub fn description(&self) -> &str {
+    #[allow(dead_code, reason = "read by the consent page from increment 3 (D14)")]
+    pub(crate) fn description(&self) -> &str {
         &self.description
     }
 }
@@ -169,17 +171,17 @@ impl Scopes {
     }
 
     /// Whether `name` is declared.
-    pub fn is_declared(&self, name: &str) -> bool {
+    pub(crate) fn is_declared(&self, name: &str) -> bool {
         self.entries.contains_key(name)
     }
 
     /// Every declared name, in sorted order.
-    pub fn names(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(String::as_str)
     }
 
     /// The declared names marked [`Scope::advertised`], in sorted order.
-    pub fn advertised(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn advertised(&self) -> impl Iterator<Item = &str> {
         self.entries
             .values()
             .filter(|s| s.advertised)
@@ -188,7 +190,11 @@ impl Scopes {
 
     /// The names a request with no `scope` receives: empty for
     /// [`DefaultScopes::None`].
-    pub fn default_scopes(&self) -> &[String] {
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "read by the token endpoint from increment 2 (D9)")
+    )]
+    pub(crate) fn default_scopes(&self) -> &[String] {
         &self.default
     }
 
@@ -254,3 +260,6 @@ fn cycle(map: &BTreeMap<String, Scope>) -> Option<String> {
     let mut marks = BTreeMap::new();
     map.keys().find_map(|name| visit(name, map, &mut marks))
 }
+
+#[cfg(test)]
+mod model;
