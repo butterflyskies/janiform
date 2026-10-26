@@ -67,7 +67,10 @@ release has to change.
   monotonic reading, and a failed reload never resets its age (D28).
   No request waits for a reload another request is running: past the
   deadline it is refused, and within it it verifies against the copy as
-  it is, so a token whose key id the copy lacks is refused. A key store
+  it is, so a token whose key id the copy lacks is refused. That
+  includes a valid token signed by a new key with no publish lead that
+  arrives while another request's reload for it runs; it verifies once
+  that reload has finished. A key store
   whose `load` hangs therefore holds open only the request running that
   load, not every request after it; that request still waits with no
   limit, and a store that can stall bounds its own reads. The
