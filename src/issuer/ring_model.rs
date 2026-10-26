@@ -50,7 +50,7 @@ use std::time::{Duration, SystemTime};
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 
-use super::AuthorizationServer;
+use super::{AuthorizationServer, SigningKeyError};
 use crate::clock::{Clock, ManualClock};
 use crate::config::{AuthorizationServerConfig, ProviderConfig};
 use crate::keys::{
@@ -88,17 +88,29 @@ fn offset(t: SystemTime) -> i64 {
 /// before it is returned: a signer paused there while others write.
 pub(crate) type AfterLoad = Box<dyn FnOnce(&MemorySigningKeyStore) + Send>;
 
-/// A memory store that can be made to fail, to yield once inside `load`
-/// after reading the snapshot and before returning it, so that two
-/// concurrent signers both read before either writes, and to run a hook
-/// between reading a snapshot and returning it. It counts the
-/// compare-and-sets that conflicted.
+/// Loads that each move a clock forward, as a store that answers slowly:
+/// the next `times` loads advance `clock` by `by`.
+pub(crate) struct Stall {
+    pub(crate) clock: Arc<ManualClock>,
+    pub(crate) by: Duration,
+    pub(crate) times: usize,
+}
+
+/// A memory store that can be made to fail (both methods, or `replace`
+/// alone), to yield once inside `load` after reading the snapshot and
+/// before returning it, so that two concurrent signers both read before
+/// either writes, to run a hook between reading a snapshot and returning
+/// it, and to stall its loads. It counts its loads and the compare-and-sets
+/// that conflicted.
 #[derive(Default)]
 pub(crate) struct TestStore {
     pub(crate) inner: MemorySigningKeyStore,
     pub(crate) fail: AtomicBool,
+    pub(crate) fail_replace: AtomicBool,
     pub(crate) yield_in_load: AtomicBool,
     pub(crate) after_load: std::sync::Mutex<Option<AfterLoad>>,
+    pub(crate) stall: std::sync::Mutex<Option<Stall>>,
+    pub(crate) loads: AtomicUsize,
     pub(crate) conflicts: AtomicUsize,
 }
 
@@ -107,6 +119,13 @@ impl SigningKeyStore for TestStore {
         Box::pin(async move {
             if self.fail.load(Ordering::SeqCst) {
                 return Err(KeyStoreError::Backend("store down".into()));
+            }
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            if let Some(stall) = self.stall.lock().unwrap().as_mut() {
+                if stall.times > 0 {
+                    stall.times -= 1;
+                    stall.clock.advance(stall.by);
+                }
             }
             let snapshot = self.inner.load().await;
             // After the read: the other signer reads the same snapshot
@@ -128,7 +147,7 @@ impl SigningKeyStore for TestStore {
         ring: KeyRing,
     ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
         Box::pin(async move {
-            if self.fail.load(Ordering::SeqCst) {
+            if self.fail.load(Ordering::SeqCst) || self.fail_replace.load(Ordering::SeqCst) {
                 return Err(KeyStoreError::Backend("store down".into()));
             }
             let outcome = self.inner.replace(expected_generation, ring).await;
@@ -543,4 +562,170 @@ async fn a_rotation_inside_an_earlier_ones_window_keeps_both_retired_keys() {
 
 fn at_secs(s: u64) -> SystemTime {
     t0() + Duration::from_secs(s)
+}
+
+/// A ring that has a Next key: signed once at `t0`, then again a period
+/// less the lead later. Returns the ring.
+async fn ring_with_next(s: &AuthorizationServer, clock: &Arc<ManualClock>) -> KeyRing {
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    s.signing_ring(&dyn_clock).await.unwrap();
+    clock.advance(Duration::from_secs((P - L) as u64));
+    let (ring, _) = s.signing_ring(&dyn_clock).await.unwrap();
+    assert!(
+        ring.keys().iter().any(|k| k.state() == KeyState::Next),
+        "{ring:?}"
+    );
+    ring
+}
+
+/// A `replace` that fails fails the signing and the rotation, and the
+/// stored ring is unchanged: no key signs that was never persisted. The
+/// store's `load` keeps working, so the error is `replace`'s alone (review
+/// 2740, P2-3, M3: `replace`'s `Err` read as `Replaced` in `signing_ring`
+/// survived, since `TestStore::fail` fails `load` first).
+#[tokio::test]
+async fn a_failed_replace_fails_the_signing_and_the_rotation_and_writes_nothing() {
+    let store = Arc::new(TestStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let s = server(store.clone());
+    // The first key cannot be written, so nothing signs.
+    store.fail_replace.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        s.signing_ring(&dyn_clock).await,
+        Err(SigningKeyError::Store(_))
+    ));
+    assert_eq!(store.inner.load().await.unwrap(), KeyRing::default());
+    store.fail_replace.store(false, Ordering::SeqCst);
+    let (first, _) = s.signing_ring(&dyn_clock).await.unwrap();
+    // Due a Next key: its write fails, and so does the signing.
+    clock.advance(Duration::from_secs((P - L) as u64));
+    store.fail_replace.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        s.signing_ring(&dyn_clock).await,
+        Err(SigningKeyError::Store(_))
+    ));
+    assert_eq!(store.inner.load().await.unwrap(), first);
+    for compromised in [false, true] {
+        assert!(matches!(
+            s.rotate(compromised, &dyn_clock).await,
+            Err(SigningKeyError::Store(_))
+        ));
+        assert_eq!(store.inner.load().await.unwrap(), first);
+    }
+}
+
+/// A signer whose read took exactly the signing budget signs from it; one
+/// a nanosecond over reads the ring again and signs on the later clock
+/// reading (review 2740, P2-3, M1: `>` read as `>=` survived).
+#[tokio::test]
+async fn a_signer_signs_at_exactly_the_budget_and_reads_again_past_it() {
+    let budget = super::SIGNING_BUDGET;
+    for (pause, rereads) in [(budget, false), (budget + Duration::from_nanos(1), true)] {
+        let store = Arc::new(TestStore::default());
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let s = server(store.clone());
+        s.signing_ring(&dyn_clock).await.unwrap();
+        let paused = clock.clone();
+        *store.after_load.lock().unwrap() = Some(Box::new(move |_| paused.advance(pause)));
+        let before = store.loads.load(Ordering::SeqCst);
+        let (_, now) = s.signing_ring(&dyn_clock).await.unwrap();
+        let loads = store.loads.load(Ordering::SeqCst) - before;
+        if rereads {
+            assert_eq!((loads, now), (2, t0() + pause), "{pause:?}");
+        } else {
+            assert_eq!((loads, now), (1, t0()), "{pause:?}");
+        }
+    }
+}
+
+/// Every read over the budget is retried, eight attempts in all: a signer
+/// whose first seven reads overran signs from the eighth, and one whose
+/// eight reads all overran gives up as `Contended` without a ninth read
+/// (review 2740, P2-3, M2: eight attempts cut to two survived). The count
+/// is written out, not read from `MAX_ATTEMPTS`, so that changing the
+/// constant fails here.
+#[tokio::test]
+async fn a_signer_gives_up_as_contended_after_eight_over_budget_reads() {
+    let over = super::SIGNING_BUDGET + Duration::from_secs(1);
+    for (stalls, signs) in [(7usize, true), (8, false)] {
+        let store = Arc::new(TestStore::default());
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let s = server(store.clone());
+        s.signing_ring(&dyn_clock).await.unwrap();
+        *store.stall.lock().unwrap() = Some(Stall {
+            clock: clock.clone(),
+            by: over,
+            times: stalls,
+        });
+        let before = store.loads.load(Ordering::SeqCst);
+        let got = s.signing_ring(&dyn_clock).await;
+        assert_eq!(store.loads.load(Ordering::SeqCst) - before, 8, "{stalls}");
+        if signs {
+            assert!(got.is_ok(), "{stalls}: {got:?}");
+        } else {
+            assert!(matches!(got, Err(SigningKeyError::Contended)), "{got:?}");
+        }
+    }
+}
+
+/// A routine host rotation whose read is overtaken by another instance's
+/// rotation off the same key conflicts, reads again, finds the key no
+/// longer Current, and keeps the other's ring without rotating twice. A
+/// compromise rotation overtaken the same way drops the key the other
+/// promoted, which was the Next key when the compromise rotation read the
+/// ring, and makes a new Current key (review 2740, P2-3, M4: rotating
+/// away from a key no longer Current was never exercised).
+#[tokio::test]
+async fn a_rotation_overtaken_by_another_moves_off_what_it_first_read() {
+    for compromised in [false, true] {
+        let store = Arc::new(TestStore::default());
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let s = server(store.clone());
+        let first = ring_with_next(&s, &clock).await;
+        let old = first.current().unwrap().kid().to_string();
+        let next = first
+            .keys()
+            .iter()
+            .find(|k| k.state() == KeyState::Next)
+            .unwrap()
+            .kid()
+            .to_string();
+        let r = s.rotation();
+        let now = clock.now();
+        let from = old.clone();
+        // Another instance rotates routinely off the same key while this
+        // rotation's first read is in flight.
+        *store.after_load.lock().unwrap() = Some(Box::new(move |inner| {
+            let ring = super::issue_model::inner_ring(inner);
+            let theirs = crate::keys::rotate_away(&ring, &from, now, &r, [90; 32]).unwrap();
+            inner.set(theirs);
+        }));
+        let theirs_gen = first.generation() + 1;
+        let got = s.rotate(compromised, &dyn_clock).await.unwrap().unwrap();
+        assert_eq!(store.conflicts.load(Ordering::SeqCst), 1);
+        let stored = store.inner.load().await.unwrap();
+        assert_eq!(got, stored);
+        let state = |kid: &str| {
+            stored
+                .keys()
+                .iter()
+                .find(|k| k.kid() == kid)
+                .map(|k| k.state())
+        };
+        if compromised {
+            assert_eq!(stored.generation(), theirs_gen + 1, "{stored:?}");
+            assert_eq!(state(&old), None, "the compromised key survives");
+            assert_eq!(state(&next), None, "the leaked Next key survives");
+            let current = stored.current().unwrap().kid();
+            assert!(current != old && current != next, "{stored:?}");
+        } else {
+            assert_eq!(stored.generation(), theirs_gen, "rotated twice");
+            assert!(matches!(state(&old), Some(KeyState::Retired { .. })));
+            assert!(matches!(state(&next), Some(KeyState::Current { .. })));
+        }
+    }
 }

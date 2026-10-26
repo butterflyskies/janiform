@@ -421,7 +421,7 @@ fn validator(s: &super::AuthorizationServer) -> Bearer {
 
 /// The ring a memory store holds, read synchronously: its `load` future is
 /// ready at once.
-fn inner_ring(inner: &crate::keys::MemorySigningKeyStore) -> crate::keys::KeyRing {
+pub(crate) fn inner_ring(inner: &crate::keys::MemorySigningKeyStore) -> crate::keys::KeyRing {
     let fut = inner.load();
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);

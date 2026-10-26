@@ -526,7 +526,9 @@ fn thumbprint(x: &str) -> String {
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use super::{ed25519_pem, KeyRing, KeyState, SigningKey};
+    use super::{
+        drop_compromised, ed25519_pem, rotate_away, KeyRing, KeyState, Rotation, SigningKey,
+    };
 
     fn t0() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)
@@ -586,6 +588,91 @@ mod tests {
         assert_eq!(jwk["crv"], "Ed25519");
         assert_eq!(jwk["use"], "sig");
         assert_eq!(jwk["alg"], "EdDSA");
+    }
+
+    /// The published key set holds the Next key beside the Current and
+    /// Retired ones: it is published a lead before it signs, so a validator
+    /// can hold it before the first token it signs (ADR-0014). Review 2740,
+    /// P2-3, M5: filtering Next keys out of `published` survived.
+    #[test]
+    fn the_published_key_set_holds_the_next_current_and_retired_keys() {
+        let k = |b: u8, state| SigningKey::new([b; 32], t0(), state);
+        let keys = vec![
+            k(1, KeyState::Current { since: t0() }),
+            k(2, KeyState::Next),
+            k(3, KeyState::Retired { at: t0() }),
+        ];
+        let kids: Vec<String> = keys.iter().map(|k| k.kid().to_string()).collect();
+        let ring = KeyRing::checked(3, keys).unwrap();
+        let published = ring.published();
+        let mut got: Vec<&str> = published["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| j["kid"].as_str().unwrap())
+            .collect();
+        got.sort();
+        let mut want: Vec<&str> = kids.iter().map(String::as_str).collect();
+        want.sort();
+        assert_eq!(got, want);
+    }
+
+    fn rotation() -> Rotation {
+        Rotation {
+            period: Duration::from_secs(600),
+            lead: Duration::from_secs(100),
+            retired_window: Duration::from_secs(60),
+        }
+    }
+
+    /// A routine rotation away from a key that another rotation already
+    /// retired, or that the ring no longer holds, changes nothing (review
+    /// 2740, P2-3, M4).
+    #[test]
+    fn a_routine_rotation_off_a_key_no_longer_current_does_nothing() {
+        let k = |b: u8, state| SigningKey::new([b; 32], t0(), state);
+        let retired = k(1, KeyState::Retired { at: t0() });
+        let ring = KeyRing::checked(
+            5,
+            vec![retired.clone(), k(2, KeyState::Current { since: t0() })],
+        )
+        .unwrap();
+        assert_eq!(
+            rotate_away(&ring, retired.kid(), t0(), &rotation(), [9; 32]),
+            None
+        );
+        let absent = k(7, KeyState::Next);
+        assert_eq!(
+            rotate_away(&ring, absent.kid(), t0(), &rotation(), [9; 32]),
+            None
+        );
+    }
+
+    /// A compromise rotation drops every key it was told leaked, whatever
+    /// state it has reached: the old Current key, now Retired, and the old
+    /// Next key, now Current; a new key becomes Current, and a key made
+    /// after the leak is kept. With none of the leaked keys left, nothing
+    /// is done (review 2740, P2-1 and P2-3, M4).
+    #[test]
+    fn a_compromise_rotation_drops_every_leaked_key_whatever_its_state() {
+        let k = |b: u8, state| SigningKey::new([b; 32], t0(), state);
+        let (old, next) = (
+            k(1, KeyState::Retired { at: t0() }),
+            k(2, KeyState::Current { since: t0() }),
+        );
+        let later = k(3, KeyState::Next);
+        let leaked = vec![old.kid().to_string(), next.kid().to_string()];
+        let ring = KeyRing::checked(5, vec![old, next, later.clone()]).unwrap();
+        let got = drop_compromised(&ring, &leaked, t0(), &rotation(), [9; 32]).unwrap();
+        assert_eq!(got.generation(), 6);
+        let fresh = SigningKey::new([9; 32], t0(), KeyState::Current { since: t0() });
+        assert_eq!(got.keys().len(), 2, "{got:?}");
+        assert_eq!(got.current().unwrap(), &fresh);
+        assert!(got.keys().contains(&later));
+        assert_eq!(
+            drop_compromised(&got, &leaked, t0(), &rotation(), [8; 32]),
+            None
+        );
     }
 
     #[test]
