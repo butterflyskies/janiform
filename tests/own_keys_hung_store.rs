@@ -171,7 +171,9 @@ async fn past_the_deadline_a_request_is_refused_while_another_requests_reload_ha
     let (r, store) = router(true).await;
     // The first request runs the reload, which never completes.
     let first = tokio::spawn(send(r.clone()));
-    store.hanging.notified().await;
+    tokio::time::timeout(Duration::from_secs(2), store.hanging.notified())
+        .await
+        .expect("the first request never started its reload");
     let got = tokio::time::timeout(Duration::from_secs(2), send(r)).await;
     assert_eq!(
         got.ok(),
@@ -191,7 +193,9 @@ async fn within_the_deadline_an_unknown_kid_is_refused_while_another_requests_re
     // 160 s: past half the 300 s deadline, so a reload is due, and within it.
     let (r, store) = router_aged(true, Duration::from_secs(160)).await;
     let first = tokio::spawn(send(r.clone()));
-    store.hanging.notified().await;
+    tokio::time::timeout(Duration::from_secs(2), store.hanging.notified())
+        .await
+        .expect("the first request never started its reload");
     let got =
         tokio::time::timeout(Duration::from_secs(2), send_token(r, unknown_kid_token())).await;
     assert_eq!(
