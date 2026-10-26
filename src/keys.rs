@@ -650,6 +650,31 @@ mod tests {
         );
     }
 
+    /// Promotion makes no key, so it never reads the generator: with a
+    /// generator that fails, a due promotion still plans Next to Current
+    /// and Current to Retired.
+    #[test]
+    fn a_promotion_never_reads_the_generator() {
+        let failing = || Err::<[u8; 32], &str>("no randomness");
+        let current = SigningKey::new([1; 32], t0(), KeyState::Current { since: t0() });
+        let next = SigningKey::new([2; 32], t0(), KeyState::Next);
+        let ring = KeyRing::checked(1, vec![current.clone(), next.clone()]).unwrap();
+        // The period has passed and the Next key has been published longer
+        // than the lead.
+        let due = t0() + rotation().period;
+        let got = plan(&ring, due, &rotation(), failing)
+            .expect("a promotion read the generator")
+            .expect("a due promotion planned nothing");
+        assert_eq!(got.current().unwrap().kid(), next.kid());
+        let old = got
+            .keys()
+            .iter()
+            .find(|k| k.kid() == current.kid())
+            .unwrap();
+        assert_eq!(old.state(), KeyState::Retired { at: due });
+        assert_eq!(got.keys().len(), 2, "{got:?}");
+    }
+
     /// A routine rotation away from a key that another rotation already
     /// retired, or that the ring no longer holds, changes nothing (review
     /// 2740, P2-3, M4).
@@ -698,6 +723,24 @@ mod tests {
             drop_compromised(&got, &leaked, t0(), &rotation(), [8; 32]),
             None
         );
+    }
+
+    /// A compromise rotation that finds a Current key it was not told
+    /// leaked (one another instance made and promoted after the leak)
+    /// keeps it as the one Current key and makes none: the ring it writes
+    /// never holds two Current keys.
+    #[test]
+    fn a_compromise_rotation_keeps_an_unleaked_current_key_and_makes_none() {
+        let k = |b: u8, state| SigningKey::new([b; 32], t0(), state);
+        let old = k(1, KeyState::Retired { at: t0() });
+        let later = k(3, KeyState::Current { since: t0() });
+        // The old Next key, also leaked, is no longer in the ring.
+        let gone = k(2, KeyState::Next);
+        let leaked = vec![old.kid().to_string(), gone.kid().to_string()];
+        let ring = KeyRing::checked(5, vec![old, later.clone()]).unwrap();
+        let got = drop_compromised(&ring, &leaked, t0(), &rotation(), [9; 32]).unwrap();
+        assert_eq!(got.keys(), std::slice::from_ref(&later), "{got:?}");
+        assert!(KeyRing::checked(got.generation(), got.keys().to_vec()).is_ok());
     }
 
     #[test]
