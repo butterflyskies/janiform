@@ -355,16 +355,28 @@ async fn resource_server_refuses_a_resource_or_scope_the_server_does_not_know() 
         Settings::default(),
     )
     .await;
-    let unknown =
-        h.jf.resource_server(&crate::ProtectedResource::new("https://app.test/elsewhere"))
-            .await;
-    assert!(matches!(
-        unknown.err(),
-        Some(crate::OidcError::InvalidUrl {
-            field: "resource",
-            ..
-        })
-    ));
+    // Another path, a prefix of a configured resource, and a configured
+    // resource with more after it: each is matched whole, so each is
+    // unknown.
+    for resource in [
+        "https://app.test/elsewhere",
+        "https://app.test/mc",
+        "https://app.test/mcp/more",
+    ] {
+        let unknown =
+            h.jf.resource_server(&crate::ProtectedResource::new(resource))
+                .await;
+        assert!(
+            matches!(
+                unknown.err(),
+                Some(crate::OidcError::InvalidUrl {
+                    field: "resource",
+                    ..
+                })
+            ),
+            "{resource} was taken for a configured resource"
+        );
+    }
     let undeclared =
         h.jf.resource_server(&crate::ProtectedResource::new(RESOURCES[1]).with_scope("files:read"))
             .await;
