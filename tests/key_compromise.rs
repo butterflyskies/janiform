@@ -5,7 +5,7 @@
 //! Current one, and promoting it would hand signing to a key the attacker
 //! holds.
 //!
-//! Brought in from Gwydion's repro for review 2740 (P2-1), with its
+//! Brought in from Gwydion's repro, with its
 //! assertions unchanged; the control that a token forged with the Next key
 //! is accepted before the rotation was added here, so that the refusal after
 //! it is the rotation's doing.

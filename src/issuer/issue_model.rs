@@ -26,8 +26,8 @@
 //! - `exp` as `iat` plus the lifetime plus one second, or `iat` rounded up;
 //! - the scope names expanded or reordered;
 //! - an undeclared scope or an unconfigured resource issued.
-//! - a refusal reported as another kind (review 2740, P3: the model now
-//!   names the kind it expects, in the order issuance checks).
+//! - a refusal reported as another kind (the model names the kind it
+//!   expects, in the order issuance checks).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -300,8 +300,7 @@ fn issued_tokens_match_the_model_and_pass_the_oracle() {
 }
 
 /// A host clock that reads before 1970 gives no `iat`, so issuance is
-/// refused as `Clock` rather than signing a token with a wrapped time
-/// (review 2740, P3: the error was never reached).
+/// refused as `Clock` rather than signing a token with a wrapped time.
 #[tokio::test]
 async fn a_host_clock_before_the_epoch_refuses_issuance_as_a_clock_error() {
     let store = Arc::new(TestStore::default());

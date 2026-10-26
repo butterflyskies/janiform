@@ -30,9 +30,9 @@ fn a_wall_clock_step_back_never_moves_the_monotonic_reading_back() {
 
 /// The default reading advances with real time. A reading that stayed at
 /// zero would pass the test below, and the own key ring's copy would never
-/// age past its deadline, so D28's fail-closed rule would never fire
-/// (review 2740, P2-2: the mutant "default `monotonic()` returns
-/// `Duration::ZERO`" survived the other clock tests).
+/// age past its deadline, so D28's fail-closed rule would never fire. A
+/// default `monotonic()` that returns `Duration::ZERO` passes the other
+/// clock tests and fails this one.
 #[test]
 fn the_default_monotonic_reading_advances_with_real_time() {
     let c = janiform::SystemClock;

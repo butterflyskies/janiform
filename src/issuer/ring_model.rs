@@ -19,7 +19,7 @@
 //! - the host's routine rotation makes the Next key, or a new key,
 //!   Current, and retires the old Current key; a compromised rotation drops
 //!   the Current and the Next key, whose seeds leaked together, and makes
-//!   a new key Current (review 2740, P2-1);
+//!   a new key Current;
 //! - a clock that has stepped back makes a key younger, never negative;
 //! - a store that fails changes nothing and signs nothing.
 //!
@@ -580,9 +580,9 @@ async fn ring_with_next(s: &AuthorizationServer, clock: &Arc<ManualClock>) -> Ke
 
 /// A `replace` that fails fails the signing and the rotation, and the
 /// stored ring is unchanged: no key signs that was never persisted. The
-/// store's `load` keeps working, so the error is `replace`'s alone (review
-/// 2740, P2-3, M3: `replace`'s `Err` read as `Replaced` in `signing_ring`
-/// survived, since `TestStore::fail` fails `load` first).
+/// store's `load` keeps working, so the error is `replace`'s alone: a
+/// `signing_ring` that took `replace`'s `Err` as `Replaced` fails here,
+/// which `TestStore::fail` cannot show, since it fails `load` first.
 #[tokio::test]
 async fn a_failed_replace_fails_the_signing_and_the_rotation_and_writes_nothing() {
     let store = Arc::new(TestStore::default());
@@ -617,7 +617,7 @@ async fn a_failed_replace_fails_the_signing_and_the_rotation_and_writes_nothing(
 
 /// A signer whose read took exactly the signing budget signs from it; one
 /// a nanosecond over reads the ring again and signs on the later clock
-/// reading (review 2740, P2-3, M1: `>` read as `>=` survived).
+/// reading, so the budget's `>` read as `>=` fails here.
 #[tokio::test]
 async fn a_signer_signs_at_exactly_the_budget_and_reads_again_past_it() {
     let budget = super::SIGNING_BUDGET;
@@ -642,8 +642,8 @@ async fn a_signer_signs_at_exactly_the_budget_and_reads_again_past_it() {
 
 /// Every read over the budget is retried, eight attempts in all: a signer
 /// whose first seven reads overran signs from the eighth, and one whose
-/// eight reads all overran gives up as `Contended` without a ninth read
-/// (review 2740, P2-3, M2: eight attempts cut to two survived). The count
+/// eight reads all overran gives up as `Contended` without a ninth read,
+/// so fewer attempts fail here. The count
 /// is written out, not read from `MAX_ATTEMPTS`, so that changing the
 /// constant fails here.
 #[tokio::test]
@@ -676,8 +676,8 @@ async fn a_signer_gives_up_as_contended_after_eight_over_budget_reads() {
 /// longer Current, and keeps the other's ring without rotating twice. A
 /// compromise rotation overtaken the same way drops the key the other
 /// promoted, which was the Next key when the compromise rotation read the
-/// ring, and makes a new Current key (review 2740, P2-3, M4: rotating
-/// away from a key no longer Current was never exercised).
+/// ring, and makes a new Current key. This is the path on which a
+/// rotation finds the key it set out from no longer Current.
 #[tokio::test]
 async fn a_rotation_overtaken_by_another_moves_off_what_it_first_read() {
     for compromised in [false, true] {

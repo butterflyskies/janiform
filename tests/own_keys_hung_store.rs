@@ -5,13 +5,13 @@
 //! deadline, a token whose `kid` the copy lacks is refused rather than
 //! waiting for the reload in progress to finish.
 //!
-//! Brought in from Gwydion's repro for review 2740 (the hung-store P3,
-//! found by the Safety and Security lenses). His single-request case, in
-//! which the one request past the deadline runs the hung load itself, is
-//! not here: bounding that wait needs a timer, which janiform's
-//! dependencies do not carry (AGENTS.md 5.5), and is an open question.
-//! What is pinned is the rest of the fail-closed rule: while one request's
-//! reload hangs, every other request past the deadline is refused at once.
+//! Brought in from Gwydion's repros. His single-request case, in which the
+//! one request past the deadline runs the hung load itself, is not here:
+//! bounding that wait needs a timer, which janiform's dependencies do not
+//! carry (AGENTS.md 5.5), and is an open question. What is pinned is the
+//! rest: while one request's reload hangs, every other request is answered
+//! at once, refused past the deadline, and refused within it when its
+//! token names a key the copy lacks.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

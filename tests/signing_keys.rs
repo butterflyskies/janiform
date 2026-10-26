@@ -158,7 +158,7 @@ async fn rotating_an_empty_store_leaves_it_empty() {
 }
 
 /// A redirect URL that does not parse is not an issuer on another origin:
-/// the error says which setting is wrong (review 2740, P3).
+/// the error says which setting is wrong.
 #[test]
 fn a_malformed_redirect_url_is_not_reported_as_an_origin_mismatch() {
     let got = Janiform::new(

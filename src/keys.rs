@@ -611,8 +611,8 @@ mod tests {
 
     /// The published key set holds the Next key beside the Current and
     /// Retired ones: it is published a lead before it signs, so a validator
-    /// can hold it before the first token it signs (ADR-0014). Review 2740,
-    /// P2-3, M5: filtering Next keys out of `published` survived.
+    /// can hold it before the first token it signs (ADR-0014). A
+    /// `published` that leaves Next keys out fails here.
     #[test]
     fn the_published_key_set_holds_the_next_current_and_retired_keys() {
         let k = |b: u8, state| SigningKey::new([b; 32], t0(), state);
@@ -688,8 +688,7 @@ mod tests {
 
     /// Lazy rotation reads the random number generator only when it makes a
     /// key: a ring that needs none plans nothing even when the generator
-    /// fails, and a ring that needs one returns the generator's error
-    /// (review 2740, P3).
+    /// fails, and a ring that needs one returns the generator's error.
     #[test]
     fn lazy_rotation_reads_the_generator_only_when_it_makes_a_key() {
         let failing = || Err::<[u8; 32], &str>("no randomness");
@@ -730,8 +729,7 @@ mod tests {
     }
 
     /// A routine rotation away from a key that another rotation already
-    /// retired, or that the ring no longer holds, changes nothing (review
-    /// 2740, P2-3, M4).
+    /// retired, or that the ring no longer holds, changes nothing.
     #[test]
     fn a_routine_rotation_off_a_key_no_longer_current_does_nothing() {
         let k = |b: u8, state| SigningKey::new([b; 32], t0(), state);
@@ -756,7 +754,7 @@ mod tests {
     /// state it has reached: the old Current key, now Retired, and the old
     /// Next key, now Current; a new key becomes Current, and a key made
     /// after the leak is kept. With none of the leaked keys left, nothing
-    /// is done (review 2740, P2-1 and P2-3, M4).
+    /// is done.
     #[test]
     fn a_compromise_rotation_drops_every_leaked_key_whatever_its_state() {
         let k = |b: u8, state| SigningKey::new([b; 32], t0(), state);
