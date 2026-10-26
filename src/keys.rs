@@ -252,7 +252,6 @@ pub enum CompareAndSet {
 
 /// A key store backend failed.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum KeyStoreError {
     /// The backend reported an error.
     #[error("signing key store backend error: {0}")]

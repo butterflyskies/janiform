@@ -43,9 +43,6 @@ release has to change.
   Current key from the operating system's random number generator, so no
   key that was Next or Current when it ran signs again. It returns
   `SigningKeyError` on failure.
-- `KeyStoreError`, `SigningKeyError` and `ScopeError` are
-  `#[non_exhaustive]`, as janiform's other error enums are (AGENTS.md
-  5.3).
 - `Scopes::new(entries, DefaultScopes)` declares the host's scopes, with
   `Scope::new(name, description)`, `implies` and `advertised`, and
   refuses a malformed or repeated name, `offline_access`, an undeclared

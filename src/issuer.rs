@@ -32,7 +32,6 @@ pub(crate) const MAX_ATTEMPTS: usize = 8;
 
 /// The signing key ring could not be read, written or used.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum SigningKeyError {
     /// No authorization server is configured on this handle.
     #[error("no authorization server is configured")]

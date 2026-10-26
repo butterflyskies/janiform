@@ -68,7 +68,6 @@ pub enum DefaultScopes {
 
 /// The scope declaration was refused by [`Scopes::new`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum ScopeError {
     /// A name is not an RFC 6749 section 3.3 `scope-token`: empty, or
     /// holding a character outside `%x21 / %x23-5B / %x5D-7E`.
