@@ -6,7 +6,9 @@
 //! successful load. From half the deadline a request reloads it; at the
 //! deadline every bearer token is refused until a reload succeeds. A failed
 //! reload never resets the age. An unknown `kid` reloads it too, under
-//! ADR-0008's rules: one reload at a time, at most one attempt per interval
+//! ADR-0008's rules: one reload at a time, which no request waits behind
+//! (a request that finds one running uses the copy as it is), at most one
+//! attempt per interval
 //! on the host clock, the reload replacing the copy. The periodic reload and
 //! the unknown-`kid` reload are each limited to one attempt per interval,
 //! on stamps of their own: a routine reload does not spend the unknown-`kid`
@@ -178,18 +180,28 @@ impl OwnKeys {
     }
 
     /// Reloads the copy for a token whose header names `kid`, which the copy
-    /// lacks, unless another request already brought it in while this one
-    /// waited, or the interval since the last unknown-`kid` attempt has not
-    /// passed. A periodic reload does not count against it. Returns whether
-    /// the copy may now verify the token.
+    /// lacks, unless another request has already brought it in, or the
+    /// interval since the last unknown-`kid` attempt has not passed. A
+    /// periodic reload does not count against it. Returns whether the copy
+    /// may now verify the token.
+    ///
+    /// While another request's reload of either kind runs, this one does
+    /// not wait for it: it verifies against the copy as it is, and is
+    /// refused if the copy still lacks `kid`. Waiting would let a store
+    /// whose load hangs hold open every request whose token names a key
+    /// the copy lacks, which any sender can arrange, and past the deadline
+    /// too, since nothing rechecks the age after the wait.
     pub(crate) async fn refresh(&self, kid: &str, clock: &Arc<dyn Clock>) -> bool {
-        let mut last = self.last_attempt.lock().await;
-        if self
-            .snapshot
-            .load()
-            .as_ref()
-            .is_some_and(|s| holds(&s.set, kid))
-        {
+        let held = |own: &Self| {
+            own.snapshot
+                .load()
+                .as_ref()
+                .is_some_and(|s| holds(&s.set, kid))
+        };
+        let Ok(mut last) = self.last_attempt.try_lock() else {
+            return held(self);
+        };
+        if held(self) {
             return true;
         }
         if !self.interval_passed(last.unknown_kid, clock.now()) {

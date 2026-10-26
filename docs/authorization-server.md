@@ -825,8 +825,9 @@ ADR-0014 records this.
   does not wait for its own clock rule.
 - **Janiform's own validator** reloads the ring from the store on an
   unknown `kid`, under ADR-0008's rules: reject-only precheck first, at
-  most once per interval on the host clock, one reload at a time, the
-  reload replaces the cache. Every instance sharing the store accepts a
+  most once per interval on the host clock, one reload at a time (a
+  request that finds one running does not wait for it, and is refused
+  if the copy lacks the key), the reload replaces the cache. Every instance sharing the store accepts a
   new key from its first token, unless an attacker has spent that
   instance's interval with forged unknown-`kid` tokens, which ADR-0010
   already accepts as a bound.
@@ -964,9 +965,10 @@ and `KeyRing::keys`, and a key through `SigningKey::kid`,
 `SigningKey::state` (`KeyState`: Next, Current or Retired) and
 `SigningKey::created_at`, for example to confirm what a compromise
 rotation dropped; none of them shows a seed. `load` should fail rather
-than hang: janiform sets no timeout on it, and past the own ring's
-deadline other requests are refused while one request's reload runs
-(D28). `MemoryGrantStore` and `MemorySigningKeyStore` hold
+than hang: janiform sets no timeout on it. While one request's reload
+runs, no other request waits for it: past the own ring's deadline they
+are refused (D28), and within it they verify against the copy as it is,
+so a token whose key the copy lacks is refused. `MemoryGrantStore` and `MemorySigningKeyStore` hold
 everything under one `Mutex` each, every critical section a single
 operation, recovering from poisoning as `MemorySessionStore` does. A SQL
 store can meet the contract with a transaction around a conditional

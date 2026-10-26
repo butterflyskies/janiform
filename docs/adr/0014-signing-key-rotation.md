@@ -114,7 +114,9 @@ it are still live.
   (`src/jwks.rs`). An unknown `kid` reloads the ring from the store under
   ADR-0008's rules: only after the reject-only precheck, at most once per
   interval on the host clock, one reload at a time, and the reload
-  replaces the cache. No HTTP request is made. This cache is the
+  replaces the cache. A request that finds a reload of either kind
+  running does not wait for it: it is refused if the copy lacks the
+  key, so a store whose load hangs cannot hold such requests open. No HTTP request is made. This cache is the
   validator's alone; the signer has none.
 - **Retention follows from `load()`; a signing budget bounds staleness**
   (#30 design thread, Ari, Lain and Gwydion). The signer fixes `iat` and

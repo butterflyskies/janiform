@@ -62,10 +62,12 @@ release has to change.
   `exp − now ≤ access token lifetime + 60 s`). The copy is reloaded from
   half the deadline and on an unknown key id, measured on the clock's
   monotonic reading, and a failed reload never resets its age (D28).
-  Past the deadline, a request is refused while another request's reload
-  runs, rather than waiting for it, so a key store whose `load` hangs
-  cannot hold every bearer request open; the request running the reload
-  still waits for it, and a store that can stall bounds its own reads. The
+  No request waits for a reload another request is running: past the
+  deadline it is refused, and within it it verifies against the copy as
+  it is, so a token whose key id the copy lacks is refused. A key store
+  whose `load` hangs therefore holds open only the request running that
+  load, not every request after it; that request still waits with no
+  limit, and a store that can stall bounds its own reads. The
   two reloads are each limited to one attempt per
   `ProviderConfig::jwks_refetch_interval`, on separate stamps, so a
   routine reload never spends the interval that lets a new key's first
