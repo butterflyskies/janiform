@@ -686,6 +686,34 @@ mod tests {
         );
     }
 
+    /// A host rotation with nothing left to do makes no key, so it never
+    /// reads the generator: with a generator that fails, a routine rotation
+    /// off a key the ring no longer holds or that is no longer Current, and
+    /// a compromise rotation that finds none of its leaked keys, each
+    /// return `Ok(None)`.
+    #[test]
+    fn a_host_rotation_with_nothing_to_do_never_reads_the_generator() {
+        let failing = || Err::<[u8; 32], &str>("no randomness");
+        let k = |b: u8, state| SigningKey::new([b; 32], t0(), state);
+        let retired = k(1, KeyState::Retired { at: t0() });
+        let current = k(2, KeyState::Current { since: t0() });
+        let ring = KeyRing::checked(5, vec![retired.clone(), current]).unwrap();
+        let absent = k(7, KeyState::Next);
+        assert_eq!(
+            rotate_away(&ring, absent.kid(), t0(), &rotation(), failing),
+            Ok(None)
+        );
+        assert_eq!(
+            rotate_away(&ring, retired.kid(), t0(), &rotation(), failing),
+            Ok(None)
+        );
+        let leaked = vec![absent.kid().to_string()];
+        assert_eq!(
+            drop_compromised(&ring, &leaked, t0(), &rotation(), failing),
+            Ok(None)
+        );
+    }
+
     /// Lazy rotation reads the random number generator only when it makes a
     /// key: a ring that needs none plans nothing even when the generator
     /// fails, and a ring that needs one returns the generator's error.
