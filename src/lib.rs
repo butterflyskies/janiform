@@ -270,7 +270,8 @@ impl Janiform {
                 if !server
                     .config
                     .resources()
-                    .contains(&resource.resource().to_string())
+                    .iter()
+                    .any(|r| r == resource.resource())
                 {
                     return Err(OidcError::InvalidUrl {
                         field: "resource",
