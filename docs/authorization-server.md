@@ -337,8 +337,9 @@ contract, and Janus's anchor):
 
 In janiform the request lifetime is the pending authorization's
 `LOGIN_TTL` (the lifetimes table, below). Refreshes do not renew the
-authentication, so a grant's tokens rest on an authentication up to the
-grant's absolute lifetime old (Gwydion). OIDC Core §3.1.2.1 does not say
+authentication: it keeps ageing for the grant's whole life, so a
+grant's later tokens rest on an authentication up to `max_age` +
+`LOGIN_TTL` + the grant's absolute lifetime old (Gwydion, Ari). OIDC Core §3.1.2.1 does not say
 what the elapsed time is measured to; this is the reading Authelia and
 Hydra implement.
 ADR-0005's session record gains the upstream `auth_time`, since neither
@@ -1157,7 +1158,7 @@ that bear on it. A row with no test yet is marked open.
 | §3.1 algorithm verification | the header `alg` must be in `ASYMMETRIC_ALGS`, and the key must fit it; `none` and every HMAC algorithm are refused whatever the key set holds (ADR-0010 check 1) | AGENTS.md invariant 11; `an_hmac_token_is_refused_even_with_a_published_symmetric_key`, `a_symmetric_token_is_refused_even_when_advertised`; invariant 3 (`alg`) |
 | §3.2 appropriate algorithms | issuing: Ed25519 only (**Decided (D4)**, ADR-0014); validating: asymmetric only | invariant 1; `cargo deny check` in increment 1 |
 | §3.3 validate all cryptographic operations | every signature is verified before a claim is read (the reject-only precheck's result is never used as claims); `cty` is refused, so there is no nested JWT whose inner signature could go unchecked; `crit` is refused (ADR-0010 check 2) | invariant 3 (one signature byte, unpublished key); `tests/bearer_model.rs` (`crit`, `cty`) |
-| §3.4 validate cryptographic inputs | EdDSA is verified with ed25519-dalek's `verify_strict`, which refuses small-order public keys and a small-order `R`. Today openidconnect 4.0.1 calls plain `verify` (`core/crypto.rs:149`, from Lain's read of its source), which accepts them; increment 1 switches janiform's own tokens, and upstream tokens wait on a strict hook in openidconnect (D32) | increment 1, own tokens: a small-order public key, and a small-order `R`, each refused under `verify_strict` and accepted under plain `verify` (open until then) |
+| §3.4 validate cryptographic inputs | EdDSA is verified with ed25519-dalek's `verify_strict`, which refuses small-order public keys and a small-order `R`. Today openidconnect 4.0.1 calls plain `verify` (`core/crypto.rs:149`, from Lain's read of its source), which accepts them; increment 1 switches janiform's own tokens, and upstream tokens stay on openidconnect's Core types, which have no built-in strictness switch (D32) | increment 1, own tokens: a small-order public key, and a small-order `R`, each refused under `verify_strict` and accepted under plain `verify` (open until then) |
 | §3.5 key entropy | Ed25519 seeds come from the OS random number generator (ADR-0014) | open |
 | §3.7 UTF-8 | nothing to choose: header and claims are read and written by `serde_json`, which accepts only UTF-8 | none needed |
 | §3.8 validate issuer and subject | `iss` is compared with the configured issuer, never read from the token into the principal; `sub` must be non-empty; `jf_idp` picks among configured upstreams only, and is ignored in external mode (**Decided (D1)**, ADR-0017) | invariants 3 and 24; ADR-0010's issuer and subject cases in `tests/bearer_model.rs`; the D1 proptests of increment 1 |
@@ -1334,7 +1335,9 @@ the validator half extends it. Tests prove:
   small-order public key and a small-order `R`, each refused, and each
   accepted by plain `verify`, so the test shows the switch matters (RFC
   8725 section 3.4). Upstream tokens stay on openidconnect's plain
-  `verify`, which has no strict hook; an issue upstream asks for one
+  `verify`: its Core types have no built-in strictness switch. Its
+  public custom-key hook could carry one; nothing is built on it now,
+  and an issue upstream asks for the switch (Ari)
   (**Decided (D32)**, Lina; Dex signs only RS256 or ES256, Lain).
 
 Moved out by D31: the access token conformance table to the first
@@ -1487,7 +1490,7 @@ reasoning.
 | D29 | A resource URI whose path ends in `/` | **Decided:** kept exactly, not refused; its metadata is at `/.well-known/oauth-protected-resource` followed by the path, slash included (RFC 9728 section 3.1 removes only a slash straight after the host). Lifts the refusal of `058e453`; tracked on #24 | ADR-0011 |
 | D30 | A real store proven before release | **Decided:** Postgres, as increment 6; its contract tests in CI are a release criterion, not a gate on increments 1 to 5 | Increments |
 | D31 | What each increment proves | **Decided:** only what it builds; a test lives in the increment whose code it exercises; cross-increment contracts as their pieces land | Increments |
-| D32 | `verify_strict` scope | **Decided:** janiform's own tokens in increment 1; upstream stays on openidconnect's plain `verify` until it has a strict hook (issue upstream) | Increments |
+| D32 | `verify_strict` scope | **Decided:** janiform's own tokens in increment 1; upstream stays on openidconnect's plain `verify` until its Core types have a built-in strictness switch (issue upstream) or a custom key type is built | Increments |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires
