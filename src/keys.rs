@@ -266,7 +266,14 @@ pub enum KeyStoreError {
 pub trait SigningKeyStore: Send + Sync + 'static {
     /// A consistent snapshot of the ring. A store never written returns
     /// [`KeyRing::default`], the empty ring with generation 0. Janiform
-    /// calls it before every signing.
+    /// calls it before every signing, and to reload its own validator's
+    /// copy of the ring.
+    ///
+    /// It should fail rather than hang: janiform sets no timeout on it, so
+    /// the request that runs a load waits for it. A store that can stall
+    /// bounds its own reads, as janiform's HTTP client bounds a provider's
+    /// with `ProviderConfig::request_timeout`. Past the copy's deadline,
+    /// other requests are refused while that load runs (D28).
     fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>>;
 
     /// Stores `ring` only if the stored ring still has generation

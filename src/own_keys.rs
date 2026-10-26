@@ -155,17 +155,14 @@ impl OwnKeys {
     pub(crate) async fn fresh(&self, clock: &Arc<dyn Clock>) -> Option<Arc<CoreJsonWebKeySet>> {
         let due = self.age(clock).is_none_or(|age| age >= self.deadline / 2);
         if due {
-            let past = self.age(clock).is_none_or(|age| age >= self.deadline);
-            // Within the deadline a request does not wait behind a reload
-            // already running; past it, it waits, since it could not be
-            // answered otherwise.
-            let guard = if past {
-                Some(self.last_attempt.lock().await)
-            } else {
-                self.last_attempt.try_lock().ok()
-            };
-            if let Some(mut last) = guard {
-                // Another request may have reloaded while this one waited.
+            // A request never waits behind a reload another request is
+            // already running. Within the deadline it verifies against the
+            // copy it has; past it, the copy is still past its deadline
+            // while that reload runs, so the request is refused (D28: fail
+            // closed). Waiting would let a store whose load hangs hold
+            // every bearer request open.
+            if let Ok(mut last) = self.last_attempt.try_lock() {
+                // Another request may have reloaded since the age was read.
                 let still_due = self.age(clock).is_none_or(|age| age >= self.deadline / 2);
                 if still_due && self.interval_passed(last.periodic, clock.now()) {
                     last.periodic = Some(clock.now());
