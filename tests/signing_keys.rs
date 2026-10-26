@@ -156,3 +156,24 @@ async fn rotating_an_empty_store_leaves_it_empty() {
     jf.rotate_signing_key(true).await.unwrap();
     assert_eq!(keys.load().await.unwrap(), KeyRing::default());
 }
+
+/// A redirect URL that does not parse is not an issuer on another origin:
+/// the error says which setting is wrong (review 2740, P3).
+#[test]
+fn a_malformed_redirect_url_is_not_reported_as_an_origin_mismatch() {
+    let got = Janiform::new(
+        Config {
+            provider: ProviderConfig::new("https://idp.test", "app", "not a url"),
+            session_ttl: Duration::from_secs(3600),
+        },
+        Arc::new(MemorySessionStore::default()),
+        AuditMode::DiagnosticOnly,
+    )
+    .unwrap()
+    .with_authorization_server(
+        AuthorizationServerConfig::new("https://app.test/oauth", ["https://app.test/mcp"]),
+        Scopes::new([], DefaultScopes::None).unwrap(),
+        Arc::new(MemorySigningKeyStore::default()),
+    );
+    assert_ne!(got.err(), Some(ConfigError::IssuerOrigin));
+}
