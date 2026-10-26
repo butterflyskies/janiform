@@ -123,7 +123,7 @@ finds a collision has already run the app's handler (Janus). Increment 2
 tests these cases, as the first routes arrive; increment 3 adds its own
 (D31).
 
-**A root issuer** (**Decided (D19b)**). `compose(app)` refuses an
+**A root issuer** (**Decided (D19b)**, Lina: "Yeah we should require a path, I'm good with making the verbiage and impl require a path"). `compose(app)` refuses an
 issuer with no path (`https://example.com`) with a named `ConfigError`,
 raised before axum's own panic ("Nesting at the root is no longer
 supported. Use merge instead."), which would point the host at `merge`,
