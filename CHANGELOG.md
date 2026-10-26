@@ -42,7 +42,9 @@ release has to change.
   rotates at once. With `compromised` it drops the Current key and the
   Next key, whose seeds a compromise yields together, and makes a new
   Current key from the operating system's random number generator, so no
-  key that was Next or Current when it ran signs again. It returns
+  key that was Next or Current when it ran signs again; that rule is
+  proposed in ADR-0014, for the maintainer to confirm, and what to do
+  with Retired keys at a compromise is open there. It returns
   `SigningKeyError` on failure.
 - `Scopes::new(entries, DefaultScopes)` declares the host's scopes, with
   `Scope::new(name, description)`, `implies` and `advertised`, and
@@ -182,8 +184,8 @@ release has to change.
 ### Breaks
 - `ConfigError` gains `ZeroDuration`, `FractionalAccessTokenTtl`,
   `PublishLeadNotBelowRotation`, `RefetchIntervalNotBelowHalfDeadline`,
-  `InvalidIssuer`, `IssuerOrigin`, `IssuerIsUpstream`, `NoResource` and
-  `InvalidResource`. On this branch
+  `InvalidIssuer`, `IssuerOrigin`, `InvalidRedirectUrl`,
+  `IssuerIsUpstream`, `NoResource` and `InvalidResource`. On this branch
   `ConfigError` is still `#[non_exhaustive]`, so a host's `match` already
   has a wildcard arm; once `#[non_exhaustive]` is dropped repo-wide, a
   host that matches it exhaustively adds these arms.

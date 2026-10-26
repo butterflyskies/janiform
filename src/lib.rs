@@ -130,7 +130,9 @@ impl Janiform {
     /// for an issuer that is not an `https` URL with a host and no user
     /// information, query or fragment; [`ConfigError::IssuerOrigin`] when its
     /// origin is not [`ProviderConfig::redirect_url`]'s;
-    /// [`ConfigError::IssuerIsUpstream`] when it is
+    /// [`ConfigError::InvalidRedirectUrl`] when
+    /// [`ProviderConfig::redirect_url`] is not a URL, so the origins cannot
+    /// be compared; [`ConfigError::IssuerIsUpstream`] when the issuer is
     /// [`ProviderConfig::issuer_url`]; [`ConfigError::NoResource`] and
     /// [`ConfigError::InvalidResource`] when the resources are none, or one
     /// is not a URI [`ProtectedResource::new`] describes.
