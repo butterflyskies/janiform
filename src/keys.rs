@@ -398,51 +398,81 @@ pub(crate) fn plan(
     changed.then(|| next_generation(ring, keys))
 }
 
-/// The ring after the host's immediate rotation away from the key `from`
-/// (ADR-0014), or `None` when there is nothing left to do.
+/// The ring after the host's routine immediate rotation away from the key
+/// `from` (ADR-0014), or `None` when there is nothing left to do.
 ///
 /// When `from` is still Current, the Next key becomes Current, or with no
-/// Next key a new key made from `seed` does; `from` is retired, or dropped
-/// when `compromised`. When `from` is no longer Current, another rotation
-/// has already moved off it: with `compromised` it is dropped if the ring
-/// still holds it, and otherwise nothing is left to do. Expired Retired
-/// keys are dropped in any write.
+/// Next key a new key made from `seed` does, and `from` is retired. When
+/// `from` is no longer Current, or the ring no longer holds it, another
+/// rotation has already moved off it and nothing is left to do. Expired
+/// Retired keys are dropped in any write.
 pub(crate) fn rotate_away(
     ring: &KeyRing,
     from: &str,
-    compromised: bool,
     now: SystemTime,
     r: &Rotation,
     seed: [u8; 32],
 ) -> Option<KeyRing> {
     let held = ring.keys.iter().find(|k| k.kid == from)?;
-    let is_current = matches!(held.state, KeyState::Current { .. });
-    if !is_current && !compromised {
+    if !matches!(held.state, KeyState::Current { .. }) {
         return None;
     }
-    let mut keys: Vec<SigningKey> = ring
-        .keys
+    let mut keys = unexpired(ring, now, r);
+    for k in &mut keys {
+        if matches!(k.state, KeyState::Current { .. }) {
+            k.state = KeyState::Retired { at: now };
+        }
+    }
+    match keys.iter_mut().find(|k| k.state == KeyState::Next) {
+        Some(next) => next.state = KeyState::Current { since: now },
+        None => keys.push(SigningKey::new(seed, now, KeyState::Current { since: now })),
+    }
+    Some(next_generation(ring, keys))
+}
+
+/// The ring after the host's compromise rotation (ADR-0014), or `None` when
+/// there is nothing left to do.
+///
+/// `leaked` names the keys that were Next or Current in the ring the
+/// rotation first read. A compromise of the store or of the signer yields
+/// every seed in the ring, so none of them may sign again: each is dropped,
+/// whatever state it has reached since (a concurrent rotation may have
+/// promoted the Next key or retired the Current one), and when no Current
+/// key is left a new key made from `seed` becomes Current, with no publish
+/// lead. A key made after that first read, by another instance, is kept.
+/// Nothing is left to do when the ring holds none of `leaked`. Expired
+/// Retired keys are dropped in any write.
+pub(crate) fn drop_compromised(
+    ring: &KeyRing,
+    leaked: &[String],
+    now: SystemTime,
+    r: &Rotation,
+    seed: [u8; 32],
+) -> Option<KeyRing> {
+    if !ring.keys.iter().any(|k| leaked.contains(&k.kid)) {
+        return None;
+    }
+    let mut keys = unexpired(ring, now, r);
+    keys.retain(|k| !leaked.contains(&k.kid));
+    if !keys
+        .iter()
+        .any(|k| matches!(k.state, KeyState::Current { .. }))
+    {
+        keys.push(SigningKey::new(seed, now, KeyState::Current { since: now }));
+    }
+    Some(next_generation(ring, keys))
+}
+
+/// The ring's keys without the Retired keys whose window has passed at
+/// `now`.
+fn unexpired(ring: &KeyRing, now: SystemTime, r: &Rotation) -> Vec<SigningKey> {
+    ring.keys
         .iter()
         .filter(
             |k| !matches!(k.state, KeyState::Retired { at } if age(at, now) >= r.retired_window),
         )
         .cloned()
-        .collect();
-    if compromised {
-        keys.retain(|k| k.kid != from);
-    }
-    if is_current {
-        for k in &mut keys {
-            if matches!(k.state, KeyState::Current { .. }) {
-                k.state = KeyState::Retired { at: now };
-            }
-        }
-        match keys.iter_mut().find(|k| k.state == KeyState::Next) {
-            Some(next) => next.state = KeyState::Current { since: now },
-            None => keys.push(SigningKey::new(seed, now, KeyState::Current { since: now })),
-        }
-    }
-    Some(next_generation(ring, keys))
+        .collect()
 }
 
 fn next_generation(ring: &KeyRing, keys: Vec<SigningKey>) -> KeyRing {

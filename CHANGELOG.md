@@ -33,8 +33,11 @@ release has to change.
   a publish lead before the period ends, then Next to Current and Current
   to Retired; a Retired key is published until one access token lifetime
   after its retirement. `Janiform::rotate_signing_key(compromised)`
-  rotates at once, dropping the Current key when `compromised`, and
-  returns `SigningKeyError` on failure.
+  rotates at once. With `compromised` it drops the Current key and the
+  Next key, whose seeds a compromise yields together, and makes a new
+  Current key from the operating system's random number generator, so no
+  key that was Next or Current when it ran signs again. It returns
+  `SigningKeyError` on failure.
 - `Scopes::new(entries, DefaultScopes)` declares the host's scopes, with
   `Scope::new(name, description)`, `implies` and `advertised`, and
   refuses a malformed or repeated name, `offline_access`, an undeclared

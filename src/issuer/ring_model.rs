@@ -16,8 +16,10 @@
 //!   Next key published for the lead, Next becomes Current and Current
 //!   Retired; otherwise, from the period less the lead, a Next key is made
 //!   if there is none;
-//! - the host's rotation makes the Next key, or a new key, Current, and
-//!   retires the old Current key, or drops it when compromised;
+//! - the host's routine rotation makes the Next key, or a new key,
+//!   Current, and retires the old Current key; a compromised rotation drops
+//!   the Current and the Next key, whose seeds leaked together, and makes
+//!   a new key Current (review 2740, P2-1);
 //! - a clock that has stepped back makes a key younger, never negative;
 //! - a store that fails changes nothing and signs nothing.
 //!
@@ -33,6 +35,7 @@
 //! - a Retired key dropped at retirement instead of after its window;
 //! - every Retired key but the newest dropped at a host rotation;
 //! - a compromised rotation that retires the key instead of dropping it;
+//! - a compromised rotation that promotes the Next key;
 //! - `age` measured with the wall clock allowed to go negative (a panic or
 //!   a wrapped age on a step back).
 //!
@@ -275,35 +278,47 @@ impl Model {
         Some(self.current())
     }
 
-    /// The host's rotation; `None` when the store fails, otherwise the key
-    /// it moved off, if the ring had one.
-    fn rotate(&mut self, compromised: bool) -> Option<Option<usize>> {
+    /// The host's rotation; `None` when the store fails, otherwise the keys
+    /// it moved off, none when the ring had no key. A routine rotation
+    /// moves off the Current key and promotes the Next one; a compromised
+    /// one moves off both, since the compromise yielded both seeds, and
+    /// makes a new Current key.
+    fn rotate(&mut self, compromised: bool) -> Option<Vec<usize>> {
         if self.fail {
             return None;
         }
         if self.keys.is_empty() {
-            return Some(None);
+            return Some(Vec::new());
         }
         let from = self.current();
         self.drop_expired();
         let wall = self.wall;
-        if compromised {
-            self.keys.retain(|k| k.id != from);
+        let moved_off = if compromised {
+            let leaked: Vec<usize> = self
+                .keys
+                .iter()
+                .filter(|k| matches!(k.state, M::Current(_) | M::Next))
+                .map(|k| k.id)
+                .collect();
+            self.keys.retain(|k| !leaked.contains(&k.id));
+            self.make(M::Current(wall));
+            leaked
         } else {
             for k in &mut self.keys {
                 if k.id == from {
                     k.state = M::Retired(wall);
                 }
             }
-        }
-        match self.keys.iter_mut().find(|k| k.state == M::Next) {
-            Some(n) => n.state = M::Current(wall),
-            None => {
-                self.make(M::Current(wall));
+            match self.keys.iter_mut().find(|k| k.state == M::Next) {
+                Some(n) => n.state = M::Current(wall),
+                None => {
+                    self.make(M::Current(wall));
+                }
             }
-        }
+            vec![from]
+        };
         self.generation += 1;
-        Some(Some(from))
+        Some(moved_off)
     }
 }
 
@@ -392,8 +407,8 @@ async fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 let want = model.rotate(*compromised);
                 let got = handles[*handle].rotate(*compromised, &dyn_clock).await;
                 prop_assert_eq!(got.is_ok(), want.is_some(), "{:?}", s);
-                if let Some(Some(from)) = want {
-                    moved_off.insert(kids[&from].clone());
+                for id in want.iter().flatten() {
+                    moved_off.insert(kids[id].clone());
                 }
                 compare(&store.inner.load().await.unwrap(), &model, &mut kids)?;
             }

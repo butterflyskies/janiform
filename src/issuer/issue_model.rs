@@ -326,14 +326,18 @@ async fn a_paused_signer_signs_from_its_snapshot_within_the_budget_and_rereads_p
                 paused_clock.advance(Duration::from_secs(pause));
                 for i in 0..rotations {
                     let from = ring.current().unwrap().kid().to_string();
-                    ring = crate::keys::rotate_away(
-                        &ring,
-                        &from,
-                        compromised,
-                        paused_clock.now(),
-                        &r,
-                        [40 + i as u8; 32],
-                    )
+                    let (now, seed) = (paused_clock.now(), [40 + i as u8; 32]);
+                    ring = if compromised {
+                        let leaked: Vec<String> = ring
+                            .keys()
+                            .iter()
+                            .filter(|k| !matches!(k.state(), KeyState::Retired { .. }))
+                            .map(|k| k.kid().to_string())
+                            .collect();
+                        crate::keys::drop_compromised(&ring, &leaked, now, &r, seed)
+                    } else {
+                        crate::keys::rotate_away(&ring, &from, now, &r, seed)
+                    }
                     .unwrap();
                 }
                 inner.set(ring);
