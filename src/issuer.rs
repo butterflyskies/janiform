@@ -170,7 +170,7 @@ impl AuthorizationServer {
             let started = clock.monotonic();
             let now = clock.now();
             let ring = self.keys.load().await?;
-            let ring = match plan(&ring, now, &self.rotation(), seed()?) {
+            let ring = match plan(&ring, now, &self.rotation(), seed)? {
                 None => ring,
                 Some(next) => match self.keys.replace(ring.generation(), next.clone()).await? {
                     CompareAndSet::Replaced => {

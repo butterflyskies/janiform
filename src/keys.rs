@@ -355,7 +355,9 @@ fn age(then: SystemTime, now: SystemTime) -> Duration {
 }
 
 /// The ring lazy rotation writes at `now`, or `None` when it has nothing to
-/// change (ADR-0014). `seed` is used for a new key, if one is made.
+/// change (ADR-0014). `seed` is called only when a key is made, so a ring
+/// that needs no new key never reads the random number generator, and its
+/// error is returned as the plan's.
 ///
 /// - An empty ring gains a Current key, with no publish lead.
 /// - Retired keys whose window has passed are dropped.
@@ -364,16 +366,20 @@ fn age(then: SystemTime, now: SystemTime) -> Duration {
 ///   Current becomes Retired.
 /// - Otherwise, when the Current key has been Current for the period less
 ///   the lead and there is no Next key, a Next key is made.
-pub(crate) fn plan(
+pub(crate) fn plan<E>(
     ring: &KeyRing,
     now: SystemTime,
     r: &Rotation,
-    seed: [u8; 32],
-) -> Option<KeyRing> {
+    seed: impl FnOnce() -> Result<[u8; 32], E>,
+) -> Result<Option<KeyRing>, E> {
     let mut keys = ring.keys.clone();
     if keys.is_empty() {
-        keys.push(SigningKey::new(seed, now, KeyState::Current { since: now }));
-        return Some(next_generation(ring, keys));
+        keys.push(SigningKey::new(
+            seed()?,
+            now,
+            KeyState::Current { since: now },
+        ));
+        return Ok(Some(next_generation(ring, keys)));
     }
     let before = keys.len();
     keys.retain(
@@ -397,12 +403,12 @@ pub(crate) fn plan(
             changed = true;
         }
         None if current_age >= r.period.saturating_sub(r.lead) => {
-            keys.push(SigningKey::new(seed, now, KeyState::Next));
+            keys.push(SigningKey::new(seed()?, now, KeyState::Next));
             changed = true;
         }
         _ => {}
     }
-    changed.then(|| next_generation(ring, keys))
+    Ok(changed.then(|| next_generation(ring, keys)))
 }
 
 /// The ring after the host's routine immediate rotation away from the key
@@ -534,7 +540,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::{
-        drop_compromised, ed25519_pem, rotate_away, KeyRing, KeyState, Rotation, SigningKey,
+        drop_compromised, ed25519_pem, plan, rotate_away, KeyRing, KeyState, Rotation, SigningKey,
     };
 
     fn t0() -> SystemTime {
@@ -630,6 +636,24 @@ mod tests {
             lead: Duration::from_secs(100),
             retired_window: Duration::from_secs(60),
         }
+    }
+
+    /// Lazy rotation reads the random number generator only when it makes a
+    /// key: a ring that needs none plans nothing even when the generator
+    /// fails, and a ring that needs one returns the generator's error
+    /// (review 2740, P3).
+    #[test]
+    fn lazy_rotation_reads_the_generator_only_when_it_makes_a_key() {
+        let failing = || Err::<[u8; 32], &str>("no randomness");
+        let current = SigningKey::new([1; 32], t0(), KeyState::Current { since: t0() });
+        let ring = KeyRing::checked(1, vec![current]).unwrap();
+        assert_eq!(plan(&ring, t0(), &rotation(), failing), Ok(None));
+        let due = t0() + Duration::from_secs(500);
+        assert_eq!(plan(&ring, due, &rotation(), failing), Err("no randomness"));
+        assert_eq!(
+            plan(&KeyRing::default(), t0(), &rotation(), failing),
+            Err("no randomness")
+        );
     }
 
     /// A routine rotation away from a key that another rotation already
