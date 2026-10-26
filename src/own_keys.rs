@@ -210,6 +210,10 @@ impl OwnKeys {
                 .as_ref()
                 .is_some_and(|s| holds(&s.set, kid))
         };
+        // Both `held` checks below matter only on a multi-thread runtime,
+        // where another request's reload can bring `kid` in between the
+        // caller's lookup and here. The test suite runs single-threaded,
+        // so no test reaches them with the key newly in.
         let Ok(mut last) = self.last_attempt.try_lock() else {
             return held(self);
         };
