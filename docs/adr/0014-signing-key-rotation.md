@@ -105,14 +105,18 @@ it are still live.
   an expired Retired key leaves the ring only when the ring is next
   written: lazy rotation at issuance, or a host rotation. So a leaked
   Retired key verifies forged tokens until its window has ended **and**
-  something has next written the ring. In increment 1 nothing issues,
+  something has next written the ring, and after that write at each
+  instance until its copy next reloads: up to `key_ring_deadline` after
+  the write. In increment 1 nothing issues,
   so without another host rotation that is unbounded. D28's `exp − now`
   rule bounds the life of each forged token, not how long new ones can
   be minted. **Open, for the maintainer:** whether to drop the Retired
   keys at a compromise too, which refuses live tokens they signed; or
   to drop expired Retired keys by the clock wherever the ring is
   published and when the validator takes a ring, which would bound a
-  leaked Retired key at its retirement plus the access token lifetime
+  leaked Retired key at its retirement plus the access token lifetime,
+  plus up to `key_ring_deadline` at an instance whose copy took the ring
+  before the key expired (the copy is checked only when it is taken),
   without refusing live tokens; or to accept the window as it stands.
   Tokens the dropped keys signed stop verifying at
   janiform's own validator at its next reload; the call reloads the calling handle's

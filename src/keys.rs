@@ -273,8 +273,11 @@ pub trait SigningKeyStore: Send + Sync + 'static {
     /// It should fail rather than hang: janiform sets no timeout on it, so
     /// the request that runs a load waits for it. A store that can stall
     /// bounds its own reads, as janiform's HTTP client bounds a provider's
-    /// with `ProviderConfig::request_timeout`. Past the copy's deadline,
-    /// other requests are refused while that load runs (D28).
+    /// with `ProviderConfig::request_timeout`. Other requests do not wait
+    /// for that load. Past the copy's deadline, they are refused while it
+    /// runs (D28). Within the deadline, they verify against the copy as it
+    /// is, so a token whose key id the copy lacks is refused while it runs,
+    /// a valid token signed by a new key included.
     fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>>;
 
     /// Stores `ring` only if the stored ring still has generation
