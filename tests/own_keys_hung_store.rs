@@ -1,7 +1,9 @@
-//! Past the own key ring's deadline (D28), a request is refused while the
-//! copy is past it, and does not wait behind a reload of the copy that
-//! another request already started: a key store whose `load` never
-//! completes must not hold every bearer request open.
+//! A request does not wait behind a reload of the own key ring's copy that
+//! another request already started, so a key store whose `load` never
+//! completes cannot hold every bearer request open. Past the deadline
+//! (D28) the request is refused while the copy is past it. Within the
+//! deadline, a token whose `kid` the copy lacks is refused rather than
+//! waiting for the reload in progress to finish.
 //!
 //! Brought in from Gwydion's repro for review 2740 (the hung-store P3,
 //! found by the Safety and Security lenses). His single-request case, in
@@ -60,6 +62,12 @@ const RESOURCE: &str = "https://app.test/mcp";
 /// A router over janiform's own resource server whose copy of the ring is
 /// past the 300 s default deadline, and its store.
 async fn router(hang: bool) -> (Router, Arc<HangingStore>) {
+    router_aged(hang, Duration::from_secs(301)).await
+}
+
+/// A router over janiform's own resource server whose copy of the ring is
+/// `age` old, and its store.
+async fn router_aged(hang: bool, age: Duration) -> (Router, Arc<HangingStore>) {
     let clock = Arc::new(ManualClock::new(
         SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000),
     ));
@@ -89,8 +97,7 @@ async fn router(hang: bool) -> (Router, Arc<HangingStore>) {
         .resource_server(&ProtectedResource::new(RESOURCE))
         .await
         .unwrap();
-    // Past the 300 s default deadline.
-    clock.advance(Duration::from_secs(301));
+    clock.advance(age);
     store.hang.store(hang, Ordering::SeqCst);
     let router = Router::new()
         .route("/whoami", get(|| async { "ok" }))
@@ -99,20 +106,40 @@ async fn router(hang: bool) -> (Router, Arc<HangingStore>) {
     (router, store)
 }
 
-fn token() -> String {
+/// A token naming key id `x` with `claims`, and a zero signature.
+fn token_with(claims: &str) -> String {
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     format!(
         "{}.{}.{}",
         b64.encode(r#"{"alg":"EdDSA","typ":"at+jwt","kid":"x"}"#),
-        b64.encode("{}"),
+        b64.encode(claims),
         b64.encode([0u8; 64])
     )
 }
 
+fn token() -> String {
+    token_with("{}")
+}
+
+/// A token whose unverified claims pass, so its unknown `kid` reloads the
+/// copy: the authorization server's issuer, the resource as audience, an
+/// `exp` inside the lifetime and a subject.
+fn unknown_kid_token() -> String {
+    let now = 2_000_000_000 + 160;
+    token_with(&format!(
+        r#"{{"iss":"https://app.test/oauth","aud":["{RESOURCE}"],"exp":{},"sub":"u"}}"#,
+        now + 60
+    ))
+}
+
 async fn send(r: Router) -> StatusCode {
+    send_token(r, token()).await
+}
+
+async fn send_token(r: Router, token: String) -> StatusCode {
     r.oneshot(
         Request::get("/whoami")
-            .header("authorization", format!("Bearer {}", token()))
+            .header("authorization", format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap(),
     )
@@ -141,4 +168,33 @@ async fn past_the_deadline_a_request_is_refused_while_another_requests_reload_ha
         "past the deadline the request waited behind the hung reload instead of being refused"
     );
     first.abort();
+}
+
+/// Within the deadline, from half of it, the first request's periodic
+/// reload hangs. A second request verifies against the copy it has; its
+/// token names a key id the copy lacks and its claims pass, so it would
+/// reload for that key. It is refused at once rather than waiting behind
+/// the hung reload, which would keep it waiting past the deadline too.
+#[tokio::test]
+async fn within_the_deadline_an_unknown_kid_is_refused_while_another_requests_reload_hangs() {
+    // 160 s: past half the 300 s deadline, so a reload is due, and within it.
+    let (r, store) = router_aged(true, Duration::from_secs(160)).await;
+    let first = tokio::spawn(send(r.clone()));
+    store.hanging.notified().await;
+    let got =
+        tokio::time::timeout(Duration::from_secs(2), send_token(r, unknown_kid_token())).await;
+    assert_eq!(
+        got.ok(),
+        Some(StatusCode::UNAUTHORIZED),
+        "the unknown-kid request waited behind the hung reload instead of being refused"
+    );
+    first.abort();
+}
+
+#[tokio::test]
+async fn control_within_deadline_an_unknown_kid_is_refused_with_401() {
+    let (r, _) = router_aged(false, Duration::from_secs(160)).await;
+    let got =
+        tokio::time::timeout(Duration::from_secs(2), send_token(r, unknown_kid_token())).await;
+    assert_eq!(got.ok(), Some(StatusCode::UNAUTHORIZED));
 }
