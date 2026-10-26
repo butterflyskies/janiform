@@ -243,7 +243,15 @@ fn mint(rs: &Rs, t: &Token) -> String {
         "https://other.test/mcp"
     };
     // Far from expiry, so moving the clock never expires it.
-    let c = json!({ "iss": rs.idp.issuer, "sub": USER, "aud": aud, "exp": T0 + 10_000_000 });
+    let c = json!({
+        "iss": rs.idp.issuer,
+        "sub": USER,
+        "aud": aud,
+        "exp": T0 + 10_000_000,
+        "iat": T0,
+        "jti": "jti-1",
+        "client_id": "mcp-client",
+    });
     match (t.signer, t.signed) {
         (0 | 1, _) => rs.idp.mint(&h, &c, By::Key(t.signer)),
         (2, _) => rs.idp.mint(&h, &c, By::Foreign),

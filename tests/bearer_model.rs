@@ -16,8 +16,10 @@
 //!   or a longer string is another issuer), has the resource itself as its
 //!   `aud` string or in its `aud` list of strings (a prefix of it, a longer
 //!   URI, a trailing slash or a case change is another resource), names a
-//!   non-empty string `sub`, and is before `exp` and not before `nbf` on the
-//!   host clock, to the nanosecond.
+//!   non-empty string `sub`, is before `exp` and not before `nbf` on the
+//!   host clock, to the nanosecond, names `iat` as a NumericDate (never
+//!   compared with the clock), and names a non-empty `jti` and a
+//!   non-empty `client_id`.
 //! - **The principal.** It is that `sub` and the configured issuer, with no
 //!   session, never a principal attached further out.
 //! - **No fallback.** A refused bearer token with a live session cookie
@@ -33,7 +35,8 @@
 //! - `iss` compared after `trim()`;
 //! - no `crit` or `cty` check; `crit` refused only as a non-empty list;
 //! - a list or a member given twice read as an object;
-//! - the `Authorization` header removed only when the token is accepted.
+//! - the `Authorization` header removed only when the token is accepted;
+//! - no `iat`, `jti` or `client_id` check.
 
 mod common;
 
@@ -163,6 +166,23 @@ enum Sub {
     NotAString,
 }
 
+/// A required string claim (`jti`, `client_id`): present with a value, an
+/// empty string, or missing.
+#[derive(Debug, Clone, Copy)]
+enum ReqStr {
+    Present,
+    Empty,
+    Missing,
+}
+
+fn req_str() -> impl Strategy<Value = ReqStr> {
+    prop_oneof![
+        12 => Just(ReqStr::Present),
+        1 => Just(ReqStr::Empty),
+        1 => Just(ReqStr::Missing),
+    ]
+}
+
 /// The JSON shape of the header and claims.
 #[derive(Debug, Clone, Copy)]
 enum Shape {
@@ -212,6 +232,15 @@ struct Step {
     at: u64,
     /// Nanoseconds added to `at`: -1, 0 or +1.
     nudge: i8,
+    /// `iat`: present and a NumericDate, or not (RFC 9068, section 2.2).
+    /// Never compared with the clock (ADR-0010: no clock skew; `iat` is
+    /// checked only as a NumericDate), so, unlike `exp` and `nbf`, its
+    /// value never matters, only its shape.
+    iat: Option<Time>,
+    /// `jti`, required by RFC 9068, section 2.2.
+    jti: ReqStr,
+    /// `client_id`, required by RFC 9068, section 2.2.
+    client_id: ReqStr,
 }
 
 fn time() -> impl Strategy<Value = Time> {
@@ -278,7 +307,8 @@ fn step() -> impl Strategy<Value = Step> {
         1 => Just(Shape::ClaimsList),
         1 => Just(Shape::HeaderList),
         1 => Just(Shape::ClaimsScalar),
-        1 => prop::sample::select(vec!["sub", "aud", "jti"]).prop_map(Shape::ClaimsTwice),
+        1 => prop::sample::select(vec!["sub", "aud", "jti", "iat", "client_id"])
+            .prop_map(Shape::ClaimsTwice),
         1 => prop::sample::select(vec!["typ", "kid", "x5t"]).prop_map(Shape::HeaderTwice),
     ];
     let place = prop_oneof![
@@ -300,9 +330,15 @@ fn step() -> impl Strategy<Value = Step> {
         ),
         (typ, forbidden, sig, sub, shape),
         (place, 0..12u64, -1i8..=1),
+        (prop::option::weighted(0.95, time()), req_str(), req_str()),
     )
         .prop_map(
-            |((iss, aud, exp, nbf), (typ, forbidden, sig, sub, shape), (place, at, nudge))| Step {
+            |(
+                (iss, aud, exp, nbf),
+                (typ, forbidden, sig, sub, shape),
+                (place, at, nudge),
+                (iat, jti, client_id),
+            )| Step {
                 iss,
                 aud,
                 exp,
@@ -315,6 +351,9 @@ fn step() -> impl Strategy<Value = Step> {
                 place,
                 at,
                 nudge,
+                iat,
+                jti,
+                client_id,
             },
         )
 }
@@ -358,7 +397,16 @@ fn model_valid(s: &Step) -> Option<&'static str> {
         Sub::Service => Some(SERVICE),
         _ => None,
     };
-    if iss && aud && exp && nbf && typ && header && sig && shape {
+    // Present and a NumericDate (RFC 9068, section 2.2). Whatever it
+    // names: `iat` is checked only as a NumericDate, never against the
+    // clock (ADR-0010: no clock skew; iat is checked only as a
+    // NumericDate).
+    let iat = matches!(s.iat, Some(Time::At(_)));
+    // Present and non-empty (RFC 9068, section 2.2).
+    let jti = matches!(s.jti, ReqStr::Present);
+    // Present and non-empty (RFC 9068, section 2.2).
+    let client_id = matches!(s.client_id, ReqStr::Present);
+    if iss && aud && exp && nbf && typ && header && sig && shape && iat && jti && client_id {
         sub
     } else {
         None
@@ -399,7 +447,27 @@ fn token(rs: &Rs, s: &Step) -> String {
         Forbidden::Crit(i) => h["crit"] = forbidden_value(i),
         Forbidden::Cty(i) => h["cty"] = forbidden_value(i),
     }
-    let mut c = json!({ "iat": T0, "jti": "j" });
+    let mut c = json!({});
+    match s.iat {
+        Some(t) => c["iat"] = time_value(t),
+        None => {
+            c.as_object_mut().unwrap().remove("iat");
+        }
+    }
+    match s.jti {
+        ReqStr::Present => c["jti"] = json!("j"),
+        ReqStr::Empty => c["jti"] = json!(""),
+        ReqStr::Missing => {
+            c.as_object_mut().unwrap().remove("jti");
+        }
+    }
+    match s.client_id {
+        ReqStr::Present => c["client_id"] = json!("mcp-client"),
+        ReqStr::Empty => c["client_id"] = json!(""),
+        ReqStr::Missing => {
+            c.as_object_mut().unwrap().remove("client_id");
+        }
+    }
     match s.iss {
         Iss::Right => c["iss"] = json!(rs.idp.issuer),
         Iss::NearMiss(i) => c["iss"] = json!(near_miss_issuer(&rs.idp.issuer, i)),
@@ -419,10 +487,7 @@ fn token(rs: &Rs, s: &Step) -> String {
     }
     match s.sub {
         Sub::User => c["sub"] = json!(USER),
-        Sub::Service => {
-            c["sub"] = json!(SERVICE);
-            c["client_id"] = json!(SERVICE);
-        }
+        Sub::Service => c["sub"] = json!(SERVICE),
         Sub::Empty => c["sub"] = json!(""),
         Sub::Missing => {}
         Sub::NotAString => c["sub"] = json!(7),

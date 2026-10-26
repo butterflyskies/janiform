@@ -27,6 +27,9 @@
 //! - the header removed only when the token is accepted:
 //!   `a_refused_token_is_removed_before_an_unguarded_route_too` fails.
 //! - an empty `sub` accepted: `a_token_with_no_subject_is_refused` fails.
+//! - no `iat` check: `a_token_with_no_issued_at_is_refused` fails.
+//! - no `jti` check: `a_token_with_no_token_id_is_refused` fails.
+//! - no `client_id` check: `a_token_with_no_client_id_is_refused` fails.
 //!
 //! Without the algorithm allowlist, `alg: none` and HS256 over the public
 //! key are still refused, because no published key fits them; only a
@@ -38,6 +41,7 @@ use std::time::Duration;
 
 use common::bearer::{rs, LIFETIME, RESOURCE, SERVICE, T0, USER};
 use common::fake_idp::{By, FakeIdp, KIDS};
+use common::trace::{install_all, CollectAll};
 use http::StatusCode;
 use janiform::{
     AuditMode, Config, IssuerId, Janiform, MemorySessionStore, OidcError, ProtectedResource,
@@ -68,6 +72,7 @@ async fn a_client_credentials_token_yields_a_principal_for_the_client() {
             "exp": T0 + LIFETIME,
             "iat": T0,
             "client_id": SERVICE,
+            "jti": "jti-cc",
         });
     });
     rs.accepted(rs.bearer(&token).await, SERVICE);
@@ -261,6 +266,114 @@ async fn a_token_with_no_subject_is_refused() {
         c.as_object_mut().unwrap().remove("sub");
     });
     assert_eq!(rs.bearer(&token).await, REFUSED, "no sub");
+}
+
+#[tokio::test]
+async fn a_token_with_no_issued_at_is_refused() {
+    let events = CollectAll::default();
+    let _guard = install_all(&events);
+    let rs = rs().await;
+    rs.accepted(rs.bearer(&rs.good()).await, USER);
+    // `iat` is required (RFC 9068, section 2.2). A missing or null one
+    // deserializes to `None`; a negative one deserializes but is not a
+    // valid NumericDate: both are refused as `issued_at`. A string in its
+    // place fails to deserialize at all, so the whole token is malformed
+    // before any claim is checked.
+    for (iat, tag) in [
+        (json!(-1), "issued_at"),
+        (json!(null), "issued_at"),
+        (json!("2000000000"), "malformed"),
+    ] {
+        let token = rs.with(|_, c| c["iat"] = iat.clone());
+        assert_eq!(rs.bearer(&token).await, REFUSED, "iat {iat}");
+        assert_eq!(
+            events.last_reason("bearer token refused"),
+            Some(tag.to_string()),
+            "iat {iat}"
+        );
+    }
+    let token = rs.with(|_, c| {
+        c.as_object_mut().unwrap().remove("iat");
+    });
+    assert_eq!(rs.bearer(&token).await, REFUSED, "no iat");
+    assert_eq!(
+        events.last_reason("bearer token refused"),
+        Some("issued_at".to_string()),
+        "no iat"
+    );
+    // Never compared with the clock: janiform allows no clock skew
+    // (ADR-0010), and checks `iat` only as a NumericDate, so long past or
+    // far future, only its shape matters.
+    let token = rs.with(|_, c| c["iat"] = json!(T0 + LIFETIME * 1000));
+    rs.accepted(rs.bearer(&token).await, USER);
+}
+
+#[tokio::test]
+async fn a_token_with_no_token_id_is_refused() {
+    let events = CollectAll::default();
+    let _guard = install_all(&events);
+    let rs = rs().await;
+    rs.accepted(rs.bearer(&rs.good()).await, USER);
+    // `jti` is required (RFC 9068, section 2.2). A missing or null one
+    // deserializes to `None`; an empty one deserializes but is refused as
+    // empty: both are `token_id`. A number in its place fails to
+    // deserialize at all: `malformed`.
+    for (jti, tag) in [
+        (json!(""), "token_id"),
+        (json!(null), "token_id"),
+        (json!(7), "malformed"),
+    ] {
+        let token = rs.with(|_, c| c["jti"] = jti.clone());
+        assert_eq!(rs.bearer(&token).await, REFUSED, "jti {jti}");
+        assert_eq!(
+            events.last_reason("bearer token refused"),
+            Some(tag.to_string()),
+            "jti {jti}"
+        );
+    }
+    let token = rs.with(|_, c| {
+        c.as_object_mut().unwrap().remove("jti");
+    });
+    assert_eq!(rs.bearer(&token).await, REFUSED, "no jti");
+    assert_eq!(
+        events.last_reason("bearer token refused"),
+        Some("token_id".to_string()),
+        "no jti"
+    );
+}
+
+#[tokio::test]
+async fn a_token_with_no_client_id_is_refused() {
+    let events = CollectAll::default();
+    let _guard = install_all(&events);
+    let rs = rs().await;
+    rs.accepted(rs.bearer(&rs.good()).await, USER);
+    // `client_id` is required (RFC 9068, section 2.2). A missing or null
+    // one deserializes to `None`; an empty one deserializes but is
+    // refused as empty: both are `client_id`. A number in its place fails
+    // to deserialize at all: `malformed`.
+    for (client_id, tag) in [
+        (json!(""), "client_id"),
+        (json!(null), "client_id"),
+        (json!(7), "malformed"),
+    ] {
+        let token = rs.with(|_, c| c["client_id"] = client_id.clone());
+        assert_eq!(rs.bearer(&token).await, REFUSED, "client_id {client_id}");
+        assert_eq!(
+            events.last_reason("bearer token refused"),
+            Some(tag.to_string()),
+            "client_id {client_id}"
+        );
+    }
+    let token = rs.with(|_, c| {
+        c.as_object_mut().unwrap().remove("client_id");
+    });
+    assert_eq!(rs.bearer(&token).await, REFUSED, "no client_id");
+    assert_eq!(
+        events.last_reason("bearer token refused"),
+        Some("client_id".to_string()),
+        "no client_id"
+    );
 }
 
 #[tokio::test]

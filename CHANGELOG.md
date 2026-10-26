@@ -127,6 +127,13 @@ release has to change.
   a session, `None` for one from a bearer access token, which has no
   session. A host that reads `principal.session`, or builds a `Principal`
   with a struct literal, wraps or unwraps the `Option`. See ADR-0010.
+- A bearer access token must carry every claim RFC 9068, section 2.2,
+  requires: `iss`, `exp`, `aud`, `sub`, `client_id`, `iat` and `jti`. A
+  token missing `iat`, `jti` or `client_id`, or carrying an empty `jti`
+  or `client_id`, is refused. `iat` is checked only as a NumericDate,
+  never against the host clock. `jti` is required but not tracked:
+  janiform keeps no replay store. A provider whose access tokens omit
+  one of these claims must add it. See ADR-0010.
 - `ConfigError::AuditModeUnsupported` is removed. `Janiform::new()` no
   longer refuses `AuditMode::Required`, so a host that matched on this
   variant drops that arm.

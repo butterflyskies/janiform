@@ -5,10 +5,10 @@
 //! checks run in a fixed order: the JOSE header (an asymmetric algorithm,
 //! `typ` of `at+jwt`, no `crit` or `cty`), the signature against the
 //! issuer's key set (refetched on an unknown key id, ADR-0008), then `iss`,
-//! then `aud`, then `exp` and `nbf` on the host clock, then `sub`, and,
-//! when the resource requires one, the scope (ADR-0011). A token that fails
-//! any of them yields no principal, and the request carries the challenge
-//! its refusal answers with instead.
+//! then `aud`, then `exp` and `nbf` on the host clock, then `sub`, then
+//! `iat`, `jti` and `client_id`, and, when the resource requires one, the
+//! scope (ADR-0011). A token that fails any of them yields no principal,
+//! and the request carries the challenge its refusal answers with instead.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -56,6 +56,12 @@ pub(crate) enum Refusal {
     NotYetValid,
     /// `sub` is missing or empty.
     Subject,
+    /// `iat` is missing, or is not a valid NumericDate.
+    IssuedAt,
+    /// `jti` is missing or empty.
+    TokenId,
+    /// `client_id` is missing or empty.
+    ClientId,
     /// The token is valid but its `scope` does not grant the one the
     /// resource requires.
     Scope,
@@ -75,6 +81,9 @@ impl Refusal {
             Refusal::Expired => "expired",
             Refusal::NotYetValid => "not_yet_valid",
             Refusal::Subject => "subject",
+            Refusal::IssuedAt => "issued_at",
+            Refusal::TokenId => "token_id",
+            Refusal::ClientId => "client_id",
             Refusal::Scope => "scope",
         }
     }
@@ -116,6 +125,13 @@ struct Claims {
     aud: Option<Audience>,
     exp: Option<f64>,
     nbf: Option<f64>,
+    /// A NumericDate, checked only for shape: never compared with the host
+    /// clock (RFC 9068, section 2.2; zero clock skew, ADR-0010).
+    iat: Option<f64>,
+    /// Required, but not tracked: janiform keeps no replay store, so a
+    /// `jti` is never compared with one seen before.
+    jti: Option<String>,
+    client_id: Option<String>,
     /// Read only when the resource requires a scope, and then only as a
     /// string, so a token whose `scope` has another shape is not malformed:
     /// it grants no scope.
@@ -252,7 +268,8 @@ impl Bearer {
     }
 
     /// Checks the claims in order: issuer, audience, expiry, not-before,
-    /// subject. Returns the subject and the `scope` claim.
+    /// subject, issued-at, token id, client id. Returns the subject and
+    /// the `scope` claim.
     fn claims(&self, payload: &[u8], now: SystemTime) -> Result<Valid, Refusal> {
         let (claims, _): (Claims, _) = object(payload).ok_or(Refusal::Malformed)?;
         if claims.iss.as_deref() != Some(self.issuer.as_str()) {
@@ -272,13 +289,28 @@ impl Bearer {
                 return Err(Refusal::NotYetValid);
             }
         }
-        match claims.sub {
-            Some(sub) if !sub.is_empty() => Ok(Valid {
-                subject: sub,
-                scope: claims.scope,
-            }),
-            _ => Err(Refusal::Subject),
+        let subject = match claims.sub {
+            Some(sub) if !sub.is_empty() => sub,
+            _ => return Err(Refusal::Subject),
+        };
+        // Checked only for shape: never against the host clock (no clock
+        // skew is allowed, ADR-0010, so a near-future `iat` is as valid as
+        // a past one).
+        if claims.iat.and_then(instant).is_none() {
+            return Err(Refusal::IssuedAt);
         }
+        match claims.jti {
+            Some(jti) if !jti.is_empty() => {}
+            _ => return Err(Refusal::TokenId),
+        }
+        match claims.client_id {
+            Some(client_id) if !client_id.is_empty() => {}
+            _ => return Err(Refusal::ClientId),
+        }
+        Ok(Valid {
+            subject,
+            scope: claims.scope,
+        })
     }
 }
 
