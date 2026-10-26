@@ -61,8 +61,9 @@ it are still live.
   generation number and keys in three states:
   - **Next**: published, not yet signing. At most one.
   - **Current**: published and signing. Exactly one.
-  - **Retired**: published, no longer signing, until `retired_at` plus
-    the access token lifetime, then removed.
+  - **Retired**: published, no longer signing, for at least `retired_at`
+    plus the access token lifetime; removed at the first write of the
+    ring after that, not by the clock (see the compromise entry below).
 - **The published key set** holds the public half of every Next, Current
   and Retired key, each with `kty` `OKP`, `crv` `Ed25519`, `x`, `use`
   `sig`, `alg` `EdDSA` and `kid` (RFC 8037). It never holds a private
@@ -96,11 +97,24 @@ it are still live.
   the rotation first read the ring signs again, whatever state a
   concurrent rotation has moved it to, and a new key from the OS random
   number generator becomes Current with no publish lead (review 2740;
-  proposed, for the maintainer to confirm). Retired keys are kept for
-  their window: they never sign again, but a token forged with a leaked
-  one verifies until the window ends, bounded by D28's `exp − now`
-  rule; dropping them too would refuse live tokens (open, for the
-  maintainer). Tokens the dropped keys signed stop verifying at
+  proposed, for the maintainer to confirm). Retired keys are kept: they
+  never sign again, but a token forged with a leaked one still
+  verifies. Nothing bounds that by the clock alone. Both published sets
+  (`KeyRing::published`, and the own validator's copy in
+  `src/own_keys.rs`) hold every key in the ring with no time check, and
+  an expired Retired key leaves the ring only when the ring is next
+  written: lazy rotation at issuance, or a host rotation. So a leaked
+  Retired key verifies forged tokens until its window has ended **and**
+  something has next written the ring. In increment 1 nothing issues,
+  so without another host rotation that is unbounded. D28's `exp − now`
+  rule bounds the life of each forged token, not how long new ones can
+  be minted. **Open, for the maintainer:** whether to drop the Retired
+  keys at a compromise too, which refuses live tokens they signed; or
+  to drop expired Retired keys by the clock wherever the ring is
+  published and when the validator takes a ring, which would bound a
+  leaked Retired key at its retirement plus the access token lifetime
+  without refusing live tokens; or to accept the window as it stands.
+  Tokens the dropped keys signed stop verifying at
   janiform's own validator at its next reload; the call reloads the calling handle's
   validator itself (other instances: Consequences, D28). Because every signing starts from
   `load()`, every instance sharing the store, not only the one the host

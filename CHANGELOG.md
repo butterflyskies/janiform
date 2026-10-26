@@ -36,8 +36,9 @@ release has to change.
   operating system's random number generator, with RFC 7638 thumbprints
   as key ids. The ring rotates lazily at issuance (ADR-0014): a Next key
   a publish lead before the period ends, then Next to Current and Current
-  to Retired; a Retired key is published until one access token lifetime
-  after its retirement. `Janiform::rotate_signing_key(compromised)`
+  to Retired; a Retired key is published for at least one access token
+  lifetime after its retirement, and is removed at the ring's first write
+  after that (an issuance or a rotation), not by the clock. `Janiform::rotate_signing_key(compromised)`
   rotates at once. With `compromised` it drops the Current key and the
   Next key, whose seeds a compromise yields together, and makes a new
   Current key from the operating system's random number generator, so no

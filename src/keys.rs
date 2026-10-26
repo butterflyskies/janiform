@@ -37,7 +37,8 @@ pub enum KeyState {
         since: SystemTime,
     },
     /// Published, no longer signing, since `at` on the host clock; dropped
-    /// once the access token lifetime has passed since then.
+    /// at the first write of the ring once the access token lifetime has
+    /// passed since then. Until that write it is still published.
     Retired {
         /// When the key was retired.
         at: SystemTime,
