@@ -175,5 +175,10 @@ fn a_malformed_redirect_url_is_not_reported_as_an_origin_mismatch() {
         Scopes::new([], DefaultScopes::None).unwrap(),
         Arc::new(MemorySigningKeyStore::default()),
     );
-    assert_ne!(got.err(), Some(ConfigError::IssuerOrigin));
+    let err = got.err();
+    assert_ne!(err, Some(ConfigError::IssuerOrigin));
+    assert!(
+        matches!(err, Some(ConfigError::InvalidRedirectUrl { .. })),
+        "{err:?}"
+    );
 }

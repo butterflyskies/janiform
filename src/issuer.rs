@@ -407,7 +407,9 @@ fn check_issuer(issuer: &str, redirect_url: &str) -> Result<(), ConfigError> {
     if url.query().is_some() || url.fragment().is_some() {
         return Err(invalid("an issuer has no query or fragment"));
     }
-    let redirect = Url::parse(redirect_url).map_err(|_| ConfigError::IssuerOrigin)?;
+    let redirect = Url::parse(redirect_url).map_err(|e| ConfigError::InvalidRedirectUrl {
+        reason: e.to_string(),
+    })?;
     if url.origin() != redirect.origin() {
         return Err(ConfigError::IssuerOrigin);
     }

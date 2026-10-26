@@ -13,7 +13,8 @@ release has to change.
   configuration: an `https` issuer with no query or fragment, on the
   origin of `ProviderConfig::redirect_url` and not equal to the upstream
   issuer, at least one resource, each one `ProtectedResource::new`
-  accepts, and non-zero lifetimes. `AuthorizationServerConfig::new(issuer,
+  accepts, and non-zero lifetimes. A redirect URL that does not parse
+  is `ConfigError::InvalidRedirectUrl`, not `IssuerOrigin`. `AuthorizationServerConfig::new(issuer,
   resources)` has `with_access_token_ttl` (default
   `DEFAULT_ACCESS_TOKEN_TTL`, 5 minutes, whole seconds),
   `with_key_rotation_period` (`DEFAULT_KEY_ROTATION_PERIOD`, 6 hours),

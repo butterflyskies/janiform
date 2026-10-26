@@ -145,6 +145,13 @@ pub enum ConfigError {
     /// janiform's cookies are `__Host-` cookies, bound to one origin.
     #[error("the authorization server issuer must share its origin with the redirect URL")]
     IssuerOrigin,
+    /// [`ProviderConfig::redirect_url`] is not a URL, so the issuer's
+    /// origin cannot be compared with it.
+    #[error("invalid redirect URL: {reason}")]
+    InvalidRedirectUrl {
+        /// Why the redirect URL was refused.
+        reason: String,
+    },
     /// The issuer is the upstream provider's issuer, so a client's
     /// principal and a user's could not be told apart (ADR-0017).
     #[error("the authorization server issuer must differ from the upstream issuer")]
