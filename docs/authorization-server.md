@@ -831,9 +831,17 @@ ADR-0014 records this.
   most once per interval on the host clock, one reload at a time (a
   request that finds one running does not wait for it, and is refused
   if the copy lacks the key), the reload replaces the cache. Every instance sharing the store accepts a
-  new key from its first token, unless an attacker has spent that
-  instance's interval with forged unknown-`kid` tokens, which ADR-0010
-  already accepts as a bound.
+  new key from its first token, with two exceptions. An attacker may
+  have spent that instance's interval with forged unknown-`kid` tokens,
+  which ADR-0010 already accepts as a bound. And a valid token signed by
+  a key the copy lacks (a new key with no publish lead, after a
+  compromise rotation or a host rotation with no Next key) is refused
+  with 401 if it arrives while another request's reload is running,
+  even when that reload brings the key in. It verifies once that reload
+  has finished. The refused request spends no interval. Waiting for the
+  reload instead would let a store whose load hangs hold every such
+  request open; a bounded wait needs a timer, which janiform's
+  dependencies do not carry.
 - **A remote validator** (another process, a `resource_server` pointed
   at this issuer over HTTP)
   sees the key set only through ADR-0008's refetch. The Retired window is

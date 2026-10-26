@@ -6,15 +6,27 @@
 //! successful load. From half the deadline a request reloads it; at the
 //! deadline every bearer token is refused until a reload succeeds. A failed
 //! reload never resets the age. An unknown `kid` reloads it too, under
-//! ADR-0008's rules: one reload at a time, which no request waits behind
-//! (a request that finds one running uses the copy as it is), at most one
-//! attempt per interval
-//! on the host clock, the reload replacing the copy. The periodic reload and
+//! ADR-0008's rules with one departure: one reload at a time, at most one
+//! attempt per interval on the host clock, the reload replacing the copy.
+//!
+//! The departure is on purpose. ADR-0008 has a second caller wait for the
+//! fetch in progress, then look at the set again. Here no request waits
+//! behind another's reload: it uses the copy as it is. A store whose load
+//! hangs then holds only the request that runs the load, not every bearer
+//! request. The cost: a valid token signed by a key the copy lacks, such
+//! as a new key with no publish lead, is refused (401) if it arrives
+//! while another request's reload runs, even when that reload brings the
+//! key in. It verifies once that reload has finished. The refused request
+//! spends no interval. A wait bounded by time would need a timer, which
+//! the crate's dependencies do not carry.
+//!
+//! The periodic reload and
 //! the unknown-`kid` reload are each limited to one attempt per interval,
 //! on stamps of their own: a routine reload does not spend the unknown-`kid`
 //! interval, so every instance accepts a new key from its first token
-//! unless forged unknown-`kid` tokens have spent it (ADR-0014), and forged
-//! tokens cannot hold back the periodic reload.
+//! unless forged unknown-`kid` tokens have spent it, or the token arrives
+//! while another request's reload runs (ADR-0014), and forged tokens
+//! cannot hold back the periodic reload.
 //!
 //! The copy only moves forward in the ring's generation: a ring older than
 //! the one it holds is never taken (see [`OwnKeys::take`]).

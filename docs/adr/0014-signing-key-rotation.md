@@ -180,8 +180,16 @@ it are still live.
   cannot name two keys.
 
 ## Consequences
-- Janiform's own validator accepts tokens across a rotation with no
-  refusals, on every instance that shares the store; increment 1's model
+- Janiform's own validator accepts tokens across a rotation on every
+  instance that shares the store, with one refusal. A new key with no
+  publish lead (a compromise rotation, or a host rotation with no Next
+  key) is missing from another instance's copy until it reloads. The
+  first token signed by it reloads the copy; a valid token signed by it
+  that arrives while that reload runs is refused with 401, because no
+  request waits behind another's reload (`src/own_keys.rs`). The
+  refusal covers only the requests that arrive during the reload, and
+  spends no interval; the same token verifies once the reload has
+  finished. Increment 1's model
   test drives random rotations (by the clock and by the host call, through
   either of two handles on one store), issuances and clock moves against
   a model of the three states, and checks that no issuance after a
