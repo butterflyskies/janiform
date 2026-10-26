@@ -817,7 +817,9 @@ ADR-0014 records this.
   Current becomes Retired; expired Retired keys are dropped. Two
   instances racing write one ring; the loser uses the ring that won. The
   host may also rotate at once (`rotate_signing_key(compromised)`, new);
-  with `compromised` the Current key is dropped instead of retired.
+  with `compromised` the Current key is dropped instead of retired, the
+  Next key is dropped instead of promoted, since a compromise yields
+  both seeds, and a new key becomes Current (ADR-0014).
   Because every signing starts from `load()`, an instance other than the
   one the host called signs with the new key from its next issuance; it
   does not wait for its own clock rule.
@@ -957,7 +959,14 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 | `replace(expected_generation, KeyRing) -> Replaced \| Conflict` | compare-and-set on the generation |
 
 `KeyRing` and its keys have redacted `Debug` impls, as `SessionId` and
-`ProviderConfig` do. `MemoryGrantStore` and `MemorySigningKeyStore` hold
+`ProviderConfig` do. A host reads a ring through `KeyRing::generation`
+and `KeyRing::keys`, and a key through `SigningKey::kid`,
+`SigningKey::state` (`KeyState`: Next, Current or Retired) and
+`SigningKey::created_at`, for example to confirm what a compromise
+rotation dropped; none of them shows a seed. `load` should fail rather
+than hang: janiform sets no timeout on it, and past the own ring's
+deadline other requests are refused while one request's reload runs
+(D28). `MemoryGrantStore` and `MemorySigningKeyStore` hold
 everything under one `Mutex` each, every critical section a single
 operation, recovering from poisoning as `MemorySessionStore` does. A SQL
 store can meet the contract with a transaction around a conditional
@@ -1239,7 +1248,8 @@ that bear on it. A row with no test yet is marked open.
   client refuses them once reached (invariant 30), and holds across
   instances because it is part of the store contract.
 - **Key compromise.** `rotate_signing_key(compromised)` stops every
-  instance signing with the key from its next issuance (invariant 10), and
+  instance signing with the key, and with the Next key that leaked
+  beside it, from its next issuance (invariant 10), and
   stops janiform's validators accepting it at their next reload; remote
   validators stop at their next refetch.
 - **Denial of service, storage.** The pending-authorization table is

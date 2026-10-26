@@ -39,8 +39,11 @@ it are still live.
 - **Algorithm.** **Decided (D4)** by the maintainer in the #30 design
   thread: janiform signs with EdDSA
   over Ed25519 only, through openidconnect's
-  `CoreEdDsaPrivateSigningKey`. No new dependency, and no RSA or ECDSA
-  private-key operation, so neither advisory ignore is reopened. Increment
+  `CoreEdDsaPrivateSigningKey`. No new crate enters the tree: `sha2`
+  (the key id thumbprint) and `ed25519-dalek` (`verify_strict`, D32),
+  both already there through openidconnect, became direct dependencies
+  at the locked versions. There is no RSA or ECDSA private-key
+  operation, so neither advisory ignore is reopened. Increment
   1 runs `cargo deny check` to confirm that no advisory names the Ed25519
   crates at the locked versions; this ADR has not checked it.
 - **Key material and generation.** The ring stores each private key as
@@ -87,8 +90,18 @@ it are still live.
   never sign with two Current keys of different rings.
 - **The host can rotate now.** A new method rotates at once, through the
   same `replace`. With `compromised`, the Current key is dropped rather
-  than retired, so tokens it signed stop verifying at janiform's own
-  validator at its next reload; the call reloads the calling handle's
+  than retired, and so is the Next key rather than promoted: a
+  compromise of the store or the signer yields every seed in the ring
+  (design page, threat model), so no key that was Next or Current when
+  the rotation first read the ring signs again, whatever state a
+  concurrent rotation has moved it to, and a new key from the OS random
+  number generator becomes Current with no publish lead (review 2740;
+  proposed, for the maintainer to confirm). Retired keys are kept for
+  their window: they never sign again, but a token forged with a leaked
+  one verifies until the window ends, bounded by D28's `exp − now`
+  rule; dropping them too would refuse live tokens (open, for the
+  maintainer). Tokens the dropped keys signed stop verifying at
+  janiform's own validator at its next reload; the call reloads the calling handle's
   validator itself (other instances: Consequences, D28). Because every signing starts from
   `load()`, every instance sharing the store, not only the one the host
   called, signs with the new key from its next issuance. A signer that
