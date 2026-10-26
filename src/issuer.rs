@@ -217,9 +217,9 @@ impl AuthorizationServer {
         for _ in 0..MAX_ATTEMPTS {
             let now = clock.now();
             let planned = if compromised {
-                drop_compromised(&ring, &leaked, now, &self.rotation(), seed()?)
+                drop_compromised(&ring, &leaked, now, &self.rotation(), seed)?
             } else {
-                rotate_away(&ring, &from, now, &self.rotation(), seed()?)
+                rotate_away(&ring, &from, now, &self.rotation(), seed)?
             };
             let Some(next) = planned else {
                 // Another rotation already moved off the key.

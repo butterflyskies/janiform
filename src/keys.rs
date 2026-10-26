@@ -407,25 +407,32 @@ pub(crate) fn plan<E>(
 /// Next key a new key made from `seed` does, and `from` is retired. When
 /// `from` is no longer Current, or the ring no longer holds it, another
 /// rotation has already moved off it and nothing is left to do. Expired
-/// Retired keys are dropped in any write.
-pub(crate) fn rotate_away(
+/// Retired keys are dropped in any write. As in [`plan`], `seed` is called
+/// only when a key is made, and its error is returned.
+pub(crate) fn rotate_away<E>(
     ring: &KeyRing,
     from: &str,
     now: SystemTime,
     r: &Rotation,
-    seed: [u8; 32],
-) -> Option<KeyRing> {
-    let held = ring.keys.iter().find(|k| k.kid == from)?;
+    seed: impl FnOnce() -> Result<[u8; 32], E>,
+) -> Result<Option<KeyRing>, E> {
+    let Some(held) = ring.keys.iter().find(|k| k.kid == from) else {
+        return Ok(None);
+    };
     if !matches!(held.state, KeyState::Current { .. }) {
-        return None;
+        return Ok(None);
     }
     let mut keys = unexpired(ring, now, r);
     retire_current(&mut keys, now);
     match keys.iter_mut().find(|k| k.state == KeyState::Next) {
         Some(next) => next.state = KeyState::Current { since: now },
-        None => keys.push(SigningKey::new(seed, now, KeyState::Current { since: now })),
+        None => keys.push(SigningKey::new(
+            seed()?,
+            now,
+            KeyState::Current { since: now },
+        )),
     }
-    Some(next_generation(ring, keys))
+    Ok(Some(next_generation(ring, keys)))
 }
 
 /// The ring after the host's compromise rotation (ADR-0014), or `None` when
@@ -439,16 +446,17 @@ pub(crate) fn rotate_away(
 /// key is left a new key made from `seed` becomes Current, with no publish
 /// lead. A key made after that first read, by another instance, is kept.
 /// Nothing is left to do when the ring holds none of `leaked`. Expired
-/// Retired keys are dropped in any write.
-pub(crate) fn drop_compromised(
+/// Retired keys are dropped in any write. As in [`plan`], `seed` is called
+/// only when a key is made, and its error is returned.
+pub(crate) fn drop_compromised<E>(
     ring: &KeyRing,
     leaked: &[String],
     now: SystemTime,
     r: &Rotation,
-    seed: [u8; 32],
-) -> Option<KeyRing> {
+    seed: impl FnOnce() -> Result<[u8; 32], E>,
+) -> Result<Option<KeyRing>, E> {
     if !ring.keys.iter().any(|k| leaked.contains(&k.kid)) {
-        return None;
+        return Ok(None);
     }
     let mut keys = unexpired(ring, now, r);
     keys.retain(|k| !leaked.contains(&k.kid));
@@ -456,9 +464,13 @@ pub(crate) fn drop_compromised(
         .iter()
         .any(|k| matches!(k.state, KeyState::Current { .. }))
     {
-        keys.push(SigningKey::new(seed, now, KeyState::Current { since: now }));
+        keys.push(SigningKey::new(
+            seed()?,
+            now,
+            KeyState::Current { since: now },
+        ));
     }
-    Some(next_generation(ring, keys))
+    Ok(Some(next_generation(ring, keys)))
 }
 
 /// Retires the Current key of `keys` at `now`.
@@ -632,6 +644,48 @@ mod tests {
         }
     }
 
+    /// A generator that yields `seed`.
+    fn given(seed: [u8; 32]) -> impl FnOnce() -> Result<[u8; 32], &'static str> {
+        move || Ok(seed)
+    }
+
+    /// A host rotation reads the generator only when it makes a key: a
+    /// routine one that promotes the Next key, and a compromise one that
+    /// finds an unleaked Current key, succeed with a generator that fails;
+    /// with no Next key, or no Current key left, each returns its error.
+    #[test]
+    fn a_host_rotation_reads_the_generator_only_when_it_makes_a_key() {
+        let failing = || Err::<[u8; 32], &str>("no randomness");
+        let k = |b: u8, state| SigningKey::new([b; 32], t0(), state);
+        let current = k(1, KeyState::Current { since: t0() });
+        let next = k(2, KeyState::Next);
+        let with_next = KeyRing::checked(1, vec![current.clone(), next.clone()]).unwrap();
+        let promoted = rotate_away(&with_next, current.kid(), t0(), &rotation(), failing)
+            .expect("a promotion read the generator")
+            .unwrap();
+        assert_eq!(promoted.current().unwrap().kid(), next.kid());
+        let alone = KeyRing::checked(1, vec![current.clone()]).unwrap();
+        assert_eq!(
+            rotate_away(&alone, current.kid(), t0(), &rotation(), failing),
+            Err("no randomness")
+        );
+
+        let leaked = vec![k(9, KeyState::Next).kid().to_string()];
+        let mut with_leak = vec![current.clone(), k(9, KeyState::Next)];
+        let ring = KeyRing::checked(1, with_leak.clone()).unwrap();
+        let kept = drop_compromised(&ring, &leaked, t0(), &rotation(), failing)
+            .expect("a compromise that kept a Current key read the generator")
+            .unwrap();
+        assert_eq!(kept.keys(), std::slice::from_ref(&current));
+        with_leak.reverse();
+        let all = vec![current.kid().to_string(), leaked[0].clone()];
+        let ring = KeyRing::checked(1, with_leak).unwrap();
+        assert_eq!(
+            drop_compromised(&ring, &all, t0(), &rotation(), failing),
+            Err("no randomness")
+        );
+    }
+
     /// Lazy rotation reads the random number generator only when it makes a
     /// key: a ring that needs none plans nothing even when the generator
     /// fails, and a ring that needs one returns the generator's error
@@ -688,13 +742,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            rotate_away(&ring, retired.kid(), t0(), &rotation(), [9; 32]),
-            None
+            rotate_away(&ring, retired.kid(), t0(), &rotation(), given([9; 32])),
+            Ok(None)
         );
         let absent = k(7, KeyState::Next);
         assert_eq!(
-            rotate_away(&ring, absent.kid(), t0(), &rotation(), [9; 32]),
-            None
+            rotate_away(&ring, absent.kid(), t0(), &rotation(), given([9; 32])),
+            Ok(None)
         );
     }
 
@@ -713,15 +767,17 @@ mod tests {
         let later = k(3, KeyState::Next);
         let leaked = vec![old.kid().to_string(), next.kid().to_string()];
         let ring = KeyRing::checked(5, vec![old, next, later.clone()]).unwrap();
-        let got = drop_compromised(&ring, &leaked, t0(), &rotation(), [9; 32]).unwrap();
+        let got = drop_compromised(&ring, &leaked, t0(), &rotation(), given([9; 32]))
+            .unwrap()
+            .unwrap();
         assert_eq!(got.generation(), 6);
         let fresh = SigningKey::new([9; 32], t0(), KeyState::Current { since: t0() });
         assert_eq!(got.keys().len(), 2, "{got:?}");
         assert_eq!(got.current().unwrap(), &fresh);
         assert!(got.keys().contains(&later));
         assert_eq!(
-            drop_compromised(&got, &leaked, t0(), &rotation(), [8; 32]),
-            None
+            drop_compromised(&got, &leaked, t0(), &rotation(), given([8; 32])),
+            Ok(None)
         );
     }
 
@@ -738,7 +794,9 @@ mod tests {
         let gone = k(2, KeyState::Next);
         let leaked = vec![old.kid().to_string(), gone.kid().to_string()];
         let ring = KeyRing::checked(5, vec![old, later.clone()]).unwrap();
-        let got = drop_compromised(&ring, &leaked, t0(), &rotation(), [9; 32]).unwrap();
+        let got = drop_compromised(&ring, &leaked, t0(), &rotation(), given([9; 32]))
+            .unwrap()
+            .unwrap();
         assert_eq!(got.keys(), std::slice::from_ref(&later), "{got:?}");
         assert!(KeyRing::checked(got.generation(), got.keys().to_vec()).is_ok());
     }

@@ -701,7 +701,9 @@ async fn a_rotation_overtaken_by_another_moves_off_what_it_first_read() {
         // rotation's first read is in flight.
         *store.after_load.lock().unwrap() = Some(Box::new(move |inner| {
             let ring = super::issue_model::inner_ring(inner);
-            let theirs = crate::keys::rotate_away(&ring, &from, now, &r, [90; 32]).unwrap();
+            let theirs = crate::keys::rotate_away(&ring, &from, now, &r, || Ok::<_, ()>([90; 32]))
+                .unwrap()
+                .unwrap();
             inner.set(theirs);
         }));
         let theirs_gen = first.generation() + 1;

@@ -385,10 +385,11 @@ async fn a_paused_signer_signs_from_its_snapshot_within_the_budget_and_rereads_p
                             .filter(|k| !matches!(k.state(), KeyState::Retired { .. }))
                             .map(|k| k.kid().to_string())
                             .collect();
-                        crate::keys::drop_compromised(&ring, &leaked, now, &r, seed)
+                        crate::keys::drop_compromised(&ring, &leaked, now, &r, || Ok::<_, ()>(seed))
                     } else {
-                        crate::keys::rotate_away(&ring, &from, now, &r, seed)
+                        crate::keys::rotate_away(&ring, &from, now, &r, || Ok::<_, ()>(seed))
                     }
+                    .unwrap()
                     .unwrap();
                 }
                 inner.set(ring);
