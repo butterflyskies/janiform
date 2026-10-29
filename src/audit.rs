@@ -40,7 +40,6 @@ impl std::fmt::Debug for AuditMode {
 
 /// Where in janiform an audit record was produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum AuditPoint {
     /// The login route.
     Login,
@@ -54,7 +53,6 @@ pub enum AuditPoint {
 
 /// How the request at an audit point ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum AuditOutcome {
     /// The step succeeded. For a check, the policies were evaluated and
     /// the record carries the decision.
@@ -69,7 +67,6 @@ pub enum AuditOutcome {
 /// session id, which is a bearer secret, and never a fact value: a check's
 /// record names the action, the resource and the decision only.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct AuditRecord {
     /// Where the record was produced.
     pub point: AuditPoint,
@@ -115,7 +112,6 @@ impl AuditRecord {
 
 /// An audit write was not acknowledged.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum AuditError {
     /// The sink reported an error.
     #[error("audit sink error: {0}")]

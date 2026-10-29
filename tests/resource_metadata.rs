@@ -218,6 +218,33 @@ async fn a_bare_origin_with_or_without_its_slash_is_served_at_the_root() {
 }
 
 #[tokio::test]
+async fn a_path_ending_in_a_slash_is_kept_and_served_at_its_own_well_known_path() {
+    // `/mcp/` and `/mcp` are distinct resources (RFC 9728, section 3.3), so a
+    // trailing slash is kept: the document is served at the well-known path
+    // with the same slash, publishes the URI as written, and the path without
+    // the slash is not this resource's.
+    let idp = FakeIdp::start().await;
+    let jf = janiform(&idp).await;
+    let resource = "https://mcp.test/mcp/";
+    let rs = jf
+        .resource_server(&ProtectedResource::new(resource))
+        .await
+        .unwrap();
+    assert_eq!(
+        rs.metadata_url(),
+        "https://mcp.test/.well-known/oauth-protected-resource/mcp/"
+    );
+    assert_eq!(
+        fetch(&rs.metadata(), "/.well-known/oauth-protected-resource/mcp/").await,
+        (StatusCode::OK, Some(doc_for(&idp, resource)))
+    );
+    assert_eq!(
+        fetch(&rs.metadata(), "/.well-known/oauth-protected-resource/mcp").await,
+        (StatusCode::NOT_FOUND, None)
+    );
+}
+
+#[tokio::test]
 async fn path_resources_on_one_origin_merge_and_each_serves_its_own_document() {
     // Each path resource is served only at its suffixed path, so the
     // metadata routers of several of them, with a bare-origin resource
@@ -348,9 +375,6 @@ async fn a_bad_resource_is_refused_at_build() {
         // http only for a loopback host; its https twin is accepted below.
         "http://mcp.test/mcp",
         "http://localhost.example.com/mcp",
-        // A path ending in `/` is another resource than `/mcp`, the
-        // accepted URI above; only the host knows which its clients use.
-        "https://mcp.test/mcp/",
         // axum would read these segments as route syntax.
         "https://mcp.test/:mcp",
         "https://mcp.test/*mcp",

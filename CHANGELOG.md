@@ -185,13 +185,18 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- No public type is `#[non_exhaustive]` any more: `AuditPoint`,
+  `AuditOutcome`, `AuditRecord`, `ProviderConfig`, `FactValue`, `Checked`
+  and every error enum. A host's `match` on them can be exhaustive, and a
+  wildcard arm that now covers nothing draws an `unreachable_patterns`
+  warning. From now on, a new variant or field on these types is a
+  breaking change and is listed here.
 - `ConfigError` gains `ZeroDuration`, `FractionalAccessTokenTtl`,
   `PublishLeadNotBelowRotation`, `RefetchIntervalNotBelowHalfDeadline`,
   `InvalidIssuer`, `IssuerOrigin`, `InvalidRedirectUrl`,
-  `IssuerIsUpstream`, `NoResource` and `InvalidResource`. On this branch
-  `ConfigError` is still `#[non_exhaustive]`, so a host's `match` already
-  has a wildcard arm; once `#[non_exhaustive]` is dropped repo-wide, a
-  host that matches it exhaustively adds these arms.
+  `IssuerIsUpstream`, `NoResource` and `InvalidResource`. `ConfigError`
+  is no longer `#[non_exhaustive]` (above), so a host that matches it
+  exhaustively adds these arms.
 - `with_authorization_server` refuses a
   `ProviderConfig::jwks_refetch_interval` that is not shorter than half
   the key ring deadline (`ConfigError::RefetchIntervalNotBelowHalfDeadline`):
@@ -214,8 +219,7 @@ release has to change.
 - `resource_server` refuses a resource URI
   that is not an `https` URL with a host (or an `http` one whose host is
   `localhost`, in `127.0.0.0/8` or `[::1]`), that has a query or user
-  information, whose host holds `"` or `\`, whose path ends in `/` (a
-  bare origin may keep its terminating slash), or whose path has a
+  information, whose host holds `"` or `\`, or whose path has a
   segment that begins with `:` or `*`, with `OidcError::InvalidUrl {
   field: "resource", .. }`, since no metadata URL that a challenge and a
   route can carry can be derived from it. See ADR-0011.
@@ -223,6 +227,13 @@ release has to change.
   a session, `None` for one from a bearer access token, which has no
   session. A host that reads `principal.session`, or builds a `Principal`
   with a struct literal, wraps or unwraps the `Option`. See ADR-0010.
+- A bearer access token must carry every claim RFC 9068, section 2.2,
+  requires: `iss`, `exp`, `aud`, `sub`, `client_id`, `iat` and `jti`. A
+  token missing `iat`, `jti` or `client_id`, or carrying an empty `jti`
+  or `client_id`, is refused. `iat` is checked only as a NumericDate,
+  never against the host clock. `jti` is required but not tracked:
+  janiform keeps no replay store. A provider whose access tokens omit
+  one of these claims must add it. See ADR-0010.
 - `ConfigError::AuditModeUnsupported` is removed. `Janiform::new()` no
   longer refuses `AuditMode::Required`, so a host that matched on this
   variant drops that arm.

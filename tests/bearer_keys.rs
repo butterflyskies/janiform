@@ -32,6 +32,9 @@ fn claims(rs: &Rs) -> Value {
         "sub": USER,
         "aud": RESOURCE,
         "exp": T0 + 600,
+        "iat": T0,
+        "jti": "jti-1",
+        "client_id": "mcp-client",
     })
 }
 

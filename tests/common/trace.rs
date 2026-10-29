@@ -64,6 +64,14 @@ impl CollectAll {
             .cloned()
             .collect()
     }
+
+    /// The `reason` field of the most recent event whose message is
+    /// `message`, if any such event was recorded.
+    pub fn last_reason(&self, message: &str) -> Option<String> {
+        self.with_message(message)
+            .last()
+            .and_then(|e| e.get("reason").cloned())
+    }
 }
 
 impl Collect {
