@@ -20,15 +20,15 @@
 //! 5. the audit record is written, then the token is issued and answered.
 //!
 //! None of these routes reads a cookie (design invariant 27). Every answer
-//! of their handlers, the preflights included, carries
-//! `Access-Control-Allow-Origin: *` and no credentials (D20), and every
-//! answer of the token handler, to a `POST`, carries `Cache-Control:
-//! no-store` and `Pragma: no-cache` (RFC 6749, section 5.1). Answers no
-//! handler here gives carry neither: axum's 405 for another method, and
-//! the 404 for another path under the issuer; nor does a preflight of the
-//! token endpoint, which holds no token, carry the cache headers. An error
-//! is `{"error": code}`, no description; the detail goes to `tracing` at
-//! `debug` (AGENTS.md section 5.3).
+//! of the metadata, key set and token handlers, and of the preflights,
+//! carries `Access-Control-Allow-Origin: *` and no credentials (D20), and
+//! every answer of the token handler, to a `POST`, carries `Cache-Control:
+//! no-store` and `Pragma: no-cache` (RFC 6749, section 5.1). Two answers
+//! carry none of these headers: axum's 405 for another method on a route,
+//! and the fallback's 404 for another path under the issuer. A preflight
+//! of the token endpoint, which holds no token, carries no cache header.
+//! An error is `{"error": code}`, no description; the detail goes to
+//! `tracing` at `debug` (AGENTS.md section 5.3).
 
 use std::collections::HashMap;
 use std::sync::Arc;
