@@ -31,7 +31,9 @@ release has to change.
   `MemoryGrantStore`. `Clients::new` refuses an empty or repeated id and
   a key set that is not Ed25519 public keys (`ClientError`).
 - `AuditPoint::Token`: each token request writes one record, before
-  anything is signed, so a host `Reject` leaves no token. Refusal tags:
+  anything is signed, so a host `Reject` leaves no token; a body over
+  axum's 2 MiB limit is refused by the endpoint, 413 `invalid_request`,
+  and written like any refusal. Refusal tags:
   `invalid_request`, `unsupported_grant_type`, `invalid_client`,
   `unauthorized_client`, `invalid_target`, `invalid_scope`; error tags
   `grant_store` and `key_store`. The `janiform::audit` event carries

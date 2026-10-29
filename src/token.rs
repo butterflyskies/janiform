@@ -6,7 +6,9 @@
 //!
 //! A token request is checked in this order, and the first failure answers:
 //!
-//! 0. its shape: a form body, no parameter twice, a `grant_type`
+//! 0. its shape: a body read whole within axum's default limit of 2 MiB
+//!    (`invalid_request`, answered with the status axum gives the failure:
+//!    413 over the limit), a form body, no parameter twice, a `grant_type`
 //!    (`invalid_request`), and one janiform serves (`unsupported_grant_type`);
 //! 1. client authentication ([`authenticate`]; `invalid_client`, 401);
 //! 2. the client is registered for the grant (`unauthorized_client`);
@@ -28,6 +30,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -141,6 +144,9 @@ async fn jwks(State(e): State<Arc<Endpoint>>) -> Response {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refused {
     InvalidRequest,
+    /// The body could not be read: `invalid_request`, with the status of
+    /// axum's rejection (413 over the body limit, 400 otherwise).
+    Body(StatusCode),
     UnsupportedGrantType,
     /// With the scheme of an `Authorization` header the client sent, if
     /// any, for `WWW-Authenticate` (RFC 6749, section 5.2).
@@ -162,7 +168,7 @@ enum Scheme {
 impl Refused {
     fn code(self) -> &'static str {
         match self {
-            Refused::InvalidRequest => "invalid_request",
+            Refused::InvalidRequest | Refused::Body(_) => "invalid_request",
             Refused::UnsupportedGrantType => "unsupported_grant_type",
             Refused::InvalidClient(_) => "invalid_client",
             Refused::UnauthorizedClient => "unauthorized_client",
@@ -174,6 +180,7 @@ impl Refused {
     fn response(self) -> Response {
         let status = match self {
             Refused::InvalidClient(_) => StatusCode::UNAUTHORIZED,
+            Refused::Body(status) => status,
             _ => StatusCode::BAD_REQUEST,
         };
         let mut resp = json(status, &serde_json::json!({ "error": self.code() }));
@@ -255,9 +262,22 @@ struct Seen {
     audience: Option<String>,
 }
 
-async fn token(State(e): State<Arc<Endpoint>>, headers: HeaderMap, body: Bytes) -> Response {
+/// The body is taken as a `Result`, so that a body axum could not read, one
+/// over its limit included, is refused here and audited like any other
+/// refusal, instead of answered by axum before this handler runs.
+async fn token(
+    State(e): State<Arc<Endpoint>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
     let mut facts = Seen::default();
-    let checked = check(&e, &headers, &body, &mut facts).await;
+    let checked = match &body {
+        Ok(body) => check(&e, &headers, body, &mut facts).await,
+        Err(rejection) => {
+            tracing::debug!(error = %rejection, "token request body could not be read");
+            Err(Refused::Body(rejection.status()).into())
+        }
+    };
     let req = match checked {
         Ok(ok) => ok,
         Err(Failure::Refused(r)) => {

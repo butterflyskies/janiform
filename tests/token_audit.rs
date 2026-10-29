@@ -15,6 +15,9 @@
 //!   is answered as without audit.
 //! - **13**: no assertion, no access token and no client key appears in
 //!   any `tracing` event, any audit record, or an error body.
+//! - A body over axum's default limit (2 MiB) is refused by the token
+//!   endpoint, audited, and answered with its headers, not by axum before
+//!   the endpoint runs.
 //!
 //! Mutants this test was seen to fail under (ADR-0003), each applied as a
 //! one-line edit, the tests run, and reverted; all KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
@@ -29,6 +32,7 @@ use http::StatusCode;
 use janiform::{AuditMode, AuditOutcome, AuditPoint, IssuerId, OnFail, SubjectId};
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
+use serde_json::json;
 
 use common::audit::{Decide, Gate, Sink};
 use common::token::{assertion, form, host, known, post_token, stranger_key, ISSUER, MCP, T0};
@@ -298,4 +302,68 @@ async fn no_assertion_token_or_key_is_logged_or_recorded() {
         !bodies.is_empty() && secrets.len() > 2 * 5 + k.len() + 1,
         "control: the mix had refusals and at least one token"
     );
+}
+
+/// axum's default request body limit, written out: 2 MiB.
+const BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// A correct request padded past the body limit is refused at the token
+/// endpoint, not by axum before it: 413 with `invalid_request`, the
+/// endpoint's headers, one record and one event, and no token. With the
+/// sink failing, the host's `Reject` is honoured. Control: the same request
+/// unpadded gets a token, so its `jti` was not used by the refusal.
+#[tokio::test]
+async fn an_oversized_body_is_refused_and_audited_at_the_endpoint() {
+    let collect = Collect::default();
+    let _guard = install(&collect);
+    let k = known();
+    let sink = Sink::acking();
+    let h = host(&k, required(sink.clone(), Decide::new(OnFail::Proceed))).await;
+    let f = form(&assertion(&k[0], "big", T0), MCP, None);
+    let mut padded = f.clone();
+    padded.push(("padding".into(), "x".repeat(BODY_LIMIT)));
+    let got = post_token(&h.router, &padded, &[]).await;
+    assert_eq!(got.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", got.text());
+    assert_eq!(got.json(), json!({ "error": "invalid_request" }));
+    assert_eq!(got.header("cache-control"), Some("no-store"));
+    assert_eq!(got.header("access-control-allow-origin"), Some("*"));
+    assert!(!got.text().contains("access_token"));
+    use janiform::SigningKeyStore as _;
+    assert_eq!(
+        h.keys.load().await.unwrap().generation(),
+        0,
+        "nothing signed"
+    );
+    let records = sink.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let r = &records[0];
+    assert_eq!(r.point, AuditPoint::Token);
+    assert_eq!(
+        (r.outcome, r.reason),
+        (AuditOutcome::Rejected, Some("invalid_request"))
+    );
+    assert_eq!(r.client_id, None);
+    assert_eq!(r.grant_type, None);
+    use common::trace::ev;
+    assert_eq!(
+        collect.summary(),
+        vec![ev("token", "rejected", Some("invalid_request"))]
+    );
+    // Control.
+    let ok = post_token(&h.router, &f, &[]).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert_eq!(sink.records().len(), 2);
+
+    let reject = host(
+        &k,
+        required(
+            Sink::failing(),
+            Decide::new(OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE)),
+        ),
+    )
+    .await;
+    let got = post_token(&reject.router, &padded, &[]).await;
+    assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(got.header("cache-control"), Some("no-store"));
+    assert!(!got.text().contains("access_token"));
 }
