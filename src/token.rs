@@ -403,24 +403,41 @@ fn granted(e: &Endpoint, client: &Registered, asked: Option<&str>) -> Result<Vec
 }
 
 /// The JOSE header of a client assertion. `alg` and `typ` are read as JSON
-/// values so that a wrong type is a refusal, not a parse error.
+/// values so that a wrong type is a refusal, not a parse error. An optional
+/// member is `None` only when absent: one given as `null` is present, and
+/// refused as the wrong type.
 #[derive(Deserialize)]
 struct AssertionHeader {
     alg: serde_json::Value,
+    #[serde(default, deserialize_with = "present")]
     typ: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present")]
     kid: Option<serde_json::Value>,
 }
 
 /// The claims of a client assertion, each read as a JSON value and checked
-/// for its type below.
+/// for its type below; as in the header, `null` is a present value.
 #[derive(Deserialize)]
 struct AssertionClaims {
+    #[serde(default, deserialize_with = "present")]
     iss: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present")]
     sub: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present")]
     aud: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present")]
     exp: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present")]
     nbf: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present")]
     jti: Option<serde_json::Value>,
+}
+
+/// A member that is in the object, whatever its value: `null` included,
+/// which serde's `Option` would read as absent. An absent member is `None`
+/// by `#[serde(default)]`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 /// Step 1, client authentication by `private_key_jwt` only (D21), in order:
@@ -430,14 +447,16 @@ struct AssertionClaims {
 /// - the assertion is a compact JWS whose header and claims are JSON
 ///   objects with no member twice, `alg` `EdDSA`, `typ` absent, `JWT` or
 ///   `client-authentication+jwt` (draft-ietf-oauth-rfc7523bis-11, section
-///   4), and no `crit`;
+///   4), no `crit`, and a `kid`, when present, a string (RFC 7515, section
+///   4.1.4);
 /// - `sub` names a registered client, `iss` equals it, and so does
 ///   `client_id` when given;
 /// - the signature verifies, with `verify_strict`, under the one key of
 ///   that client the header's `kid` names, or its only key with no `kid`;
 /// - `aud` is the issuer as its sole value, a string or a one-member list;
 /// - `exp` is after the host clock and at most [`MAX_ASSERTION_LIFETIME`]
-///   after it, and `nbf`, when present, not after it;
+///   after it, and `nbf`, when present, a NumericDate (RFC 7519, section
+///   4.1.5) not after it;
 /// - `jti` is a non-empty string, and [`crate::GrantStore::use_assertion`]
 ///   finds it fresh.
 async fn authenticate<'e>(

@@ -33,9 +33,9 @@ use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use serde_json::json;
 
 use common::token::{
-    assertion, call, encode, form, host, jwks, known, post_token, scopes, send, session_cookie,
-    ClientKey, ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH, MCP, METADATA_PATH, REDIRECT, T0,
-    TOKEN_PATH, UPSTREAM,
+    assertion, call, claims, encode, form, host, jwks, known, post_token, scopes, send,
+    session_cookie, sign, ClientKey, ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH, MCP, METADATA_PATH,
+    REDIRECT, T0, TOKEN_PATH, UPSTREAM,
 };
 
 // ----- End to end -----
@@ -189,6 +189,41 @@ async fn the_success_response_is_rfc_6749_json_and_no_store() {
     );
     // A name asked for twice is granted once.
     assert_eq!(body["scope"], json!("admin calendar:read"));
+}
+
+/// An optional assertion member given as `null` is present, not absent: an
+/// otherwise correct, signed and fresh assertion whose `nbf` (RFC 7519,
+/// section 4.1.5: a NumericDate), `kid` (RFC 7515, section 4.1.4: a
+/// string) or `typ` is `null` is `invalid_client`. The same assertion with
+/// the member absent gets a token, under the same `jti`, which the refusal
+/// did not use.
+#[tokio::test]
+async fn a_null_optional_member_is_refused_and_an_absent_one_accepted() {
+    let k = known();
+    let h = host(&k, AuditMode::DiagnosticOnly).await;
+    // `indexer` has one key, so an assertion with no `kid` names it.
+    let c = &k[0];
+    for (i, (in_header, name)) in [(false, "nbf"), (true, "kid"), (true, "typ")]
+        .into_iter()
+        .enumerate()
+    {
+        let jti = format!("null-{i}");
+        let mut hd = common::token::header(&c.key);
+        let mut cl = claims(c.id, &jti, T0);
+        let part = if in_header { &mut hd } else { &mut cl };
+        part[name] = serde_json::Value::Null;
+        let got = post_token(&h.router, &form(&sign(&hd, &cl, &c.key), MCP, None), &[]).await;
+        assert_eq!(got.status, StatusCode::UNAUTHORIZED, "{name} null");
+        assert_eq!(
+            got.error().as_deref(),
+            Some("invalid_client"),
+            "{name} null"
+        );
+        let part = if in_header { &mut hd } else { &mut cl };
+        part.as_object_mut().unwrap().remove(name);
+        let got = post_token(&h.router, &form(&sign(&hd, &cl, &c.key), MCP, None), &[]).await;
+        assert_eq!(got.status, StatusCode::OK, "{name} absent: {}", got.text());
+    }
 }
 
 // ----- Methods, CORS and cookies (D19a, D20; invariants 26, 27, 29) -----
