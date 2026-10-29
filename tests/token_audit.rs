@@ -23,11 +23,20 @@
 //!   after the request was allowed is a 500 with a second record, `Error`
 //!   (`key_store`), after the `Ok` one, and no token. A host `Reject` on
 //!   either record replaces the 500.
+//! - Each of those answers, the 500s and a host `Reject`'s status, has an
+//!   empty body and carries `no-store`, `Pragma: no-cache` and CORS
+//!   (rows 13 and 26).
 //!
 //! Mutants this test was seen to fail under (ADR-0003), each applied as a
 //! one-line edit, the tests run, and reverted; all KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
 //! (on `7928bdf`):
 //! - 28, `Reject` ignored: `if let OnFail::Reject(status) = e.write(..).await` became `let _ = e.write(..).await; if let OnFail::Reject(status) = OnFail::Proceed` in `src/token.rs`: KILLED.
+//!
+//! Mutants of the second review round (PR #42), each applied as a
+//! one-line edit, the tests run, and reverted. NOT YET RUN: each line is
+//! filled in with the run that shows it.
+//! - 26, the audit `Reject` before issuance unfinished: `return finish(status.into_response());` became `return status.into_response();` in `src/token.rs`, so no `no-store` and no CORS (Gwydion's M6): pending;
+//! - 13, a grant store failure named: the `grant_store` 500's `StatusCode::INTERNAL_SERVER_ERROR.into_response()` became `(StatusCode::INTERNAL_SERVER_ERROR, "grant store backend failed: the test store is down").into_response()` in `src/token.rs` (Gwydion's M5): pending.
 
 mod common;
 
@@ -41,10 +50,32 @@ use serde_json::json;
 
 use common::audit::{Decide, Gate, Sink};
 use common::token::{
-    assertion, form, host, known, post_token, router_on, stranger_key, FailingGrantStore,
+    assertion, form, host, known, post_token, router_on, stranger_key, Answer, FailingGrantStore,
     FailingKeyStore, ISSUER, MCP, T0,
 };
 use common::trace::{install, install_all, Collect, CollectAll};
+
+/// An answer with no body of janiform's own, a host `Reject` or a store
+/// failure, still carries the token endpoint's headers, `Cache-Control:
+/// no-store`, `Pragma: no-cache` and CORS for any origin without
+/// credentials (row 26), and has an empty body, so it names no store or
+/// backend (row 13). `Ok`, or the first thing that differs.
+fn bare(a: &Answer) -> Result<(), String> {
+    if !a.body.is_empty() {
+        return Err(format!("a body: {:?}", a.text()));
+    }
+    for (name, want) in [
+        ("cache-control", Some("no-store")),
+        ("pragma", Some("no-cache")),
+        ("access-control-allow-origin", Some("*")),
+        ("access-control-allow-credentials", None),
+    ] {
+        if a.header(name) != want {
+            return Err(format!("{name}: {:?}", a.header(name)));
+        }
+    }
+    Ok(())
+}
 
 fn required(sink: Arc<Sink>, decide: Arc<Decide>) -> AuditMode {
     AuditMode::Required {
@@ -192,6 +223,7 @@ async fn the_record_is_written_before_anything_is_signed() {
     let got = pending.await.unwrap();
     assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(!got.text().contains("access_token"), "{}", got.text());
+    assert_eq!(bare(&got), Ok(()));
     assert_eq!(
         h.keys.load().await.unwrap().generation(),
         0,
@@ -251,6 +283,7 @@ fn a_rejected_token_request_never_returns_a_token() {
                     let rejected = post_token(&reject.router, &f, &[]).await;
                     prop_assert_eq!(rejected.status, StatusCode::SERVICE_UNAVAILABLE);
                     prop_assert!(!rejected.text().contains("access_token"));
+                    prop_assert_eq!(bare(&rejected), Ok(()));
                     let proceeded = post_token(&proceed.router, &f, &[]).await;
                     let baseline = post_token(&plain.router, &f, &[]).await;
                     prop_assert_eq!(proceeded.status, baseline.status);
@@ -372,8 +405,7 @@ async fn an_oversized_body_is_refused_and_audited_at_the_endpoint() {
     .await;
     let got = post_token(&reject.router, &padded, &[]).await;
     assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(got.header("cache-control"), Some("no-store"));
-    assert!(!got.text().contains("access_token"));
+    assert_eq!(bare(&got), Ok(()));
 }
 
 /// The grant store fails while the assertion's `jti` is recorded: 500, no
@@ -396,8 +428,7 @@ async fn a_failing_grant_store_is_a_500_with_an_error_record() {
     let f = form(&assertion(&k[0], "g1", T0), MCP, None);
     let got = post_token(&router, &f, &[]).await;
     assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(!got.text().contains("access_token"), "{}", got.text());
-    assert_eq!(got.header("cache-control"), Some("no-store"));
+    assert_eq!(bare(&got), Ok(()));
     let records = sink.records();
     assert_eq!(records.len(), 1, "{records:?}");
     let r = &records[0];
@@ -426,7 +457,7 @@ async fn a_failing_grant_store_is_a_500_with_an_error_record() {
     .await;
     let got = post_token(&reject, &f, &[]).await;
     assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(!got.text().contains("access_token"));
+    assert_eq!(bare(&got), Ok(()));
 }
 
 /// The key store fails after the request was allowed and its `Ok` record
@@ -451,8 +482,7 @@ async fn a_key_store_failing_after_the_allow_writes_a_second_error_record() {
     keys.fail_from_now();
     let got = post_token(&router, &form(&assertion(&k[0], "k1", T0), MCP, None), &[]).await;
     assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(!got.text().contains("access_token"), "{}", got.text());
-    assert_eq!(got.header("cache-control"), Some("no-store"));
+    assert_eq!(bare(&got), Ok(()));
     let records = sink.records();
     assert_eq!(records.len(), 3, "{records:?}");
     let (first, second) = (&records[1], &records[2]);
@@ -482,7 +512,7 @@ async fn a_key_store_failing_after_the_allow_writes_a_second_error_record() {
     keys.fail_from_now();
     let got = post_token(&reject, &form(&assertion(&k[0], "k2", T0), MCP, None), &[]).await;
     assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(!got.text().contains("access_token"));
+    assert_eq!(bare(&got), Ok(()));
     assert_eq!(decide.asked(), vec![AuditPoint::Token, AuditPoint::Token]);
     assert_eq!(
         failing.summary(),

@@ -19,7 +19,8 @@
 //! one-line edit, the tests run, and reverted. NOT YET RUN: each line is
 //! filled in with the run that shows it.
 //! - D19a, an issuer path over the app's own: `if url.origin() == issuer.origin() && reserves(path, url.path())` became `if false && url.origin() == …` in `src/lib.rs`: pending;
-//! - 27, the token changed by a cookie: in `check` in `src/token.rs`, `client_id: id,` became `client_id: if headers.contains_key(header::COOKIE) { format!("{id}x") } else { id },` (Gwydion's M4, which survived the status-and-error comparison): pending.
+//! - 27, the token changed by a cookie: in `check` in `src/token.rs`, `client_id: id,` became `client_id: if headers.contains_key(header::COOKIE) { format!("{id}x") } else { id },` (Gwydion's M4, which survived the status-and-error comparison): pending;
+//! - the key set on a failing store: in `jwks` in `src/token.rs`, `cors(StatusCode::INTERNAL_SERVER_ERROR.into_response())` became `cors(json(StatusCode::OK, &serde_json::json!({ "keys": [] })))` (Gwydion's M10): pending.
 
 mod common;
 
@@ -39,9 +40,9 @@ use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use serde_json::json;
 
 use common::token::{
-    assertion, call, claims, encode, form, host, jwks, known, parts, post_token, scopes, send,
-    session_cookie, sign, ClientKey, ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH, MCP, METADATA_PATH,
-    REDIRECT, T0, TOKEN_PATH, UPSTREAM,
+    assertion, call, claims, encode, form, host, jwks, known, parts, post_token, router_on, scopes,
+    send, session_cookie, sign, ClientKey, FailingKeyStore, ASSERTION_TYPE, FILES, ISSUER,
+    JWKS_PATH, MCP, METADATA_PATH, REDIRECT, T0, TOKEN_PATH, UPSTREAM,
 };
 
 // ----- End to end -----
@@ -500,6 +501,33 @@ async fn the_key_set_is_served_public_only() {
         members.sort_unstable();
         assert_eq!(members, ["alg", "crv", "kid", "kty", "use", "x"]);
     }
+}
+
+/// A key store error is an error, not an answer (ADR-0012): with the store
+/// failing, the key set is a 500 with an empty body, not an empty key set,
+/// and carries CORS for any origin without credentials, as the handler's
+/// other answers do. Control: the same router served the key set while
+/// the store worked.
+#[tokio::test]
+async fn a_failing_key_store_is_a_500_at_the_key_set() {
+    let k = known();
+    let keys = Arc::new(FailingKeyStore::default());
+    let router = router_on(
+        &k,
+        AuditMode::DiagnosticOnly,
+        keys.clone(),
+        Arc::new(MemoryGrantStore::default()),
+    )
+    .await;
+    let before = call(&router, "GET", JWKS_PATH).await;
+    assert_eq!(before.status, StatusCode::OK);
+    assert_eq!(before.json(), json!({ "keys": [] }));
+    keys.fail_from_now();
+    let got = call(&router, "GET", JWKS_PATH).await;
+    assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(got.body.is_empty(), "{}", got.text());
+    assert_eq!(got.header("access-control-allow-origin"), Some("*"));
+    assert_eq!(got.header("access-control-allow-credentials"), None);
 }
 
 // ----- Client registration (ADR-0016) -----
