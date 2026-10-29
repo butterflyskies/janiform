@@ -34,6 +34,7 @@ mod principal;
 mod resource;
 mod scopes;
 mod session;
+mod token;
 
 pub use audit::{
     AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
@@ -179,8 +180,45 @@ impl Janiform {
     /// one whose path ends in `/` or has a segment axum reads as route
     /// syntax.
     pub fn compose(&self, app: axum::Router) -> Result<axum::Router, ConfigError> {
-        // Red stub (increment 2, tests first): the app alone.
-        Ok(app)
+        let server = self
+            .authorization_server
+            .as_ref()
+            .ok_or(ConfigError::NoAuthorizationServer)?;
+        // The issuer was checked by `with_authorization_server`: it parses.
+        let issuer = openidconnect::url::Url::parse(server.config.issuer())
+            .map_err(|_| ConfigError::NoAuthorizationServer)?;
+        let path = issuer.path();
+        // Checked here, before axum would panic at `nest("/")` and point the
+        // host at `merge`, where nothing is reserved (D19b).
+        if path.is_empty() || path == "/" {
+            return Err(ConfigError::RootIssuer);
+        }
+        let invalid = |reason: &str| ConfigError::IssuerPath {
+            reason: reason.to_string(),
+        };
+        if path.ends_with('/') {
+            return Err(invalid("it ends in '/', so {issuer}/token would hold '//'"));
+        }
+        // axum reads such a segment as route syntax (as `check_resource`
+        // refuses it for a resource, ADR-0011).
+        if path
+            .split('/')
+            .any(|seg| seg.starts_with([':', '*']) || seg.contains(['{', '}']))
+        {
+            return Err(invalid(
+                "a segment begins with ':' or '*' or holds '{' or '}'",
+            ));
+        }
+        let endpoint = Arc::new(token::Endpoint {
+            server: server.clone(),
+            clock: self.clock.clone(),
+            audit: self.audit.clone(),
+        });
+        let metadata_path = format!("{}{path}", token::AUTHORIZATION_SERVER_METADATA_PATH);
+        Ok(axum::Router::new()
+            .nest(path, token::issuer_router(endpoint.clone()))
+            .merge(token::metadata_router(endpoint, &metadata_path))
+            .fallback_service(app))
     }
 
     /// Rotates the authorization server's signing key at once, for every

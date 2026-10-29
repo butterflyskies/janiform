@@ -582,7 +582,7 @@ fn parse(token: &str) -> Result<Jws<'_>, Refusal> {
 /// reads a different token from one that keeps the last (RFC 7519, section
 /// 4, lets a recipient refuse either way). [`Names`] reads only an object,
 /// and refuses a name it has seen, after its escapes are decoded.
-fn object<T: serde::de::DeserializeOwned>(json: &[u8]) -> Option<(T, HashSet<String>)> {
+pub(crate) fn object<T: serde::de::DeserializeOwned>(json: &[u8]) -> Option<(T, HashSet<String>)> {
     let Names(names) = serde_json::from_slice(json).ok()?;
     Some((serde_json::from_slice(json).ok()?, names))
 }

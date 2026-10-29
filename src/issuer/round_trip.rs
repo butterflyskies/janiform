@@ -283,6 +283,11 @@ async fn the_metadata_and_the_key_set_are_the_documented_values() {
         h.server().metadata(),
         json!({
             "issuer": ISSUER,
+            "token_endpoint": format!("{ISSUER}/token"),
+            "jwks_uri": format!("{ISSUER}/jwks"),
+            "grant_types_supported": ["client_credentials"],
+            "token_endpoint_auth_methods_supported": ["private_key_jwt"],
+            "token_endpoint_auth_signing_alg_values_supported": ["EdDSA"],
             "scopes_supported": ["admin", "calendar:read", "notes:read", "notes:write"],
             "code_challenge_methods_supported": ["S256"],
             "authorization_response_iss_parameter_supported": true,

@@ -88,8 +88,19 @@ impl GrantStore for MemoryGrantStore {
         exp: SystemTime,
         now: SystemTime,
     ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>> {
-        // Red stub (increment 2, tests first): every use is fresh.
-        let _ = (self.assertions(), client, jti, exp, now);
-        Box::pin(async move { Ok(AssertionUse::Fresh) })
+        let outcome = {
+            let mut held = self.assertions();
+            // Uses whose `exp` has passed are dead: forget them, so the map
+            // holds only assertions that could still be presented.
+            held.retain(|_, until| *until > now);
+            match held.entry((client.to_string(), jti.to_string())) {
+                std::collections::hash_map::Entry::Occupied(_) => AssertionUse::Replayed,
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(exp);
+                    AssertionUse::Fresh
+                }
+            }
+        };
+        Box::pin(async move { Ok(outcome) })
     }
 }

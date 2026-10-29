@@ -137,6 +137,27 @@ impl AuthorizationServer {
         clients: Clients,
         grants: Arc<dyn GrantStore>,
     ) -> Result<Self, ConfigError> {
+        let mut ids: Vec<(&str, _)> = clients.iter().collect();
+        // In id order, so the error a host sees does not depend on a map.
+        ids.sort_unstable_by_key(|(id, _)| *id);
+        for (id, client) in ids {
+            if let Some(scope) = client.scopes.iter().find(|s| !self.scopes.is_declared(s)) {
+                return Err(ConfigError::ClientScope {
+                    client: id.to_string(),
+                    scope: scope.clone(),
+                });
+            }
+            if let Some(resource) = client
+                .resources
+                .iter()
+                .find(|r| !self.config.resources().contains(r))
+            {
+                return Err(ConfigError::ClientResource {
+                    client: id.to_string(),
+                    resource: resource.clone(),
+                });
+            }
+        }
         self.clients = clients;
         self.grants = grants;
         Ok(self)
@@ -146,16 +167,19 @@ impl AuthorizationServer {
     /// `issuer` verbatim, `scopes_supported` every declared name,
     /// `code_challenge_methods_supported` `["S256"]` (ADR-0002) and
     /// `authorization_response_iss_parameter_supported` `true` (RFC 9207).
-    /// No endpoint is listed before it exists: the endpoints, and the
-    /// members that describe them, are added by the increments that build
-    /// them.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "served by the metadata route from increment 2")
-    )]
+    /// No endpoint is listed before it exists: increment 2 adds the token
+    /// endpoint and the key set, with the grant, the client authentication
+    /// method and its algorithms; the authorization endpoint and the
+    /// others are added by the increments that build them.
     pub(crate) fn metadata(&self) -> serde_json::Value {
+        let issuer = self.config.issuer();
         serde_json::json!({
-            "issuer": self.config.issuer(),
+            "issuer": issuer,
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+            "grant_types_supported": ["client_credentials"],
+            "token_endpoint_auth_methods_supported": ["private_key_jwt"],
+            "token_endpoint_auth_signing_alg_values_supported": ["EdDSA"],
             "scopes_supported": self.scopes.names().collect::<Vec<_>>(),
             "code_challenge_methods_supported": ["S256"],
             "authorization_response_iss_parameter_supported": true,
@@ -165,10 +189,6 @@ impl AuthorizationServer {
     /// The published key set (RFC 7517) as a value: the public half of
     /// every Next, Current and Retired key in the stored ring, never a
     /// private member (ADR-0014). Empty until the first key is made.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "served at {issuer}/jwks from increment 2")
-    )]
     pub(crate) async fn published_keys(&self) -> Result<serde_json::Value, KeyStoreError> {
         Ok(self.keys.load().await?.published())
     }

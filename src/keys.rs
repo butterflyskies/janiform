@@ -231,10 +231,6 @@ impl KeyRing {
 
     /// The published key set (RFC 7517): the public half of every key in
     /// the ring, Next, Current and Retired.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "served at {issuer}/jwks from increment 2")
-    )]
     pub(crate) fn published(&self) -> serde_json::Value {
         let keys: Vec<_> = self.keys.iter().map(SigningKey::public_jwk).collect();
         serde_json::json!({ "keys": keys })

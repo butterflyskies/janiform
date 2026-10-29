@@ -190,10 +190,6 @@ impl Scopes {
 
     /// The names a request with no `scope` receives: empty for
     /// [`DefaultScopes::None`].
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "read by the token endpoint from increment 2 (D9)")
-    )]
     pub(crate) fn default_scopes(&self) -> &[String] {
         &self.default
     }

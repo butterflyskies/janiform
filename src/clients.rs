@@ -4,11 +4,6 @@
 //! authenticates by `private_key_jwt` (RFC 7523, section 2.2) with public
 //! keys registered inline.
 
-#![allow(
-    dead_code,
-    reason = "red stub: read by the token endpoint, which follows the red tests"
-)]
-
 use std::collections::HashMap;
 
 use base64::Engine as _;
@@ -137,13 +132,6 @@ pub enum ClientError {
 }
 
 /// One registered Ed25519 public key.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "red stub: read by the token endpoint, which follows the red tests"
-    )
-)]
 #[derive(Clone)]
 pub(crate) struct ClientKey {
     pub(crate) kid: Option<String>,
@@ -152,13 +140,6 @@ pub(crate) struct ClientKey {
 }
 
 /// A client as the token endpoint reads it.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "red stub: read by the token endpoint, which follows the red tests"
-    )
-)]
 #[derive(Clone)]
 pub(crate) struct Registered {
     pub(crate) keys: Vec<ClientKey>,
@@ -195,11 +176,19 @@ impl Clients {
     /// configured is checked by
     /// [`Janiform::with_authorization_server`](crate::Janiform::with_authorization_server).
     pub fn new(clients: impl IntoIterator<Item = Client>) -> Result<Self, ClientError> {
-        // Red stub (increment 2, tests first): nothing is checked.
         let mut by_id = HashMap::new();
         for client in clients {
+            if client.id.is_empty() {
+                return Err(ClientError::EmptyId);
+            }
+            if by_id.contains_key(&client.id) {
+                return Err(ClientError::DuplicateId { id: client.id });
+            }
             let Method::PrivateKeyJwt { jwks } = &client.method;
-            let keys = parse_keys(jwks).unwrap_or_default();
+            let keys = parse_keys(jwks).map_err(|reason| ClientError::InvalidKeys {
+                id: client.id.clone(),
+                reason,
+            })?;
             by_id.insert(
                 client.id,
                 Registered {
@@ -214,25 +203,11 @@ impl Clients {
     }
 
     /// The registered client with this id.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "red stub: read by the token endpoint, which follows the red tests"
-        )
-    )]
     pub(crate) fn get(&self, id: &str) -> Option<&Registered> {
         self.by_id.get(id)
     }
 
     /// Every client, by id.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "red stub: read by the token endpoint, which follows the red tests"
-        )
-    )]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Registered)> {
         self.by_id.iter().map(|(id, c)| (id.as_str(), c))
     }
