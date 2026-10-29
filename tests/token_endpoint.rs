@@ -16,12 +16,12 @@
 //! the cookie: KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192 (on `7928bdf`).
 //!
 //! Mutants of the second review round (PR #42), each applied as a
-//! one-line edit, the tests run, and reverted. NOT YET RUN: each line is
-//! filled in with the run that shows it.
-//! - D19a, an issuer path over the app's own: `if url.origin() == issuer.origin() && reserves(path, url.path())` became `if false && url.origin() == …` in `src/lib.rs`: pending;
-//! - 27, the token changed by a cookie: in `check` in `src/token.rs`, `client_id: id,` became `client_id: if headers.contains_key(header::COOKIE) { format!("{id}x") } else { id },` (Gwydion's M4, which survived the status-and-error comparison): pending;
-//! - the key set on a failing store: in `jwks` in `src/token.rs`, `cors(StatusCode::INTERNAL_SERVER_ERROR.into_response())` became `cors(json(StatusCode::OK, &serde_json::json!({ "keys": [] })))` (Gwydion's M10): pending;
-//! - `expires_in` from another lifetime: in `token` in `src/token.rs`, `e.server.config.access_token_ttl().as_secs()` became `MAX_ASSERTION_LIFETIME.as_secs()` (Gwydion's M1): pending.
+//! one-line edit, the tests run, and reverted. All killed, in
+//! job 20261029T234139Z-taliesin-janiform-42-r2-mutants-d0326415, at 0c7d1dd (a failing target, cargo exit 101).
+//! - D19a, an issuer path over the app's own: `if url.origin() == issuer.origin() && reserves(path, url.path())` became `if false && url.origin() == …` in `src/lib.rs`: killed;
+//! - 27, the token changed by a cookie: in `check` in `src/token.rs`, `client_id: id,` became `client_id: if headers.contains_key(header::COOKIE) { format!("{id}x") } else { id },` (Gwydion's M4, which survived the status-and-error comparison): killed;
+//! - the key set on a failing store: in `jwks` in `src/token.rs`, `cors(StatusCode::INTERNAL_SERVER_ERROR.into_response())` became `cors(json(StatusCode::OK, &serde_json::json!({ "keys": [] })))` (Gwydion's M10): killed;
+//! - `expires_in` from another lifetime: in `token` in `src/token.rs`, `e.server.config.access_token_ttl().as_secs()` became `MAX_ASSERTION_LIFETIME.as_secs()` (Gwydion's M1): killed.
 
 mod common;
 

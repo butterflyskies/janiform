@@ -33,10 +33,10 @@
 //! - 28, `Reject` ignored: `if let OnFail::Reject(status) = e.write(..).await` became `let _ = e.write(..).await; if let OnFail::Reject(status) = OnFail::Proceed` in `src/token.rs`: KILLED.
 //!
 //! Mutants of the second review round (PR #42), each applied as a
-//! one-line edit, the tests run, and reverted. NOT YET RUN: each line is
-//! filled in with the run that shows it.
-//! - 26, the audit `Reject` before issuance unfinished: `return finish(status.into_response());` became `return status.into_response();` in `src/token.rs`, so no `no-store` and no CORS (Gwydion's M6): pending;
-//! - 13, a grant store failure named: the `grant_store` 500's `StatusCode::INTERNAL_SERVER_ERROR.into_response()` became `(StatusCode::INTERNAL_SERVER_ERROR, "grant store backend failed: the test store is down").into_response()` in `src/token.rs` (Gwydion's M5): pending.
+//! one-line edit, the tests run, and reverted. All killed, in
+//! job 20261029T234139Z-taliesin-janiform-42-r2-mutants-d0326415, at 0c7d1dd (a failing target, cargo exit 101).
+//! - 26, the audit `Reject` before issuance unfinished: `return finish(status.into_response());` became `return status.into_response();` in `src/token.rs`, so no `no-store` and no CORS (Gwydion's M6): killed;
+//! - 13, a grant store failure named: the `grant_store` 500's `StatusCode::INTERNAL_SERVER_ERROR.into_response()` became `(StatusCode::INTERNAL_SERVER_ERROR, "grant store backend failed: the test store is down").into_response()` in `src/token.rs` (Gwydion's M5): killed.
 
 mod common;
 
