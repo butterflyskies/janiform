@@ -279,13 +279,14 @@ impl Bearer {
     /// is the authorization server's issuer, the keys are the ring's copy
     /// `keys`, a required scope is checked with `scopes`, `upstreams` are
     /// the issuers a user token's `jf_idp` may name, and `exp` may be at
-    /// most `access_token_ttl` plus 60 s after the host clock (D28).
+    /// most `max_remaining` after the host clock: the access token
+    /// lifetime plus 60 s, from [`max_remaining`] (D28).
     pub(crate) fn own(
         issuer: &str,
         keys: Arc<OwnKeys>,
         upstreams: Vec<String>,
         scopes: Scopes,
-        access_token_ttl: Duration,
+        max_remaining: Duration,
         resource: &ProtectedResource,
         challenges: Challenges,
     ) -> Self {
@@ -294,7 +295,7 @@ impl Bearer {
             mode: Mode::Own {
                 upstreams,
                 scopes,
-                max_remaining: access_token_ttl + EXP_ALLOWANCE,
+                max_remaining,
             },
             issuer: issuer.to_string(),
             resource: resource.resource().to_string(),
@@ -484,6 +485,13 @@ impl Bearer {
 /// What D28 allows `exp − now` beyond the access token lifetime, for
 /// janiform's own tokens: 60 s.
 pub(crate) const EXP_ALLOWANCE: Duration = Duration::from_secs(60);
+
+/// The most `exp − now` may be for janiform's own tokens: the access token
+/// lifetime plus [`EXP_ALLOWANCE`], or `None` when a `Duration` cannot
+/// hold it (D28).
+pub(crate) fn max_remaining(access_token_ttl: Duration) -> Option<Duration> {
+    access_token_ttl.checked_add(EXP_ALLOWANCE)
+}
 
 /// The instant `secs` seconds after the epoch (a JWT NumericDate). `None`
 /// for a negative or non-finite value.
@@ -984,7 +992,7 @@ mod strict {
     use serde_json::json;
     use sha2::{Digest as _, Sha512};
 
-    use super::{Bearer, Refusal};
+    use super::{max_remaining, Bearer, Refusal};
     use crate::clock::{Clock, ManualClock};
     use crate::keys::{KeyState, SigningKey};
     use crate::own_keys::OwnKeys;
@@ -1068,7 +1076,7 @@ mod strict {
             keys,
             Vec::new(),
             Scopes::new([], DefaultScopes::None).unwrap(),
-            Duration::from_secs(60),
+            max_remaining(Duration::from_secs(60)).unwrap(),
             &ProtectedResource::new(RESOURCE),
             Challenges::new(&checked.metadata_url, None),
         );

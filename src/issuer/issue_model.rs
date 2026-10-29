@@ -464,7 +464,7 @@ fn validator(s: &super::AuthorizationServer) -> Bearer {
         s.own_keys.clone(),
         vec![UPSTREAM.to_string()],
         s.scopes.clone(),
-        s.config.access_token_ttl(),
+        s.max_remaining,
         &ProtectedResource::new(RESOURCE),
         Challenges::new(&checked.metadata_url, None),
     )

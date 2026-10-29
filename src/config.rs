@@ -121,6 +121,10 @@ pub enum ConfigError {
     /// `exp − iat` could not equal it in a JWT's whole-second times.
     #[error("access_token_ttl must be a whole number of seconds")]
     FractionalAccessTokenTtl,
+    /// The access token lifetime plus the 60 s a token's `exp` may lie
+    /// beyond it (D28) is longer than a `Duration` can hold.
+    #[error("access_token_ttl plus 60 s must fit in a Duration")]
+    AccessTokenTtlTooLong,
     /// The key publish lead is not shorter than the rotation period, so a
     /// Next key would be made as soon as its Current key.
     #[error("the key publish lead must be shorter than the key rotation period")]
