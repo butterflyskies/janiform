@@ -93,7 +93,8 @@ exposing.
 | Audit delivery | (ADR-0006) | code | `AuditMode::Required` with `OnAuditFailure::Reject` makes an audit write failure refuse the request |
 
 Not settable, by design: the signing algorithm (Ed25519, D4), the
-Retired window of a key (exactly the access token lifetime, ADR-0014),
+Retired window of a key (at least the access token lifetime after
+retirement, until the next ring write, ADR-0014),
 and the strict refresh rule (D11: a retried refresh with a used token
 ends the grant).
 
@@ -214,7 +215,7 @@ Each of these is a number or a choice the design does not give yet:
    (D12a).
 4. Whether the access token lifetime should be a setting at all. It moves
    the revocation fallback window, the list's size bound and `/token`
-   load together (maintainer, janiform thread, 20:03Z).
+   load together.
 5. The accepted client assertion algorithms and the assertion's maximum
    lifetime (D21; settled in increment 2).
 6. Whether the `/token` issuance bucket is charged per request, before
