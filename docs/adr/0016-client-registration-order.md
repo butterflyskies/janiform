@@ -1,8 +1,16 @@
 # ADR-0016: Clients are pre-registered first, then Client ID Metadata Documents; DCR last, if at all
 
 ## Status
-Proposed (#25). Nothing here is built; increment 1 has no clients.
-Pre-registered clients arrive with increment 2.
+Proposed (#25). Increment 2 built pre-registered confidential clients
+that authenticate by `private_key_jwt`: `Client::private_key_jwt(id,
+jwks)` with `scopes`, `resources` and `client_credentials`, and
+`Clients::new`, which refuses an empty or repeated id and any key set
+that is not Ed25519 public keys (`src/clients.rs`); the token endpoint
+checks assertions as the Decision below says (`src/token.rs`). Proposed
+there, for review: Ed25519 assertions only (D33), a 5-minute maximum
+assertion lifetime (D34), the `typ` values accepted (D36), and a client
+allowed no grant, scope or resource until the host gives it (D37).
+`Client::public` and redirect URIs arrive with increment 3.
 
 ## Context
 A client needs a `client_id` the authorization server recognizes. The MCP

@@ -12,7 +12,7 @@ and moving only forward in generation. The own validator verifies
 EdDSA with ed25519-dalek's `verify_strict` (D32, RFC 8725 section 3.4;
 `src/bearer.rs`), refusing a small-order public key or `R`; an external
 authorization server's tokens stay on openidconnect's plain `verify`.
-The published key set has no route yet.
+Increment 2 serves the published key set at `GET {issuer}/jwks`.
 
 ## Context
 Issuing tokens (ADR-0013) means janiform holds private keys for the first
