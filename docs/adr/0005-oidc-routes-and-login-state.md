@@ -86,7 +86,13 @@ has to carry. Getting this wrong opens a known set of attacks:
   fetches it again, at most once per refetch interval, and the fetched set
   replaces the cached one (ADR-0008, which amends this entry: it first read
   that keys were fetched once and never refreshed).
-- After login and logout the browser is redirected to `/`.
+- After login and logout the browser is redirected to `/`, or to the
+  consent route when the login was started by an authorization (amended
+  by #25 increment 3, D17 in [the authorization server
+  design](../authorization-server.md): it first read that the browser is
+  always redirected to `/`; until increment 3 is built, it still is). The
+  continuation is an id janiform holds, never a URL from the request, so
+  this is not the `return_to` deferred below.
 
 ## Alternatives considered
 - **Login state in a signed or encrypted cookie.** This would need no server

@@ -22,6 +22,27 @@ a design decision, add a new ADR, or update the existing one, in the same
 pull request. Read the existing ADRs before proposing a change in an area
 they cover.
 
+## How decisions are made
+
+- **Design first for large features.** A large feature starts as one pull
+  request holding a design page and its proposed ADRs. Each open choice is
+  marked **Decision for review (Dn)**, with a recommendation.
+- **One decision at a time.** The maintainer walks the open decisions one
+  by one. Each settled one is marked **Decided (Dn)** in the page and in
+  its ADR, with what was decided. Rulings are folded into the design pull
+  request, which is kept rebased on `main`, so its head is always a full,
+  current picture.
+- **Review findings are folded in** to the same pull request, with the
+  reviewer named.
+- **Specifications are cited by section.** Security-relevant
+  specifications (RFC 8725, RFC 9068, ...) are cited by section.
+  Conformance is written down as a table whose rows name the invariant
+  and the test that hold each requirement. A row with no test is open.
+- **Tests** follow [ADR-0003](docs/adr/0003-invariant-led-testing.md)
+  and are permanent: they run in CI.
+- **Pull requests are atomic and bisectable.** Unrelated changes, such as
+  a CORS change and an interop CI job, go in separate pull requests.
+
 ## Building and testing
 
 The minimum supported Rust version is 1.95 (`rust-version` in
@@ -89,12 +110,13 @@ command above as well before you push.
 ## Tests
 
 [ADR-0003](docs/adr/0003-invariant-led-testing.md) describes how janiform
-is tested. In short: a change that adds or alters behaviour states the
-invariants it relies on or establishes, and tests them with property-based
-or model-based tests using [proptest](https://docs.rs/proptest). Example
-tests follow, to pin specific cases. Each invariant should be shown to
-catch a mutant (a flipped comparison, a skipped call), and the doc comment
-of the model test names that mutant. See `tests/session_model.rs` and
+is tested, and is the one place the rule is written down. In short:
+testing is led by risk. A change states the invariants it preserves or
+alters, and which tier it is in. Tier-1 invariants (the ADR lists the
+areas) get property-based or model-based tests using
+[proptest](https://docs.rs/proptest), and the doc comment of the model
+test names the mutant each was seen to catch. Other behaviour may be
+pinned by example tests. See `tests/session_model.rs` and
 `tests/oidc_model.rs` for the pattern. Shared test helpers live in
 `tests/common/`.
 

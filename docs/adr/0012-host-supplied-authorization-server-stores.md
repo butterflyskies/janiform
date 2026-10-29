@@ -1,0 +1,148 @@
+# ADR-0012: Authorization-server state lives behind host-supplied stores
+
+## Status
+Proposed (#25). Nothing here is built. D2 and D3 are **Decided** by the
+maintainer in the #30 design thread, as stated below.
+
+## Context
+As an authorization server (see [the design](../authorization-server.md)),
+janiform keeps state that outlives one request and must be shared by every
+instance of the host:
+
+- **Authorization codes.** The browser carries a code to the client, and
+  the client redeems it at the token endpoint from its own connection. A
+  load balancer may send that request to any instance, so the code cannot
+  live only in the process that issued it.
+- **Grants and refresh tokens.** A grant lasts days. It has to survive a
+  restart, and refresh-token rotation has to be single-use across
+  instances.
+- **Consents**, if they are remembered (design, D13).
+- **Signing keys.** Every instance must sign with the same current key and
+  publish the same key set, and a restart must not discard a key that
+  still verifies live tokens.
+
+Janiform already keeps sessions behind `SessionStore` (`src/session.rs`)
+and policies behind `PolicyStore` (`src/policy.rs`), held as
+`Arc<dyn Trait>` and returning `BoxFut` so they stay dyn-compatible
+(`src/lib.rs`; `tests/dyn_compat.rs`). Time comes from the host clock
+(ADR-0004).
+
+## Decision
+- **Two new host-supplied traits** (new API, names provisional):
+  - `GrantStore`: codes, grants, refresh tokens and consents.
+  - `SigningKeyStore`: the key ring (ADR-0014).
+
+  **Decided (D2):** two traits rather than one. Key material
+  is private-key data a host may keep in a secret manager, apart from the
+  database that holds grants, and the two have different write rates and
+  backup rules. A host with one backend implements both on it.
+- **One compare-and-set vocabulary across both traits.** Every atomic
+  step has one shape: the caller names the state it expects (a
+  generation, a code not yet redeemed, a current refresh token, a
+  `Pending` grant), and the store writes only if that still holds, and
+  says which way it went. A generic compare-and-set key/value adapter, on
+  which both traits could be built, may come later.
+- **Janiform ships `MemoryGrantStore` and `MemorySigningKeyStore`** for
+  tests and examples, as it ships `MemorySessionStore`. They do not
+  survive a restart and are not shared between processes. Janiform ships
+  no database driver.
+- **Secrets are stored only as digests.** Codes and refresh tokens are 32
+  bytes from a CSPRNG, base64url, as session ids are (`random_token` in
+  `src/oidc.rs`). The store is given and queried by the SHA-256 digest of
+  the token, never the token. A copy of the store does not yield a usable
+  code or refresh token. Private signing keys are the exception: the key
+  store must hold them, as 32-byte Ed25519 seeds (ADR-0014), and the host
+  protects them at rest.
+- **The atomicity contract is part of the trait.** Each operation below is
+  linearizable: concurrent calls behave as if they ran one at a time.
+  - `take_code(digest, grant, now)` reserves the grant atomically. Of two
+    concurrent calls with one digest, at most one receives the code, and
+    in the same step the code becomes a tombstone `Redeemed { grant }` and
+    a grant record with that id appears as `Pending`. The tombstone lives
+    until the code's expiry, so a second redemption is told `Redeemed {
+    grant }` and not `Unknown`, and revokes that grant.
+  - `activate_grant(grant, refresh)` is compare-and-set `Pending →
+    Active`, storing the first refresh token in the same step. It fails
+    on `Revoked`. A replay that revokes a `Pending` grant therefore wins:
+    the first redemption's activation fails, it answers `invalid_grant`,
+    and no token is sent.
+  - `rotate_refresh(presented, next, now)` succeeds only when `presented`
+    is the grant's current refresh token, unused, unexpired at `now`, and
+    the grant is live. It then marks `presented` used and makes `next`
+    current, in one step. When `presented` is a used token of a live grant,
+    the same step revokes the grant and returns `Reused { grant }`,
+    whether or not the used token has expired since. Used refresh-token
+    digests are kept until the grant's absolute end.
+  - `revoke_grant(grant)`: once it returns `Ok`, no `rotate_refresh` on
+    that grant succeeds, and a `Pending` grant never activates.
+    Revocation is sticky.
+  - `revoke_subject(issuer, subject)` revokes every grant of that
+    principal and advances the subject's generation in one step; a grant
+    reserved by `take_code` records the generation in its own
+    linearizable step, so the two are ordered by the store (design, D12).
+  - **Admission limits.** Authentication bounds who writes, not how
+    often. The store holds a cap on live codes and on live grants, per
+    principal and per client: `put_code`, and the grant reservation in
+    `take_code`, are refused once either cap is reached. The cap is part
+    of the contract, not an in-process counter, so it holds across
+    instances.
+  - `SigningKeyStore::replace(expected_generation, ring)` writes only if
+    the stored ring still has `expected_generation` (compare and set).
+    `load()` on a store never written returns the empty ring with
+    generation 0, so the first key is written by the same compare and
+    set (ADR-0014).
+- **Errors are not answers.** A store error fails the request: the token
+  endpoint answers 500 (baseline, ADR-0006 may replace it), never a token
+  and never `invalid_grant`. The layer's local key cache keeps its last
+  ring when a reload fails only until that ring's hard deadline (D28,
+  ADR-0014): within it, a key store outage does not refuse tokens
+  already verifiable; past it, the layer fails closed and refuses every
+  bearer token until a reload succeeds. A failed reload never resets
+  the ring's age. The signer has no such cache: it reads the ring
+  before each signing (ADR-0014), so a key store outage stops issuance.
+- **Browser-leg state stays in process.** **Decided (D3):** a
+  pending authorization request (from `/authorize` to the consent answer)
+  lives in a bounded in-process table bound to the browser by a
+  `__Host-` cookie, like a pending login (ADR-0005). It is short-lived and
+  browser-bound, and the same sticky-session caveat applies. Codes, which
+  cross to another connection, go to the store.
+
+## Alternatives considered
+- **One trait for everything** (the scope note's default). Simpler to
+  name, but it forces key material into the grant database and makes a
+  host that keeps keys in a secret manager write an adapter around one
+  half of a trait.
+- **Janiform-managed storage** (an embedded database or a SQL driver).
+  It would choose a backend for every host and add a large dependency.
+  The host already brings storage for sessions and policies.
+- **Plain tokens in the store, compared on load.** A read-only leak of the
+  store (a backup, a replica, a log of queries) would hand out live
+  refresh tokens.
+- **Self-contained refresh tokens** (signed or encrypted, no server
+  state). Single use and reuse detection need server state anyway, as
+  ADR-0005 found for login state.
+- **Leave atomicity to "a reasonable implementation".** Refresh-token
+  rotation and code redemption are only single-use if the store makes
+  them so. A contract that does not say it cannot be tested.
+- **Pending authorization requests in the store too.** It removes the
+  sticky-session caveat, at the cost of a store write for every
+  `/authorize`, an unauthenticated route. It can come later, with the
+  login-state store ADR-0005 defers.
+
+## Consequences
+- A production host implements two traits with compare-and-set or
+  row-locking semantics. A SQL store can use a conditional `UPDATE ...
+  WHERE used = false` and check the row count; the design page lists the
+  operations.
+- `tests/dyn_compat.rs` gains both traits.
+- Each atomicity clause gets a concurrency test against
+  `MemoryGrantStore` (N concurrent redemptions, exactly one succeeds) and
+  a contract test module a host can run against its own store, the
+  admission caps included. A permanent test pauses the winning redemption
+  after `take_code`, completes a replay that revokes the grant, then
+  resumes the winner: no live grant remains and no token is sent.
+- Multi-instance hosts need sticky sessions for the authorization's
+  browser leg, as for login (ADR-0005), but not for the token endpoint
+  (janiform#31 lists what running without them would need).
+- A new store error type is needed: `StoreError` in `src/session.rs`
+  displays as "session store backend error".

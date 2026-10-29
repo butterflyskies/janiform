@@ -83,6 +83,11 @@ loosen what a token has to pass.
 - **Refresh on a timer, or by `Cache-Control`.** It needs a background
   task, which a library inside the host should not start, and it still
   leaves a window after a rotation. It may be added beside this.
+  (D28, decided in the #25 design, adds a bounded age beside this: no
+  background task, but a reload once the cached set is older than a set
+  age, checked at each request on a monotonic reading, and a hard
+  deadline past which a failed reload fails closed. Built in #25's
+  increments; until then this ADR describes the code.)
 - **Re-run discovery.** Discovery could move the `jwks_uri` or the issuer
   under a running app. Only the key set is refreshed.
 - **Stamp the interval after the fetch.** A callback cancelled while its

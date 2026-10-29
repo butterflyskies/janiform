@@ -181,6 +181,16 @@ change it records, is in [ADR-0006](adr/0006-required-audit-delivery.md).
 - **Policy changes.** A change takes effect on the next check, without a
   new login: a session does not freeze permissions.
 
+## Authorization server (planned)
+
+janiform is planned to issue its own OAuth 2.1 access tokens for its
+host's MCP resources (#25), with the company's identity provider still
+the only place a person signs in. The design, with the decisions still
+open for review, is on its own page,
+[janiform as an authorization server](authorization-server.md), and the
+decisions it rests on are proposed as ADR-0012 to ADR-0017. None of it is
+built.
+
 ## How work is scoped
 
 Before code is written for a feature, three things are written down: the
