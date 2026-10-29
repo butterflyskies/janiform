@@ -373,7 +373,7 @@ async fn the_metadata_lists_the_token_endpoint_and_the_key_set() {
     );
     assert_eq!(
         doc["scopes_supported"],
-        json!(["notes:read", "notes:write", "admin", "calendar:read"])
+        json!(["admin", "calendar:read", "notes:read", "notes:write"])
     );
     for absent in [
         "authorization_endpoint",
