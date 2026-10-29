@@ -1020,6 +1020,9 @@ mod strict {
             "sub": "user-1",
             "aud": RESOURCE,
             "exp": T0 + 30,
+            "iat": T0,
+            "jti": "jti-1",
+            "client_id": "mcp-client",
         });
         format!(
             "{}.{}",
