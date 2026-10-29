@@ -7,8 +7,8 @@ header and claims below, exactly, for one configured resource
 through `resource_server`'s validator for janiform's own tokens (D22),
 which also refuses an `exp` more than the access token lifetime plus 60 s
 after the host clock (D28). No endpoint issues a token yet. The
-validator does not yet require `iat`, `jti` and `client_id`
-(janiform#32).
+validator requires a valid `iat` (its shape only, not against the host
+clock), a non-empty `jti` and a non-empty `client_id` (janiform#32).
 
 ## Context
 Janiform already validates JWT access tokens as a resource server

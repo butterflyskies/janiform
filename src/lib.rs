@@ -122,6 +122,8 @@ impl Janiform {
     /// [`ConfigError::ZeroDuration`] for a zero lifetime or deadline;
     /// [`ConfigError::FractionalAccessTokenTtl`] for an access token
     /// lifetime that is not whole seconds;
+    /// [`ConfigError::AccessTokenTtlTooLong`] for one that, plus the 60 s
+    /// a token's `exp` may lie beyond it, a `Duration` cannot hold;
     /// [`ConfigError::PublishLeadNotBelowRotation`] when the publish lead is
     /// not shorter than the rotation period;
     /// [`ConfigError::RefetchIntervalNotBelowHalfDeadline`] when
@@ -301,7 +303,7 @@ impl Janiform {
                     server.own_keys.clone(),
                     vec![server.upstream.clone()],
                     server.scopes.clone(),
-                    server.config.access_token_ttl(),
+                    server.max_remaining,
                     resource,
                     challenges,
                 );

@@ -192,7 +192,7 @@ release has to change.
   warning. From now on, a new variant or field on these types is a
   breaking change and is listed here.
 - `ConfigError` gains `ZeroDuration`, `FractionalAccessTokenTtl`,
-  `PublishLeadNotBelowRotation`, `RefetchIntervalNotBelowHalfDeadline`,
+  `AccessTokenTtlTooLong`, `PublishLeadNotBelowRotation`, `RefetchIntervalNotBelowHalfDeadline`,
   `InvalidIssuer`, `IssuerOrigin`, `InvalidRedirectUrl`,
   `IssuerIsUpstream`, `NoResource` and `InvalidResource`. `ConfigError`
   is no longer `#[non_exhaustive]` (above), so a host that matches it
@@ -204,6 +204,10 @@ release has to change.
   from half its deadline, and could otherwise hold one back until the
   copy was past it, refusing every own token. The defaults (60 s and
   300 s) are accepted.
+- `with_authorization_server` refuses an access token lifetime that,
+  with the 60 s a token's `exp` may lie beyond it (D28), does not fit in
+  a `Duration` (`ConfigError::AccessTokenTtlTooLong`), where
+  `resource_server` panicked on the overflow before.
 - A host's own `Clock` that drives `now()` in its tests and wants
   janiform's key cache ages to follow implements `Clock::monotonic`;
   without it the default reads `Instant`.

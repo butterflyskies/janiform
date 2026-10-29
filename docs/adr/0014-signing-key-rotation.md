@@ -107,7 +107,11 @@ it are still live.
   Retired key verifies forged tokens until its window has ended **and**
   something has next written the ring, and after that write at each
   instance until its copy next reloads: up to `key_ring_deadline` after
-  the write. In increment 1 nothing issues,
+  the completion of the last successful load that returned the ring as
+  it was before the write. That load can complete after the write: the copy's
+  age runs from a load's completion (`src/own_keys.rs`), and the store
+  promises a consistent snapshot, not that it is still current when the
+  load returns (`src/keys.rs`). In increment 1 nothing issues,
   so without another host rotation that is unbounded. D28's `exp − now`
   rule bounds the life of each forged token, not how long new ones can
   be minted. **Open, for the maintainer:** whether to drop the Retired

@@ -59,6 +59,9 @@ pub(crate) struct AuthorizationServer {
     pub(crate) upstream: String,
     /// This handle's validators' copy of the ring (D28).
     pub(crate) own_keys: Arc<OwnKeys>,
+    /// The most `exp − now` may be for its tokens at its validators: the
+    /// access token lifetime plus 60 s (D28).
+    pub(crate) max_remaining: Duration,
 }
 
 impl AuthorizationServer {
@@ -82,6 +85,8 @@ impl AuthorizationServer {
         if config.access_token_ttl().subsec_nanos() != 0 {
             return Err(ConfigError::FractionalAccessTokenTtl);
         }
+        let max_remaining = crate::bearer::max_remaining(config.access_token_ttl())
+            .ok_or(ConfigError::AccessTokenTtlTooLong)?;
         if config.key_publish_lead() >= config.key_rotation_period() {
             return Err(ConfigError::PublishLeadNotBelowRotation);
         }
@@ -114,6 +119,7 @@ impl AuthorizationServer {
             keys,
             upstream: provider.issuer_url.clone(),
             own_keys,
+            max_remaining,
         })
     }
 
@@ -501,6 +507,20 @@ mod tests {
                 .with_key_publish_lead(p - Duration::from_secs(1))
         )
         .is_ok());
+    }
+
+    #[test]
+    fn an_access_token_ttl_too_long_for_the_expiry_allowance_is_refused() {
+        // u64::MAX - 60 s plus the 60 s allowance is the longest a
+        // `Duration` of whole seconds holds.
+        for secs in [u64::MAX, u64::MAX - 59] {
+            assert_eq!(
+                build(config().with_access_token_ttl(Duration::from_secs(secs))).err(),
+                Some(ConfigError::AccessTokenTtlTooLong),
+                "{secs}"
+            );
+        }
+        assert!(build(config().with_access_token_ttl(Duration::from_secs(u64::MAX - 60))).is_ok());
     }
 
     #[test]
