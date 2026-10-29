@@ -286,7 +286,8 @@ and optionally `scope`. Checks, in order:
 5. Issue: `sub` = `client_id`, no `jf_idp` claim (ADR-0017).
 
 The response is RFC 6749 section 5.1 JSON (`access_token`, `token_type`
-`Bearer`, `expires_in`, `scope`) with `Cache-Control: no-store`. An error
+`Bearer`, `expires_in`, `scope`) with `Cache-Control: no-store` and
+`Pragma: no-cache`. An error
 carries the RFC 6749 error code and no `error_description`: responses
 carry no detail, which goes to `tracing` at `debug` (AGENTS.md section
 5.3).

@@ -197,11 +197,13 @@ impl Refused {
     }
 }
 
-/// Every token endpoint answer: no-store (RFC 6749, section 5.1) and CORS.
+/// Every token endpoint answer: `Cache-Control: no-store` and `Pragma:
+/// no-cache` (RFC 6749, section 5.1), and CORS.
 fn finish(resp: Response) -> Response {
     let mut resp = cors(resp);
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     resp
 }
 

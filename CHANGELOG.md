@@ -20,7 +20,8 @@ release has to change.
   assertion signed with one of their Ed25519 keys: `iss` = `sub` = the
   client id, `aud` the issuer alone, `exp` within 5 minutes ahead, a
   `jti` used once. Its answers are RFC 6749 JSON with
-  `Cache-Control: no-store`, errors carry the error code only, and these
+  `Cache-Control: no-store` and `Pragma: no-cache`, errors carry the
+  error code only, and these
   routes answer CORS for any origin without credentials and never read
   a cookie. The metadata now lists `token_endpoint`, `jwks_uri`,
   `grant_types_supported`, `token_endpoint_auth_methods_supported` and

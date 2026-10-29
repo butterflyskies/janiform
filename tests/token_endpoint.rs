@@ -155,7 +155,8 @@ async fn an_authorization_header_is_refused_with_its_scheme() {
     assert_eq!(again.status, StatusCode::OK, "{}", again.text());
 }
 
-/// The success response: RFC 6749 section 5.1 JSON, no-store.
+/// The success response: RFC 6749 section 5.1 JSON, no-store, and the
+/// legacy `Pragma: no-cache` the same section requires.
 #[tokio::test]
 async fn the_success_response_is_rfc_6749_json_and_no_store() {
     let k = known();
@@ -172,6 +173,7 @@ async fn the_success_response_is_rfc_6749_json_and_no_store() {
     .await;
     assert_eq!(got.status, StatusCode::OK, "{}", got.text());
     assert_eq!(got.header("cache-control"), Some("no-store"));
+    assert_eq!(got.header("pragma"), Some("no-cache"));
     assert!(got
         .header("content-type")
         .is_some_and(|c| c.starts_with("application/json")));
@@ -311,6 +313,7 @@ async fn every_answer_carries_cors_and_the_token_endpoints_no_store() {
         assert_eq!(a.header("access-control-allow-origin"), Some("*"));
         assert_eq!(a.header("access-control-allow-credentials"), None);
         assert_eq!(a.header("cache-control"), Some("no-store"));
+        assert_eq!(a.header("pragma"), Some("no-cache"));
     }
     for path in [JWKS_PATH, METADATA_PATH] {
         let a = call(&h.router, "GET", path).await;
