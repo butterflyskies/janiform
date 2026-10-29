@@ -10,6 +10,7 @@
 
 #![allow(dead_code)] // each test binary uses a different part of this
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -19,10 +20,10 @@ use axum::Router;
 use base64::Engine as _;
 use http::{header, HeaderMap, Request, StatusCode};
 use janiform::{
-    require_principal, AuditMode, AuthorizationServerConfig, Client, Clients, Config,
-    DefaultScopes, GrantStore, Janiform, ManualClock, MemoryGrantStore, MemorySessionStore,
-    MemorySigningKeyStore, Principal, ProtectedResource, ProviderConfig, Scope, Scopes,
-    SessionStore, SigningKeyStore,
+    require_principal, AssertionUse, AuditMode, AuthorizationServerConfig, BoxFut, Client, Clients,
+    CompareAndSet, Config, DefaultScopes, GrantStore, GrantStoreError, Janiform, KeyRing,
+    KeyStoreError, ManualClock, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore,
+    Principal, ProtectedResource, ProviderConfig, Scope, Scopes, SessionStore, SigningKeyStore,
 };
 use openidconnect::url::form_urlencoded;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -304,6 +305,53 @@ pub async fn host_on(
     grants: Arc<dyn GrantStore>,
 ) -> Host {
     let sessions = Arc::new(MemorySessionStore::default());
+    let (jf, router) = compose_on(
+        known,
+        audit,
+        clock.clone(),
+        keys.clone() as Arc<dyn SigningKeyStore>,
+        grants.clone(),
+        sessions.clone(),
+    )
+    .await;
+    Host {
+        jf: Arc::new(jf),
+        router,
+        clock,
+        keys,
+        grants,
+        sessions,
+    }
+}
+
+/// The router of a host at [`t0`] on any key store and grant store, such as
+/// the failing ones below.
+pub async fn router_on(
+    known: &[Known],
+    audit: AuditMode,
+    keys: Arc<dyn SigningKeyStore>,
+    grants: Arc<dyn GrantStore>,
+) -> Router {
+    compose_on(
+        known,
+        audit,
+        Arc::new(ManualClock::new(t0())),
+        keys,
+        grants,
+        Arc::new(MemorySessionStore::default()),
+    )
+    .await
+    .1
+}
+
+async fn compose_on(
+    known: &[Known],
+    audit: AuditMode,
+    clock: Arc<ManualClock>,
+    keys: Arc<dyn SigningKeyStore>,
+    grants: Arc<dyn GrantStore>,
+    sessions: Arc<MemorySessionStore>,
+) -> (Janiform, Router) {
     let jf = Janiform::new(
         Config {
             provider: ProviderConfig::new(UPSTREAM, "app", REDIRECT),
@@ -319,19 +367,74 @@ pub async fn host_on(
             .with_access_token_ttl(Duration::from_secs(TTL)),
         scopes(),
         clients(known),
-        grants.clone(),
-        keys.clone() as Arc<dyn SigningKeyStore>,
+        grants,
+        keys,
     )
     .unwrap();
     let app = app(&jf).await;
     let router = jf.compose(app).unwrap();
-    Host {
-        jf: Arc::new(jf),
-        router,
-        clock,
-        keys,
-        grants,
-        sessions,
+    (jf, router)
+}
+
+/// The error the failing stores below report.
+#[derive(Debug, thiserror::Error)]
+#[error("the test store is down")]
+struct Down;
+
+/// A grant store whose every `use_assertion` fails.
+#[derive(Debug, Default)]
+pub struct FailingGrantStore;
+
+impl GrantStore for FailingGrantStore {
+    fn use_assertion<'a>(
+        &'a self,
+        _client: &'a str,
+        _jti: &'a str,
+        _exp: SystemTime,
+        _now: SystemTime,
+    ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>> {
+        Box::pin(async { Err(GrantStoreError::Backend(Box::new(Down))) })
+    }
+}
+
+/// A memory key store whose `load` and `replace` fail once `fail` is set.
+/// Unset, it lets the host be built: the resource server loads the ring
+/// when it is made.
+#[derive(Debug, Default)]
+pub struct FailingKeyStore {
+    inner: MemorySigningKeyStore,
+    pub fail: AtomicBool,
+}
+
+impl FailingKeyStore {
+    pub fn fail_from_now(&self) {
+        self.fail.store(true, Ordering::SeqCst);
+    }
+
+    fn failing(&self) -> bool {
+        self.fail.load(Ordering::SeqCst)
+    }
+}
+
+impl SigningKeyStore for FailingKeyStore {
+    fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
+        if self.failing() {
+            Box::pin(async { Err(KeyStoreError::Backend(Box::new(Down))) })
+        } else {
+            self.inner.load()
+        }
+    }
+
+    fn replace(
+        &self,
+        expected_generation: u64,
+        ring: KeyRing,
+    ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
+        if self.failing() {
+            Box::pin(async { Err(KeyStoreError::Backend(Box::new(Down))) })
+        } else {
+            self.inner.replace(expected_generation, ring)
+        }
     }
 }
 

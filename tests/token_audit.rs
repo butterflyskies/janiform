@@ -18,6 +18,11 @@
 //! - A body over axum's default limit (2 MiB) is refused by the token
 //!   endpoint, audited, and answered with its headers, not by axum before
 //!   the endpoint runs.
+//! - A store that fails: the grant store's failure is a 500 with an
+//!   `Error` record (`grant_store`) and no token; a key store failing
+//!   after the request was allowed is a 500 with a second record, `Error`
+//!   (`key_store`), after the `Ok` one, and no token. A host `Reject` on
+//!   either record replaces the 500.
 //!
 //! Mutants this test was seen to fail under (ADR-0003), each applied as a
 //! one-line edit, the tests run, and reverted; all KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
@@ -35,7 +40,10 @@ use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use serde_json::json;
 
 use common::audit::{Decide, Gate, Sink};
-use common::token::{assertion, form, host, known, post_token, stranger_key, ISSUER, MCP, T0};
+use common::token::{
+    assertion, form, host, known, post_token, router_on, stranger_key, FailingGrantStore,
+    FailingKeyStore, ISSUER, MCP, T0,
+};
 use common::trace::{install, install_all, Collect, CollectAll};
 
 fn required(sink: Arc<Sink>, decide: Arc<Decide>) -> AuditMode {
@@ -366,4 +374,121 @@ async fn an_oversized_body_is_refused_and_audited_at_the_endpoint() {
     assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(got.header("cache-control"), Some("no-store"));
     assert!(!got.text().contains("access_token"));
+}
+
+/// The grant store fails while the assertion's `jti` is recorded: 500, no
+/// token, one `Error` record tagged `grant_store` with no client, since
+/// authentication did not finish, and its event. With the sink failing
+/// and the host rejecting, the host's status replaces the 500.
+#[tokio::test]
+async fn a_failing_grant_store_is_a_500_with_an_error_record() {
+    let collect = Collect::default();
+    let _guard = install(&collect);
+    let k = known();
+    let sink = Sink::acking();
+    let router = router_on(
+        &k,
+        required(sink.clone(), Decide::new(OnFail::Proceed)),
+        Arc::new(janiform::MemorySigningKeyStore::default()),
+        Arc::new(FailingGrantStore),
+    )
+    .await;
+    let f = form(&assertion(&k[0], "g1", T0), MCP, None);
+    let got = post_token(&router, &f, &[]).await;
+    assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!got.text().contains("access_token"), "{}", got.text());
+    assert_eq!(got.header("cache-control"), Some("no-store"));
+    let records = sink.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let r = &records[0];
+    assert_eq!(r.point, AuditPoint::Token);
+    assert_eq!(
+        (r.outcome, r.reason),
+        (AuditOutcome::Error, Some("grant_store"))
+    );
+    assert_eq!(r.client_id, None);
+    assert_eq!(r.grant_type, Some("client_credentials"));
+    use common::trace::ev;
+    assert_eq!(
+        collect.summary(),
+        vec![ev("token", "error", Some("grant_store"))]
+    );
+
+    let reject = router_on(
+        &k,
+        required(
+            Sink::failing(),
+            Decide::new(OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE)),
+        ),
+        Arc::new(janiform::MemorySigningKeyStore::default()),
+        Arc::new(FailingGrantStore),
+    )
+    .await;
+    let got = post_token(&reject, &f, &[]).await;
+    assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!got.text().contains("access_token"));
+}
+
+/// The key store fails after the request was allowed and its `Ok` record
+/// written: 500, no token, and a second record, `Error` tagged `key_store`,
+/// naming the client. When the first write fails and the host proceeds,
+/// then rejects the second, the host's status replaces the 500.
+#[tokio::test]
+async fn a_key_store_failing_after_the_allow_writes_a_second_error_record() {
+    let k = known();
+    let sink = Sink::acking();
+    let keys = Arc::new(FailingKeyStore::default());
+    let router = router_on(
+        &k,
+        required(sink.clone(), Decide::new(OnFail::Proceed)),
+        keys.clone(),
+        Arc::new(janiform::MemoryGrantStore::default()),
+    )
+    .await;
+    // Control: with the store working, a token is issued.
+    let ok = post_token(&router, &form(&assertion(&k[0], "k0", T0), MCP, None), &[]).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    keys.fail_from_now();
+    let got = post_token(&router, &form(&assertion(&k[0], "k1", T0), MCP, None), &[]).await;
+    assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!got.text().contains("access_token"), "{}", got.text());
+    assert_eq!(got.header("cache-control"), Some("no-store"));
+    let records = sink.records();
+    assert_eq!(records.len(), 3, "{records:?}");
+    let (first, second) = (&records[1], &records[2]);
+    assert_eq!((first.outcome, first.reason), (AuditOutcome::Ok, None));
+    assert_eq!(first.client_id.as_deref(), Some("indexer"));
+    assert_eq!(
+        (second.outcome, second.reason),
+        (AuditOutcome::Error, Some("key_store"))
+    );
+    assert_eq!(second.point, AuditPoint::Token);
+    assert_eq!(second.client_id.as_deref(), Some("indexer"));
+    assert_eq!(second.grant_type, Some("client_credentials"));
+
+    let keys = Arc::new(FailingKeyStore::default());
+    let decide = Decide::in_order(&[
+        OnFail::Proceed,
+        OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE),
+    ]);
+    let failing = Sink::failing();
+    let reject = router_on(
+        &k,
+        required(failing.clone(), decide.clone()),
+        keys.clone(),
+        Arc::new(janiform::MemoryGrantStore::default()),
+    )
+    .await;
+    keys.fail_from_now();
+    let got = post_token(&reject, &form(&assertion(&k[0], "k2", T0), MCP, None), &[]).await;
+    assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!got.text().contains("access_token"));
+    assert_eq!(decide.asked(), vec![AuditPoint::Token, AuditPoint::Token]);
+    assert_eq!(
+        failing.summary(),
+        vec![
+            (AuditPoint::Token, AuditOutcome::Ok, None),
+            (AuditPoint::Token, AuditOutcome::Error, Some("key_store")),
+        ]
+    );
 }
