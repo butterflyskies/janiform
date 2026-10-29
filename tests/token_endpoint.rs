@@ -18,7 +18,8 @@
 //! Mutants of the second review round (PR #42), each applied as a
 //! one-line edit, the tests run, and reverted. NOT YET RUN: each line is
 //! filled in with the run that shows it.
-//! - D19a, an issuer path over the app's own: `if url.origin() == issuer.origin() && reserves(path, url.path())` became `if false && url.origin() == …` in `src/lib.rs`: pending.
+//! - D19a, an issuer path over the app's own: `if url.origin() == issuer.origin() && reserves(path, url.path())` became `if false && url.origin() == …` in `src/lib.rs`: pending;
+//! - 27, the token changed by a cookie: in `check` in `src/token.rs`, `client_id: id,` became `client_id: if headers.contains_key(header::COOKIE) { format!("{id}x") } else { id },` (Gwydion's M4, which survived the status-and-error comparison): pending.
 
 mod common;
 
@@ -38,7 +39,7 @@ use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use serde_json::json;
 
 use common::token::{
-    assertion, call, claims, encode, form, host, jwks, known, post_token, scopes, send,
+    assertion, call, claims, encode, form, host, jwks, known, parts, post_token, scopes, send,
     session_cookie, sign, ClientKey, ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH, MCP, METADATA_PATH,
     REDIRECT, T0, TOKEN_PATH, UPSTREAM,
 };
@@ -331,17 +332,82 @@ async fn the_handlers_answers_carry_cors_and_the_token_endpoints_no_store() {
     }
 }
 
+/// One case of invariant 27: the request of client `client` for resource
+/// `target` with `scope`, sent with no cookie, with a live session's
+/// cookie, and with a stranger cookie, gets the same answer each time: the
+/// same status and body, and when a token is issued, the same token header
+/// and claims but for the token's own `jti`, which is random per issuance.
+/// The assertion changes `jti` per send, so each is fresh. The key set and
+/// the metadata answer alike with and without the live cookie. Returns the
+/// status, for the fixed case's control.
+async fn sends_alike(
+    client: usize,
+    target: usize,
+    scope: Option<&'static str>,
+) -> Result<StatusCode, TestCaseError> {
+    let k = known();
+    let h = host(&k, AuditMode::DiagnosticOnly).await;
+    let live = session_cookie(&h.sessions, "someone").await;
+    let resource = [MCP, FILES, "https://app.test/elsewhere"][target];
+    let mut seen = Vec::new();
+    for (i, cookie) in [None, Some(live.as_str()), Some("__Host-other=1")]
+        .into_iter()
+        .enumerate()
+    {
+        let f = form(
+            &assertion(&k[client], &format!("cookie-{i}"), T0),
+            resource,
+            scope,
+        );
+        let extra: Vec<(&str, &str)> = cookie.map(|c| vec![("cookie", c)]).unwrap_or_default();
+        let a = post_token(&h.router, &f, &extra).await;
+        // Control: janiform answered, not the app, so the comparison below
+        // is between janiform's answers.
+        prop_assert_eq!(a.header("cache-control"), Some("no-store"));
+        let mut body = a.json();
+        if let Some(token) = body["access_token"].as_str().map(str::to_string) {
+            let (token_header, mut token_claims) = parts(&token);
+            let jti = token_claims
+                .as_object_mut()
+                .and_then(|claims| claims.remove("jti"));
+            prop_assert!(jti.is_some(), "the token has a jti: {}", token_claims);
+            body["access_token"] = json!({ "header": token_header, "claims": token_claims });
+        }
+        seen.push((a.status, body));
+    }
+    prop_assert!(seen.windows(2).all(|w| w[0] == w[1]), "{:?}", seen);
+    for path in [JWKS_PATH, METADATA_PATH] {
+        let plain = call(&h.router, "GET", path).await;
+        let with = send(
+            &h.router,
+            Request::get(path)
+                .header("cookie", live.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        prop_assert_eq!(plain.status, with.status);
+        prop_assert_eq!(plain.body, with.body);
+    }
+    Ok(seen[0].0)
+}
+
 /// Invariant 27: the token endpoint, the key set and the metadata never
-/// read a cookie. Random requests are each sent with no cookie, with a
-/// live session's cookie, and with a stranger cookie, and get the same
-/// status and error each time; a token is issued all three times. The
-/// assertion changes `jti` per send, so each is fresh.
+/// read a cookie. A fixed request that gets a token, then random requests,
+/// each answered alike with and without a cookie ([`sends_alike`]): the
+/// issued tokens' claims are compared, not only the status and error.
 #[test]
 fn the_routes_answer_alike_with_and_without_a_session_cookie() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
+    // The fixed case: `indexer` for the MCP resource with its default
+    // scope, so a token is always among the answers compared.
+    assert_eq!(
+        rt.block_on(sends_alike(0, 0, None)).unwrap(),
+        StatusCode::OK
+    );
     let mut runner = TestRunner::new(ProptestConfig {
         cases: 24,
         ..ProptestConfig::default()
@@ -357,45 +423,7 @@ fn the_routes_answer_alike_with_and_without_a_session_cookie() {
     );
     runner
         .run(&case, |(client, target, scope)| {
-            rt.block_on(async {
-                let k = known();
-                let h = host(&k, AuditMode::DiagnosticOnly).await;
-                let live = session_cookie(&h.sessions, "someone").await;
-                let resource = [MCP, FILES, "https://app.test/elsewhere"][target];
-                let mut seen = Vec::new();
-                for (i, cookie) in [None, Some(live.as_str()), Some("__Host-other=1")]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let f = form(
-                        &assertion(&k[client], &format!("cookie-{i}"), T0),
-                        resource,
-                        scope,
-                    );
-                    let extra: Vec<(&str, &str)> =
-                        cookie.map(|c| vec![("cookie", c)]).unwrap_or_default();
-                    let a = post_token(&h.router, &f, &extra).await;
-                    // Control: janiform answered, not the app, so the
-                    // comparison below is between janiform's answers.
-                    prop_assert_eq!(a.header("cache-control"), Some("no-store"));
-                    seen.push((a.status, a.error()));
-                }
-                prop_assert!(seen.windows(2).all(|w| w[0] == w[1]), "{:?}", seen);
-                for path in [JWKS_PATH, METADATA_PATH] {
-                    let plain = call(&h.router, "GET", path).await;
-                    let with = send(
-                        &h.router,
-                        Request::get(path)
-                            .header("cookie", live.as_str())
-                            .body(Body::empty())
-                            .unwrap(),
-                    )
-                    .await;
-                    prop_assert_eq!(plain.status, with.status);
-                    prop_assert_eq!(plain.body, with.body);
-                }
-                Ok(())
-            })
+            rt.block_on(sends_alike(client, target, scope)).map(|_| ())
         })
         .unwrap();
 }
