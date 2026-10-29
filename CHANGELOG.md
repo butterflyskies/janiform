@@ -7,6 +7,35 @@ release has to change.
 ## Unreleased
 
 ### Added
+- Janiform's authorization server issues tokens to service accounts (#25,
+  increment 2). `Janiform::compose(app)` mounts it in front of the
+  host's app (D19a): `POST {issuer}/token`, `GET {issuer}/jwks` and the
+  RFC 8414 metadata at `/.well-known/oauth-authorization-server` followed
+  by the issuer's path, with every path under the issuer reserved to
+  janiform (any other one is 404, a wrong method 405) and the app
+  answering everything else. The token endpoint serves the client
+  credentials grant to clients registered with
+  `Client::private_key_jwt(id, jwks).client_credentials()`, narrowed with
+  `scopes` and `resources`, and authenticated only by an RFC 7523
+  assertion signed with one of their Ed25519 keys: `iss` = `sub` = the
+  client id, `aud` the issuer alone, `exp` within 5 minutes ahead, a
+  `jti` used once. Its answers are RFC 6749 JSON with
+  `Cache-Control: no-store`, errors carry the error code only, and these
+  routes answer CORS for any origin without credentials and never read
+  a cookie. The metadata now lists `token_endpoint`, `jwks_uri`,
+  `grant_types_supported`, `token_endpoint_auth_methods_supported` and
+  `token_endpoint_auth_signing_alg_values_supported`.
+- `GrantStore` with `use_assertion(client, jti, exp, now)`, a
+  compare-and-set answering `AssertionUse::Fresh` once per client and
+  `jti` and `Replayed` until `exp`; `GrantStoreError`; and
+  `MemoryGrantStore`. `Clients::new` refuses an empty or repeated id and
+  a key set that is not Ed25519 public keys (`ClientError`).
+- `AuditPoint::Token`: each token request writes one record, before
+  anything is signed, so a host `Reject` leaves no token. Refusal tags:
+  `invalid_request`, `unsupported_grant_type`, `invalid_client`,
+  `unauthorized_client`, `invalid_target`, `invalid_scope`; error tags
+  `grant_store` and `key_store`. The `janiform::audit` event carries
+  `point = "token"`.
 - The issuer core of janiform's own authorization server (#25, increment
   1). `Janiform::with_authorization_server(AuthorizationServerConfig,
   Scopes, Arc<dyn SigningKeyStore>)` configures it and checks the
@@ -185,6 +214,18 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `Janiform::with_authorization_server` takes the clients and the grant
+  store: `(server, scopes, clients, grants, keys)`. A host with no
+  clients passes `Clients::new([])?` and a `MemoryGrantStore` or its own
+  store. It refuses a client allowed an undeclared scope
+  (`ConfigError::ClientScope`) or a resource the server does not name
+  (`ConfigError::ClientResource`).
+- `ConfigError` gains `ClientScope`, `ClientResource`,
+  `NoAuthorizationServer`, `RootIssuer` and `IssuerPath`.
+- `AuditPoint` gains `Token`, and `AuditRecord` gains `client_id`,
+  `grant_type`, `scope` and `audience` (D27's `resource`; the name is
+  taken by a check's resource). A host that builds `AuditRecord` with a
+  struct literal adds them, or uses `AuditRecord::new`.
 - No public type is `#[non_exhaustive]` any more: `AuditPoint`,
   `AuditOutcome`, `AuditRecord`, `ProviderConfig`, `FactValue`, `Checked`
   and every error enum. A host's `match` on them can be exhaustive, and a

@@ -37,7 +37,12 @@ enforcement of each decision and its audit pipeline.
   and a missing store or a request outside the schema returns an error,
   never an allow. A policy change applies on the next check, with no new
   login.
-- **Audit.** Every login, callback, logout and check emits a `tracing`
+- **Issuing tokens** (in progress, #25). With an authorization server
+  configured and mounted by `compose`, janiform issues its own access
+  tokens to pre-registered service accounts that authenticate with a
+  signed JWT (`private_key_jwt`), and its own `resource_server` accepts
+  them.
+- **Audit.** Every login, callback, logout, check and token request emits a `tracing`
   event. A host that needs durable records can require each one to be
   written to its own `AuditSink`, and decide what a failed write means at
   login, callback and logout. At a check, an Allow whose record was not

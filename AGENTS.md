@@ -203,7 +203,8 @@ here weakens what a refusal, a forged logout or a full table may change.
     `OnAuditFailure` is not consulted and janiform fails closed itself: an
     unacknowledged Allow is `CheckError::AuditUnacknowledged` (32;
     ADR-0007; ADR-0006, "No timeout").
-19. **The audit points are login, callback, logout and check.** The
+19. **The audit points are login, callback, logout, check and the token
+    endpoint** (`AuditPoint::Token`, D27; it writes before it signs). The
     principal layer is not one (ADR-0001; `AuditPoint` in `src/audit.rs`;
     test `the_principal_layer_never_writes_audit_records`). Each point
     follows the failure contract of its own operation (ADR-0001).
@@ -214,6 +215,9 @@ here weakens what a refusal, a forged logout or a full table may change.
       save fails, a second `Error`/`session_store` record follows.
     - Logout: revoke, then write.
     - Check: evaluate, then write and await the sink, then return.
+    - Token, client credentials: validate (`use_assertion` included), then
+      write, then sign and answer. If signing then fails, a second
+      `Error`/`key_store` record follows.
 
     Moving a write across its state change breaks what `Reject` can promise.
 21. **What `Reject` does to a response.** A rejected request never gains a
@@ -401,6 +405,13 @@ src/issuer.rs     AuthorizationServer: config checks, the signer's ring read wit
                   30 s budget, rotate, crate-internal issue (D26), the RFC 8414
                   metadata and published key set as values, SigningKeyError;
                   src/issuer/ holds its in-crate tests (models, oracle, round trip)
+src/clients.rs    Client (private_key_jwt; scopes, resources, client_credentials),
+                  Clients, ClientError: pre-registered clients (ADR-0016)
+src/grants.rs     GrantStore (use_assertion), AssertionUse, GrantStoreError,
+                  MemoryGrantStore (ADR-0012, D21)
+src/token.rs      the authorization server's routes for compose(): /token
+                  (client credentials, private_key_jwt), /jwks, the RFC 8414
+                  metadata route, the Token audit point (#25 increment 2)
 src/own_keys.rs   OwnKeys: the validator's copy of the key ring, its monotonic
                   deadline and reloads (D28)
 src/config.rs     Config, ProviderConfig (with_secret, with_timeouts,
@@ -444,7 +455,7 @@ CHANGELOG.md      public API changes, newest first, with a Breaks section
 ### 3.1 Public seams
 
 - **Host-supplied traits**: `SessionStore`, `AuditSink`, `OnAuditFailure`,
-  `Clock` and `PolicyStore`. Janiform holds them as `Arc<dyn Trait>`, so
+  `Clock`, `PolicyStore`, `SigningKeyStore` and `GrantStore`. Janiform holds them as `Arc<dyn Trait>`, so
   they must stay dyn-compatible. Async methods return `BoxFut<'_, T>`, not `async fn`
   (`src/lib.rs` doc on `BoxFut`). `tests/dyn_compat.rs` "failing to compile
   is the failure". Every host trait is `Send + Sync + 'static`.
