@@ -24,7 +24,8 @@ release has to change.
   error code only, and these
   routes answer CORS for any origin without credentials and never read
   a cookie. The metadata now lists `token_endpoint`, `jwks_uri`,
-  `grant_types_supported`, `token_endpoint_auth_methods_supported` and
+  `response_types_supported` (empty: there is no authorization
+  endpoint), `grant_types_supported`, `token_endpoint_auth_methods_supported` and
   `token_endpoint_auth_signing_alg_values_supported`.
 - `GrantStore` with `use_assertion(client, jti, exp, now)`, a
   compare-and-set answering `AssertionUse::Fresh` once per client and

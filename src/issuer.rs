@@ -164,19 +164,27 @@ impl AuthorizationServer {
     }
 
     /// The authorization server metadata (RFC 8414, section 2) as a value:
-    /// `issuer` verbatim, `scopes_supported` every declared name,
+    /// `issuer` verbatim, `response_types_supported` empty, `scopes_supported`
+    /// every declared name,
     /// `code_challenge_methods_supported` `["S256"]` (ADR-0002) and
     /// `authorization_response_iss_parameter_supported` `true` (RFC 9207).
     /// No endpoint is listed before it exists: increment 2 adds the token
     /// endpoint and the key set, with the grant, the client authentication
     /// method and its algorithms; the authorization endpoint and the
     /// others are added by the increments that build them.
+    ///
+    /// `response_types_supported` is required by RFC 8414, section 2, and
+    /// lists the `response_type` values used at the authorization
+    /// endpoint (RFC 7591, section 2). This server has no authorization
+    /// endpoint, and client credentials has no response type (RFC 7591,
+    /// section 2.1), so the list is empty until an increment builds one.
     pub(crate) fn metadata(&self) -> serde_json::Value {
         let issuer = self.config.issuer();
         serde_json::json!({
             "issuer": issuer,
             "token_endpoint": format!("{issuer}/token"),
             "jwks_uri": format!("{issuer}/jwks"),
+            "response_types_supported": [],
             "grant_types_supported": ["client_credentials"],
             "token_endpoint_auth_methods_supported": ["private_key_jwt"],
             "token_endpoint_auth_signing_alg_values_supported": ["EdDSA"],
