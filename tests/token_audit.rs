@@ -294,7 +294,7 @@ async fn no_assertion_token_or_key_is_logged_or_recorded() {
         }
     }
     assert!(
-        !bodies.is_empty() && secrets.len() > 10,
-        "control: the mix had refusals and tokens"
+        !bodies.is_empty() && secrets.len() > 2 * 5 + k.len() + 1,
+        "control: the mix had refusals and at least one token"
     );
 }

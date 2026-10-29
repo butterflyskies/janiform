@@ -323,6 +323,9 @@ fn the_routes_answer_alike_with_and_without_a_session_cookie() {
                     let extra: Vec<(&str, &str)> =
                         cookie.map(|c| vec![("cookie", c)]).unwrap_or_default();
                     let a = post_token(&h.router, &f, &extra).await;
+                    // Control: janiform answered, not the app, so the
+                    // comparison below is between janiform's answers.
+                    prop_assert_eq!(a.header("cache-control"), Some("no-store"));
                     seen.push((a.status, a.error()));
                 }
                 prop_assert!(seen.windows(2).all(|w| w[0] == w[1]), "{:?}", seen);
