@@ -13,7 +13,12 @@ release has to change.
   RFC 8414 metadata at `/.well-known/oauth-authorization-server` followed
   by the issuer's path, with every path under the issuer reserved to
   janiform (any other one is 404, a wrong method 405) and the app
-  answering everything else. The token endpoint serves the client
+  answering everything else. `compose` refuses an issuer whose path, on
+  whole segments, is or begins the path of
+  `ProviderConfig::redirect_url` or of a resource on the issuer's origin
+  (`ConfigError::IssuerPathShadows`): an issuer `…/auth` beside a
+  redirect URL `…/auth/callback` would make the callback janiform's 404;
+  `…/authx` is not refused. The token endpoint serves the client
   credentials grant to clients registered with
   `Client::private_key_jwt(id, jwks).client_credentials()`, narrowed with
   `scopes` and `resources`, and authenticated only by an RFC 7523
@@ -225,7 +230,8 @@ release has to change.
   (`ConfigError::ClientScope`) or a resource the server does not name
   (`ConfigError::ClientResource`).
 - `ConfigError` gains `ClientScope`, `ClientResource`,
-  `NoAuthorizationServer`, `RootIssuer` and `IssuerPath`.
+  `NoAuthorizationServer`, `RootIssuer`, `IssuerPath` and
+  `IssuerPathShadows`.
 - `AuditPoint` gains `Token`, and `AuditRecord` gains `client_id`,
   `grant_type`, `scope` and `audience` (D27's `resource`; the name is
   taken by a check's resource). A host that builds `AuditRecord` with a

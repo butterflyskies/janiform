@@ -104,9 +104,14 @@ RFC 8414 section 3.1 location for that issuer, at the origin's root
 `ProviderConfig::redirect_url`, because the session and pending-request
 cookies are `__Host-` cookies (ADR-0005). Janiform derives every URL
 from the issuer and checks the origin at build time. Hosts are advised to
-give the issuer a path (`https://app.example.com/auth`), so that their own
+give the issuer a path (`https://app.example.com/oauth`), so that their own
 routes at the root are untouched; janiform's paths are then all under it,
-and the `/.well-known/` metadata route is the only one at the root.
+and the `/.well-known/` metadata route is the only one at the root. The
+path must not cover the host's own: `compose` refuses an issuer path
+that, on whole segments, is or begins the redirect URL's path or a
+same-origin resource's (`ConfigError::IssuerPathShadows`), so `…/auth`
+beside sign-in at `/auth/callback` is refused, where it would make the
+callback janiform's 404 (Gwydion's probe on PR #42).
 **Janiform owns the whole issuer prefix** (**Decided (D19a)**). The host
 does not compose the routes: `compose(app)` takes the host's app router and
 returns one in which janiform's routes and metadata are matched first

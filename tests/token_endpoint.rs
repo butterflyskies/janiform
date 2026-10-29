@@ -14,6 +14,11 @@
 //! `src/token.rs`, `if !form {` became
 //! `if !form || headers.contains_key(header::COOKIE) {`, so `/token` reads
 //! the cookie: KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192 (on `7928bdf`).
+//!
+//! Mutants of the second review round (PR #42), each applied as a
+//! one-line edit, the tests run, and reverted. NOT YET RUN: each line is
+//! filled in with the run that shows it.
+//! - D19a, an issuer path over the app's own: `if url.origin() == issuer.origin() && reserves(path, url.path())` became `if false && url.origin() == …` in `src/lib.rs`: pending.
 
 mod common;
 
@@ -735,6 +740,109 @@ fn compose_refuses_an_issuer_it_cannot_route() {
     assert_eq!(
         janiform().compose(Router::new()).err(),
         Some(ConfigError::NoAuthorizationServer)
+    );
+}
+
+/// A handle whose sign-in redirect URL is `redirect`, with an authorization
+/// server at `issuer` issuing for `resources`, and no clients.
+fn server_on(redirect: &str, issuer: &str, resources: &[&str]) -> Janiform {
+    Janiform::new(
+        Config {
+            provider: ProviderConfig::new(UPSTREAM, "app", redirect),
+            session_ttl: Duration::from_secs(3600),
+        },
+        Arc::new(MemorySessionStore::default()),
+        AuditMode::DiagnosticOnly,
+    )
+    .unwrap()
+    .with_authorization_server(
+        AuthorizationServerConfig::new(issuer, resources.iter().copied()),
+        scopes(),
+        Clients::new([]).unwrap(),
+        Arc::new(MemoryGrantStore::default()),
+        Arc::new(MemorySigningKeyStore::default()),
+    )
+    .unwrap()
+}
+
+/// An app with one route, `GET path`, answering `app`.
+fn app_at(path: &str) -> Router {
+    Router::new().route(path, get(|| async { "app" }))
+}
+
+/// `compose` refuses an issuer path that would take the app's own sign-in
+/// callback or a same-origin resource from it, naming both paths. This is
+/// Gwydion's probe on PR #42: with the issuer `…/auth` and the redirect
+/// URL `…/auth/callback`, `compose` was `Ok` and `GET /auth/callback` was
+/// janiform's empty 404. Paths are matched on whole segments, so `/auth`
+/// covers `/auth` and `/auth/callback`, not `/authx/callback` or
+/// `/authmcp`; a resource on another origin is not the app's path.
+#[tokio::test]
+async fn compose_refuses_an_issuer_path_over_the_apps_own() {
+    let shadows = |issuer_path: &str, what: &'static str, path: &str| {
+        Some(ConfigError::IssuerPathShadows {
+            issuer_path: issuer_path.into(),
+            what,
+            path: path.into(),
+        })
+    };
+    // The probe, now refused.
+    let got = server_on(REDIRECT, "https://app.test/auth", &[MCP])
+        .compose(app_at("/auth/callback"))
+        .err();
+    assert_eq!(got, shadows("/auth", "redirect URL", "/auth/callback"));
+    let message = got.unwrap().to_string();
+    assert!(
+        message.contains("\"/auth\"") && message.contains("\"/auth/callback\""),
+        "{message}"
+    );
+    // The redirect URL's own path as the issuer's.
+    assert_eq!(
+        server_on(REDIRECT, "https://app.test/auth/callback", &[MCP])
+            .compose(Router::new())
+            .err(),
+        shadows("/auth/callback", "redirect URL", "/auth/callback")
+    );
+    // A resource on the issuer's origin, below or at the issuer's path.
+    for (resource, path) in [
+        ("https://app.test/oauth/mcp", "/oauth/mcp"),
+        ("https://app.test/oauth", "/oauth"),
+    ] {
+        assert_eq!(
+            server_on(REDIRECT, ISSUER, &[MCP, resource])
+                .compose(Router::new())
+                .err(),
+            shadows("/oauth", "resource", path),
+            "{resource}"
+        );
+    }
+
+    // Control: an issuer beside sign-in composes, the app still answers
+    // its callback, and the issuer's routes are janiform's.
+    let r = server_on(REDIRECT, ISSUER, &[MCP])
+        .compose(app_at("/auth/callback"))
+        .unwrap();
+    let callback = call(&r, "GET", "/auth/callback").await;
+    assert_eq!(callback.status, StatusCode::OK);
+    assert_eq!(callback.text(), "app");
+    assert_eq!(call(&r, "GET", JWKS_PATH).await.status, StatusCode::OK);
+    // Control: whole segments. The issuer `/auth` beside the redirect URL
+    // `/authx/callback` and the resource `/authmcp` composes, and each
+    // side answers its own path.
+    let r = server_on(
+        "https://app.test/authx/callback",
+        "https://app.test/auth",
+        &["https://app.test/authmcp"],
+    )
+    .compose(app_at("/authx/callback"))
+    .unwrap();
+    assert_eq!(call(&r, "GET", "/authx/callback").await.text(), "app");
+    assert_eq!(call(&r, "GET", "/auth/jwks").await.status, StatusCode::OK);
+    // Control: a resource under the issuer's path on another origin.
+    assert!(
+        server_on(REDIRECT, ISSUER, &["https://other.test/oauth/mcp"])
+            .compose(Router::new())
+            .is_ok()
     );
 }
 

@@ -194,7 +194,7 @@ pub enum ConfigError {
     /// [`crate::Janiform::compose`] was given an issuer with no path, such
     /// as `https://example.com`: janiform reserves the issuer's whole path,
     /// and the root would reserve every path of the app (D19b).
-    #[error("the authorization server issuer has no path; compose needs one, such as https://example.com/auth")]
+    #[error("the authorization server issuer has no path; compose needs one, such as https://example.com/oauth")]
     RootIssuer,
     /// [`crate::Janiform::compose`] cannot route under the issuer's path:
     /// it ends in `/`, or has a segment axum reads as route syntax.
@@ -202,6 +202,20 @@ pub enum ConfigError {
     IssuerPath {
         /// Why the path was refused.
         reason: String,
+    },
+    /// [`crate::Janiform::compose`] would reserve a path the app must
+    /// answer: the issuer's path is, segment by segment, the path of
+    /// [`ProviderConfig::redirect_url`] or of a resource on the issuer's
+    /// origin, or a prefix of it, so the sign-in callback or the resource
+    /// would be janiform's 404, never the app's.
+    #[error("the authorization server issuer's path {issuer_path:?} would reserve the {what}'s path {path:?}, which the app must answer; choose an issuer path that is neither that path nor a prefix of it")]
+    IssuerPathShadows {
+        /// The issuer's path.
+        issuer_path: String,
+        /// What the shadowed path belongs to: `redirect URL` or `resource`.
+        what: &'static str,
+        /// The shadowed path.
+        path: String,
     },
 }
 

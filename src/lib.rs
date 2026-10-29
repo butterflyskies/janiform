@@ -178,7 +178,12 @@ impl Janiform {
     /// [`Janiform::with_authorization_server`]; [`ConfigError::RootIssuer`]
     /// for an issuer with no path (D19b); [`ConfigError::IssuerPath`] for
     /// one whose path ends in `/` or has a segment axum reads as route
-    /// syntax.
+    /// syntax; [`ConfigError::IssuerPathShadows`] when the issuer's path,
+    /// matched on whole segments, is the path of
+    /// [`ProviderConfig::redirect_url`] or of a resource on the issuer's
+    /// origin, or a prefix of it, so the app could not answer there: with
+    /// sign-in nested at `/auth` (redirect URL `…/auth/callback`), an
+    /// issuer `…/auth` is refused, and `…/oauth` or `…/authx` is not.
     pub fn compose(&self, app: axum::Router) -> Result<axum::Router, ConfigError> {
         let server = self
             .authorization_server
@@ -208,6 +213,30 @@ impl Janiform {
             return Err(invalid(
                 "a segment begins with ':' or '*' or holds '{' or '}'",
             ));
+        }
+        // The app's own paths on the issuer's origin, which reserving the
+        // issuer's path would take from it: the sign-in callback, and each
+        // resource. `with_authorization_server` parsed them all.
+        let own = [("redirect URL", self.config.provider.redirect_url.as_str())]
+            .into_iter()
+            .chain(
+                server
+                    .config
+                    .resources()
+                    .iter()
+                    .map(|r| ("resource", r.as_str())),
+            );
+        for (what, url) in own {
+            let Ok(url) = openidconnect::url::Url::parse(url) else {
+                continue;
+            };
+            if url.origin() == issuer.origin() && reserves(path, url.path()) {
+                return Err(ConfigError::IssuerPathShadows {
+                    issuer_path: path.to_string(),
+                    what,
+                    path: url.path().to_string(),
+                });
+            }
         }
         let endpoint = Arc::new(token::Endpoint {
             server: server.clone(),
@@ -433,4 +462,12 @@ impl Janiform {
         .await?;
         Ok(oidc.router())
     }
+}
+
+/// Whether reserving `prefix`, a path not ending in `/`, reserves `path`
+/// too: `path` is `prefix`, or lies below it on a segment boundary, so
+/// `/auth` reserves `/auth` and `/auth/callback`, and not `/authx/callback`.
+fn reserves(prefix: &str, path: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
