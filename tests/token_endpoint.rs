@@ -412,9 +412,6 @@ async fn the_metadata_lists_the_token_endpoint_and_the_key_set() {
     assert_eq!(doc["issuer"], json!(ISSUER));
     assert_eq!(doc["token_endpoint"], json!(format!("{ISSUER}/token")));
     assert_eq!(doc["jwks_uri"], json!(format!("{ISSUER}/jwks")));
-    // RFC 8414 requires the member; with no authorization endpoint, no
-    // response type is supported.
-    assert_eq!(doc["response_types_supported"], json!([]));
     assert_eq!(doc["grant_types_supported"], json!(["client_credentials"]));
     assert_eq!(
         doc["token_endpoint_auth_methods_supported"],

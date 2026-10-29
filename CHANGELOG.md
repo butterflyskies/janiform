@@ -24,8 +24,7 @@ release has to change.
   error code only. These routes never read a cookie, and their handlers
   and preflights answer CORS for any origin without credentials; axum's
   405 for a wrong method carries no CORS or cache header. The metadata
-  now lists `token_endpoint`, `jwks_uri`, `response_types_supported`
-  (empty: there is no authorization endpoint), `grant_types_supported`,
+  now lists `token_endpoint`, `jwks_uri`, `grant_types_supported`,
   `token_endpoint_auth_methods_supported` and
   `token_endpoint_auth_signing_alg_values_supported`.
 - `GrantStore` with `use_assertion(client, jti, exp, now)`, a

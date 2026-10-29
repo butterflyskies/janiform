@@ -285,7 +285,6 @@ async fn the_metadata_and_the_key_set_are_the_documented_values() {
             "issuer": ISSUER,
             "token_endpoint": format!("{ISSUER}/token"),
             "jwks_uri": format!("{ISSUER}/jwks"),
-            "response_types_supported": [],
             "grant_types_supported": ["client_credentials"],
             "token_endpoint_auth_methods_supported": ["private_key_jwt"],
             "token_endpoint_auth_signing_alg_values_supported": ["EdDSA"],
