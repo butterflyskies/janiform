@@ -1,0 +1,300 @@
+//! The token endpoint as an audit point (D27; ADR-0006), and what it never
+//! lets out (design invariants 13 and 28).
+//!
+//! - Every request at the token endpoint writes one record at
+//!   `AuditPoint::Token` under `AuditMode::Required`, and emits one
+//!   `janiform::audit` event with `point = "token"`, each with the
+//!   refusal's tag. An issued token's record names the client, the grant
+//!   type, the granted scope and the resource; a refusal of client
+//!   authentication names no client, since none was authenticated.
+//! - Write order, client credentials: validate, write, then issue and
+//!   answer ("Audit" on the design page). While the write is held, no key
+//!   has been made, so nothing was signed before it.
+//! - **28** (the token half): under `Required` with a host `Reject`, no
+//!   answer carries a token, for any request; with `Proceed` the request
+//!   is answered as without audit.
+//! - **13**: no assertion, no access token and no client key appears in
+//!   any `tracing` event, any audit record, or an error body.
+//!
+//! Mutants this test was seen to fail under (ADR-0003). NOT YET RECORDED:
+//! the code does not exist yet; each line is filled in with the run that
+//! showed it.
+
+mod common;
+
+use std::sync::Arc;
+
+use http::StatusCode;
+use janiform::{AuditMode, AuditOutcome, AuditPoint, IssuerId, OnFail, SubjectId};
+use proptest::prelude::*;
+use proptest::test_runner::{Config as ProptestConfig, TestRunner};
+
+use common::audit::{Decide, Gate, Sink};
+use common::token::{assertion, form, host, known, post_token, stranger_key, ISSUER, MCP, T0};
+use common::trace::{install, install_all, Collect, CollectAll};
+
+fn required(sink: Arc<Sink>, decide: Arc<Decide>) -> AuditMode {
+    AuditMode::Required {
+        sink,
+        on_fail: decide,
+    }
+}
+
+/// An issued token's record, and a refusal's at each stage.
+#[tokio::test]
+async fn each_token_request_writes_one_record_with_its_details() {
+    let k = known();
+    let sink = Sink::acking();
+    let h = host(&k, required(sink.clone(), Decide::new(OnFail::Proceed))).await;
+    let ok = post_token(
+        &h.router,
+        &form(&assertion(&k[0], "a1", T0), MCP, Some("notes:write")),
+        &[],
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::OK);
+    let bad_client = post_token(&h.router, &form("not-a-jwt", MCP, None), &[]).await;
+    assert_eq!(bad_client.status, StatusCode::UNAUTHORIZED);
+    let dormant = post_token(
+        &h.router,
+        &form(&assertion(&k[2], "a2", T0), MCP, None),
+        &[],
+    )
+    .await;
+    assert_eq!(dormant.status, StatusCode::BAD_REQUEST);
+    let target = post_token(
+        &h.router,
+        &form(&assertion(&k[0], "a3", T0), "https://app.test/files", None),
+        &[],
+    )
+    .await;
+    assert_eq!(target.status, StatusCode::BAD_REQUEST);
+    let records = sink.records();
+    assert_eq!(records.len(), 4, "{records:?}");
+    assert!(records.iter().all(|r| r.point == AuditPoint::Token));
+
+    let r = &records[0];
+    assert_eq!((r.outcome, r.reason), (AuditOutcome::Ok, None));
+    assert_eq!(r.client_id.as_deref(), Some("indexer"));
+    assert_eq!(r.grant_type, Some("client_credentials"));
+    assert_eq!(r.scope.as_deref(), Some("notes:write"));
+    assert_eq!(r.audience.as_deref(), Some(MCP));
+    assert_eq!(r.subject, Some(SubjectId::new("indexer")));
+    assert_eq!(r.issuer, Some(IssuerId::new(ISSUER)));
+    assert_eq!(r.at, common::token::t0());
+
+    let r = &records[1];
+    assert_eq!(
+        (r.outcome, r.reason),
+        (AuditOutcome::Rejected, Some("invalid_client"))
+    );
+    assert_eq!(r.client_id, None, "no client was authenticated");
+    assert_eq!(r.subject, None);
+
+    let r = &records[2];
+    assert_eq!(
+        (r.outcome, r.reason),
+        (AuditOutcome::Rejected, Some("unauthorized_client"))
+    );
+    assert_eq!(r.client_id.as_deref(), Some("dormant"));
+
+    let r = &records[3];
+    assert_eq!(
+        (r.outcome, r.reason),
+        (AuditOutcome::Rejected, Some("invalid_target"))
+    );
+    assert_eq!(r.client_id.as_deref(), Some("indexer"));
+    assert_eq!(r.scope, None);
+}
+
+/// The `tracing` events agree with the records, with audit diagnostic only.
+#[tokio::test]
+async fn each_token_request_emits_one_audit_event() {
+    let collect = Collect::default();
+    let _guard = install(&collect);
+    let k = known();
+    let h = host(&k, AuditMode::DiagnosticOnly).await;
+    post_token(
+        &h.router,
+        &form(&assertion(&k[0], "t1", T0), MCP, None),
+        &[],
+    )
+    .await;
+    post_token(
+        &h.router,
+        &form(&assertion(&k[0], "t1", T0), MCP, None),
+        &[],
+    )
+    .await;
+    post_token(
+        &h.router,
+        &form(&assertion(&k[0], "t2", T0), MCP, Some("admin")),
+        &[],
+    )
+    .await;
+    post_token(&h.router, &[("grant_type".into(), "password".into())], &[]).await;
+    use common::trace::ev;
+    assert_eq!(
+        collect.summary(),
+        vec![
+            ev("token", "ok", None),
+            ev("token", "rejected", Some("invalid_client")),
+            ev("token", "rejected", Some("invalid_scope")),
+            ev("token", "rejected", Some("unsupported_grant_type")),
+        ]
+    );
+}
+
+/// The write comes before issuance: while the record is held, the key
+/// store has no key, so nothing has been signed; once the sink fails and
+/// the host rejects, the answer is the host's status with no token.
+#[tokio::test]
+async fn the_record_is_written_before_anything_is_signed() {
+    let k = known();
+    let gate = Arc::new(Gate::default());
+    let sink = Sink::gated_failing_at(AuditPoint::Token, gate.clone());
+    let h = host(
+        &k,
+        required(
+            sink.clone(),
+            Decide::new(OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE)),
+        ),
+    )
+    .await;
+    let router = h.router.clone();
+    let f = form(&assertion(&k[0], "held", T0), MCP, None);
+    let pending = tokio::spawn(async move { post_token(&router, &f, &[]).await });
+    // Bounded, so that a request that never reaches the write fails here
+    // instead of holding the test open.
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered())
+        .await
+        .expect("the token request reached its audit write");
+    use janiform::SigningKeyStore as _;
+    assert_eq!(
+        h.keys.load().await.unwrap().generation(),
+        0,
+        "nothing signed yet"
+    );
+    gate.release();
+    let got = pending.await.unwrap();
+    assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!got.text().contains("access_token"), "{}", got.text());
+    assert_eq!(
+        h.keys.load().await.unwrap().generation(),
+        0,
+        "nothing signed at all"
+    );
+}
+
+/// Invariant 28, the token half: with every write failing and the host
+/// rejecting, no request of a random mix gets a token, and each gets the
+/// host's status; with `Proceed`, the same mix is answered as it would be
+/// with no audit.
+#[test]
+fn a_rejected_token_request_never_returns_a_token() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases: 32,
+        ..ProptestConfig::default()
+    });
+    let case = prop::collection::vec(
+        (
+            0usize..5,
+            0usize..3,
+            prop::option::of(prop::sample::select(vec!["notes:read", "admin", "nope"])),
+        ),
+        1..6,
+    );
+    runner
+        .run(&case, |reqs| {
+            rt.block_on(async {
+                let k = known();
+                let reject = host(
+                    &k,
+                    required(
+                        Sink::failing(),
+                        Decide::new(OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE)),
+                    ),
+                )
+                .await;
+                let proceed =
+                    host(&k, required(Sink::failing(), Decide::new(OnFail::Proceed))).await;
+                let plain = host(&k, AuditMode::DiagnosticOnly).await;
+                for (i, (client, target, scope)) in reqs.into_iter().enumerate() {
+                    let resource =
+                        [MCP, "https://app.test/files", "https://app.test/elsewhere"][target];
+                    let a = match client {
+                        4 => common::token::sign(
+                            &common::token::header(&stranger_key()),
+                            &common::token::claims("stranger", &format!("r{i}"), T0),
+                            &stranger_key(),
+                        ),
+                        c => assertion(&k[c], &format!("r{i}"), T0),
+                    };
+                    let f = form(&a, resource, scope);
+                    let rejected = post_token(&reject.router, &f, &[]).await;
+                    prop_assert_eq!(rejected.status, StatusCode::SERVICE_UNAVAILABLE);
+                    prop_assert!(!rejected.text().contains("access_token"));
+                    let proceeded = post_token(&proceed.router, &f, &[]).await;
+                    let baseline = post_token(&plain.router, &f, &[]).await;
+                    prop_assert_eq!(proceeded.status, baseline.status);
+                    prop_assert_eq!(proceeded.error(), baseline.error());
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+}
+
+/// Invariant 13: an assertion, the access token and the client keys
+/// appear in no `tracing` event, in no audit record, and in no error body.
+#[tokio::test]
+async fn no_assertion_token_or_key_is_logged_or_recorded() {
+    let all = CollectAll::default();
+    let _guard = install_all(&all);
+    let k = known();
+    let sink = Sink::acking();
+    let h = host(&k, required(sink.clone(), Decide::new(OnFail::Proceed))).await;
+    let mut secrets: Vec<String> = Vec::new();
+    let mut bodies = Vec::new();
+    for (i, f) in [
+        form(&assertion(&k[0], "s1", T0), MCP, None),
+        form(&assertion(&k[0], "s1", T0), MCP, None),
+        form(&assertion(&k[1], "s2", T0), MCP, Some("nope")),
+        form(&assertion(&k[2], "s3", T0), MCP, None),
+        form(&assertion(&k[3], "s4", T0 + 100_000), MCP, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let a = f[2].1.clone();
+        secrets.push(a.clone());
+        secrets.push(a.rsplit('.').next().unwrap().to_string());
+        let got = post_token(&h.router, &f, &[]).await;
+        if let Some(t) = got.json()["access_token"].as_str() {
+            secrets.push(t.to_string());
+            secrets.push(t.rsplit('.').next().unwrap().to_string());
+        } else {
+            bodies.push((i, got.text()));
+        }
+    }
+    for c in &k {
+        secrets.push(c.key.x());
+    }
+    let events = format!("{:?}", all.0.lock().unwrap());
+    let records = format!("{:?}", sink.records());
+    for s in &secrets {
+        assert!(!events.contains(s.as_str()), "an event holds a secret");
+        assert!(!records.contains(s.as_str()), "a record holds a secret");
+        for (i, b) in &bodies {
+            assert!(!b.contains(s.as_str()), "error body {i} holds a secret");
+        }
+    }
+    assert!(
+        !bodies.is_empty() && secrets.len() > 10,
+        "control: the mix had refusals and tokens"
+    );
+}

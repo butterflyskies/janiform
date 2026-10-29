@@ -7,6 +7,7 @@ pub mod dex;
 pub mod fake_idp;
 pub mod keys;
 pub mod policy;
+pub mod token;
 pub mod trace;
 
 use std::collections::HashMap;

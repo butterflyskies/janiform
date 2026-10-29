@@ -169,6 +169,40 @@ pub enum ConfigError {
         /// Why it was refused.
         reason: String,
     },
+    /// A client is allowed a scope the declaration does not name
+    /// (ADR-0015).
+    #[error("client {client:?} is allowed the undeclared scope {scope:?}")]
+    ClientScope {
+        /// The client.
+        client: String,
+        /// The scope.
+        scope: String,
+    },
+    /// A client is allowed a resource the authorization server does not
+    /// issue for (D7).
+    #[error("client {client:?} is allowed the unconfigured resource {resource:?}")]
+    ClientResource {
+        /// The client.
+        client: String,
+        /// The resource.
+        resource: String,
+    },
+    /// [`crate::Janiform::compose`] was called on a handle with no
+    /// authorization server.
+    #[error("no authorization server is configured")]
+    NoAuthorizationServer,
+    /// [`crate::Janiform::compose`] was given an issuer with no path, such
+    /// as `https://example.com`: janiform reserves the issuer's whole path,
+    /// and the root would reserve every path of the app (D19b).
+    #[error("the authorization server issuer has no path; compose needs one, such as https://example.com/auth")]
+    RootIssuer,
+    /// [`crate::Janiform::compose`] cannot route under the issuer's path:
+    /// it ends in `/`, or has a segment axum reads as route syntax.
+    #[error("the authorization server issuer's path cannot be routed: {reason}")]
+    IssuerPath {
+        /// Why the path was refused.
+        reason: String,
+    },
 }
 
 /// The default [`AuthorizationServerConfig::access_token_ttl`]: 5 minutes

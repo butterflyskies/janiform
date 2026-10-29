@@ -49,6 +49,9 @@ pub enum AuditPoint {
     Logout,
     /// A policy check ([`crate::Janiform::check`]).
     Check,
+    /// A request to the authorization server's token endpoint, for any
+    /// grant and any outcome (D27).
+    Token,
 }
 
 /// How the request at an audit point ended.
@@ -90,11 +93,25 @@ pub struct AuditRecord {
     pub action: Option<Action>,
     /// For a check, the resource it was asked for (type and id).
     pub resource: Option<Resource>,
+    /// At the token endpoint, the client the request authenticated as.
+    /// Absent when client authentication failed: an unauthenticated
+    /// request's claimed id is not recorded as a client (D27).
+    pub client_id: Option<String>,
+    /// At the token endpoint, the grant type, such as
+    /// `client_credentials`, once it is one janiform supports (D27).
+    pub grant_type: Option<&'static str>,
+    /// At the token endpoint, for an issued token, the granted scope names,
+    /// space-separated as in the token (D27).
+    pub scope: Option<String>,
+    /// At the token endpoint, for an issued token, the one resource it was
+    /// issued for, its `aud` (RFC 8707; D27, which names this field
+    /// `resource`, a name [`AuditRecord::resource`] already holds).
+    pub audience: Option<String>,
 }
 
 impl AuditRecord {
     /// A record for `outcome` at `point`, produced at `at`, with no reason,
-    /// no caller and no check details.
+    /// no caller, no check details and no token request details.
     pub fn new(point: AuditPoint, outcome: AuditOutcome, at: SystemTime) -> Self {
         Self {
             point,
@@ -106,6 +123,10 @@ impl AuditRecord {
             decision: None,
             action: None,
             resource: None,
+            client_id: None,
+            grant_type: None,
+            scope: None,
+            audience: None,
         }
     }
 }

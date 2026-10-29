@@ -18,9 +18,11 @@ use std::sync::Arc;
 mod audit;
 mod bearer;
 mod check;
+mod clients;
 mod clock;
 mod config;
 mod cookie;
+mod grants;
 mod issuer;
 mod jwks;
 mod keys;
@@ -37,12 +39,14 @@ pub use audit::{
     AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
 };
 pub use check::{Action, CheckError, Checked, Decision, EntityRef, FactValue, Facts, Resource};
+pub use clients::{Client, ClientError, Clients};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
     AuthorizationServerConfig, Config, ConfigError, ProviderConfig, DEFAULT_ACCESS_TOKEN_TTL,
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_JWKS_REFETCH_INTERVAL, DEFAULT_KEY_PUBLISH_LEAD,
     DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD, DEFAULT_REQUEST_TIMEOUT,
 };
+pub use grants::{AssertionUse, GrantStore, GrantStoreError, MemoryGrantStore};
 pub use issuer::SigningKeyError;
 pub use keys::{
     CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningKey,
@@ -109,13 +113,15 @@ impl Janiform {
 
     /// Makes this handle janiform's own authorization server too (#25): it
     /// issues access tokens for `server`'s resources, signed with keys from
-    /// `keys`, for the scopes `scopes` declares (ADR-0013 to ADR-0015). In
-    /// this release it issues nothing a host can reach: the endpoints come
-    /// in later releases. The signing key ring is created in `keys` at the
-    /// first issuance and rotated lazily at each later one (ADR-0014).
+    /// `keys`, for the scopes `scopes` declares (ADR-0013 to ADR-0015), to
+    /// the pre-registered `clients` (ADR-0016), keeping what must outlive a
+    /// request in `grants` (ADR-0012). Its routes are served by
+    /// [`Janiform::compose`]. The signing key ring is created in `keys` at
+    /// the first issuance and rotated lazily at each later one (ADR-0014).
     ///
     /// Every handle of a host that shares `keys` signs with the same
-    /// Current key and publishes the same key set.
+    /// Current key and publishes the same key set, and every handle that
+    /// shares `grants` refuses a client assertion another has accepted.
     ///
     /// # Errors
     ///
@@ -137,16 +143,44 @@ impl Janiform {
     /// be compared; [`ConfigError::IssuerIsUpstream`] when the issuer is
     /// [`ProviderConfig::issuer_url`]; [`ConfigError::NoResource`] and
     /// [`ConfigError::InvalidResource`] when the resources are none, or one
-    /// is not a URI [`ProtectedResource::new`] describes.
+    /// is not a URI [`ProtectedResource::new`] describes;
+    /// [`ConfigError::ClientScope`] when a client is allowed a scope
+    /// `scopes` does not declare, and [`ConfigError::ClientResource`] when
+    /// it is allowed a resource `server` does not name.
     pub fn with_authorization_server(
         mut self,
         server: AuthorizationServerConfig,
         scopes: Scopes,
+        clients: Clients,
+        grants: Arc<dyn GrantStore>,
         keys: Arc<dyn SigningKeyStore>,
     ) -> Result<Self, ConfigError> {
-        let server = issuer::AuthorizationServer::new(server, scopes, keys, &self.config.provider)?;
+        let server = issuer::AuthorizationServer::new(server, scopes, keys, &self.config.provider)?
+            .with_clients(clients, grants)?;
         self.authorization_server = Some(Arc::new(server));
         Ok(self)
+    }
+
+    /// Mounts janiform's authorization server in front of the host's `app`
+    /// (D19a): the routes under the issuer's path, `POST {issuer}/token`
+    /// and `GET {issuer}/jwks`, and the authorization server metadata at
+    /// its RFC 8414 location for the issuer, are matched first, and `app`
+    /// answers everything else. Janiform owns the issuer's whole path: a
+    /// request for any path under it, with any method, is janiform's to
+    /// answer, never the app's, so an app route there is shadowed and not
+    /// served. A host that wraps the result in a router of its own can
+    /// still undo that, and should not.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::NoAuthorizationServer`] without
+    /// [`Janiform::with_authorization_server`]; [`ConfigError::RootIssuer`]
+    /// for an issuer with no path (D19b); [`ConfigError::IssuerPath`] for
+    /// one whose path ends in `/` or has a segment axum reads as route
+    /// syntax.
+    pub fn compose(&self, app: axum::Router) -> Result<axum::Router, ConfigError> {
+        // Red stub (increment 2, tests first): the app alone.
+        Ok(app)
     }
 
     /// Rotates the authorization server's signing key at once, for every

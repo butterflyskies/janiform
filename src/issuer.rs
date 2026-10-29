@@ -9,8 +9,10 @@ use std::time::{Duration, SystemTime};
 use base64::Engine as _;
 use openidconnect::url::Url;
 
+use crate::clients::Clients;
 use crate::clock::Clock;
 use crate::config::{AuthorizationServerConfig, ConfigError, ProviderConfig};
+use crate::grants::{GrantStore, MemoryGrantStore};
 use crate::keys::{
     drop_compromised, fresh_seed, plan, rotate_away, CompareAndSet, KeyRing, KeyState,
     KeyStoreError, Rotation, SigningKeyStore,
@@ -62,6 +64,10 @@ pub(crate) struct AuthorizationServer {
     /// The most `exp − now` may be for its tokens at its validators: the
     /// access token lifetime plus 60 s (D28).
     pub(crate) max_remaining: Duration,
+    /// The pre-registered clients (ADR-0016).
+    pub(crate) clients: Clients,
+    /// The host's grant store (ADR-0012).
+    pub(crate) grants: Arc<dyn GrantStore>,
 }
 
 impl AuthorizationServer {
@@ -120,7 +126,20 @@ impl AuthorizationServer {
             upstream: provider.issuer_url.clone(),
             own_keys,
             max_remaining,
+            clients: Clients::default(),
+            grants: Arc::new(MemoryGrantStore::default()),
         })
+    }
+
+    /// The server with `clients` registered and `grants` as its grant store.
+    pub(crate) fn with_clients(
+        mut self,
+        clients: Clients,
+        grants: Arc<dyn GrantStore>,
+    ) -> Result<Self, ConfigError> {
+        self.clients = clients;
+        self.grants = grants;
+        Ok(self)
     }
 
     /// The authorization server metadata (RFC 8414, section 2) as a value:
