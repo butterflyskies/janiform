@@ -3,8 +3,8 @@
 **Status: design, not built, and not yet supported for production:** a
 multi-instance deployment is claimed only once the Postgres store's
 contract tests pass in CI, increment 6 (D30). This runbook describes deploying janiform's
-authorization server ([the #25 design](../authorization-server.md)) as it
-stands in #30 at `44e328a`. Every type and setting name is provisional. Where this page
+authorization server ([the #25 design](../authorization-server.md)) as
+merged to `main` with #30 (`9f435eb`). Every type and setting name is provisional. Where this page
 and the design page or an ADR disagree, they are right and this page is
 stale. It is the first of four runbooks ([index](README.md)).
 
@@ -27,7 +27,10 @@ is the integrator's choice; the "Who" column below gives a recommendation.
 N instances of one host application, each embedding janiform with its own
 issuer, behind one load balancer, sharing one `GrantStore` and one
 `SigningKeyStore` (ADR-0012). Clients reach every instance at the same
-issuer URL.
+issuer URL. That URL has a path (`https://example.com/auth`): `compose`
+refuses a root issuer with a named `ConfigError` (D19b). A deployment
+that wants janiform on its own origin runs it alone there, with no app
+composed.
 
 ## Before the first deploy
 
@@ -75,7 +78,7 @@ exposing.
 |---|---|---|---|
 | Access token lifetime | 5 min | code | longer: an unseen revocation, and every remote validator, waits longer for `exp`, and the revocation list's size bound grows (below); shorter: more refreshes, so more `/token` traffic, each with one key store read |
 | Authorization code | 60 s | code | longer: a stolen code stays redeemable longer; shorter: slow clients fail the redemption |
-| Pending authorization | 10 min (`LOGIN_TTL`) | fixed | a constant today |
+| Pending authorization | 10 min (`LOGIN_TTL`) | fixed | a constant today. It is D18b's request lifetime: `max_age` is measured from the request's creation, so a grant's authentication is up to `max_age` + `LOGIN_TTL` old when it is made, and refreshes do not renew it |
 | Pending logins per instance | 10,000 (`MAX_PENDING_LOGINS`) | fixed | bounds memory per instance; N instances admit N times as many, and a flood that fills one gives real sign-ins 503 until `LOGIN_TTL` passes (janiform#31, item 4) |
 | Refresh token | 7 days | operator | longer: idle sessions survive; shorter: idle people sign in again sooner |
 | Grant, absolute | 30 days | operator | longer: a leaked refresh token is useful for longer; shorter: everyone signs in again more often |
@@ -218,4 +221,5 @@ Each of these is a number or a choice the design does not give yet:
    client authentication, or per issued token. It decides what bounds the
    `use_assertion` entries (D21, D12a).
 7. Whether `LOGIN_TTL` and `MAX_PENDING_LOGINS`, constants today, become
-   settings once a deployment has several instances.
+   settings once a deployment has several instances. Under D18b a shorter
+   `LOGIN_TTL` is also how a host tightens the freshness bound.
