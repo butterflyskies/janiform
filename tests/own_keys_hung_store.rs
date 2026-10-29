@@ -134,12 +134,14 @@ fn token() -> String {
 
 /// A token whose unverified claims pass, so its unknown `kid` reloads the
 /// copy: the authorization server's issuer, the resource as audience, an
-/// `exp` inside the lifetime and a subject.
+/// `exp` inside the lifetime, a subject, an `iat`, a `jti` and a
+/// `client_id`.
 fn unknown_kid_token() -> String {
     let now = 2_000_000_000 + 160;
     token_with(&format!(
-        r#"{{"iss":"https://app.test/oauth","aud":["{RESOURCE}"],"exp":{},"sub":"u"}}"#,
-        now + 60
+        r#"{{"iss":"https://app.test/oauth","aud":["{RESOURCE}"],"exp":{},"sub":"u","iat":{},"jti":"jti-1","client_id":"mcp-client"}}"#,
+        now + 60,
+        2_000_000_000
     ))
 }
 
@@ -204,6 +206,34 @@ async fn within_the_deadline_an_unknown_kid_is_refused_while_another_requests_re
         "the unknown-kid request waited behind the hung reload instead of being refused"
     );
     first.abort();
+}
+
+/// Control for the test above: `unknown_kid_token` does reach the
+/// unknown-`kid` load, so its 401 there is the refusal of a request that
+/// would reload, not of a token whose claims fail first. At 10 s no
+/// periodic reload is due, so a load that starts is the unknown-`kid`
+/// one. The same token without `iat`, `jti` and `client_id` is refused
+/// before any load starts.
+#[tokio::test]
+async fn control_the_unknown_kid_token_reaches_a_key_load() {
+    let (r, store) = router_aged(true, Duration::from_secs(10)).await;
+    let lacking = token_with(&format!(
+        r#"{{"iss":"https://app.test/oauth","aud":["{RESOURCE}"],"exp":{},"sub":"u"}}"#,
+        2_000_000_000 + 220
+    ));
+    let got = tokio::time::timeout(Duration::from_secs(2), send_token(r.clone(), lacking)).await;
+    assert_eq!(got.ok(), Some(StatusCode::UNAUTHORIZED));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), store.hanging.notified())
+            .await
+            .is_err(),
+        "a token without iat, jti and client_id started a key load"
+    );
+    let request = tokio::spawn(send_token(r, unknown_kid_token()));
+    tokio::time::timeout(Duration::from_secs(2), store.hanging.notified())
+        .await
+        .expect("the unknown-kid token never started a key load");
+    request.abort();
 }
 
 #[tokio::test]
