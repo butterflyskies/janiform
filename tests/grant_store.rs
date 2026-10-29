@@ -9,9 +9,11 @@
 //! ships (ADR-0003, "Storage contracts run against every backend"); a host
 //! runs `contract` against its own.
 //!
-//! Mutants this test was seen to fail under (ADR-0003). NOT YET RECORDED:
-//! the code does not exist yet; each line is filled in with the run that
-//! showed it.
+//! Mutants this test was seen to fail under (ADR-0003), each applied as a
+//! one-line edit, the tests run, and reverted; all KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
+//! (on `7928bdf`):
+//! - 23, store: `MemoryGrantStore` keyed by `(String::new(), jti)` in `src/grants.rs`, so one client's `jti` replays another's: KILLED;
+//! - 23, replay at the endpoint: `Ok(AssertionUse::Replayed) => Err(bad(..))` became `Ok((id, client))` in `src/token.rs`: KILLED (with `tests/token_model.rs`).
 
 mod common;
 

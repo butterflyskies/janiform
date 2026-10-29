@@ -16,9 +16,10 @@
 //! - **13**: no assertion, no access token and no client key appears in
 //!   any `tracing` event, any audit record, or an error body.
 //!
-//! Mutants this test was seen to fail under (ADR-0003). NOT YET RECORDED:
-//! the code does not exist yet; each line is filled in with the run that
-//! showed it.
+//! Mutants this test was seen to fail under (ADR-0003), each applied as a
+//! one-line edit, the tests run, and reverted; all KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
+//! (on `7928bdf`):
+//! - 28, `Reject` ignored: `if let OnFail::Reject(status) = e.write(..).await` became `let _ = e.write(..).await; if let OnFail::Reject(status) = OnFail::Proceed` in `src/token.rs`: KILLED.
 
 mod common;
 

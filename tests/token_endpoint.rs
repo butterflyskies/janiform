@@ -8,6 +8,12 @@
 //! configuration, transport or routing, not a tier-1 invariant. The
 //! client-authentication, audience and scope invariants are in
 //! `tests/token_model.rs`.
+//!
+//! Invariant 27 is held here by a property test, with its mutant (ADR-0003),
+//! applied as a one-line edit, the tests run, and reverted: in `params` in
+//! `src/token.rs`, `if !form {` became
+//! `if !form || headers.contains_key(header::COOKIE) {`, so `/token` reads
+//! the cookie: KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192 (on `7928bdf`).
 
 mod common;
 

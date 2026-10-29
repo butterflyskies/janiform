@@ -42,9 +42,20 @@
 //! tokens are checked by the increment 1 oracle (`ring`, no JWT crate),
 //! and opened at the MCP resource through the real layer.
 //!
-//! Mutants this test was seen to fail under (ADR-0003). NOT YET RECORDED:
-//! the code does not exist yet; each line is filled in with the run that
-//! showed it.
+//! Mutants this test was seen to fail under (ADR-0003), each applied as a
+//! one-line edit, the tests run, and reverted; all KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
+//! (on `7928bdf`):
+//! - 23, `aud`: the list check `matches!(&list[..], [serde_json::Value::String(a)] if a == issuer)` became `list.iter().any(|v| v == issuer)` in `src/token.rs`: KILLED (the issuer beside a second audience);
+//! - 23, replay: `Ok(AssertionUse::Replayed) => Err(bad(..))` became `Ok((id, client))`: KILLED;
+//! - 23, `iss`: the `iss` = `sub` check became `if false`: KILLED;
+//! - 23, lifetime: `left > MAX_ASSERTION_LIFETIME` became `>=`: KILLED (an `exp` exactly the maximum ahead);
+//! - 23, one method: the `client_secret` check became `if false`: KILLED;
+//! - 23, store: `MemoryGrantStore` keyed by `(String::new(), jti)` in `src/grants.rs`: KILLED (also in `tests/grant_store.rs`);
+//! - 4, several resources: `let [resource] = &p.resources[..]` became `p.resources.first()`: KILLED;
+//! - 4, client resources: `|| !client.resources.contains(resource)` removed: KILLED;
+//! - 6, default: `.filter(|s| client.scopes.contains(s))` became `.filter(|_| true)`: KILLED;
+//! - 6, requested: the client-allowed scope check became `if false`: KILLED;
+//! - 26, `Cache-Control: no-store` became `private`: KILLED.
 
 mod common;
 
