@@ -5,7 +5,7 @@
 //! deadline, a token whose `kid` the copy lacks is refused rather than
 //! waiting for the reload in progress to finish.
 //!
-//! Brought in from Gwydion's repros. His single-request case, in which the
+//! Brought in from reproductions. Their single-request case, in which the
 //! one request past the deadline runs the hung load itself, is not here:
 //! bounding that wait needs a timer, which janiform's dependencies do not
 //! carry (AGENTS.md 5.5), and is an open question. What is pinned is the
