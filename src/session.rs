@@ -38,7 +38,6 @@ impl SessionRecord {
 
 /// A session store backend failed.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum StoreError {
     /// The backend reported an error.
     #[error("session store backend error: {0}")]

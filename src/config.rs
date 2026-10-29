@@ -5,7 +5,6 @@ use std::time::Duration;
 /// The OpenID Connect provider janiform signs users in with, and how this
 /// app is registered with it.
 #[derive(Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct ProviderConfig {
     /// The issuer identifier. Discovery reads
     /// `{issuer_url}/.well-known/openid-configuration`, and ID tokens must
@@ -107,7 +106,6 @@ pub struct Config {
 
 /// The configuration was rejected by [`crate::Janiform::new`].
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum ConfigError {
     /// `session_ttl` is zero, so every session would be born expired.
     #[error("session_ttl must be greater than zero")]

@@ -161,7 +161,6 @@ fn reachable(schema: &Schema) -> Result<(), PolicyError> {
 /// [`Policies::parse`] refused the policies or the schema. Each variant
 /// carries Cedar's description of the problem.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum PolicyError {
     /// The schema does not parse, or does not form a valid schema.
     #[error("invalid schema: {0}")]
@@ -179,7 +178,6 @@ pub enum PolicyError {
 
 /// A policy store backend failed.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum PolicyStoreError {
     /// The backend reported an error.
     #[error("policy store backend error: {0}")]
@@ -345,7 +343,6 @@ impl Probe {
 /// [`MemoryPolicyStore::replace`] refused a candidate; the policies in
 /// force are unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum ReplaceError {
     /// The probe's request does not fit the candidate's schema, or a policy
     /// raised an error evaluating it. The message may contain the probe's

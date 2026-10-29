@@ -119,8 +119,18 @@ axum's own overlap check would not give this: it refuses only a
 same-method overlap, and an app `GET /token` beside janiform's
 `POST /token`, or any app route beside an `any` route, builds quietly.
 `compose` starts nothing and sends nothing; it is the tested recipe in one call, and a host that re-wraps its result can still undo it, so the docs state the prefix's ownership too (Janus). Probing the composed router at startup was rejected, since a probe that
-finds a collision has already run the app's handler (Janus). Increment 1
-tests these cases.
+finds a collision has already run the app's handler (Janus). Increment 2
+tests these cases, as the first routes arrive; increment 3 adds its own
+(D31).
+
+**A root issuer** (**Decided (D19b)**, Lina: "Yeah we should require a path, I'm good with making the verbiage and impl require a path"). `compose(app)` refuses an
+issuer with no path (`https://example.com`) with a named `ConfigError`,
+raised before axum's own panic ("Nesting at the root is no longer
+supported. Use merge instead."), which would point the host at `merge`,
+where nothing is reserved (Lain, on axum 0.8.9). A deployment that wants
+janiform on its own origin (`https://auth.example.com`) mounts janiform
+alone there, with no app to compose; the `__Host-` cookie rule ties
+`redirect_url` to that origin.
 
 ## Host-facing surface
 
@@ -314,6 +324,24 @@ evidence of a fresh sign-in (the IdP may answer from its own session,
 Janus), so it is not offered on its own. The check runs **before** the
 remembered-consent shortcut (D13), and if reauthentication returns a
 different person, the pending consent is discarded, never carried over.
+**When freshness is measured** (**Decided (D18b)**, Lina's 🤘 on the
+text below; from Lain's read of Dex, Authelia and Hydra, ChatGPT's
+contract, and Janus's anchor):
+
+> `max_age` is evaluated against the server-recorded creation time of the
+> authorization request. Consent must complete within the configured
+> request lifetime. Freshness is not re-evaluated on refresh. So at
+> initial grant authorization, the authentication is at most `max_age` +
+> the request lifetime old; a host that needs a tighter bound shortens the
+> request lifetime.
+
+In janiform the request lifetime is the pending authorization's
+`LOGIN_TTL` (the lifetimes table, below). Refreshes do not renew the
+authentication: it keeps ageing for the grant's whole life, so a
+grant's later tokens rest on an authentication up to `max_age` +
+`LOGIN_TTL` + the grant's absolute lifetime old (Gwydion, Ari). OIDC Core §3.1.2.1 does not say
+what the elapsed time is measured to; this is the reading Authelia and
+Hydra implement.
 ADR-0005's session record gains the upstream `auth_time`, since neither
 the callback's time nor the cookie's age stands for it. Built in
 increment 3. Otherwise
@@ -1130,7 +1158,7 @@ that bear on it. A row with no test yet is marked open.
 | §3.1 algorithm verification | the header `alg` must be in `ASYMMETRIC_ALGS`, and the key must fit it; `none` and every HMAC algorithm are refused whatever the key set holds (ADR-0010 check 1) | AGENTS.md invariant 11; `an_hmac_token_is_refused_even_with_a_published_symmetric_key`, `a_symmetric_token_is_refused_even_when_advertised`; invariant 3 (`alg`) |
 | §3.2 appropriate algorithms | issuing: Ed25519 only (**Decided (D4)**, ADR-0014); validating: asymmetric only | invariant 1; `cargo deny check` in increment 1 |
 | §3.3 validate all cryptographic operations | every signature is verified before a claim is read (the reject-only precheck's result is never used as claims); `cty` is refused, so there is no nested JWT whose inner signature could go unchecked; `crit` is refused (ADR-0010 check 2) | invariant 3 (one signature byte, unpublished key); `tests/bearer_model.rs` (`crit`, `cty`) |
-| §3.4 validate cryptographic inputs | EdDSA is verified with ed25519-dalek's `verify_strict`, which refuses small-order public keys and a small-order `R`. Today openidconnect 4.0.1 calls plain `verify` (`core/crypto.rs:149`, from Lain's read of its source), which accepts them; increment 1 switches | increment 1: a small-order public key, and a small-order `R`, each refused under `verify_strict` and accepted under plain `verify` (open until then) |
+| §3.4 validate cryptographic inputs | EdDSA is verified with ed25519-dalek's `verify_strict`, which refuses small-order public keys and a small-order `R`. Today openidconnect 4.0.1 calls plain `verify` (`core/crypto.rs:149`, from Lain's read of its source), which accepts them; increment 1 switches janiform's own tokens, and upstream tokens stay on openidconnect's Core types, which have no built-in strictness switch (D32) | increment 1, own tokens: a small-order public key, and a small-order `R`, each refused under `verify_strict` and accepted under plain `verify` (open until then) |
 | §3.5 key entropy | Ed25519 seeds come from the OS random number generator (ADR-0014) | open |
 | §3.7 UTF-8 | nothing to choose: header and claims are read and written by `serde_json`, which accepts only UTF-8 | none needed |
 | §3.8 validate issuer and subject | `iss` is compared with the configured issuer, never read from the token into the principal; `sub` must be non-empty; `jf_idp` picks among configured upstreams only, and is ignored in external mode (**Decided (D1)**, ADR-0017) | invariants 3 and 24; ADR-0010's issuer and subject cases in `tests/bearer_model.rs`; the D1 proptests of increment 1 |
@@ -1248,6 +1276,12 @@ the model test's module doc. Each increment adds `CHANGELOG.md` entries
 and amends the ADRs it changes. Every test named below is a permanent
 part of the suite, never an ad-hoc check.
 
+**Each increment proves only what it builds** (**Decided (D31)**,
+Lina). A test lives in the increment whose code it exercises;
+cross-increment contracts are added as their pieces land. Increment 1
+proves signing, validation, key rotation and the deadline, scope
+closure, and issuer configuration.
+
 **1. Issuer core, no endpoints.** `Scopes`, `SigningKeyStore` and
 `MemorySigningKeyStore`, `AuthorizationServerConfig`,
 `with_authorization_server` (with the stores and clients it will need,
@@ -1288,14 +1322,6 @@ the validator half extends it. Tests prove:
   identities stay distinct, or the configuration is refused;
 - a mutant that honours `jf_idp` in external authorization server mode,
   which the tests must catch;
-- the access token conformance table of [Access tokens](#access-tokens),
-  run against both modes;
-- **revocation ordering** (D12), per store backend: a sign-in and a
-  `revoke_subject` racing, a refresh in flight across `revoke_subject`,
-  two grants made in the same millisecond, and a clock set back across
-  a revocation; each ordered by the subject generation, never by a
-  timestamp. Also a stale list (keeps refusing what it holds, falls back
-  to `exp` or fails closed, as configured) and an overflowing one;
 - **rotation under concurrency** (D5): a signer paused after `load()`
   across one and then two rotations; within the 30 s budget the token
   verifies through its `exp`, past it the signer retries on the new ring
@@ -1305,9 +1331,20 @@ the validator half extends it. Tests prove:
 - `DefaultScopes::None` gives a scope-less token that passes only routes
   requiring no scope, and `DefaultScopes::Some(vec![])` is refused at
   construction (D9);
-- EdDSA verification with `verify_strict`: a small-order public key and
-  a small-order `R`, each refused, and each accepted by plain `verify`, so
-  the test shows the switch matters (RFC 8725 section 3.4).
+- EdDSA verification of janiform's own tokens with `verify_strict`: a
+  small-order public key and a small-order `R`, each refused, and each
+  accepted by plain `verify`, so the test shows the switch matters (RFC
+  8725 section 3.4). Upstream tokens stay on openidconnect's plain
+  `verify`: its Core types have no built-in strictness switch. Its
+  public custom-key hook could carry one; nothing is built on it now,
+  and an issue upstream asks for the switch (Ari)
+  (**Decided (D32)**, Lina; Dex signs only RS256 or ES256, Lain).
+
+Moved out by D31: the access token conformance table to the first
+increment after #32 merges, since it needs #32's claim set; the
+`compose` cases (D19a) to increment 2, where the first routes arrive,
+with increment 3 adding its own; revocation ordering (D12) to
+increment 5.
 
 Increment 1's PR gets all four review lenses.
 
@@ -1326,7 +1363,7 @@ key or token appears in any event. `use_assertion` is among the
 `GrantStore` contract tests, with concurrent uses of one `jti` of which
 exactly one is `Fresh`, through two handles sharing one store. The
 accepted assertion algorithms and the assertion's maximum lifetime are
-settled here.
+settled here. Also the `compose` cases of D19a (moved here by D31).
 
 **3. Authorization code.** `/authorize`, the pending table, the upstream
 continuation (D17) and the shared `Oidc`, the consent page and renderer
@@ -1380,6 +1417,13 @@ succeeds and the grant is then revoked. The model includes the boundary
 case of a used token presented after its own expiry: it revokes the
 family (`refresh_reused`), and is not answered as merely expired. The
 admission caps (invariant 30) are among the `GrantStore` contract tests.
+Also **revocation ordering** (D12, moved here by D31), per store
+backend: a sign-in and a `revoke_subject` racing, a refresh in flight
+across `revoke_subject`, two grants made in the same millisecond, and a
+clock set back across a revocation; each ordered by the subject
+generation, never by a timestamp. Also a stale list (keeps refusing
+what it holds, falls back to `exp` or fails closed, as configured) and
+an overflowing one.
 
 **6. A Postgres store** (**Decided (D30)**). A `GrantStore` and
 `SigningKeyStore` adapter for Postgres: compare-and-set as conditional
@@ -1430,8 +1474,10 @@ reasoning.
 | D17 | Upstream login continuation | **Decided:** an id in the pending login; callback redirects to the consent route; ADR-0005 amended by increment 3 | Request flows |
 | D18 | Reuse a live session at `/authorize` | **Decided:** yes, the session's person goes straight to consent | Request flows |
 | D18a | Freshness for sensitive grants | **Decided:** an optional host maximum authentication age, by OIDC `max_age` with the signed `auth_time` verified (missing or old refused); no `prompt=login` alone; checked before remembered consent; the session records `auth_time`; increment 3 | Request flows |
+| D18b | When freshness is measured | **Decided:** against the authorization request's creation time; consent within the request lifetime (`LOGIN_TTL`); not re-evaluated on refresh; bound at initial grant: `max_age` + request lifetime | Request flows |
 | D19 | Mounting and URLs | **Decided:** endpoints fixed under the issuer (an issuer with a path advised); metadata at the root; issuer origin equals the redirect URL's; janiform owns its whole issuer prefix, so a colliding app route is shadowed, never served (how: D19a) | Components |
 | D19a | How janiform keeps its paths | **Decided:** `compose(app)`: janiform's routes first, the app as fallback; the whole issuer prefix is reserved; no startup probe | Components |
+| D19b | A root issuer | **Decided:** `compose(app)` refuses an issuer with no path with a named `ConfigError`, before axum's panic; janiform alone on its own origin is supported | Components |
 | D20 | CORS for browser-based clients | **Decided:** token, revocation, key set and metadata answer CORS for any origin without credentials; never the consent routes; `WWW-Authenticate` exposed on janiform's challenges; `/mcp` CORS is the host's. ADR-0011's metadata gets the same CORS in a follow-up after #29 | Request flows, Cross-origin requests |
 | D21 | Client authentication | **Decided:** `private_key_jwt` (RFC 7523) only, in increment 2: public keys registered inline with the client, `aud` the issuer alone, `jti` single-use until `exp` through `GrantStore::use_assertion`; no fallback between methods; clients built by constructors, the method enum private, no `#[non_exhaustive]`. Shared secrets not planned unless a named client needs them. mTLS and certificate-bound tokens (RFC 8705) in increment 7 | ADR-0016; Request flows |
 | D22 | How a host validates janiform's tokens | **Decided:** `resource_server` switches to the in-process issuer when one is configured; metadata names it; upstream IdP tokens are refused from then on (clients reauthorize); a second issuer per resource not planned | Host-facing surface |
@@ -1443,6 +1489,8 @@ reasoning.
 | D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring: hard deadline 5 min; an external key set refreshed at 5 min with a 15-min hard deadline; all host-configurable, alike for both key sources; never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
 | D29 | A resource URI whose path ends in `/` | **Decided:** kept exactly, not refused; its metadata is at `/.well-known/oauth-protected-resource` followed by the path, slash included (RFC 9728 section 3.1 removes only a slash straight after the host). Lifts the refusal of `058e453`; tracked on #24 | ADR-0011 |
 | D30 | A real store proven before release | **Decided:** Postgres, as increment 6; its contract tests in CI are a release criterion, not a gate on increments 1 to 5 | Increments |
+| D31 | What each increment proves | **Decided:** only what it builds; a test lives in the increment whose code it exercises; cross-increment contracts as their pieces land | Increments |
+| D32 | `verify_strict` scope | **Decided:** janiform's own tokens in increment 1; upstream stays on openidconnect's plain `verify` until its Core types have a built-in strictness switch (issue upstream) or a custom key type is built | Increments |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires

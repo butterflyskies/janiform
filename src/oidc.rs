@@ -69,7 +69,6 @@ const AFTER_AUTH: &str = "/";
 /// The routes could not be built: the provider configuration or the provider
 /// itself is unusable.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum OidcError {
     /// `issuer_url` or `redirect_url` is not a valid URL, or a resource
     /// URI is not one a resource server can be named by (ADR-0010,

@@ -106,6 +106,18 @@ Two facts shaped the choices below.
      at `exp`, as a session is dead at `expires_at` (ADR-0004).
   7. If `nbf` is present, the host clock is not before it.
   8. `sub` is a non-empty string.
+  9. `iat` is present and a valid NumericDate (finite and not negative).
+     It is never compared with the host clock: no clock skew is allowed
+     (ADR-0004), and issuance time is a fact about the token, not about
+     whether the host should accept it now.
+  10. `jti` is present and non-empty. It is required, but janiform keeps
+      no replay store: a `jti` is never compared with one seen before, so
+      a token is never refused as replayed.
+  11. `client_id` is present and non-empty.
+
+  Checks 9 through 11 complete the required claim set RFC 9068, section
+  2.2, lists for a JWT access token: `iss`, `exp`, `aud`, `sub`,
+  `client_id`, `iat` and `jti`.
 
   The claims are read only after the signature has verified, except for
   the reject-only precheck before a refetch in 3, whose result is never
@@ -115,10 +127,9 @@ Two facts shaped the choices below.
   not and however its name is escaped, makes the token malformed, because
   a parser that keeps the first copy and one that keeps the last would
   read different tokens.
-  Other claims (`client_id`, `scope`, `iat`, `jti`, email, name) are not
-  read. No clock skew is allowed: the host clock is the one source of time
-  (ADR-0004), and a host whose clock drifts from its provider's fixes the
-  clock.
+  Other claims (`scope`, email, name) are not read. No clock skew is
+  allowed: the host clock is the one source of time (ADR-0004), and a
+  host whose clock drifts from its provider's fixes the clock.
 - **The principal.** `subject` is `sub`, verbatim. `issuer` is the
   configured issuer, verbatim, as at the callback. `session` is `None`:
   `Principal.session` becomes `Option<SessionId>`, `Some` for a principal
@@ -132,8 +143,9 @@ Two facts shaped the choices below.
   with the challenge ADR-0011 adds. The
   reason is logged at `debug` as a short tag (`malformed`, `algorithm`,
   `type`, `header`, `no_key`, `signature`, `issuer`, `audience`,
-  `expired`, `not_yet_valid`, `subject`), never with the token or a value
-  read from it. The bearer layer is not an audit point, for the reasons
+  `expired`, `not_yet_valid`, `subject`, `issued_at`, `token_id`,
+  `client_id`), never with the token or a value read from it. The bearer
+  layer is not an audit point, for the reasons
   ADR-0001 gives for the cookie layer: it makes no decision and changes no
   state. The audit points stay login, callback, logout and check.
 
@@ -189,6 +201,10 @@ Two facts shaped the choices below.
   its OpenID Connect discovery document, with the resource URI in `aud`.
   A provider that issues opaque tokens, puts the client id in `aud`, or
   omits `typ` is refused, token by token.
+- **Break:** The validator requires every claim RFC 9068, section 2.2,
+  requires: `iss`, `exp`, `aud`, `sub`, `client_id`, `iat` and `jti`. A
+  provider whose access tokens omit `iat`, `jti` or `client_id` is
+  refused, token by token.
 - Bearer mode uses OpenID Connect discovery
   (`/.well-known/openid-configuration`), as `routes()` does. An
   authorization server that publishes only OAuth 2.0 authorization server
