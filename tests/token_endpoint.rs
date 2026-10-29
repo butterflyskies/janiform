@@ -20,7 +20,8 @@
 //! filled in with the run that shows it.
 //! - D19a, an issuer path over the app's own: `if url.origin() == issuer.origin() && reserves(path, url.path())` became `if false && url.origin() == …` in `src/lib.rs`: pending;
 //! - 27, the token changed by a cookie: in `check` in `src/token.rs`, `client_id: id,` became `client_id: if headers.contains_key(header::COOKIE) { format!("{id}x") } else { id },` (Gwydion's M4, which survived the status-and-error comparison): pending;
-//! - the key set on a failing store: in `jwks` in `src/token.rs`, `cors(StatusCode::INTERNAL_SERVER_ERROR.into_response())` became `cors(json(StatusCode::OK, &serde_json::json!({ "keys": [] })))` (Gwydion's M10): pending.
+//! - the key set on a failing store: in `jwks` in `src/token.rs`, `cors(StatusCode::INTERNAL_SERVER_ERROR.into_response())` became `cors(json(StatusCode::OK, &serde_json::json!({ "keys": [] })))` (Gwydion's M10): pending;
+//! - `expires_in` from another lifetime: in `token` in `src/token.rs`, `e.server.config.access_token_ttl().as_secs()` became `MAX_ASSERTION_LIFETIME.as_secs()` (Gwydion's M1): pending.
 
 mod common;
 
@@ -34,15 +35,17 @@ use http::{header, Request, StatusCode};
 use janiform::{
     AuditMode, AuthorizationServerConfig, Client, ClientError, Clients, Config, ConfigError,
     Janiform, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore, ProviderConfig,
+    DEFAULT_ACCESS_TOKEN_TTL,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use serde_json::json;
 
 use common::token::{
-    assertion, call, claims, encode, form, host, jwks, known, parts, post_token, router_on, scopes,
-    send, session_cookie, sign, ClientKey, FailingKeyStore, ASSERTION_TYPE, FILES, ISSUER,
-    JWKS_PATH, MCP, METADATA_PATH, REDIRECT, T0, TOKEN_PATH, UPSTREAM,
+    assertion, call, claims, encode, form, host, jwks, known, parts, post_token, router_on,
+    router_with_ttl, scopes, send, session_cookie, sign, ClientKey, FailingKeyStore,
+    ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH, MAX_ASSERTION_LIFETIME, MCP, METADATA_PATH, REDIRECT,
+    T0, TOKEN_PATH, TTL, UPSTREAM,
 };
 
 // ----- End to end -----
@@ -198,6 +201,32 @@ async fn the_success_response_is_rfc_6749_json_and_no_store() {
     );
     // A name asked for twice is granted once.
     assert_eq!(body["scope"], json!("admin calendar:read"));
+}
+
+/// `expires_in` and the token's `exp` are the configured access token
+/// lifetime: a host whose lifetime, 120 s, is none of the other hosts'
+/// [`TTL`], the assertion maximum and the default, all 300 s, answers
+/// `expires_in` 120, and its token's `iat` is the host clock and its `exp`
+/// 120 s later.
+#[tokio::test]
+async fn expires_in_and_exp_are_the_configured_lifetime() {
+    const SHORT: u64 = 120;
+    for other in [
+        TTL,
+        MAX_ASSERTION_LIFETIME,
+        DEFAULT_ACCESS_TOKEN_TTL.as_secs(),
+    ] {
+        assert_ne!(SHORT, other, "the lifetime must tell its source");
+    }
+    let k = known();
+    let router = router_with_ttl(&k, SHORT).await;
+    let got = post_token(&router, &form(&assertion(&k[0], "ttl", T0), MCP, None), &[]).await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+    let body = got.json();
+    assert_eq!(body["expires_in"], json!(SHORT));
+    let (_, token_claims) = parts(body["access_token"].as_str().unwrap());
+    assert_eq!(token_claims["iat"], json!(T0));
+    assert_eq!(token_claims["exp"], json!(T0 + SHORT));
 }
 
 /// An optional assertion member given as `null` is present, not absent: an

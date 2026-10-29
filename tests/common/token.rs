@@ -312,6 +312,7 @@ pub async fn host_on(
         keys.clone() as Arc<dyn SigningKeyStore>,
         grants.clone(),
         sessions.clone(),
+        TTL,
     )
     .await;
     Host {
@@ -339,6 +340,23 @@ pub async fn router_on(
         keys,
         grants,
         Arc::new(MemorySessionStore::default()),
+        TTL,
+    )
+    .await
+    .1
+}
+
+/// The router of a host at [`t0`], on fresh stores, whose access tokens
+/// live `ttl` seconds instead of [`TTL`].
+pub async fn router_with_ttl(known: &[Known], ttl: u64) -> Router {
+    compose_on(
+        known,
+        AuditMode::DiagnosticOnly,
+        Arc::new(ManualClock::new(t0())),
+        Arc::new(MemorySigningKeyStore::default()),
+        Arc::new(MemoryGrantStore::default()),
+        Arc::new(MemorySessionStore::default()),
+        ttl,
     )
     .await
     .1
@@ -351,6 +369,7 @@ async fn compose_on(
     keys: Arc<dyn SigningKeyStore>,
     grants: Arc<dyn GrantStore>,
     sessions: Arc<MemorySessionStore>,
+    ttl: u64,
 ) -> (Janiform, Router) {
     let jf = Janiform::new(
         Config {
@@ -364,7 +383,7 @@ async fn compose_on(
     .with_clock(clock.clone())
     .with_authorization_server(
         AuthorizationServerConfig::new(ISSUER, RESOURCES)
-            .with_access_token_ttl(Duration::from_secs(TTL)),
+            .with_access_token_ttl(Duration::from_secs(ttl)),
         scopes(),
         clients(known),
         grants,
