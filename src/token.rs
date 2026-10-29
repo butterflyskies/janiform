@@ -20,10 +20,15 @@
 //! 5. the audit record is written, then the token is issued and answered.
 //!
 //! None of these routes reads a cookie (design invariant 27). Every answer
-//! carries `Access-Control-Allow-Origin: *` and no credentials (D20), and
-//! every token endpoint answer `Cache-Control: no-store` (RFC 6749,
-//! section 5.1). An error is `{"error": code}`, no description; the detail
-//! goes to `tracing` at `debug` (AGENTS.md section 5.3).
+//! of their handlers, the preflights included, carries
+//! `Access-Control-Allow-Origin: *` and no credentials (D20), and every
+//! answer of the token handler, to a `POST`, carries `Cache-Control:
+//! no-store` and `Pragma: no-cache` (RFC 6749, section 5.1). Answers no
+//! handler here gives carry neither: axum's 405 for another method, and
+//! the 404 for another path under the issuer; nor does a preflight of the
+//! token endpoint, which holds no token, carry the cache headers. An error
+//! is `{"error": code}`, no description; the detail goes to `tracing` at
+//! `debug` (AGENTS.md section 5.3).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -197,8 +202,8 @@ impl Refused {
     }
 }
 
-/// Every token endpoint answer: `Cache-Control: no-store` and `Pragma:
-/// no-cache` (RFC 6749, section 5.1), and CORS.
+/// Every answer of the token handler: `Cache-Control: no-store` and
+/// `Pragma: no-cache` (RFC 6749, section 5.1), and CORS.
 fn finish(resp: Response) -> Response {
     let mut resp = cors(resp);
     let h = resp.headers_mut();

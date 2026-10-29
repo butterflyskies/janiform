@@ -230,8 +230,9 @@ async fn a_null_optional_member_is_refused_and_an_absent_one_accepted() {
 
 // ----- Methods, CORS and cookies (D19a, D20; invariants 26, 27, 29) -----
 
-/// A wrong method on an endpoint is janiform's 405; a preflight is
-/// answered for any origin, without credentials.
+/// A wrong method on an endpoint is janiform's 405, of which only the
+/// status is held: it is axum's default answer, with no CORS or cache
+/// header. A preflight is answered for any origin, without credentials.
 #[tokio::test]
 async fn methods_and_preflights_on_the_endpoints() {
     let k = known();
@@ -292,11 +293,13 @@ async fn methods_and_preflights_on_the_endpoints() {
     }
 }
 
-/// Every answer of the three routes carries `Access-Control-Allow-Origin:
-/// *` and never `Access-Control-Allow-Credentials`, refusals included; the
-/// token endpoint's answers are all no-store.
+/// The handlers' answers sampled here, a token, two refusals, and the key
+/// set and the metadata, carry `Access-Control-Allow-Origin: *` and never
+/// `Access-Control-Allow-Credentials`; the token endpoint's carry
+/// `Cache-Control: no-store` and `Pragma: no-cache`. Answers no handler
+/// gives, such as the 405 above, are not covered here.
 #[tokio::test]
-async fn every_answer_carries_cors_and_the_token_endpoints_no_store() {
+async fn the_handlers_answers_carry_cors_and_the_token_endpoints_no_store() {
     let k = known();
     let h = host(&k, AuditMode::DiagnosticOnly).await;
     let answers = vec![

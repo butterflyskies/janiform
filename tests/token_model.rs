@@ -31,7 +31,8 @@
 //!   an empty one, which RFC 6749, section 3.2, reads as omitted) the
 //!   grant is the client's allowed names within the declared default (D9).
 //!   The token and the response carry exactly the granted names.
-//! - **26**, transport. Every answer carries `Cache-Control: no-store`
+//! - **26**, transport. Every answer to a token request (a `POST`, the
+//!   only method the model sends) carries `Cache-Control: no-store`
 //!   (RFC 6749, section 5.1), and an error is a JSON object with `error`
 //!   alone, no description (AGENTS.md section 5.3).
 //!

@@ -19,13 +19,14 @@ release has to change.
   `scopes` and `resources`, and authenticated only by an RFC 7523
   assertion signed with one of their Ed25519 keys: `iss` = `sub` = the
   client id, `aud` the issuer alone, `exp` within 5 minutes ahead, a
-  `jti` used once. Its answers are RFC 6749 JSON with
-  `Cache-Control: no-store` and `Pragma: no-cache`, errors carry the
-  error code only, and these
-  routes answer CORS for any origin without credentials and never read
-  a cookie. The metadata now lists `token_endpoint`, `jwks_uri`,
-  `response_types_supported` (empty: there is no authorization
-  endpoint), `grant_types_supported`, `token_endpoint_auth_methods_supported` and
+  `jti` used once. Its answers to a `POST` are RFC 6749 JSON with
+  `Cache-Control: no-store` and `Pragma: no-cache`, and errors carry the
+  error code only. These routes never read a cookie, and their handlers
+  and preflights answer CORS for any origin without credentials; axum's
+  405 for a wrong method carries no CORS or cache header. The metadata
+  now lists `token_endpoint`, `jwks_uri`, `response_types_supported`
+  (empty: there is no authorization endpoint), `grant_types_supported`,
+  `token_endpoint_auth_methods_supported` and
   `token_endpoint_auth_signing_alg_values_supported`.
 - `GrantStore` with `use_assertion(client, jti, exp, now)`, a
   compare-and-set answering `AssertionUse::Fresh` once per client and
