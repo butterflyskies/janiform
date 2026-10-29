@@ -216,7 +216,11 @@ impl Janiform {
         });
         let metadata_path = format!("{}{path}", token::AUTHORIZATION_SERVER_METADATA_PATH);
         Ok(axum::Router::new()
-            .nest(path, token::issuer_router(endpoint.clone()))
+            // `nest_service`, not `nest`: it routes the prefix itself, the
+            // prefix with a trailing `/` and every path below it to
+            // janiform's router, where `nest` leaves `{issuer}/` to the
+            // app's fallback (axum 0.8.9, `PathRouter::nest_service`).
+            .nest_service(path, token::issuer_router(endpoint.clone()))
             .merge(token::metadata_router(endpoint, &metadata_path))
             .fallback_service(app))
     }
