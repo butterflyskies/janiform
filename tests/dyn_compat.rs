@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use janiform::{
     AuditError, AuditPoint, AuditRecord, AuditSink, BoxFut, Clock, MemoryPolicyStore,
-    MemorySessionStore, OnAuditFailure, OnFail, Policies, PolicyStore, PolicyStoreError,
-    SessionStore, SystemClock,
+    MemorySessionStore, MemorySigningKeyStore, OnAuditFailure, OnFail, Policies, PolicyStore,
+    PolicyStoreError, SessionStore, SigningKeyStore, SystemClock,
 };
 
 struct NullSink;
@@ -46,4 +46,5 @@ fn host_traits_are_dyn_compatible() {
     .unwrap();
     let _policies: Arc<dyn PolicyStore> = Arc::new(MemoryPolicyStore::new(policies));
     let _host_policies: Arc<dyn PolicyStore> = Arc::new(NoPolicies);
+    let _keys: Arc<dyn SigningKeyStore> = Arc::new(MemorySigningKeyStore::default());
 }

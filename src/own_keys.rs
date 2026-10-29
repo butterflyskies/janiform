@@ -1,0 +1,304 @@
+//! Janiform's own validator's copy of its key ring (ADR-0014, D28): the
+//! published keys read from the key store in process, with no HTTP, cached
+//! behind an `ArcSwap` as `KeySet` caches a provider's.
+//!
+//! The copy's age is measured on the clock's monotonic reading from the last
+//! successful load. From half the deadline a request reloads it; at the
+//! deadline every bearer token is refused until a reload succeeds. A failed
+//! reload never resets the age. An unknown `kid` reloads it too, under
+//! ADR-0008's rules with one departure: one reload at a time, at most one
+//! attempt per interval on the host clock, the reload replacing the copy.
+//!
+//! The departure is on purpose. ADR-0008 has a second caller wait for the
+//! fetch in progress, then look at the set again. Here no request waits
+//! behind another's reload: it uses the copy as it is. A store whose load
+//! hangs then holds only the request that runs the load, not every bearer
+//! request. The cost: a valid token signed by a key the copy lacks, such
+//! as a new key with no publish lead, is refused (401) if it arrives
+//! while another request's reload runs, even when that reload brings the
+//! key in. It verifies once that reload has finished. The refused request
+//! spends no interval. A wait bounded by time would need a timer, which
+//! the crate's dependencies do not carry.
+//!
+//! The periodic reload and
+//! the unknown-`kid` reload are each limited to one attempt per interval,
+//! on stamps of their own: a routine reload does not spend the unknown-`kid`
+//! interval, so every instance accepts a new key from its first token
+//! unless forged unknown-`kid` tokens have spent it, or the token arrives
+//! while another request's reload runs (ADR-0014), and forged tokens
+//! cannot hold back the periodic reload.
+//!
+//! The copy only moves forward in the ring's generation: a ring older than
+//! the one it holds is never taken (see [`OwnKeys::take`]).
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use arc_swap::ArcSwapOption;
+use openidconnect::core::CoreJsonWebKeySet;
+
+use crate::clock::Clock;
+use crate::jwks::holds;
+use crate::keys::{KeyRing, SigningKeyStore};
+
+/// The last attempt of each kind of reload, on the host clock.
+#[derive(Default)]
+struct Attempts {
+    /// The reload from half the deadline.
+    periodic: Option<SystemTime>,
+    /// The reload for a token whose key id the copy lacks.
+    unknown_kid: Option<SystemTime>,
+}
+
+/// One loaded copy of the published keys.
+struct Snapshot {
+    set: Arc<CoreJsonWebKeySet>,
+    /// The ring's generation: the copy only moves forward in it.
+    generation: u64,
+    /// The monotonic reading when it was loaded.
+    loaded_at: Duration,
+}
+
+/// The validator's copy of the key ring, shared by every resource server
+/// one handle builds.
+pub(crate) struct OwnKeys {
+    store: Arc<dyn SigningKeyStore>,
+    /// `None` until the first successful load: a copy never loaded is past
+    /// its deadline.
+    snapshot: ArcSwapOption<Snapshot>,
+    /// When each kind of reload was last attempted, failed or not, on the
+    /// host clock. The lock is held across the decision and the load, so
+    /// one reload of either kind runs at a time.
+    last_attempt: tokio::sync::Mutex<Attempts>,
+    interval: Duration,
+    deadline: Duration,
+}
+
+impl OwnKeys {
+    pub(crate) fn new(
+        store: Arc<dyn SigningKeyStore>,
+        interval: Duration,
+        deadline: Duration,
+    ) -> Self {
+        Self {
+            store,
+            snapshot: ArcSwapOption::empty(),
+            last_attempt: tokio::sync::Mutex::new(Attempts::default()),
+            interval,
+            deadline,
+        }
+    }
+
+    /// A copy holding `set`, loaded now, over an empty store: for a test of
+    /// a key no ring could publish, such as a small-order public key (D32).
+    #[cfg(test)]
+    pub(crate) fn holding(set: CoreJsonWebKeySet, clock: &Arc<dyn Clock>) -> Self {
+        let own = Self::new(
+            Arc::new(crate::keys::MemorySigningKeyStore::default()),
+            Duration::from_secs(60),
+            Duration::from_secs(3600),
+        );
+        own.snapshot.store(Some(Arc::new(Snapshot {
+            set: Arc::new(set),
+            generation: 0,
+            loaded_at: clock.monotonic(),
+        })));
+        own
+    }
+
+    /// Takes `ring` as the copy, loaded now: a ring this handle has just
+    /// written or read from the store.
+    ///
+    /// The copy only moves forward in generation. A ring of an older
+    /// generation than the copy's is ignored, and the copy and its age stay
+    /// as they were: a handle's late `take` of a ring it read or wrote
+    /// before a reload brought in a newer one must not put back a key the
+    /// newer ring dropped (a compromise rotation), nor reset the age. A
+    /// ring of the same generation refreshes the age: the store writes one
+    /// ring per generation by compare-and-set, so it is the ring the copy
+    /// holds, just seen again in the store. Returns whether the copy took
+    /// it.
+    pub(crate) fn take(&self, ring: &KeyRing, clock: &Arc<dyn Clock>) -> bool {
+        let fresh = Arc::new(Snapshot {
+            set: Arc::new(published(ring)),
+            generation: ring.generation(),
+            loaded_at: clock.monotonic(),
+        });
+        let mut taken = false;
+        self.snapshot.rcu(|held| match held {
+            Some(held) if held.generation > fresh.generation => {
+                taken = false;
+                Some(held.clone())
+            }
+            _ => {
+                taken = true;
+                Some(fresh.clone())
+            }
+        });
+        taken
+    }
+
+    /// Loads the ring now, whatever its age and the interval. Returns
+    /// whether the load succeeded; on failure the copy is unchanged, and a
+    /// ring older than the copy is ignored ([`OwnKeys::take`]).
+    pub(crate) async fn load_now(&self, clock: &Arc<dyn Clock>) -> bool {
+        match self.store.load().await {
+            Ok(ring) => {
+                self.take(&ring, clock);
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "signing key store load failed");
+                false
+            }
+        }
+    }
+
+    /// The copy's age on the monotonic reading, `None` before its first
+    /// successful load.
+    pub(crate) fn age(&self, clock: &Arc<dyn Clock>) -> Option<Duration> {
+        self.snapshot
+            .load()
+            .as_ref()
+            .map(|s| clock.monotonic().saturating_sub(s.loaded_at))
+    }
+
+    /// The copy to verify against, reloaded first when it is half its
+    /// deadline old or more, or `None` when it is past its deadline: then
+    /// every token is refused.
+    pub(crate) async fn fresh(&self, clock: &Arc<dyn Clock>) -> Option<Arc<CoreJsonWebKeySet>> {
+        let due = self.age(clock).is_none_or(|age| age >= self.deadline / 2);
+        if due {
+            // A request never waits behind a reload another request is
+            // already running. Within the deadline it verifies against the
+            // copy it has; past it, the copy is still past its deadline
+            // while that reload runs, so the request is refused (D28: fail
+            // closed). Waiting would let a store whose load hangs hold
+            // every bearer request open.
+            if let Ok(mut last) = self.last_attempt.try_lock() {
+                // Another request may have reloaded since the age was read.
+                let still_due = self.age(clock).is_none_or(|age| age >= self.deadline / 2);
+                if still_due && self.interval_passed(last.periodic, clock.now()) {
+                    last.periodic = Some(clock.now());
+                    self.load_now(clock).await;
+                }
+            }
+        }
+        let snapshot = self.snapshot.load_full()?;
+        if clock.monotonic().saturating_sub(snapshot.loaded_at) >= self.deadline {
+            return None;
+        }
+        Some(snapshot.set.clone())
+    }
+
+    /// Reloads the copy for a token whose header names `kid`, which the copy
+    /// lacks, unless another request has already brought it in, or the
+    /// interval since the last unknown-`kid` attempt has not passed. A
+    /// periodic reload does not count against it. Returns whether the copy
+    /// may now verify the token.
+    ///
+    /// While another request's reload of either kind runs, this one does
+    /// not wait for it: it verifies against the copy as it is, and is
+    /// refused if the copy still lacks `kid`. Waiting would let a store
+    /// whose load hangs hold open every request whose token names a key
+    /// the copy lacks, which any sender can arrange, and past the deadline
+    /// too, since nothing rechecks the age after the wait.
+    pub(crate) async fn refresh(&self, kid: &str, clock: &Arc<dyn Clock>) -> bool {
+        let held = |own: &Self| {
+            own.snapshot
+                .load()
+                .as_ref()
+                .is_some_and(|s| holds(&s.set, kid))
+        };
+        // Both `held` checks below matter only on a multi-thread runtime,
+        // where another request's reload can bring `kid` in between the
+        // caller's lookup and here. The test suite runs single-threaded,
+        // so no test reaches them with the key newly in.
+        let Ok(mut last) = self.last_attempt.try_lock() else {
+            return held(self);
+        };
+        if held(self) {
+            return true;
+        }
+        if !self.interval_passed(last.unknown_kid, clock.now()) {
+            return false;
+        }
+        // Stamped before the load is awaited, as ADR-0008 stamps a fetch.
+        last.unknown_kid = Some(clock.now());
+        self.load_now(clock).await
+    }
+
+    /// The copy as it is, for the key lookup after a refresh.
+    pub(crate) fn current(&self) -> Option<Arc<CoreJsonWebKeySet>> {
+        self.snapshot.load().as_ref().map(|s| s.set.clone())
+    }
+
+    /// Whether a reload may be attempted at `now`: none was attempted yet,
+    /// or the interval has passed since, or the clock has stepped back
+    /// before the last attempt (as `jwks::elapsed` counts it).
+    fn interval_passed(&self, last: Option<SystemTime>, now: SystemTime) -> bool {
+        last.is_none_or(|at| now.duration_since(at).map_or(true, |d| d >= self.interval))
+    }
+}
+
+/// The ring's published keys, as the validator reads them.
+fn published(ring: &KeyRing) -> CoreJsonWebKeySet {
+    CoreJsonWebKeySet::new(ring.keys().iter().map(|k| k.verification_key()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    use super::OwnKeys;
+    use crate::clock::{Clock, ManualClock};
+    use crate::jwks::holds;
+    use crate::keys::{KeyRing, KeyState, MemorySigningKeyStore, SigningKey};
+
+    fn t0() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)
+    }
+
+    /// A reload brings in generation N+1, in which a compromise rotation
+    /// dropped the key of generation N; a late `take` of generation N then
+    /// changes nothing: the dropped key is not put back and the age is not
+    /// reset. The same generation again refreshes the age.
+    #[tokio::test]
+    async fn a_late_take_of_an_older_ring_never_replaces_a_newer_copy() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let old_key = SigningKey::new([1; 32], t0(), KeyState::Current { since: t0() });
+        let new_key = SigningKey::new([2; 32], t0(), KeyState::Current { since: t0() });
+        let n = KeyRing::checked(4, vec![old_key.clone()]).unwrap();
+        let n1 = KeyRing::checked(5, vec![new_key.clone()]).unwrap();
+        let store = Arc::new(MemorySigningKeyStore::default());
+        store.set(n1.clone());
+        let own = OwnKeys::new(
+            store.clone(),
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+        );
+
+        assert!(own.load_now(&dyn_clock).await);
+        clock.advance(Duration::from_secs(100));
+        assert!(!own.take(&n, &dyn_clock), "an older generation is taken");
+        let copy = own.current().unwrap();
+        assert!(holds(&copy, new_key.kid()));
+        assert!(!holds(&copy, old_key.kid()), "the dropped key came back");
+        assert_eq!(own.age(&dyn_clock), Some(Duration::from_secs(100)));
+
+        // A store read that returns the older ring is ignored the same way.
+        store.set(n.clone());
+        assert!(own.load_now(&dyn_clock).await);
+        assert!(!holds(&own.current().unwrap(), old_key.kid()));
+        assert_eq!(own.age(&dyn_clock), Some(Duration::from_secs(100)));
+
+        // The same generation refreshes the age; a newer one is taken.
+        assert!(own.take(&n1, &dyn_clock));
+        assert_eq!(own.age(&dyn_clock), Some(Duration::ZERO));
+        let n2 = KeyRing::checked(6, vec![old_key.clone()]).unwrap();
+        assert!(own.take(&n2, &dyn_clock));
+        assert!(holds(&own.current().unwrap(), old_key.kid()));
+    }
+}

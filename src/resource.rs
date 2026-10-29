@@ -253,16 +253,18 @@ pub(crate) fn check_scope(scope: &str) -> Result<(), OidcError> {
 }
 
 /// The metadata document (RFC 9728, section 2): the resource verbatim, the
-/// configured issuer as its one authorization server, the header as the
-/// one way to send a token, and the required scope, if any.
-pub(crate) fn metadata_document(resource: &str, issuer: &str, scope: Option<&str>) -> Vec<u8> {
+/// issuer as its one authorization server, the header as the one way to
+/// send a token, and `scopes`, if any: the required scope for an external
+/// authorization server (ADR-0011), the advertised declared scopes for
+/// janiform's own (ADR-0015).
+pub(crate) fn metadata_document(resource: &str, issuer: &str, scopes: &[&str]) -> Vec<u8> {
     let mut doc = serde_json::json!({
         "resource": resource,
         "authorization_servers": [issuer],
         "bearer_methods_supported": ["header"],
     });
-    if let Some(scope) = scope {
-        doc["scopes_supported"] = serde_json::json!([scope]);
+    if !scopes.is_empty() {
+        doc["scopes_supported"] = serde_json::json!(scopes);
     }
     serde_json::to_vec(&doc).expect("a JSON value of strings serializes")
 }

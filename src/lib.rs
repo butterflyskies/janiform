@@ -21,12 +21,16 @@ mod check;
 mod clock;
 mod config;
 mod cookie;
+mod issuer;
 mod jwks;
+mod keys;
 mod layer;
 mod oidc;
+mod own_keys;
 mod policy;
 mod principal;
 mod resource;
+mod scopes;
 mod session;
 
 pub use audit::{
@@ -35,8 +39,14 @@ pub use audit::{
 pub use check::{Action, CheckError, Checked, Decision, EntityRef, FactValue, Facts, Resource};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
-    Config, ConfigError, ProviderConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_JWKS_REFETCH_INTERVAL,
-    DEFAULT_REQUEST_TIMEOUT,
+    AuthorizationServerConfig, Config, ConfigError, ProviderConfig, DEFAULT_ACCESS_TOKEN_TTL,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_JWKS_REFETCH_INTERVAL, DEFAULT_KEY_PUBLISH_LEAD,
+    DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD, DEFAULT_REQUEST_TIMEOUT,
+};
+pub use issuer::SigningKeyError;
+pub use keys::{
+    CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningKey,
+    SigningKeyStore,
 };
 pub use layer::{
     require_principal, PrincipalLayer, PrincipalService, RequirePrincipalLayer,
@@ -48,6 +58,7 @@ pub use policy::{
 };
 pub use principal::{IssuerId, Principal, SessionId, SubjectId};
 pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH};
+pub use scopes::{DefaultScopes, Scope, ScopeError, Scopes};
 pub use session::{MemorySessionStore, SessionRecord, SessionStore, StoreError};
 
 /// A boxed, sendable future. Trait methods return it so the traits stay
@@ -61,6 +72,7 @@ pub struct Janiform {
     audit: AuditMode,
     clock: Arc<dyn Clock>,
     policies: Option<Arc<dyn PolicyStore>>,
+    authorization_server: Option<Arc<issuer::AuthorizationServer>>,
 }
 
 impl Janiform {
@@ -83,6 +95,7 @@ impl Janiform {
             audit,
             clock: Arc::new(SystemClock),
             policies: None,
+            authorization_server: None,
         })
     }
 
@@ -92,6 +105,73 @@ impl Janiform {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Makes this handle janiform's own authorization server too (#25): it
+    /// issues access tokens for `server`'s resources, signed with keys from
+    /// `keys`, for the scopes `scopes` declares (ADR-0013 to ADR-0015). In
+    /// this release it issues nothing a host can reach: the endpoints come
+    /// in later releases. The signing key ring is created in `keys` at the
+    /// first issuance and rotated lazily at each later one (ADR-0014).
+    ///
+    /// Every handle of a host that shares `keys` signs with the same
+    /// Current key and publishes the same key set.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::ZeroDuration`] for a zero lifetime or deadline;
+    /// [`ConfigError::FractionalAccessTokenTtl`] for an access token
+    /// lifetime that is not whole seconds;
+    /// [`ConfigError::PublishLeadNotBelowRotation`] when the publish lead is
+    /// not shorter than the rotation period;
+    /// [`ConfigError::RefetchIntervalNotBelowHalfDeadline`] when
+    /// [`ProviderConfig::jwks_refetch_interval`] is not shorter than half
+    /// the key ring deadline; [`ConfigError::InvalidIssuer`]
+    /// for an issuer that is not an `https` URL with a host and no user
+    /// information, query or fragment; [`ConfigError::IssuerOrigin`] when its
+    /// origin is not [`ProviderConfig::redirect_url`]'s;
+    /// [`ConfigError::InvalidRedirectUrl`] when
+    /// [`ProviderConfig::redirect_url`] is not a URL, so the origins cannot
+    /// be compared; [`ConfigError::IssuerIsUpstream`] when the issuer is
+    /// [`ProviderConfig::issuer_url`]; [`ConfigError::NoResource`] and
+    /// [`ConfigError::InvalidResource`] when the resources are none, or one
+    /// is not a URI [`ProtectedResource::new`] describes.
+    pub fn with_authorization_server(
+        mut self,
+        server: AuthorizationServerConfig,
+        scopes: Scopes,
+        keys: Arc<dyn SigningKeyStore>,
+    ) -> Result<Self, ConfigError> {
+        let server = issuer::AuthorizationServer::new(server, scopes, keys, &self.config.provider)?;
+        self.authorization_server = Some(Arc::new(server));
+        Ok(self)
+    }
+
+    /// Rotates the authorization server's signing key at once, for every
+    /// handle that shares its key store: the Next key, or a new key, becomes
+    /// Current, and the old Current key is retired, still published for one
+    /// access token lifetime, or with `compromised` dropped, so tokens it
+    /// signed stop verifying (ADR-0014). Every handle sharing the store
+    /// signs with the new key from its next issuance. This handle's own
+    /// validators take the new ring at once; other instances' take it at
+    /// their next reload. A store with no key yet is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`SigningKeyError::NotConfigured`] without
+    /// [`Janiform::with_authorization_server`]; [`SigningKeyError::Store`]
+    /// when the key store fails; [`SigningKeyError::Random`] when no key can
+    /// be made; [`SigningKeyError::Contended`] when other writers win every
+    /// attempt.
+    pub async fn rotate_signing_key(&self, compromised: bool) -> Result<(), SigningKeyError> {
+        let server = self
+            .authorization_server
+            .as_ref()
+            .ok_or(SigningKeyError::NotConfigured)?;
+        if let Some(ring) = server.rotate(compromised, &self.clock).await? {
+            server.own_keys.take(&ring, &self.clock);
+        }
+        Ok(())
     }
 
     /// The layer that attaches a [`Principal`] to requests carrying a valid
@@ -126,6 +206,25 @@ impl Janiform {
     /// scope. The metadata names the resource and, as its one
     /// authorization server, the configured issuer.
     ///
+    /// With [`Janiform::with_authorization_server`], the resource server
+    /// validates janiform's own tokens instead (D22), with no discovery: the
+    /// resource must be one the authorization server issues for, and its
+    /// required scope a declared one; `iss` must be the authorization
+    /// server's issuer; the keys are its key ring, read from the key store
+    /// in process; `exp` may be at most the access token lifetime plus 60 s
+    /// after the host clock (D28), so a token signed with a compromised key
+    /// cannot carry a longer life; a required scope is granted by any scope that implies it
+    /// ([`Scopes::satisfies`]); and the principal is the user's, named by
+    /// the token's `jf_idp` among the configured upstream issuers, or with
+    /// no `jf_idp` the client's, with the authorization server as issuer
+    /// (ADR-0017). A token naming another upstream is refused. The ring's
+    /// copy is reloaded from half its deadline
+    /// ([`AuthorizationServerConfig::with_key_ring_deadline`]) and on an
+    /// unknown key id, and past the deadline every token is refused until
+    /// a reload succeeds (D28). The metadata names the authorization
+    /// server's issuer and the advertised scopes. Tokens from the upstream
+    /// provider are not accepted.
+    ///
     /// ```
     /// # use std::convert::Infallible;
     /// # use axum::{body::Body, http::Request, response::Response, Router};
@@ -153,7 +252,10 @@ impl Janiform {
     /// [`OidcError::InvalidUrl`] when `issuer_url` is not a valid URL, or
     /// the resource URI is not one [`ProtectedResource::new`] describes; [`OidcError::InvalidScope`]
     /// when the required scope is not one scope token or is
-    /// `offline_access`; [`OidcError`] when discovery fails.
+    /// `offline_access`; [`OidcError`] when discovery fails. With an
+    /// authorization server: [`OidcError::InvalidUrl`] when the resource is
+    /// not one it issues for, and [`OidcError::InvalidScope`] when the
+    /// required scope is not declared.
     pub async fn resource_server(
         &self,
         resource: &ProtectedResource,
@@ -163,12 +265,59 @@ impl Janiform {
             resource::check_scope(scope)?;
         }
         let challenges = resource::Challenges::new(&checked.metadata_url, resource.scope());
-        let bearer = bearer::Bearer::discover(&self.config.provider, resource, challenges).await?;
-        let document = resource::metadata_document(
-            resource.resource(),
-            &self.config.provider.issuer_url,
-            resource.scope(),
-        );
+        let (bearer, document) = match &self.authorization_server {
+            // Janiform's own authorization server (D22): its issuer, its key
+            // ring in process, no discovery.
+            Some(server) => {
+                if !server
+                    .config
+                    .resources()
+                    .iter()
+                    .any(|r| r == resource.resource())
+                {
+                    return Err(OidcError::InvalidUrl {
+                        field: "resource",
+                        reason: "not a resource the authorization server issues for".into(),
+                    });
+                }
+                if let Some(scope) = resource.scope() {
+                    if !server.scopes.is_declared(scope) {
+                        return Err(OidcError::InvalidScope {
+                            reason: "not a scope the declaration names".into(),
+                        });
+                    }
+                }
+                // A copy that cannot be loaded now starts past its
+                // deadline, and the first request tries again.
+                server.own_keys.load_now(&self.clock).await;
+                let advertised: Vec<&str> = server.scopes.advertised().collect();
+                let document = resource::metadata_document(
+                    resource.resource(),
+                    server.config.issuer(),
+                    &advertised,
+                );
+                let bearer = bearer::Bearer::own(
+                    server.config.issuer(),
+                    server.own_keys.clone(),
+                    vec![server.upstream.clone()],
+                    server.scopes.clone(),
+                    server.config.access_token_ttl(),
+                    resource,
+                    challenges,
+                );
+                (bearer, document)
+            }
+            None => {
+                let bearer =
+                    bearer::Bearer::discover(&self.config.provider, resource, challenges).await?;
+                let document = resource::metadata_document(
+                    resource.resource(),
+                    &self.config.provider.issuer_url,
+                    resource.scope().as_slice(),
+                );
+                (bearer, document)
+            }
+        };
         Ok(ResourceServer {
             layer: PrincipalLayer::bearer(bearer, self.clock.clone()),
             metadata: resource::metadata_router(&checked, document),

@@ -1,7 +1,14 @@
 # ADR-0013: Issued access tokens are RFC 9068 JWTs for exactly one resource
 
 ## Status
-Proposed (#25). Nothing here is built.
+Proposed (#25). Increment 1 built issuance, crate-internal (D26): the
+header and claims below, exactly, for one configured resource
+(`AuthorizationServer::issue`, `src/issuer.rs`), and the round trip
+through `resource_server`'s validator for janiform's own tokens (D22),
+which also refuses an `exp` more than the access token lifetime plus 60 s
+after the host clock (D28). No endpoint issues a token yet. The
+validator does not yet require `iat`, `jti` and `client_id`
+(janiform#32).
 
 ## Context
 Janiform already validates JWT access tokens as a resource server

@@ -104,10 +104,178 @@ pub struct Config {
     pub session_ttl: Duration,
 }
 
-/// The configuration was rejected by [`crate::Janiform::new`].
+/// The configuration was rejected by [`crate::Janiform::new`] or
+/// [`crate::Janiform::with_authorization_server`].
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
     /// `session_ttl` is zero, so every session would be born expired.
     #[error("session_ttl must be greater than zero")]
     ZeroSessionTtl,
+    /// A lifetime or interval of [`AuthorizationServerConfig`] is zero.
+    #[error("{setting} must be greater than zero")]
+    ZeroDuration {
+        /// The setting, by its builder's name, such as `access_token_ttl`.
+        setting: &'static str,
+    },
+    /// The access token lifetime is not a whole number of seconds, so
+    /// `exp − iat` could not equal it in a JWT's whole-second times.
+    #[error("access_token_ttl must be a whole number of seconds")]
+    FractionalAccessTokenTtl,
+    /// The key publish lead is not shorter than the rotation period, so a
+    /// Next key would be made as soon as its Current key.
+    #[error("the key publish lead must be shorter than the key rotation period")]
+    PublishLeadNotBelowRotation,
+    /// [`ProviderConfig::jwks_refetch_interval`], which also spaces the
+    /// reloads of janiform's own validator's copy of the key ring, is not
+    /// shorter than half the key ring deadline: the copy is reloaded from
+    /// half its deadline, so a reload could then be held back until the
+    /// copy was past its deadline, and every own token refused (D28).
+    #[error("jwks_refetch_interval must be shorter than half the key ring deadline")]
+    RefetchIntervalNotBelowHalfDeadline,
+    /// The authorization server's issuer is not an `https` URL with a host
+    /// and no user information, query or fragment (RFC 8414, section 2).
+    #[error("invalid authorization server issuer: {reason}")]
+    InvalidIssuer {
+        /// Why the issuer was refused.
+        reason: String,
+    },
+    /// The issuer's origin differs from [`ProviderConfig::redirect_url`]'s;
+    /// janiform's cookies are `__Host-` cookies, bound to one origin.
+    #[error("the authorization server issuer must share its origin with the redirect URL")]
+    IssuerOrigin,
+    /// [`ProviderConfig::redirect_url`] is not a URL, so the issuer's
+    /// origin cannot be compared with it.
+    #[error("invalid redirect URL: {reason}")]
+    InvalidRedirectUrl {
+        /// Why the redirect URL was refused.
+        reason: String,
+    },
+    /// The issuer is the upstream provider's issuer, so a client's
+    /// principal and a user's could not be told apart (ADR-0017).
+    #[error("the authorization server issuer must differ from the upstream issuer")]
+    IssuerIsUpstream,
+    /// The authorization server names no resource to issue tokens for.
+    #[error("the authorization server names no resource")]
+    NoResource,
+    /// A resource is not one a resource server accepts (ADR-0011).
+    #[error("invalid resource {resource:?}: {reason}")]
+    InvalidResource {
+        /// The resource as given.
+        resource: String,
+        /// Why it was refused.
+        reason: String,
+    },
+}
+
+/// The default [`AuthorizationServerConfig::access_token_ttl`]: 5 minutes
+/// (D6).
+pub const DEFAULT_ACCESS_TOKEN_TTL: Duration = Duration::from_secs(5 * 60);
+/// The default [`AuthorizationServerConfig::key_rotation_period`]: 6 hours
+/// (D6).
+pub const DEFAULT_KEY_ROTATION_PERIOD: Duration = Duration::from_secs(6 * 60 * 60);
+/// The default [`AuthorizationServerConfig::key_publish_lead`]: 1 hour (D6).
+pub const DEFAULT_KEY_PUBLISH_LEAD: Duration = Duration::from_secs(60 * 60);
+/// The default [`AuthorizationServerConfig::key_ring_deadline`]: 5 minutes
+/// (D28).
+pub const DEFAULT_KEY_RING_DEADLINE: Duration = Duration::from_secs(5 * 60);
+
+/// Janiform's authorization server: its issuer, the resources it issues
+/// access tokens for, and its lifetimes. Given to
+/// [`Janiform::with_authorization_server`](crate::Janiform::with_authorization_server),
+/// which checks it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizationServerConfig {
+    issuer: String,
+    resources: Vec<String>,
+    access_token_ttl: Duration,
+    key_rotation_period: Duration,
+    key_publish_lead: Duration,
+    key_ring_deadline: Duration,
+}
+
+impl AuthorizationServerConfig {
+    /// An authorization server with issuer `issuer`, an `https` URL on the
+    /// origin of [`ProviderConfig::redirect_url`], issuing for `resources`,
+    /// each the canonical URI of a resource, compared verbatim with a
+    /// token's `aud` (ADR-0013). Every lifetime has its default.
+    pub fn new<I, S>(issuer: impl Into<String>, resources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            issuer: issuer.into(),
+            resources: resources.into_iter().map(Into::into).collect(),
+            access_token_ttl: DEFAULT_ACCESS_TOKEN_TTL,
+            key_rotation_period: DEFAULT_KEY_ROTATION_PERIOD,
+            key_publish_lead: DEFAULT_KEY_PUBLISH_LEAD,
+            key_ring_deadline: DEFAULT_KEY_RING_DEADLINE,
+        }
+    }
+
+    /// Replaces the access token lifetime ([`DEFAULT_ACCESS_TOKEN_TTL`] by
+    /// default): `exp − iat` of every token. A whole number of seconds,
+    /// not zero. It is also how long a Retired key stays published
+    /// (ADR-0014).
+    pub fn with_access_token_ttl(mut self, ttl: Duration) -> Self {
+        self.access_token_ttl = ttl;
+        self
+    }
+
+    /// Replaces how long a signing key is Current before the next one
+    /// takes over ([`DEFAULT_KEY_ROTATION_PERIOD`] by default). Not zero.
+    pub fn with_key_rotation_period(mut self, period: Duration) -> Self {
+        self.key_rotation_period = period;
+        self
+    }
+
+    /// Replaces how long a Next key is published before it signs
+    /// ([`DEFAULT_KEY_PUBLISH_LEAD`] by default). Not zero, and shorter
+    /// than the rotation period.
+    pub fn with_key_publish_lead(mut self, lead: Duration) -> Self {
+        self.key_publish_lead = lead;
+        self
+    }
+
+    /// Replaces the hard deadline of janiform's own validator's copy of the
+    /// key ring ([`DEFAULT_KEY_RING_DEADLINE`] by default): measured on the
+    /// clock's monotonic reading from the last successful load, it refuses
+    /// every bearer token once the copy is that old, until a reload
+    /// succeeds, and it reloads from half that age (D28). Not zero, and
+    /// more than twice [`ProviderConfig::jwks_refetch_interval`], which
+    /// spaces those reloads.
+    pub fn with_key_ring_deadline(mut self, deadline: Duration) -> Self {
+        self.key_ring_deadline = deadline;
+        self
+    }
+
+    /// The issuer, as given.
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    /// The resources tokens are issued for, as given.
+    pub fn resources(&self) -> &[String] {
+        &self.resources
+    }
+
+    /// The access token lifetime.
+    pub fn access_token_ttl(&self) -> Duration {
+        self.access_token_ttl
+    }
+
+    /// The key rotation period.
+    pub fn key_rotation_period(&self) -> Duration {
+        self.key_rotation_period
+    }
+
+    /// The key publish lead.
+    pub fn key_publish_lead(&self) -> Duration {
+        self.key_publish_lead
+    }
+
+    /// The own key ring's hard deadline.
+    pub fn key_ring_deadline(&self) -> Duration {
+        self.key_ring_deadline
+    }
 }

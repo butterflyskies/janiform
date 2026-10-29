@@ -1,7 +1,8 @@
 # ADR-0016: Clients are pre-registered first, then Client ID Metadata Documents; DCR last, if at all
 
 ## Status
-Proposed (#25). Nothing here is built.
+Proposed (#25). Nothing here is built; increment 1 has no clients.
+Pre-registered clients arrive with increment 2.
 
 ## Context
 A client needs a `client_id` the authorization server recognizes. The MCP

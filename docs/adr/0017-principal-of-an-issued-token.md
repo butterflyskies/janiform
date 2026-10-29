@@ -1,10 +1,14 @@
 # ADR-0017: A token janiform issues names the same principal its session would
 
 ## Status
-Proposed (#25). Nothing here is built. The whole of this ADR is D1,
-**Decided (D1)** by the maintainer in the #30 design thread as
-proposed. It would amend AGENTS.md invariant 3 and ADR-0010's "issuer is
-the configured issuer" when built.
+Proposed (#25). The whole of this ADR is D1, **Decided (D1)** by the
+maintainer in the #30 design thread as proposed. Increment 1 built it
+for janiform's own tokens: a user's token carries `jf_idp`, a client's
+none (`src/issuer.rs`), and the own validator maps the principal by it
+after every other check, refusing an unconfigured value with `upstream`
+(`src/bearer.rs`); external mode never reads the claim. It amends
+AGENTS.md invariant 3, now updated, and ADR-0010's "issuer is the
+configured issuer".
 
 ## Context
 `Principal { subject, issuer, session }` (`src/principal.rs`) names a

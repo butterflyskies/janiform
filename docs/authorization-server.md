@@ -783,8 +783,11 @@ ADR-0014 records this.
   advisory ignores in `deny.toml`, each of which rests on janiform doing
   no private-key operation with those crates.
 - **States**: Next (published, not signing; at most one), Current
-  (published, signing; exactly one), Retired (published until
-  `retired_at` + access token lifetime). The ring has a generation number.
+  (published, signing; exactly one), Retired (published for at least
+  `retired_at` + access token lifetime, and removed at the ring's first
+  write after that, not by the clock; ADR-0014 has the open question
+  this raises for a leaked Retired key). The ring has a generation
+  number.
 - **The published key set** (`GET {issuer}/jwks`) holds the public half
   of every Next, Current and Retired key: `kty` `OKP`, `crv` `Ed25519`,
   `x`, `use` `sig`, `alg` `EdDSA`, `kid`. Never `d`. In normal rotation
@@ -818,17 +821,28 @@ ADR-0014 records this.
   Current becomes Retired; expired Retired keys are dropped. Two
   instances racing write one ring; the loser uses the ring that won. The
   host may also rotate at once (`rotate_signing_key(compromised)`, new);
-  with `compromised` the Current key is dropped instead of retired.
+  with `compromised` the Current key is dropped instead of retired, the
+  Next key is dropped instead of promoted, since a compromise yields
+  both seeds, and a new key becomes Current (ADR-0014).
   Because every signing starts from `load()`, an instance other than the
   one the host called signs with the new key from its next issuance; it
   does not wait for its own clock rule.
 - **Janiform's own validator** reloads the ring from the store on an
   unknown `kid`, under ADR-0008's rules: reject-only precheck first, at
-  most once per interval on the host clock, one reload at a time, the
-  reload replaces the cache. Every instance sharing the store accepts a
-  new key from its first token, unless an attacker has spent that
-  instance's interval with forged unknown-`kid` tokens, which ADR-0010
-  already accepts as a bound.
+  most once per interval on the host clock, one reload at a time (a
+  request that finds one running does not wait for it, and is refused
+  if the copy lacks the key), the reload replaces the cache. Every instance sharing the store accepts a
+  new key from its first token, with two exceptions. An attacker may
+  have spent that instance's interval with forged unknown-`kid` tokens,
+  which ADR-0010 already accepts as a bound. And a valid token signed by
+  a key the copy lacks (a new key with no publish lead, after a
+  compromise rotation or a host rotation with no Next key) is refused
+  with 401 if it arrives while another request's reload is running,
+  even when that reload brings the key in. It verifies once that reload
+  has finished. The refused request spends no interval. Waiting for the
+  reload instead would let a store whose load hangs hold every such
+  request open; a bounded wait needs a timer, which janiform's
+  dependencies do not carry.
 - **A remote validator** (another process, a `resource_server` pointed
   at this issuer over HTTP)
   sees the key set only through ADR-0008's refetch. The Retired window is
@@ -958,7 +972,15 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 | `replace(expected_generation, KeyRing) -> Replaced \| Conflict` | compare-and-set on the generation |
 
 `KeyRing` and its keys have redacted `Debug` impls, as `SessionId` and
-`ProviderConfig` do. `MemoryGrantStore` and `MemorySigningKeyStore` hold
+`ProviderConfig` do. A host reads a ring through `KeyRing::generation`
+and `KeyRing::keys`, and a key through `SigningKey::kid`,
+`SigningKey::state` (`KeyState`: Next, Current or Retired) and
+`SigningKey::created_at`, for example to confirm what a compromise
+rotation dropped; none of them shows a seed. `load` should fail rather
+than hang: janiform sets no timeout on it. While one request's reload
+runs, no other request waits for it: past the own ring's deadline they
+are refused (D28), and within it they verify against the copy as it is,
+so a token whose key the copy lacks is refused. `MemoryGrantStore` and `MemorySigningKeyStore` hold
 everything under one `Mutex` each, every critical section a single
 operation, recovering from poisoning as `MemorySessionStore` does. A SQL
 store can meet the contract with a transaction around a conditional
@@ -1158,7 +1180,7 @@ that bear on it. A row with no test yet is marked open.
 | §3.1 algorithm verification | the header `alg` must be in `ASYMMETRIC_ALGS`, and the key must fit it; `none` and every HMAC algorithm are refused whatever the key set holds (ADR-0010 check 1) | AGENTS.md invariant 11; `an_hmac_token_is_refused_even_with_a_published_symmetric_key`, `a_symmetric_token_is_refused_even_when_advertised`; invariant 3 (`alg`) |
 | §3.2 appropriate algorithms | issuing: Ed25519 only (**Decided (D4)**, ADR-0014); validating: asymmetric only | invariant 1; `cargo deny check` in increment 1 |
 | §3.3 validate all cryptographic operations | every signature is verified before a claim is read (the reject-only precheck's result is never used as claims); `cty` is refused, so there is no nested JWT whose inner signature could go unchecked; `crit` is refused (ADR-0010 check 2) | invariant 3 (one signature byte, unpublished key); `tests/bearer_model.rs` (`crit`, `cty`) |
-| §3.4 validate cryptographic inputs | EdDSA is verified with ed25519-dalek's `verify_strict`, which refuses small-order public keys and a small-order `R`. Today openidconnect 4.0.1 calls plain `verify` (`core/crypto.rs:149`, from Lain's read of its source), which accepts them; increment 1 switches janiform's own tokens, and upstream tokens stay on openidconnect's Core types, which have no built-in strictness switch (D32) | increment 1, own tokens: a small-order public key, and a small-order `R`, each refused under `verify_strict` and accepted under plain `verify` (open until then) |
+| §3.4 validate cryptographic inputs | EdDSA is verified with ed25519-dalek's `verify_strict`, which refuses small-order public keys and a small-order `R`. openidconnect 4.0.1 calls plain `verify` (`core/crypto.rs:149`, from Lain's read of its source), which accepts them; increment 1 switched janiform's own tokens (`src/bearer.rs`), and upstream tokens stay on openidconnect's Core types, which have no built-in strictness switch (D32) | increment 1, own tokens: `a_small_order_public_key_is_refused_though_plain_verify_accepts_it`, `a_small_order_r_is_refused_though_plain_verify_accepts_it` (`src/bearer.rs`); upstream tokens open |
 | §3.5 key entropy | Ed25519 seeds come from the OS random number generator (ADR-0014) | open |
 | §3.7 UTF-8 | nothing to choose: header and claims are read and written by `serde_json`, which accepts only UTF-8 | none needed |
 | §3.8 validate issuer and subject | `iss` is compared with the configured issuer, never read from the token into the principal; `sub` must be non-empty; `jf_idp` picks among configured upstreams only, and is ignored in external mode (**Decided (D1)**, ADR-0017) | invariants 3 and 24; ADR-0010's issuer and subject cases in `tests/bearer_model.rs`; the D1 proptests of increment 1 |
@@ -1240,7 +1262,8 @@ that bear on it. A row with no test yet is marked open.
   client refuses them once reached (invariant 30), and holds across
   instances because it is part of the store contract.
 - **Key compromise.** `rotate_signing_key(compromised)` stops every
-  instance signing with the key from its next issuance (invariant 10), and
+  instance signing with the key, and with the Next key that leaked
+  beside it, from its next issuance (invariant 10), and
   stops janiform's validators accepting it at their next reload; remote
   validators stop at their next refetch.
 - **Denial of service, storage.** The pending-authorization table is

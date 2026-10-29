@@ -9,6 +9,19 @@
 //! `iat`, `jti` and `client_id`, and, when the resource requires one, the
 //! scope (ADR-0011). A token that fails any of them yields no principal,
 //! and the request carries the challenge its refusal answers with instead.
+//!
+//! With janiform's own authorization server configured (D22), the same
+//! checks run on its tokens with four differences: the key set is the key
+//! ring, read in process and refused past its deadline (D28), the EdDSA
+//! signature is verified with ed25519-dalek's `verify_strict`, which
+//! refuses a small-order public key or `R` that openidconnect's plain
+//! `verify` accepts (D32; an external server's tokens stay on the plain
+//! one), `exp` may be at most the access token lifetime plus 60 s after
+//! the host clock (D28), and the scope check uses the declaration's
+//! hierarchy (ADR-0015).
+//! After every other check the principal is mapped by `jf_idp` (ADR-0017):
+//! a configured upstream gives the user's principal, no claim gives the
+//! client's, and anything else is refused.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -26,8 +39,10 @@ use crate::clock::Clock;
 use crate::config::ProviderConfig;
 use crate::jwks::{holds, KeySet};
 use crate::oidc::{discover, issuer_url, provider_client, OidcError, ASYMMETRIC_ALGS};
+use crate::own_keys::OwnKeys;
 use crate::principal::{IssuerId, Principal, SubjectId};
 use crate::resource::{Challenge, Challenges, ProtectedResource};
+use crate::scopes::Scopes;
 
 /// Why a token was refused. Logged at `debug` by its tag, never with the
 /// token or anything read from it.
@@ -65,6 +80,17 @@ pub(crate) enum Refusal {
     /// The token is valid but its `scope` does not grant the one the
     /// resource requires.
     Scope,
+    /// Janiform's own key ring copy is past its deadline (D28): every
+    /// token is refused until a reload succeeds.
+    StaleKeys,
+    /// One of janiform's own tokens whose `jf_idp` names no configured
+    /// upstream issuer, or is not a string (ADR-0017).
+    Upstream,
+    /// One of janiform's own tokens whose `exp` is further from the host
+    /// clock than the access token lifetime plus 60 s (D28): a token signed
+    /// with a compromised key may carry any `exp`, and this bounds what is
+    /// left of its life.
+    Lifetime,
 }
 
 impl Refusal {
@@ -85,6 +111,9 @@ impl Refusal {
             Refusal::TokenId => "token_id",
             Refusal::ClientId => "client_id",
             Refusal::Scope => "scope",
+            Refusal::StaleKeys => "stale_keys",
+            Refusal::Upstream => "upstream",
+            Refusal::Lifetime => "lifetime",
         }
     }
 }
@@ -136,12 +165,54 @@ struct Claims {
     /// string, so a token whose `scope` has another shape is not malformed:
     /// it grants no scope.
     scope: Option<serde_json::Value>,
+    /// Read only for janiform's own tokens (ADR-0017), and of any type, so
+    /// that a wrong type is refused as `upstream`, not as malformed.
+    jf_idp: Option<serde_json::Value>,
 }
 
-/// What the claims checks pass on: the subject, and the `scope` claim.
+/// What the claims checks pass on: the subject, the `scope` claim, and,
+/// for janiform's own tokens only, the `jf_idp` claim.
 struct Valid {
     subject: String,
     scope: Option<serde_json::Value>,
+    upstream: Upstream,
+}
+
+/// The `jf_idp` claim of one of janiform's own tokens. It is never read
+/// from an external authorization server's token (ADR-0017).
+enum Upstream {
+    /// No such claim, or a token from an external authorization server.
+    Absent,
+    /// A string.
+    Named(String),
+    /// Present with another type, `null` included.
+    Other,
+}
+
+/// Where the validator's keys come from.
+enum Source {
+    /// The provider's published key set, fetched over HTTP (ADR-0008).
+    Remote { keys: KeySet, http: reqwest::Client },
+    /// Janiform's own key ring, read in process (ADR-0014, D28).
+    Own(Arc<OwnKeys>),
+}
+
+/// How a token's principal is found, after every check has passed.
+enum Mode {
+    /// An external authorization server: the principal's issuer is the
+    /// configured issuer, and `jf_idp` is never read (ADR-0010, ADR-0017).
+    External,
+    /// Janiform's own: `jf_idp` names the user's upstream, or its absence
+    /// makes the token a client's (ADR-0017).
+    Own {
+        /// The configured upstream issuers a `jf_idp` may name.
+        upstreams: Vec<String>,
+        /// The declaration the required scope is checked against.
+        scopes: Scopes,
+        /// The most `exp − now` may be: the access token lifetime plus
+        /// 60 s (D28).
+        max_remaining: Duration,
+    },
 }
 
 /// Whether a `scope` claim grants `required`: it is a string, a list of
@@ -163,10 +234,10 @@ struct Jws<'t> {
 
 /// The bearer token validator for one resource.
 pub(crate) struct Bearer {
-    keys: KeySet,
-    http: reqwest::Client,
-    /// The configured issuer, verbatim: `iss` must equal it, and the
-    /// principal's issuer is it.
+    keys: Source,
+    mode: Mode,
+    /// The configured issuer, verbatim: `iss` must equal it. In external
+    /// mode the principal's issuer is it, and so is a client's in own mode.
     issuer: String,
     /// This resource's canonical URI, verbatim: `aud` must contain it.
     resource: String,
@@ -188,17 +259,48 @@ impl Bearer {
         let http = provider_client(provider)?;
         let metadata = discover(issuer, &http).await?;
         Ok(Self {
-            keys: KeySet::new(
-                metadata.jwks_uri().clone(),
-                metadata.jwks().clone(),
-                provider.jwks_refetch_interval,
-            ),
-            http,
+            keys: Source::Remote {
+                keys: KeySet::new(
+                    metadata.jwks_uri().clone(),
+                    metadata.jwks().clone(),
+                    provider.jwks_refetch_interval,
+                ),
+                http,
+            },
+            mode: Mode::External,
             issuer: provider.issuer_url.clone(),
             resource: resource.resource().to_string(),
             scope: resource.scope().map(str::to_string),
             challenges,
         })
+    }
+
+    /// The validator for janiform's own tokens for `resource` (D22): `iss`
+    /// is the authorization server's issuer, the keys are the ring's copy
+    /// `keys`, a required scope is checked with `scopes`, `upstreams` are
+    /// the issuers a user token's `jf_idp` may name, and `exp` may be at
+    /// most `access_token_ttl` plus 60 s after the host clock (D28).
+    pub(crate) fn own(
+        issuer: &str,
+        keys: Arc<OwnKeys>,
+        upstreams: Vec<String>,
+        scopes: Scopes,
+        access_token_ttl: Duration,
+        resource: &ProtectedResource,
+        challenges: Challenges,
+    ) -> Self {
+        Self {
+            keys: Source::Own(keys),
+            mode: Mode::Own {
+                upstreams,
+                scopes,
+                max_remaining: access_token_ttl + EXP_ALLOWANCE,
+            },
+            issuer: issuer.to_string(),
+            resource: resource.resource().to_string(),
+            scope: resource.scope().map(str::to_string),
+            challenges,
+        }
     }
 
     /// The principal for the request's bearer token, or, when it carries
@@ -215,11 +317,7 @@ impl Bearer {
             return Err(self.challenges.missing());
         };
         match self.verify(token, clock).await {
-            Ok(subject) => Ok(Principal {
-                subject: SubjectId::new(subject),
-                issuer: IssuerId::new(&self.issuer),
-                session: None,
-            }),
+            Ok(principal) => Ok(principal),
             Err(refusal) => {
                 tracing::debug!(reason = refusal.tag(), "bearer token refused");
                 Err(match refusal {
@@ -230,10 +328,18 @@ impl Bearer {
         }
     }
 
-    /// Verifies `token` and returns its subject.
-    async fn verify(&self, token: &str, clock: &Arc<dyn Clock>) -> Result<String, Refusal> {
+    /// Verifies `token` and returns its principal.
+    pub(crate) async fn verify(
+        &self,
+        token: &str,
+        clock: &Arc<dyn Clock>,
+    ) -> Result<Principal, Refusal> {
         let jws = parse(token)?;
-        let cached = self.keys.load();
+        let cached = match &self.keys {
+            Source::Remote { keys, .. } => keys.load(),
+            // Past its deadline the copy refuses every token (D28).
+            Source::Own(own) => own.fresh(clock).await.ok_or(Refusal::StaleKeys)?,
+        };
         let key = match signing_key(&cached, &jws) {
             Ok(key) => key.clone(),
             Err(refusal) => {
@@ -247,31 +353,76 @@ impl Bearer {
                     return Err(refusal);
                 }
                 tracing::debug!("unknown signing key id; refreshing the key set");
-                if !self.keys.refresh(kid, &self.http, clock).await {
+                let reloaded = match &self.keys {
+                    Source::Remote { keys, http } => {
+                        keys.refresh(kid, http, clock).await.then(|| keys.load())
+                    }
+                    Source::Own(own) => {
+                        if own.refresh(kid, clock).await {
+                            own.current()
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let Some(reloaded) = reloaded else {
                     return Err(refusal);
-                }
-                signing_key(&self.keys.load(), &jws)?.clone()
+                };
+                signing_key(&reloaded, &jws)?.clone()
             }
         };
-        key.verify_signature(&jws.alg, jws.signing_input.as_bytes(), &jws.signature)
-            .map_err(|_| Refusal::Signature)?;
+        match &self.keys {
+            // An external authorization server's token: openidconnect's
+            // check, whose EdDSA is ed25519-dalek's plain `verify` (D32).
+            Source::Remote { .. } => key
+                .verify_signature(&jws.alg, jws.signing_input.as_bytes(), &jws.signature)
+                .map_err(|_| Refusal::Signature)?,
+            // Janiform's own: `verify_strict` (D32; RFC 8725, section 3.4).
+            Source::Own(_) => verify_strict(&key, &jws)?,
+        }
         let valid = self.claims(&jws.payload, clock.now())?;
         // Last, so that 403 means the token is valid in every other way.
         // Not part of `claims`, so a token signed by a new key that lacks
         // only the scope still triggers a refetch, and is answered 403.
         if let Some(required) = &self.scope {
-            if !grants(valid.scope.as_ref(), required) {
+            let granted = match &self.mode {
+                Mode::External => grants(valid.scope.as_ref(), required),
+                Mode::Own { scopes, .. } => {
+                    let names: Vec<&str> = match &valid.scope {
+                        Some(serde_json::Value::String(s)) => s.split(' ').collect(),
+                        _ => Vec::new(),
+                    };
+                    scopes.satisfies(&names, &[required.as_str()])
+                }
+            };
+            if !granted {
                 return Err(Refusal::Scope);
             }
         }
-        Ok(valid.subject)
+        // The identity mapping runs only after every check against the
+        // trusted configuration has passed (ADR-0017).
+        let issuer = match (&self.mode, valid.upstream) {
+            (Mode::External, _) => self.issuer.clone(),
+            (Mode::Own { .. }, Upstream::Absent) => self.issuer.clone(),
+            (Mode::Own { upstreams, .. }, Upstream::Named(named)) => upstreams
+                .iter()
+                .find(|u| **u == named)
+                .cloned()
+                .ok_or(Refusal::Upstream)?,
+            (Mode::Own { .. }, Upstream::Other) => return Err(Refusal::Upstream),
+        };
+        Ok(Principal {
+            subject: SubjectId::new(valid.subject),
+            issuer: IssuerId::new(issuer),
+            session: None,
+        })
     }
 
     /// Checks the claims in order: issuer, audience, expiry, not-before,
     /// subject, issued-at, token id, client id. Returns the subject and
     /// the `scope` claim.
     fn claims(&self, payload: &[u8], now: SystemTime) -> Result<Valid, Refusal> {
-        let (claims, _): (Claims, _) = object(payload).ok_or(Refusal::Malformed)?;
+        let (claims, names): (Claims, _) = object(payload).ok_or(Refusal::Malformed)?;
         if claims.iss.as_deref() != Some(self.issuer.as_str()) {
             return Err(Refusal::Issuer);
         }
@@ -282,6 +433,16 @@ impl Bearer {
         let exp = claims.exp.and_then(instant).ok_or(Refusal::Expired)?;
         if now >= exp {
             return Err(Refusal::Expired);
+        }
+        // D28: `exp − now ≤ access token lifetime + 60 s`, for janiform's
+        // own tokens, whatever `exp` a forged one carries.
+        if let Mode::Own { max_remaining, .. } = &self.mode {
+            if exp
+                .duration_since(now)
+                .is_ok_and(|left| left > *max_remaining)
+            {
+                return Err(Refusal::Lifetime);
+            }
         }
         if let Some(nbf) = claims.nbf {
             let nbf = instant(nbf).ok_or(Refusal::NotYetValid)?;
@@ -310,9 +471,19 @@ impl Bearer {
         Ok(Valid {
             subject,
             scope: claims.scope,
+            upstream: match (&self.mode, claims.jf_idp) {
+                (Mode::External, _) => Upstream::Absent,
+                (Mode::Own { .. }, _) if !names.contains("jf_idp") => Upstream::Absent,
+                (Mode::Own { .. }, Some(serde_json::Value::String(s))) => Upstream::Named(s),
+                (Mode::Own { .. }, _) => Upstream::Other,
+            },
         })
     }
 }
+
+/// What D28 allows `exp − now` beyond the access token lifetime, for
+/// janiform's own tokens: 60 s.
+pub(crate) const EXP_ALLOWANCE: Duration = Duration::from_secs(60);
 
 /// The instant `secs` seconds after the epoch (a JWT NumericDate). `None`
 /// for a negative or non-finite value.
@@ -464,6 +635,40 @@ fn signing_key<'s>(
         (Some(key), None) => Ok(key),
         _ => Err(Refusal::NoKey),
     }
+}
+
+/// Verifies the signature of one of janiform's own tokens with
+/// ed25519-dalek's `verify_strict` (D32), in place of openidconnect's
+/// check, whose plain `verify` accepts a small-order public key or a
+/// small-order `R` (RFC 8725, section 3.4). `key` is the one
+/// [`signing_key`] chose, so it fits the token's algorithm; the algorithm
+/// must still be EdDSA and the key an `OKP` `Ed25519` key with a 32-byte
+/// `x`. Any failure is a [`Refusal::Signature`], as openidconnect's is.
+fn verify_strict(key: &CoreJsonWebKey, jws: &Jws<'_>) -> Result<(), Refusal> {
+    if jws.alg != CoreJwsSigningAlgorithm::EdDsa {
+        return Err(Refusal::Signature);
+    }
+    // openidconnect keeps a key's members to itself; its serialized form
+    // is the JWK (RFC 8037, section 2).
+    let jwk = serde_json::to_value(key).map_err(|_| Refusal::Signature)?;
+    let member = |name: &str| jwk.get(name).and_then(serde_json::Value::as_str);
+    if member("kty") != Some("OKP") || member("crv") != Some("Ed25519") {
+        return Err(Refusal::Signature);
+    }
+    let x: [u8; 32] = member("x")
+        .and_then(|x| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(x)
+                .ok()
+        })
+        .and_then(|x| x.try_into().ok())
+        .ok_or(Refusal::Signature)?;
+    let public = ed25519_dalek::VerifyingKey::from_bytes(&x).map_err(|_| Refusal::Signature)?;
+    let signature =
+        ed25519_dalek::Signature::from_slice(&jws.signature).map_err(|_| Refusal::Signature)?;
+    public
+        .verify_strict(jws.signing_input.as_bytes(), &signature)
+        .map_err(|_| Refusal::Signature)
 }
 
 /// Whether `key` may verify a signature made with `alg`.
@@ -757,5 +962,181 @@ mod tests {
                 prop_assert_eq!(bearer_token(&headers).map(str::to_string), model(&all));
             }
         }
+    }
+}
+
+/// D32: janiform's own tokens are verified with `verify_strict`. Each
+/// small-order input below is accepted by openidconnect's check, the plain
+/// `verify` an external authorization server's token still gets, and
+/// refused on the own-token path, so the tests see that the switch matters
+/// (RFC 8725, section 3.4).
+#[cfg(test)]
+mod strict {
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    use base64::Engine as _;
+    use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+    use curve25519_dalek::scalar::Scalar;
+    use curve25519_dalek::traits::Identity as _;
+    use openidconnect::core::{CoreJsonWebKey, CoreJsonWebKeySet, CoreJwsSigningAlgorithm};
+    use openidconnect::JsonWebKey as _;
+    use serde_json::json;
+    use sha2::{Digest as _, Sha512};
+
+    use super::{Bearer, Refusal};
+    use crate::clock::{Clock, ManualClock};
+    use crate::keys::{KeyState, SigningKey};
+    use crate::own_keys::OwnKeys;
+    use crate::resource::{check_resource, Challenges, ProtectedResource};
+    use crate::scopes::{DefaultScopes, Scopes};
+
+    const ISSUER: &str = "https://app.test/oauth";
+    const RESOURCE: &str = "https://app.test/mcp";
+    const KID: &str = "test-key";
+    const T0: u64 = 2_000_000_000;
+
+    /// The identity point (0, 1), encoded as RFC 8032, section 5.1.2
+    /// encodes a point: `y` = 1 little-endian, with the sign bit of `x` = 0
+    /// clear. It has order 1, so it is small-order: ed25519-dalek 2.2.0's
+    /// `verify_strict` refuses it as a public key or as `R`
+    /// (`src/verifying.rs`, line 370), and its plain `verify` does not.
+    const IDENTITY: [u8; 32] = {
+        let mut b = [0; 32];
+        b[0] = 1;
+        b
+    };
+
+    fn b64(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    /// The signing input of a token that passes every check but the
+    /// signature: header, then claims, each base64url.
+    fn signing_input(kid: &str) -> String {
+        let header = json!({"alg": "EdDSA", "typ": "at+jwt", "kid": kid});
+        let claims = json!({
+            "iss": ISSUER,
+            "sub": "user-1",
+            "aud": RESOURCE,
+            "exp": T0 + 30,
+            "iat": T0,
+            "jti": "jti-1",
+            "client_id": "mcp-client",
+        });
+        format!(
+            "{}.{}",
+            b64(header.to_string().as_bytes()),
+            b64(claims.to_string().as_bytes())
+        )
+    }
+
+    /// A published-shape `OKP` `Ed25519` JWK with public key `x`.
+    fn jwk(x: &[u8; 32]) -> CoreJsonWebKey {
+        serde_json::from_value(json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": b64(x),
+            "use": "sig",
+            "alg": "EdDSA",
+            "kid": KID,
+        }))
+        .unwrap()
+    }
+
+    /// `R ‖ S`, the 64-byte Ed25519 signature (RFC 8032, section 5.1.6).
+    fn signature(r: &[u8; 32], s: &Scalar) -> Vec<u8> {
+        [&r[..], &s.to_bytes()[..]].concat()
+    }
+
+    /// Whether openidconnect's check, ed25519-dalek's plain `verify`
+    /// (openidconnect 4.0.1, `core/crypto.rs`, line 164), accepts it.
+    fn plain(key: &CoreJsonWebKey, input: &str, sig: &[u8]) -> bool {
+        key.verify_signature(&CoreJwsSigningAlgorithm::EdDsa, input.as_bytes(), sig)
+            .is_ok()
+    }
+
+    /// Janiform's own validator, holding only `key`, on the token
+    /// `input.sig`.
+    async fn own(key: CoreJsonWebKey, input: &str, sig: &[u8]) -> Result<(), Refusal> {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(T0);
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(t0));
+        let keys = Arc::new(OwnKeys::holding(CoreJsonWebKeySet::new(vec![key]), &clock));
+        let checked = check_resource(RESOURCE).unwrap();
+        let bearer = Bearer::own(
+            ISSUER,
+            keys,
+            Vec::new(),
+            Scopes::new([], DefaultScopes::None).unwrap(),
+            Duration::from_secs(60),
+            &ProtectedResource::new(RESOURCE),
+            Challenges::new(&checked.metadata_url, None),
+        );
+        let token = format!("{input}.{}", b64(sig));
+        bearer.verify(&token, &clock).await.map(|_| ())
+    }
+
+    /// A small-order public key: the identity `A`. With `R` = [r]B and
+    /// S = r, plain `verify`'s check [S]B = R + [k]A holds for any message,
+    /// since [k]A is the identity. `R` is of prime order, so only the key
+    /// is at fault.
+    #[tokio::test]
+    async fn a_small_order_public_key_is_refused_though_plain_verify_accepts_it() {
+        assert_eq!(EdwardsPoint::identity().compress().to_bytes(), IDENTITY);
+        let a = CompressedEdwardsY(IDENTITY).decompress().unwrap();
+        assert!(a.is_small_order());
+        let r = Scalar::from_bytes_mod_order([7; 32]);
+        let big_r = EdwardsPoint::mul_base(&r);
+        assert!(!big_r.is_small_order());
+        let sig = signature(&big_r.compress().to_bytes(), &r);
+        let key = jwk(&IDENTITY);
+        let input = signing_input(KID);
+
+        assert!(plain(&key, &input, &sig), "plain verify refuses it");
+        assert_eq!(own(key, &input, &sig).await, Err(Refusal::Signature));
+    }
+
+    /// A small-order `R`: the identity. With A = [a]B for a known `a`, and
+    /// S = k·a where k = SHA-512(R ‖ A ‖ M) mod ℓ (RFC 8032, section
+    /// 5.1.7), plain `verify`'s check [S]B = R + [k]A holds: both sides are
+    /// [k·a]B. `A` is of prime order, so only `R` is at fault.
+    #[tokio::test]
+    async fn a_small_order_r_is_refused_though_plain_verify_accepts_it() {
+        let a = Scalar::from_bytes_mod_order([9; 32]);
+        let big_a = EdwardsPoint::mul_base(&a);
+        assert!(!big_a.is_small_order());
+        let public = big_a.compress().to_bytes();
+        let input = signing_input(KID);
+        let k = Scalar::from_bytes_mod_order_wide(
+            &Sha512::new()
+                .chain_update(IDENTITY)
+                .chain_update(public)
+                .chain_update(input.as_bytes())
+                .finalize()
+                .into(),
+        );
+        let sig = signature(&IDENTITY, &(k * a));
+        let key = jwk(&public);
+
+        assert!(plain(&key, &input, &sig), "plain verify refuses it");
+        assert_eq!(own(key, &input, &sig).await, Err(Refusal::Signature));
+    }
+
+    /// An ordinary token, signed by a ring key as the issuer signs, is
+    /// still accepted.
+    #[tokio::test]
+    async fn an_ordinary_own_token_is_still_accepted() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(T0);
+        let signer = SigningKey::new([3; 32], t0, KeyState::Current { since: t0 });
+        let input = signing_input(signer.kid());
+        let sig = signer.sign(input.as_bytes());
+        let key = signer.verification_key();
+
+        assert!(plain(&key, &input, &sig));
+        assert_eq!(own(key.clone(), &input, &sig).await, Ok(()));
+        // And one changed byte of it is refused.
+        let mut bad = sig.clone();
+        bad[40] ^= 1;
+        assert_eq!(own(key, &input, &bad).await, Err(Refusal::Signature));
     }
 }

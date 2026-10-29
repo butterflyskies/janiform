@@ -1,8 +1,16 @@
 # ADR-0015: The host declares its scopes once; janiform ships none
 
 ## Status
-Proposed (#25, with #26 folded in). Nothing here is built. When built, it
-amends ADR-0011 (janiform#29, merged as `70a7c38`), "One scope, so no hierarchy".
+Proposed (#25, with #26 folded in). When built, it amends ADR-0011
+(janiform#29, merged as `70a7c38`), "One scope, so no hierarchy".
+Increment 1 built the declaration: `Scope`, `DefaultScopes`,
+`Scopes::new` with its validation, and `Scopes::satisfies`
+(`src/scopes.rs`). Issuance refuses an undeclared name, the
+authorization server metadata value lists every name, and with an
+authorization server `resource_server` requires a declared scope,
+checks it with `satisfies` and lists the advertised names. The token
+endpoint, the consent page and the defaults' use at a request are not
+built.
 
 ## Context
 Scopes are named in five places in an authorization server and the

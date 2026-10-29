@@ -1,7 +1,18 @@
 # ADR-0014: Ed25519 signing keys, rotated through the key store with overlap
 
 ## Status
-Proposed (#25). Nothing here is built.
+Proposed (#25). Increment 1 built the Ed25519 keys from 32-byte seeds
+with RFC 7638 key ids, the three-state ring, lazy rotation by
+compare-and-set before each signing with the 30 s signing budget, and
+`rotate_signing_key(compromised)` (`src/keys.rs`, `src/issuer.rs`); and
+the own validator's copy of the ring (`src/own_keys.rs`): reloaded from
+half its deadline and on an unknown `kid`, each on its own stamp of the
+interval, refused past its hard deadline on the monotonic reading (D28),
+and moving only forward in generation. The own validator verifies
+EdDSA with ed25519-dalek's `verify_strict` (D32, RFC 8725 section 3.4;
+`src/bearer.rs`), refusing a small-order public key or `R`; an external
+authorization server's tokens stay on openidconnect's plain `verify`.
+The published key set has no route yet.
 
 ## Context
 Issuing tokens (ADR-0013) means janiform holds private keys for the first
@@ -28,8 +39,11 @@ it are still live.
 - **Algorithm.** **Decided (D4)** by the maintainer in the #30 design
   thread: janiform signs with EdDSA
   over Ed25519 only, through openidconnect's
-  `CoreEdDsaPrivateSigningKey`. No new dependency, and no RSA or ECDSA
-  private-key operation, so neither advisory ignore is reopened. Increment
+  `CoreEdDsaPrivateSigningKey`. No new crate enters the tree: `sha2`
+  (the key id thumbprint) and `ed25519-dalek` (`verify_strict`, D32),
+  both already there through openidconnect, became direct dependencies
+  at the locked versions. There is no RSA or ECDSA private-key
+  operation, so neither advisory ignore is reopened. Increment
   1 runs `cargo deny check` to confirm that no advisory names the Ed25519
   crates at the locked versions; this ADR has not checked it.
 - **Key material and generation.** The ring stores each private key as
@@ -47,8 +61,9 @@ it are still live.
   generation number and keys in three states:
   - **Next**: published, not yet signing. At most one.
   - **Current**: published and signing. Exactly one.
-  - **Retired**: published, no longer signing, until `retired_at` plus
-    the access token lifetime, then removed.
+  - **Retired**: published, no longer signing, for at least `retired_at`
+    plus the access token lifetime; removed at the first write of the
+    ring after that, not by the clock (see the compromise entry below).
 - **The published key set** holds the public half of every Next, Current
   and Retired key, each with `kty` `OKP`, `crv` `Ed25519`, `x`, `use`
   `sig`, `alg` `EdDSA` and `kid` (RFC 8037). It never holds a private
@@ -76,8 +91,35 @@ it are still live.
   never sign with two Current keys of different rings.
 - **The host can rotate now.** A new method rotates at once, through the
   same `replace`. With `compromised`, the Current key is dropped rather
-  than retired, so tokens it signed stop verifying at janiform's own
-  validator at its next reload; the call reloads the calling handle's
+  than retired, and so is the Next key rather than promoted: a
+  compromise of the store or the signer yields every seed in the ring
+  (design page, threat model), so no key that was Next or Current when
+  the rotation first read the ring signs again, whatever state a
+  concurrent rotation has moved it to, and a new key from the OS random
+  number generator becomes Current with no publish lead (review 2740;
+  proposed, for the maintainer to confirm). Retired keys are kept: they
+  never sign again, but a token forged with a leaked one still
+  verifies. Nothing bounds that by the clock alone. Both published sets
+  (`KeyRing::published`, and the own validator's copy in
+  `src/own_keys.rs`) hold every key in the ring with no time check, and
+  an expired Retired key leaves the ring only when the ring is next
+  written: lazy rotation at issuance, or a host rotation. So a leaked
+  Retired key verifies forged tokens until its window has ended **and**
+  something has next written the ring, and after that write at each
+  instance until its copy next reloads: up to `key_ring_deadline` after
+  the write. In increment 1 nothing issues,
+  so without another host rotation that is unbounded. D28's `exp − now`
+  rule bounds the life of each forged token, not how long new ones can
+  be minted. **Open, for the maintainer:** whether to drop the Retired
+  keys at a compromise too, which refuses live tokens they signed; or
+  to drop expired Retired keys by the clock wherever the ring is
+  published and when the validator takes a ring, which would bound a
+  leaked Retired key at its retirement plus the access token lifetime,
+  plus up to `key_ring_deadline` at an instance whose copy took the ring
+  before the key expired (the copy is checked only when it is taken),
+  without refusing live tokens; or to accept the window as it stands.
+  Tokens the dropped keys signed stop verifying at
+  janiform's own validator at its next reload; the call reloads the calling handle's
   validator itself (other instances: Consequences, D28). Because every signing starts from
   `load()`, every instance sharing the store, not only the one the host
   called, signs with the new key from its next issuance. A signer that
@@ -90,7 +132,9 @@ it are still live.
   (`src/jwks.rs`). An unknown `kid` reloads the ring from the store under
   ADR-0008's rules: only after the reject-only precheck, at most once per
   interval on the host clock, one reload at a time, and the reload
-  replaces the cache. No HTTP request is made. This cache is the
+  replaces the cache. A request that finds a reload of either kind
+  running does not wait for it: it is refused if the copy lacks the
+  key, so a store whose load hangs cannot hold such requests open. No HTTP request is made. This cache is the
   validator's alone; the signer has none.
 - **Retention follows from `load()`; a signing budget bounds staleness**
   (#30 design thread, Ari, Lain and Gwydion). The signer fixes `iat` and
@@ -140,8 +184,16 @@ it are still live.
   cannot name two keys.
 
 ## Consequences
-- Janiform's own validator accepts tokens across a rotation with no
-  refusals, on every instance that shares the store; increment 1's model
+- Janiform's own validator accepts tokens across a rotation on every
+  instance that shares the store, with one refusal. A new key with no
+  publish lead (a compromise rotation, or a host rotation with no Next
+  key) is missing from another instance's copy until it reloads. The
+  first token signed by it reloads the copy; a valid token signed by it
+  that arrives while that reload runs is refused with 401, because no
+  request waits behind another's reload (`src/own_keys.rs`). The
+  refusal covers only the requests that arrive during the reload, and
+  spends no interval; the same token verifies once the reload has
+  finished. Increment 1's model
   test drives random rotations (by the clock and by the host call, through
   either of two handles on one store), issuances and clock moves against
   a model of the three states, and checks that no issuance after a

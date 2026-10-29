@@ -1,0 +1,184 @@
+//! The key store contract of `MemorySigningKeyStore` (ADR-0012), a key
+//! ring's stored form, and the authorization server's settings and their
+//! defaults (D6, D28). Issuance and rotation are tested inside the crate
+//! (`src/issuer.rs`), since no public function issues a token (D26).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use janiform::{
+    AuditMode, AuthorizationServerConfig, CompareAndSet, Config, ConfigError, DefaultScopes,
+    Janiform, KeyRing, KeyState, MemorySessionStore, MemorySigningKeyStore, ProviderConfig, Scopes,
+    SigningKeyError, SigningKeyStore,
+};
+
+/// A stored ring written out by hand: generation 4, one Current key with
+/// seed bytes 1 and one Retired key with seed bytes 2.
+fn stored_ring() -> serde_json::Value {
+    use base64::Engine as _;
+    let seed = |b: u8| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([b; 32]);
+    let t = serde_json::json!({ "secs_since_epoch": 2_000_000_000u64, "nanos_since_epoch": 0 });
+    serde_json::json!({
+        "generation": 4,
+        "keys": [
+            { "seed": seed(1), "created_at": t, "state": { "state": "current", "since": t } },
+            { "seed": seed(2), "created_at": t, "state": { "state": "retired", "at": t } },
+        ],
+    })
+}
+
+#[tokio::test]
+async fn a_store_never_written_holds_the_empty_ring_at_generation_zero() {
+    let store = MemorySigningKeyStore::default();
+    let ring = store.load().await.unwrap();
+    assert_eq!(ring.generation(), 0);
+    assert!(ring.keys().is_empty());
+    assert_eq!(ring, KeyRing::default());
+}
+
+#[tokio::test]
+async fn replace_writes_only_over_the_expected_generation() {
+    let store = MemorySigningKeyStore::default();
+    let ring: KeyRing = serde_json::from_value(stored_ring()).unwrap();
+    assert_eq!(
+        store.replace(3, ring.clone()).await.unwrap(),
+        CompareAndSet::Conflict
+    );
+    assert_eq!(store.load().await.unwrap(), KeyRing::default());
+    assert_eq!(
+        store.replace(0, ring.clone()).await.unwrap(),
+        CompareAndSet::Replaced
+    );
+    assert_eq!(store.load().await.unwrap(), ring);
+    // The stored ring is now at generation 4: 0 no longer matches.
+    assert_eq!(
+        store.replace(0, KeyRing::default()).await.unwrap(),
+        CompareAndSet::Conflict
+    );
+    assert_eq!(store.load().await.unwrap(), ring);
+}
+
+#[test]
+fn a_ring_reads_back_from_its_stored_form_and_refuses_an_invalid_one() {
+    let ring: KeyRing = serde_json::from_value(stored_ring()).unwrap();
+    assert_eq!(ring.generation(), 4);
+    let states: Vec<_> = ring.keys().iter().map(|k| k.state()).collect();
+    assert!(matches!(states[0], KeyState::Current { .. }));
+    assert!(matches!(states[1], KeyState::Retired { .. }));
+    assert_ne!(ring.keys()[0].kid(), ring.keys()[1].kid());
+    let back: KeyRing = serde_json::from_value(serde_json::to_value(&ring).unwrap()).unwrap();
+    assert_eq!(back, ring);
+
+    let mut no_current = stored_ring();
+    no_current["keys"][0]["state"] = no_current["keys"][1]["state"].clone();
+    assert!(serde_json::from_value::<KeyRing>(no_current).is_err());
+    let mut short_seed = stored_ring();
+    short_seed["keys"][0]["seed"] = serde_json::json!("AAAA");
+    assert!(serde_json::from_value::<KeyRing>(short_seed).is_err());
+}
+
+#[test]
+fn a_rings_debug_output_never_shows_a_seed() {
+    use base64::Engine as _;
+    let ring: KeyRing = serde_json::from_value(stored_ring()).unwrap();
+    let shown = format!("{ring:?}");
+    for b in [1u8, 2] {
+        let seed = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([b; 32]);
+        assert!(!shown.contains(&seed), "{shown}");
+    }
+    assert!(shown.contains("<redacted>"), "{shown}");
+}
+
+#[test]
+fn the_authorization_server_settings_have_their_decided_defaults() {
+    let c = AuthorizationServerConfig::new("https://app.test/oauth", ["https://app.test/mcp"]);
+    assert_eq!(c.access_token_ttl(), Duration::from_secs(300));
+    assert_eq!(c.key_rotation_period(), Duration::from_secs(6 * 3600));
+    assert_eq!(c.key_publish_lead(), Duration::from_secs(3600));
+    assert_eq!(c.key_ring_deadline(), Duration::from_secs(300));
+    let c = c
+        .with_access_token_ttl(Duration::from_secs(60))
+        .with_key_ring_deadline(Duration::from_secs(120));
+    assert_eq!(c.access_token_ttl(), Duration::from_secs(60));
+    assert_eq!(c.key_ring_deadline(), Duration::from_secs(120));
+}
+
+fn janiform() -> Janiform {
+    Janiform::new(
+        Config {
+            provider: ProviderConfig::new(
+                "https://idp.test",
+                "app",
+                "https://app.test/auth/callback",
+            ),
+            session_ttl: Duration::from_secs(3600),
+        },
+        Arc::new(MemorySessionStore::default()),
+        AuditMode::DiagnosticOnly,
+    )
+    .unwrap()
+}
+
+#[test]
+fn with_authorization_server_refuses_a_zero_key_ring_deadline() {
+    let got = janiform().with_authorization_server(
+        AuthorizationServerConfig::new("https://app.test/oauth", ["https://app.test/mcp"])
+            .with_key_ring_deadline(Duration::ZERO),
+        Scopes::new([], DefaultScopes::None).unwrap(),
+        Arc::new(MemorySigningKeyStore::default()),
+    );
+    assert_eq!(
+        got.err(),
+        Some(ConfigError::ZeroDuration {
+            setting: "key_ring_deadline"
+        })
+    );
+}
+
+#[tokio::test]
+async fn rotating_without_an_authorization_server_is_an_error() {
+    assert!(matches!(
+        janiform().rotate_signing_key(false).await,
+        Err(SigningKeyError::NotConfigured)
+    ));
+}
+
+#[tokio::test]
+async fn rotating_an_empty_store_leaves_it_empty() {
+    let keys = Arc::new(MemorySigningKeyStore::default());
+    let jf = janiform()
+        .with_authorization_server(
+            AuthorizationServerConfig::new("https://app.test/oauth", ["https://app.test/mcp"]),
+            Scopes::new([], DefaultScopes::None).unwrap(),
+            keys.clone(),
+        )
+        .unwrap();
+    jf.rotate_signing_key(true).await.unwrap();
+    assert_eq!(keys.load().await.unwrap(), KeyRing::default());
+}
+
+/// A redirect URL that does not parse is not an issuer on another origin:
+/// the error says which setting is wrong.
+#[test]
+fn a_malformed_redirect_url_is_not_reported_as_an_origin_mismatch() {
+    let got = Janiform::new(
+        Config {
+            provider: ProviderConfig::new("https://idp.test", "app", "not a url"),
+            session_ttl: Duration::from_secs(3600),
+        },
+        Arc::new(MemorySessionStore::default()),
+        AuditMode::DiagnosticOnly,
+    )
+    .unwrap()
+    .with_authorization_server(
+        AuthorizationServerConfig::new("https://app.test/oauth", ["https://app.test/mcp"]),
+        Scopes::new([], DefaultScopes::None).unwrap(),
+        Arc::new(MemorySigningKeyStore::default()),
+    );
+    let err = got.err();
+    assert_ne!(err, Some(ConfigError::IssuerOrigin));
+    assert!(
+        matches!(err, Some(ConfigError::InvalidRedirectUrl { .. })),
+        "{err:?}"
+    );
+}

@@ -1,8 +1,14 @@
 # ADR-0012: Authorization-server state lives behind host-supplied stores
 
 ## Status
-Proposed (#25). Nothing here is built. D2 and D3 are **Decided** by the
-maintainer in the #30 design thread, as stated below.
+Proposed (#25). D2 and D3 are **Decided** by the maintainer in the #30
+design thread, as stated below. Increment 1 built the key store half:
+`SigningKeyStore` (`load`, and `replace` as a compare-and-set on the
+generation), `KeyStoreError` and `MemorySigningKeyStore` (`src/keys.rs`),
+and the own validator's copy of the ring, which keeps its last ring
+through a failed reload only until its hard deadline (`src/own_keys.rs`).
+`GrantStore`, `MemoryGrantStore`, the browser-leg table and the contract
+tests are not built.
 
 ## Context
 As an authorization server (see [the design](../authorization-server.md)),

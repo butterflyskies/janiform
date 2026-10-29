@@ -7,6 +7,90 @@ release has to change.
 ## Unreleased
 
 ### Added
+- The issuer core of janiform's own authorization server (#25, increment
+  1). `Janiform::with_authorization_server(AuthorizationServerConfig,
+  Scopes, Arc<dyn SigningKeyStore>)` configures it and checks the
+  configuration: an `https` issuer with no query or fragment, on the
+  origin of `ProviderConfig::redirect_url` and not equal to the upstream
+  issuer, at least one resource, each one `ProtectedResource::new`
+  accepts, and non-zero lifetimes. A redirect URL that does not parse
+  is `ConfigError::InvalidRedirectUrl`, not `IssuerOrigin`. `AuthorizationServerConfig::new(issuer,
+  resources)` has `with_access_token_ttl` (default
+  `DEFAULT_ACCESS_TOKEN_TTL`, 5 minutes, whole seconds),
+  `with_key_rotation_period` (`DEFAULT_KEY_ROTATION_PERIOD`, 6 hours),
+  `with_key_publish_lead` (`DEFAULT_KEY_PUBLISH_LEAD`, 1 hour, shorter
+  than the period) and `with_key_ring_deadline`
+  (`DEFAULT_KEY_RING_DEADLINE`, 5 minutes). No endpoint issues tokens
+  yet, and no public function does (D26). See ADR-0012 to ADR-0017.
+- `SigningKeyStore` (`load`, and `replace(expected_generation, ring)`,
+  a compare-and-set answering `CompareAndSet::Replaced` or `Conflict`),
+  `KeyStoreError` and `MemorySigningKeyStore`. `KeyRing`, `SigningKey` and
+  `KeyState` (Next, Current, Retired) are valid by construction (one
+  Current key, at most one Next, no key twice), never show a seed in
+  `Debug`, and serialize for a host's store; the serialized form holds the
+  private seeds. A host reads a ring through `KeyRing::generation` and
+  `KeyRing::keys`, and each key through `SigningKey::kid`,
+  `SigningKey::state` and `SigningKey::created_at`, for example to confirm
+  that a compromise rotation left no key it meant to drop; none of them
+  shows a seed. Keys are Ed25519, made from 32-byte seeds from the
+  operating system's random number generator, with RFC 7638 thumbprints
+  as key ids. The ring rotates lazily at issuance (ADR-0014): a Next key
+  a publish lead before the period ends, then Next to Current and Current
+  to Retired; a Retired key is published for at least one access token
+  lifetime after its retirement, and is removed at the ring's first write
+  after that (an issuance or a rotation), not by the clock. `Janiform::rotate_signing_key(compromised)`
+  rotates at once. With `compromised` it drops the Current key and the
+  Next key, whose seeds a compromise yields together, and makes a new
+  Current key from the operating system's random number generator, so no
+  key that was Next or Current when it ran signs again; that rule is
+  proposed in ADR-0014, for the maintainer to confirm, and what to do
+  with Retired keys at a compromise is open there. It returns
+  `SigningKeyError` on failure.
+- `Scopes::new(entries, DefaultScopes)` declares the host's scopes, with
+  `Scope::new(name, description)`, `implies` and `advertised`, and
+  refuses a malformed or repeated name, `offline_access`, an undeclared
+  implied or default name, a cycle, and an empty default list
+  (`ScopeError`). `Scopes::satisfies(granted, required)` follows the
+  implications. See ADR-0015.
+- With an authorization server configured, `resource_server` validates
+  janiform's own tokens (D22): the authorization server's issuer, its key
+  ring read in process with no discovery, the required scope checked with
+  `Scopes::satisfies`, and the principal named by the token's `jf_idp`
+  among the configured upstream issuers (a user's, with that issuer), or,
+  with no `jf_idp`, the client's, with the authorization server as issuer
+  (ADR-0017). New refusal tags, logged at `debug`: `upstream` (a `jf_idp`
+  naming no configured upstream), `stale_keys` (the validator's copy
+  of the key ring is past its deadline) and `lifetime` (an `exp` more
+  than the access token lifetime plus 60 s after the host clock, D28:
+  `exp − now ≤ access token lifetime + 60 s`). The copy is reloaded from
+  half the deadline and on an unknown key id, measured on the clock's
+  monotonic reading, and a failed reload never resets its age (D28).
+  No request waits for a reload another request is running: past the
+  deadline it is refused, and within it it verifies against the copy as
+  it is, so a token whose key id the copy lacks is refused. That
+  includes a valid token signed by a new key with no publish lead that
+  arrives while another request's reload for it runs; it verifies once
+  that reload has finished. A key store
+  whose `load` hangs therefore holds open only the request running that
+  load, not every request after it; that request still waits with no
+  limit, and a store that can stall bounds its own reads. The
+  two reloads are each limited to one attempt per
+  `ProviderConfig::jwks_refetch_interval`, on separate stamps, so a
+  routine reload never spends the interval that lets a new key's first
+  token reload the copy (ADR-0014). The copy only moves forward in the
+  ring's generation: a ring older than the one it holds, from a late
+  rotation or load, is ignored and does not reset its age. The metadata
+  names the authorization server's issuer and the advertised scopes. The
+  resource must be one the authorization server issues for
+  (`OidcError::InvalidUrl`), and a required scope a declared one
+  (`OidcError::InvalidScope`). Its EdDSA signatures are verified with
+  ed25519-dalek's `verify_strict`, which refuses a small-order public key
+  or `R` (D32, RFC 8725 section 3.4), and a refusal is tagged `signature`
+  as before; an external authorization server's tokens stay on
+  openidconnect's plain `verify`.
+- `Clock::monotonic`, a monotonic reading with a default from `Instant`.
+  `ManualClock` drives it: `advance` moves it with the wall time, and
+  `set` moves the wall time only.
 - `Janiform::resource_server(&ProtectedResource)` builds a resource
   server: its bearer-mode `PrincipalLayer` (`layer()`), a router serving
   its protected resource metadata (RFC 9728) with `GET` at
@@ -107,6 +191,22 @@ release has to change.
   wildcard arm that now covers nothing draws an `unreachable_patterns`
   warning. From now on, a new variant or field on these types is a
   breaking change and is listed here.
+- `ConfigError` gains `ZeroDuration`, `FractionalAccessTokenTtl`,
+  `PublishLeadNotBelowRotation`, `RefetchIntervalNotBelowHalfDeadline`,
+  `InvalidIssuer`, `IssuerOrigin`, `InvalidRedirectUrl`,
+  `IssuerIsUpstream`, `NoResource` and `InvalidResource`. `ConfigError`
+  is no longer `#[non_exhaustive]` (above), so a host that matches it
+  exhaustively adds these arms.
+- `with_authorization_server` refuses a
+  `ProviderConfig::jwks_refetch_interval` that is not shorter than half
+  the key ring deadline (`ConfigError::RefetchIntervalNotBelowHalfDeadline`):
+  the interval also spaces the reloads of the own key ring's copy, due
+  from half its deadline, and could otherwise hold one back until the
+  copy was past it, refusing every own token. The defaults (60 s and
+  300 s) are accepted.
+- A host's own `Clock` that drives `now()` in its tests and wants
+  janiform's key cache ages to follow implements `Clock::monotonic`;
+  without it the default reads `Instant`.
 - The `Principal` extractor's rejection is `PrincipalRejection`, not
   `StatusCode`, so that it can carry the bearer challenge. A host that
   extracts `Result<Principal, StatusCode>` takes
