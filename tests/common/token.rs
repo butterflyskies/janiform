@@ -374,6 +374,34 @@ async fn compose_on(
     sessions: Arc<MemorySessionStore>,
     ttl: u64,
 ) -> (Janiform, Router) {
+    compose_clients(clients(known), audit, clock, keys, grants, sessions, ttl).await
+}
+
+/// The router of a host at [`t0`] whose only clients are `clients`, for a
+/// test that needs a registration the fixtures of [`known`] do not have.
+pub async fn router_with_clients(clients: Clients) -> Router {
+    compose_clients(
+        clients,
+        AuditMode::DiagnosticOnly,
+        Arc::new(ManualClock::new(t0())),
+        Arc::new(MemorySigningKeyStore::default()),
+        Arc::new(MemoryGrantStore::default()),
+        Arc::new(MemorySessionStore::default()),
+        TTL,
+    )
+    .await
+    .1
+}
+
+async fn compose_clients(
+    clients: Clients,
+    audit: AuditMode,
+    clock: Arc<ManualClock>,
+    keys: Arc<dyn SigningKeyStore>,
+    grants: Arc<dyn GrantStore>,
+    sessions: Arc<MemorySessionStore>,
+    ttl: u64,
+) -> (Janiform, Router) {
     let jf = Janiform::new(
         Config {
             provider: ProviderConfig::new(UPSTREAM, "app", REDIRECT),
@@ -388,7 +416,7 @@ async fn compose_on(
         AuthorizationServerConfig::new(ISSUER, RESOURCES)
             .with_access_token_ttl(Duration::from_secs(ttl)),
         scopes(),
-        clients(known),
+        clients,
         grants,
         keys,
     )

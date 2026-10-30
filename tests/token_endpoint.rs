@@ -46,10 +46,10 @@ use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use serde_json::json;
 
 use common::token::{
-    assertion, call, claims, encode, form, host, jwks, known, parts, post_token, router_on,
-    router_with_ttl, scopes, send, session_cookie, sign, ClientKey, FailingKeyStore,
-    ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH, MAX_ASSERTION_LIFETIME, MCP, METADATA_PATH, REDIRECT,
-    T0, TOKEN_PATH, TTL, UPSTREAM,
+    assertion, call, claims, encode, form, header, host, jwks, known, parts, post_token, router_on,
+    router_with_clients, router_with_ttl, scopes, send, session_cookie, sign, ClientKey,
+    FailingKeyStore, ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH, MAX_ASSERTION_LIFETIME, MCP,
+    METADATA_PATH, REDIRECT, T0, TOKEN_PATH, TTL, UPSTREAM,
 };
 
 // ----- End to end -----
@@ -696,6 +696,40 @@ fn a_client_with_a_bad_key_set_or_id_is_refused() {
         .err(),
         Some(ClientError::DuplicateId { id: "svc".into() })
     );
+}
+
+/// A client with two keys, each with its own `kid`, authenticates with
+/// either by naming it: an assertion signed with the second key and naming
+/// its `kid` is answered with a token. With no `kid` there is no single key
+/// to choose, so the same assertion without one is `invalid_client`, 401,
+/// and so is one naming the first key's `kid` but signed with the second.
+#[tokio::test]
+async fn a_client_with_two_keys_is_verified_with_the_key_its_kid_names() {
+    let first = ClientKey::new(5, Some("w1"));
+    let second = ClientKey::new(6, Some("w2"));
+    let router = router_with_clients(
+        Clients::new([
+            Client::private_key_jwt("rotating", jwks(&[&first, &second]))
+                .scopes(["notes:read"])
+                .resources([MCP])
+                .client_credentials(),
+        ])
+        .unwrap(),
+    )
+    .await;
+    let named = sign(&header(&second), &claims("rotating", "two-1", T0), &second);
+    let got = post_token(&router, &form(&named, MCP, None), &[]).await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+    let mut no_kid = header(&second);
+    no_kid.as_object_mut().unwrap().remove("kid");
+    let unnamed = sign(&no_kid, &claims("rotating", "two-2", T0), &second);
+    let got = post_token(&router, &form(&unnamed, MCP, None), &[]).await;
+    assert_eq!(got.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(got.json(), json!({ "error": "invalid_client" }));
+    let misnamed = sign(&header(&first), &claims("rotating", "two-3", T0), &second);
+    let got = post_token(&router, &form(&misnamed, MCP, None), &[]).await;
+    assert_eq!(got.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(got.json(), json!({ "error": "invalid_client" }));
 }
 
 /// A client's `Debug` output names what it may do, never its keys.
