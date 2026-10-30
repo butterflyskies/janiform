@@ -690,4 +690,33 @@ mod tests {
             );
         }
     }
+
+    /// Each issuance failure's audit tag, as the CHANGELOG and AGENTS.md
+    /// document them: these strings are what a host matches on, so each
+    /// variant is pinned to its own.
+    #[test]
+    fn each_issuance_failure_has_its_documented_tag() {
+        use super::{IssueError, SigningKeyError};
+        use crate::keys::KeyStoreError;
+        let boxed = || -> Box<dyn std::error::Error + Send + Sync> { "down".into() };
+        for (err, tag) in [
+            (
+                IssueError::Keys(SigningKeyError::Store(KeyStoreError::Backend(boxed()))),
+                "key_store",
+            ),
+            (IssueError::Keys(SigningKeyError::Contended), "key_store"),
+            (IssueError::Keys(SigningKeyError::Random(boxed())), "random"),
+            (
+                IssueError::Keys(SigningKeyError::NotConfigured),
+                "not_configured",
+            ),
+            (IssueError::Clock, "clock"),
+            (IssueError::UnknownResource, "unknown_resource"),
+            (IssueError::UndeclaredScope, "undeclared_scope"),
+            (IssueError::UnknownUpstream, "unknown_upstream"),
+            (IssueError::EmptyIdentifier, "empty_identifier"),
+        ] {
+            assert_eq!(err.reason(), tag, "{err:?}");
+        }
+    }
 }
