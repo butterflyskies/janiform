@@ -15,13 +15,13 @@
 //! `if !form || headers.contains_key(header::COOKIE) {`, so `/token` reads
 //! the cookie: KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192 (on `7928bdf`).
 //!
-//! Mutants of the second review round (PR #42), each applied as a
-//! one-line edit, the tests run, and reverted. All killed, in
+//! Further mutants, each applied as a one-line edit, the tests run, and
+//! reverted. All killed, in
 //! job 20261029T234139Z-taliesin-janiform-42-r2-mutants-d0326415, at 0c7d1dd (a failing target, cargo exit 101).
 //! - D19a, an issuer path over the app's own: `if url.origin() == issuer.origin() && reserves(path, url.path())` became `if false && url.origin() == …` in `src/lib.rs`: killed;
-//! - 27, the token changed by a cookie: in `check` in `src/token.rs`, `client_id: id,` became `client_id: if headers.contains_key(header::COOKIE) { format!("{id}x") } else { id },` (Gwydion's M4, which survived the status-and-error comparison): killed;
-//! - the key set on a failing store: in `jwks` in `src/token.rs`, `cors(StatusCode::INTERNAL_SERVER_ERROR.into_response())` became `cors(json(StatusCode::OK, &serde_json::json!({ "keys": [] })))` (Gwydion's M10): killed;
-//! - `expires_in` from another lifetime: in `token` in `src/token.rs`, `e.server.config.access_token_ttl().as_secs()` became `MAX_ASSERTION_LIFETIME.as_secs()` (Gwydion's M1): killed.
+//! - 27, the token changed by a cookie: in `check` in `src/token.rs`, `client_id: id,` became `client_id: if headers.contains_key(header::COOKIE) { format!("{id}x") } else { id },` (it survived while the property compared only status and error): killed;
+//! - the key set on a failing store: in `jwks` in `src/token.rs`, `cors(StatusCode::INTERNAL_SERVER_ERROR.into_response())` became `cors(json(StatusCode::OK, &serde_json::json!({ "keys": [] })))`: killed;
+//! - `expires_in` from another lifetime: in `token` in `src/token.rs`, `e.server.config.access_token_ttl().as_secs()` became `MAX_ASSERTION_LIFETIME.as_secs()`: killed.
 
 mod common;
 
@@ -896,9 +896,9 @@ fn app_at(path: &str) -> Router {
 }
 
 /// `compose` refuses an issuer path that would take the app's own sign-in
-/// callback or a same-origin resource from it, naming both paths. This is
-/// Gwydion's probe on PR #42: with the issuer `…/auth` and the redirect
-/// URL `…/auth/callback`, `compose` was `Ok` and `GET /auth/callback` was
+/// callback or a same-origin resource from it, naming both paths. Without
+/// the check, with the issuer `…/auth` and the redirect URL
+/// `…/auth/callback`, `compose` was `Ok` and `GET /auth/callback` was
 /// janiform's empty 404. Paths are matched on whole segments, so `/auth`
 /// covers `/auth` and `/auth/callback`, not `/authx/callback` or
 /// `/authmcp`; a resource on another origin is not the app's path.

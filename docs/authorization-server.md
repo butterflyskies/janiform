@@ -111,7 +111,7 @@ path must not cover the host's own: `compose` refuses an issuer path
 that, on whole segments, is or begins the redirect URL's path or a
 same-origin resource's (`ConfigError::IssuerPathShadows`), so `…/auth`
 beside sign-in at `/auth/callback` is refused, where it would make the
-callback janiform's 404 (Gwydion's probe on PR #42).
+callback janiform's 404.
 **Janiform owns the whole issuer prefix** (**Decided (D19a)**). The host
 does not compose the routes: `compose(app)` takes the host's app router and
 returns one in which janiform's routes and metadata are matched first
