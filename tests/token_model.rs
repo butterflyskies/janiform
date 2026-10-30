@@ -147,7 +147,11 @@ enum Valid {
 #[derive(Debug, Clone, Copy)]
 enum Bad {
     AudOther,
+    /// The issuer, then another audience: the issuer is not the sole
+    /// audience.
     AudIssuerAndOther,
+    /// Another audience, then the issuer.
+    AudOtherAndIssuer,
     AudTokenEndpoint,
     AudMissing,
     AudNumber,
@@ -240,6 +244,7 @@ fn bad() -> impl Strategy<Value = Bad> {
     prop::sample::select(vec![
         Bad::AudOther,
         Bad::AudIssuerAndOther,
+        Bad::AudOtherAndIssuer,
         Bad::AudTokenEndpoint,
         Bad::AudMissing,
         Bad::AudNumber,
@@ -424,6 +429,7 @@ impl Model {
             Shape::Bad(b) => match b {
                 Bad::AudOther => c["aud"] = json!("https://other.test/oauth"),
                 Bad::AudIssuerAndOther => c["aud"] = json!([ISSUER, "https://other.test"]),
+                Bad::AudOtherAndIssuer => c["aud"] = json!(["https://other.test", ISSUER]),
                 Bad::AudTokenEndpoint => c["aud"] = json!(format!("{ISSUER}/token")),
                 Bad::AudMissing => {
                     c.as_object_mut().unwrap().remove("aud");
@@ -768,8 +774,9 @@ fn token_requests_match_the_model() {
 /// The model's corners, each once, so a run of few cases cannot miss one:
 /// the boundaries of `exp`, a replayed `jti` before and at its `exp`, the
 /// same `jti` from two clients, a `typ` with the `application/` prefix,
-/// and a request with no `scope` from a client allowed less than the
-/// declared default.
+/// a request with no `scope` from a client allowed less than the
+/// declared default, and an audience list holding the issuer beside
+/// another audience, in both orders.
 #[test]
 fn the_models_corners_are_each_visited() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -805,6 +812,26 @@ fn the_models_corners_are_each_visited() {
         // No `scope` from `indexer`, which is not allowed the default's
         // `calendar:read`: granted `notes:read` alone.
         plain(0, Jti::New, 60),
+        // The issuer beside another audience, in either order: not the
+        // sole audience, so `invalid_client`.
+        Op::Request(Req {
+            signer: 0,
+            grant: Grant::ClientCredentials,
+            auth: Auth::Assertion(Shape::Bad(Bad::AudIssuerAndOther)),
+            jti: Jti::New,
+            exp_in: 60,
+            resources: vec![0],
+            scope: None,
+        }),
+        Op::Request(Req {
+            signer: 0,
+            grant: Grant::ClientCredentials,
+            auth: Auth::Assertion(Shape::Bad(Bad::AudOtherAndIssuer)),
+            jti: Jti::New,
+            exp_in: 60,
+            resources: vec![0],
+            scope: None,
+        }),
         // A `typ` with the `application/` prefix, in mixed case, is accepted.
         Op::Request(Req {
             signer: 1,
