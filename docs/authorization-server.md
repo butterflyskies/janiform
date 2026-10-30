@@ -1037,7 +1037,7 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 | `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12) |
 | `revoke_token(issuer, jti, until)` / `revocations_since(cursor)` | the revocation list: an entry is written with its expiry; the read returns entries after a cursor, for the poll (D12) |
 | `use_assertion(client, jti, exp, now) -> Fresh \| Replayed` | compare-and-set: at most one caller gets `Fresh` for a client's `jti`, which is then refused as `Replayed` until its `exp` (D21) and kept until `exp` + 60 s, so a caller whose clock is ahead cannot drop a use another instance still sees as live. A `jti` is at most 256 bytes (`MAX_JTI_BYTES`). Entries are bounded by the assertions accepted within the maximum assertion lifetime (D34) plus 60 s; where the `/token` bucket (D12a) is charged, and so the bound under load, is D35, below |
-| `charge_issuance(client, limit, now) -> Charged \| Exhausted { retry_after }` | one linearizable step over two token buckets, the deployment's and `client`'s share (D12a, D35): each kept as `full_at`, the instant it is full again (none: full); a charge is taken at `t`, the later of `now` and the store's clock (the `t` of its last charge) while that clock is at most 60 s (`MAX_CLOCK_SKEW`) past `now`, else `now`; each of the two buckets' `full_at` is lowered to at most `t + C × T` (never more than empty) and kept, whatever the answer; with capacity `C` and interval `T`, a charge fits from `start` = max(`full_at`, `t`) when `start + T − t ≤ C × T`; when it fits both, both become `start + T` and the clock `t`, otherwise nothing more changes and `retry_after` is the longer wait. `retry_after` is the wait on the caller's own clock. A clock behind sees the buckets as the clock ahead left them, and refills nothing more: a bucket holding charges serves it, one the clock ahead emptied makes it wait up to the skew longer; a clock far ahead empties at most the buckets it charged, which refill on the other clocks. A client's bucket may be forgotten once full at the store's clock. Of concurrent charges, no more succeed than the buckets hold |
+| `charge_issuance(client, limit, now) -> Charged \| Exhausted { retry_after }` | one linearizable step over two token buckets, the deployment's and `client`'s share (D12a, D35): each kept as `full_at`, the instant it is full again (none: full); a caller more than 60 s (`MAX_CLOCK_SKEW`) behind the store's clock (the `t` of its last charge) is `ClockDisputed` and moves nothing, until a dispute has lasted 60 s with no trusted charge, when the store gives way (its clock to `now`, every bucket lowered to empty there); otherwise a charge is taken at `t`, the later of `now` and the store's clock; with capacity `C` and interval `T`, a charge fits from `start` = max(`full_at`, `t`) when `start + T − t ≤ C × T`; when it fits both, both become `start + T` and the clock `t`, otherwise nothing more changes and `retry_after` is the longer wait. `retry_after` is the wait on the caller's own clock. No charge lowers a `full_at`. A clock behind by up to 60 s sees the buckets as the clock ahead left them; a clock further off is handled as in D35, below. A client's bucket may be forgotten once full at the store's clock. Of concurrent charges, no more succeed than the buckets hold |
 | `consent` / `put_consent` / `revoke_consent` | remembered consent (D13): a read, and two single writes keyed by principal, client and resource; `put_consent` only for a pre-registered client |
 
 **Where the `/token` bucket is charged** (**Decided (D35)**; the
@@ -1123,37 +1123,75 @@ s more refill: 3 × (100 × (360 + 60) + 1,000) = 3 × 43,000 = **129,000**
 entries, and 100 × 420 + 1,000 = **43,000** `jti` entries. Those are the
 bounds; the first pair holds only with clocks in step.
 
-The buckets refill on the latest of the
-callers' host clocks within the runbook's skew: the store takes each
-charge at the later of its `now` and its own clock, the time of its
-last charge, while that clock is at most 60 s (`MAX_CLOCK_SKEW`) past
-`now`. A call from an instance whose clock is behind (by up to 60 s,
-the multi-instance runbook, item 4) then sees the buckets as the
-instance ahead left them. While they hold charges it is served: on its
-own clock they would look up to 60 s from full, and it would refuse
-every request for the skew. When the instance ahead has emptied a
-bucket and gone quiet, though, the bucket refills on the time of that
-instance's last charge, and the caller behind waits up to the skew
-longer than a caller in step would; `retry_after`, and so
-`Retry-After`, counts that wait on the caller's own clock, so a client
-is not sent back once a second to be refused. The price of the other
-direction is that a clock ahead brings at most 60 s of refill forward,
-once, so over any window `W` the deployment issues at most `I × (W +
-60 s) + B`, the bounds above.
+The buckets refill on the latest of the callers' host clocks within
+the runbook's skew: the store takes each charge at the later of its
+`now` and its own clock, the time of its last charge. A call from an
+instance whose clock is behind by up to 60 s (the multi-instance
+runbook, item 4) then sees the buckets as the instance ahead left them.
+While they hold charges it is served: on its own clock they would look
+up to 60 s from full, and it would refuse every request for the skew.
+When the instance ahead has emptied a bucket and gone quiet, though, the
+bucket refills on the time of that instance's last charge, and the
+caller behind waits up to the skew longer than a caller in step would;
+`retry_after`, and so `Retry-After`, counts that wait on the caller's
+own clock, so a client is not sent back once a second to be refused.
+The price of the other direction is that a clock ahead runs the buckets
+up to 60 s ahead of real time for as long as that drift lasts: the
+offset does not grow, so over any window `W` the deployment issues at
+most `I × (W + 60 s) + B`, the bounds above.
 
-A store clock more than 60 s past a caller's `now` (an instance whose
-clock jumped ahead: an NTP step, a resumed virtual machine) is not
-trusted: that call is taken at its own `now`, and a bucket the far
-clock left more than empty at that time is lowered to empty and kept
-so. Its charges therefore empty at most the buckets they touched, which
-refill on the correct clocks at their rate; the deployment is never
-frozen until real time catches up, a corrected clock needs nothing
-else, and a store kept across restarts holds no lasting harm. What the
-limit does not do while one instance's clock is more than 60 s off is
-bound that instance jointly with the others: on its own clock the
-buckets the others have charged look full, so issuance can exceed the
-bounds above by what that instance is asked for until its clock is
-fixed. The runbook's clock alert is the guard (**for review**).
+**A clock more than 60 s off** (an NTP step, a resumed virtual
+machine). The store cannot tell, from one call, whether the caller's
+clock or its own is wrong: a caller far ahead of the store's clock
+looks the same as a store that has been idle, and a caller far behind
+looks the same as a store whose clock a far-ahead caller set. So:
+
+- **A caller more than 60 s behind the store's clock is disputed.** It
+  is answered `ClockDisputed`, which `/token` turns into 503 with
+  `Retry-After` and an audit record tagged `issuance_clock`, and it
+  moves nothing: no bucket, and not the store's clock. Lowering a
+  bucket from a clock behind would make it read full to every correct
+  instance, so nothing a disputed caller sends may do it.
+- **The store gives way** only once a dispute has lasted 60 s, on the
+  disputing callers' clocks, with no charge it trusts in between. Then
+  its clock goes to the caller's `now`, and every bucket is lowered to
+  empty there, the one point where a `full_at` is lowered.
+- **A caller far ahead is served on its own clock** (an idle store
+  must refill), and moves the store's clock ahead.
+
+What follows, in each direction:
+
+- *One instance far behind.* It is refused on every request and moves
+  nothing; the correctly clocked instances are served exactly as before,
+  within their bound, however the two interleave, as long as any of
+  them charges at least once a minute. If none does, the store gives
+  way to the clock behind after 60 s; the correct instances then return
+  to buckets that read full, which at the defaults (`C × T` = 10 s, under
+  the minute they were away) they would have been anyway.
+- *One instance far ahead.* It is served at the normal rate on its own
+  clock, and the others are disputed, 503, while it keeps charging at
+  least once a minute: issuance stays within the bound, but the correct
+  instances are the ones refused. Within 60 s of its last charge, or of
+  its clock being fixed (it is then disputed too), the store gives way,
+  and the others are served again from empty buckets: no freeze until
+  real time catches up, and no restart.
+- Each time the store changes hands, the side that takes it may find a
+  full burst `B` it would not have had, so the joint bound can be
+  exceeded by up to `B` per change of hands, and a change needs 60 s.
+  Either way the effect lasts as long as the drift does, not once.
+
+**What the operator sees.** The instance the store disputes logs at
+`warn`, at most once a minute, "issuance clock disputed", with
+`behind_secs`, the skew; its token requests answer 503 with
+`Retry-After` and are audited `issuance_clock`. When an instance far
+ahead is the cause, the warnings come from the *correct* instances, so
+compare clocks across instances before fixing the one that warns (the
+runbook, "What to watch").
+
+**Follow-up (not built here):** time from the backend, the store's own
+`now()` (a database clock), so that every charge is taken on one clock
+and no caller's clock is trusted at all. That is the real fix for a
+clock far off; the rule above only bounds the damage.
 
 `SigningKeyStore` (new):
 
@@ -1371,8 +1409,10 @@ rule ends it.
     client is charged more than its share holds and no more are charged
     than the deployment's bucket holds; a request over either is
     refused with 503 and `Retry-After`, takes nothing from either
-    bucket, and records no `jti` (D12a, D35; `tests/token_issuance.rs`,
-    `tests/grant_store.rs`).
+    bucket, and records no `jti`. A caller whose clock is more than 60 s
+    behind the store's moves no bucket while correctly clocked callers
+    charge (D12a, D35; `tests/token_issuance.rs`,
+    `tests/token_issuance_clock.rs`, `tests/grant_store.rs`).
 
 **RFC 8725, JWT best current practices**
 

@@ -114,11 +114,12 @@ ends the grant).
   can still be accepted, and lives until that token's `exp` plus 60 s
   (D12, D12a). So live entries ≤ 3 × (`I` × `T` + `B`) per instance, with
   `T` = access token lifetime + 60 s (360 s by default): 3 × (100 × 360
-  + 1,000) = 111,000 at the defaults with clocks in step. Clocks ahead
-  by up to 60 s can bring 60 s of refill forward once, so the bound at
-  the defaults is 3 × (100 × 420 + 1,000) = 129,000 (D35). An instance whose clock is more than
-  60 s off is not held to the bound jointly with the others until its
-  clock is fixed, though it never freezes their issuance (D35): alert on
+  + 1,000) = 111,000 at the defaults with clocks in step. A clock ahead
+  by up to 60 s runs the buckets that far ahead for as long as the drift
+  lasts, so the bound at the defaults is 3 × (100 × 420 + 1,000) =
+  129,000 (D35). An instance more than 60 s off can push it past that by
+  up to one burst `B` each time the store changes hands between clocks,
+  at most once a minute, for as long as the drift lasts (D35): alert on
   drift (below). A changed access token lifetime moves
   `T`, and with it the bound.
 - **Client assertions held:** at most `I` × (5 min + 60 s + 60 s of
@@ -218,7 +219,16 @@ a client misbehaving, or a captured assertion being replayed until its
 once the captured assertion has expired, its own new assertion succeeds
 when its share has regained a charge. An instance whose clock is behind
 another's by up to 60 s can also wait up to that much longer for a
-bucket the other emptied; `Retry-After` counts it. A `/revoke` client must
+bucket the other emptied; `Retry-After` counts it.
+
+If one instance's requests all answer 503 audited `issuance_clock`,
+and it logs "issuance clock disputed" with `behind_secs`, the grant
+store's clock and that instance's disagree by more than 60 s (D35).
+Either that instance is behind, or another instance is far ahead and
+set the store's clock: if every instance but one warns, the one that
+does not is the one whose clock is wrong. Fix the clock; the store
+gives way within 60 s of the last charge from the wrong one, with no
+restart. A `/revoke` client must
 assume the token is still live and retry after `Retry-After` (RFC 7009
 section 2.2.1). Revoking a grant or a person is never limited: its list
 entry is always written while it has live tokens.
@@ -226,8 +236,10 @@ entry is always written while it has live tokens.
 ## What to watch
 
 - Clock drift between instances (above 60 s, fresh tokens are refused
-  elsewhere, and the issuance limit no longer holds that instance
-  jointly with the others).
+  elsewhere, and `/token` on one side answers 503 `issuance_clock`
+  while the issuance limit's bound loosens by up to `B` a minute).
+- "issuance clock disputed" warnings, at most one a minute per
+  instance, with `behind_secs` (D35).
 - `/token` 500s: store errors.
 - `/token` and `/revoke` 503s: the issuance limit.
 - Bearer 503s on a fail-closed host: a stale revocation list.

@@ -101,20 +101,22 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
   - `charge_issuance(client, limit, now)` takes one charge from two
     token buckets in one step, the deployment's and `client`'s share,
     or from neither (D12a, D35). The store keeps a clock, the time of
-    its last charge, and takes each charge at `t`, the later of `now`
-    and that clock while the clock is at most 60 s (`MAX_CLOCK_SKEW`)
-    past `now`, else `now`: a call from an instance whose clock is
-    behind sees the buckets as the one ahead left them, and a clock that
-    jumped far ahead freezes nothing. Each bucket is kept as `full_at`,
-    the instant it is full again, and lowered to at most `t + C × T`
-    (never more than empty) on every call, whatever the answer; with
-    capacity `C` and interval `T` from `limit`, a charge fits from
-    `start` = max(`full_at`, `t`) when `start + T − t ≤ C × T`, and when
-    it fits both, both become `start + T` and the clock `t`. Otherwise
-    nothing more changes and the answer names the wait on the caller's
-    own clock: `t − now` longer for a caller behind, since a bucket the
-    clock ahead emptied refills on that clock's time. The limit is an
-    argument, so the store holds state and janiform the configuration.
+    its last charge. A caller more than 60 s (`MAX_CLOCK_SKEW`) behind
+    it is answered `ClockDisputed` and moves nothing, until a dispute
+    has lasted 60 s with no trusted charge: then the store gives way,
+    setting its clock to the caller's `now` and lowering every bucket to
+    empty there. Otherwise a charge is taken at `t`, the later of `now`
+    and the clock, so a caller behind by up to 60 s sees the buckets as
+    the one ahead left them. Each bucket is kept as `full_at`, the
+    instant it is full again; with capacity `C` and interval `T` from
+    `limit`, a charge fits from `start` = max(`full_at`, `t`) when
+    `start + T − t ≤ C × T`, and when it fits both, both become
+    `start + T` and the clock `t`. Otherwise nothing more changes and
+    the answer names the wait on the caller's own clock. No charge
+    lowers a `full_at`. The limit is an argument, so the store holds
+    state and janiform the configuration. Time from the backend (the
+    store's own `now()`) would remove the dispute rule; it is a
+    follow-up (design page, D35).
   - **Admission limits.** Authentication bounds who writes, not how
     often. The store holds a cap on live codes and on live grants, per
     principal and per client: `put_code`, and the grant reservation in

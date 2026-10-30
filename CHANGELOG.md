@@ -14,10 +14,14 @@ release has to change.
   its client's share, through the new
   `GrantStore::charge_issuance(client, limit, now)`, a compare-and-set
   that answers `IssuanceCharge::Charged` or `Exhausted { retry_after }`
-  and takes from both buckets or neither. It trusts its own clock, the
-  time of its last charge, only while that is at most `MAX_CLOCK_SKEW`
-  (60 s) past a caller's `now`, so an instance whose clock jumped ahead
-  cannot freeze the others' issuance. `IssuanceLimit` and
+  and takes from both buckets or neither. A caller whose clock is more
+  than `MAX_CLOCK_SKEW` (60 s) behind the store's clock (the time of its
+  last charge) is answered `IssuanceCharge::ClockDisputed { behind,
+  retry_after }` and moves nothing, until a dispute has lasted 60 s
+  with no trusted charge, when the store gives way; `/token` answers it
+  503 with `Retry-After`, audits it `Rejected` tagged `issuance_clock`,
+  and logs "issuance clock disputed" at `warn`, at most once a minute
+  per instance, with `behind_secs`. `IssuanceLimit` and
   `IssuanceBucket` (capacity and interval) are its argument;
   `MemoryGrantStore` implements it, and a host's own store implements
   it to the contract in its docs, which the contract tests in
