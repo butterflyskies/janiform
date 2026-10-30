@@ -104,9 +104,14 @@ RFC 8414 section 3.1 location for that issuer, at the origin's root
 `ProviderConfig::redirect_url`, because the session and pending-request
 cookies are `__Host-` cookies (ADR-0005). Janiform derives every URL
 from the issuer and checks the origin at build time. Hosts are advised to
-give the issuer a path (`https://app.example.com/auth`), so that their own
+give the issuer a path (`https://app.example.com/oauth`), so that their own
 routes at the root are untouched; janiform's paths are then all under it,
-and the `/.well-known/` metadata route is the only one at the root.
+and the `/.well-known/` metadata route is the only one at the root. The
+path must not cover the host's own: `compose` refuses an issuer path
+that, on whole segments, is or begins the redirect URL's path or a
+same-origin resource's (`ConfigError::IssuerPathShadows`), so `…/auth`
+beside sign-in at `/auth/callback` is refused, where it would make the
+callback janiform's 404.
 **Janiform owns the whole issuer prefix** (**Decided (D19a)**). The host
 does not compose the routes: `compose(app)` takes the host's app router and
 returns one in which janiform's routes and metadata are matched first
@@ -156,7 +161,8 @@ let clients = Clients::new([
     Client::public("desktop-mcp", ["http://127.0.0.1/callback"]),
     Client::private_key_jwt("nightly-indexer", indexer_public_jwks)
         .scopes(["notes:read"])
-        .resources(["https://app.example.com/mcp"]),
+        .resources(["https://app.example.com/mcp"])
+        .client_credentials(), // D37: a grant only when given
 ])?;
 
 // New. Private fields, built by `new` and `with_*` like ProviderConfig.
@@ -181,7 +187,7 @@ let app = Router::new()
     .merge(rs.metadata())                                               // #29
     .nest("/auth", jf.routes().await?)
     .merge(mcp);
-let app = jf.compose(app).await?; // new (D19a): janiform's routes and metadata first, app as fallback
+let app = jf.compose(app)?; // new (D19a); synchronous as built in increment 2: janiform's routes and metadata first, app as fallback
 ```
 
 - `with_authorization_server` validates the configuration (zero
@@ -256,24 +262,41 @@ and optionally `scope`. Checks, in order:
    (`client_secret_basic`, `client_secret_post`) are not planned.
 
    The metadata advertises `token_endpoint_auth_methods_supported`
-   `["private_key_jwt", "none"]` (`none` for public clients) and, in
+   `["private_key_jwt", "none"]` (`none` for public clients, from
+   increment 3; increment 2 lists `private_key_jwt` alone, since no
+   public client exists yet) and, in
    `token_endpoint_auth_signing_alg_values_supported`, the assertion
-   algorithms accepted. Which algorithms are accepted is an open item,
-   settled in increment 2. Scripts and CI can make an assertion in one
+   algorithms accepted. **Decision for review (D33)**, proposed in
+   increment 2: `EdDSA` (Ed25519) only, verified with `verify_strict`
+   as janiform's own tokens are (D32), so a client registers only
+   Ed25519 public keys. Scripts and CI can make an assertion in one
    command: Lain checked that `step crypto jwt sign` (step CLI 0.31.0)
-   produces a valid one with an Ed25519 key.
+   produces a valid one with an Ed25519 key. **Decision for review
+   (D34)**: the maximum assertion lifetime, `exp − now`, is 5 minutes
+   (RFC 7523 section 5 leaves it to the server); an `exp` exactly that
+   far ahead is accepted. **Decision for review (D36)**: the header's
+   `typ`, when present, is `JWT` or `client-authentication+jwt` (any
+   case, with or without `application/`), as
+   draft-ietf-oauth-rfc7523bis-11 section 4 recommends and does not
+   require; any other value, `at+jwt` included, is refused, so an
+   access token is never read as an assertion; `crit` is refused.
 2. The client is registered for `client_credentials`; otherwise
    `unauthorized_client`.
 3. Exactly one `resource`, one the authorization server issues for and
    the client is allowed; otherwise `invalid_target` (RFC 8707 section 2;
    D7, D23).
-4. Every requested scope is declared (`invalid_scope`, D10) and within the
-   client's allowed scopes (`invalid_scope`). No `scope` gives the
-   client's allowed set intersected with the declared default (D9).
+4. Every requested scope is declared (`invalid_scope`, D10) and
+   satisfied by the client's allowed scopes through the declared
+   implications, `Scopes::satisfies` (ADR-0015; otherwise
+   `invalid_scope`): a client allowed `admin`, which implies
+   `notes:read`, may ask for `notes:read`. No `scope` gives the names of
+   the declared default that the client's allowed scopes satisfy (D9).
+   The token carries the names granted, unexpanded (D8).
 5. Issue: `sub` = `client_id`, no `jf_idp` claim (ADR-0017).
 
 The response is RFC 6749 section 5.1 JSON (`access_token`, `token_type`
-`Bearer`, `expires_in`, `scope`) with `Cache-Control: no-store`. An error
+`Bearer`, `expires_in`, `scope`) with `Cache-Control: no-store` and
+`Pragma: no-cache`. An error
 carries the RFC 6749 error code and no `error_description`: responses
 carry no detail, which goes to `tracing` at `debug` (AGENTS.md section
 5.3).
@@ -591,7 +614,8 @@ it can no longer refresh.
   on the instance that revoked, and at the others' next notice or poll.
   A subject's entry is replaced by its newest generation, never added
   beside it.
-- **Issuance is limited** by a token bucket on `/token` across the
+- **Issuance is limited** (where it is charged: D35, proposed below the
+  stores table) by a token bucket on `/token` across the
   deployment (rate `I` per second, burst `B`; host-set), covering first
   tokens, refreshes and service-account tokens alike, with a per-client
   share. Over it, `/token` answers 503 with `Retry-After`.
@@ -918,7 +942,8 @@ impl Scopes {
   `G`. An undeclared name in `granted` grants nothing.
 - **Readers**: the consent page (descriptions, and implied scopes under
   each); the token endpoint (unknown names refused, D10; no scope granted
-  outside the declaration; defaults for an empty request, D9); the
+  outside the declaration; a requested or default name granted when the
+  client's allowed scopes satisfy it, D9); the
   authorization server metadata (`scopes_supported`: every name); the
   protected resource metadata (`scopes_supported`: the advertised names);
   the challenge and the 403 of ADR-0011 (the required scope, now checked
@@ -961,8 +986,53 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 | `revoke_grant(grant)` | after `Ok`, no rotation of that grant succeeds, and a `Pending` grant never activates: revocation is sticky |
 | `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12) |
 | `revoke_token(issuer, jti, until)` / `revocations_since(cursor)` | the revocation list: an entry is written with its expiry; the read returns entries after a cursor, for the poll (D12) |
-| `use_assertion(client, jti, exp, now) -> Fresh \| Replayed` | compare-and-set: at most one caller gets `Fresh` for a client's `jti`, which is then kept until `exp` and refused as `Replayed` until then (D21). Entries are bounded by the assertions accepted within the maximum assertion lifetime; whether the `/token` bucket (D12a) is charged per request, before client authentication, or per issued token, and so the bound under load, is settled in increment 2 |
+| `use_assertion(client, jti, exp, now) -> Fresh \| Replayed` | compare-and-set: at most one caller gets `Fresh` for a client's `jti`, which is then kept until `exp` and refused as `Replayed` until then (D21). Entries are bounded by the assertions accepted within the maximum assertion lifetime (D34); where the `/token` bucket (D12a) is charged, and so the bound under load, is D35, below |
 | `consent` / `put_consent` / `revoke_consent` | remembered consent (D13): a read, and two single writes keyed by principal, client and resource; `put_consent` only for a pre-registered client |
+
+**Where the `/token` bucket is charged** (**Decision for review
+(D35)**, proposed in increment 2, which settles the question above).
+The two readings this table left open were per request, before client
+authentication, and per issued token. The proposal is neither: **once
+per request that authenticates as a client**, after the assertion's
+signature and claims have verified and before `use_assertion`, against
+the deployment's rate and that client's share, whatever the request
+then asks for.
+
+- Charged before client authentication, any sender, with no key at
+  all, drains the deployment's issuance, and the per-client share is
+  keyed by a client id the sender only claims, so anyone can starve a
+  named client by naming it.
+- Charged per issued token, the bucket bounds the JWTs issued, which is
+  what D12a's bound on the revocation list needs, but not the
+  `use_assertion` entries: a client whose key is stolen, or which
+  misbehaves, writes a fresh `jti` with every request that asks for a
+  scope or resource it lacks, each refused after its `jti` is recorded,
+  without limit.
+- Charged at the proposed point, both bounds hold. Tokens issued ≤
+  requests charged, so D12a's bound is unchanged; and the live
+  `use_assertion` entries ≤ `I × L + B`, `L` the maximum assertion
+  lifetime (D34), since an entry lives at most `L` and each was
+  charged. Only a holder of a registered key can be charged at all.
+- The cost: someone who has captured one valid assertion (in transit or
+  in a log, the threat named in [Threats](#threats-considered)) can
+  replay it until its `exp`, and each replay is charged to that
+  client's share before `use_assertion` refuses it. That denies the one
+  client issuance for at most the assertion's remaining life (≤ `L`),
+  and gains the attacker no token.
+
+**Not built in increment 2; open for the maintainer.** D12a's bucket
+is "across the deployment", which needs state every instance shares,
+and the stores tables hold no operation for it. Either `GrantStore`
+gains a compare-and-set that takes from the bucket (a new atomic step
+in ADR-0012's contract, run by its contract tests), or each instance
+keeps its own bucket and D12a's bound becomes `N × (I × T + B)` for
+`N` instances, which "across the deployment" does not say. The size of
+a client's share (set per client by the host, or a fixed fraction of
+`B`) is not stated either. Increment 2 builds neither the bucket nor a
+charging point. The place D35 names is in `authenticate`
+(`src/token.rs`), after the signature, `aud`, `exp` and `nbf` checks
+and before `use_assertion`, where a charge can be added without
+reordering the checks.
 
 `SigningKeyStore` (new):
 
@@ -997,7 +1067,9 @@ Once Lain's repo-wide PR drops `#[non_exhaustive]`, each addition is a
 break, noted in the CHANGELOG. (**Decided
 (D27)**): new points `Authorize` (the consent answer), `Token` (every
 token request outcome, each grant) and `Revoke`; and new optional record
-fields `client_id`, `grant_type`, `scope` and `resource`. A record never
+fields `client_id`, `grant_type`, `scope` and `resource` (built in
+increment 2 as `audience`, since `AuditRecord::resource` already holds
+a check's resource). A record never
 carries a code, a token, a digest, a secret, a client assertion, a key or
 a key id. Each new point
 is an HTTP route, so `OnAuditFailure` decides on a failed write, as at
@@ -1010,7 +1082,9 @@ login. Write order, so that `Reject` can always prevent what it rejects
   as `Pending` (the code is spent either way, as the callback's pending
   login is), validate, write, then activate the grant and answer. On
   `Reject`, the grant stays `Pending`, so no live grant and no token.
-- **Token, client credentials**: validate, write, then answer.
+- **Token, client credentials**: validate, write, then sign and answer.
+  If signing then fails, a second `Error` record follows, tagged by what
+  failed (`IssueError::reason`).
 - **Token, refresh**: validate, write, then rotate. If the rotation finds
   reuse, a second record follows.
 - **Revoke**: revoke, then write, as logout does: a failing sink cannot
@@ -1388,6 +1462,18 @@ exactly one is `Fresh`, through two handles sharing one store. The
 accepted assertion algorithms and the assertion's maximum lifetime are
 settled here. Also the `compose` cases of D19a (moved here by D31).
 
+*As built* (janiform#25, increment 2): `Client::private_key_jwt`
+with `scopes`, `resources` and `client_credentials` (a client is
+allowed nothing until it is given it), `Clients::new`,
+`GrantStore::use_assertion` and `MemoryGrantStore`, `compose`, the
+token endpoint, `/jwks`, the metadata route, `AuditPoint::Token` with
+the four record fields of D27, and the CORS and cookie-blindness cases
+of `/token`, `/jwks` and the metadata (D20; invariants 27 and 29 for
+these routes). Proposed for review: D33, D34, D35 and D36, and D37
+below. Not built: the `/token` bucket (D35 names why). A client token
+carries `jf_gen` 0 until increment 5 makes a subject generation (D12).
+`Client::public` waits for increment 3, the first flow that uses it.
+
 **3. Authorization code.** `/authorize`, the pending table, the upstream
 continuation (D17) and the shared `Oidc`, the consent page and renderer
 trait, the consent `POST`, remembered consent for pre-registered clients
@@ -1485,8 +1571,8 @@ reasoning.
 | D6 | Default lifetimes | **Decided:** Access 5 min, code 60 s, refresh 7 d, grant 30 d, rotation 6 h (as Dex's default), publish lead 1 h | Access tokens |
 | D7 | Resources per token | **Decided:** Exactly one; none or several refused with `invalid_target` | ADR-0013 |
 | D8 | `scope` claim expanded or not | **Decided:** Granted names, unexpanded | ADR-0015 |
-| D9 | Request with no scope | **Decided:** the host's default, a required choice: `DefaultScopes::Some(names)`, or `DefaultScopes::None` for an empty scope | ADR-0015 |
-| D10 | Unknown requested scope | **Decided:** refuse with `invalid_scope`; an unknown name is a configuration or protocol mismatch, so the client's intent cannot be known | ADR-0015 |
+| D9 | Request with no scope | **Decided:** the host's default, a required choice: `DefaultScopes::Some(names)`, or `DefaultScopes::None` for an empty scope; at the token endpoint, the default's names that the client's allowed scopes satisfy (`Scopes::satisfies`) | ADR-0015 |
+| D10 | Unknown requested scope | **Decided:** refuse with `invalid_scope`; an unknown name is a configuration or protocol mismatch, so the client's intent cannot be known. A declared name the client's allowed scopes do not satisfy (`Scopes::satisfies`) is `invalid_scope` too | ADR-0015 |
 | D11 | Refresh rotation and reuse | **Decided:** rotate for every client; strict, no grace window | Request flows |
 | D12 | Revoking an access token | **Decided:** a revocation list of `(iss, jti)`, grant and subject-generation entries, held in memory behind `ArcSwap`, fed by store notice or poll; stale falls back to `exp` or fails closed, by host choice; size bounded by D12a | Request flows |
 | D12a | Bounding the revocation list | **Decided:** entries only for revocations with a live JWT (`live_until` on the grant and subject records, written atomically with issuance); grant and subject entries always written; issuance limited by a token bucket on `/token`, `/revoke` of an access token 503 over its share; entries ≤ 3 × JWTs issued in lifetime + 60 s | Request flows |
@@ -1514,6 +1600,11 @@ reasoning.
 | D30 | A real store proven before release | **Decided:** Postgres, as increment 6; its contract tests in CI are a release criterion, not a gate on increments 1 to 5 | Increments |
 | D31 | What each increment proves | **Decided:** only what it builds; a test lives in the increment whose code it exercises; cross-increment contracts as their pieces land | Increments |
 | D32 | `verify_strict` scope | **Decided:** janiform's own tokens in increment 1; upstream stays on openidconnect's plain `verify` until its Core types have a built-in strictness switch (issue upstream) or a custom key type is built | Increments |
+| D33 | Client assertion algorithms | Proposed (increment 2): `EdDSA` (Ed25519) only, with `verify_strict`; registered keys are Ed25519 public keys | Request flows |
+| D34 | Maximum client assertion lifetime | Proposed (increment 2): `exp − now` ≤ 5 minutes, the boundary accepted; not a host setting | Request flows |
+| D35 | Where the `/token` bucket is charged | Proposed (increment 2): once per request that authenticates as a client, after the assertion verifies and before `use_assertion`; bounds both issued tokens and `jti` entries (≤ `I × L + B`). Where the deployment-wide bucket lives, and a client's share, are open: not built | The stores |
+| D36 | Client assertion `typ` | Proposed (increment 2): absent, `JWT` or `client-authentication+jwt`; anything else, `at+jwt` included, refused; `crit` refused | Request flows |
+| D37 | A client's grants, scopes and resources | Proposed (increment 2): allowed only when the host says so (`client_credentials()`, `scopes`, `resources`); a client given none gets `unauthorized_client`, or only empty-scope tokens, or `invalid_target`; each allowed scope must be declared and each resource configured, or `with_authorization_server` fails | ADR-0016 |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires

@@ -100,6 +100,8 @@ async fn router_aged(hang: bool, age: Duration) -> (Router, Arc<HangingStore>) {
     .with_authorization_server(
         AuthorizationServerConfig::new("https://app.test/oauth", [RESOURCE]),
         Scopes::new([], DefaultScopes::None).unwrap(),
+        janiform::Clients::new([]).unwrap(),
+        Arc::new(janiform::MemoryGrantStore::default()),
         store.clone(),
     )
     .unwrap();
@@ -309,6 +311,8 @@ async fn after_another_instance_rotated() -> (Router, Arc<HangingStore>) {
     .with_authorization_server(
         AuthorizationServerConfig::new(ISSUER, [RESOURCE]),
         Scopes::new([], DefaultScopes::None).unwrap(),
+        janiform::Clients::new([]).unwrap(),
+        Arc::new(janiform::MemoryGrantStore::default()),
         store.clone(),
     )
     .unwrap();

@@ -7,8 +7,14 @@ design thread, as stated below. Increment 1 built the key store half:
 generation), `KeyStoreError` and `MemorySigningKeyStore` (`src/keys.rs`),
 and the own validator's copy of the ring, which keeps its last ring
 through a failed reload only until its hard deadline (`src/own_keys.rs`).
-`GrantStore`, `MemoryGrantStore`, the browser-leg table and the contract
-tests are not built.
+Increment 2 built the first operation of `GrantStore`,
+`use_assertion(client, jti, exp, now) -> Fresh | Replayed` (D21), with
+`GrantStoreError` and `MemoryGrantStore` (`src/grants.rs`), and its
+contract tests (`tests/grant_store.rs`): a model of random uses, parallel
+uses of one `jti`, and one assertion sent to two instances sharing the
+store. The rest of `GrantStore`, the browser-leg table and their
+contract tests are not built. Where the token endpoint's rate bucket
+(D12a) keeps its shared state is open (design page, D35).
 
 ## Context
 As an authorization server (see [the design](../authorization-server.md)),

@@ -35,6 +35,14 @@ string_id!(
 );
 
 string_id!(
+    /// A pre-registered client of janiform's authorization server, by its
+    /// client id (ADR-0016): the `client_id` of an access token, and the
+    /// `sub` of a client's own token (ADR-0017).
+    #[derive(Debug)]
+    ClientId
+);
+
+string_id!(
     /// An opaque session identifier: the value of the session cookie.
     ///
     /// It is a bearer secret, so its `Debug` output is redacted.

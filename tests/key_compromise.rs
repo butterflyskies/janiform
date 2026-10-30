@@ -120,6 +120,8 @@ async fn after_compromise_rotation() -> (Arc<MemorySigningKeyStore>, Router) {
     .with_authorization_server(
         AuthorizationServerConfig::new(ISSUER, [RESOURCE]),
         Scopes::new([], DefaultScopes::None).unwrap(),
+        janiform::Clients::new([]).unwrap(),
+        Arc::new(janiform::MemoryGrantStore::default()),
         store.clone(),
     )
     .unwrap();

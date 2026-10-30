@@ -27,8 +27,10 @@ is the integrator's choice; the "Who" column below gives a recommendation.
 N instances of one host application, each embedding janiform with its own
 issuer, behind one load balancer, sharing one `GrantStore` and one
 `SigningKeyStore` (ADR-0012). Clients reach every instance at the same
-issuer URL. That URL has a path (`https://example.com/auth`): `compose`
-refuses a root issuer with a named `ConfigError` (D19b). A deployment
+issuer URL. That URL has a path (`https://example.com/oauth`): `compose`
+refuses a root issuer with a named `ConfigError` (D19b), and a path that
+is or begins the redirect URL's path or a same-origin resource's
+(`IssuerPathShadows`). A deployment
 that wants janiform on its own origin runs it alone there, with no app
 composed.
 

@@ -18,9 +18,11 @@ use std::sync::Arc;
 mod audit;
 mod bearer;
 mod check;
+mod clients;
 mod clock;
 mod config;
 mod cookie;
+mod grants;
 mod issuer;
 mod jwks;
 mod keys;
@@ -32,17 +34,20 @@ mod principal;
 mod resource;
 mod scopes;
 mod session;
+mod token;
 
 pub use audit::{
     AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
 };
 pub use check::{Action, CheckError, Checked, Decision, EntityRef, FactValue, Facts, Resource};
+pub use clients::{Client, ClientError, Clients};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
     AuthorizationServerConfig, Config, ConfigError, ProviderConfig, DEFAULT_ACCESS_TOKEN_TTL,
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_JWKS_REFETCH_INTERVAL, DEFAULT_KEY_PUBLISH_LEAD,
     DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD, DEFAULT_REQUEST_TIMEOUT,
 };
+pub use grants::{AssertionUse, GrantStore, GrantStoreError, MemoryGrantStore};
 pub use issuer::SigningKeyError;
 pub use keys::{
     CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningKey,
@@ -56,7 +61,7 @@ pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS};
 pub use policy::{
     MemoryPolicyStore, Policies, PolicyError, PolicyStore, PolicyStoreError, Probe, ReplaceError,
 };
-pub use principal::{IssuerId, Principal, SessionId, SubjectId};
+pub use principal::{ClientId, IssuerId, Principal, SessionId, SubjectId};
 pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH};
 pub use scopes::{DefaultScopes, Scope, ScopeError, Scopes};
 pub use session::{MemorySessionStore, SessionRecord, SessionStore, StoreError};
@@ -109,13 +114,15 @@ impl Janiform {
 
     /// Makes this handle janiform's own authorization server too (#25): it
     /// issues access tokens for `server`'s resources, signed with keys from
-    /// `keys`, for the scopes `scopes` declares (ADR-0013 to ADR-0015). In
-    /// this release it issues nothing a host can reach: the endpoints come
-    /// in later releases. The signing key ring is created in `keys` at the
-    /// first issuance and rotated lazily at each later one (ADR-0014).
+    /// `keys`, for the scopes `scopes` declares (ADR-0013 to ADR-0015), to
+    /// the pre-registered `clients` (ADR-0016), keeping what must outlive a
+    /// request in `grants` (ADR-0012). Its routes are served by
+    /// [`Janiform::compose`]. The signing key ring is created in `keys` at
+    /// the first issuance and rotated lazily at each later one (ADR-0014).
     ///
     /// Every handle of a host that shares `keys` signs with the same
-    /// Current key and publishes the same key set.
+    /// Current key and publishes the same key set, and every handle that
+    /// shares `grants` refuses a client assertion another has accepted.
     ///
     /// # Errors
     ///
@@ -137,16 +144,108 @@ impl Janiform {
     /// be compared; [`ConfigError::IssuerIsUpstream`] when the issuer is
     /// [`ProviderConfig::issuer_url`]; [`ConfigError::NoResource`] and
     /// [`ConfigError::InvalidResource`] when the resources are none, or one
-    /// is not a URI [`ProtectedResource::new`] describes.
+    /// is not a URI [`ProtectedResource::new`] describes;
+    /// [`ConfigError::ClientScope`] when a client is allowed a scope
+    /// `scopes` does not declare, and [`ConfigError::ClientResource`] when
+    /// it is allowed a resource `server` does not name.
     pub fn with_authorization_server(
         mut self,
         server: AuthorizationServerConfig,
         scopes: Scopes,
+        clients: Clients,
+        grants: Arc<dyn GrantStore>,
         keys: Arc<dyn SigningKeyStore>,
     ) -> Result<Self, ConfigError> {
-        let server = issuer::AuthorizationServer::new(server, scopes, keys, &self.config.provider)?;
+        let server = issuer::AuthorizationServer::new(server, scopes, keys, &self.config.provider)?
+            .with_clients(clients, grants)?;
         self.authorization_server = Some(Arc::new(server));
         Ok(self)
+    }
+
+    /// Mounts janiform's authorization server in front of the host's `app`
+    /// (D19a): the routes under the issuer's path, `POST {issuer}/token`
+    /// and `GET {issuer}/jwks`, and the authorization server metadata at
+    /// its RFC 8414 location for the issuer, are matched first, and `app`
+    /// answers everything else. Janiform owns the issuer's whole path: a
+    /// request for any path under it, with any method, is janiform's to
+    /// answer, never the app's, so an app route there is shadowed and not
+    /// served. A host that wraps the result in a router of its own can
+    /// still undo that, and should not: call `compose` last, on the app
+    /// with all its routes and layers, and serve what it returns.
+    ///
+    /// The shadow check below knows only the URLs janiform is configured
+    /// with, the redirect URL and the resources. Any other app route under
+    /// the issuer's path is shadowed without an error: with an issuer at
+    /// `…/auth` and a redirect URL at `…/callback`, an app route
+    /// `/auth/login` is answered by janiform's 404.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::NoAuthorizationServer`] without
+    /// [`Janiform::with_authorization_server`]; [`ConfigError::RootIssuer`]
+    /// for an issuer with no path (D19b); [`ConfigError::IssuerPath`] for
+    /// one whose path ends in `/` or has a segment axum reads as route
+    /// syntax; [`ConfigError::IssuerPathShadows`] when the issuer's path,
+    /// matched on whole segments, is the path of
+    /// [`ProviderConfig::redirect_url`] or of a resource on the issuer's
+    /// origin, or a prefix of it, so the app could not answer there: with
+    /// sign-in nested at `/auth` (redirect URL `…/auth/callback`), an
+    /// issuer `…/auth` is refused, and `…/oauth` or `…/authx` is not.
+    pub fn compose(&self, app: axum::Router) -> Result<axum::Router, ConfigError> {
+        let server = self
+            .authorization_server
+            .as_ref()
+            .ok_or(ConfigError::NoAuthorizationServer)?;
+        // Parsed when `with_authorization_server` checked it.
+        let issuer = &server.issuer_url;
+        let path = issuer.path();
+        // Checked here, before axum would panic at `nest("/")` and point the
+        // host at `merge`, where nothing is reserved (D19b).
+        if path.is_empty() || path == "/" {
+            return Err(ConfigError::RootIssuer);
+        }
+        let invalid = |reason: &str| ConfigError::IssuerPath {
+            reason: reason.to_string(),
+        };
+        if path.ends_with('/') {
+            return Err(invalid("it ends in '/', so {issuer}/token would hold '//'"));
+        }
+        // axum reads such a segment as route syntax (as `check_resource`
+        // refuses it for a resource, ADR-0011).
+        if path
+            .split('/')
+            .any(|seg| seg.starts_with([':', '*']) || seg.contains(['{', '}']))
+        {
+            return Err(invalid(
+                "a segment begins with ':' or '*' or holds '{' or '}'",
+            ));
+        }
+        // The app's own paths on the issuer's origin, which reserving the
+        // issuer's path would take from it: the sign-in callback, and each
+        // resource, as `with_authorization_server` parsed them.
+        for (what, url) in &server.app_urls {
+            if url.origin() == issuer.origin() && reserves(path, url.path()) {
+                return Err(ConfigError::IssuerPathShadows {
+                    issuer_path: path.to_string(),
+                    what,
+                    path: url.path().to_string(),
+                });
+            }
+        }
+        let endpoint = Arc::new(token::Endpoint {
+            server: server.clone(),
+            clock: self.clock.clone(),
+            audit: self.audit.clone(),
+        });
+        let metadata_path = format!("{}{path}", token::AUTHORIZATION_SERVER_METADATA_PATH);
+        Ok(axum::Router::new()
+            // `nest_service`, not `nest`: it routes the prefix itself, the
+            // prefix with a trailing `/` and every path below it to
+            // janiform's router, where `nest` leaves `{issuer}/` to the
+            // app's fallback (axum 0.8.9, `PathRouter::nest_service`).
+            .nest_service(path, token::issuer_router(endpoint.clone()))
+            .merge(token::metadata_router(endpoint, &metadata_path))
+            .fallback_service(app))
     }
 
     /// Rotates the authorization server's signing key at once, for every
@@ -357,4 +456,12 @@ impl Janiform {
         .await?;
         Ok(oidc.router())
     }
+}
+
+/// Whether reserving `prefix`, a path not ending in `/`, reserves `path`
+/// too: `path` is `prefix`, or lies below it on a segment boundary, so
+/// `/auth` reserves `/auth` and `/auth/callback`, and not `/authx/callback`.
+fn reserves(prefix: &str, path: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }

@@ -6,7 +6,9 @@ header and claims below, exactly, for one configured resource
 (`AuthorizationServer::issue`, `src/issuer.rs`), and the round trip
 through `resource_server`'s validator for janiform's own tokens (D22),
 which also refuses an `exp` more than the access token lifetime plus 60 s
-after the host clock (D28). No endpoint issues a token yet. The
+after the host clock (D28). Increment 2 issues them at the token endpoint for the client
+credentials grant, one allowed resource per token (D7, D23), with
+`jf_gen` 0 until increment 5 makes a subject generation. The
 validator requires a valid `iat` (its shape only, not against the host
 clock), a non-empty `jti` and a non-empty `client_id` (janiform#32).
 

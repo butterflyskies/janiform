@@ -1,0 +1,288 @@
+//! Pre-registered clients (ADR-0016, D15, D21): a value the host passes
+//! when it wires janiform in, not a store. Increment 2 of #25 builds the
+//! one kind client credentials needs, a confidential client that
+//! authenticates by `private_key_jwt` (RFC 7523, section 2.2) with public
+//! keys registered inline.
+
+use std::collections::HashMap;
+
+use base64::Engine as _;
+
+/// How a client authenticates at the token endpoint. Private, so that a
+/// further method is a new constructor of [`Client`], an addition and not
+/// a break (D21).
+#[derive(Clone)]
+enum Method {
+    /// RFC 7523, section 2.2: a JWT signed with one of these keys.
+    PrivateKeyJwt { jwks: String },
+}
+
+/// One pre-registered client (ADR-0016). Built by a constructor, one per
+/// authentication method, then narrowed with [`Client::scopes`],
+/// [`Client::resources`] and [`Client::client_credentials`]. A client may
+/// use only the method it was built with: there is no fallback from one
+/// method to another (D21).
+#[derive(Clone)]
+pub struct Client {
+    id: String,
+    method: Method,
+    scopes: Vec<String>,
+    resources: Vec<String>,
+    client_credentials: bool,
+}
+
+impl Client {
+    /// A confidential client that authenticates by `private_key_jwt`
+    /// (RFC 7523): at the token endpoint it presents a JWT signed with the
+    /// private half of one of `jwks`, a JSON Web Key Set (RFC 7517) of its
+    /// public keys. Janiform holds only these public keys, never a secret
+    /// that could authenticate as the client.
+    ///
+    /// Each key is an Ed25519 public key: `kty` `OKP`, `crv` `Ed25519` and
+    /// a 32-byte `x` that encodes a point of the curve of more than small
+    /// order, with no private member `d`; `use`, when present, is `sig`,
+    /// and `alg`, when present, is `EdDSA`. In a set of more than one key,
+    /// every key has a `kid`, and no two share one: an assertion names its
+    /// key by `kid`, or with none uses the client's only key, so a key
+    /// without one beside another could never verify. [`Clients::new`]
+    /// checks the set.
+    ///
+    /// The client is allowed no scope, no resource and no grant until
+    /// [`Client::scopes`], [`Client::resources`] and
+    /// [`Client::client_credentials`] allow them.
+    pub fn private_key_jwt(id: impl Into<String>, jwks: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            method: Method::PrivateKeyJwt { jwks: jwks.into() },
+            scopes: Vec::new(),
+            resources: Vec::new(),
+            client_credentials: false,
+        }
+    }
+
+    /// The scopes this client may be granted, each a declared one
+    /// (ADR-0015), with every scope they imply: a client allowed `admin`,
+    /// where `admin` implies `notes:read`, may ask for `notes:read`, and
+    /// is granted the name it asked for. [`crate::Scopes::satisfies`]
+    /// decides it. A request with no `scope` is granted the names of the
+    /// declared default these satisfy (D9).
+    pub fn scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.scopes = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The resources this client may obtain tokens for, each one the
+    /// authorization server issues for (RFC 8707, D7, D23).
+    pub fn resources<I, S>(mut self, resources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.resources = resources.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Registers this client for the client credentials grant (RFC 6749,
+    /// section 4.4): it may obtain tokens for itself, as a service account,
+    /// whose `sub` is its id (ADR-0017).
+    pub fn client_credentials(mut self) -> Self {
+        self.client_credentials = true;
+        self
+    }
+
+    /// The client id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// Lists what a client may do, never its keys.
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let method = match self.method {
+            Method::PrivateKeyJwt { .. } => "private_key_jwt",
+        };
+        f.debug_struct("Client")
+            .field("id", &self.id)
+            .field("method", &method)
+            .field("scopes", &self.scopes)
+            .field("resources", &self.resources)
+            .field("client_credentials", &self.client_credentials)
+            .finish()
+    }
+}
+
+/// A client's registration was refused by [`Clients::new`].
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ClientError {
+    /// A client id is empty.
+    #[error("a client id is empty")]
+    EmptyId,
+    /// Two clients have the same id.
+    #[error("client {id:?} is registered twice")]
+    DuplicateId {
+        /// The id given twice.
+        id: String,
+    },
+    /// A client's key set could not verify an assertion: it is not a
+    /// set of Ed25519 public keys of more than small order, or, though
+    /// each key is valid, it gives a key id twice, or holds a key with no
+    /// key id beside another key, which no assertion could choose.
+    #[error("client {id:?} has an invalid key set: {reason}")]
+    InvalidKeys {
+        /// The client.
+        id: String,
+        /// Why its keys were refused.
+        reason: String,
+    },
+}
+
+/// One registered Ed25519 public key.
+#[derive(Clone)]
+pub(crate) struct ClientKey {
+    pub(crate) kid: Option<String>,
+    /// The public key, decoded once at registration.
+    pub(crate) public: ed25519_dalek::VerifyingKey,
+}
+
+/// A client as the token endpoint reads it.
+#[derive(Clone)]
+pub(crate) struct Registered {
+    pub(crate) keys: Vec<ClientKey>,
+    pub(crate) scopes: Vec<String>,
+    pub(crate) resources: Vec<String>,
+    pub(crate) client_credentials: bool,
+}
+
+/// The host's pre-registered clients (ADR-0016), checked.
+#[derive(Clone, Default)]
+pub struct Clients {
+    by_id: HashMap<String, Registered>,
+}
+
+impl std::fmt::Debug for Clients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut ids: Vec<&str> = self.by_id.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        f.debug_struct("Clients").field("ids", &ids).finish()
+    }
+}
+
+impl Clients {
+    /// Checks and holds `clients`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::EmptyId`] for an empty id,
+    /// [`ClientError::DuplicateId`] for an id given twice, and
+    /// [`ClientError::InvalidKeys`] for a key set that is not JSON, holds no
+    /// key, or holds a key that is not an Ed25519 public key as
+    /// [`Client::private_key_jwt`] describes, a private member, a key id
+    /// twice, or, beside another key, a key with no key id: a set no
+    /// assertion could verify against is refused here, not at every
+    /// request. Whether each client's scopes are declared and its resources
+    /// configured is checked by
+    /// [`Janiform::with_authorization_server`](crate::Janiform::with_authorization_server).
+    pub fn new(clients: impl IntoIterator<Item = Client>) -> Result<Self, ClientError> {
+        let mut by_id = HashMap::new();
+        for client in clients {
+            if client.id.is_empty() {
+                return Err(ClientError::EmptyId);
+            }
+            if by_id.contains_key(&client.id) {
+                return Err(ClientError::DuplicateId { id: client.id });
+            }
+            let Method::PrivateKeyJwt { jwks } = &client.method;
+            let keys = parse_keys(jwks).map_err(|reason| ClientError::InvalidKeys {
+                id: client.id.clone(),
+                reason,
+            })?;
+            by_id.insert(
+                client.id,
+                Registered {
+                    keys,
+                    scopes: client.scopes,
+                    resources: client.resources,
+                    client_credentials: client.client_credentials,
+                },
+            );
+        }
+        Ok(Self { by_id })
+    }
+
+    /// The registered client with this id.
+    pub(crate) fn get(&self, id: &str) -> Option<&Registered> {
+        self.by_id.get(id)
+    }
+
+    /// Every client, by id.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Registered)> {
+        self.by_id.iter().map(|(id, c)| (id.as_str(), c))
+    }
+}
+
+/// The Ed25519 public keys of a JSON Web Key Set (RFC 7517, section 5;
+/// RFC 8037, section 2).
+fn parse_keys(jwks: &str) -> Result<Vec<ClientKey>, String> {
+    let set: serde_json::Value =
+        serde_json::from_str(jwks).map_err(|_| "the key set is not JSON".to_string())?;
+    let list = set
+        .get("keys")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("the key set has no \"keys\" list")?;
+    if list.is_empty() {
+        return Err("the key set holds no key".into());
+    }
+    let mut keys: Vec<ClientKey> = Vec::new();
+    for jwk in list {
+        let jwk = jwk.as_object().ok_or("a key is not a JSON object")?;
+        let text = |name: &str| jwk.get(name).map(|v| v.as_str().ok_or(()));
+        if jwk.contains_key("d") {
+            return Err("a key carries the private member \"d\"".into());
+        }
+        if text("kty") != Some(Ok("OKP")) || text("crv") != Some(Ok("Ed25519")) {
+            return Err("a key is not an OKP Ed25519 key".into());
+        }
+        if text("use").is_some_and(|u| u != Ok("sig")) {
+            return Err("a key's \"use\" is not \"sig\"".into());
+        }
+        if text("alg").is_some_and(|a| a != Ok("EdDSA")) {
+            return Err("a key's \"alg\" is not \"EdDSA\"".into());
+        }
+        let x: [u8; 32] = text("x")
+            .and_then(Result::ok)
+            .and_then(|x| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(x)
+                    .ok()
+            })
+            .and_then(|x| x.try_into().ok())
+            .ok_or("a key's \"x\" is not 32 bytes, base64url")?;
+        // `verify_strict` refuses a small-order public key (D32), so such
+        // a key could verify nothing.
+        let public = ed25519_dalek::VerifyingKey::from_bytes(&x)
+            .ok()
+            .filter(|k| !k.is_weak())
+            .ok_or("a key's \"x\" is not an Ed25519 point of more than small order")?;
+        let kid = match text("kid") {
+            None => None,
+            Some(Ok(kid)) => Some(kid.to_string()),
+            Some(Err(())) => return Err("a key's \"kid\" is not a string".into()),
+        };
+        if kid.is_some() && keys.iter().any(|k| k.kid == kid) {
+            return Err("a key id is given twice".into());
+        }
+        keys.push(ClientKey { kid, public });
+    }
+    // An assertion with no `kid` needs the client's only key, and one with
+    // a `kid` finds only a key that has it: beside another key, a key with
+    // no `kid` is never chosen.
+    if keys.len() > 1 && keys.iter().any(|k| k.kid.is_none()) {
+        return Err("a key has no \"kid\" beside another key".into());
+    }
+    Ok(keys)
+}

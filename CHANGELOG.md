@@ -7,6 +7,55 @@ release has to change.
 ## Unreleased
 
 ### Added
+- Janiform's authorization server issues tokens to service accounts (#25,
+  increment 2). `Janiform::compose(app)` mounts it in front of the
+  host's app (D19a): `POST {issuer}/token`, `GET {issuer}/jwks` and the
+  RFC 8414 metadata at `/.well-known/oauth-authorization-server` followed
+  by the issuer's path, with every path under the issuer reserved to
+  janiform (any other one is 404, a wrong method 405) and the app
+  answering everything else. `compose` refuses an issuer whose path, on
+  whole segments, is or begins the path of
+  `ProviderConfig::redirect_url` or of a resource on the issuer's origin
+  (`ConfigError::IssuerPathShadows`): an issuer `…/auth` beside a
+  redirect URL `…/auth/callback` would make the callback janiform's 404;
+  `…/authx` is not refused. The token endpoint serves the client
+  credentials grant to clients registered with
+  `Client::private_key_jwt(id, jwks).client_credentials()`, narrowed with
+  `scopes` and `resources`, and authenticated only by an RFC 7523
+  assertion signed with one of their Ed25519 keys: `iss` = `sub` = the
+  client id, `aud` the issuer alone, `exp` within 5 minutes ahead, a
+  `jti` used once. Its answers to a `POST` are RFC 6749 JSON with
+  `Cache-Control: no-store` and `Pragma: no-cache`, and errors carry the
+  error code only. These routes never read a cookie, and their handlers
+  and preflights answer CORS for any origin without credentials; axum's
+  405 for a wrong method carries no CORS or cache header. The metadata
+  now lists `token_endpoint`, `jwks_uri`, `grant_types_supported`,
+  `token_endpoint_auth_methods_supported` and
+  `token_endpoint_auth_signing_alg_values_supported`.
+- `ClientId`, a client id as a type of its own beside `SubjectId` and
+  `IssuerId`, taken by `GrantStore::use_assertion` and held in
+  `AuditRecord::client_id`, so a client id and a `jti` cannot be swapped.
+- `GrantStore` with `use_assertion(client: &ClientId, jti, exp, now)`, a
+  compare-and-set answering `AssertionUse::Fresh` once per client and
+  `jti` and `Replayed` until `exp`; `GrantStoreError`; and
+  `MemoryGrantStore`. `Clients::new` refuses an empty or repeated id and
+  a key set no assertion could verify against (`ClientError`): one that
+  is not Ed25519 public keys, holds an `x` that is not a curve point of
+  more than small order, or, beside another key, a key with no `kid`.
+- `AuditPoint::Token`: each token request writes one record, before
+  anything is signed, so a host `Reject` leaves no token; a body over
+  axum's 2 MiB limit is refused by the endpoint, 413 `invalid_request`,
+  and written like any refusal. Refusal tags:
+  `invalid_request`, `unsupported_grant_type`, `invalid_client`,
+  `unauthorized_client`, `invalid_target`, `invalid_scope`; error tags
+  `grant_store`, and for issuance that fails after the request was
+  allowed, a second record tagged by what failed: `key_store` (the key
+  ring could not be read or written), `random` (no key could be made) or
+  `clock` (the host clock reads before 1970), or, should an invariant
+  the endpoint checked break, that check's tag (`unknown_resource`,
+  `undeclared_scope`, `unknown_upstream`, `empty_identifier`,
+  `not_configured`). The `janiform::audit` event carries
+  `point = "token"`.
 - The issuer core of janiform's own authorization server (#25, increment
   1). `Janiform::with_authorization_server(AuthorizationServerConfig,
   Scopes, Arc<dyn SigningKeyStore>)` configures it and checks the
@@ -20,8 +69,9 @@ release has to change.
   `with_key_rotation_period` (`DEFAULT_KEY_ROTATION_PERIOD`, 6 hours),
   `with_key_publish_lead` (`DEFAULT_KEY_PUBLISH_LEAD`, 1 hour, shorter
   than the period) and `with_key_ring_deadline`
-  (`DEFAULT_KEY_RING_DEADLINE`, 5 minutes). No endpoint issues tokens
-  yet, and no public function does (D26). See ADR-0012 to ADR-0017.
+  (`DEFAULT_KEY_RING_DEADLINE`, 5 minutes). No public function mints a
+  token (D26): only the token endpoint, `POST {issuer}/token` (increment
+  2, above), issues one. See ADR-0012 to ADR-0017.
 - `SigningKeyStore` (`load`, and `replace(expected_generation, ring)`,
   a compare-and-set answering `CompareAndSet::Replaced` or `Conflict`),
   `KeyStoreError` and `MemorySigningKeyStore`. `KeyRing`, `SigningKey` and
@@ -185,6 +235,19 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `Janiform::with_authorization_server` takes the clients and the grant
+  store: `(server, scopes, clients, grants, keys)`. A host with no
+  clients passes `Clients::new([])?` and a `MemoryGrantStore` or its own
+  store. It refuses a client allowed an undeclared scope
+  (`ConfigError::ClientScope`) or a resource the server does not name
+  (`ConfigError::ClientResource`).
+- `ConfigError` gains `ClientScope`, `ClientResource`,
+  `NoAuthorizationServer`, `RootIssuer`, `IssuerPath` and
+  `IssuerPathShadows`.
+- `AuditPoint` gains `Token`, and `AuditRecord` gains `client_id`,
+  `grant_type`, `scope` and `audience` (D27's `resource`; the name is
+  taken by a check's resource). A host that builds `AuditRecord` with a
+  struct literal adds them, or uses `AuditRecord::new`.
 - No public type is `#[non_exhaustive]` any more: `AuditPoint`,
   `AuditOutcome`, `AuditRecord`, `ProviderConfig`, `FactValue`, `Checked`
   and every error enum. A host's `match` on them can be exhaustive, and a

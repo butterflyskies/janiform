@@ -125,6 +125,8 @@ fn with_authorization_server_refuses_a_zero_key_ring_deadline() {
         AuthorizationServerConfig::new("https://app.test/oauth", ["https://app.test/mcp"])
             .with_key_ring_deadline(Duration::ZERO),
         Scopes::new([], DefaultScopes::None).unwrap(),
+        janiform::Clients::new([]).unwrap(),
+        Arc::new(janiform::MemoryGrantStore::default()),
         Arc::new(MemorySigningKeyStore::default()),
     );
     assert_eq!(
@@ -150,6 +152,8 @@ async fn rotating_an_empty_store_leaves_it_empty() {
         .with_authorization_server(
             AuthorizationServerConfig::new("https://app.test/oauth", ["https://app.test/mcp"]),
             Scopes::new([], DefaultScopes::None).unwrap(),
+            janiform::Clients::new([]).unwrap(),
+            Arc::new(janiform::MemoryGrantStore::default()),
             keys.clone(),
         )
         .unwrap();
@@ -173,6 +177,8 @@ fn a_malformed_redirect_url_is_not_reported_as_an_origin_mismatch() {
     .with_authorization_server(
         AuthorizationServerConfig::new("https://app.test/oauth", ["https://app.test/mcp"]),
         Scopes::new([], DefaultScopes::None).unwrap(),
+        janiform::Clients::new([]).unwrap(),
+        Arc::new(janiform::MemoryGrantStore::default()),
         Arc::new(MemorySigningKeyStore::default()),
     );
     let err = got.err();

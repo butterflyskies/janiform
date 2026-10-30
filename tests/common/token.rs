@@ -1,0 +1,607 @@
+//! A host with janiform's own authorization server mounted by `compose`
+//! (D19a), its pre-registered clients, and the client side of the token
+//! endpoint: Ed25519 client keys, client assertions (RFC 7523) and token
+//! requests.
+//!
+//! The clients sign their assertions with `ring`'s Ed25519, not the
+//! ed25519-dalek code janiform verifies with, and every value the tests
+//! expect is written out here from the registrations below, never read
+//! back from janiform.
+
+#![allow(dead_code)] // each test binary uses a different part of this
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use axum::body::Body;
+use axum::routing::get;
+use axum::Router;
+use base64::Engine as _;
+use http::{header, HeaderMap, Request, StatusCode};
+use janiform::{
+    require_principal, AssertionUse, AuditMode, AuthorizationServerConfig, BoxFut, Client,
+    ClientId, Clients, CompareAndSet, Config, DefaultScopes, GrantStore, GrantStoreError, Janiform,
+    KeyRing, KeyStoreError, ManualClock, MemoryGrantStore, MemorySessionStore,
+    MemorySigningKeyStore, Principal, ProtectedResource, ProviderConfig, Scope, Scopes,
+    SessionStore, SigningKeyStore,
+};
+use openidconnect::url::form_urlencoded;
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+/// The issued-token oracle of increment 1: no JWT crate, `ring` for the
+/// signature, RFC 9068's rules written out.
+#[path = "../../src/issuer/oracle.rs"]
+pub mod oracle;
+
+pub const ISSUER: &str = "https://app.test/oauth";
+pub const UPSTREAM: &str = "https://idp.test";
+pub const REDIRECT: &str = "https://app.test/auth/callback";
+/// The token endpoint and the key set, as paths on the app's origin.
+pub const TOKEN_PATH: &str = "/oauth/token";
+pub const JWKS_PATH: &str = "/oauth/jwks";
+/// RFC 8414, section 3.1: the well-known path, then the issuer's path.
+pub const METADATA_PATH: &str = "/.well-known/oauth-authorization-server/oauth";
+/// The resources the server issues for, and one it does not.
+pub const MCP: &str = "https://app.test/mcp";
+pub const FILES: &str = "https://app.test/files";
+pub const UNCONFIGURED: &str = "https://app.test/elsewhere";
+pub const RESOURCES: [&str; 2] = [MCP, FILES];
+/// The access token lifetime the host configures, in seconds.
+pub const TTL: u64 = 300;
+/// The longest an assertion may still have to live when it arrives:
+/// `exp − now` at most this (the proposed decision, written out here).
+pub const MAX_ASSERTION_LIFETIME: u64 = 300;
+pub const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+
+/// The pinned start time, in seconds after the epoch: far from the real
+/// time, so a test that read `SystemTime::now()` could not pass by luck.
+pub const T0: u64 = 2_000_000_000;
+
+pub fn t0() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(T0)
+}
+
+/// The declaration: `admin` implies `notes:write`, which implies
+/// `notes:read`; `calendar:read` implies nothing. The default for a request
+/// with no `scope` is `notes:read` and `calendar:read`: wider than what
+/// `indexer` and `keyless-id` are allowed, so a request of theirs with no
+/// `scope` is granted `notes:read` alone.
+pub fn scopes() -> Scopes {
+    Scopes::new(
+        [
+            Scope::new("notes:read", "Read your notes").advertised(),
+            Scope::new("notes:write", "Change your notes").implies(["notes:read"]),
+            Scope::new("admin", "Everything").implies(["notes:write"]),
+            Scope::new("calendar:read", "Read your calendar"),
+        ],
+        DefaultScopes::Some(vec!["notes:read".into(), "calendar:read".into()]),
+    )
+    .unwrap()
+}
+
+/// The declared names, and the default, as the tests know them.
+pub const DECLARED: [&str; 4] = ["notes:read", "notes:write", "admin", "calendar:read"];
+pub const DEFAULT: [&str; 2] = ["notes:read", "calendar:read"];
+
+/// An Ed25519 key pair of a client, from a fixed seed byte.
+pub struct ClientKey {
+    pair: Ed25519KeyPair,
+    pub kid: Option<&'static str>,
+}
+
+impl ClientKey {
+    pub fn new(seed: u8, kid: Option<&'static str>) -> Self {
+        Self {
+            pair: Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap(),
+            kid,
+        }
+    }
+
+    /// The public key, base64url, as a JWK's `x`.
+    pub fn x(&self) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.pair.public_key().as_ref())
+    }
+
+    /// The public JWK (RFC 8037, section 2).
+    pub fn jwk(&self) -> Value {
+        let mut jwk =
+            json!({ "kty": "OKP", "crv": "Ed25519", "x": self.x(), "use": "sig", "alg": "EdDSA" });
+        if let Some(kid) = self.kid {
+            jwk["kid"] = json!(kid);
+        }
+        jwk
+    }
+
+    pub fn sign(&self, input: &[u8]) -> Vec<u8> {
+        self.pair.sign(input).as_ref().to_vec()
+    }
+}
+
+/// A key set of `keys`, as JSON text.
+pub fn jwks(keys: &[&ClientKey]) -> String {
+    json!({ "keys": keys.iter().map(|k| k.jwk()).collect::<Vec<_>>() }).to_string()
+}
+
+/// A client the host registers, as the tests know it.
+pub struct Known {
+    pub id: &'static str,
+    pub key: ClientKey,
+    pub scopes: &'static [&'static str],
+    pub resources: &'static [&'static str],
+    pub client_credentials: bool,
+}
+
+/// The host's clients, written out:
+///
+/// - `indexer`: key `i1`; `notes:read` and `notes:write`; the MCP resource;
+///   client credentials.
+/// - `reporter`: key `r1`; `calendar:read` and `admin`; both resources;
+///   client credentials.
+/// - `dormant`: key `d1`; `notes:read`; the MCP resource; not registered
+///   for client credentials.
+/// - `keyless-id`: one key with no `kid`; `notes:read`; the files resource;
+///   client credentials.
+///
+/// And `stranger`, whose key no client has, which is not registered.
+pub fn known() -> Vec<Known> {
+    vec![
+        Known {
+            id: "indexer",
+            key: ClientKey::new(1, Some("i1")),
+            scopes: &["notes:read", "notes:write"],
+            resources: &[MCP],
+            client_credentials: true,
+        },
+        Known {
+            id: "reporter",
+            key: ClientKey::new(2, Some("r1")),
+            scopes: &["calendar:read", "admin"],
+            resources: &[MCP, FILES],
+            client_credentials: true,
+        },
+        Known {
+            id: "dormant",
+            key: ClientKey::new(3, Some("d1")),
+            scopes: &["notes:read"],
+            resources: &[MCP],
+            client_credentials: false,
+        },
+        Known {
+            id: "keyless-id",
+            key: ClientKey::new(4, None),
+            scopes: &["notes:read"],
+            resources: &[FILES],
+            client_credentials: true,
+        },
+    ]
+}
+
+/// A key no client has registered.
+pub fn stranger_key() -> ClientKey {
+    ClientKey::new(9, Some("s1"))
+}
+
+/// The registrations of `known`.
+pub fn clients(known: &[Known]) -> Clients {
+    Clients::new(known.iter().map(|k| {
+        let mut c = Client::private_key_jwt(k.id, jwks(&[&k.key]))
+            .scopes(k.scopes.iter().copied())
+            .resources(k.resources.iter().copied());
+        if k.client_credentials {
+            c = c.client_credentials();
+        }
+        c
+    }))
+    .unwrap()
+}
+
+/// A JWT of `header` and `claims` signed with `key`, as a client makes it.
+pub fn sign(header: &Value, claims: &Value, key: &ClientKey) -> String {
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let input = format!(
+        "{}.{}",
+        b64.encode(header.to_string()),
+        b64.encode(claims.to_string())
+    );
+    format!("{input}.{}", b64.encode(key.sign(input.as_bytes())))
+}
+
+/// The header of a correct assertion signed with `key`.
+pub fn header(key: &ClientKey) -> Value {
+    let mut h = json!({ "alg": "EdDSA", "typ": "client-authentication+jwt" });
+    if let Some(kid) = key.kid {
+        h["kid"] = json!(kid);
+    }
+    h
+}
+
+/// The claims of a correct assertion of `client`, made at `now` (seconds
+/// after the epoch) and good for 60 s.
+pub fn claims(client: &str, jti: &str, now: u64) -> Value {
+    json!({
+        "iss": client,
+        "sub": client,
+        "aud": ISSUER,
+        "exp": now + 60,
+        "iat": now,
+        "jti": jti,
+    })
+}
+
+/// A correct assertion of `client`, signed with its key.
+pub fn assertion(k: &Known, jti: &str, now: u64) -> String {
+    sign(&header(&k.key), &claims(k.id, jti, now), &k.key)
+}
+
+/// The form of a correct client credentials request with `assertion`.
+pub fn form(assertion: &str, resource: &str, scope: Option<&str>) -> Vec<(String, String)> {
+    let mut f = vec![
+        ("grant_type".into(), "client_credentials".into()),
+        ("client_assertion_type".into(), ASSERTION_TYPE.into()),
+        ("client_assertion".into(), assertion.into()),
+        ("resource".into(), resource.into()),
+    ];
+    if let Some(s) = scope {
+        f.push(("scope".into(), s.into()));
+    }
+    f
+}
+
+/// One host instance: janiform composed in front of an app.
+pub struct Host {
+    pub jf: Arc<Janiform>,
+    pub router: Router,
+    pub clock: Arc<ManualClock>,
+    pub keys: Arc<MemorySigningKeyStore>,
+    pub grants: Arc<dyn GrantStore>,
+    pub sessions: Arc<MemorySessionStore>,
+}
+
+/// The app janiform is composed in front of: `GET /app` answers `app`, any
+/// other path answers 418 with `app fallback`, so a test can tell the
+/// app's answer from janiform's. The MCP resource is guarded by
+/// janiform's own resource server and answers `/mcp/whoami` with the
+/// principal's subject and issuer.
+async fn app(jf: &Janiform) -> Router {
+    let rs = jf
+        .resource_server(&ProtectedResource::new(MCP))
+        .await
+        .unwrap();
+    let mcp = Router::new()
+        .route("/mcp/whoami", get(whoami))
+        .route_layer(require_principal())
+        .layer(rs.layer());
+    Router::new()
+        .route("/app", get(|| async { "app" }))
+        .merge(rs.metadata())
+        .merge(mcp)
+        .fallback(|| async { (StatusCode::IM_A_TEAPOT, "app fallback") })
+}
+
+async fn whoami(who: Principal) -> String {
+    format!("{}\n{}", who.subject.as_str(), who.issuer.as_str())
+}
+
+/// A host with `known`'s clients, `audit` as its audit mode, and fresh
+/// stores, starting at [`t0`].
+pub async fn host(known: &[Known], audit: AuditMode) -> Host {
+    host_on(
+        known,
+        audit,
+        Arc::new(ManualClock::new(t0())),
+        Arc::new(MemorySigningKeyStore::default()),
+        Arc::new(MemoryGrantStore::default()),
+    )
+    .await
+}
+
+/// A host on the given clock and stores, so that two hosts can share them
+/// and stand for two instances.
+pub async fn host_on(
+    known: &[Known],
+    audit: AuditMode,
+    clock: Arc<ManualClock>,
+    keys: Arc<MemorySigningKeyStore>,
+    grants: Arc<dyn GrantStore>,
+) -> Host {
+    let sessions = Arc::new(MemorySessionStore::default());
+    let (jf, router) = compose_on(
+        known,
+        audit,
+        clock.clone(),
+        keys.clone() as Arc<dyn SigningKeyStore>,
+        grants.clone(),
+        sessions.clone(),
+        TTL,
+    )
+    .await;
+    Host {
+        jf: Arc::new(jf),
+        router,
+        clock,
+        keys,
+        grants,
+        sessions,
+    }
+}
+
+/// The router of a host at [`t0`] on any key store and grant store, such as
+/// the failing ones below.
+pub async fn router_on(
+    known: &[Known],
+    audit: AuditMode,
+    keys: Arc<dyn SigningKeyStore>,
+    grants: Arc<dyn GrantStore>,
+) -> Router {
+    compose_on(
+        known,
+        audit,
+        Arc::new(ManualClock::new(t0())),
+        keys,
+        grants,
+        Arc::new(MemorySessionStore::default()),
+        TTL,
+    )
+    .await
+    .1
+}
+
+/// The router of a host at [`t0`], on fresh stores, whose access tokens
+/// live `ttl` seconds instead of [`TTL`].
+pub async fn router_with_ttl(known: &[Known], ttl: u64) -> Router {
+    compose_on(
+        known,
+        AuditMode::DiagnosticOnly,
+        Arc::new(ManualClock::new(t0())),
+        Arc::new(MemorySigningKeyStore::default()),
+        Arc::new(MemoryGrantStore::default()),
+        Arc::new(MemorySessionStore::default()),
+        ttl,
+    )
+    .await
+    .1
+}
+
+async fn compose_on(
+    known: &[Known],
+    audit: AuditMode,
+    clock: Arc<ManualClock>,
+    keys: Arc<dyn SigningKeyStore>,
+    grants: Arc<dyn GrantStore>,
+    sessions: Arc<MemorySessionStore>,
+    ttl: u64,
+) -> (Janiform, Router) {
+    compose_clients(clients(known), audit, clock, keys, grants, sessions, ttl).await
+}
+
+/// The router of a host at [`t0`] whose only clients are `clients`, for a
+/// test that needs a registration the fixtures of [`known`] do not have.
+pub async fn router_with_clients(clients: Clients) -> Router {
+    compose_clients(
+        clients,
+        AuditMode::DiagnosticOnly,
+        Arc::new(ManualClock::new(t0())),
+        Arc::new(MemorySigningKeyStore::default()),
+        Arc::new(MemoryGrantStore::default()),
+        Arc::new(MemorySessionStore::default()),
+        TTL,
+    )
+    .await
+    .1
+}
+
+async fn compose_clients(
+    clients: Clients,
+    audit: AuditMode,
+    clock: Arc<ManualClock>,
+    keys: Arc<dyn SigningKeyStore>,
+    grants: Arc<dyn GrantStore>,
+    sessions: Arc<MemorySessionStore>,
+    ttl: u64,
+) -> (Janiform, Router) {
+    let jf = Janiform::new(
+        Config {
+            provider: ProviderConfig::new(UPSTREAM, "app", REDIRECT),
+            session_ttl: Duration::from_secs(3600),
+        },
+        sessions.clone(),
+        audit,
+    )
+    .unwrap()
+    .with_clock(clock.clone())
+    .with_authorization_server(
+        AuthorizationServerConfig::new(ISSUER, RESOURCES)
+            .with_access_token_ttl(Duration::from_secs(ttl)),
+        scopes(),
+        clients,
+        grants,
+        keys,
+    )
+    .unwrap();
+    let app = app(&jf).await;
+    let router = jf.compose(app).unwrap();
+    (jf, router)
+}
+
+/// The error the failing stores below report.
+#[derive(Debug, thiserror::Error)]
+#[error("the test store is down")]
+struct Down;
+
+/// A grant store whose every `use_assertion` fails.
+#[derive(Debug, Default)]
+pub struct FailingGrantStore;
+
+impl GrantStore for FailingGrantStore {
+    fn use_assertion<'a>(
+        &'a self,
+        _client: &'a ClientId,
+        _jti: &'a str,
+        _exp: SystemTime,
+        _now: SystemTime,
+    ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>> {
+        Box::pin(async { Err(GrantStoreError::Backend(Box::new(Down))) })
+    }
+}
+
+/// A memory key store whose `load` and `replace` fail once `fail` is set.
+/// Unset, it lets the host be built: the resource server loads the ring
+/// when it is made.
+#[derive(Debug, Default)]
+pub struct FailingKeyStore {
+    inner: MemorySigningKeyStore,
+    pub fail: AtomicBool,
+}
+
+impl FailingKeyStore {
+    pub fn fail_from_now(&self) {
+        self.fail.store(true, Ordering::SeqCst);
+    }
+
+    fn failing(&self) -> bool {
+        self.fail.load(Ordering::SeqCst)
+    }
+}
+
+impl SigningKeyStore for FailingKeyStore {
+    fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
+        if self.failing() {
+            Box::pin(async { Err(KeyStoreError::Backend(Box::new(Down))) })
+        } else {
+            self.inner.load()
+        }
+    }
+
+    fn replace(
+        &self,
+        expected_generation: u64,
+        ring: KeyRing,
+    ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
+        if self.failing() {
+            Box::pin(async { Err(KeyStoreError::Backend(Box::new(Down))) })
+        } else {
+            self.inner.replace(expected_generation, ring)
+        }
+    }
+}
+
+/// One answer: its status, headers and body.
+pub struct Answer {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl Answer {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    /// The `error` of an error response, if the body is one.
+    pub fn error(&self) -> Option<String> {
+        self.json()["error"].as_str().map(str::to_string)
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// Sends `req` to `router`.
+pub async fn send(router: &Router, req: Request<Body>) -> Answer {
+    let res = router.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    Answer {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// `pairs`, form-encoded.
+pub fn encode(pairs: &[(String, String)]) -> String {
+    let mut s = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        s.append_pair(k, v);
+    }
+    s.finish()
+}
+
+/// `POST /oauth/token` with `pairs` as a form, and `extra` headers.
+pub async fn post_token(
+    router: &Router,
+    pairs: &[(String, String)],
+    extra: &[(&str, &str)],
+) -> Answer {
+    let mut req =
+        Request::post(TOKEN_PATH).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    for (k, v) in extra {
+        req = req.header(*k, *v);
+    }
+    send(router, req.body(Body::from(encode(pairs))).unwrap()).await
+}
+
+/// `method path` with no body.
+pub async fn call(router: &Router, method: &str, path: &str) -> Answer {
+    send(
+        router,
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+/// The Current key's id in the stored ring.
+pub async fn current_kid(store: &MemorySigningKeyStore) -> String {
+    store
+        .load()
+        .await
+        .unwrap()
+        .keys()
+        .iter()
+        .find(|k| matches!(k.state(), janiform::KeyState::Current { .. }))
+        .unwrap()
+        .kid()
+        .to_string()
+}
+
+/// A live session for `subject` in `sessions`, and the cookie that names it.
+pub async fn session_cookie(sessions: &MemorySessionStore, subject: &str) -> String {
+    let id = janiform::SessionId::new(format!("session-of-{subject}"));
+    sessions
+        .save(janiform::SessionRecord {
+            id: id.clone(),
+            subject: janiform::SubjectId::new(subject),
+            issuer: janiform::IssuerId::new(UPSTREAM),
+            expires_at: t0() + Duration::from_secs(86_400),
+        })
+        .await
+        .unwrap();
+    format!("{}={}", janiform::SESSION_COOKIE, id.as_str())
+}
+
+/// The access token's header and claims, decoded by the test.
+pub fn parts(token: &str) -> (Value, Value) {
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let mut it = token.split('.');
+    let mut next = || {
+        serde_json::from_slice(&b64.decode(it.next().unwrap_or("")).unwrap_or_default())
+            .unwrap_or(Value::Null)
+    };
+    (next(), next())
+}

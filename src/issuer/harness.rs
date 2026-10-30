@@ -124,6 +124,8 @@ pub(crate) async fn host(
             .with_key_publish_lead(Duration::from_secs(settings.lead))
             .with_key_ring_deadline(Duration::from_secs(settings.deadline)),
         scopes(),
+        crate::clients::Clients::default(),
+        Arc::new(crate::grants::MemoryGrantStore::default()),
         store,
     )
     .unwrap();

@@ -9,8 +9,10 @@ use std::time::{Duration, SystemTime};
 use base64::Engine as _;
 use openidconnect::url::Url;
 
+use crate::clients::Clients;
 use crate::clock::Clock;
 use crate::config::{AuthorizationServerConfig, ConfigError, ProviderConfig};
+use crate::grants::{GrantStore, MemoryGrantStore};
 use crate::keys::{
     drop_compromised, fresh_seed, plan, rotate_away, CompareAndSet, KeyRing, KeyState,
     KeyStoreError, Rotation, SigningKeyStore,
@@ -62,6 +64,17 @@ pub(crate) struct AuthorizationServer {
     /// The most `exp − now` may be for its tokens at its validators: the
     /// access token lifetime plus 60 s (D28).
     pub(crate) max_remaining: Duration,
+    /// The pre-registered clients (ADR-0016).
+    pub(crate) clients: Clients,
+    /// The host's grant store (ADR-0012).
+    pub(crate) grants: Arc<dyn GrantStore>,
+    /// The issuer, as parsed when it was checked: `compose` routes its
+    /// path (D19a).
+    pub(crate) issuer_url: Url,
+    /// The app's own URLs, each with what it is (`redirect URL` or
+    /// `resource`), as parsed when they were checked: `compose` refuses an
+    /// issuer path over one on the issuer's origin.
+    pub(crate) app_urls: Vec<(&'static str, Url)>,
 }
 
 impl AuthorizationServer {
@@ -95,18 +108,20 @@ impl AuthorizationServer {
         if provider.jwks_refetch_interval >= config.key_ring_deadline() / 2 {
             return Err(ConfigError::RefetchIntervalNotBelowHalfDeadline);
         }
-        check_issuer(config.issuer(), &provider.redirect_url)?;
+        let (issuer_url, redirect_url) = check_issuer(config.issuer(), &provider.redirect_url)?;
         if config.issuer() == provider.issuer_url {
             return Err(ConfigError::IssuerIsUpstream);
         }
         if config.resources().is_empty() {
             return Err(ConfigError::NoResource);
         }
+        let mut app_urls = vec![("redirect URL", redirect_url)];
         for resource in config.resources() {
-            check_resource(resource).map_err(|e| ConfigError::InvalidResource {
+            let checked = check_resource(resource).map_err(|e| ConfigError::InvalidResource {
                 resource: resource.clone(),
                 reason: e.to_string(),
             })?;
+            app_urls.push(("resource", checked.url));
         }
         let own_keys = Arc::new(OwnKeys::new(
             keys.clone(),
@@ -120,23 +135,69 @@ impl AuthorizationServer {
             upstream: provider.issuer_url.clone(),
             own_keys,
             max_remaining,
+            clients: Clients::default(),
+            grants: Arc::new(MemoryGrantStore::default()),
+            issuer_url,
+            app_urls,
         })
+    }
+
+    /// The server with `clients` registered and `grants` as its grant store.
+    pub(crate) fn with_clients(
+        mut self,
+        clients: Clients,
+        grants: Arc<dyn GrantStore>,
+    ) -> Result<Self, ConfigError> {
+        let mut ids: Vec<(&str, _)> = clients.iter().collect();
+        // In id order, so the error a host sees does not depend on a map.
+        ids.sort_unstable_by_key(|(id, _)| *id);
+        for (id, client) in ids {
+            if let Some(scope) = client.scopes.iter().find(|s| !self.scopes.is_declared(s)) {
+                return Err(ConfigError::ClientScope {
+                    client: id.to_string(),
+                    scope: scope.clone(),
+                });
+            }
+            if let Some(resource) = client
+                .resources
+                .iter()
+                .find(|r| !self.config.resources().contains(r))
+            {
+                return Err(ConfigError::ClientResource {
+                    client: id.to_string(),
+                    resource: resource.clone(),
+                });
+            }
+        }
+        self.clients = clients;
+        self.grants = grants;
+        Ok(self)
     }
 
     /// The authorization server metadata (RFC 8414, section 2) as a value:
     /// `issuer` verbatim, `scopes_supported` every declared name,
     /// `code_challenge_methods_supported` `["S256"]` (ADR-0002) and
     /// `authorization_response_iss_parameter_supported` `true` (RFC 9207).
-    /// No endpoint is listed before it exists: the endpoints, and the
-    /// members that describe them, are added by the increments that build
-    /// them.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "served by the metadata route from increment 2")
-    )]
+    /// It lists the endpoints that exist, the token endpoint and the key
+    /// set, with the grant, the client authentication method and its
+    /// algorithms; the authorization endpoint and the others are added by
+    /// the increments that build them.
+    ///
+    /// `response_types_supported` is omitted. Section 2 calls it required,
+    /// but section 3.2 says claims with zero elements MUST be omitted, and
+    /// with no authorization endpoint this server has no response type
+    /// (RFC 7591, section 2.1). Reported erratum 7793 makes it required only
+    /// when a grant uses the authorization endpoint; the increment that
+    /// builds one adds it.
     pub(crate) fn metadata(&self) -> serde_json::Value {
+        let issuer = self.config.issuer();
         serde_json::json!({
-            "issuer": self.config.issuer(),
+            "issuer": issuer,
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+            "grant_types_supported": ["client_credentials"],
+            "token_endpoint_auth_methods_supported": ["private_key_jwt"],
+            "token_endpoint_auth_signing_alg_values_supported": ["EdDSA"],
             "scopes_supported": self.scopes.names().collect::<Vec<_>>(),
             "code_challenge_methods_supported": ["S256"],
             "authorization_response_iss_parameter_supported": true,
@@ -146,10 +207,6 @@ impl AuthorizationServer {
     /// The published key set (RFC 7517) as a value: the public half of
     /// every Next, Current and Retired key in the stored ring, never a
     /// private member (ADR-0014). Empty until the first key is made.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "served at {issuer}/jwks from increment 2")
-    )]
     pub(crate) async fn published_keys(&self) -> Result<serde_json::Value, KeyStoreError> {
         Ok(self.keys.load().await?.published())
     }
@@ -250,16 +307,16 @@ impl AuthorizationServer {
 
 /// Who a token is issued to (ADR-0017).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "built by /token from increment 2; tests build it now (D26)"
-    )
-)]
 pub(crate) enum Holder {
     /// A person, signed in through the upstream provider: `sub` is the
     /// upstream subject, and `jf_idp` names the upstream issuer.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "built by the authorization code grant from increment 3; tests build it now (D26)"
+        )
+    )]
     User {
         subject: String,
         upstream: String,
@@ -310,6 +367,25 @@ pub(crate) enum IssueError {
     Clock,
 }
 
+impl IssueError {
+    /// The stable reason tag of the token endpoint's `Error` record when
+    /// issuance fails after the request was allowed (D27). The four
+    /// request checks repeat ones the endpoint made already, so their
+    /// tags mark a broken invariant, not a refusal.
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            IssueError::Keys(SigningKeyError::Store(_) | SigningKeyError::Contended) => "key_store",
+            IssueError::Keys(SigningKeyError::Random(_)) => "random",
+            IssueError::Keys(SigningKeyError::NotConfigured) => "not_configured",
+            IssueError::Clock => "clock",
+            IssueError::UnknownResource => "unknown_resource",
+            IssueError::UndeclaredScope => "undeclared_scope",
+            IssueError::UnknownUpstream => "unknown_upstream",
+            IssueError::EmptyIdentifier => "empty_identifier",
+        }
+    }
+}
+
 impl AuthorizationServer {
     /// Issues one access token (ADR-0013): a compact JWS whose header is
     /// exactly `alg` `EdDSA`, `typ` `at+jwt` and the Current key's `kid`,
@@ -321,13 +397,6 @@ impl AuthorizationServer {
     /// signing (ADR-0014).
     ///
     /// Crate-internal: no public function mints a token (D26).
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "called by /token from increment 2; tests call it now (D26)"
-        )
-    )]
     pub(crate) async fn issue(
         &self,
         req: &TokenRequest,
@@ -398,8 +467,8 @@ fn seed() -> Result<[u8; 32], SigningKeyError> {
 
 /// Checks the issuer: an `https` URL with a host and no user information,
 /// query or fragment (RFC 8414, section 2), on the origin of the redirect
-/// URL.
-fn check_issuer(issuer: &str, redirect_url: &str) -> Result<(), ConfigError> {
+/// URL. Answers both, parsed.
+fn check_issuer(issuer: &str, redirect_url: &str) -> Result<(Url, Url), ConfigError> {
     let invalid = |reason: &str| ConfigError::InvalidIssuer {
         reason: reason.to_string(),
     };
@@ -419,7 +488,7 @@ fn check_issuer(issuer: &str, redirect_url: &str) -> Result<(), ConfigError> {
     if url.origin() != redirect.origin() {
         return Err(ConfigError::IssuerOrigin);
     }
-    Ok(())
+    Ok((url, redirect))
 }
 
 #[cfg(test)]
@@ -619,6 +688,35 @@ mod tests {
                 matches!(&got, Err(ConfigError::InvalidResource { resource, .. }) if resource == bad),
                 "{bad}"
             );
+        }
+    }
+
+    /// Each issuance failure's audit tag, as the CHANGELOG and AGENTS.md
+    /// document them: these strings are what a host matches on, so each
+    /// variant is pinned to its own.
+    #[test]
+    fn each_issuance_failure_has_its_documented_tag() {
+        use super::{IssueError, SigningKeyError};
+        use crate::keys::KeyStoreError;
+        let boxed = || -> Box<dyn std::error::Error + Send + Sync> { "down".into() };
+        for (err, tag) in [
+            (
+                IssueError::Keys(SigningKeyError::Store(KeyStoreError::Backend(boxed()))),
+                "key_store",
+            ),
+            (IssueError::Keys(SigningKeyError::Contended), "key_store"),
+            (IssueError::Keys(SigningKeyError::Random(boxed())), "random"),
+            (
+                IssueError::Keys(SigningKeyError::NotConfigured),
+                "not_configured",
+            ),
+            (IssueError::Clock, "clock"),
+            (IssueError::UnknownResource, "unknown_resource"),
+            (IssueError::UndeclaredScope, "undeclared_scope"),
+            (IssueError::UnknownUpstream, "unknown_upstream"),
+            (IssueError::EmptyIdentifier, "empty_identifier"),
+        ] {
+            assert_eq!(err.reason(), tag, "{err:?}");
         }
     }
 }

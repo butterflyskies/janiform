@@ -494,8 +494,9 @@ pub(crate) fn max_remaining(access_token_ttl: Duration) -> Option<Duration> {
 }
 
 /// The instant `secs` seconds after the epoch (a JWT NumericDate). `None`
-/// for a negative or non-finite value.
-fn instant(secs: f64) -> Option<SystemTime> {
+/// for a negative or non-finite value. The token endpoint reads client
+/// assertions' dates with it too, so both read a NumericDate alike.
+pub(crate) fn instant(secs: f64) -> Option<SystemTime> {
     let d = Duration::try_from_secs_f64(secs).ok()?;
     SystemTime::UNIX_EPOCH.checked_add(d)
 }
@@ -582,7 +583,7 @@ fn parse(token: &str) -> Result<Jws<'_>, Refusal> {
 /// reads a different token from one that keeps the last (RFC 7519, section
 /// 4, lets a recipient refuse either way). [`Names`] reads only an object,
 /// and refuses a name it has seen, after its escapes are decoded.
-fn object<T: serde::de::DeserializeOwned>(json: &[u8]) -> Option<(T, HashSet<String>)> {
+pub(crate) fn object<T: serde::de::DeserializeOwned>(json: &[u8]) -> Option<(T, HashSet<String>)> {
     let Names(names) = serde_json::from_slice(json).ok()?;
     Some((serde_json::from_slice(json).ok()?, names))
 }
@@ -672,11 +673,24 @@ fn verify_strict(key: &CoreJsonWebKey, jws: &Jws<'_>) -> Result<(), Refusal> {
         .and_then(|x| x.try_into().ok())
         .ok_or(Refusal::Signature)?;
     let public = ed25519_dalek::VerifyingKey::from_bytes(&x).map_err(|_| Refusal::Signature)?;
-    let signature =
-        ed25519_dalek::Signature::from_slice(&jws.signature).map_err(|_| Refusal::Signature)?;
-    public
-        .verify_strict(jws.signing_input.as_bytes(), &signature)
-        .map_err(|_| Refusal::Signature)
+    if verify_ed25519_strict(&public, jws.signing_input.as_bytes(), &jws.signature) {
+        Ok(())
+    } else {
+        Err(Refusal::Signature)
+    }
+}
+
+/// Whether `signature` is a valid Ed25519 signature of `signing_input`
+/// under `public`, by ed25519-dalek's `verify_strict`, which refuses a
+/// small-order public key or `R` (D32; RFC 8725, section 3.4). Janiform's
+/// own tokens and client assertions are both verified here.
+pub(crate) fn verify_ed25519_strict(
+    public: &ed25519_dalek::VerifyingKey,
+    signing_input: &[u8],
+    signature: &[u8],
+) -> bool {
+    ed25519_dalek::Signature::from_slice(signature)
+        .is_ok_and(|signature| public.verify_strict(signing_input, &signature).is_ok())
 }
 
 /// Whether `key` may verify a signature made with `alg`.
