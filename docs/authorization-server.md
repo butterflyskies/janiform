@@ -1028,8 +1028,11 @@ in ADR-0012's contract, run by its contract tests), or each instance
 keeps its own bucket and D12a's bound becomes `N × (I × T + B)` for
 `N` instances, which "across the deployment" does not say. The size of
 a client's share (set per client by the host, or a fixed fraction of
-`B`) is not stated either. Increment 2 builds the charging point's
-place in the order of checks, and no bucket.
+`B`) is not stated either. Increment 2 builds neither the bucket nor a
+charging point. The place D35 names is in `authenticate`
+(`src/token.rs`), after the signature, `aud`, `exp` and `nbf` checks
+and before `use_assertion`, where a charge can be added without
+reordering the checks.
 
 `SigningKeyStore` (new):
 

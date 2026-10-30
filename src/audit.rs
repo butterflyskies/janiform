@@ -15,9 +15,10 @@ use crate::BoxFut;
 pub enum AuditMode {
     /// Structured `tracing` events only; no acknowledged delivery.
     DiagnosticOnly,
-    /// Every login, callback, logout and check outcome is written to
-    /// `sink`, in addition to the `tracing` event. When a route's write
-    /// fails, `on_fail` decides whether the request proceeds; at a check,
+    /// Every login, callback, logout, check and token request outcome is
+    /// written to `sink`, in addition to the `tracing` event. When a
+    /// route's write fails, `on_fail` decides whether the request
+    /// proceeds, at the token endpoint whether a token is issued; at a check,
     /// an Allow whose write fails is returned as
     /// [`crate::CheckError::AuditUnacknowledged`] instead. See
     /// [`AuditSink`] for when each audit point writes.
@@ -80,9 +81,14 @@ pub struct AuditRecord {
     /// machine-readable tag naming why, the same one the `tracing` event
     /// carries.
     pub reason: Option<&'static str>,
-    /// The caller's subject, when the request is tied to one.
+    /// The caller's subject, when the request is tied to one. At login,
+    /// callback, logout and check, the subject the upstream identity
+    /// provider asserted; at the token endpoint, the client id of the
+    /// authenticated client, which is a client token's `sub` (ADR-0017).
     pub subject: Option<SubjectId>,
-    /// The identity provider that vouched for `subject`, when known.
+    /// Who vouched for `subject`, when known: the upstream identity
+    /// provider, or at the token endpoint janiform's own authorization
+    /// server, by its issuer, since it authenticated the client.
     pub issuer: Option<IssuerId>,
     /// When the record was produced, read from the clock janiform was
     /// given ([`crate::Janiform::with_clock`]).
@@ -157,6 +163,12 @@ pub enum AuditError {
 ///   An Allow the sink did not acknowledge is returned as
 ///   [`crate::CheckError::AuditUnacknowledged`]; a Deny is returned with
 ///   the sink's answer in [`crate::Checked::audit`].
+/// - The token endpoint, `POST {issuer}/token` (D27), writes one record
+///   per request at [`AuditPoint::Token`]. For a request it grants, it
+///   writes after every check and before anything is signed, so a
+///   rejected write leaves no token. If issuance then fails, a second
+///   record (`Error`, tagged by what failed, such as `key_store`)
+///   follows.
 ///
 /// A write that never completes holds the request open: janiform puts no
 /// timeout on it. A sink that can stall should bound its own writes and
@@ -168,9 +180,15 @@ pub trait AuditSink: Send + Sync + 'static {
 }
 
 /// Host-supplied decision for a failed required audit write at login,
-/// callback or logout. The principal layer only reads an existing session and is
-/// not an audit point. A check does not consult it: an Allow whose write
-/// failed is an error, and a Deny is returned with the failed write.
+/// callback, logout or the token endpoint ([`AuditPoint::Token`]). The
+/// principal layer only reads an existing session and is not an audit
+/// point. A check does not consult it: an Allow whose write failed is an
+/// error, and a Deny is returned with the failed write.
+///
+/// At the token endpoint, [`OnFail::Proceed`] on the record of a granted
+/// request issues the token though the record was not written. A `decide`
+/// that matches the points it knows and ends `_ => Proceed` does that for
+/// [`AuditPoint::Token`]: name it.
 ///
 /// On [`OnFail::Reject`] the host's status replaces the one janiform would
 /// have answered with, whether the request was succeeding or already

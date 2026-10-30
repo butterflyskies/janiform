@@ -170,7 +170,14 @@ impl Janiform {
     /// request for any path under it, with any method, is janiform's to
     /// answer, never the app's, so an app route there is shadowed and not
     /// served. A host that wraps the result in a router of its own can
-    /// still undo that, and should not.
+    /// still undo that, and should not: call `compose` last, on the app
+    /// with all its routes and layers, and serve what it returns.
+    ///
+    /// The shadow check below knows only the URLs janiform is configured
+    /// with, the redirect URL and the resources. Any other app route under
+    /// the issuer's path is shadowed without an error: with an issuer at
+    /// `…/auth` and a redirect URL at `…/callback`, an app route
+    /// `/auth/login` is answered by janiform's 404.
     ///
     /// # Errors
     ///

@@ -35,6 +35,11 @@ pub enum GrantStoreError {
 ///
 /// Methods return boxed futures so the trait is dyn-compatible and can be
 /// held as `Arc<dyn GrantStore>`.
+///
+/// Janiform sets no timeout on a call: the token request waits for the
+/// answer. A store that can stall bounds its own calls and returns
+/// [`GrantStoreError`] when the bound is reached, which the token endpoint
+/// answers 500 (ADR-0012).
 pub trait GrantStore: Send + Sync + 'static {
     /// Records one use of the client assertion `jti` of `client`, whose
     /// `exp` is `exp`, at `now` on the host clock, in one linearizable step
