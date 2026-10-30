@@ -2,8 +2,9 @@
 //! invariant 23): `GrantStore::use_assertion` is a compare-and-set. Of any
 //! number of uses of one client's `jti`, concurrent or not, from one
 //! instance or several sharing the store, exactly one is `Fresh` while its
-//! `exp` is ahead; the rest are `Replayed`. The same `jti` of two clients
-//! is two entries.
+//! `exp` is ahead; the rest are `Replayed`. Once the host clock reaches
+//! that `exp`, no live use is held and the `jti` is `Fresh` again. The
+//! same `jti` of two clients is two entries.
 //!
 //! The contract runs against `MemoryGrantStore`, the one backend janiform
 //! ships (ADR-0003, "Storage contracts run against every backend"); a host
@@ -100,6 +101,33 @@ async fn contract(store: &dyn GrantStore) {
             .await
             .unwrap(),
         AssertionUse::Fresh
+    );
+    // Once the host clock reaches a use's `exp`, no live use is held: the
+    // `jti` is fresh again, at `exp` itself and after it, and that use is
+    // recorded in turn.
+    assert_eq!(
+        store
+            .use_assertion("a", "j1", at(exp + 60), at(exp))
+            .await
+            .unwrap(),
+        AssertionUse::Fresh,
+        "at exp"
+    );
+    assert_eq!(
+        store
+            .use_assertion("a", "j1", at(exp + 60), at(exp + 1))
+            .await
+            .unwrap(),
+        AssertionUse::Replayed,
+        "the use at exp is held"
+    );
+    assert_eq!(
+        store
+            .use_assertion("b", "j1", at(exp + 61), at(exp + 1))
+            .await
+            .unwrap(),
+        AssertionUse::Fresh,
+        "after exp"
     );
 }
 
