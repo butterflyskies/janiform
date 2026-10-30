@@ -285,9 +285,13 @@ and optionally `scope`. Checks, in order:
 3. Exactly one `resource`, one the authorization server issues for and
    the client is allowed; otherwise `invalid_target` (RFC 8707 section 2;
    D7, D23).
-4. Every requested scope is declared (`invalid_scope`, D10) and within the
-   client's allowed scopes (`invalid_scope`). No `scope` gives the
-   client's allowed set intersected with the declared default (D9).
+4. Every requested scope is declared (`invalid_scope`, D10) and
+   satisfied by the client's allowed scopes through the declared
+   implications, `Scopes::satisfies` (ADR-0015; otherwise
+   `invalid_scope`): a client allowed `admin`, which implies
+   `notes:read`, may ask for `notes:read`. No `scope` gives the names of
+   the declared default that the client's allowed scopes satisfy (D9).
+   The token carries the names granted, unexpanded (D8).
 5. Issue: `sub` = `client_id`, no `jf_idp` claim (ADR-0017).
 
 The response is RFC 6749 section 5.1 JSON (`access_token`, `token_type`
@@ -938,7 +942,8 @@ impl Scopes {
   `G`. An undeclared name in `granted` grants nothing.
 - **Readers**: the consent page (descriptions, and implied scopes under
   each); the token endpoint (unknown names refused, D10; no scope granted
-  outside the declaration; defaults for an empty request, D9); the
+  outside the declaration; a requested or default name granted when the
+  client's allowed scopes satisfy it, D9); the
   authorization server metadata (`scopes_supported`: every name); the
   protected resource metadata (`scopes_supported`: the advertised names);
   the challenge and the 403 of ADR-0011 (the required scope, now checked
@@ -1561,8 +1566,8 @@ reasoning.
 | D6 | Default lifetimes | **Decided:** Access 5 min, code 60 s, refresh 7 d, grant 30 d, rotation 6 h (as Dex's default), publish lead 1 h | Access tokens |
 | D7 | Resources per token | **Decided:** Exactly one; none or several refused with `invalid_target` | ADR-0013 |
 | D8 | `scope` claim expanded or not | **Decided:** Granted names, unexpanded | ADR-0015 |
-| D9 | Request with no scope | **Decided:** the host's default, a required choice: `DefaultScopes::Some(names)`, or `DefaultScopes::None` for an empty scope | ADR-0015 |
-| D10 | Unknown requested scope | **Decided:** refuse with `invalid_scope`; an unknown name is a configuration or protocol mismatch, so the client's intent cannot be known | ADR-0015 |
+| D9 | Request with no scope | **Decided:** the host's default, a required choice: `DefaultScopes::Some(names)`, or `DefaultScopes::None` for an empty scope; at the token endpoint, the default's names that the client's allowed scopes satisfy (`Scopes::satisfies`) | ADR-0015 |
+| D10 | Unknown requested scope | **Decided:** refuse with `invalid_scope`; an unknown name is a configuration or protocol mismatch, so the client's intent cannot be known. A declared name the client's allowed scopes do not satisfy (`Scopes::satisfies`) is `invalid_scope` too | ADR-0015 |
 | D11 | Refresh rotation and reuse | **Decided:** rotate for every client; strict, no grace window | Request flows |
 | D12 | Revoking an access token | **Decided:** a revocation list of `(iss, jti)`, grant and subject-generation entries, held in memory behind `ArcSwap`, fed by store notice or poll; stale falls back to `exp` or fails closed, by host choice; size bounded by D12a | Request flows |
 | D12a | Bounding the revocation list | **Decided:** entries only for revocations with a live JWT (`live_until` on the grant and subject records, written atomically with issuance); grant and subject entries always written; issuance limited by a token bucket on `/token`, `/revoke` of an access token 503 over its share; entries ≤ 3 × JWTs issued in lifetime + 60 s | Request flows |
