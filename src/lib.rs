@@ -189,9 +189,8 @@ impl Janiform {
             .authorization_server
             .as_ref()
             .ok_or(ConfigError::NoAuthorizationServer)?;
-        // The issuer was checked by `with_authorization_server`: it parses.
-        let issuer = openidconnect::url::Url::parse(server.config.issuer())
-            .map_err(|_| ConfigError::NoAuthorizationServer)?;
+        // Parsed when `with_authorization_server` checked it.
+        let issuer = &server.issuer_url;
         let path = issuer.path();
         // Checked here, before axum would panic at `nest("/")` and point the
         // host at `merge`, where nothing is reserved (D19b).
@@ -216,20 +215,8 @@ impl Janiform {
         }
         // The app's own paths on the issuer's origin, which reserving the
         // issuer's path would take from it: the sign-in callback, and each
-        // resource. `with_authorization_server` parsed them all.
-        let own = [("redirect URL", self.config.provider.redirect_url.as_str())]
-            .into_iter()
-            .chain(
-                server
-                    .config
-                    .resources()
-                    .iter()
-                    .map(|r| ("resource", r.as_str())),
-            );
-        for (what, url) in own {
-            let Ok(url) = openidconnect::url::Url::parse(url) else {
-                continue;
-            };
+        // resource, as `with_authorization_server` parsed them.
+        for (what, url) in &server.app_urls {
             if url.origin() == issuer.origin() && reserves(path, url.path()) {
                 return Err(ConfigError::IssuerPathShadows {
                     issuer_path: path.to_string(),

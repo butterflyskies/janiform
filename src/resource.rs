@@ -120,8 +120,11 @@ impl ResourceServer {
     }
 }
 
-/// A checked resource: its metadata URL, and the path of that URL.
+/// A checked resource: its parsed URL, its metadata URL, and the path of
+/// that URL.
 pub(crate) struct Checked {
+    /// The resource URI as parsed when it was checked.
+    pub(crate) url: Url,
     pub(crate) metadata_url: String,
     /// The one path its metadata is served at: [`RESOURCE_METADATA_PATH`]
     /// followed by the resource's path, or alone when the resource has no
@@ -204,6 +207,7 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
         ));
     }
     Ok(Checked {
+        url,
         metadata_url,
         metadata_path,
     })

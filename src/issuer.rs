@@ -68,6 +68,13 @@ pub(crate) struct AuthorizationServer {
     pub(crate) clients: Clients,
     /// The host's grant store (ADR-0012).
     pub(crate) grants: Arc<dyn GrantStore>,
+    /// The issuer, as parsed when it was checked: `compose` routes its
+    /// path (D19a).
+    pub(crate) issuer_url: Url,
+    /// The app's own URLs, each with what it is (`redirect URL` or
+    /// `resource`), as parsed when they were checked: `compose` refuses an
+    /// issuer path over one on the issuer's origin.
+    pub(crate) app_urls: Vec<(&'static str, Url)>,
 }
 
 impl AuthorizationServer {
@@ -101,18 +108,20 @@ impl AuthorizationServer {
         if provider.jwks_refetch_interval >= config.key_ring_deadline() / 2 {
             return Err(ConfigError::RefetchIntervalNotBelowHalfDeadline);
         }
-        check_issuer(config.issuer(), &provider.redirect_url)?;
+        let (issuer_url, redirect_url) = check_issuer(config.issuer(), &provider.redirect_url)?;
         if config.issuer() == provider.issuer_url {
             return Err(ConfigError::IssuerIsUpstream);
         }
         if config.resources().is_empty() {
             return Err(ConfigError::NoResource);
         }
+        let mut app_urls = vec![("redirect URL", redirect_url)];
         for resource in config.resources() {
-            check_resource(resource).map_err(|e| ConfigError::InvalidResource {
+            let checked = check_resource(resource).map_err(|e| ConfigError::InvalidResource {
                 resource: resource.clone(),
                 reason: e.to_string(),
             })?;
+            app_urls.push(("resource", checked.url));
         }
         let own_keys = Arc::new(OwnKeys::new(
             keys.clone(),
@@ -128,6 +137,8 @@ impl AuthorizationServer {
             max_remaining,
             clients: Clients::default(),
             grants: Arc::new(MemoryGrantStore::default()),
+            issuer_url,
+            app_urls,
         })
     }
 
@@ -437,8 +448,8 @@ fn seed() -> Result<[u8; 32], SigningKeyError> {
 
 /// Checks the issuer: an `https` URL with a host and no user information,
 /// query or fragment (RFC 8414, section 2), on the origin of the redirect
-/// URL.
-fn check_issuer(issuer: &str, redirect_url: &str) -> Result<(), ConfigError> {
+/// URL. Answers both, parsed.
+fn check_issuer(issuer: &str, redirect_url: &str) -> Result<(Url, Url), ConfigError> {
     let invalid = |reason: &str| ConfigError::InvalidIssuer {
         reason: reason.to_string(),
     };
@@ -458,7 +469,7 @@ fn check_issuer(issuer: &str, redirect_url: &str) -> Result<(), ConfigError> {
     if url.origin() != redirect.origin() {
         return Err(ConfigError::IssuerOrigin);
     }
-    Ok(())
+    Ok((url, redirect))
 }
 
 #[cfg(test)]
