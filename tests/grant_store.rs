@@ -14,9 +14,9 @@
 //! in one step. A bucket of capacity C and interval T holds at most C
 //! charges and regains one per T on the callers' clocks; a charge that
 //! either bucket cannot cover changes nothing and names the wait until
-//! both could. A clock behind refills nothing. Of concurrent charges, no
-//! more succeed than the buckets hold. A client's bucket outlives a clock
-//! ahead by less than 60 s.
+//! both could. A call from a clock behind is taken at the store's clock,
+//! the latest charge's, so it is neither refused for the skew nor refills
+//! more. Of concurrent charges, no more succeed than the buckets hold.
 //!
 //! The contract runs against `MemoryGrantStore`, the one backend janiform
 //! ships (ADR-0003, "Storage contracts run against every backend"); a host
@@ -34,7 +34,8 @@
 //! - 23, store skew (`23-store-skew`): `.checked_add(ASSERTION_KEPT_AFTER_EXP)` became `.checked_add(Duration::ZERO)` in `src/grants.rs`, so a use is forgotten at `exp` by the earliest clock to reach it;
 //! - D35, the share ignored (`d35-no-share`): the client's bucket fitted against `&limit.deployment` in `src/grants.rs` (with `tests/token_issuance.rs`);
 //! - D35, a refusal takes from the deployment (`d35-refusal-takes`): the `Exhausted` arm writes the deployment's `full_at` when the deployment fit (with `tests/token_issuance.rs`);
-//! - D35, the last charge refused (`d35-fit-boundary`): `ahead <= window` became `<` in `src/grants.rs`.
+//! - D35, the last charge refused (`d35-fit-boundary`): `ahead <= window` became `<` in `src/grants.rs`;
+//! - D35, the store's clock ignored (`d35-store-clock`): `held.clock.map_or(now, |clock| clock.max(now))` became `now` in `src/grants.rs`, so a clock behind is refused for the skew (also `a_use_outlives_a_skewed_clock_so_a_replay_is_refused_on_every_instance`).
 //!
 //! The store's bound, that a use is forgotten once a call's clock reaches
 //! its `exp` plus 60 s, is not visible through `use_assertion`, which may
@@ -458,17 +459,15 @@ async fn issuance_contract(store: &dyn GrantStore) {
         exhausted(2000),
         "the longer wait"
     );
-    // A clock behind (another instance, up to 60 s back) refills nothing:
-    // at 30 s the deployment is no fuller than it was at 60 s.
-    assert_eq!(
-        charge("f", 30_000).await,
-        exhausted(31_000),
-        "a clock behind"
-    );
+    // A clock behind (another instance, up to 60 s back) is taken at the
+    // store's clock, the latest charge's, 60 s: it waits what a call at 60
+    // s would, 1 s, not the 31 s its own clock would say, and refills
+    // nothing more either.
+    assert_eq!(charge("f", 30_000).await, exhausted(1000), "a clock behind");
     // A clock ahead refills what its own clock says, and a clock behind it
-    // then sees what that charge left.
+    // then sees the buckets as that charge left them, at 61 s.
     assert_eq!(charge("f", 61_000).await, charged(), "a clock ahead");
-    assert_eq!(charge("g", 60_500).await, exhausted(1500));
+    assert_eq!(charge("g", 60_500).await, exhausted(1000));
 
     // Client ids are distinct keys. The deployment here holds 100 s of
     // charges, so only the clients' shares refuse below.
@@ -488,29 +487,39 @@ async fn issuance_contract(store: &dyn GrantStore) {
         );
     }
 
-    // A client's bucket is kept until its full-at plus 60 s: a call from a
-    // clock just short of that, for another client, must not make the
-    // store forget it, so a clock still before its full-at finds it short.
-    let t = 2_000_000;
-    assert_eq!(
-        store.charge_issuance(&id("k"), &one, ms(t)).await.unwrap(),
-        charged()
-    );
-    // `k` is full again at t + 10 s; a clock at t + 70 s − 1 ms calls.
+    // A clock 40 s behind is not refused for the skew. The deployment
+    // holds 2 and regains one a second; a charge from a clock 100 s on
+    // leaves it holding 1 at 100 s. A charge from a clock 40 s behind that
+    // one is taken at 100 s and fits; taken at its own clock, it would
+    // find the deployment full 41 s ahead and be refused.
+    let tight = IssuanceLimit {
+        deployment: bucket(2, 1000),
+        client: bucket(1, 10_000),
+    };
+    let u = 3_000_000;
     assert_eq!(
         store
-            .charge_issuance(&id("other"), &one, ms(t + 69_999))
+            .charge_issuance(&id("p"), &tight, ms(u + 100_000))
             .await
             .unwrap(),
         charged()
     );
     assert_eq!(
         store
-            .charge_issuance(&id("k"), &one, ms(t + 5_000))
+            .charge_issuance(&id("q"), &tight, ms(u + 60_000))
             .await
             .unwrap(),
-        exhausted(5_000),
-        "the bucket outlives a clock ahead by less than 60 s"
+        charged(),
+        "a clock 40 s behind"
+    );
+    // And it sees what it left, at 100 s: `q`'s share waits 10 s, the
+    // deployment 1 s.
+    assert_eq!(
+        store
+            .charge_issuance(&id("q"), &tight, ms(u + 60_000))
+            .await
+            .unwrap(),
+        exhausted(10_000)
     );
 }
 

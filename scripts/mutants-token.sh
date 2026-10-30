@@ -264,6 +264,11 @@ mutant d35-fit-boundary grants.rs \
     's#if ahead <= window {#if ahead < window {#' \
     grant_store token_issuance
 
+# D35, the store's clock ignored: a clock behind is refused for the skew.
+mutant d35-store-clock grants.rs \
+    's#let t = held\.clock\.map_or(now, |clock| clock\.max(now));#let t = now;#' \
+    grant_store
+
 # D35, Retry-After rounded down, so a client that waits it is refused again.
 mutant d35-retry-floor token.rs \
     's#(retry_after\.as_secs() + u64::from(retry_after\.subsec_nanos() > 0))\.max(1)#retry_after.as_secs().max(1)#' \

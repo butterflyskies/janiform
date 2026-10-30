@@ -150,35 +150,37 @@ pub trait GrantStore: Send + Sync + 'static {
     /// request whose client assertion has verified, before
     /// [`GrantStore::use_assertion`].
     ///
-    /// The store keeps two token buckets: the deployment's, one for every
-    /// client, and `client`'s own. For each it keeps `full_at`, the
-    /// instant the bucket is full again; a bucket it holds nothing for is
-    /// full. With `C` and `T` the bucket's `capacity` and `interval` in
-    /// `limit`, a charge at `now` starts from `start`, the later of
-    /// `full_at` and `now`, and fits when `start + T − now ≤ C × T` (the
-    /// bucket holds at least one charge):
+    /// The store keeps a clock of its own, `clock`, the latest `now` of a
+    /// charge it has made (none before the first), and two token buckets:
+    /// the deployment's, one for every client, and `client`'s own. For
+    /// each bucket it keeps `full_at`, the instant the bucket is full
+    /// again; a bucket it holds nothing for is full. A charge is taken at
+    /// `t`, the later of `now` and `clock`. With `C` and `T` a bucket's
+    /// `capacity` and `interval` in `limit`, the charge starts from
+    /// `start`, the later of `full_at` and `t`, and fits the bucket when
+    /// `start + T − t ≤ C × T` (it holds at least one charge):
     ///
     /// - when it fits both buckets, the store sets each one's `full_at` to
-    ///   its `start + T` and answers [`IssuanceCharge::Charged`];
-    /// - otherwise it changes nothing, neither bucket, and answers
+    ///   its `start + T`, and `clock` to `t`, and answers
+    ///   [`IssuanceCharge::Charged`];
+    /// - otherwise it changes nothing, and answers
     ///   [`IssuanceCharge::Exhausted`] with `retry_after` the larger of the
-    ///   two `start + T − now − C × T`, a bucket that fits counting zero.
+    ///   two `start + T − t − C × T`, a bucket that fits counting zero.
     ///
     /// So a bucket refills continuously, one charge per `T`, up to `C`, on
-    /// the callers' clocks. A call whose `now` is before a bucket's last
-    /// charge finds `start` at `full_at`: a clock behind refills nothing,
-    /// and never moves `full_at` back. Of any number of concurrent calls,
-    /// from any instance sharing the store, no more are `Charged` than the
-    /// buckets hold.
+    /// the latest of the callers' clocks. Instances call with their own
+    /// clocks, which may differ by up to 60 s: a call from a clock behind
+    /// is taken at the store's clock, so it sees the buckets as the clock
+    /// ahead left them, neither emptier (it is not refused for the skew)
+    /// nor fuller (it refills nothing the clock ahead has not). Of any
+    /// number of concurrent calls, from any instance sharing the store, no
+    /// more are `Charged` than the buckets hold.
     ///
     /// `client` is the id of a client the host registered, and janiform
     /// passes a `capacity` of at least 1 and a non-zero `interval`. A
-    /// store may forget a client's bucket only once its `full_at` plus 60
-    /// s is at or before the `now` of a call, as a use of an assertion is
-    /// kept ([`GrantStore::use_assertion`]): a bucket forgotten at its
-    /// `full_at` by a clock ahead would be full again to a clock up to 60
-    /// s behind, which should still see it short. Kept that long, every
-    /// clock within 60 s already sees it full.
+    /// store may forget a client's bucket once its `full_at` is at or
+    /// before `clock`: it is then full, as one the store holds nothing
+    /// for.
     fn charge_issuance<'a>(
         &'a self,
         client: &'a ClientId,
@@ -187,10 +189,10 @@ pub trait GrantStore: Send + Sync + 'static {
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>>;
 }
 
-/// Where a charge at `now` leaves a bucket whose `full_at` is `full_at`
-/// (`None`: full): `Ok` with its next `full_at` when it fits, `Err` with
-/// the wait until it would (the contract of
-/// [`GrantStore::charge_issuance`]).
+/// Where a charge taken at `now`, the store's clock `t` in the contract of
+/// [`GrantStore::charge_issuance`], leaves a bucket whose `full_at` is
+/// `full_at` (`None`: full): `Ok` with its next `full_at` when it fits,
+/// `Err` with the wait until it would.
 fn fit(
     full_at: Option<SystemTime>,
     bucket: &IssuanceBucket,
@@ -214,10 +216,11 @@ fn fit(
     }
 }
 
-/// The buckets [`MemoryGrantStore`] keeps: the deployment's `full_at`, and
-/// each client's, by client id.
+/// The issuance limit's state in [`MemoryGrantStore`]: the store's clock,
+/// the deployment's `full_at`, and each client's, by client id.
 #[derive(Debug, Default)]
 struct Buckets {
+    clock: Option<SystemTime>,
     deployment: Option<SystemTime>,
     clients: HashMap<String, SystemTime>,
 }
@@ -301,14 +304,14 @@ impl GrantStore for MemoryGrantStore {
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
         let outcome = {
             let mut held = self.buckets();
-            let deployment = fit(held.deployment, &limit.deployment, now);
-            let own = fit(
-                held.clients.get(client.as_str()).copied(),
-                &limit.client,
-                now,
-            );
+            // A clock behind the latest charge is taken at that charge's
+            // time: the buckets as the clock ahead left them.
+            let t = held.clock.map_or(now, |clock| clock.max(now));
+            let deployment = fit(held.deployment, &limit.deployment, t);
+            let own = fit(held.clients.get(client.as_str()).copied(), &limit.client, t);
             match (deployment, own) {
                 (Ok(deployment), Ok(own)) => {
+                    held.clock = Some(t);
                     held.deployment = Some(deployment);
                     held.clients.insert(client.as_str().to_string(), own);
                     IssuanceCharge::Charged
