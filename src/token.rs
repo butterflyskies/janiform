@@ -10,7 +10,10 @@
 //!    (`invalid_request`, answered with the status axum gives the failure:
 //!    413 over the limit), a form body, no parameter twice, a `grant_type`
 //!    (`invalid_request`), and one janiform serves (`unsupported_grant_type`);
-//! 1. client authentication ([`authenticate`]; `invalid_client`, 401);
+//! 1. client authentication ([`authenticate`]; `invalid_client`, 401),
+//!    which charges every request whose assertion verifies to the
+//!    issuance limit before its `jti` is recorded (D35; over the limit,
+//!    503 with `Retry-After` and no body);
 //! 2. the client is registered for the grant (`unauthorized_client`);
 //! 3. exactly one `resource`, configured and allowed to the client
 //!    (`invalid_target`);
@@ -54,7 +57,7 @@ use serde::Deserialize;
 use crate::audit::{AuditMode, AuditOutcome, AuditPoint, AuditRecord, OnFail};
 use crate::clients::Registered;
 use crate::clock::Clock;
-use crate::grants::AssertionUse;
+use crate::grants::{AssertionUse, IssuanceCharge};
 use crate::issuer::{AuthorizationServer, Holder, TokenRequest};
 use crate::principal::{ClientId, IssuerId, SubjectId};
 
@@ -338,6 +341,10 @@ async fn token(
                 StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             ));
         }
+        Err(Failure::Limited(retry_after)) => {
+            let decision = e.audit(Outcome::Rejected("issuance_limit"), &facts).await;
+            return finish(overrule(decision, limited(retry_after)));
+        }
     };
     // Validate, write, then issue and answer ("Audit" on the design page):
     // on `Reject` nothing is signed.
@@ -375,6 +382,23 @@ enum Failure {
     Refused(Refused),
     /// The grant store failed: 500, never a refusal (ADR-0012).
     Store,
+    /// The issuance limit, the deployment's or the client's share, holds
+    /// no charge (D12a, D35): 503, retry after this long.
+    Limited(Duration),
+}
+
+/// The answer over the issuance limit (D12a): 503 with `Retry-After` in
+/// whole seconds, rounded up and at least 1, and no body, as the grant
+/// store's 500 has none. It is not an RFC 6749 error: the request was
+/// not wrong, and the same one may succeed later.
+fn limited(retry_after: Duration) -> Response {
+    let secs = (retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0)).max(1);
+    let mut resp = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    resp.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_str(&secs.to_string()).expect("a decimal number is a valid header value"),
+    );
+    resp
 }
 
 impl From<Refused> for Failure {
@@ -510,8 +534,14 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::
 /// - `exp` is after the host clock and at most [`MAX_ASSERTION_LIFETIME`]
 ///   after it, and `nbf`, when present, a NumericDate (RFC 7519, section
 ///   4.1.5) not after it;
-/// - `jti` is a non-empty string of at most [`crate::MAX_JTI_BYTES`] bytes,
-///   and [`crate::GrantStore::use_assertion`] finds it fresh.
+/// - `jti` is a non-empty string of at most [`crate::MAX_JTI_BYTES`] bytes;
+/// - the request is charged to the issuance limit,
+///   [`crate::GrantStore::charge_issuance`] (D35): here, once the
+///   assertion has verified, so a sender with no registered key cannot
+///   spend the deployment's limit or a client's share, and before
+///   `use_assertion`, so a replayed assertion is charged too and the
+///   store's `jti` entries are bounded by the limit;
+/// - and [`crate::GrantStore::use_assertion`] finds the `jti` fresh.
 async fn authenticate<'e>(
     e: &'e Endpoint,
     headers: &HeaderMap,
@@ -656,6 +686,22 @@ async fn authenticate<'e>(
         return Err(bad("jti too long"));
     }
     let client_id = ClientId::new(id.as_str());
+    match e
+        .server
+        .grants
+        .charge_issuance(&client_id, &e.server.issuance, now)
+        .await
+    {
+        Ok(IssuanceCharge::Charged) => {}
+        Ok(IssuanceCharge::Exhausted { retry_after }) => {
+            tracing::debug!(client = id.as_str(), "issuance limit reached");
+            return Err(Failure::Limited(retry_after));
+        }
+        Err(err) => {
+            tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+            return Err(Failure::Store);
+        }
+    }
     match e
         .server
         .grants

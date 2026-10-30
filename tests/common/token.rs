@@ -396,16 +396,54 @@ pub async fn router_with_ttl(known: &[Known], ttl: u64) -> Router {
     .1
 }
 
+/// The issuance limit a host is built with: rate `I` a second, capacity
+/// `B`, and each client's share as `(numerator, denominator)`.
+#[derive(Debug, Clone, Copy)]
+pub struct Limit {
+    pub rate: u32,
+    pub capacity: u32,
+    pub share: (u32, u32),
+}
+
+/// The router of a host on `clock`, `grants` and `audit`, whose issuance
+/// limit is `limit` instead of the default.
+pub async fn router_with_limit(
+    known: &[Known],
+    audit: AuditMode,
+    clock: Arc<ManualClock>,
+    grants: Arc<dyn GrantStore>,
+    limit: Limit,
+) -> Router {
+    let mut lifetimes = Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD);
+    lifetimes.limit = Some(limit);
+    compose_on(
+        known,
+        audit,
+        clock,
+        Arc::new(MemorySigningKeyStore::default()),
+        grants,
+        Arc::new(MemorySessionStore::default()),
+        lifetimes,
+    )
+    .await
+    .1
+}
+
 /// The access token lifetime, in seconds, and the key publish lead a
-/// host is built with.
+/// host is built with, and its issuance limit, the default when `None`.
 struct Lifetimes {
     ttl: u64,
     lead: Duration,
+    limit: Option<Limit>,
 }
 
 impl Lifetimes {
     fn new(ttl: u64, lead: Duration) -> Self {
-        Self { ttl, lead }
+        Self {
+            ttl,
+            lead,
+            limit: None,
+        }
     }
 }
 
@@ -466,9 +504,18 @@ async fn compose_clients(
     .unwrap()
     .with_clock(clock.clone())
     .with_authorization_server(
-        AuthorizationServerConfig::new(ISSUER, RESOURCES)
-            .with_access_token_ttl(Duration::from_secs(lifetimes.ttl))
-            .with_key_publish_lead(lifetimes.lead),
+        {
+            let c = AuthorizationServerConfig::new(ISSUER, RESOURCES)
+                .with_access_token_ttl(Duration::from_secs(lifetimes.ttl))
+                .with_key_publish_lead(lifetimes.lead);
+            match lifetimes.limit {
+                None => c,
+                Some(l) => c
+                    .with_issuance_rate(l.rate)
+                    .with_issuance_capacity(l.capacity)
+                    .with_client_share(l.share.0, l.share.1),
+            }
+        },
         scopes(),
         clients,
         grants,
