@@ -12,7 +12,9 @@
 //!
 //! Mutants this test is to fail under (ADR-0003), each applied as a
 //! one-line edit, the tests run, and reverted, by
-//! `jf42-r3-mutants.sh`. Every line was KILLED in
+//! `scripts/mutants-token.sh`, which runs them all: `sh
+//! scripts/mutants-token.sh` from the repository root (`DRY=1` shows
+//! each edit without running cargo). Every line was KILLED in
 //! job 20261030T061829Z-taliesin-janiform-42-r3-mutants-8341490a
 //! at `286ca57` (26 mutants: 25 killed, 1 survived), except where a
 //! line says otherwise; each names where it was last killed before that

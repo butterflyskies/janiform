@@ -48,7 +48,9 @@
 //!
 //! Mutants this test is to fail under (ADR-0003), each applied as a
 //! one-line edit, the tests run, and reverted, by
-//! `jf42-r3-mutants.sh`. Every line was KILLED in
+//! `scripts/mutants-token.sh`, which runs them all: `sh
+//! scripts/mutants-token.sh` from the repository root (`DRY=1` shows
+//! each edit without running cargo). Every line was KILLED in
 //! job 20261030T061829Z-taliesin-janiform-42-r3-mutants-8341490a
 //! at `286ca57` (26 mutants: 25 killed, 1 survived), except where a
 //! line says otherwise; each names where it was last killed before that
@@ -62,7 +64,7 @@
 //! - 23, `typ`: `let t = t.strip_prefix("application/").unwrap_or(&t);` became `let t = t.as_str();`: KILLED (new);
 //! - 4, several resources: `let [resource] = &p.resources[..]` became `p.resources.first()`: KILLED (`7928bdf`);
 //! - 4, client resources: `|| !client.resources.contains(resource)` removed: KILLED (`7928bdf`);
-//! - 6, default: `.filter(|s| scopes.satisfies(&allowed, &[s.as_str()]))` became `.filter(|_| true)`: SURVIVED at `286ca57`, since every client then was allowed the whole default (KILLED on `7928bdf` against the exact-name filter it had then); the default is now wider than `indexer`'s allowed set: KILLED at `b9fd35a` in job 20261030T064036Z-taliesin-taliesin-janiform-42-r3b-5bd334b4, by this file (`the_models_corners_are_each_visited`, `token_requests_match_the_model`, cargo exit 101) and by `tests/token_endpoint.rs` (`an_empty_parameter_is_treated_as_omitted`, `no_scope_grants_only_the_default_names_the_client_is_allowed`, cargo exit 101);
+//! - 6, default: `.filter(|s| scopes.satisfies(&allowed, &[s.as_str()]))` became `.filter(|_| true)`: SURVIVED at `286ca57`, since every client then was allowed the whole default (KILLED on `7928bdf` against the exact-name filter it had then); the default is now wider than `indexer`'s allowed set: KILLED at `b9fd35a` in job 20261030T064036Z-taliesin-taliesin-janiform-42-r3b-5bd334b4, which ran this one mutant, the edit `scripts/mutants-token.sh` makes, against this file, `tests/token_endpoint.rs` and `tests/grant_store.rs`: killed by this file (`the_models_corners_are_each_visited`, `token_requests_match_the_model`, cargo exit 101) and by `tests/token_endpoint.rs` (`an_empty_parameter_is_treated_as_omitted`, `no_scope_grants_only_the_default_names_the_client_is_allowed`, cargo exit 101);
 //! - 6, requested: the client-allowed scope check became `if false`: KILLED (`7928bdf`, against the exact-name check it had then);
 //! - 6, implications, requested: `if !scopes.satisfies(&allowed, &[name])` became `if !client.scopes.iter().any(|c| c == name)`, exact names: KILLED (new);
 //! - 6, implications, default: `.filter(|s| scopes.satisfies(&allowed, &[s.as_str()]))` became `.filter(|s| client.scopes.contains(s))`: KILLED (new);

@@ -1,0 +1,282 @@
+#!/bin/sh
+# The recorded mutants of the authorization server's token endpoint
+# (ADR-0003): the tier-1 tables in the module docs of
+# tests/token_model.rs (invariants 23, 4, 6 and 26), tests/grant_store.rs
+# (23), tests/token_audit.rs (28) and tests/token_endpoint.rs (27), with
+# the other mutants those docs list.
+#
+# Run from the repository root, or the root of an extracted tree (no
+# network and no .git needed; the crates must be in cargo's cache):
+#
+#     sh scripts/mutants-token.sh
+#
+# `DRY=1 sh scripts/mutants-token.sh` applies and shows each edit,
+# restores the originals and runs no cargo; `DRY=check` runs only
+# `cargo check --tests` on each mutant. A full run takes a few minutes.
+#
+# Each mutant is one sed edit, applied to a copy of the original file and
+# written over the tree's file; the originals are restored before each
+# mutant and on exit, so run it on a clean tree. A mutant is KILLED when a
+# listed target fails (any cargo exit status but 0) without a build
+# failure, SURVIVED when every target passes, NOT APPLIED when the sed
+# edit changed nothing (the code moved: update the edit), and BUILD FAILED
+# when cargo could not compile the mutant (not a kill). cargo's output
+# goes to one log per run in a temp dir, never through a pipe, so its exit
+# status is the one recorded.
+#
+# Exit status: 0 when the baseline passes and every mutant is KILLED; 1
+# otherwise; 2 when not run from a janiform tree.
+
+set -u
+
+FILES="token.rs grants.rs clients.rs lib.rs"
+
+for f in Cargo.toml $(for x in $FILES; do echo "src/$x"; done); do
+    if [ ! -f "$f" ]; then
+        echo "run from the root of the janiform tree ($f missing)" >&2
+        exit 2
+    fi
+done
+
+ORIG=$(mktemp -d)
+for f in $FILES; do
+    cp "src/$f" "$ORIG/$f"
+done
+echo "originals and logs: $ORIG"
+
+restore() {
+    for f in $FILES; do
+        cp "$ORIG/$f" "src/$f"
+    done
+}
+trap restore EXIT
+trap 'restore; exit 130' INT TERM
+
+DRY=${DRY:-0}
+killed=0
+survived=0
+other=0
+
+# cargo_target NAME TARGET: runs one test target; sets rc and log.
+cargo_target() {
+    log="$ORIG/$1.$2.log"
+    cargo test --offline -j 2 --test "$2" > "$log" 2>&1
+    rc=$?
+}
+
+# Baseline: the unmutated targets must pass, or no kill below means much.
+baseline=pass
+if [ "$DRY" != 0 ]; then
+    baseline="not run (DRY)"
+else
+    for t in token_model grant_store token_endpoint token_audit; do
+        cargo_target baseline "$t"
+        if [ "$rc" -ne 0 ]; then
+            baseline="FAIL ($t, exit $rc, $ORIG/baseline.$t.log)"
+            break
+        fi
+    done
+fi
+echo "BASELINE: $baseline"
+
+# mutant NAME FILE SED-EXPR TARGET...
+mutant() {
+    name=$1
+    file=$2
+    expr=$3
+    shift 3
+    restore
+    sed "$expr" "$ORIG/$file" > "src/$file"
+    if cmp -s "$ORIG/$file" "src/$file"; then
+        echo "$name: NOT APPLIED (src/$file unchanged)"
+        other=$((other + 1))
+        return
+    fi
+    if [ "$DRY" = 1 ]; then
+        echo "$name: APPLIED (src/$file)"
+        diff "$ORIG/$file" "src/$file"
+        return
+    fi
+    if [ "$DRY" = check ]; then
+        log="$ORIG/$name.check.log"
+        cargo check --offline --tests > "$log" 2>&1
+        rc=$?
+        echo "$name: APPLIED, cargo check exit $rc"
+        if [ "$rc" -ne 0 ]; then
+            other=$((other + 1))
+        fi
+        return
+    fi
+    verdict=SURVIVED
+    for t in "$@"; do
+        cargo_target "$name" "$t"
+        if [ "$rc" -ne 0 ]; then
+            if grep -q "could not compile" "$log"; then
+                verdict="BUILD FAILED ($t, exit $rc, $log)"
+            else
+                verdict="KILLED ($t, exit $rc)"
+            fi
+            break
+        fi
+    done
+    echo "$name: $verdict"
+    case $verdict in
+        KILLED*) killed=$((killed + 1)) ;;
+        SURVIVED) survived=$((survived + 1)) ;;
+        *) other=$((other + 1)) ;;
+    esac
+}
+
+# ----- tests/token_model.rs (and tests/grant_store.rs) -----
+
+# 23, aud: the issuer anywhere in an audience list is accepted.
+mutant 23-aud token.rs \
+    's#matches!(&list\[\.\.\], \[serde_json::Value::String(a)\] if a == issuer)#list.iter().any(|v| v == issuer)#' \
+    token_model
+
+# 23, replay: a replayed jti authenticates.
+mutant 23-replay token.rs \
+    's#Ok(AssertionUse::Replayed) => Err(bad("a replayed jti")),#Ok(AssertionUse::Replayed) => Ok((id, client)),#' \
+    token_model grant_store
+
+# 23, iss: the iss = sub check removed.
+mutant 23-iss token.rs \
+    's#if text(&claims\.iss)\.as_deref() != Some(id\.as_str()) {#if false {#' \
+    token_model
+
+# 23, lifetime: an exp exactly the maximum ahead is refused.
+mutant 23-lifetime token.rs \
+    's#\.is_ok_and(|left| left > MAX_ASSERTION_LIFETIME)#.is_ok_and(|left| left >= MAX_ASSERTION_LIFETIME)#' \
+    token_model
+
+# 23, one method: a client secret beside the assertion is not refused.
+mutant 23-one-method token.rs \
+    's#if p\.get("client_secret")\.is_some() {#if false {#' \
+    token_model
+
+# 23, store: one client's jti replays another's.
+mutant 23-store grants.rs \
+    's#held\.entry((client\.as_str()\.to_string(), jti\.to_string()))#held.entry((String::new(), jti.to_string()))#' \
+    grant_store token_model
+
+# 23, store expiry: a use is held forever, past its exp.
+mutant 23-store-expiry grants.rs \
+    's#held\.retain(|_, until| \*until > now);#held.retain(|_, _| true);#' \
+    grant_store
+
+# 23, typ: the application/ prefix is not removed.
+mutant 23-typ-prefix token.rs \
+    's#let t = t\.strip_prefix("application/")\.unwrap_or(&t);#let t = t.as_str();#' \
+    token_model
+
+# 4, several resources: the first of several resources is used.
+mutant 4-several token.rs \
+    's#let \[resource\] = &p\.resources\[\.\.\] else {#let Some(resource) = p.resources.first() else {#' \
+    token_model
+
+# 4, client resources: a resource the client is not allowed is issued.
+mutant 4-client token.rs \
+    's# || !client\.resources\.contains(resource) {# {#' \
+    token_model
+
+# 6, default: every default name is granted, allowed or not.
+mutant 6-default token.rs \
+    's#\.filter(|s| scopes\.satisfies(&allowed, &\[s\.as_str()\]))#.filter(|_| true)#' \
+    token_model token_endpoint
+
+# 6, requested: the client-allowed check on a requested name removed.
+mutant 6-requested token.rs \
+    's#if !scopes\.satisfies(&allowed, &\[name\]) {#if false {#' \
+    token_model
+
+# 6, implications, requested: names matched exactly, not through
+# Scopes::satisfies.
+mutant 6-exact-requested token.rs \
+    's#if !scopes\.satisfies(&allowed, &\[name\]) {#if !client.scopes.iter().any(|c| c == name) {#' \
+    token_model
+
+# 6, implications, default: the default intersected by exact name.
+mutant 6-exact-default token.rs \
+    's#\.filter(|s| scopes\.satisfies(&allowed, &\[s\.as_str()\]))#.filter(|s| client.scopes.contains(s))#' \
+    token_model
+
+# 26, Cache-Control: no-store became private.
+mutant 26-no-store token.rs \
+    's#HeaderValue::from_static("no-store")#HeaderValue::from_static("private")#' \
+    token_model
+
+# ----- tests/token_audit.rs -----
+
+# 28, Reject ignored: the Ok record's write is made and its Reject unread.
+mutant 28-reject token.rs \
+    's#if let OnFail::Reject(status) = e\.write(Outcome::Ok, &facts)\.await {#let _ = e.write(Outcome::Ok, \&facts).await; if let OnFail::Reject(status) = OnFail::Proceed {#' \
+    token_audit
+
+# 26, the audit Reject before issuance answered without finish.
+mutant 26-reject-unfinished token.rs \
+    's#return finish(status\.into_response());#return status.into_response();#' \
+    token_audit
+
+# 13, the grant store's 500 carries a text body naming the backend.
+mutant 13-store-named token.rs \
+    '/Outcome::Error("grant_store")/,/));/s#StatusCode::INTERNAL_SERVER_ERROR\.into_response()#(StatusCode::INTERNAL_SERVER_ERROR, "grant store backend failed: the test store is down").into_response()#' \
+    token_audit
+
+# The issuance failure's tag: every failure tagged key_store.
+mutant issue-tag token.rs \
+    's#Outcome::Error(err\.reason())#Outcome::Error("key_store")#' \
+    token_audit
+
+# ----- tests/token_endpoint.rs -----
+
+# 27, cookie: /token refuses a request that carries a cookie.
+mutant 27-cookie token.rs \
+    's#^    if !form {$#    if !form || headers.contains_key(header::COOKIE) {#' \
+    token_endpoint
+
+# 27, the token's client_id changed when a Cookie header is present.
+mutant 27-cookie-token token.rs \
+    's#^        client_id: id,$#        client_id: if headers.contains_key(header::COOKIE) { format!("{id}x") } else { id },#' \
+    token_endpoint
+
+# D19a, the issuer-path shadow check in compose disabled.
+mutant d19a-shadow lib.rs \
+    's#if url\.origin() == issuer\.origin() && reserves(path, url\.path()) {#if false \&\& url.origin() == issuer.origin() \&\& reserves(path, url.path()) {#' \
+    token_endpoint
+
+# /jwks on a failing key store answers 200 {"keys":[]}.
+mutant jwks-failing token.rs \
+    's#cors(StatusCode::INTERNAL_SERVER_ERROR\.into_response())#cors(json(StatusCode::OK, \&serde_json::json!({ "keys": [] })))#' \
+    token_endpoint
+
+# expires_in from the assertion maximum, not the configured lifetime.
+mutant expires-in token.rs \
+    's#e\.server\.config\.access_token_ttl()\.as_secs(),#MAX_ASSERTION_LIFETIME.as_secs(),#' \
+    token_endpoint
+
+# Registration: a key with no kid beside another is accepted.
+mutant keys-kidless clients.rs \
+    's#if keys\.len() > 1 && keys\.iter()\.any(|k| k\.kid\.is_none()) {#if false {#' \
+    token_endpoint
+
+# Registration: a small-order key is accepted.
+mutant keys-weak clients.rs \
+    's#\.filter(|k| !k\.is_weak())#.filter(|_| true)#' \
+    token_endpoint
+
+restore
+if [ "$DRY" != 0 ]; then
+    if [ "$other" -ne 0 ]; then
+        echo "NOT APPLIED OR NOT CHECKED: $other"
+        exit 1
+    fi
+    exit 0
+fi
+if [ "$other" -ne 0 ]; then
+    echo "NOT COUNTED: $other (not applied or did not build)"
+fi
+echo "MUTANTS: $killed killed, $survived survived"
+if [ "$baseline" = pass ] && [ "$survived" -eq 0 ] && [ "$other" -eq 0 ]; then
+    exit 0
+fi
+exit 1
