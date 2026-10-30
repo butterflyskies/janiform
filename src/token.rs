@@ -575,11 +575,10 @@ async fn authenticate<'e>(
         _ => return Err(bad("no single key")),
     };
     let signature = b64.decode(s).map_err(|_| bad("the signature"))?;
-    let signature =
-        ed25519_dalek::Signature::from_slice(&signature).map_err(|_| bad("the signature"))?;
-    key.public
-        .verify_strict(&assertion.as_bytes()[..h.len() + 1 + c.len()], &signature)
-        .map_err(|_| bad("the signature"))?;
+    let signing_input = &assertion.as_bytes()[..h.len() + 1 + c.len()];
+    if !crate::bearer::verify_ed25519_strict(&key.public, signing_input, &signature) {
+        return Err(bad("the signature"));
+    }
     let issuer = e.server.config.issuer();
     let aud_ok = match &claims.aud {
         Some(serde_json::Value::String(a)) => a == issuer,
@@ -620,11 +619,10 @@ async fn authenticate<'e>(
     }
 }
 
-/// A JWT NumericDate as an instant: a non-negative finite number.
+/// A JWT NumericDate as an instant: a non-negative finite number, read
+/// as janiform's own tokens' dates are ([`crate::bearer::instant`]).
 fn date(v: &Option<serde_json::Value>) -> Option<SystemTime> {
-    let secs = v.as_ref()?.as_f64()?;
-    let d = Duration::try_from_secs_f64(secs).ok()?;
-    SystemTime::UNIX_EPOCH.checked_add(d)
+    crate::bearer::instant(v.as_ref()?.as_f64()?)
 }
 
 #[derive(Clone, Copy)]
