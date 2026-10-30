@@ -252,10 +252,18 @@ and optionally `scope`. Checks, in order:
      (draft-ietf-oauth-rfc7523bis-11, against audience injection);
    - `exp` is present, after the host clock, and within a short maximum
      lifetime of it;
-   - `jti` is present, and `use_assertion` (below) has not seen it: each
-     `jti` is kept until its assertion's `exp` and a second use is
-     refused. RFC 7523 leaves replay protection optional; janiform
-     requires it.
+   - `jti` is present, at most 256 bytes (`MAX_JTI_BYTES`; RFC 7519 sets
+     no limit, and the cap lets a store size its key), and
+     `use_assertion` (below) has not seen it: a second use before the
+     assertion's `exp` is refused. RFC 7523 leaves replay protection
+     optional; janiform requires it. The store keeps each use until
+     `exp` + 60 s, as the revocation entries are kept (Revocation,
+     below), because instances ask it with their own clocks: a use
+     forgotten at `exp` by an instance whose clock is ahead could be
+     asked about again by one still before `exp`, and accepted twice.
+     The 60 s covers the skew plus the time from the clock read to the
+     store's compare-and-set, which matters only for a networked backend
+     (the `GrantStore` contract).
 
    A client uses only its registered method; there is no fallback from
    one method to another. Shared client secrets
@@ -985,7 +993,7 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 | `revoke_grant(grant)` | after `Ok`, no rotation of that grant succeeds, and a `Pending` grant never activates: revocation is sticky |
 | `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12) |
 | `revoke_token(issuer, jti, until)` / `revocations_since(cursor)` | the revocation list: an entry is written with its expiry; the read returns entries after a cursor, for the poll (D12) |
-| `use_assertion(client, jti, exp, now) -> Fresh \| Replayed` | compare-and-set: at most one caller gets `Fresh` for a client's `jti`, which is then kept until `exp` and refused as `Replayed` until then (D21). Entries are bounded by the assertions accepted within the maximum assertion lifetime (D34); where the `/token` bucket (D12a) is charged, and so the bound under load, is D35, below |
+| `use_assertion(client, jti, exp, now) -> Fresh \| Replayed` | compare-and-set: at most one caller gets `Fresh` for a client's `jti`, which is then refused as `Replayed` until its `exp` (D21) and kept until `exp` + 60 s, so a caller whose clock is ahead cannot drop a use another instance still sees as live. A `jti` is at most 256 bytes (`MAX_JTI_BYTES`). Entries are bounded by the assertions accepted within the maximum assertion lifetime (D34) plus 60 s; where the `/token` bucket (D12a) is charged, and so the bound under load, is D35, below |
 | `consent` / `put_consent` / `revoke_consent` | remembered consent (D13): a read, and two single writes keyed by principal, client and resource; `put_consent` only for a pre-registered client |
 
 **Where the `/token` bucket is charged** (**Decision for review
@@ -1009,8 +1017,9 @@ then asks for.
   without limit.
 - Charged at the proposed point, both bounds hold. Tokens issued ≤
   requests charged, so D12a's bound is unchanged; and the live
-  `use_assertion` entries ≤ `I × L + B`, `L` the maximum assertion
-  lifetime (D34), since an entry lives at most `L` and each was
+  `use_assertion` entries ≤ `I × (L + 60 s) + B`, `L` the maximum
+  assertion lifetime (D34), since an entry lives at most `L` + 60 s
+  (kept 60 s past its `exp`, `use_assertion` above) and each was
   charged. Only a holder of a registered key can be charged at all.
 - The cost: someone who has captured one valid assertion (in transit or
   in a log, the threat named in [Threats](#threats-considered)) can
@@ -1204,7 +1213,9 @@ rule ends it.
     client's key, or another authentication method, is refused with
     `invalid_client`. A `jti` is accepted at most once per client until its
     assertion's `exp`, under any concurrency and across instances sharing a
-    store (`use_assertion`). A failed client authentication is audited
+    store whose clocks are within 60 s of each other (`use_assertion`). A
+    `jti` over 256 bytes is `invalid_client`, and the store is never asked
+    about it. A failed client authentication is audited
     with `invalid_client`. Client credentials are issued only to a
     confidential client registered for that grant; its token's `sub` is
     its `client_id` and it carries no `jf_idp`.
@@ -1601,7 +1612,7 @@ reasoning.
 | D32 | `verify_strict` scope | **Decided:** janiform's own tokens in increment 1; upstream stays on openidconnect's plain `verify` until its Core types have a built-in strictness switch (issue upstream) or a custom key type is built | Increments |
 | D33 | Client assertion algorithms | Proposed (increment 2): `EdDSA` (Ed25519) only, with `verify_strict`; registered keys are Ed25519 public keys | Request flows |
 | D34 | Maximum client assertion lifetime | Proposed (increment 2): `exp − now` ≤ 5 minutes, the boundary accepted; not a host setting | Request flows |
-| D35 | Where the `/token` bucket is charged | Proposed (increment 2): once per request that authenticates as a client, after the assertion verifies and before `use_assertion`; bounds both issued tokens and `jti` entries (≤ `I × L + B`). Where the deployment-wide bucket lives, and a client's share, are open: not built | The stores |
+| D35 | Where the `/token` bucket is charged | Proposed (increment 2): once per request that authenticates as a client, after the assertion verifies and before `use_assertion`; bounds both issued tokens and `jti` entries (≤ `I × (L + 60 s) + B`). Where the deployment-wide bucket lives, and a client's share, are open: not built | The stores |
 | D36 | Client assertion `typ` | Proposed (increment 2): absent, `JWT` or `client-authentication+jwt`; anything else, `at+jwt` included, refused; `crit` refused | Request flows |
 | D37 | A client's grants, scopes and resources | Proposed (increment 2): allowed only when the host says so (`client_credentials()`, `scopes`, `resources`); a client given none gets `unauthorized_client`, or only empty-scope tokens, or `invalid_target`; each allowed scope must be declared and each resource configured, or `with_authorization_server` fails | ADR-0016 |
 

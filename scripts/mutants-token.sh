@@ -81,7 +81,8 @@ if [ "$DRY" != 0 ]; then
     baseline="not run (DRY)"
 else
     for t in token_model grant_store token_endpoint token_audit \
-        lib:each_issuance_failure_has_its_documented_tag; do
+        lib:each_issuance_failure_has_its_documented_tag \
+        lib:a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then; do
         cargo_target baseline "$t"
         if [ "$rc" -ne 0 ]; then
             baseline="FAIL ($t, exit $rc, $log)"
@@ -177,10 +178,26 @@ mutant 23-store grants.rs \
     's#held\.entry((client\.as_str()\.to_string(), jti\.to_string()))#held.entry((String::new(), jti.to_string()))#' \
     grant_store token_model
 
-# 23, store expiry: a use is held forever, past its exp.
+# 23, store expiry: a use kept past its exp is still a replay.
 mutant 23-store-expiry grants.rs \
-    's#held\.retain(|_, until| \*until > now);#held.retain(|_, _| true);#' \
+    's#Occupied(slot) if \*slot\.get() > now =>#Occupied(slot) if true =>#' \
     grant_store
+
+# 23, store skew: a use is forgotten at its exp by the earliest clock to
+# reach it, not kept for the 60 s other instances' clocks may lag.
+mutant 23-store-skew grants.rs \
+    's#\.checked_add(ASSERTION_KEPT_AFTER_EXP)#.checked_add(Duration::ZERO)#' \
+    grant_store
+
+# Store bound: a use is never forgotten, so the map grows without limit.
+mutant 23-store-forget grants.rs \
+    's#\.is_none_or(|end| end > now)#.is_none_or(|_| true)#' \
+    lib:a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then
+
+# Store bound: a use is kept one instant longer, at exp + 60 s itself.
+mutant 23-store-forget-at grants.rs \
+    's#\.is_none_or(|end| end > now)#.is_none_or(|end| end >= now)#' \
+    lib:a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then
 
 # 23, typ: the application/ prefix is not removed.
 mutant 23-typ-prefix token.rs \
@@ -281,6 +298,16 @@ mutant expires-in token.rs \
 # 23, one key by kid: an assertion with no kid takes the first key.
 mutant 23-key-choice token.rs \
     's#^        (Some(k), None) => k,$#        (Some(k), _) => k,#' \
+    token_endpoint
+
+# The jti cap: a jti one byte over the cap reaches the store.
+mutant jti-cap-over token.rs \
+    's#if jti\.len() > crate::MAX_JTI_BYTES {#if jti.len() > crate::MAX_JTI_BYTES + 1 {#' \
+    token_endpoint
+
+# The jti cap: a jti exactly at the cap is refused.
+mutant jti-cap-at token.rs \
+    's#if jti\.len() > crate::MAX_JTI_BYTES {#if jti.len() >= crate::MAX_JTI_BYTES {#' \
     token_endpoint
 
 # Registration: a key with no kid beside another is accepted.

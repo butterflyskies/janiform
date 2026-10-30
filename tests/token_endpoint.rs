@@ -24,7 +24,9 @@
 //! - `expires_in` from another lifetime (`expires-in`): in `token` in `src/token.rs`, `e.server.config.access_token_ttl().as_secs()` became `MAX_ASSERTION_LIFETIME.as_secs()`;
 //! - registration, a key with no `kid` beside another (`keys-kidless`): in `parse_keys` in `src/clients.rs`, `if keys.len() > 1 && keys.iter().any(|k| k.kid.is_none()) {` became `if false {`;
 //! - registration, a small-order key (`keys-weak`): in `parse_keys`, `.filter(|k| !k.is_weak())` became `.filter(|_| true)`;
-//! - 23, one key by `kid` (`23-key-choice`): in `authenticate` in `src/token.rs`, `(Some(k), None) => k,` became `(Some(k), _) => k,`, so an assertion with no `kid` takes a client's first key.
+//! - 23, one key by `kid` (`23-key-choice`): in `authenticate` in `src/token.rs`, `(Some(k), None) => k,` became `(Some(k), _) => k,`, so an assertion with no `kid` takes a client's first key;
+//! - the `jti` cap, one byte over (`jti-cap-over`): in `authenticate`, `if jti.len() > crate::MAX_JTI_BYTES {` became `if jti.len() > crate::MAX_JTI_BYTES + 1 {`, so a 257-byte `jti` reaches the store;
+//! - the `jti` cap, at the cap (`jti-cap-at`): the same `>` became `>=`, so a 256-byte `jti` is refused.
 
 mod common;
 
@@ -36,19 +38,20 @@ use axum::routing::{any, get, post};
 use axum::Router;
 use http::{header, Request, StatusCode};
 use janiform::{
-    AuditMode, AuthorizationServerConfig, Client, ClientError, Clients, Config, ConfigError,
-    Janiform, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore, ProviderConfig,
-    DEFAULT_ACCESS_TOKEN_TTL,
+    AuditMode, AuditOutcome, AuditPoint, AuthorizationServerConfig, Client, ClientError, Clients,
+    Config, ConfigError, Janiform, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore,
+    OnFail, ProviderConfig, DEFAULT_ACCESS_TOKEN_TTL, MAX_JTI_BYTES,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use serde_json::json;
 
+use common::audit::{Decide, Sink};
 use common::token::{
     assertion, call, claims, encode, form, header, host, jwks, known, parts, post_token, router_on,
     router_with_clients, router_with_ttl, scopes, send, session_cookie, sign, ClientKey,
-    FailingKeyStore, ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH, MAX_ASSERTION_LIFETIME, MCP,
-    METADATA_PATH, REDIRECT, T0, TOKEN_PATH, TTL, UPSTREAM,
+    CountingGrantStore, FailingKeyStore, ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH,
+    MAX_ASSERTION_LIFETIME, MCP, METADATA_PATH, REDIRECT, T0, TOKEN_PATH, TTL, UPSTREAM,
 };
 
 // ----- End to end -----
@@ -313,6 +316,64 @@ async fn a_null_optional_member_is_refused_and_an_absent_one_accepted() {
         part.as_object_mut().unwrap().remove(name);
         let got = post_token(&h.router, &form(&sign(&hd, &cl, &c.key), MCP, None), &[]).await;
         assert_eq!(got.status, StatusCode::OK, "{name} absent: {}", got.text());
+    }
+}
+
+/// A `jti` of up to 256 bytes reaches the grant store and gets a token; one
+/// a byte longer, in an assertion otherwise correct and signed, is
+/// `invalid_client`, audited as a refusal of client authentication with no
+/// client named, and the store is never asked about it, so a backend
+/// whose keys hold 256 bytes never sees a longer one. The cap counts UTF-8
+/// bytes, not characters: 129 two-byte characters are 258 bytes, refused.
+#[tokio::test]
+async fn a_jti_over_256_bytes_is_refused_before_the_store_is_asked() {
+    assert_eq!(MAX_JTI_BYTES, 256, "the cap the contract documents");
+    let k = known();
+    let c = &k[0];
+    let sink = Sink::acking();
+    let store = Arc::new(CountingGrantStore::default());
+    let router = router_on(
+        &k,
+        AuditMode::Required {
+            sink: sink.clone(),
+            on_fail: Decide::new(OnFail::Proceed),
+        },
+        Arc::new(MemorySigningKeyStore::default()),
+        store.clone(),
+    )
+    .await;
+    let at_cap = ["a".repeat(256), "é".repeat(128)];
+    let over = ["a".repeat(257), "é".repeat(129)];
+    for jti in &at_cap {
+        let got = post_token(&router, &form(&assertion(c, jti, T0), MCP, None), &[]).await;
+        assert_eq!(
+            got.status,
+            StatusCode::OK,
+            "{} bytes: {}",
+            jti.len(),
+            got.text()
+        );
+    }
+    for jti in &over {
+        let got = post_token(&router, &form(&assertion(c, jti, T0), MCP, None), &[]).await;
+        assert_eq!(got.status, StatusCode::UNAUTHORIZED, "{} bytes", jti.len());
+        assert_eq!(got.json(), json!({ "error": "invalid_client" }));
+    }
+    assert_eq!(
+        store.asked(),
+        at_cap,
+        "only the jti within the cap were asked"
+    );
+    let records = sink.records();
+    let refusals: Vec<_> = records
+        .iter()
+        .filter(|r| r.outcome == AuditOutcome::Rejected)
+        .collect();
+    assert_eq!(refusals.len(), over.len(), "{records:?}");
+    for r in refusals {
+        assert_eq!(r.point, AuditPoint::Token);
+        assert_eq!(r.reason, Some("invalid_client"));
+        assert_eq!(r.client_id, None, "no client was authenticated");
     }
 }
 

@@ -51,7 +51,12 @@ composed.
    store also enforces the admission caps on live codes and grants, per
    principal and per client, so they hold across instances, and keeps each
    client assertion's `jti` single-use until its `exp` (`use_assertion`,
-   D21), so a replayed assertion is refused on every instance. Run
+   D21). The store keeps each use until its `exp` plus 60 s, not just
+   until `exp`, and keys of a registered client id and a `jti` of at most
+   256 bytes (`MAX_JTI_BYTES`) fit every call. With clocks within 60 s
+   of each other (item 4), a replayed assertion is then refused on every
+   instance: a request at an instance whose clock is ahead cannot make
+   the store forget a use that a slower instance still sees as live. Run
    janiform's store contract tests against the backend before it carries
    traffic (ADR-0012, Consequences). The store holds private signing keys
    as Ed25519 seeds; protect it at rest (ADR-0012).

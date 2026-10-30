@@ -47,7 +47,10 @@ pub use config::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_JWKS_REFETCH_INTERVAL, DEFAULT_KEY_PUBLISH_LEAD,
     DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD, DEFAULT_REQUEST_TIMEOUT,
 };
-pub use grants::{AssertionUse, GrantStore, GrantStoreError, MemoryGrantStore};
+pub use grants::{
+    AssertionUse, GrantStore, GrantStoreError, MemoryGrantStore, ASSERTION_KEPT_AFTER_EXP,
+    MAX_JTI_BYTES,
+};
 pub use issuer::SigningKeyError;
 pub use keys::{
     CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningKey,

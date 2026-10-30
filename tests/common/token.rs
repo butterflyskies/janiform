@@ -447,6 +447,34 @@ impl GrantStore for FailingGrantStore {
     }
 }
 
+/// A memory grant store that records the `jti` of every `use_assertion`
+/// call it gets, so a test can tell whether the endpoint asked it.
+#[derive(Debug, Default)]
+pub struct CountingGrantStore {
+    inner: MemoryGrantStore,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl CountingGrantStore {
+    /// The `jti` of each call so far, in order.
+    pub fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl GrantStore for CountingGrantStore {
+    fn use_assertion<'a>(
+        &'a self,
+        client: &'a ClientId,
+        jti: &'a str,
+        exp: SystemTime,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>> {
+        self.asked.lock().unwrap().push(jti.to_string());
+        self.inner.use_assertion(client, jti, exp, now)
+    }
+}
+
 /// A memory key store whose `load` and `replace` fail once `fail` is set.
 /// Unset, it lets the host be built: the resource server loads the ring
 /// when it is made.

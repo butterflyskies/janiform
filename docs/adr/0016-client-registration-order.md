@@ -52,9 +52,14 @@ supported.
   against that client's keys, `iss` = `sub` = `client_id`, `aud` exactly
   its issuer identifier as the sole audience
   (draft-ietf-oauth-rfc7523bis-11), `exp` present and short, and `jti`
-  present. Each `jti` is kept until its `exp` and a second use refused,
-  by a compare-and-set `GrantStore` operation in the store contract
-  tests, so it holds across instances; RFC 7523 leaves this optional.
+  present and at most 256 bytes (`MAX_JTI_BYTES`, so a store can size
+  its key). A second use of a `jti` before its `exp` is refused, by a
+  compare-and-set `GrantStore` operation in the store contract tests,
+  so it holds across instances; RFC 7523 leaves this optional. The
+  store keeps each use until its `exp` plus 60 s, the most instances'
+  clocks may differ, so a request at an instance whose clock is ahead
+  cannot make it forget a use another instance still sees as live
+  (janiform#46).
   A client uses only its registered method, with no fallback. Clients are
   built by constructors and the method enum is private, so a further
   method is an addition. Shared secrets (`client_secret_basic`,

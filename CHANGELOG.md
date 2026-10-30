@@ -38,7 +38,12 @@ release has to change.
 - `GrantStore` with `use_assertion(client: &ClientId, jti, exp, now)`, a
   compare-and-set answering `AssertionUse::Fresh` once per client and
   `jti` and `Replayed` until `exp`; `GrantStoreError`; and
-  `MemoryGrantStore`. `Clients::new` refuses an empty or repeated id and
+  `MemoryGrantStore`. A store keeps a use until its `exp` plus
+  `ASSERTION_KEPT_AFTER_EXP` (60 s), not until `exp` alone, so an
+  instance whose clock is ahead cannot make it forget a use that one
+  behind still sees as live (janiform#46). A `jti` longer than
+  `MAX_JTI_BYTES` (256 bytes) is refused at `/token` as `invalid_client`
+  before the store is asked, so a backend can size its keys. `Clients::new` refuses an empty or repeated id and
   a key set no assertion could verify against (`ClientError`): one that
   is not Ed25519 public keys, holds an `x` that is not a curve point of
   more than small order, or, beside another key, a key with no `kid`.

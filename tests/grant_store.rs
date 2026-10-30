@@ -4,7 +4,10 @@
 //! instance or several sharing the store, exactly one is `Fresh` while its
 //! `exp` is ahead; the rest are `Replayed`. Once the host clock reaches
 //! that `exp`, no live use is held and the `jti` is `Fresh` again. The
-//! same `jti` of two clients is two entries.
+//! same `jti` of two clients is two entries. Instances call with their own
+//! clocks, up to 60 s apart, so a call from a clock past `exp` but short of
+//! `exp` plus 60 s never makes the store forget a use that a clock still
+//! before `exp` would find live.
 //!
 //! The contract runs against `MemoryGrantStore`, the one backend janiform
 //! ships (ADR-0003, "Storage contracts run against every backend"); a host
@@ -18,7 +21,14 @@
 //! edit without running cargo):
 //! - 23, store (`23-store`): `MemoryGrantStore` keyed by `(String::new(), jti)` in `src/grants.rs`, so one client's `jti` replays another's;
 //! - 23, replay at the endpoint (`23-replay`): `Ok(AssertionUse::Replayed) => Err(bad(..))` became `Ok((id, client))` in `src/token.rs` (with `tests/token_model.rs`);
-//! - 23, store expiry (`23-store-expiry`): `held.retain(|_, until| *until > now);` became `held.retain(|_, _| true);` in `src/grants.rs`, so a use is held past its `exp`.
+//! - 23, store expiry (`23-store-expiry`): the guard `Occupied(slot) if *slot.get() > now` became `Occupied(slot) if true` in `src/grants.rs`, so a use kept past its `exp` is still a replay;
+//! - 23, store skew (`23-store-skew`): `.checked_add(ASSERTION_KEPT_AFTER_EXP)` became `.checked_add(Duration::ZERO)` in `src/grants.rs`, so a use is forgotten at `exp` by the earliest clock to reach it.
+//!
+//! The store's bound, that a use is forgotten once a call's clock reaches
+//! its `exp` plus 60 s, is not visible through `use_assertion`, which may
+//! keep a use longer. The unit test
+//! `a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then` in
+//! `src/grants.rs` reads the map, and kills `23-store-forget` (`.is_none_or(|end| end > now)` became `.is_none_or(|_| true)`, so nothing is forgotten) and `23-store-forget-at` (`>` became `>=`).
 
 mod common;
 
@@ -33,7 +43,9 @@ use janiform::{
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 
-use common::token::{assertion, form, host_on, known, post_token, t0, MCP, T0};
+use common::token::{
+    assertion, claims, form, header, host_on, known, post_token, sign, t0, MCP, T0,
+};
 
 fn id(client: &str) -> ClientId {
     ClientId::new(client)
@@ -138,6 +150,34 @@ async fn contract(store: &dyn GrantStore) {
         AssertionUse::Fresh,
         "after exp"
     );
+    // Instances sharing the store call with their own clocks, up to 60 s
+    // apart. A call from a clock past a use's `exp` but short of `exp` plus
+    // 60 s, here for another `jti`, must not forget that use: a call from a
+    // clock still before `exp` finds it a replay.
+    assert_eq!(
+        store
+            .use_assertion(&id("a"), "s1", at(exp), at(now))
+            .await
+            .unwrap(),
+        AssertionUse::Fresh
+    );
+    let ahead = at(exp + 60) - Duration::from_nanos(1);
+    assert_eq!(
+        store
+            .use_assertion(&id("a"), "s2", ahead + Duration::from_secs(60), ahead)
+            .await
+            .unwrap(),
+        AssertionUse::Fresh,
+        "a call from a clock just short of exp + 60 s"
+    );
+    assert_eq!(
+        store
+            .use_assertion(&id("a"), "s1", at(exp), at(exp - 1))
+            .await
+            .unwrap(),
+        AssertionUse::Replayed,
+        "the use outlives a clock ahead by less than 60 s"
+    );
 }
 
 #[tokio::test]
@@ -147,8 +187,10 @@ async fn the_memory_store_meets_the_assertion_contract() {
 
 /// A random history of uses against the model: a map from (client, jti)
 /// to the `exp` of its accepted use, alive while `exp` is after now. The
-/// store may forget a use once its `exp` has passed; the model says only
-/// what must hold while it is alive.
+/// store keeps a use past its `exp` (until `exp` plus 60 s) but treats it
+/// as dead once `exp` is at or before now, so a later use of the same
+/// `jti` is `Fresh` and replaces it; the model says only what must hold
+/// while a use is alive.
 #[test]
 fn uses_match_the_model() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -277,4 +319,49 @@ fn one_assertion_yields_one_token_across_two_instances() {
             "round {round}: {got:?}"
         );
     }
+}
+
+/// Two instances sharing one store, each on its own clock, A's 40 s ahead
+/// of B's (within the 60 s the multi-instance runbook allows). A request
+/// at A, whose clock is past an assertion's `exp`, must not let the store
+/// forget that assertion's use while B's clock is still before `exp`: B
+/// would then accept the same assertion a second time.
+#[tokio::test]
+async fn a_use_outlives_a_skewed_clock_so_a_replay_is_refused_on_every_instance() {
+    let k = known();
+    let keys = Arc::new(MemorySigningKeyStore::default());
+    let grants: Arc<dyn GrantStore> = Arc::new(MemoryGrantStore::default());
+    let clock_b = Arc::new(ManualClock::new(t0()));
+    let clock_a = Arc::new(ManualClock::new(t0() + Duration::from_secs(40)));
+    let a = host_on(
+        &k,
+        AuditMode::DiagnosticOnly,
+        clock_a,
+        keys.clone(),
+        grants.clone(),
+    )
+    .await;
+    let b = host_on(&k, AuditMode::DiagnosticOnly, clock_b.clone(), keys, grants).await;
+
+    let mut cl = claims(k[0].id, "skewed", T0);
+    cl["exp"] = serde_json::json!(T0 + 30);
+    let x = form(&sign(&header(&k[0].key), &cl, &k[0].key), MCP, None);
+    let first = post_token(&b.router, &x, &[]).await;
+    assert_eq!(first.status, http::StatusCode::OK, "{}", first.text());
+
+    // Any valid request at A, at T0 + 40 on its clock, after X's `exp`.
+    let other = form(&assertion(&k[0], "other", T0 + 40), MCP, None);
+    let at_a = post_token(&a.router, &other, &[]).await;
+    assert_eq!(at_a.status, http::StatusCode::OK, "{}", at_a.text());
+
+    // X again at B, one second on, still before its `exp` there.
+    clock_b.set(t0() + Duration::from_secs(1));
+    let again = post_token(&b.router, &x, &[]).await;
+    assert_eq!(
+        again.status,
+        http::StatusCode::UNAUTHORIZED,
+        "a replay of X at B: {}",
+        again.text()
+    );
+    assert_eq!(again.error().as_deref(), Some("invalid_client"));
 }

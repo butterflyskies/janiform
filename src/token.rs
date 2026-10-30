@@ -57,7 +57,8 @@ use crate::principal::{ClientId, IssuerId, SubjectId};
 /// 3, item 4, lets a server refuse an `exp` "unreasonably far in the
 /// future", and section 5 leaves the maximum to agreement. Proposed for
 /// review: 5 minutes, the default access token lifetime (D6). A `jti` is
-/// held for at most this long, which bounds `use_assertion`'s entries.
+/// held for at most this long plus [`crate::ASSERTION_KEPT_AFTER_EXP`],
+/// which bounds `use_assertion`'s entries.
 pub(crate) const MAX_ASSERTION_LIFETIME: Duration = Duration::from_secs(300);
 
 /// RFC 7523, section 2.2.
@@ -481,8 +482,8 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::
 /// - `exp` is after the host clock and at most [`MAX_ASSERTION_LIFETIME`]
 ///   after it, and `nbf`, when present, a NumericDate (RFC 7519, section
 ///   4.1.5) not after it;
-/// - `jti` is a non-empty string, and [`crate::GrantStore::use_assertion`]
-///   finds it fresh.
+/// - `jti` is a non-empty string of at most [`crate::MAX_JTI_BYTES`] bytes,
+///   and [`crate::GrantStore::use_assertion`] finds it fresh.
 async fn authenticate<'e>(
     e: &'e Endpoint,
     headers: &HeaderMap,
@@ -621,6 +622,11 @@ async fn authenticate<'e>(
         }
     }
     let jti = text(&claims.jti).ok_or_else(|| bad("jti"))?;
+    // Checked here, with the other claims after the signature: no `jti`
+    // over the cap reaches the store, which may not hold a longer key.
+    if jti.len() > crate::MAX_JTI_BYTES {
+        return Err(bad("jti too long"));
+    }
     let client_id = ClientId::new(id.as_str());
     match e
         .server
