@@ -10,18 +10,15 @@
 //! ships (ADR-0003, "Storage contracts run against every backend"); a host
 //! runs `contract` against its own.
 //!
-//! Mutants this test is to fail under (ADR-0003), each applied as a
-//! one-line edit, the tests run, and reverted, by
-//! `scripts/mutants-token.sh`, which runs them all: `sh
-//! scripts/mutants-token.sh` from the repository root (`DRY=1` shows
-//! each edit without running cargo). Every line was KILLED in
-//! job 20261030T061829Z-taliesin-janiform-42-r3-mutants-8341490a
-//! at `286ca57` (26 mutants: 25 killed, 1 survived), except where a
-//! line says otherwise; each names where it was last killed before that
-//! (`7928bdf`, `0c7d1dd`, or new in that run):
-//! - 23, store: `MemoryGrantStore` keyed by `(String::new(), jti)` in `src/grants.rs`, so one client's `jti` replays another's: KILLED (`7928bdf`);
-//! - 23, replay at the endpoint: `Ok(AssertionUse::Replayed) => Err(bad(..))` became `Ok((id, client))` in `src/token.rs` (with `tests/token_model.rs`): KILLED (`7928bdf`);
-//! - 23, store expiry: `held.retain(|_, until| *until > now);` became `held.retain(|_, _| true);` in `src/grants.rs`, so a use is held past its `exp`: KILLED (new).
+//! Mutants this test is to fail under (ADR-0003), with the invariant each
+//! breaks and, in brackets, its name in `scripts/mutants-token.sh`. That
+//! script is the one list: it applies each as a one-line edit, runs the
+//! test targets that are to kill it, and reverts it. Run `sh
+//! scripts/mutants-token.sh` from the repository root (`DRY=1` shows each
+//! edit without running cargo):
+//! - 23, store (`23-store`): `MemoryGrantStore` keyed by `(String::new(), jti)` in `src/grants.rs`, so one client's `jti` replays another's;
+//! - 23, replay at the endpoint (`23-replay`): `Ok(AssertionUse::Replayed) => Err(bad(..))` became `Ok((id, client))` in `src/token.rs` (with `tests/token_model.rs`);
+//! - 23, store expiry (`23-store-expiry`): `held.retain(|_, until| *until > now);` became `held.retain(|_, _| true);` in `src/grants.rs`, so a use is held past its `exp`.
 
 mod common;
 
