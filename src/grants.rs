@@ -1,9 +1,11 @@
 //! The host-supplied grant store (ADR-0012). Increment 2 of #25 builds the
-//! one operation client credentials needs: [`GrantStore::use_assertion`],
+//! two operations client credentials needs: [`GrantStore::use_assertion`],
 //! which makes a client assertion's `jti` single-use until its `exp`,
-//! across every instance that shares the store (D21). Codes, grants,
-//! refresh tokens and consents arrive with the increments that use them
-//! (D31).
+//! across every instance that shares the store (D21), and
+//! [`GrantStore::charge_issuance`], which takes one charge from the
+//! deployment's issuance limit and the client's share of it (D12a, D35,
+//! janiform#43). Codes, grants, refresh tokens and consents arrive with
+//! the increments that use them (D31).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -43,6 +45,45 @@ pub enum AssertionUse {
     /// This client's `jti` was used before, and that use's `exp` has not
     /// passed.
     Replayed,
+}
+
+/// One token bucket of the issuance limit (D12a): it holds at most
+/// `capacity` charges, and regains one every `interval`, continuously.
+/// Its rate is one charge per `interval`, and its burst `capacity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IssuanceBucket {
+    /// The most charges the bucket holds, `B` for the deployment's.
+    pub capacity: u32,
+    /// The time the bucket takes to regain one charge: one second over
+    /// `I` for the deployment's.
+    pub interval: Duration,
+}
+
+/// The issuance limit a token request is charged to (D12a, D35): the
+/// deployment's bucket, shared by every client, and the bucket each
+/// client has as its share. Janiform builds it from
+/// [`crate::AuthorizationServerConfig`]; every client's share is the same
+/// fixed fraction of the deployment's capacity and rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IssuanceLimit {
+    /// The bucket every client's charges are taken from.
+    pub deployment: IssuanceBucket,
+    /// The bucket each client has of its own.
+    pub client: IssuanceBucket,
+}
+
+/// The outcome of [`GrantStore::charge_issuance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssuanceCharge {
+    /// Both buckets held a charge, and one was taken from each.
+    Charged,
+    /// One bucket or both held none, and nothing was taken. `retry_after`
+    /// is the least wait after which both would hold one, if nothing else
+    /// were charged meanwhile.
+    Exhausted {
+        /// How long to wait.
+        retry_after: Duration,
+    },
 }
 
 /// A grant store backend failed.
@@ -102,6 +143,83 @@ pub trait GrantStore: Send + Sync + 'static {
         exp: SystemTime,
         now: SystemTime,
     ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>>;
+
+    /// Charges one token request of `client` to the issuance limit
+    /// `limit`, at `now` on the host clock, in one linearizable step
+    /// (compare-and-set, D12a, D35). The token endpoint calls it once per
+    /// request whose client assertion has verified, before
+    /// [`GrantStore::use_assertion`].
+    ///
+    /// The store keeps two token buckets: the deployment's, one for every
+    /// client, and `client`'s own. For each it keeps `full_at`, the
+    /// instant the bucket is full again; a bucket it holds nothing for is
+    /// full. With `C` and `T` the bucket's `capacity` and `interval` in
+    /// `limit`, a charge at `now` starts from `start`, the later of
+    /// `full_at` and `now`, and fits when `start + T − now ≤ C × T` (the
+    /// bucket holds at least one charge):
+    ///
+    /// - when it fits both buckets, the store sets each one's `full_at` to
+    ///   its `start + T` and answers [`IssuanceCharge::Charged`];
+    /// - otherwise it changes nothing, neither bucket, and answers
+    ///   [`IssuanceCharge::Exhausted`] with `retry_after` the larger of the
+    ///   two `start + T − now − C × T`, a bucket that fits counting zero.
+    ///
+    /// So a bucket refills continuously, one charge per `T`, up to `C`, on
+    /// the callers' clocks. A call whose `now` is before a bucket's last
+    /// charge finds `start` at `full_at`: a clock behind refills nothing,
+    /// and never moves `full_at` back. Of any number of concurrent calls,
+    /// from any instance sharing the store, no more are `Charged` than the
+    /// buckets hold.
+    ///
+    /// `client` is the id of a client the host registered, and janiform
+    /// passes a `capacity` of at least 1 and a non-zero `interval`. A
+    /// store may forget a client's bucket only once its `full_at` plus 60
+    /// s is at or before the `now` of a call, as a use of an assertion is
+    /// kept ([`GrantStore::use_assertion`]): a bucket forgotten at its
+    /// `full_at` by a clock ahead would be full again to a clock up to 60
+    /// s behind, which should still see it short. Kept that long, every
+    /// clock within 60 s already sees it full.
+    fn charge_issuance<'a>(
+        &'a self,
+        client: &'a ClientId,
+        limit: &'a IssuanceLimit,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>>;
+}
+
+/// Where a charge at `now` leaves a bucket whose `full_at` is `full_at`
+/// (`None`: full): `Ok` with its next `full_at` when it fits, `Err` with
+/// the wait until it would (the contract of
+/// [`GrantStore::charge_issuance`]).
+fn fit(
+    full_at: Option<SystemTime>,
+    bucket: &IssuanceBucket,
+    now: SystemTime,
+) -> Result<SystemTime, Duration> {
+    let start = full_at.map_or(now, |full_at| full_at.max(now));
+    // An instant past what a `SystemTime` holds is never reached: refused.
+    let next = start.checked_add(bucket.interval).ok_or(bucket.interval)?;
+    let ahead = next
+        .duration_since(now)
+        .expect("start is not before now, so start + interval is not either");
+    // A window longer than a `Duration` holds is never filled.
+    let window = bucket
+        .interval
+        .checked_mul(bucket.capacity)
+        .unwrap_or(Duration::MAX);
+    if ahead <= window {
+        Ok(next)
+    } else {
+        Err(ahead - window)
+    }
+}
+
+/// The buckets [`MemoryGrantStore`] keeps: the deployment's `full_at`, and
+/// each client's, by client id.
+#[derive(Debug, Default)]
+struct Buckets {
+    deployment: Option<SystemTime>,
+    clients: HashMap<String, SystemTime>,
 }
 
 /// An in-process grant store for tests and examples. What it holds does
@@ -110,9 +228,22 @@ pub trait GrantStore: Send + Sync + 'static {
 pub struct MemoryGrantStore {
     /// Each used assertion, by client and `jti`, with its `exp`.
     assertions: Mutex<HashMap<(String, String), SystemTime>>,
+    /// The issuance limit's buckets. A client's is never forgotten: there
+    /// is one per registered client, a number the host fixes.
+    buckets: Mutex<Buckets>,
 }
 
 impl MemoryGrantStore {
+    fn buckets(&self) -> std::sync::MutexGuard<'_, Buckets> {
+        // A panic while holding the lock cannot leave the buckets
+        // half-written: every critical section is one call of
+        // `charge_issuance`, which writes both buckets or neither, after
+        // every computation that could panic.
+        self.buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn assertions(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), SystemTime>> {
         // A panic while holding the lock cannot leave the map half-written:
         // every critical section is one call of `use_assertion`, whose
@@ -157,6 +288,39 @@ impl GrantStore for MemoryGrantStore {
                     slot.insert(exp);
                     AssertionUse::Fresh
                 }
+            }
+        };
+        Box::pin(async move { Ok(outcome) })
+    }
+
+    fn charge_issuance<'a>(
+        &'a self,
+        client: &'a ClientId,
+        limit: &'a IssuanceLimit,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
+        let outcome = {
+            let mut held = self.buckets();
+            let deployment = fit(held.deployment, &limit.deployment, now);
+            let own = fit(
+                held.clients.get(client.as_str()).copied(),
+                &limit.client,
+                now,
+            );
+            match (deployment, own) {
+                (Ok(deployment), Ok(own)) => {
+                    held.deployment = Some(deployment);
+                    held.clients.insert(client.as_str().to_string(), own);
+                    IssuanceCharge::Charged
+                }
+                // Neither bucket is written: a refused charge takes
+                // nothing, from the deployment or the client.
+                (deployment, own) => IssuanceCharge::Exhausted {
+                    retry_after: deployment
+                        .err()
+                        .unwrap_or_default()
+                        .max(own.err().unwrap_or_default()),
+                },
             }
         };
         Box::pin(async move { Ok(outcome) })

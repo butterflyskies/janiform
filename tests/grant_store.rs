@@ -37,8 +37,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use janiform::{
-    AssertionUse, AuditMode, ClientId, GrantStore, ManualClock, MemoryGrantStore,
-    MemorySigningKeyStore,
+    AssertionUse, AuditMode, ClientId, GrantStore, IssuanceBucket, IssuanceCharge, IssuanceLimit,
+    ManualClock, MemoryGrantStore, MemorySigningKeyStore,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
@@ -364,4 +364,282 @@ async fn a_use_outlives_a_skewed_clock_so_a_replay_is_refused_on_every_instance(
         again.text()
     );
     assert_eq!(again.error().as_deref(), Some("invalid_client"));
+}
+
+// ----- The issuance limit (D12a, D35): `charge_issuance` -----
+
+fn bucket(capacity: u32, interval_ms: u64) -> IssuanceBucket {
+    IssuanceBucket {
+        capacity,
+        interval: Duration::from_millis(interval_ms),
+    }
+}
+
+fn charged() -> IssuanceCharge {
+    IssuanceCharge::Charged
+}
+
+fn exhausted(retry_after_ms: u64) -> IssuanceCharge {
+    IssuanceCharge::Exhausted {
+        retry_after: Duration::from_millis(retry_after_ms),
+    }
+}
+
+/// `at(T0)` plus `ms` milliseconds.
+fn ms(ms: u64) -> SystemTime {
+    at(T0) + Duration::from_millis(ms)
+}
+
+/// The issuance contract, against `store`. Every expected answer is worked
+/// out by hand in the comments, from the bucket's level: a bucket of
+/// capacity C and interval T holds C charges when full and regains one per
+/// T.
+async fn issuance_contract(store: &dyn GrantStore) {
+    // The deployment holds 4 and regains one a second; each client holds
+    // 2 and regains one every 2 s.
+    let limit = IssuanceLimit {
+        deployment: bucket(4, 1000),
+        client: bucket(2, 2000),
+    };
+    let charge = |client: &'static str, t: u64| async move {
+        store
+            .charge_issuance(&id(client), &limit, ms(t))
+            .await
+            .unwrap()
+    };
+    // `a` spends its share of 2; its third charge waits 2 s for its share
+    // to regain one, though the deployment still holds 2.
+    assert_eq!(charge("a", 0).await, charged());
+    assert_eq!(charge("a", 0).await, charged());
+    assert_eq!(charge("a", 0).await, exhausted(2000), "a's share is spent");
+    // `b` is not held back by `a`: the deployment still holds 2.
+    assert_eq!(charge("b", 0).await, charged());
+    assert_eq!(charge("b", 0).await, charged());
+    // The deployment is spent (4 of 4), though `c`'s share is full: `c`
+    // waits 1 s for the deployment.
+    assert_eq!(
+        charge("c", 0).await,
+        exhausted(1000),
+        "the deployment is spent"
+    );
+    // Those refusals took nothing. At 1 s the deployment has regained one,
+    // which `c` takes; had a refusal taken one, it would be short.
+    assert_eq!(charge("c", 999).await, exhausted(1), "one ms short");
+    assert_eq!(charge("c", 1000).await, charged(), "refilled after 1 s");
+    // Deployment empty again at 1 s; `a`'s share regains one at 2 s, and
+    // the deployment one at 2 s too.
+    assert_eq!(charge("a", 1999).await, exhausted(1));
+    assert_eq!(charge("a", 2000).await, charged());
+    // A bucket never holds more than its capacity: after a long idle, `b`
+    // has 2 again and no more, though the deployment has 4.
+    assert_eq!(charge("b", 60_000).await, charged());
+    assert_eq!(charge("b", 60_000).await, charged());
+    assert_eq!(charge("b", 60_000).await, exhausted(2000), "capped at 2");
+    // A refusal by both buckets names the longer wait. The deployment holds
+    // 2 more; `d` spends them, then `e`, full, waits on the deployment, 1
+    // s, and `b` on both, the longer of 1 s and 2 s.
+    assert_eq!(charge("d", 60_000).await, charged());
+    assert_eq!(charge("d", 60_000).await, charged());
+    assert_eq!(charge("e", 60_000).await, exhausted(1000));
+    assert_eq!(
+        charge("b", 60_000).await,
+        exhausted(2000),
+        "the longer wait"
+    );
+    // A clock behind (another instance, up to 60 s back) refills nothing:
+    // at 30 s the deployment is no fuller than it was at 60 s.
+    assert_eq!(
+        charge("f", 30_000).await,
+        exhausted(31_000),
+        "a clock behind"
+    );
+    // A clock ahead refills what its own clock says, and a clock behind it
+    // then sees what that charge left.
+    assert_eq!(charge("f", 61_000).await, charged(), "a clock ahead");
+    assert_eq!(charge("g", 60_500).await, exhausted(1500));
+
+    // Client ids are distinct keys. The deployment here holds 100 s of
+    // charges, so only the clients' shares refuse below.
+    let one = IssuanceLimit {
+        deployment: bucket(100_000, 1),
+        client: bucket(1, 10_000),
+    };
+    let at_z = ms(1_000_000);
+    for client in ["x:", "x", ":y", "x:y"] {
+        assert_eq!(
+            store
+                .charge_issuance(&id(client), &one, at_z)
+                .await
+                .unwrap(),
+            charged(),
+            "{client}"
+        );
+    }
+
+    // A client's bucket is kept until its full-at plus 60 s: a call from a
+    // clock just short of that, for another client, must not make the
+    // store forget it, so a clock still before its full-at finds it short.
+    let t = 2_000_000;
+    assert_eq!(
+        store.charge_issuance(&id("k"), &one, ms(t)).await.unwrap(),
+        charged()
+    );
+    // `k` is full again at t + 10 s; a clock at t + 70 s − 1 ms calls.
+    assert_eq!(
+        store
+            .charge_issuance(&id("other"), &one, ms(t + 69_999))
+            .await
+            .unwrap(),
+        charged()
+    );
+    assert_eq!(
+        store
+            .charge_issuance(&id("k"), &one, ms(t + 5_000))
+            .await
+            .unwrap(),
+        exhausted(5_000),
+        "the bucket outlives a clock ahead by less than 60 s"
+    );
+}
+
+#[tokio::test]
+async fn the_memory_store_meets_the_issuance_contract() {
+    issuance_contract(&MemoryGrantStore::default()).await;
+}
+
+/// A random history of charges, with time only moving forward, against a
+/// model written as a plain token bucket: each bucket's level, in
+/// nanoseconds of refill (one charge is `interval` of them), grows by the
+/// time passed up to `capacity × interval`, and a charge that both levels
+/// cover takes `interval` from each. The store's contract is written with
+/// `full_at` instead; the two agree, and the model does not use it.
+#[test]
+fn charges_match_the_token_bucket_model() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let limits = (1u32..6, 1u64..2000, 1u32..4, 1u64..5000);
+    let step = (0usize..3, 0u64..3000);
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases: 256,
+        ..ProptestConfig::default()
+    });
+    runner
+        .run(
+            &(limits, prop::collection::vec(step, 1..60)),
+            |((dc, dt, cc, ct), steps)| {
+                rt.block_on(async {
+                    let limit = IssuanceLimit {
+                        deployment: bucket(dc, dt),
+                        client: bucket(cc, ct),
+                    };
+                    let nanos = |ms: u64| u128::from(ms) * 1_000_000;
+                    let (d_t, c_t) = (nanos(dt), nanos(ct));
+                    let (d_full, c_full) = (u128::from(dc) * d_t, u128::from(cc) * c_t);
+                    let store = MemoryGrantStore::default();
+                    let mut deployment = d_full;
+                    let mut clients = [c_full; 3];
+                    let mut now = 0u64;
+                    for (client, wait) in steps {
+                        now += wait;
+                        let passed = nanos(wait);
+                        deployment = (deployment + passed).min(d_full);
+                        for level in &mut clients {
+                            *level = (*level + passed).min(c_full);
+                        }
+                        let got = store
+                            .charge_issuance(&id(&format!("c{client}")), &limit, ms(now))
+                            .await
+                            .unwrap();
+                        let want = if deployment >= d_t && clients[client] >= c_t {
+                            deployment -= d_t;
+                            clients[client] -= c_t;
+                            IssuanceCharge::Charged
+                        } else {
+                            let short = |level: u128, need: u128| need.saturating_sub(level);
+                            let wait = short(deployment, d_t).max(short(clients[client], c_t));
+                            IssuanceCharge::Exhausted {
+                                retry_after: Duration::from_nanos(u64::try_from(wait).unwrap()),
+                            }
+                        };
+                        prop_assert_eq!(got, want, "c{} at {} ms", client, now);
+                    }
+                    Ok(())
+                })
+            },
+        )
+        .unwrap();
+}
+
+/// Many charges of one client at one instant from parallel threads: exactly
+/// as many are charged as its share holds.
+#[test]
+fn of_concurrent_charges_of_one_client_exactly_its_share_is_charged() {
+    let limit = IssuanceLimit {
+        deployment: bucket(1000, 1000),
+        client: bucket(5, 1000),
+    };
+    for round in 0..20 {
+        let store = Arc::new(MemoryGrantStore::default());
+        let got = at_once(16, move |_| {
+            let store = store.clone();
+            async move {
+                store
+                    .charge_issuance(&id("a"), &limit, at(T0))
+                    .await
+                    .unwrap()
+            }
+        });
+        let n = got
+            .iter()
+            .filter(|c| **c == IssuanceCharge::Charged)
+            .count();
+        assert_eq!(n, 5, "round {round}");
+    }
+}
+
+/// Many charges of several clients at one instant from parallel threads:
+/// exactly as many are charged as the deployment holds, and none of the
+/// refused ones took from it.
+#[test]
+fn of_concurrent_charges_of_several_clients_exactly_the_deployment_is_charged() {
+    let limit = IssuanceLimit {
+        deployment: bucket(6, 1000),
+        client: bucket(4, 1000),
+    };
+    for round in 0..20 {
+        let store = Arc::new(MemoryGrantStore::default());
+        let shared = store.clone();
+        let got = at_once(16, move |i| {
+            let store = shared.clone();
+            async move {
+                store
+                    .charge_issuance(&id(&format!("c{}", i % 4)), &limit, at(T0))
+                    .await
+                    .unwrap()
+            }
+        });
+        let n = got
+            .iter()
+            .filter(|c| **c == IssuanceCharge::Charged)
+            .count();
+        assert_eq!(n, 6, "round {round}");
+        // One second on, the deployment has regained exactly one.
+        let later = at(T0) + Duration::from_secs(1);
+        let next = |c: &'static str| {
+            let store = store.clone();
+            async move { store.charge_issuance(&id(c), &limit, later).await.unwrap() }
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // A client with a whole share: c0..c3 each spent at most 4 of 6.
+        let fresh = rt.block_on(next("fresh"));
+        assert_eq!(fresh, IssuanceCharge::Charged, "round {round}");
+        let again = rt.block_on(next("fresh2"));
+        assert!(
+            matches!(again, IssuanceCharge::Exhausted { .. }),
+            "round {round}: {again:?}"
+        );
+    }
 }

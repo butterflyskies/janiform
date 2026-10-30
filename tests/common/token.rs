@@ -21,10 +21,10 @@ use base64::Engine as _;
 use http::{header, HeaderMap, Request, StatusCode};
 use janiform::{
     require_principal, AssertionUse, AuditMode, AuthorizationServerConfig, BoxFut, Client,
-    ClientId, Clients, CompareAndSet, Config, DefaultScopes, GrantStore, GrantStoreError, Janiform,
-    KeyRing, KeyStoreError, ManualClock, MemoryGrantStore, MemorySessionStore,
-    MemorySigningKeyStore, Principal, ProtectedResource, ProviderConfig, Scope, Scopes,
-    SessionStore, SigningKeyStore, DEFAULT_KEY_PUBLISH_LEAD,
+    ClientId, Clients, CompareAndSet, Config, DefaultScopes, GrantStore, GrantStoreError,
+    IssuanceCharge, IssuanceLimit, Janiform, KeyRing, KeyStoreError, ManualClock, MemoryGrantStore,
+    MemorySessionStore, MemorySigningKeyStore, Principal, ProtectedResource, ProviderConfig, Scope,
+    Scopes, SessionStore, SigningKeyStore, DEFAULT_KEY_PUBLISH_LEAD,
 };
 use openidconnect::url::form_urlencoded;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -485,9 +485,12 @@ async fn compose_clients(
 #[error("the test store is down")]
 struct Down;
 
-/// A grant store whose every `use_assertion` fails.
+/// A grant store whose every `use_assertion` fails, and whose every
+/// `charge_issuance` fails too when built with `charge_fails`.
 #[derive(Debug, Default)]
-pub struct FailingGrantStore;
+pub struct FailingGrantStore {
+    pub charge_fails: bool,
+}
 
 impl GrantStore for FailingGrantStore {
     fn use_assertion<'a>(
@@ -499,20 +502,52 @@ impl GrantStore for FailingGrantStore {
     ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>> {
         Box::pin(async { Err(GrantStoreError::Backend(Box::new(Down))) })
     }
+
+    fn charge_issuance<'a>(
+        &'a self,
+        _client: &'a ClientId,
+        _limit: &'a IssuanceLimit,
+        _now: SystemTime,
+    ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
+        let fails = self.charge_fails;
+        Box::pin(async move {
+            if fails {
+                Err(GrantStoreError::Backend(Box::new(Down)))
+            } else {
+                Ok(IssuanceCharge::Charged)
+            }
+        })
+    }
 }
 
 /// A memory grant store that records the `jti` of every `use_assertion`
-/// call it gets, so a test can tell whether the endpoint asked it.
+/// call it gets, and the client and answer of every `charge_issuance`
+/// call, so a test can tell whether, and in which order, the endpoint
+/// asked it.
 #[derive(Debug, Default)]
 pub struct CountingGrantStore {
     inner: MemoryGrantStore,
     asked: std::sync::Mutex<Vec<String>>,
+    charged: std::sync::Mutex<Vec<(String, IssuanceCharge)>>,
+    /// Every call of either kind, in order: `use <jti>` or `charge <client>`.
+    calls: std::sync::Mutex<Vec<String>>,
 }
 
 impl CountingGrantStore {
-    /// The `jti` of each call so far, in order.
+    /// The `jti` of each `use_assertion` call so far, in order.
     pub fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().clone()
+    }
+
+    /// The client and answer of each `charge_issuance` call so far, in
+    /// order.
+    pub fn charged(&self) -> Vec<(String, IssuanceCharge)> {
+        self.charged.lock().unwrap().clone()
+    }
+
+    /// Every call so far, in order: `use <jti>` or `charge <client>`.
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
     }
 }
 
@@ -525,7 +560,28 @@ impl GrantStore for CountingGrantStore {
         now: SystemTime,
     ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>> {
         self.asked.lock().unwrap().push(jti.to_string());
+        self.calls.lock().unwrap().push(format!("use {jti}"));
         self.inner.use_assertion(client, jti, exp, now)
+    }
+
+    fn charge_issuance<'a>(
+        &'a self,
+        client: &'a ClientId,
+        limit: &'a IssuanceLimit,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("charge {}", client.as_str()));
+        Box::pin(async move {
+            let got = self.inner.charge_issuance(client, limit, now).await?;
+            self.charged
+                .lock()
+                .unwrap()
+                .push((client.as_str().to_string(), got));
+            Ok(got)
+        })
     }
 }
 

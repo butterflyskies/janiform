@@ -49,8 +49,8 @@ pub use config::{
     DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD, DEFAULT_REQUEST_TIMEOUT,
 };
 pub use grants::{
-    AssertionUse, GrantStore, GrantStoreError, MemoryGrantStore, ASSERTION_KEPT_AFTER_EXP,
-    MAX_JTI_BYTES,
+    AssertionUse, GrantStore, GrantStoreError, IssuanceBucket, IssuanceCharge, IssuanceLimit,
+    MemoryGrantStore, ASSERTION_KEPT_AFTER_EXP, MAX_JTI_BYTES,
 };
 pub use issuer::SigningKeyError;
 pub use keys::{
