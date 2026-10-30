@@ -122,6 +122,10 @@ enum Valid {
     /// No `typ`: RFC 7523bis section 4 does not recommend refusing it.
     NoTyp,
     TypJwt,
+    /// `typ` with the `application/` prefix, in mixed case: a media type
+    /// is read without its prefix and in any case (RFC 7515, section
+    /// 4.1.9).
+    TypApplication,
     /// No `kid`: the client's only key is used.
     NoKid,
     /// The form also names the client in `client_id`.
@@ -216,6 +220,7 @@ fn valid() -> impl Strategy<Value = Valid> {
         1 => Just(Valid::AudList),
         1 => Just(Valid::NoTyp),
         1 => Just(Valid::TypJwt),
+        1 => Just(Valid::TypApplication),
         1 => Just(Valid::NoKid),
         1 => Just(Valid::ClientIdParam),
         1 => Just(Valid::NbfNow),
@@ -400,6 +405,7 @@ impl Model {
                     h.as_object_mut().unwrap().remove("typ");
                 }
                 Valid::TypJwt => h["typ"] = json!("JWT"),
+                Valid::TypApplication => h["typ"] = json!("Application/Client-Authentication+JWT"),
                 Valid::NoKid => {
                     h.as_object_mut().unwrap().remove("kid");
                 }
@@ -751,8 +757,9 @@ fn token_requests_match_the_model() {
 }
 
 /// The model's corners, each once, so a run of few cases cannot miss one:
-/// the boundaries of `exp`, a replayed `jti` before and at its `exp`, and
-/// the same `jti` from two clients.
+/// the boundaries of `exp`, a replayed `jti` before and at its `exp`, the
+/// same `jti` from two clients, and a `typ` with the `application/`
+/// prefix.
 #[test]
 fn the_models_corners_are_each_visited() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -785,6 +792,16 @@ fn the_models_corners_are_each_visited() {
         plain(3, Jti::Borrow, 60),
         plain(3, Jti::New, 60),
         Op::Replay,
+        // A `typ` with the `application/` prefix, in mixed case, is accepted.
+        Op::Request(Req {
+            signer: 1,
+            grant: Grant::ClientCredentials,
+            auth: Auth::Assertion(Shape::Valid(Valid::TypApplication)),
+            jti: Jti::New,
+            exp_in: 60,
+            resources: vec![0],
+            scope: None,
+        }),
     ];
     rt.block_on(run(ops)).unwrap();
 }
