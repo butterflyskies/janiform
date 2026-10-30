@@ -246,7 +246,7 @@ mutant 26-no-store token.rs \
 
 # D35, the limit ignored: an exhausted charge passes.
 mutant d35-no-limit token.rs \
-    's#return Err(Failure::Limited(retry_after));#let _ = retry_after;#' \
+    's#^            Err(Failure::Limited(retry_after))$#            Ok(())#' \
     token_issuance
 
 # D35, the share ignored: a client's bucket is fitted as the deployment's.
@@ -266,8 +266,26 @@ mutant d35-fit-boundary grants.rs \
 
 # D35, the store's clock ignored: a clock behind is refused for the skew.
 mutant d35-store-clock grants.rs \
-    's#let t = held\.clock\.map_or(now, |clock| clock\.max(now));#let t = now;#' \
+    's#Some(clock) => clock\.max(now),#Some(_) => now,#' \
     grant_store
+
+# D35, the store's clock uncapped: one charge from a clock far ahead holds
+# every instance's refill back until real time catches up.
+mutant d35-clock-uncapped grants.rs \
+    's#\.is_some_and(|most| clock > most) =>#.is_some_and(|_| false) =>#' \
+    grant_store token_issuance
+
+# D35, a far-ahead full_at kept: a bucket a far-ahead charge touched stays
+# empty until real time catches up.
+mutant d35-full-at-kept grants.rs \
+    's#Some(most) => full_at\.min(most),#Some(_) => full_at,#' \
+    grant_store token_issuance
+
+# D35, the charge before the jti checks: a request with no jti, or one
+# over the cap, is charged.
+mutant d35-charge-before-jti token.rs \
+    '/^    charge(e, &client_id, now)\.await?;$/d; s#^    let jti = text(&claims\.jti)#    charge(e, \&ClientId::new(id.as_str()), now).await?;\n    let jti = text(\&claims.jti)#' \
+    token_issuance
 
 # D35, Retry-After rounded down, so a client that waits it is refused again.
 mutant d35-retry-floor token.rs \

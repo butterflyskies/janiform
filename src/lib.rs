@@ -51,7 +51,7 @@ pub use config::{
 };
 pub use grants::{
     AssertionUse, GrantStore, GrantStoreError, IssuanceBucket, IssuanceCharge, IssuanceLimit,
-    MemoryGrantStore, ASSERTION_KEPT_AFTER_EXP, MAX_JTI_BYTES,
+    MemoryGrantStore, ASSERTION_KEPT_AFTER_EXP, MAX_CLOCK_SKEW, MAX_JTI_BYTES,
 };
 pub use issuer::SigningKeyError;
 pub use keys::{

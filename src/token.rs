@@ -686,22 +686,7 @@ async fn authenticate<'e>(
         return Err(bad("jti too long"));
     }
     let client_id = ClientId::new(id.as_str());
-    match e
-        .server
-        .grants
-        .charge_issuance(&client_id, &e.server.issuance, now)
-        .await
-    {
-        Ok(IssuanceCharge::Charged) => {}
-        Ok(IssuanceCharge::Exhausted { retry_after }) => {
-            tracing::debug!(client = id.as_str(), "issuance limit reached");
-            return Err(Failure::Limited(retry_after));
-        }
-        Err(err) => {
-            tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
-            return Err(Failure::Store);
-        }
-    }
+    charge(e, &client_id, now).await?;
     match e
         .server
         .grants
@@ -710,6 +695,27 @@ async fn authenticate<'e>(
     {
         Ok(AssertionUse::Fresh) => Ok((id, client)),
         Ok(AssertionUse::Replayed) => Err(bad("a replayed jti")),
+        Err(err) => {
+            tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+            Err(Failure::Store)
+        }
+    }
+}
+
+/// Charges a request of `client` to the issuance limit (D35): `Ok` when
+/// charged, the 503 over the limit, or the grant store's 500.
+async fn charge(e: &Endpoint, client: &ClientId, now: SystemTime) -> Result<(), Failure> {
+    match e
+        .server
+        .grants
+        .charge_issuance(client, &e.server.issuance, now)
+        .await
+    {
+        Ok(IssuanceCharge::Charged) => Ok(()),
+        Ok(IssuanceCharge::Exhausted { retry_after }) => {
+            tracing::debug!(client = client.as_str(), "issuance limit reached");
+            Err(Failure::Limited(retry_after))
+        }
         Err(err) => {
             tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
             Err(Failure::Store)
