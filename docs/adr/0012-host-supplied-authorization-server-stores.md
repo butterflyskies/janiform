@@ -100,15 +100,18 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     linearizable step, so the two are ordered by the store (design, D12).
   - `charge_issuance(client, limit, now)` takes one charge from two
     token buckets in one step, the deployment's and `client`'s share,
-    or from neither (D12a, D35). The store keeps a clock, the latest
-    `now` it has charged at, and takes each charge at `t`, the later of
-    `now` and that clock, so a call from an instance whose clock is
-    behind sees the buckets as the one ahead left them. Each bucket is
-    kept as `full_at`, the instant it is full again; with capacity `C`
-    and interval `T` from `limit`, a charge fits from `start` =
-    max(`full_at`, `t`) when `start + T − t ≤ C × T`, and when it fits
-    both, both become `start + T` and the clock `t`. Otherwise nothing
-    changes and the answer names the wait. The limit is an argument, so
+    or from neither (D12a, D35). The store keeps a clock, the time of
+    its last charge, and takes each charge at `t`, the later of `now`
+    and that clock while the clock is at most 60 s (`MAX_CLOCK_SKEW`)
+    past `now`, else `now`: a call from an instance whose clock is
+    behind sees the buckets as the one ahead left them, and a clock that
+    jumped far ahead freezes nothing. Each bucket is kept as `full_at`,
+    the instant it is full again, and lowered to at most `t + C × T`
+    (never more than empty) on every call, whatever the answer; with
+    capacity `C` and interval `T` from `limit`, a charge fits from
+    `start` = max(`full_at`, `t`) when `start + T − t ≤ C × T`, and when
+    it fits both, both become `start + T` and the clock `t`. Otherwise
+    nothing more changes and the answer names the wait. The limit is an argument, so
     the store holds state and janiform the configuration.
   - **Admission limits.** Authentication bounds who writes, not how
     often. The store holds a cap on live codes and on live grants, per

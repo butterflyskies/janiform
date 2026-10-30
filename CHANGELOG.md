@@ -14,7 +14,10 @@ release has to change.
   its client's share, through the new
   `GrantStore::charge_issuance(client, limit, now)`, a compare-and-set
   that answers `IssuanceCharge::Charged` or `Exhausted { retry_after }`
-  and takes from both buckets or neither. `IssuanceLimit` and
+  and takes from both buckets or neither. It trusts its own clock, the
+  time of its last charge, only while that is at most `MAX_CLOCK_SKEW`
+  (60 s) past a caller's `now`, so an instance whose clock jumped ahead
+  cannot freeze the others' issuance. `IssuanceLimit` and
   `IssuanceBucket` (capacity and interval) are its argument;
   `MemoryGrantStore` implements it, and a host's own store implements
   it to the contract in its docs, which the contract tests in

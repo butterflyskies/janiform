@@ -116,7 +116,10 @@ ends the grant).
   `T` = access token lifetime + 60 s (360 s by default): 3 × (100 × 360
   + 1,000) = 111,000 at the defaults. Clocks ahead by up to 60 s can
   bring 60 s of refill forward once, which in the worst case adds `I` ×
-  60 s inside the brackets (D35). A changed access token lifetime moves
+  60 s inside the brackets (D35). An instance whose clock is more than
+  60 s off is not held to the bound jointly with the others until its
+  clock is fixed, though it never freezes their issuance (D35): alert on
+  drift (below). A changed access token lifetime moves
   `T`, and with it the bound.
 - **Client assertions held:** at most `I` × (5 min + 60 s) + `B` =
   37,000 `jti` entries in the store at the defaults (D35).
@@ -218,7 +221,8 @@ entry is always written while it has live tokens.
 ## What to watch
 
 - Clock drift between instances (above 60 s, fresh tokens are refused
-  elsewhere).
+  elsewhere, and the issuance limit no longer holds that instance
+  jointly with the others).
 - `/token` 500s: store errors.
 - `/token` and `/revoke` 503s: the issuance limit.
 - Bearer 503s on a fail-closed host: a stale revocation list.
