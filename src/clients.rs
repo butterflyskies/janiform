@@ -57,8 +57,11 @@ impl Client {
     }
 
     /// The scopes this client may be granted, each a declared one
-    /// (ADR-0015). A request with no `scope` is granted these intersected
-    /// with the declared default (D9).
+    /// (ADR-0015), with every scope they imply: a client allowed `admin`,
+    /// where `admin` implies `notes:read`, may ask for `notes:read`, and
+    /// is granted the name it asked for. [`crate::Scopes::satisfies`]
+    /// decides it. A request with no `scope` is granted the names of the
+    /// declared default these satisfy (D9).
     pub fn scopes<I, S>(mut self, scopes: I) -> Self
     where
         I: IntoIterator<Item = S>,

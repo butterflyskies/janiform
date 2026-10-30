@@ -27,10 +27,13 @@
 //!   is `invalid_target` (RFC 8707, section 2; D7, D23), and the token's
 //!   `aud` is that resource, verbatim.
 //! - **6**, scope. Every requested name is declared and allowed to the
-//!   client, or the request is `invalid_scope` (D10); with no `scope` (or
-//!   an empty one, which RFC 6749, section 3.2, reads as omitted) the
-//!   grant is the client's allowed names within the declared default (D9).
-//!   The token and the response carry exactly the granted names.
+//!   client, directly or through the declared implications (ADR-0015), or
+//!   the request is `invalid_scope` (D10); with no `scope` (or an empty
+//!   one, which RFC 6749, section 3.2, reads as omitted) the grant is the
+//!   names of the declared default that the client is allowed so (D9).
+//!   The token and the response carry exactly the granted names,
+//!   unexpanded (D8). The model follows the implications with its own
+//!   table, [`IMPLIES`].
 //! - **26**, transport. Every answer to a token request (a `POST`, the
 //!   only method the model sends) carries `Cache-Control: no-store`
 //!   (RFC 6749, section 5.1), and an error is a JSON object with `error`
@@ -557,12 +560,13 @@ impl Model {
             // The unconfigured resource is allowed to no client either.
             return Error(bad_request, "invalid_target");
         }
+        let allowed = closure(client.scopes);
         let scope: Vec<&'static str> = match &r.scope {
             Some(asked) if !asked.is_empty() => {
                 if asked.iter().any(|s| !DECLARED.contains(s)) {
                     return Error(bad_request, "invalid_scope");
                 }
-                if asked.iter().any(|s| !client.scopes.contains(s)) {
+                if asked.iter().any(|s| !allowed.contains(s)) {
                     return Error(bad_request, "invalid_scope");
                 }
                 asked.clone()
@@ -570,7 +574,7 @@ impl Model {
             _ => DEFAULT
                 .iter()
                 .copied()
-                .filter(|s| client.scopes.contains(s))
+                .filter(|s| allowed.contains(s))
                 .collect(),
         };
         Expect::Token {
@@ -578,6 +582,28 @@ impl Model {
             resource,
             scope,
         }
+    }
+}
+
+/// The implications of `common::token::scopes`, written out: `admin`
+/// implies `notes:write`, which implies `notes:read`.
+const IMPLIES: [(&str, &str); 2] = [("admin", "notes:write"), ("notes:write", "notes:read")];
+
+/// `names` with every name they imply, reached by following [`IMPLIES`]
+/// until nothing new is added: the model's own closure, never
+/// `Scopes::satisfies`.
+fn closure(names: &[&'static str]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = names.to_vec();
+    loop {
+        let more: Vec<&'static str> = IMPLIES
+            .iter()
+            .filter(|(from, to)| out.contains(from) && !out.contains(to))
+            .map(|(_, to)| *to)
+            .collect();
+        if more.is_empty() {
+            return out;
+        }
+        out.extend(more);
     }
 }
 
@@ -759,6 +785,39 @@ fn the_models_corners_are_each_visited() {
         plain(3, Jti::Borrow, 60),
         plain(3, Jti::New, 60),
         Op::Replay,
+    ];
+    rt.block_on(run(ops)).unwrap();
+}
+
+/// A client allowed a scope is allowed every scope it implies (ADR-0015):
+/// `reporter`, allowed `admin` and `calendar:read`, is granted
+/// `notes:read` and `notes:write` when it asks for them, and the default
+/// `notes:read` when it asks for nothing, each name as asked. `indexer`,
+/// allowed `notes:write` and `notes:read`, is still refused `admin`, which
+/// implies them and is not implied by them. Matching names exactly, not
+/// through the implications, fails the first three requests.
+#[test]
+fn a_scope_implied_by_an_allowed_one_is_granted() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ask = |signer: usize, scope: Option<Vec<&'static str>>| {
+        Op::Request(Req {
+            signer,
+            grant: Grant::ClientCredentials,
+            auth: Auth::Assertion(Shape::Valid(Valid::Plain)),
+            jti: Jti::New,
+            exp_in: 60,
+            resources: vec![0],
+            scope,
+        })
+    };
+    let ops = vec![
+        ask(1, Some(vec!["notes:read"])),
+        ask(1, Some(vec!["notes:write", "notes:read"])),
+        ask(1, None),
+        ask(0, Some(vec!["admin"])),
     ];
     rt.block_on(run(ops)).unwrap();
 }

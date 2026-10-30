@@ -14,9 +14,9 @@
 //! 2. the client is registered for the grant (`unauthorized_client`);
 //! 3. exactly one `resource`, configured and allowed to the client
 //!    (`invalid_target`);
-//! 4. every requested scope declared and allowed to the client
-//!    (`invalid_scope`), or with none, the client's allowed names within
-//!    the declared default (D9);
+//! 4. every requested scope declared and allowed to the client, directly
+//!    or through the declared implications (`invalid_scope`), or with
+//!    none, the declared default's names the client is allowed so (D9);
 //! 5. the audit record is written, then the token is issued and answered.
 //!
 //! None of these routes reads a cookie (design invariant 27). Every answer
@@ -380,26 +380,31 @@ async fn check(
     })
 }
 
-/// Step 4: the granted names, in the order asked, each once.
+/// Step 4: the granted names, in the order asked, each once. A name is
+/// allowed to the client when its allowed names satisfy it through the
+/// declared implications, [`crate::Scopes::satisfies`], the one function
+/// that decides it (ADR-0015): a client allowed `admin`, which implies
+/// `notes:read`, may be granted `notes:read`.
 fn granted(e: &Endpoint, client: &Registered, asked: Option<&str>) -> Result<Vec<String>, Refused> {
+    let scopes = &e.server.scopes;
+    let allowed: Vec<&str> = client.scopes.iter().map(String::as_str).collect();
     let Some(asked) = asked else {
-        // D9: the client's allowed names within the declared default.
-        return Ok(e
-            .server
-            .scopes
+        // D9: the declared default's names that the client's allowed
+        // names satisfy.
+        return Ok(scopes
             .default_scopes()
             .iter()
-            .filter(|s| client.scopes.contains(s))
+            .filter(|s| scopes.satisfies(&allowed, &[s.as_str()]))
             .cloned()
             .collect());
     };
     let mut out: Vec<String> = Vec::new();
     // RFC 6749, section 3.3: scope-tokens separated by single spaces.
     for name in asked.split(' ') {
-        if name.is_empty() || !e.server.scopes.is_declared(name) {
+        if name.is_empty() || !scopes.is_declared(name) {
             return Err(Refused::InvalidScope);
         }
-        if !client.scopes.iter().any(|c| c == name) {
+        if !scopes.satisfies(&allowed, &[name]) {
             return Err(Refused::InvalidScope);
         }
         if !out.iter().any(|o| o == name) {
