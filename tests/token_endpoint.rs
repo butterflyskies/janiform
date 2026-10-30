@@ -701,8 +701,10 @@ fn a_client_with_a_bad_key_set_or_id_is_refused() {
 /// A client with two keys, each with its own `kid`, authenticates with
 /// either by naming it: an assertion signed with the second key and naming
 /// its `kid` is answered with a token. With no `kid` there is no single key
-/// to choose, so the same assertion without one is `invalid_client`, 401,
-/// and so is one naming the first key's `kid` but signed with the second.
+/// to choose, so an assertion without one is `invalid_client`, 401, even
+/// signed with the first key, the one a choice of "the first key that
+/// fits" would take; and so is one naming the first key's `kid` but
+/// signed with the second.
 #[tokio::test]
 async fn a_client_with_two_keys_is_verified_with_the_key_its_kid_names() {
     let first = ClientKey::new(5, Some("w1"));
@@ -720,9 +722,9 @@ async fn a_client_with_two_keys_is_verified_with_the_key_its_kid_names() {
     let named = sign(&header(&second), &claims("rotating", "two-1", T0), &second);
     let got = post_token(&router, &form(&named, MCP, None), &[]).await;
     assert_eq!(got.status, StatusCode::OK, "{}", got.text());
-    let mut no_kid = header(&second);
+    let mut no_kid = header(&first);
     no_kid.as_object_mut().unwrap().remove("kid");
-    let unnamed = sign(&no_kid, &claims("rotating", "two-2", T0), &second);
+    let unnamed = sign(&no_kid, &claims("rotating", "two-2", T0), &first);
     let got = post_token(&router, &form(&unnamed, MCP, None), &[]).await;
     assert_eq!(got.status, StatusCode::UNAUTHORIZED);
     assert_eq!(got.json(), json!({ "error": "invalid_client" }));
