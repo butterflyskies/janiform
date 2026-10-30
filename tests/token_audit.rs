@@ -29,17 +29,16 @@
 //!   (rows 13 and 26).
 //!
 //! Mutants this test is to fail under (ADR-0003), each applied as a
-//! one-line edit, the tests run, and reverted. A line marked `7928bdf`
-//! was KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
-//! on that commit, one marked `0c7d1dd` in
-//! job 20261029T234139Z-taliesin-janiform-42-r2-mutants-d0326415
-//! on that one (a failing target, cargo exit 101), and one marked new has
-//! not run yet. Every line is queued again at the current code, and its
-//! result there is pending:
-//! - 28, `Reject` ignored: `if let OnFail::Reject(status) = e.write(..).await` became `let _ = e.write(..).await; if let OnFail::Reject(status) = OnFail::Proceed` in `src/token.rs`: `7928bdf`;
-//! - 26, the audit `Reject` before issuance unfinished: `return finish(status.into_response());` became `return status.into_response();` in `src/token.rs`, so no `no-store` and no CORS: `0c7d1dd`;
-//! - 13, a grant store failure named: the `grant_store` 500's `StatusCode::INTERNAL_SERVER_ERROR.into_response()` became `(StatusCode::INTERNAL_SERVER_ERROR, "grant store backend failed: the test store is down").into_response()` in `src/token.rs`: `0c7d1dd`;
-//! - the issuance failure's tag: `Outcome::Error(err.reason())` became `Outcome::Error("key_store")` in `src/token.rs`: new.
+//! one-line edit, the tests run, and reverted, by
+//! `jf42-r3-mutants.sh`. Every line was KILLED in
+//! job 20261030T061829Z-taliesin-janiform-42-r3-mutants-8341490a
+//! at `286ca57` (26 mutants: 25 killed, 1 survived), except where a
+//! line says otherwise; each names where it was last killed before that
+//! (`7928bdf`, `0c7d1dd`, or new in that run):
+//! - 28, `Reject` ignored: `if let OnFail::Reject(status) = e.write(..).await` became `let _ = e.write(..).await; if let OnFail::Reject(status) = OnFail::Proceed` in `src/token.rs`: KILLED (`7928bdf`);
+//! - 26, the audit `Reject` before issuance unfinished: `return finish(status.into_response());` became `return status.into_response();` in `src/token.rs`, so no `no-store` and no CORS: KILLED (`0c7d1dd`);
+//! - 13, a grant store failure named: the `grant_store` 500's `StatusCode::INTERNAL_SERVER_ERROR.into_response()` became `(StatusCode::INTERNAL_SERVER_ERROR, "grant store backend failed: the test store is down").into_response()` in `src/token.rs`: KILLED (`0c7d1dd`);
+//! - the issuance failure's tag: `Outcome::Error(err.reason())` became `Outcome::Error("key_store")` in `src/token.rs`: KILLED (new).
 
 mod common;
 

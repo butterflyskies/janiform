@@ -10,21 +10,20 @@
 //! `tests/token_model.rs`.
 //!
 //! Invariant 27 is held here by a property test (ADR-0003). Mutants this
-//! file is to fail under, each applied as a one-line edit, the tests run,
-//! and reverted. A line marked `7928bdf` was KILLED in
-//! job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
-//! on that commit, one marked `0c7d1dd` in
-//! job 20261029T234139Z-taliesin-janiform-42-r2-mutants-d0326415
-//! on that one (a failing target, cargo exit 101), and one marked new has
-//! not run yet. Every line is queued again at the current code, and its
-//! result there is pending:
-//! - 27, the cookie read: in `params` in `src/token.rs`, `if !form {` became `if !form || headers.contains_key(header::COOKIE) {`, so `/token` reads the cookie: `7928bdf`;
-//! - 27, the token changed by a cookie: in `check` in `src/token.rs`, `client_id: id,` became `client_id: if headers.contains_key(header::COOKIE) { format!("{id}x") } else { id },` (it survived while the property compared only status and error): `0c7d1dd`;
-//! - D19a, an issuer path over the app's own: `if url.origin() == issuer.origin() && reserves(path, url.path())` became `if false && url.origin() == …` in `src/lib.rs`: `0c7d1dd`;
-//! - the key set on a failing store: in `jwks` in `src/token.rs`, `cors(StatusCode::INTERNAL_SERVER_ERROR.into_response())` became `cors(json(StatusCode::OK, &serde_json::json!({ "keys": [] })))`: `0c7d1dd`;
-//! - `expires_in` from another lifetime: in `token` in `src/token.rs`, `e.server.config.access_token_ttl().as_secs()` became `MAX_ASSERTION_LIFETIME.as_secs()`: `0c7d1dd`;
-//! - registration, a key with no `kid` beside another: in `parse_keys` in `src/clients.rs`, `if keys.len() > 1 && keys.iter().any(|k| k.kid.is_none()) {` became `if false {`: new;
-//! - registration, a small-order key: in `parse_keys`, `.filter(|k| !k.is_weak())` became `.filter(|_| true)`: new.
+//! file is to fail under, each applied as a
+//! one-line edit, the tests run, and reverted, by
+//! `jf42-r3-mutants.sh`. Every line was KILLED in
+//! job 20261030T061829Z-taliesin-janiform-42-r3-mutants-8341490a
+//! at `286ca57` (26 mutants: 25 killed, 1 survived), except where a
+//! line says otherwise; each names where it was last killed before that
+//! (`7928bdf`, `0c7d1dd`, or new in that run):
+//! - 27, the cookie read: in `params` in `src/token.rs`, `if !form {` became `if !form || headers.contains_key(header::COOKIE) {`, so `/token` reads the cookie: KILLED (`7928bdf`);
+//! - 27, the token changed by a cookie: in `check` in `src/token.rs`, `client_id: id,` became `client_id: if headers.contains_key(header::COOKIE) { format!("{id}x") } else { id },` (it survived while the property compared only status and error): KILLED (`0c7d1dd`);
+//! - D19a, an issuer path over the app's own: `if url.origin() == issuer.origin() && reserves(path, url.path())` became `if false && url.origin() == …` in `src/lib.rs`: KILLED (`0c7d1dd`);
+//! - the key set on a failing store: in `jwks` in `src/token.rs`, `cors(StatusCode::INTERNAL_SERVER_ERROR.into_response())` became `cors(json(StatusCode::OK, &serde_json::json!({ "keys": [] })))`: KILLED (`0c7d1dd`);
+//! - `expires_in` from another lifetime: in `token` in `src/token.rs`, `e.server.config.access_token_ttl().as_secs()` became `MAX_ASSERTION_LIFETIME.as_secs()`: KILLED (`0c7d1dd`);
+//! - registration, a key with no `kid` beside another: in `parse_keys` in `src/clients.rs`, `if keys.len() > 1 && keys.iter().any(|k| k.kid.is_none()) {` became `if false {`: KILLED (new);
+//! - registration, a small-order key: in `parse_keys`, `.filter(|k| !k.is_weak())` became `.filter(|_| true)`: KILLED (new).
 
 mod common;
 
