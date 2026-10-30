@@ -69,8 +69,9 @@ release has to change.
   `with_key_rotation_period` (`DEFAULT_KEY_ROTATION_PERIOD`, 6 hours),
   `with_key_publish_lead` (`DEFAULT_KEY_PUBLISH_LEAD`, 1 hour, shorter
   than the period) and `with_key_ring_deadline`
-  (`DEFAULT_KEY_RING_DEADLINE`, 5 minutes). No endpoint issues tokens
-  yet, and no public function does (D26). See ADR-0012 to ADR-0017.
+  (`DEFAULT_KEY_RING_DEADLINE`, 5 minutes). No public function mints a
+  token (D26): only the token endpoint, `POST {issuer}/token` (increment
+  2, above), issues one. See ADR-0012 to ADR-0017.
 - `SigningKeyStore` (`load`, and `replace(expected_generation, ring)`,
   a compare-and-set answering `CompareAndSet::Replaced` or `Conflict`),
   `KeyStoreError` and `MemorySigningKeyStore`. `KeyRing`, `SigningKey` and

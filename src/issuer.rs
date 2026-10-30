@@ -178,10 +178,10 @@ impl AuthorizationServer {
     /// `issuer` verbatim, `scopes_supported` every declared name,
     /// `code_challenge_methods_supported` `["S256"]` (ADR-0002) and
     /// `authorization_response_iss_parameter_supported` `true` (RFC 9207).
-    /// No endpoint is listed before it exists: increment 2 adds the token
-    /// endpoint and the key set, with the grant, the client authentication
-    /// method and its algorithms; the authorization endpoint and the
-    /// others are added by the increments that build them.
+    /// It lists the endpoints that exist, the token endpoint and the key
+    /// set, with the grant, the client authentication method and its
+    /// algorithms; the authorization endpoint and the others are added by
+    /// the increments that build them.
     ///
     /// `response_types_supported` is omitted. Section 2 calls it required,
     /// but section 3.2 says claims with zero elements MUST be omitted, and

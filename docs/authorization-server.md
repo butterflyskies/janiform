@@ -1082,7 +1082,9 @@ login. Write order, so that `Reject` can always prevent what it rejects
   as `Pending` (the code is spent either way, as the callback's pending
   login is), validate, write, then activate the grant and answer. On
   `Reject`, the grant stays `Pending`, so no live grant and no token.
-- **Token, client credentials**: validate, write, then answer.
+- **Token, client credentials**: validate, write, then sign and answer.
+  If signing then fails, a second `Error` record follows, tagged by what
+  failed (`IssueError::reason`).
 - **Token, refresh**: validate, write, then rotate. If the rotation finds
   reuse, a second record follows.
 - **Revoke**: revoke, then write, as logout does: a failing sink cannot
