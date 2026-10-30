@@ -28,11 +28,16 @@
 //!
 //! Mutants this file is to fail under (ADR-0003), in brackets their names
 //! in `scripts/mutants-token.sh`, the one list:
-//! - D35, the charge removed (`d35-no-charge`): the `charge_issuance` call's `Exhausted` arm became `Ok(IssuanceCharge::Exhausted { .. }) => {}` in `src/token.rs`;
-//! - D35, the share ignored (`d35-no-share`): the client's bucket's `fit` became `Ok(now)` in `src/grants.rs` (with `tests/grant_store.rs`);
-//! - D35, a refusal takes from the deployment (`d35-refusal-takes`): the `Exhausted` arm in `src/grants.rs` also wrote `held.deployment` (with `tests/grant_store.rs`);
-//! - D35, `Retry-After` rounded down (`d35-retry-floor`): `+ u64::from(retry_after.subsec_nanos() > 0)` removed in `src/token.rs`;
-//! - D35, the charge after `use_assertion` is not this file's to kill alone: the order is pinned by `a_verified_request_is_charged_once_before_its_jti_is_used`.
+//! - D35, the limit ignored (`d35-no-limit`): `return Err(Failure::Limited(retry_after));` became `let _ = retry_after;` in `src/token.rs`, so an exhausted charge passes;
+//! - D35, the share ignored (`d35-no-share`): the client's bucket fitted against `&limit.deployment` instead of `&limit.client` in `src/grants.rs` (also in `tests/grant_store.rs`);
+//! - D35, a refusal takes from the deployment (`d35-refusal-takes`): the `Exhausted` arm in `src/grants.rs` writes the deployment's `full_at` when the deployment fit (also in `tests/grant_store.rs`);
+//! - D35, `Retry-After` rounded down (`d35-retry-floor`): `+ u64::from(retry_after.subsec_nanos() > 0)` removed in `src/token.rs` (also the unit test `a_retry_after_is_whole_seconds_rounded_up_and_at_least_1`).
+//!
+//! Where the charge sits is pinned by tests, not mutants: no one-line
+//! edit moves it. `a_forged_expired_or_premature_assertion_is_never_charged`
+//! fails if it moves before the signature and claim checks, and
+//! `a_verified_request_is_charged_once_before_its_jti_is_used` if it moves
+//! after `use_assertion` or out of `authenticate`.
 
 mod common;
 
@@ -248,8 +253,8 @@ async fn the_deployment_bucket_caps_all_clients_together() {
 
 /// The buckets refill on the host clock, never the system's: a client
 /// that spent its share at `T0` regains one 2 s later on the host clock,
-/// not one nanosecond earlier, when `Retry-After` still rounds the
-/// nanosecond left up to 1 s.
+/// not one nanosecond earlier; `Retry-After` rounds what is left up to
+/// whole seconds: 1.5 s is 2, and one nanosecond is 1.
 #[tokio::test]
 async fn the_buckets_refill_on_the_host_clock() {
     let k = known();
@@ -257,6 +262,8 @@ async fn the_buckets_refill_on_the_host_clock() {
     let (router, clock) = limited(&k, Arc::new(MemoryGrantStore::default())).await;
     assert_ok(&ask(&router, a, "a1").await, "a1");
     assert_ok(&ask(&router, a, "a2").await, "a2");
+    clock.set(t0() + Duration::from_millis(500));
+    assert_limited(&ask(&router, a, "a3").await, "2", "0.5 s on, 1.5 s left");
     clock.set(t0() + Duration::from_secs(1));
     assert_limited(&ask(&router, a, "a3").await, "1", "1 s on, 1 s left");
     clock.set(t0() + Duration::from_secs(2) - Duration::from_nanos(1));

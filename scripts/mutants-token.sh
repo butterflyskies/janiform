@@ -2,8 +2,9 @@
 # The recorded mutants of the authorization server's token endpoint
 # (ADR-0003): the tier-1 tables in the module docs of
 # tests/token_model.rs (invariants 23, 4, 6 and 26), tests/grant_store.rs
-# (23), tests/token_audit.rs (28) and tests/token_endpoint.rs (27), with
-# the other mutants those docs list.
+# (23 and the issuance limit, D35), tests/token_issuance.rs (D35),
+# tests/token_audit.rs (28) and tests/token_endpoint.rs (27), with the
+# other mutants those docs list.
 #
 # Run from the repository root, or the root of an extracted tree (no
 # network and no .git needed; the crates must be in cargo's cache):
@@ -80,9 +81,10 @@ baseline=pass
 if [ "$DRY" != 0 ]; then
     baseline="not run (DRY)"
 else
-    for t in token_model grant_store token_endpoint token_audit \
+    for t in token_model grant_store token_endpoint token_audit token_issuance \
         lib:each_issuance_failure_has_its_documented_tag \
-        lib:a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then; do
+        lib:a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then \
+        lib:a_retry_after_is_whole_seconds_rounded_up_and_at_least_1; do
         cargo_target baseline "$t"
         if [ "$rc" -ne 0 ]; then
             baseline="FAIL ($t, exit $rc, $log)"
@@ -239,6 +241,38 @@ mutant 6-exact-default token.rs \
 mutant 26-no-store token.rs \
     's#HeaderValue::from_static("no-store")#HeaderValue::from_static("private")#' \
     token_model
+
+# ----- tests/token_issuance.rs (and tests/grant_store.rs): D35 -----
+
+# D35, the limit ignored: an exhausted charge passes.
+mutant d35-no-limit token.rs \
+    's#return Err(Failure::Limited(retry_after));#let _ = retry_after;#' \
+    token_issuance
+
+# D35, the share ignored: a client's bucket is fitted as the deployment's.
+mutant d35-no-share grants.rs \
+    's#&limit\.client,#\&limit.deployment,#' \
+    grant_store token_issuance
+
+# D35, a refusal takes from the deployment when the deployment had room.
+mutant d35-refusal-takes grants.rs \
+    's#^                    retry_after: deployment$#                    retry_after: { held.deployment = deployment.ok().or(held.deployment); deployment }#' \
+    grant_store token_issuance
+
+# D35, the last charge a bucket holds is refused.
+mutant d35-fit-boundary grants.rs \
+    's#if ahead <= window {#if ahead < window {#' \
+    grant_store token_issuance
+
+# D35, Retry-After rounded down, so a client that waits it is refused again.
+mutant d35-retry-floor token.rs \
+    's#(retry_after\.as_secs() + u64::from(retry_after\.subsec_nanos() > 0))\.max(1)#retry_after.as_secs().max(1)#' \
+    lib:a_retry_after_is_whole_seconds_rounded_up_and_at_least_1 token_issuance
+
+# D35, Retry-After of 0 for a store that answers a zero wait.
+mutant d35-retry-zero token.rs \
+    's#u64::from(retry_after\.subsec_nanos() > 0))\.max(1)#u64::from(retry_after.subsec_nanos() > 0))#' \
+    lib:a_retry_after_is_whole_seconds_rounded_up_and_at_least_1
 
 # ----- tests/token_audit.rs -----
 

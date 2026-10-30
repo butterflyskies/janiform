@@ -804,3 +804,33 @@ fn overrule(decision: OnFail, resp: Response) -> Response {
         OnFail::Reject(status) => status.into_response(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::http::{header, StatusCode};
+
+    /// `Retry-After` is whole seconds, rounded up so a client that waits
+    /// it is not refused again, and at least 1, so a store that answers
+    /// a wait of zero does not invite an immediate retry.
+    #[test]
+    fn a_retry_after_is_whole_seconds_rounded_up_and_at_least_1() {
+        for (wait, want) in [
+            (Duration::ZERO, "1"),
+            (Duration::from_nanos(1), "1"),
+            (Duration::from_secs(1), "1"),
+            (Duration::from_millis(1500), "2"),
+            (Duration::from_secs(2), "2"),
+            (Duration::from_secs(2) + Duration::from_nanos(1), "3"),
+        ] {
+            let resp = super::limited(wait);
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                resp.headers().get(header::RETRY_AFTER).unwrap(),
+                want,
+                "{wait:?}"
+            );
+        }
+    }
+}

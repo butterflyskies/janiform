@@ -9,6 +9,15 @@
 //! `exp` plus 60 s never makes the store forget a use that a clock still
 //! before `exp` would find live.
 //!
+//! The issuance limit (D12a, D35): `GrantStore::charge_issuance` takes one
+//! charge from the deployment's bucket and the client's, both or neither,
+//! in one step. A bucket of capacity C and interval T holds at most C
+//! charges and regains one per T on the callers' clocks; a charge that
+//! either bucket cannot cover changes nothing and names the wait until
+//! both could. A clock behind refills nothing. Of concurrent charges, no
+//! more succeed than the buckets hold. A client's bucket outlives a clock
+//! ahead by less than 60 s.
+//!
 //! The contract runs against `MemoryGrantStore`, the one backend janiform
 //! ships (ADR-0003, "Storage contracts run against every backend"); a host
 //! runs `contract` against its own.
@@ -22,7 +31,10 @@
 //! - 23, store (`23-store`): `MemoryGrantStore` keyed by `(String::new(), jti)` in `src/grants.rs`, so one client's `jti` replays another's;
 //! - 23, replay at the endpoint (`23-replay`): `Ok(AssertionUse::Replayed) => Err(bad(..))` became `Ok((id, client))` in `src/token.rs` (with `tests/token_model.rs`);
 //! - 23, store expiry (`23-store-expiry`): the guard `Occupied(slot) if *slot.get() > now` became `Occupied(slot) if true` in `src/grants.rs`, so a use kept past its `exp` is still a replay;
-//! - 23, store skew (`23-store-skew`): `.checked_add(ASSERTION_KEPT_AFTER_EXP)` became `.checked_add(Duration::ZERO)` in `src/grants.rs`, so a use is forgotten at `exp` by the earliest clock to reach it.
+//! - 23, store skew (`23-store-skew`): `.checked_add(ASSERTION_KEPT_AFTER_EXP)` became `.checked_add(Duration::ZERO)` in `src/grants.rs`, so a use is forgotten at `exp` by the earliest clock to reach it;
+//! - D35, the share ignored (`d35-no-share`): the client's bucket fitted against `&limit.deployment` in `src/grants.rs` (with `tests/token_issuance.rs`);
+//! - D35, a refusal takes from the deployment (`d35-refusal-takes`): the `Exhausted` arm writes the deployment's `full_at` when the deployment fit (with `tests/token_issuance.rs`);
+//! - D35, the last charge refused (`d35-fit-boundary`): `ahead <= window` became `<` in `src/grants.rs`.
 //!
 //! The store's bound, that a use is forgotten once a call's clock reaches
 //! its `exp` plus 60 s, is not visible through `use_assertion`, which may
