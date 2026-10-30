@@ -28,6 +28,13 @@
 //!   empty body and carries `no-store`, `Pragma: no-cache` and CORS
 //!   (rows 13 and 26).
 //!
+//! Every test here installs a `tracing` subscriber, as
+//! `tests/audit_trace.rs` does, those that assert no event included. A
+//! test that ran without one could have `tracing` cache a callsite's
+//! interest, or the global maximum level, as "off" while another test's
+//! subscriber was live, and that test's audit event would then be dropped
+//! before it reached its subscriber.
+//!
 //! Mutants this test is to fail under (ADR-0003), with the invariant each
 //! breaks and, in brackets, its name in `scripts/mutants-token.sh`. That
 //! script is the one list: it applies each as a one-line edit, runs the
@@ -92,6 +99,8 @@ fn required(sink: Arc<Sink>, decide: Arc<Decide>) -> AuditMode {
 /// An issued token's record, and a refusal's at each stage.
 #[tokio::test]
 async fn each_token_request_writes_one_record_with_its_details() {
+    // A subscriber in every test here: see the module docs.
+    let _trace = install(&Collect::default());
     let k = known();
     let sink = Sink::acking();
     let h = host(&k, required(sink.clone(), Decide::new(OnFail::Proceed))).await;
@@ -199,6 +208,8 @@ async fn each_token_request_emits_one_audit_event() {
 /// the host rejects, the answer is the host's status with no token.
 #[tokio::test]
 async fn the_record_is_written_before_anything_is_signed() {
+    // A subscriber in every test here: see the module docs.
+    let _trace = install(&Collect::default());
     let k = known();
     let gate = Arc::new(Gate::default());
     let sink = Sink::gated_failing_at(AuditPoint::Token, gate.clone());
@@ -242,6 +253,8 @@ async fn the_record_is_written_before_anything_is_signed() {
 /// with no audit.
 #[test]
 fn a_rejected_token_request_never_returns_a_token() {
+    // A subscriber in every test here: see the module docs.
+    let _trace = install(&Collect::default());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -447,7 +460,8 @@ async fn a_failing_grant_store_is_a_500_with_an_error_record() {
     use common::trace::ev;
     assert_eq!(
         collect.summary(),
-        vec![ev("token", "error", Some("grant_store"))]
+        vec![ev("token", "error", Some("grant_store"))],
+        "the janiform::audit events; the sink's records were {records:?}"
     );
 
     let reject = router_on(
@@ -471,6 +485,8 @@ async fn a_failing_grant_store_is_a_500_with_an_error_record() {
 /// then rejects the second, the host's status replaces the 500.
 #[tokio::test]
 async fn a_key_store_failing_after_the_allow_writes_a_second_error_record() {
+    // A subscriber in every test here: see the module docs.
+    let _trace = install(&Collect::default());
     let k = known();
     let sink = Sink::acking();
     let keys = Arc::new(FailingKeyStore::default());
@@ -540,6 +556,8 @@ async fn a_key_store_failing_after_the_allow_writes_a_second_error_record() {
 /// The answer is the same bare 500.
 #[tokio::test]
 async fn a_host_clock_before_1970_tags_the_second_record_clock() {
+    // A subscriber in every test here: see the module docs.
+    let _trace = install(&Collect::default());
     let k = known();
     let sink = Sink::acking();
     let before = std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(1);
