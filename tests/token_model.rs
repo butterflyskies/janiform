@@ -763,8 +763,9 @@ fn token_requests_match_the_model() {
 
 /// The model's corners, each once, so a run of few cases cannot miss one:
 /// the boundaries of `exp`, a replayed `jti` before and at its `exp`, the
-/// same `jti` from two clients, and a `typ` with the `application/`
-/// prefix.
+/// same `jti` from two clients, a `typ` with the `application/` prefix,
+/// and a request with no `scope` from a client allowed less than the
+/// declared default.
 #[test]
 fn the_models_corners_are_each_visited() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -797,6 +798,9 @@ fn the_models_corners_are_each_visited() {
         plain(3, Jti::Borrow, 60),
         plain(3, Jti::New, 60),
         Op::Replay,
+        // No `scope` from `indexer`, which is not allowed the default's
+        // `calendar:read`: granted `notes:read` alone.
+        plain(0, Jti::New, 60),
         // A `typ` with the `application/` prefix, in mixed case, is accepted.
         Op::Request(Req {
             signer: 1,

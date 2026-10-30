@@ -127,6 +127,31 @@ async fn a_malformed_request_is_invalid_request() {
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
 }
 
+/// A request with no `scope` is granted the declared default's names that
+/// the client is allowed, directly or through an implication (D9), and no
+/// other: the default is `notes:read calendar:read`; `indexer`, allowed
+/// `notes:read` and `notes:write`, gets `notes:read`, and `reporter`,
+/// allowed `admin` (which implies `notes:read`) and `calendar:read`, gets
+/// both.
+#[tokio::test]
+async fn no_scope_grants_only_the_default_names_the_client_is_allowed() {
+    let k = known();
+    let h = host(&k, AuditMode::DiagnosticOnly).await;
+    for (client, jti, want) in [
+        (&k[0], "default-1", "notes:read"),
+        (&k[1], "default-2", "notes:read calendar:read"),
+    ] {
+        let got = post_token(
+            &h.router,
+            &form(&assertion(client, jti, T0), MCP, None),
+            &[],
+        )
+        .await;
+        assert_eq!(got.status, StatusCode::OK, "{}: {}", client.id, got.text());
+        assert_eq!(got.json()["scope"], json!(want), "{}", client.id);
+    }
+}
+
 /// A parameter sent with no value is treated as omitted (RFC 6749, section
 /// 3.2): an empty `scope` gets the default, and an empty `client_secret`
 /// is not a second method.

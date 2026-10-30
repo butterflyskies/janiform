@@ -66,7 +66,9 @@ pub fn t0() -> SystemTime {
 
 /// The declaration: `admin` implies `notes:write`, which implies
 /// `notes:read`; `calendar:read` implies nothing. The default for a request
-/// with no `scope` is `notes:read`.
+/// with no `scope` is `notes:read` and `calendar:read`: wider than what
+/// `indexer` and `keyless-id` are allowed, so a request of theirs with no
+/// `scope` is granted `notes:read` alone.
 pub fn scopes() -> Scopes {
     Scopes::new(
         [
@@ -75,14 +77,14 @@ pub fn scopes() -> Scopes {
             Scope::new("admin", "Everything").implies(["notes:write"]),
             Scope::new("calendar:read", "Read your calendar"),
         ],
-        DefaultScopes::Some(vec!["notes:read".into()]),
+        DefaultScopes::Some(vec!["notes:read".into(), "calendar:read".into()]),
     )
     .unwrap()
 }
 
 /// The declared names, and the default, as the tests know them.
 pub const DECLARED: [&str; 4] = ["notes:read", "notes:write", "admin", "calendar:read"];
-pub const DEFAULT: [&str; 1] = ["notes:read"];
+pub const DEFAULT: [&str; 2] = ["notes:read", "calendar:read"];
 
 /// An Ed25519 key pair of a client, from a fixed seed byte.
 pub struct ClientKey {
