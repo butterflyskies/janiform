@@ -162,12 +162,12 @@ enum Refused {
 }
 
 /// An `Authorization` scheme the client used, when it is one of these:
-/// only a known token is echoed in a header.
+/// only a known token is echoed in a header. Any other scheme is `None`
+/// in [`Refused::InvalidClient`], answered as no header at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scheme {
     Basic,
     Bearer,
-    Other,
 }
 
 impl Refused {
@@ -186,13 +186,23 @@ impl Refused {
         let status = match self {
             Refused::InvalidClient(_) => StatusCode::UNAUTHORIZED,
             Refused::Body(status) => status,
-            _ => StatusCode::BAD_REQUEST,
+            Refused::InvalidRequest
+            | Refused::UnsupportedGrantType
+            | Refused::UnauthorizedClient
+            | Refused::InvalidTarget
+            | Refused::InvalidScope => StatusCode::BAD_REQUEST,
         };
         let mut resp = json(status, &serde_json::json!({ "error": self.code() }));
         let scheme = match self {
             Refused::InvalidClient(Some(Scheme::Basic)) => Some("Basic"),
             Refused::InvalidClient(Some(Scheme::Bearer)) => Some("Bearer"),
-            _ => None,
+            Refused::InvalidClient(None)
+            | Refused::InvalidRequest
+            | Refused::Body(_)
+            | Refused::UnsupportedGrantType
+            | Refused::UnauthorizedClient
+            | Refused::InvalidTarget
+            | Refused::InvalidScope => None,
         };
         if let Some(s) = scheme {
             resp.headers_mut()
@@ -487,13 +497,13 @@ async fn authenticate<'e>(
             .to_str()
             .ok()
             .and_then(|v| v.split(' ').next())
-            .map(|s| {
+            .and_then(|s| {
                 if s.eq_ignore_ascii_case("basic") {
-                    Scheme::Basic
+                    Some(Scheme::Basic)
                 } else if s.eq_ignore_ascii_case("bearer") {
-                    Scheme::Bearer
+                    Some(Scheme::Bearer)
                 } else {
-                    Scheme::Other
+                    None
                 }
             });
         tracing::debug!(
