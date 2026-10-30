@@ -269,6 +269,12 @@ mutant d35-store-clock grants.rs \
     's#Some(clock) => clock\.max(now),#Some(_) => now,#' \
     grant_store
 
+# D35, the wait counted from the store's clock: a caller behind is told
+# to retry too soon.
+mutant d35-retry-store-clock grants.rs \
+    's#\.saturating_add(t\.duration_since(now)\.unwrap_or_default()),#,#' \
+    grant_store
+
 # D35, the store's clock uncapped: one charge from a clock far ahead holds
 # every instance's refill back until real time catches up.
 mutant d35-clock-uncapped grants.rs \
@@ -280,6 +286,12 @@ mutant d35-clock-uncapped grants.rs \
 mutant d35-full-at-kept grants.rs \
     's#Some(most) => full_at\.min(most),#Some(_) => full_at,#' \
     grant_store token_issuance
+
+# D35, a failed charge passes: a store whose buckets are down issues
+# tokens without limit.
+mutant d35-charge-error-open token.rs \
+    '/^async fn charge(/,/^}/s#^            Err(Failure::Store)$#            Ok(())#' \
+    token_issuance
 
 # D35, the charge before the jti checks: a request with no jti, or one
 # over the cap, is charged.

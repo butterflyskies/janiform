@@ -183,17 +183,21 @@ pub trait GrantStore: Send + Sync + 'static {
     ///      [`IssuanceCharge::Charged`];
     ///    - otherwise it changes nothing more, and answers
     ///      [`IssuanceCharge::Exhausted`] with `retry_after` the larger of
-    ///      the two `start + T − t − C × T`, a bucket that fits counting
-    ///      zero. A refusal takes no charge: step 2 lowers only a
-    ///      `full_at` no clock within 60 s could have written.
+    ///      the two `start + T − C × T − now`, a bucket that fits counting
+    ///      zero: the wait on the caller's own clock, which is `t − now`
+    ///      longer than at `t` when the caller's clock is behind. A
+    ///      refusal takes no charge: step 2 lowers only a `full_at` no
+    ///      clock within 60 s could have written.
     ///
     /// So a bucket refills continuously, one charge per `T`, up to `C`, on
     /// the latest of the callers' clocks within 60 s. Instances call with
     /// their own clocks, which may differ by up to 60 s: a call from a
     /// clock behind is taken at the store's clock, so it sees the buckets
-    /// as the clock ahead left them, neither emptier (it is not refused
-    /// for the skew) nor fuller (it refills nothing the clock ahead has
-    /// not). A charge from a clock further ahead empties at most the two
+    /// as the clock ahead left them, neither emptier nor fuller. A bucket
+    /// holding charges serves it (a charge is not refused only because
+    /// its clock is behind), but a bucket the clock ahead emptied refills
+    /// on the clock ahead's time, so the caller behind waits up to the
+    /// skew longer, and `retry_after` says so. A charge from a clock further ahead empties at most the two
     /// buckets it touched, which then refill on the other clocks at their
     /// rate; it never stops refill for the deployment, and the store needs
     /// no restart. Of any number of concurrent calls, from any instance
@@ -380,11 +384,14 @@ impl GrantStore for MemoryGrantStore {
                 }
                 // Neither bucket is charged: a refused charge takes
                 // nothing, from the deployment or the client.
+                // The wait is counted from `t`; the caller's clock is
+                // `t − now` behind it, and waits that much longer.
                 (deployment, own) => IssuanceCharge::Exhausted {
                     retry_after: deployment
                         .err()
                         .unwrap_or_default()
-                        .max(own.err().unwrap_or_default()),
+                        .max(own.err().unwrap_or_default())
+                        .saturating_add(t.duration_since(now).unwrap_or_default()),
                 },
             }
         };

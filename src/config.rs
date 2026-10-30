@@ -261,8 +261,8 @@ pub const DEFAULT_KEY_RING_DEADLINE: Duration = Duration::from_secs(5 * 60);
 /// minutes, so 100 a second keeps 30,000 clients or sessions refreshing
 /// once per lifetime, more than one host of an embedded library serves;
 /// and it holds D12a's bound on the revocation list at the defaults to 3
-/// × (100 × 360 + 1,000) = 111,000 entries (`docs/authorization-server.md`,
-/// D35).
+/// × (100 × (360 + 60) + 1,000) = 129,000 entries, counting 60 s of clock
+/// skew (`docs/authorization-server.md`, D35).
 pub const DEFAULT_ISSUANCE_RATE: u32 = 100;
 /// The default [`AuthorizationServerConfig::issuance_capacity`], `B`: 1,000
 /// token requests at once across the deployment, ten seconds of the

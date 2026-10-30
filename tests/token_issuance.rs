@@ -33,6 +33,7 @@
 //! - D35, the store's clock uncapped and a far-ahead `full_at` kept (`d35-clock-uncapped`, `d35-full-at-kept`, with `tests/grant_store.rs`): one instance with its clock an hour ahead freezes issuance for the others;
 //! - D35, the share ignored (`d35-no-share`): the client's bucket fitted against `&limit.deployment` instead of `&limit.client` in `src/grants.rs` (also in `tests/grant_store.rs`);
 //! - D35, a refusal takes from the deployment (`d35-refusal-takes`): the `Exhausted` arm in `src/grants.rs` writes the deployment's `full_at` when the deployment fit (also in `tests/grant_store.rs`);
+//! - D35, a failed charge passes (`d35-charge-error-open`): the grant store error arm of `charge` became `Ok(())` in `src/token.rs`, so a store whose buckets are down issues tokens without limit;
 //! - D35, `Retry-After` rounded down (`d35-retry-floor`): `+ u64::from(retry_after.subsec_nanos() > 0)` removed in `src/token.rs` (also the unit test `a_retry_after_is_whole_seconds_rounded_up_and_at_least_1`).
 //!
 //! Where the charge sits is pinned by tests:
@@ -381,17 +382,21 @@ async fn a_refusal_over_the_limit_is_audited_as_issuance_limit() {
     assert_eq!(got.header("retry-after"), None);
 }
 
-/// A grant store whose charge fails fails the request: 500 with no body,
-/// one `Error` record tagged `grant_store`, never a token and never a 503.
+/// A charge the grant store cannot make fails the request closed: 500
+/// with no body, one `Error` record tagged `grant_store`, never a token
+/// and never a 503. The store's `use_assertion` works here, so a request
+/// that went on past the failed charge would be issued a token: the
+/// assertion's `jti` is never asked about.
 #[tokio::test]
-async fn a_failing_charge_is_a_500_not_a_refusal() {
+async fn a_failing_charge_is_a_500_not_a_refusal_and_never_a_token() {
     let k = known();
     let sink = Sink::acking();
+    let store = Arc::new(FailingGrantStore::charge_fails());
     let router = router_with_limit(
         &k,
         required(&sink, &Decide::new(OnFail::Proceed)),
         Arc::new(ManualClock::new(t0())),
-        Arc::new(FailingGrantStore { charge_fails: true }),
+        store.clone(),
         LIMIT,
     )
     .await;
@@ -401,6 +406,11 @@ async fn a_failing_charge_is_a_500_not_a_refusal() {
     assert_eq!(
         sink.summary(),
         vec![(AuditPoint::Token, AuditOutcome::Error, Some("grant_store"))]
+    );
+    assert_eq!(
+        store.uses.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "use_assertion is never reached"
     );
 }
 

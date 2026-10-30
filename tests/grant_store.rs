@@ -14,9 +14,10 @@
 //! in one step. A bucket of capacity C and interval T holds at most C
 //! charges and regains one per T on the callers' clocks; a charge that
 //! either bucket cannot cover changes nothing and names the wait until
-//! both could. A call from a clock behind is taken at the store's clock,
-//! the latest charge's, so it is neither refused for the skew nor refills
-//! more; a store clock more than 60 s ahead of the caller is not trusted,
+//! both could, on the caller's own clock. A call from a clock behind is
+//! taken at the store's clock, the latest charge's: a bucket holding
+//! charges serves it, and one the clock ahead emptied makes it wait up to
+//! the skew longer, which the wait it is told includes; a store clock more than 60 s ahead of the caller is not trusted,
 //! and a far-ahead charge empties at most the buckets it touched, which
 //! refill on the correct clocks. Of concurrent charges, no more succeed than the buckets hold.
 //!
@@ -37,6 +38,7 @@
 //! - D35, the share ignored (`d35-no-share`): the client's bucket fitted against `&limit.deployment` in `src/grants.rs` (with `tests/token_issuance.rs`);
 //! - D35, a refusal takes from the deployment (`d35-refusal-takes`): the `Exhausted` arm writes the deployment's `full_at` when the deployment fit (with `tests/token_issuance.rs`);
 //! - D35, the last charge refused (`d35-fit-boundary`): `ahead <= window` became `<` in `src/grants.rs`;
+//! - D35, the wait counted from the store's clock (`d35-retry-store-clock`): `.saturating_add(t.duration_since(now).unwrap_or_default())` removed in `src/grants.rs`, so a caller behind is told to retry too soon;
 //! - D35, the store's clock ignored (`d35-store-clock`): `Some(clock) => clock.max(now)` became `Some(_) => now` in `src/grants.rs`, so a clock behind is refused for the skew (also `a_use_outlives_a_skewed_clock_so_a_replay_is_refused_on_every_instance`);
 //! - D35, the store's clock uncapped (`d35-clock-uncapped`): `.is_some_and(|most| clock > most)` became `.is_some_and(|_| false)` in `src/grants.rs`, so one charge from a clock far ahead holds every refill back (also `tests/token_issuance.rs`);
 //! - D35, a far-ahead `full_at` kept (`d35-full-at-kept`): `Some(most) => full_at.min(most)` became `Some(_) => full_at` in `src/grants.rs`, so a bucket a far-ahead charge touched stays empty until real time catches up.
@@ -464,14 +466,19 @@ async fn issuance_contract(store: &dyn GrantStore) {
         "the longer wait"
     );
     // A clock behind (another instance, up to 60 s back) is taken at the
-    // store's clock, the latest charge's, 60 s: it waits what a call at 60
-    // s would, 1 s, not the 31 s its own clock would say, and refills
-    // nothing more either.
-    assert_eq!(charge("f", 30_000).await, exhausted(1000), "a clock behind");
+    // store's clock, the latest charge's, 60 s, and refills nothing more:
+    // the deployment regains one at 61 s, which is 31 s on the caller's
+    // own clock, the wait it is told.
+    assert_eq!(
+        charge("f", 30_000).await,
+        exhausted(31_000),
+        "a clock behind waits on the clock ahead's time"
+    );
     // A clock ahead refills what its own clock says, and a clock behind it
-    // then sees the buckets as that charge left them, at 61 s.
+    // then sees the buckets as that charge left them, at 61 s: one more at
+    // 62 s, 1.5 s on its own clock.
     assert_eq!(charge("f", 61_000).await, charged(), "a clock ahead");
-    assert_eq!(charge("g", 60_500).await, exhausted(1000));
+    assert_eq!(charge("g", 60_500).await, exhausted(1500));
 
     // Client ids are distinct keys. The deployment here holds 100 s of
     // charges, so only the clients' shares refuse below.
@@ -516,14 +523,14 @@ async fn issuance_contract(store: &dyn GrantStore) {
         charged(),
         "a clock 40 s behind"
     );
-    // And it sees what it left, at 100 s: `q`'s share waits 10 s, the
-    // deployment 1 s.
+    // And it sees what it left, at 100 s: `q`'s share waits 10 s from
+    // there, the deployment 1 s; on `q`'s own clock, 40 s behind, 50 s.
     assert_eq!(
         store
             .charge_issuance(&id("q"), &tight, ms(u + 60_000))
             .await
             .unwrap(),
-        exhausted(10_000)
+        exhausted(50_000)
     );
 }
 

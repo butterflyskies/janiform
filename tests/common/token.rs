@@ -532,38 +532,61 @@ async fn compose_clients(
 #[error("the test store is down")]
 struct Down;
 
-/// A grant store whose every `use_assertion` fails, and whose every
-/// `charge_issuance` fails too when built with `charge_fails`.
+/// A grant store with one failing operation, the other answered by a
+/// working memory store, so a test sees which failure the endpoint
+/// answers: [`FailingGrantStore::use_assertion_fails`] or
+/// [`FailingGrantStore::charge_fails`].
 #[derive(Debug, Default)]
 pub struct FailingGrantStore {
-    pub charge_fails: bool,
+    inner: MemoryGrantStore,
+    charge_fails: bool,
+    /// How many `use_assertion` calls it has had.
+    pub uses: std::sync::atomic::AtomicUsize,
+}
+
+impl FailingGrantStore {
+    /// Every `use_assertion` fails; every charge succeeds.
+    pub fn use_assertion_fails() -> Self {
+        Self::default()
+    }
+
+    /// Every `charge_issuance` fails; `use_assertion` works, so a request
+    /// that went on past a failed charge would be issued a token.
+    pub fn charge_fails() -> Self {
+        Self {
+            charge_fails: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl GrantStore for FailingGrantStore {
     fn use_assertion<'a>(
         &'a self,
-        _client: &'a ClientId,
-        _jti: &'a str,
-        _exp: SystemTime,
-        _now: SystemTime,
+        client: &'a ClientId,
+        jti: &'a str,
+        exp: SystemTime,
+        now: SystemTime,
     ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>> {
-        Box::pin(async { Err(GrantStoreError::Backend(Box::new(Down))) })
+        self.uses.fetch_add(1, Ordering::SeqCst);
+        if self.charge_fails {
+            self.inner.use_assertion(client, jti, exp, now)
+        } else {
+            Box::pin(async { Err(GrantStoreError::Backend(Box::new(Down))) })
+        }
     }
 
     fn charge_issuance<'a>(
         &'a self,
-        _client: &'a ClientId,
-        _limit: &'a IssuanceLimit,
-        _now: SystemTime,
+        client: &'a ClientId,
+        limit: &'a IssuanceLimit,
+        now: SystemTime,
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
-        let fails = self.charge_fails;
-        Box::pin(async move {
-            if fails {
-                Err(GrantStoreError::Backend(Box::new(Down)))
-            } else {
-                Ok(IssuanceCharge::Charged)
-            }
-        })
+        if self.charge_fails {
+            Box::pin(async { Err(GrantStoreError::Backend(Box::new(Down))) })
+        } else {
+            self.inner.charge_issuance(client, limit, now)
+        }
     }
 }
 
