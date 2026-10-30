@@ -154,6 +154,12 @@ impl Host {
         self.server().issue(req, &self.clock).await.unwrap()
     }
 
+    /// The key set `/jwks` answers now, from its snapshot (#45).
+    pub(crate) async fn published_keys(&self) -> serde_json::Value {
+        let served = self.server().published.current(&self.clock).await.unwrap();
+        serde_json::from_slice(&served.body).unwrap()
+    }
+
     /// `GET /whoami` on resource server `i` with `token`: the subject and
     /// issuer the handler saw, or the status.
     pub(crate) async fn send(&self, i: usize, token: &str) -> Result<(String, String), StatusCode> {

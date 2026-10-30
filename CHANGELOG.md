@@ -26,7 +26,18 @@ release has to change.
   client id, `aud` the issuer alone, `exp` within 5 minutes ahead, a
   `jti` used once. Its answers to a `POST` are RFC 6749 JSON with
   `Cache-Control: no-store` and `Pragma: no-cache`, and errors carry the
-  error code only. These routes never read a cookie, and their handlers
+  error code only. `GET {issuer}/jwks` is served from a snapshot that
+  reads the key store at most once per refresh period per instance:
+  `ProviderConfig::jwks_refetch_interval`, lowered to half the key
+  publish lead and half `key_ring_deadline` if longer and raised to 1 s
+  if shorter, so a refresh is due well before the set can no longer be
+  served and a request during one is still answered. While a refresh fails it
+  serves the last good set until it is as old as `key_ring_deadline` or
+  the publish lead, whichever is shorter (then 500), so a key published
+  with its lead is in every instance's answers before it signs. It
+  publishes this handle's own key writes at once, and carries
+  `Cache-Control: public, max-age=N` with `N` below the refresh period
+  (janiform#45). These routes never read a cookie, and their handlers
   and preflights answer CORS for any origin without credentials; axum's
   405 for a wrong method carries no CORS or cache header. The metadata
   now lists `token_endpoint`, `jwks_uri`, `grant_types_supported`,

@@ -18,6 +18,7 @@ use crate::keys::{
     KeyStoreError, Rotation, SigningKeyStore,
 };
 use crate::own_keys::OwnKeys;
+use crate::published_keys::PublishedKeys;
 use crate::resource::check_resource;
 use crate::scopes::Scopes;
 
@@ -61,6 +62,9 @@ pub(crate) struct AuthorizationServer {
     pub(crate) upstream: String,
     /// This handle's validators' copy of the ring (D28).
     pub(crate) own_keys: Arc<OwnKeys>,
+    /// The key set `/jwks` serves (#45): a snapshot of the ring's public
+    /// keys, which the signer and the host's rotation keep current.
+    pub(crate) published: PublishedKeys,
     /// The most `exp − now` may be for its tokens at its validators: the
     /// access token lifetime plus 60 s (D28).
     pub(crate) max_remaining: Duration,
@@ -128,12 +132,19 @@ impl AuthorizationServer {
             provider.jwks_refetch_interval,
             config.key_ring_deadline(),
         ));
+        let published = PublishedKeys::new(
+            keys.clone(),
+            provider.jwks_refetch_interval,
+            config.key_ring_deadline(),
+            config.key_publish_lead(),
+        );
         Ok(Self {
             config,
             scopes,
             keys,
             upstream: provider.issuer_url.clone(),
             own_keys,
+            published,
             max_remaining,
             clients: Clients::default(),
             grants: Arc::new(MemoryGrantStore::default()),
@@ -204,13 +215,6 @@ impl AuthorizationServer {
         })
     }
 
-    /// The published key set (RFC 7517) as a value: the public half of
-    /// every Next, Current and Retired key in the stored ring, never a
-    /// private member (ADR-0014). Empty until the first key is made.
-    pub(crate) async fn published_keys(&self) -> Result<serde_json::Value, KeyStoreError> {
-        Ok(self.keys.load().await?.published())
-    }
-
     pub(crate) fn rotation(&self) -> Rotation {
         Rotation {
             period: self.config.key_rotation_period(),
@@ -233,6 +237,11 @@ impl AuthorizationServer {
             let started = clock.monotonic();
             let now = clock.now();
             let ring = self.keys.load().await?;
+            // The published key set takes every ring the signer reads or
+            // writes, so this instance's first key and lazy rotations are
+            // published by `/jwks`'s next answer (#45). Its age counts from
+            // before the read.
+            self.published.take(&ring, started);
             let ring = match plan(&ring, now, &self.rotation(), seed)? {
                 None => ring,
                 Some(next) => match self.keys.replace(ring.generation(), next.clone()).await? {
@@ -242,6 +251,9 @@ impl AuthorizationServer {
                             keys = next.keys().len(),
                             "signing key ring rotated"
                         );
+                        // Planned from the read at `started`; the
+                        // compare-and-set shows nothing was written since.
+                        self.published.take(&next, started);
                         next
                     }
                     CompareAndSet::Conflict => continue,
@@ -266,6 +278,9 @@ impl AuthorizationServer {
         compromised: bool,
         clock: &Arc<dyn Clock>,
     ) -> Result<Option<KeyRing>, SigningKeyError> {
+        // The monotonic reading before each read, for the published key
+        // set's age (#45).
+        let mut read_at = clock.monotonic();
         let first = self.keys.load().await?;
         let Some(from) = first.current().map(|k| k.kid().to_string()) else {
             return Ok(None);
@@ -286,6 +301,7 @@ impl AuthorizationServer {
             };
             let Some(next) = planned else {
                 // Another rotation already moved off the key.
+                self.published.take(&ring, read_at);
                 return Ok(Some(ring));
             };
             match self.keys.replace(ring.generation(), next.clone()).await? {
@@ -296,9 +312,15 @@ impl AuthorizationServer {
                         compromised,
                         "signing key ring rotated by the host"
                     );
+                    // Published at once, as the caller's validator takes it
+                    // at once (`Janiform::rotate_signing_key`).
+                    self.published.take(&next, read_at);
                     return Ok(Some(next));
                 }
-                CompareAndSet::Conflict => ring = self.keys.load().await?,
+                CompareAndSet::Conflict => {
+                    read_at = clock.monotonic();
+                    ring = self.keys.load().await?;
+                }
             }
         }
         Err(SigningKeyError::Contended)

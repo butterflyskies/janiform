@@ -827,6 +827,41 @@ ADR-0014 records this.
   A manual rotation inside the Retired window of an earlier one keeps
   each Retired key published until its own window ends, so the set may
   then hold several Retired keys.
+- **`/jwks` serves a snapshot** (janiform#45). Anyone may call it, so it
+  does not read the key store per request. Its refresh period is
+  `jwks_refetch_interval` (60 s by default), lowered to half the publish
+  lead and half `key_ring_deadline` if longer and raised to 1 s if
+  shorter: half, as the own validator reloads from half its deadline, so
+  a refresh is due well before the snapshot can no longer be served, and
+  a request that arrives while one loads, or after one failed refresh,
+  is still answered with the set. The 1 s floor is applied last, so a
+  lead or deadline of 2 s or less leaves no such margin, and one under
+  1 s makes the period longer than the serve limit: on a healthy store,
+  every request from the age of the lead until the snapshot is 1 s old
+  gets a 500. Config accepts any lead and deadline above zero; refusing
+  such values would be a new `ConfigError`, a decision for the
+  maintainer. A request that finds the
+  snapshot a period old refreshes it, if a period has passed since the
+  last attempt, failed or not, both on the monotonic reading, and the
+  snapshot's age counts from before its load. One refresh runs at a
+  time, and a request that finds one running serves the snapshot as it
+  is, without waiting; so a hung load wedges refreshes on that instance
+  until the route answers 500 below, and a cold instance answers 500 to
+  requests that arrive during its first load. A failed refresh leaves
+  the snapshot and its age; the last good set is served while younger
+  than both `key_ring_deadline` (D28) and the publish lead, then the
+  route answers 500 until a refresh succeeds. The instance's own writes
+  (the first key, a lazy rotation, a host rotation) reach the snapshot at
+  once, since the signer and the rotation hand it the rings they read and
+  write; another instance's reach it at the next refresh. So a key
+  published with its lead is in every instance's answers before it
+  signs, whatever the settings; a key that signs with no lead may be
+  missing from another instance's answers for up to a refresh period
+  (ADR-0014, Consequences). The answer carries `Cache-Control: public,
+  max-age=N`, with `N` the largest whole number of seconds for which the
+  snapshot's age plus `N` stays below the refresh period, so a client
+  that honours it holds no older set than the instance serves. The 500
+  carries `no-store`.
 - **Key material**: the ring stores each private key as its 32-byte
   Ed25519 seed. Generating one moves the PKCS#8 wrapper `ed25519_pem` from
   `tests/common/fake_idp.rs` into `src`: a seed from the OS random number
@@ -837,7 +872,8 @@ ADR-0014 records this.
 - **The signer holds no ring.** Before each signing it reads the ring
   from the store (`load()`): one key store read per issuance, that is per
   `/token` request that issues a token, and none per bearer validation
-  (D24). A failed read fails the request (ADR-0012); there is no cached
+  (D24). `GET {issuer}/jwks` reads it at most once per refresh period
+  per instance (`jwks_refetch_interval`, at most half the publish lead and half the key ring deadline, at least 1 s), whatever its request rate (janiform#45, above). A failed read fails the request (ADR-0012); there is no cached
   ring to fall back to. So a rotation by any instance, by the clock or by
   the host, reaches every instance's next issuance.
 - **The first key.** When `load()` finds no key (a store never written,
@@ -1434,7 +1470,10 @@ the validator half extends it. Tests prove:
   verifies through its `exp`, past it the signer retries on the new ring
   and never signs with the stale key; an idle validator's
   first new-key token triggers the unknown-`kid` reload and is accepted,
-  and a failed reload refuses;
+  and a failed reload refuses (janiform's own validator, which reads the
+  store; a remote validator refetching `/jwks` from another instance may
+  not yet find a key that signs with no publish lead, ADR-0014,
+  Consequences);
 - `DefaultScopes::None` gives a scope-less token that passes only routes
   requiring no scope, and `DefaultScopes::Some(vec![])` is refused at
   construction (D9);

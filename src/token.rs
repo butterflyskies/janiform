@@ -23,7 +23,13 @@
 //! of the metadata, key set and token handlers, and of the preflights,
 //! carries `Access-Control-Allow-Origin: *` and no credentials (D20), and
 //! every answer of the token handler, to a `POST`, carries `Cache-Control:
-//! no-store` and `Pragma: no-cache` (RFC 6749, section 5.1). Two answers
+//! no-store` and `Pragma: no-cache` (RFC 6749, section 5.1). The key set
+//! is served from a snapshot that reads the key store at most once per
+//! refresh period: the refresh interval, at most half the publish lead and
+//! half the key ring deadline, at least 1 s (#45,
+//! `src/published_keys.rs`); its answer carries
+//! `Cache-Control: public, max-age=N`, with `N` below that period, and its
+//! 500 carries `Cache-Control: no-store`. Two answers
 //! carry none of these headers: axum's 405 for another method on a route,
 //! and the fallback's 404 for another path under the issuer. A preflight
 //! of the token endpoint, which holds no token, carries no cache header.
@@ -135,12 +141,34 @@ async fn metadata(State(e): State<Arc<Endpoint>>) -> Response {
     cors(json(StatusCode::OK, &e.server.metadata()))
 }
 
+/// The key set from the snapshot (`src/published_keys.rs`), never a key
+/// store read per request (#45). It is cached by any client for less than
+/// the refresh period; a 500, when no snapshot is younger than both the
+/// own key ring's deadline and the publish lead, is not cached.
 async fn jwks(State(e): State<Arc<Endpoint>>) -> Response {
-    match e.server.published_keys().await {
-        Ok(set) => cors(json(StatusCode::OK, &set)),
-        Err(err) => {
-            tracing::warn!(error = %crate::oidc::error_chain(&err), "key set could not be read");
-            cors(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    match e.server.published.current(&e.clock).await {
+        Some(served) => {
+            let mut resp = cors((StatusCode::OK, served.body).into_response());
+            let h = resp.headers_mut();
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            h.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_str(&format!("public, max-age={}", served.max_age))
+                    .expect("a decimal number is a valid header value"),
+            );
+            resp
+        }
+        None => {
+            // A failed refresh is logged at `warn` where it happens, at most
+            // once per interval; each request answered from it only here.
+            tracing::debug!("key set has no snapshot within the key ring deadline");
+            let mut resp = cors(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
         }
     }
 }

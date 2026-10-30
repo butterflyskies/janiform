@@ -39,8 +39,9 @@ use axum::Router;
 use http::{header, Request, StatusCode};
 use janiform::{
     AuditMode, AuditOutcome, AuditPoint, AuthorizationServerConfig, Client, ClientError, Clients,
-    Config, ConfigError, Janiform, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore,
-    OnFail, ProviderConfig, DEFAULT_ACCESS_TOKEN_TTL, MAX_JTI_BYTES,
+    Config, ConfigError, Janiform, ManualClock, MemoryGrantStore, MemorySessionStore,
+    MemorySigningKeyStore, OnFail, ProviderConfig, DEFAULT_ACCESS_TOKEN_TTL,
+    DEFAULT_JWKS_REFETCH_INTERVAL, DEFAULT_KEY_PUBLISH_LEAD, MAX_JTI_BYTES,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
@@ -49,9 +50,10 @@ use serde_json::json;
 use common::audit::{Decide, Sink};
 use common::token::{
     assertion, call, claims, encode, form, header, host, jwks, known, parts, post_token, router_on,
-    router_with_clients, router_with_ttl, scopes, send, session_cookie, sign, ClientKey,
-    CountingGrantStore, FailingKeyStore, ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH,
-    MAX_ASSERTION_LIFETIME, MCP, METADATA_PATH, REDIRECT, T0, TOKEN_PATH, TTL, UPSTREAM,
+    router_on_clock, router_with_clients, router_with_lead, router_with_ttl, scopes, send,
+    session_cookie, sign, ClientKey, CountingGrantStore, CountingKeyStore, FailingKeyStore,
+    ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH, MAX_ASSERTION_LIFETIME, MCP, METADATA_PATH, REDIRECT,
+    T0, TOKEN_PATH, TTL, UPSTREAM,
 };
 
 // ----- End to end -----
@@ -645,31 +647,176 @@ async fn the_key_set_is_served_public_only() {
     }
 }
 
-/// A key store error is an error, not an answer (ADR-0012): with the store
-/// failing, the key set is a 500 with an empty body, not an empty key set,
-/// and carries CORS for any origin without credentials, as the handler's
-/// other answers do. Control: the same router served the key set while
-/// the store worked.
+/// A key store error is an error, not an answer (ADR-0012), but the key set
+/// does not read the store per request (#45): a refresh that fails leaves
+/// the last set served, until it is as old as the own key ring's hard
+/// deadline (D28, 300 s by default). From then on the key set is a 500
+/// with an empty body, not an empty key set, that no cache may keep, with
+/// CORS for any origin without credentials, as the handler's other
+/// answers have. Failed refreshes are spaced by the interval too, so a
+/// store that comes back is read again only once the interval since the
+/// last attempt has passed. Control: the same router served the key set
+/// while the store worked.
 #[tokio::test]
-async fn a_failing_key_store_is_a_500_at_the_key_set() {
+async fn a_failing_key_store_serves_the_last_key_set_until_the_deadline_then_a_500() {
     let k = known();
     let keys = Arc::new(FailingKeyStore::default());
-    let router = router_on(
-        &k,
-        AuditMode::DiagnosticOnly,
-        keys.clone(),
-        Arc::new(MemoryGrantStore::default()),
-    )
-    .await;
+    let clock = Arc::new(ManualClock::new(common::token::t0()));
+    let router = router_on_clock(&k, keys.clone(), clock.clone()).await;
     let before = call(&router, "GET", JWKS_PATH).await;
     assert_eq!(before.status, StatusCode::OK);
     assert_eq!(before.json(), json!({ "keys": [] }));
     keys.fail_from_now();
+    // Refreshes are attempted at 60 s and 299 s, and fail; the set loaded
+    // at 0 s is served, and, an interval old, is not to be cached.
+    for at in [60, 299] {
+        clock.advance(Duration::from_secs(at) - since(&clock));
+        let stale = call(&router, "GET", JWKS_PATH).await;
+        assert_eq!(stale.status, StatusCode::OK, "at {at} s");
+        assert_eq!(stale.json(), json!({ "keys": [] }), "at {at} s");
+        assert_eq!(
+            stale.header("cache-control"),
+            Some("public, max-age=0"),
+            "at {at} s"
+        );
+    }
+    // At the deadline, no set is served.
+    clock.advance(Duration::from_secs(1));
     let got = call(&router, "GET", JWKS_PATH).await;
     assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(got.body.is_empty(), "{}", got.text());
+    assert_eq!(got.header("cache-control"), Some("no-store"));
     assert_eq!(got.header("access-control-allow-origin"), Some("*"));
     assert_eq!(got.header("access-control-allow-credentials"), None);
+    // The store comes back at 300 s; the last attempt was at 299 s, so the
+    // next is at 359 s.
+    keys.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    clock.advance(Duration::from_secs(58));
+    let held = call(&router, "GET", JWKS_PATH).await;
+    assert_eq!(held.status, StatusCode::INTERNAL_SERVER_ERROR, "at 358 s");
+    clock.advance(Duration::from_secs(1));
+    let back = call(&router, "GET", JWKS_PATH).await;
+    assert_eq!(back.status, StatusCode::OK, "at 359 s");
+    assert_eq!(back.json(), json!({ "keys": [] }));
+}
+
+/// The time `clock` has moved since [`common::token::t0`].
+fn since(clock: &ManualClock) -> Duration {
+    use janiform::Clock as _;
+    clock.now().duration_since(common::token::t0()).unwrap()
+}
+
+/// A key store that fails before the key set was ever loaded gives a 500
+/// at once, never an empty key set (ADR-0012).
+#[tokio::test]
+async fn a_key_store_failing_before_the_first_load_is_a_500_at_the_key_set() {
+    let k = known();
+    let keys = Arc::new(FailingKeyStore::default());
+    keys.fail_from_now();
+    let clock = Arc::new(ManualClock::new(common::token::t0()));
+    let router = router_on_clock(&k, keys, clock).await;
+    let got = call(&router, "GET", JWKS_PATH).await;
+    assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(got.body.is_empty(), "{}", got.text());
+    assert_eq!(got.header("cache-control"), Some("no-store"));
+}
+
+/// The key set reads the key store at most once per refresh interval
+/// (`jwks_refetch_interval`, 60 s by default) per instance, however many
+/// requests it answers (#45): an anonymous flood of `GET /jwks` cannot
+/// spend a metered store's reads. Every request in this test is answered
+/// with the set.
+#[tokio::test]
+async fn the_key_set_reads_the_key_store_at_most_once_per_interval() {
+    let k = known();
+    let keys = Arc::new(CountingKeyStore::default());
+    let clock = Arc::new(ManualClock::new(common::token::t0()));
+    let router = router_on_clock(&k, keys.clone(), clock.clone()).await;
+    // The resource server loads its own copy when it is made.
+    let base = keys.loads();
+    let burst = |n: usize| {
+        let router = router.clone();
+        async move {
+            for _ in 0..n {
+                let a = call(&router, "GET", JWKS_PATH).await;
+                assert_eq!(a.status, StatusCode::OK);
+                assert_eq!(a.json(), json!({ "keys": [] }));
+            }
+        }
+    };
+    burst(50).await;
+    assert_eq!(
+        keys.loads() - base,
+        1,
+        "the first request loads, the rest are served"
+    );
+    clock.advance(DEFAULT_JWKS_REFETCH_INTERVAL - Duration::from_secs(1));
+    burst(50).await;
+    assert_eq!(keys.loads() - base, 1, "within the interval");
+    clock.advance(Duration::from_secs(1));
+    burst(50).await;
+    assert_eq!(keys.loads() - base, 2, "one refresh an interval later");
+}
+
+/// The key set is cached by a client for less than the refresh period,
+/// counted from before this instance's load (#45): `age + max-age` stays
+/// below the lesser of the refresh interval and the publish lead, so a
+/// client that honours it holds no set older than the instance would
+/// serve. At the defaults (60 s and 1 hour) the interval is the bound;
+/// `a_publish_lead_shorter_than_the_interval_bounds_the_key_set` covers
+/// the lead.
+#[tokio::test]
+async fn the_key_set_is_cached_for_less_than_the_interval_and_the_publish_lead() {
+    assert!(DEFAULT_JWKS_REFETCH_INTERVAL < DEFAULT_KEY_PUBLISH_LEAD);
+    let k = known();
+    let clock = Arc::new(ManualClock::new(common::token::t0()));
+    let router = router_on_clock(
+        &k,
+        Arc::new(MemorySigningKeyStore::default()),
+        clock.clone(),
+    )
+    .await;
+    let fresh = call(&router, "GET", JWKS_PATH).await;
+    assert_eq!(fresh.header("cache-control"), Some("public, max-age=59"));
+    assert_eq!(fresh.header("content-type"), Some("application/json"));
+    clock.advance(Duration::from_millis(10_500));
+    let older = call(&router, "GET", JWKS_PATH).await;
+    assert_eq!(older.header("cache-control"), Some("public, max-age=49"));
+}
+
+/// With a publish lead (30 s) shorter than the refresh interval (60 s),
+/// the lead reaches the route (#45): the answer's `max-age` is 14, the
+/// largest whole number of seconds below the refresh period, half the
+/// lead, and the store is read again at 15 s, not 60 s. What the clamp
+/// guarantees about the set itself (none served as old as the lead, a key
+/// published a lead ahead served before it signs) is checked in
+/// `src/published_keys.rs`'s tests, not here, where the store stays empty.
+#[tokio::test]
+async fn a_publish_lead_shorter_than_the_interval_bounds_the_key_set() {
+    let k = known();
+    let keys = Arc::new(CountingKeyStore::default());
+    let clock = Arc::new(ManualClock::new(common::token::t0()));
+    let router = router_with_lead(&k, keys.clone(), clock.clone(), Duration::from_secs(30)).await;
+    let base = keys.loads();
+    let fresh = call(&router, "GET", JWKS_PATH).await;
+    assert_eq!(fresh.status, StatusCode::OK);
+    assert_eq!(fresh.header("cache-control"), Some("public, max-age=14"));
+    assert_eq!(keys.loads() - base, 1);
+    clock.advance(Duration::from_secs(14));
+    let within = call(&router, "GET", JWKS_PATH).await;
+    assert_eq!(within.header("cache-control"), Some("public, max-age=0"));
+    assert_eq!(keys.loads() - base, 1, "at 14 s");
+    clock.advance(Duration::from_secs(1));
+    let refreshed = call(&router, "GET", JWKS_PATH).await;
+    assert_eq!(
+        refreshed.header("cache-control"),
+        Some("public, max-age=14")
+    );
+    assert_eq!(
+        keys.loads() - base,
+        2,
+        "refreshed at half the lead, not the interval"
+    );
 }
 
 // ----- Client registration (ADR-0016) -----

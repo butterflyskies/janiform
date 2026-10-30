@@ -31,6 +31,7 @@ mod oidc;
 mod own_keys;
 mod policy;
 mod principal;
+mod published_keys;
 mod resource;
 mod scopes;
 mod session;
@@ -257,8 +258,9 @@ impl Janiform {
     /// access token lifetime, or with `compromised` dropped, so tokens it
     /// signed stop verifying (ADR-0014). Every handle sharing the store
     /// signs with the new key from its next issuance. This handle's own
-    /// validators take the new ring at once; other instances' take it at
-    /// their next reload. A store with no key yet is left as it is.
+    /// validators, and the key set its `GET {issuer}/jwks` serves, take the
+    /// new ring at once; other instances' take it at their next reload or
+    /// refresh. A store with no key yet is left as it is.
     ///
     /// # Errors
     ///

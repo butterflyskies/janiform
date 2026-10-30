@@ -405,7 +405,7 @@ src/keys.rs       KeyRing, SigningKey, KeyState, SigningKeyStore, MemorySigningK
                   (ADR-0012, ADR-0014)
 src/issuer.rs     AuthorizationServer: config checks, the signer's ring read with the
                   30 s budget, rotate, crate-internal issue (D26), the RFC 8414
-                  metadata and published key set as values, SigningKeyError;
+                  metadata as a value, SigningKeyError;
                   src/issuer/ holds its in-crate tests (models, oracle, round trip)
 src/clients.rs    Client (private_key_jwt; scopes, resources, client_credentials),
                   Clients, ClientError: pre-registered clients (ADR-0016)
@@ -416,6 +416,11 @@ src/token.rs      the authorization server's routes for compose(): /token
                   metadata route, the Token audit point (#25 increment 2)
 src/own_keys.rs   OwnKeys: the validator's copy of the key ring, its monotonic
                   deadline and reloads (D28)
+src/published_keys.rs  PublishedKeys: the snapshot /jwks serves, refreshed at most
+                  once per refresh period (interval, at most half the lead and
+                  half the deadline, at least 1 s), served while younger than the
+                  key ring deadline and the lead, and its Cache-Control max-age
+                  (#45)
 src/config.rs     Config, ProviderConfig (with_secret, with_timeouts,
                   with_jwks_refetch_interval; secret redacted in Debug), ConfigError,
                   default timeouts and refetch interval; AuthorizationServerConfig

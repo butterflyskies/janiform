@@ -24,7 +24,7 @@ use janiform::{
     ClientId, Clients, CompareAndSet, Config, DefaultScopes, GrantStore, GrantStoreError, Janiform,
     KeyRing, KeyStoreError, ManualClock, MemoryGrantStore, MemorySessionStore,
     MemorySigningKeyStore, Principal, ProtectedResource, ProviderConfig, Scope, Scopes,
-    SessionStore, SigningKeyStore,
+    SessionStore, SigningKeyStore, DEFAULT_KEY_PUBLISH_LEAD,
 };
 use openidconnect::url::form_urlencoded;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -315,7 +315,7 @@ pub async fn host_on(
         keys.clone() as Arc<dyn SigningKeyStore>,
         grants.clone(),
         sessions.clone(),
-        TTL,
+        Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD),
     )
     .await;
     Host {
@@ -343,7 +343,38 @@ pub async fn router_on(
         keys,
         grants,
         Arc::new(MemorySessionStore::default()),
-        TTL,
+        Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD),
+    )
+    .await
+    .1
+}
+
+/// The router of a host on `clock` and any key store, such as the failing
+/// and counting ones below, for a test that moves time under it.
+pub async fn router_on_clock(
+    known: &[Known],
+    keys: Arc<dyn SigningKeyStore>,
+    clock: Arc<ManualClock>,
+) -> Router {
+    router_with_lead(known, keys, clock, DEFAULT_KEY_PUBLISH_LEAD).await
+}
+
+/// [`router_on_clock`], with a key publish lead of `lead` instead of the
+/// default hour.
+pub async fn router_with_lead(
+    known: &[Known],
+    keys: Arc<dyn SigningKeyStore>,
+    clock: Arc<ManualClock>,
+    lead: Duration,
+) -> Router {
+    compose_on(
+        known,
+        AuditMode::DiagnosticOnly,
+        clock,
+        keys,
+        Arc::new(MemoryGrantStore::default()),
+        Arc::new(MemorySessionStore::default()),
+        Lifetimes::new(TTL, lead),
     )
     .await
     .1
@@ -359,10 +390,23 @@ pub async fn router_with_ttl(known: &[Known], ttl: u64) -> Router {
         Arc::new(MemorySigningKeyStore::default()),
         Arc::new(MemoryGrantStore::default()),
         Arc::new(MemorySessionStore::default()),
-        ttl,
+        Lifetimes::new(ttl, DEFAULT_KEY_PUBLISH_LEAD),
     )
     .await
     .1
+}
+
+/// The access token lifetime, in seconds, and the key publish lead a
+/// host is built with.
+struct Lifetimes {
+    ttl: u64,
+    lead: Duration,
+}
+
+impl Lifetimes {
+    fn new(ttl: u64, lead: Duration) -> Self {
+        Self { ttl, lead }
+    }
 }
 
 async fn compose_on(
@@ -372,9 +416,18 @@ async fn compose_on(
     keys: Arc<dyn SigningKeyStore>,
     grants: Arc<dyn GrantStore>,
     sessions: Arc<MemorySessionStore>,
-    ttl: u64,
+    lifetimes: Lifetimes,
 ) -> (Janiform, Router) {
-    compose_clients(clients(known), audit, clock, keys, grants, sessions, ttl).await
+    compose_clients(
+        clients(known),
+        audit,
+        clock,
+        keys,
+        grants,
+        sessions,
+        lifetimes,
+    )
+    .await
 }
 
 /// The router of a host at [`t0`] whose only clients are `clients`, for a
@@ -387,7 +440,7 @@ pub async fn router_with_clients(clients: Clients) -> Router {
         Arc::new(MemorySigningKeyStore::default()),
         Arc::new(MemoryGrantStore::default()),
         Arc::new(MemorySessionStore::default()),
-        TTL,
+        Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD),
     )
     .await
     .1
@@ -400,7 +453,7 @@ async fn compose_clients(
     keys: Arc<dyn SigningKeyStore>,
     grants: Arc<dyn GrantStore>,
     sessions: Arc<MemorySessionStore>,
-    ttl: u64,
+    lifetimes: Lifetimes,
 ) -> (Janiform, Router) {
     let jf = Janiform::new(
         Config {
@@ -414,7 +467,8 @@ async fn compose_clients(
     .with_clock(clock.clone())
     .with_authorization_server(
         AuthorizationServerConfig::new(ISSUER, RESOURCES)
-            .with_access_token_ttl(Duration::from_secs(ttl)),
+            .with_access_token_ttl(Duration::from_secs(lifetimes.ttl))
+            .with_key_publish_lead(lifetimes.lead),
         scopes(),
         clients,
         grants,
@@ -513,6 +567,36 @@ impl SigningKeyStore for FailingKeyStore {
         } else {
             self.inner.replace(expected_generation, ring)
         }
+    }
+}
+
+/// A memory key store that counts the `load` calls it gets, so a test can
+/// tell how often the key set read it.
+#[derive(Debug, Default)]
+pub struct CountingKeyStore {
+    inner: MemorySigningKeyStore,
+    loads: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingKeyStore {
+    /// How many times `load` has been called so far.
+    pub fn loads(&self) -> usize {
+        self.loads.load(Ordering::SeqCst)
+    }
+}
+
+impl SigningKeyStore for CountingKeyStore {
+    fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        self.inner.load()
+    }
+
+    fn replace(
+        &self,
+        expected_generation: u64,
+        ring: KeyRing,
+    ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
+        self.inner.replace(expected_generation, ring)
     }
 }
 

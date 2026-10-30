@@ -90,10 +90,10 @@ exposing.
 | Refresh token | 7 days | operator | longer: idle sessions survive; shorter: idle people sign in again sooner |
 | Grant, absolute | 30 days | operator | longer: a leaked refresh token is useful for longer; shorter: everyone signs in again more often |
 | Key rotation period | 6 hours | operator | longer: a key is exposed for longer; shorter: more key store writes, one per rotation |
-| Key publish lead | 1 hour | code | shorter: an idle remote validator may meet a new key cold, though the unknown-`kid` reload still succeeds (ADR-0014) |
+| Key publish lead | 1 hour | code | shorter: an idle remote validator may meet a new key cold, though its unknown-`kid` refetch still finds a key published with its lead; below twice the refetch interval, it also shortens `/jwks`'s refresh period (to half the lead) and so adds key store reads (janiform#45). A key that signs with no lead (the first key, a host rotation with no Next key, a compromise rotation) may be missing from another instance's `/jwks` for up to that period (ADR-0014, Consequences) |
 | Own key ring hard deadline | 5 min (D28), reloaded before it; host-configurable like the external set's | operator | longer: another instance accepts a compromised key for longer; shorter: more key store reads, and a store outage refuses bearer requests sooner (below) |
 | External key set refresh / hard deadline | 5 min / 15 min (D28) | operator | the same, for an external issuer |
-| Unknown-`kid` refetch interval | 60 s (ADR-0008) | code | longer: a new key is picked up later |
+| Unknown-`kid` refetch interval | 60 s (ADR-0008) | code | longer: a new key is picked up later, and `/jwks`, which refreshes its snapshot once per interval (at most half the publish lead and half the key ring deadline, at least 1 s) and is cached for less than that, publishes another instance's new key later; shorter: more key store reads from `/jwks` (janiform#45) |
 | Issuance limit on `/token`, `I` and `B`, with a per-client share | none given (D12a) | operator | higher: more tokens a second, and a larger revocation list bound (below); lower: `/token` and `/revoke` answer 503 sooner |
 | Revocation-list trusted age | 30 s (D12) | code | longer: an instance runs on a stale list for longer before it counts as stale; shorter: store hiccups make it stale more often |
 | Stale revocation list | fall back to `exp` (D12) | operator | fail-closed instead: every bearer request is refused with 503 while the list is stale. Either way, the own key ring's 5-minute deadline still applies: the fallback never extends it (D28) |
@@ -118,8 +118,10 @@ ends the grant).
   window keeps each Retired key until its own window ends, so there may
   be more for a while (ADR-0014).
 - **Store reads:** one key store read per token issued; none per bearer
-  request (D24). Each instance also reloads its ring every 5 minutes and
-  polls the revocation list.
+  request (D24); at most one per minute per instance for `/jwks` (one per
+  refresh period: the refetch interval, at most half the publish lead and half the key ring deadline, at least 1 s),
+  however often it is called (janiform#45). Each instance also reloads its ring
+  every 5 minutes and polls the revocation list.
 
 ## Operations
 

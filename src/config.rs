@@ -28,7 +28,13 @@ pub struct ProviderConfig {
     /// provider's signing keys after discovery. A callback whose ID token
     /// names a key id janiform does not hold fetches the key set again only
     /// once this much time has passed since the last attempt, failed or not
-    /// (ADR-0008).
+    /// (ADR-0008). With an authorization server, it also spaces the reloads
+    /// of janiform's own validator's copy of the key ring (D28) and the
+    /// refreshes of the key set `GET {issuer}/jwks` serves (#45): that
+    /// route reads the key store at most once per this interval, lowered to
+    /// half the key publish lead and half the key ring deadline if longer
+    /// and raised to 1 s if shorter, and is cached by clients for less than
+    /// that.
     pub jwks_refetch_interval: Duration,
 }
 

@@ -12,7 +12,11 @@ and moving only forward in generation. The own validator verifies
 EdDSA with ed25519-dalek's `verify_strict` (D32, RFC 8725 section 3.4;
 `src/bearer.rs`), refusing a small-order public key or `R`; an external
 authorization server's tokens stay on openidconnect's plain `verify`.
-Increment 2 serves the published key set at `GET {issuer}/jwks`.
+Increment 2 serves the published key set at `GET {issuer}/jwks`, from a
+snapshot that reads the key store at most once per refresh period
+(`jwks_refetch_interval`, at most half the publish lead and half the key ring deadline, at least 1 s) and
+serves the last good set while younger than both the key ring deadline
+and the publish lead (janiform#45; `src/published_keys.rs`).
 
 ## Context
 Issuing tokens (ADR-0013) means janiform holds private keys for the first
@@ -153,8 +157,12 @@ it are still live.
   stale `iat` out of issued tokens.
 - **The publish lead does not guarantee preloading** (Janus). A
   validator refreshes on its own schedule (D28) or on an unknown `kid`
-  (ADR-0008); an idle one meets the new key cold, and the unknown-`kid`
-  reload succeeds because the key is already published.
+  (ADR-0008); an idle one meets the new key cold. For a key published
+  with its lead, the unknown-`kid` reload succeeds, because the key has
+  been in the store, and in every instance's `/jwks`, since a lead
+  before it signs. A key that signs with no lead (the first key, a host
+  rotation with no Next key, a compromise rotation) is a different case
+  for a remote validator (Consequences).
 - **Defaults** (**Decided (D6)**): rotation period 6 hours (Dex's default),
   publish lead 1 hour. The Retired window is the access token lifetime
   (above) and is not configurable below it.
@@ -204,6 +212,22 @@ it are still live.
   rotation uses the key it retired or dropped. It also has two handles
   issue first on an empty store and checks that one key results.
 - Every issuance costs one key store read. Bearer validation costs none.
+  `GET {issuer}/jwks` costs at most one per refresh period per instance
+  (`jwks_refetch_interval`, at most half the publish lead and half the key ring deadline, at least 1 s),
+  however often it is called (janiform#45).
+- **A key that signs with no publish lead can be missing from another
+  instance's `/jwks`** (janiform#45), as it can be missing from another
+  instance's own validator (above). The first key, a host rotation with
+  no Next key and a compromise rotation make a key that signs at once.
+  The instance that wrote it publishes it at once; every other instance
+  serves its snapshot until its next refresh, up to a refresh period
+  later (or `{"keys": []}` before the first key), and a client may hold
+  that answer for its `max-age`, below the same period. A remote
+  validator whose ADR-0008 unknown-`kid` refetch reaches such an
+  instance in that window refuses the new key's tokens until its own
+  interval lets it refetch. Reading the store on an unknown `kid` would
+  close the window, but the route is anonymous, so any caller could
+  then spend the store's reads, which is what the snapshot prevents.
 - The key store holds private seeds; the host protects them at rest
   (ADR-0012).
 - A remote validator (another process using `resource_server`) learns a new
@@ -214,7 +238,15 @@ it are still live.
 - A compromised key keeps verifying at remote validators until they next
   refetch. The short access token lifetime bounds the harm only for tokens
   the compromised key signed before the rotation: whoever holds the key can
-  sign new tokens with any `exp`.
+  sign new tokens with any `exp`. A refetch from an instance other than
+  the one the host called may still get the compromised key: that
+  instance's `/jwks` snapshot drops it at its next refresh, up to a
+  refresh period later, or, while its refreshes fail, answers 500 once
+  the snapshot is as old as the key ring deadline or the publish lead,
+  whichever is shorter (janiform#45). Its answers are `Cache-Control:
+  public`, so a shared HTTP cache, as well as the client, may also hold
+  one with the compromised key for up to its `max-age`, below the
+  refresh period.
 - **The same holds for janiform's own validator on another instance.** The
   compromise call reloads the calling handle's validator at once. Every
   other instance drops the compromised key only when its cache reloads,

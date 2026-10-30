@@ -274,6 +274,61 @@ async fn a_user_token_names_the_sessions_principal_and_never_a_clients() {
     assert_ne!(from_user, from_client);
 }
 
+/// The signer hands `/jwks` the ring it only read, not just the rings it
+/// writes (#45): another instance's first key reaches this instance's
+/// published key set at its next issuance, with the clock unmoved, so not
+/// by a refresh. A writes the first key; B, sharing the store, had already
+/// published the empty ring, and issues without writing.
+#[tokio::test]
+async fn the_signers_read_publishes_another_instances_first_key() {
+    use crate::keys::SigningKeyStore as _;
+    let store = Arc::new(TestStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let a = host(store.clone(), clock.clone(), Settings::default()).await;
+    let b = host(store.clone(), clock, Settings::default()).await;
+    assert_eq!(b.published_keys().await, json!({ "keys": [] }));
+    a.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
+    let written = store.inner.load().await.unwrap();
+    assert_eq!(written.generation(), 1, "A wrote the first key");
+    b.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
+    assert_eq!(
+        store.inner.load().await.unwrap().generation(),
+        1,
+        "B only read"
+    );
+    assert_eq!(b.published_keys().await, written.published());
+}
+
+/// A host rotation that finds another rotation already moved off its key
+/// hands `/jwks` the ring that rotation wrote (#45). The other rotation is
+/// written inside the host rotation's first read, so its compare-and-set
+/// conflicts, and the ring it then reads no longer has the key Current.
+#[tokio::test]
+async fn a_host_rotation_already_moved_off_publishes_the_ring_that_moved() {
+    use crate::keys::SigningKeyStore as _;
+    let store = Arc::new(TestStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let h = host(store.clone(), clock, Settings::default()).await;
+    h.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
+    let first = store.inner.load().await.unwrap();
+    assert_eq!(h.published_keys().await, first.published());
+    let from = first.current().unwrap().kid().to_string();
+    let moved = crate::keys::rotate_away(&first, &from, t0(), &h.server().rotation(), || {
+        Ok::<_, ()>([7; 32])
+    })
+    .unwrap()
+    .unwrap();
+    let written = moved.clone();
+    *store.after_load.lock().unwrap() = Some(Box::new(move |inner| inner.set(written)));
+    h.jf.rotate_signing_key(false).await.unwrap();
+    assert_eq!(
+        store.inner.load().await.unwrap().generation(),
+        moved.generation()
+    );
+    assert_ne!(moved.published(), first.published());
+    assert_eq!(h.published_keys().await, moved.published());
+}
+
 #[tokio::test]
 async fn the_metadata_and_the_key_set_are_the_documented_values() {
     let store = Arc::new(TestStore::default());
@@ -294,13 +349,13 @@ async fn the_metadata_and_the_key_set_are_the_documented_values() {
         })
     );
     // No key until the first issuance.
-    assert_eq!(
-        h.server().published_keys().await.unwrap(),
-        json!({ "keys": [] })
-    );
+    assert_eq!(h.published_keys().await, json!({ "keys": [] }));
     h.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
     h.jf.rotate_signing_key(false).await.unwrap();
-    let set = h.server().published_keys().await.unwrap();
+    // The clock has not moved, so the snapshot is not due a refresh: the
+    // first key and the rotation reach it because the signer and the
+    // host's rotation hand it the rings they wrote.
+    let set = h.published_keys().await;
     let keys = set["keys"].as_array().unwrap();
     assert_eq!(keys.len(), 2, "the Current key and the Retired one");
     for k in keys {

@@ -1,0 +1,949 @@
+//! The key set `GET {issuer}/jwks` serves (#45): a snapshot of the public
+//! half of the key ring, so that the route, which anyone may call, reads
+//! the key store at most once per refresh period per instance, however
+//! often it is called.
+//!
+//! The refresh period is [`ProviderConfig::jwks_refetch_interval`] (which
+//! also spaces the own validator's reloads), lowered to half the publish
+//! lead ([`AuthorizationServerConfig::key_publish_lead`]) and to half the
+//! key ring deadline if longer, and raised to 1 s if shorter
+//! ([`refresh_period`]). Half, as `OwnKeys` reloads from half its deadline:
+//! the snapshot is due well before it can no longer be served, so a
+//! request that arrives while a healthy refresh loads, or after one failed
+//! refresh, is still answered with the set. A request that
+//! finds the snapshot missing or a period old refreshes it, and only when a
+//! period has passed since the last attempt, failed or not. Both are
+//! measured on the clock's monotonic reading (D28), so stepping the wall
+//! clock back cannot bring a refresh forward. A snapshot's age counts from
+//! the reading taken before its load began, so a slow store cannot make it
+//! look younger than the ring it holds.
+//!
+//! One refresh runs at a time, and no request waits behind it: a request
+//! that finds one running serves the snapshot as it is, as `OwnKeys` does
+//! (`src/own_keys.rs`), so a store whose load hangs holds only the request
+//! that runs the load. The price is the same as there: while that load
+//! hangs, no other request refreshes, so the snapshot ages until it is
+//! past what may be served and the route answers 500, until the hung load
+//! returns; a store whose every load takes as long as the serve limit
+//! yields only snapshots too old to serve. And an instance with no snapshot yet answers 500 to every
+//! request that arrives while its first load runs, even on a healthy
+//! store. A bounded wait would need a timer, which janiform's dependencies
+//! do not carry (AGENTS.md 5.5).
+//!
+//! A failed refresh leaves the snapshot as it was, and its age still counts
+//! from its load. The last good set is served while it is younger than both
+//! the own key ring's hard deadline (D28,
+//! [`AuthorizationServerConfig::key_ring_deadline`]) and the publish lead,
+//! then the route answers 500 until a refresh succeeds. Past the deadline,
+//! a set may still hold a key dropped for compromise, which janiform's own
+//! validator would already refuse; past the lead, it may lack a key that
+//! another instance published and that may now sign.
+//!
+//! So a key another instance writes to the store with its publish lead is
+//! in every answer this instance gives from a lead after the write: an
+//! answer comes from a snapshot younger than the lead, whose load began
+//! after the write. A client that honours the answer's `max-age` holds it
+//! no longer than that either ([`max_age`]). A key that signs with no
+//! publish lead (the first key, a host rotation with no Next key, a
+//! compromise rotation) can be missing from this instance's answers for up
+//! to a refresh period (ADR-0014, Consequences).
+//!
+//! This handle's own writes reach the snapshot at once: the signer takes
+//! each ring it reads or writes, and so does a host rotation, so a first
+//! key, a lazy rotation or `rotate_signing_key` on this instance is
+//! published by its next answer. The snapshot only moves forward in the
+//! ring's generation, as the validator's copy does ([`PublishedKeys::take`]).
+//!
+//! [`ProviderConfig::jwks_refetch_interval`]: crate::ProviderConfig::jwks_refetch_interval
+//! [`AuthorizationServerConfig::key_publish_lead`]: crate::AuthorizationServerConfig::key_publish_lead
+//! [`AuthorizationServerConfig::key_ring_deadline`]: crate::AuthorizationServerConfig::key_ring_deadline
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwapOption;
+use axum::body::Bytes;
+
+use crate::clock::Clock;
+use crate::keys::{KeyRing, SigningKeyStore};
+
+/// The shortest refresh period: an interval of zero would let every request
+/// read the store.
+pub(crate) const MIN_REFRESH: Duration = Duration::from_secs(1);
+
+/// One published key set, as the route answers it.
+struct Snapshot {
+    /// `KeyRing::published`, serialized once.
+    body: Bytes,
+    /// The ring's generation: the snapshot only moves forward in it.
+    generation: u64,
+    /// The monotonic reading taken before the load that read it began.
+    loaded_at: Duration,
+}
+
+/// What a request for the key set is answered with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Served {
+    /// The key set document (RFC 7517), as JSON text.
+    pub(crate) body: Bytes,
+    /// The `max-age` of the answer, in seconds ([`max_age`]).
+    pub(crate) max_age: u64,
+}
+
+/// The snapshot `/jwks` serves, one per authorization server.
+pub(crate) struct PublishedKeys {
+    store: Arc<dyn SigningKeyStore>,
+    /// `None` until the first successful load or take.
+    snapshot: ArcSwapOption<Snapshot>,
+    /// The monotonic reading of the last refresh attempt, failed or not.
+    /// The lock is held across the decision and the load, so one refresh
+    /// runs at a time.
+    last_attempt: tokio::sync::Mutex<Option<Duration>>,
+    /// [`refresh_period`]: the snapshot is refreshed from this age, and
+    /// attempts are this far apart.
+    refresh: Duration,
+    /// The least of the key ring deadline and the publish lead: no snapshot
+    /// this old is served.
+    serve_until: Duration,
+}
+
+/// The refresh period for `interval`, the key ring `deadline` and the
+/// publish `lead`: the interval, lowered to half the lead and to half the
+/// deadline if longer, then raised to [`MIN_REFRESH`] if shorter. Half, as
+/// `OwnKeys` reloads from half its deadline: the snapshot is due well
+/// before it can no longer be served (the lesser of the deadline and the
+/// lead), so a request arriving while a refresh loads, or after one failed
+/// refresh, is still served.
+///
+/// The floor is applied last, so a lead or deadline of 2 s or less leaves
+/// no such margin. Below 1 s it is worse: the period (1 s) is longer than
+/// the serve limit, so on a healthy store every request from the age of
+/// the lead until the snapshot is 1 s old gets a 500, once a second.
+/// Config accepts any lead and deadline above zero; whether to refuse
+/// these is the maintainer's call (review 2790). Pinned by
+/// `a_lead_under_a_second_is_refused_from_the_lead_until_a_second`.
+pub(crate) fn refresh_period(interval: Duration, deadline: Duration, lead: Duration) -> Duration {
+    interval.min(lead / 2).min(deadline / 2).max(MIN_REFRESH)
+}
+
+impl PublishedKeys {
+    /// A snapshot of `store`'s ring, refreshed every
+    /// [`refresh_period`]`(interval, deadline, lead)`, served while younger than both
+    /// `deadline` and `lead`, whose answers are cached for less than the
+    /// refresh period.
+    pub(crate) fn new(
+        store: Arc<dyn SigningKeyStore>,
+        interval: Duration,
+        deadline: Duration,
+        lead: Duration,
+    ) -> Self {
+        Self {
+            store,
+            snapshot: ArcSwapOption::empty(),
+            last_attempt: tokio::sync::Mutex::new(None),
+            refresh: refresh_period(interval, deadline, lead),
+            serve_until: deadline.min(lead),
+        }
+    }
+
+    /// Takes `ring` as the snapshot, with `loaded_at` the monotonic reading
+    /// taken before the read that returned it (or, for a ring this handle
+    /// wrote, before the read it was planned from: the compare-and-set
+    /// proves nothing was written in between). A ring of an older
+    /// generation than the snapshot's is ignored, so a late take cannot put
+    /// back a key a newer ring dropped. The same generation keeps the
+    /// snapshot's body and takes the later of the two readings.
+    pub(crate) fn take(&self, ring: &KeyRing, loaded_at: Duration) {
+        let generation = ring.generation();
+        let mut body = None;
+        self.snapshot.rcu(|held| match held {
+            Some(held) if held.generation > generation => Some(held.clone()),
+            Some(held) if held.generation == generation => Some(Arc::new(Snapshot {
+                body: held.body.clone(),
+                generation,
+                loaded_at: held.loaded_at.max(loaded_at),
+            })),
+            _ => {
+                let body = body
+                    .get_or_insert_with(|| Bytes::from(ring.published().to_string()))
+                    .clone();
+                Some(Arc::new(Snapshot {
+                    body,
+                    generation,
+                    loaded_at,
+                }))
+            }
+        });
+    }
+
+    /// The key set to answer with: refreshed first when the snapshot is
+    /// missing or a refresh period old and a period has passed since the
+    /// last attempt, unless another request's refresh is running; `None`
+    /// when there is no snapshot younger than the deadline and the lead.
+    pub(crate) async fn current(&self, clock: &Arc<dyn Clock>) -> Option<Served> {
+        // Never waits behind another request's refresh: that request reads
+        // the store, this one serves the snapshot as it is. The decision is
+        // made once, under the lock, so a refresh that finished just before
+        // is seen.
+        if let Ok(mut last) = self.last_attempt.try_lock() {
+            let now = clock.monotonic();
+            let due = self
+                .snapshot
+                .load()
+                .as_ref()
+                .is_none_or(|s| now.saturating_sub(s.loaded_at) >= self.refresh);
+            let spaced = last.is_none_or(|at| now.saturating_sub(at) >= self.refresh);
+            if due && spaced {
+                // Stamped before the load is awaited, as ADR-0008 stamps a
+                // fetch; and the snapshot's age counts from the same
+                // reading.
+                *last = Some(now);
+                match self.store.load().await {
+                    Ok(ring) => self.take(&ring, now),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %crate::oidc::error_chain(&err),
+                            "key set could not be refreshed"
+                        );
+                    }
+                }
+            }
+        }
+        let snapshot = self.snapshot.load_full()?;
+        let age = clock.monotonic().saturating_sub(snapshot.loaded_at);
+        if age >= self.serve_until {
+            return None;
+        }
+        Some(Served {
+            body: snapshot.body.clone(),
+            max_age: max_age(age, self.refresh),
+        })
+    }
+}
+
+/// The `max-age` of an answer from a snapshot `age` old, in whole seconds:
+/// the most for which `age + max-age` stays strictly below the refresh
+/// period, or 0 when none does. The bound is the period, not the lead: a
+/// client that honours it holds no set older than this instance would
+/// refresh. That is also below the lead and the deadline: the period is
+/// at most half of each unless the 1 s floor wins, and then `max-age` is
+/// 0, for an answer served only while younger than both.
+pub(crate) fn max_age(age: Duration, refresh: Duration) -> u64 {
+    let left = refresh.saturating_sub(age);
+    // Strictly below `left`: the largest whole number of seconds less than
+    // it, so `age + max-age` never equals the bound.
+    left.checked_sub(Duration::from_nanos(1))
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    //! The snapshot `/jwks` serves, against a model written from #45 and
+    //! D28 (the module doc), with `P` the refresh period (the interval, at
+    //! most half the lead and half the deadline, at least 1 s): a request
+    //! finding the snapshot
+    //! missing or `P` old reloads it, if `P` has passed since the last
+    //! attempt, failed or not, on the monotonic reading; the snapshot's age
+    //! counts from before its load; a failed load leaves the snapshot and
+    //! its age; a take of an older generation is ignored; the snapshot is
+    //! served while younger than the deadline and the lead, with a
+    //! `max-age` that keeps `age + max-age` below `P`. Beside the model,
+    //! every answer is checked against the property the clamp exists for:
+    //! a ring written to the store a lead ago or more is never missing.
+    //!
+    //! Mutants (ADR-0003), applied and seen to fail at `083d531`, before
+    //! the refresh period became half the lead, in runner job
+    //! `20261030T140722Z-gwydion-jf49-mutants-7e09be42` (review 2790):
+    //! - K1, no `due` (a load on every request);
+    //! - K2, no spacing between attempts;
+    //! - K3, a failed attempt not stamped;
+    //! - K4, a failed load resetting the age;
+    //! - K5, the age stamped after the load instead of before it;
+    //! - K6, the refresh period not clamped to the lead;
+    //! - K7, the serve limit not clamped to the lead;
+    //! - K8, an interval of zero not raised to 1 s;
+    //! - K9, no deadline;
+    //! - K10, the deadline compared with `>`;
+    //! - K11, a take of an older generation accepted;
+    //! - K12, `max-age` equal to the bound at a whole number of seconds;
+    //! - K13, a same-generation take keeping the earlier reading;
+    //! - K14, `try_lock` replaced by `lock().await` (the hung-load test's
+    //!   10 s timeout fails it).
+    //!
+    //! In the same job, K16 (the signer's rotation not handed over) and K17
+    //! (a host rotation not handed over) in `src/issuer.rs` were killed,
+    //! the latter by `issuer::round_trip`. Three survived, each now with a
+    //! test meant to kill it, NOT YET RECORDED (to be confirmed by the next
+    //! mutant run):
+    //! - K15, the signer's read-side `take` removed:
+    //!   `issuer::round_trip::the_signers_read_publishes_another_instances_first_key`;
+    //! - K19, the "already moved off" ring not handed over:
+    //!   `issuer::round_trip::a_host_rotation_already_moved_off_publishes_the_ring_that_moved`;
+    //! - K18, `refresh_period`'s floor and caps applied in the other order:
+    //!   `a_lead_under_a_second_is_refused_from_the_lead_until_a_second`.
+    //!
+    //! Also NOT YET RECORDED, added after that run: the refresh period
+    //! clamped to the lead instead of half of it
+    //! (`a_request_during_a_refresh_under_the_serve_limit_is_served`; the
+    //! review's repro R1 showed the 500 at `083d531`), and `max-age` from
+    //! the interval instead of the refresh period.
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime};
+
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config as ProptestConfig, TestRunner};
+    use tokio::sync::Notify;
+
+    use super::{max_age, refresh_period, PublishedKeys, MIN_REFRESH};
+    use crate::clock::{Clock, ManualClock};
+    use crate::keys::{
+        CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningKey,
+        SigningKeyStore,
+    };
+    use crate::BoxFut;
+
+    fn t0() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)
+    }
+
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    /// The ring of generation `g`: one Current key from a seed of its own.
+    fn ring(g: u64) -> KeyRing {
+        let key = SigningKey::new([g as u8; 32], t0(), KeyState::Current { since: t0() });
+        KeyRing::checked(g, vec![key]).unwrap()
+    }
+
+    /// A body as the key set it holds.
+    fn set(body: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(body).unwrap()
+    }
+
+    /// A memory store that counts every `load`, failed or not; can be made
+    /// to fail; with `stall`, moves a clock forward inside each load, as a
+    /// slow store does; and with `hang` set, holds a load until `release`.
+    #[derive(Default)]
+    struct Store {
+        inner: MemorySigningKeyStore,
+        loads: AtomicUsize,
+        fail: AtomicBool,
+        stall: Mutex<Option<(Arc<ManualClock>, Duration)>>,
+        hang: AtomicBool,
+        hanging: Notify,
+        release: Notify,
+    }
+
+    impl SigningKeyStore for Store {
+        fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
+            Box::pin(async move {
+                self.loads.fetch_add(1, Ordering::SeqCst);
+                // The store's answer is read first, then the time passes.
+                let ring = self.inner.load().await;
+                if let Some((clock, by)) = self.stall.lock().unwrap().as_ref() {
+                    clock.advance(*by);
+                }
+                if self.hang.load(Ordering::SeqCst) {
+                    self.hanging.notify_one();
+                    self.release.notified().await;
+                }
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(KeyStoreError::Backend("store down".into()));
+                }
+                ring
+            })
+        }
+
+        fn replace(
+            &self,
+            expected_generation: u64,
+            ring: KeyRing,
+        ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
+            self.inner.replace(expected_generation, ring)
+        }
+    }
+
+    fn keys(store: &Arc<Store>, interval: u64, deadline: u64, lead: u64) -> PublishedKeys {
+        PublishedKeys::new(store.clone(), secs(interval), secs(deadline), secs(lead))
+    }
+
+    const DEADLINE: i64 = 300;
+
+    #[derive(Debug, Clone)]
+    enum Step {
+        /// Moves the clock forward this many seconds.
+        Advance(i64),
+        /// One request for the key set.
+        Request,
+        /// Makes the store fail, or work.
+        Fail(bool),
+        /// Makes each later load take this many seconds.
+        Stall(i64),
+        /// Another instance writes the next generation to the store.
+        Write,
+        /// This handle takes the ring this many generations behind the
+        /// store's, as a signer whose read is late does: stamped no later
+        /// than the write that superseded it.
+        Take(u64),
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            3 => (0i64..=200).prop_map(Step::Advance),
+            6 => Just(Step::Request),
+            1 => any::<bool>().prop_map(Step::Fail),
+            1 => (0i64..=20).prop_map(Step::Stall),
+            2 => Just(Step::Write),
+            1 => (0u64..=2).prop_map(Step::Take),
+        ]
+    }
+
+    /// The model's state, in whole seconds on one clock (the test only
+    /// moves the wall time and the monotonic reading together).
+    struct Model {
+        /// The refresh period and the serve limit, as the module doc
+        /// states them.
+        period: i64,
+        serve_until: i64,
+        now: i64,
+        /// When each generation was written to the store.
+        written_at: Vec<i64>,
+        failing: bool,
+        stall: i64,
+        /// The snapshot's generation and the reading before its load.
+        snapshot: Option<(u64, i64)>,
+        last_attempt: Option<i64>,
+        loads: usize,
+    }
+
+    impl Model {
+        fn new(interval: i64, lead: i64) -> Self {
+            Self {
+                // Whole seconds: half of an odd lead rounds down, which the
+                // leads drawn below (1, 30, 60, 3600) make exact but for
+                // 1 s, where the 1 s floor wins either way.
+                period: interval.min(lead / 2).clamp(1, DEADLINE / 2),
+                serve_until: DEADLINE.min(lead),
+                now: 0,
+                written_at: vec![0],
+                failing: false,
+                stall: 0,
+                snapshot: None,
+                last_attempt: None,
+                loads: 0,
+            }
+        }
+
+        fn store_gen(&self) -> u64 {
+            self.written_at.len() as u64 - 1
+        }
+
+        fn take(&mut self, g: u64, at: i64) {
+            self.snapshot = match self.snapshot {
+                Some((held, _)) if held > g => self.snapshot,
+                Some((held, held_at)) if held == g => Some((g, held_at.max(at))),
+                _ => Some((g, at)),
+            };
+        }
+
+        /// One request: the generation and `max-age` it is answered with.
+        fn request(&mut self) -> Option<(u64, u64)> {
+            let start = self.now;
+            let due = self
+                .snapshot
+                .is_none_or(|(_, at)| start - at >= self.period);
+            let spaced = self.last_attempt.is_none_or(|at| start - at >= self.period);
+            if due && spaced {
+                self.last_attempt = Some(start);
+                self.loads += 1;
+                self.now += self.stall;
+                if !self.failing {
+                    self.take(self.store_gen(), start);
+                }
+            }
+            let (g, at) = self.snapshot?;
+            let age = self.now - at;
+            if age >= self.serve_until {
+                return None;
+            }
+            let left = self.period - age;
+            Some((g, if left > 0 { (left - 1) as u64 } else { 0 }))
+        }
+    }
+
+    async fn run(interval: i64, lead: i64, steps: Vec<Step>) -> Result<(), TestCaseError> {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        store.inner.set(ring(0));
+        let keys = keys(&store, interval as u64, DEADLINE as u64, lead as u64);
+        let mut m = Model::new(interval, lead);
+        for (i, s) in steps.iter().enumerate() {
+            match s {
+                Step::Advance(by) => {
+                    clock.advance(secs(*by as u64));
+                    m.now += by;
+                }
+                Step::Fail(on) => {
+                    store.fail.store(*on, Ordering::SeqCst);
+                    m.failing = *on;
+                }
+                Step::Stall(by) => {
+                    *store.stall.lock().unwrap() = Some((clock.clone(), secs(*by as u64)));
+                    m.stall = *by;
+                }
+                Step::Write => {
+                    m.written_at.push(m.now);
+                    store.inner.set(ring(m.store_gen()));
+                }
+                Step::Take(back) => {
+                    let g = m.store_gen().saturating_sub(*back);
+                    let at = m.written_at.get(g as usize + 1).copied().unwrap_or(m.now);
+                    keys.take(&ring(g), secs(at as u64));
+                    m.take(g, at);
+                }
+                Step::Request => {
+                    let got = keys.current(&dyn_clock).await;
+                    let want = m.request();
+                    let got = got.map(|served| (set(&served.body), served.max_age));
+                    if let Some((body, _)) = &got {
+                        // Whatever the model says: a ring written a lead
+                        // ago or more is in the answer, or a newer one is.
+                        let served = (0..=m.store_gen())
+                            .find(|g| ring(*g).published() == *body)
+                            .expect("the answer is one of the store's rings");
+                        let due = m
+                            .written_at
+                            .iter()
+                            .rposition(|w| w + lead <= m.now)
+                            .unwrap_or(0) as u64;
+                        prop_assert!(
+                            served >= due,
+                            "generation {} served at {} s, {} was due: {:?}",
+                            served,
+                            m.now,
+                            due,
+                            steps
+                        );
+                    }
+                    let want = want.map(|(g, age)| (ring(g).published(), age));
+                    prop_assert_eq!(got, want, "step {} of {:?}", i, steps);
+                }
+            }
+            prop_assert_eq!(
+                store.loads.load(Ordering::SeqCst),
+                m.loads,
+                "loads after step {} of {:?}",
+                i,
+                steps
+            );
+        }
+        Ok(())
+    }
+
+    /// The snapshot matches the model for random requests, clock moves,
+    /// store failures, slow loads, writes by another instance and late
+    /// takes, at a zero, short and default interval, and a lead below, at
+    /// and above it and below the deadline.
+    #[test]
+    fn the_key_set_snapshot_matches_the_model() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut runner = TestRunner::new(ProptestConfig::with_cases(256));
+        let config = (
+            prop_oneof![Just(0i64), Just(1), Just(60)],
+            prop_oneof![Just(1i64), Just(30), Just(60), Just(3600)],
+            prop::collection::vec(step(), 1..60),
+        );
+        let result = runner.run(&config, |(interval, lead, steps)| {
+            rt.block_on(run(interval, lead, steps))
+        });
+        if let Err(err) = result {
+            panic!("{err}");
+        }
+    }
+
+    /// Requests within one refresh period read the store once, whatever
+    /// their number: the bound the design page states for `/jwks`.
+    #[tokio::test]
+    async fn requests_within_a_refresh_period_read_the_store_once() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        let keys = keys(&store, 60, 300, 3600);
+        for _ in 0..1000 {
+            assert!(keys.current(&dyn_clock).await.is_some());
+        }
+        assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+        clock.advance(secs(60) - Duration::from_nanos(1));
+        for _ in 0..1000 {
+            keys.current(&dyn_clock).await;
+        }
+        assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+        clock.advance(Duration::from_nanos(1));
+        for _ in 0..1000 {
+            keys.current(&dyn_clock).await;
+        }
+        assert_eq!(store.loads.load(Ordering::SeqCst), 2);
+    }
+
+    /// An interval of zero, which `ProviderConfig` accepts, still spaces
+    /// the key set's refreshes by 1 s.
+    #[tokio::test]
+    async fn a_zero_interval_refreshes_at_most_once_a_second() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        let keys = keys(&store, 0, 300, 3600);
+        for _ in 0..100 {
+            keys.current(&dyn_clock).await;
+        }
+        assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+        clock.advance(MIN_REFRESH);
+        for _ in 0..100 {
+            keys.current(&dyn_clock).await;
+        }
+        assert_eq!(store.loads.load(Ordering::SeqCst), 2);
+    }
+
+    /// With a publish lead (30 s) shorter than the interval (60 s), a key
+    /// another instance publishes is served by this one before it may
+    /// sign: the snapshot is refreshed every 15 s, half the lead, not
+    /// 60 s. Written at 1 s, it may sign from 31 s; it is served from 15 s,
+    /// the first refresh after the write.
+    #[tokio::test]
+    async fn a_key_published_a_lead_ahead_is_served_before_it_signs_when_the_lead_is_short() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        store.inner.set(ring(1));
+        let keys = keys(&store, 60, 300, 30);
+        let first = keys.current(&dyn_clock).await.unwrap();
+        assert_eq!(set(&first.body), ring(1).published());
+        assert_eq!(first.max_age, 14, "below half the lead, not the interval");
+        clock.advance(secs(1));
+        store.inner.set(ring(2));
+        clock.advance(secs(13));
+        let before = keys.current(&dyn_clock).await.unwrap();
+        assert_eq!(set(&before.body), ring(1).published(), "at 14 s");
+        clock.advance(secs(1));
+        let after = keys.current(&dyn_clock).await.unwrap();
+        assert_eq!(set(&after.body), ring(2).published(), "at 15 s");
+        clock.advance(secs(10));
+        let signing = keys.current(&dyn_clock).await.unwrap();
+        assert_eq!(set(&signing.body), ring(2).published(), "at 40 s");
+    }
+
+    /// A lead under 1 s (here 500 ms) leaves the refresh period at its 1 s
+    /// floor, longer than the serve limit (the lead): pinned as it is, a
+    /// known gap the docs name, not a property. The set is served fresh,
+    /// refused from 500 ms with no store read, and served again once a
+    /// refresh is due at 1 s. A period with the floor applied first, then
+    /// capped at half the lead (250 ms), would instead refresh at the
+    /// first request after 250 ms, here at 499 ms, and serve at 500 ms.
+    #[tokio::test]
+    async fn a_lead_under_a_second_is_refused_from_the_lead_until_a_second() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        store.inner.set(ring(1));
+        let keys = PublishedKeys::new(
+            store.clone(),
+            secs(60),
+            secs(300),
+            Duration::from_millis(500),
+        );
+        let fresh = keys.current(&dyn_clock).await.unwrap();
+        assert_eq!(fresh.max_age, 0);
+        clock.advance(Duration::from_millis(499));
+        assert!(keys.current(&dyn_clock).await.is_some(), "at 499 ms");
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(keys.current(&dyn_clock).await, None, "at 500 ms");
+        clock.advance(Duration::from_millis(499));
+        assert_eq!(keys.current(&dyn_clock).await, None, "at 999 ms");
+        assert_eq!(
+            store.loads.load(Ordering::SeqCst),
+            1,
+            "no refresh before 1 s"
+        );
+        clock.advance(Duration::from_millis(1));
+        assert!(keys.current(&dyn_clock).await.is_some(), "at 1 s");
+        assert_eq!(store.loads.load(Ordering::SeqCst), 2);
+    }
+
+    /// With the store failing and a lead (30 s) shorter than the deadline
+    /// (300 s), the last good set is served only while younger than the
+    /// lead: an older one might lack a key that may now sign. One failed
+    /// refresh, at 15 s, does not stop it being served; the second, at
+    /// 30 s, finds it too old.
+    #[tokio::test]
+    async fn a_failing_store_serves_no_set_as_old_as_the_lead() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        store.inner.set(ring(1));
+        let keys = keys(&store, 60, 300, 30);
+        assert!(keys.current(&dyn_clock).await.is_some());
+        store.fail.store(true, Ordering::SeqCst);
+        clock.advance(secs(15));
+        assert!(keys.current(&dyn_clock).await.is_some(), "at 15 s");
+        assert_eq!(store.loads.load(Ordering::SeqCst), 2, "a failed refresh");
+        clock.advance(secs(14));
+        assert!(keys.current(&dyn_clock).await.is_some(), "at 29 s");
+        assert_eq!(store.loads.load(Ordering::SeqCst), 2, "spaced by 15 s");
+        clock.advance(secs(1));
+        assert_eq!(keys.current(&dyn_clock).await, None, "at 30 s");
+        assert_eq!(
+            store.loads.load(Ordering::SeqCst),
+            3,
+            "a second failed refresh"
+        );
+    }
+
+    /// With a lead (30 s) shorter than the interval (60 s), a refresh is
+    /// already due at 29 s, under the serve limit, and a request arriving
+    /// while it loads is answered with the set, without reading the store.
+    /// Were the snapshot due only at the lead, where it can no longer be
+    /// served, no refresh would run at 29 s (this test then times out
+    /// waiting for one), and every request arriving during the refresh at
+    /// 30 s would get a 500. Bounded by a timeout, as below.
+    #[tokio::test]
+    async fn a_request_during_a_refresh_under_the_serve_limit_is_served() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        store.inner.set(ring(1));
+        let keys = keys(&store, 60, 300, 30);
+        assert!(keys.current(&dyn_clock).await.is_some());
+        clock.advance(secs(29));
+        store.inner.set(ring(2));
+        store.hang.store(true, Ordering::SeqCst);
+        let refreshing = keys.current(&dyn_clock);
+        let other = async {
+            store.hanging.notified().await;
+            let served = keys.current(&dyn_clock).await;
+            assert!(served.is_some(), "a 500 during a healthy refresh");
+            let served = served.unwrap();
+            assert_eq!(set(&served.body), ring(1).published());
+            assert_eq!(served.max_age, 0);
+            assert_eq!(
+                store.loads.load(Ordering::SeqCst),
+                2,
+                "only the refresh read"
+            );
+            store.hang.store(false, Ordering::SeqCst);
+            store.release.notify_one();
+        };
+        let (refreshed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(refreshing, other)
+        })
+        .await
+        .expect("a refresh starts before the serve limit");
+        assert_eq!(set(&refreshed.unwrap().body), ring(2).published());
+    }
+
+    /// The snapshot's age counts from before its load: a load that takes
+    /// 10 s gives a set 10 s old, so its `max-age` is 49, not 59.
+    #[tokio::test]
+    async fn the_snapshot_age_counts_from_before_the_load() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        *store.stall.lock().unwrap() = Some((clock.clone(), secs(10)));
+        let keys = keys(&store, 60, 300, 3600);
+        assert_eq!(keys.current(&dyn_clock).await.unwrap().max_age, 49);
+    }
+
+    /// While one request's refresh is waiting on the store, every other
+    /// request is answered at once from the snapshot, without reading the
+    /// store or waiting: a hung store holds only the request that runs the
+    /// load, and a burst during a refresh costs one read. Bounded by a
+    /// timeout, so a request that waited for the lock fails the test
+    /// instead of hanging it.
+    #[tokio::test]
+    async fn requests_during_a_refresh_neither_read_the_store_nor_wait() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        store.inner.set(ring(1));
+        let keys = keys(&store, 60, 300, 3600);
+        assert!(keys.current(&dyn_clock).await.is_some());
+        clock.advance(secs(60));
+        store.inner.set(ring(2));
+        store.hang.store(true, Ordering::SeqCst);
+        let refreshing = keys.current(&dyn_clock);
+        let others = async {
+            store.hanging.notified().await;
+            for _ in 0..100 {
+                let served = keys.current(&dyn_clock).await.unwrap();
+                assert_eq!(
+                    set(&served.body),
+                    ring(1).published(),
+                    "the snapshot as it is"
+                );
+                assert_eq!(served.max_age, 0, "a refresh period old");
+            }
+            assert_eq!(
+                store.loads.load(Ordering::SeqCst),
+                2,
+                "only the refresh read"
+            );
+            store.hang.store(false, Ordering::SeqCst);
+            store.release.notify_one();
+        };
+        let (refreshed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(refreshing, others)
+        })
+        .await
+        .expect("no request waits behind the refresh");
+        assert_eq!(set(&refreshed.unwrap().body), ring(2).published());
+        assert_eq!(store.loads.load(Ordering::SeqCst), 2);
+    }
+
+    /// A store whose load takes 20 ms, under requests from eight threads at
+    /// once: the store is read once. That count is what this test checks;
+    /// requests arriving during the first load get no set (the module doc),
+    /// so it does not check that every request is answered.
+    #[test]
+    fn requests_on_many_threads_read_the_store_once() {
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(t0()));
+        let store = Arc::new(SlowStore::default());
+        let keys = Arc::new(PublishedKeys::new(
+            store.clone(),
+            secs(60),
+            secs(300),
+            secs(3600),
+        ));
+        let start = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (clock, keys, start) = (clock.clone(), keys.clone(), start.clone());
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    start.wait();
+                    rt.block_on(async {
+                        let mut served = 0;
+                        for _ in 0..200 {
+                            if keys.current(&clock).await.is_some() {
+                                served += 1;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                        served
+                    })
+                })
+            })
+            .collect();
+        let served: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+        assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+        assert!(served > 0, "the snapshot was served once loaded");
+    }
+
+    /// A memory store whose loads each take 20 ms of real time, and are
+    /// counted.
+    #[derive(Default)]
+    struct SlowStore {
+        inner: MemorySigningKeyStore,
+        loads: AtomicUsize,
+    }
+
+    impl SigningKeyStore for SlowStore {
+        fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
+            Box::pin(async move {
+                self.loads.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                self.inner.load().await
+            })
+        }
+
+        fn replace(
+            &self,
+            expected_generation: u64,
+            ring: KeyRing,
+        ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
+            self.inner.replace(expected_generation, ring)
+        }
+    }
+
+    /// A same-generation take keeps the body and the later reading; an
+    /// older generation is ignored whatever its reading.
+    #[tokio::test]
+    async fn a_take_moves_forward_in_generation_and_reading() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        store.fail.store(true, Ordering::SeqCst);
+        let keys = keys(&store, 60, 300, 3600);
+        clock.advance(secs(100));
+        keys.take(&ring(2), secs(50));
+        assert_eq!(
+            keys.current(&dyn_clock).await.unwrap().max_age,
+            9,
+            "50 s old"
+        );
+        keys.take(&ring(2), secs(40));
+        assert_eq!(
+            keys.current(&dyn_clock).await.unwrap().max_age,
+            9,
+            "kept 50 s"
+        );
+        keys.take(&ring(1), secs(100));
+        let served = keys.current(&dyn_clock).await.unwrap();
+        assert_eq!(set(&served.body), ring(2).published(), "older ignored");
+        assert_eq!(served.max_age, 9);
+        keys.take(&ring(2), secs(95));
+        assert_eq!(keys.current(&dyn_clock).await.unwrap().max_age, 54);
+    }
+
+    proptest! {
+        /// `max-age` is the largest whole number of seconds keeping
+        /// `age + max-age` strictly below the refresh period; 0 when none
+        /// does.
+        #[test]
+        fn max_age_keeps_the_cached_age_below_the_refresh_period(
+            age in 0u64..=4_000_000_000_000,
+            period in 0u64..=4_000_000_000_000,
+        ) {
+            let (age, period) = (Duration::from_nanos(age), Duration::from_nanos(period));
+            let n = max_age(age, period);
+            if age < period {
+                prop_assert!(age + secs(n) < period);
+                prop_assert!(age + secs(n + 1) >= period, "not the largest");
+            } else {
+                prop_assert_eq!(n, 0);
+            }
+        }
+
+        /// The refresh period is at least 1 s; at most half the lead and
+        /// half the deadline unless the 1 s floor wins; the interval when
+        /// that lies between them; and so strictly below the serve limit
+        /// whenever that is over 1 s.
+        #[test]
+        fn the_refresh_period_is_due_before_the_serve_limit(
+            interval in 0u64..=4_000_000_000_000,
+            deadline in 1u64..=4_000_000_000_000,
+            lead in 1u64..=4_000_000_000_000,
+        ) {
+            let [interval, deadline, lead] = [interval, deadline, lead].map(Duration::from_nanos);
+            let p = refresh_period(interval, deadline, lead);
+            prop_assert!(p >= MIN_REFRESH);
+            prop_assert!(p <= (lead / 2).max(MIN_REFRESH));
+            prop_assert!(p <= (deadline / 2).max(MIN_REFRESH));
+            if MIN_REFRESH <= interval && interval <= lead / 2 && interval <= deadline / 2 {
+                prop_assert_eq!(p, interval);
+            }
+            let serve_until = deadline.min(lead);
+            if serve_until > MIN_REFRESH {
+                prop_assert!(p < serve_until);
+            }
+        }
+    }
+}
