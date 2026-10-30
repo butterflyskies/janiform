@@ -46,20 +46,25 @@
 //! tokens are checked by the increment 1 oracle (`ring`, no JWT crate),
 //! and opened at the MCP resource through the real layer.
 //!
-//! Mutants this test was seen to fail under (ADR-0003), each applied as a
-//! one-line edit, the tests run, and reverted; all KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
-//! (on `7928bdf`):
-//! - 23, `aud`: the list check `matches!(&list[..], [serde_json::Value::String(a)] if a == issuer)` became `list.iter().any(|v| v == issuer)` in `src/token.rs`: KILLED (the issuer beside a second audience);
-//! - 23, replay: `Ok(AssertionUse::Replayed) => Err(bad(..))` became `Ok((id, client))`: KILLED;
-//! - 23, `iss`: the `iss` = `sub` check became `if false`: KILLED;
-//! - 23, lifetime: `left > MAX_ASSERTION_LIFETIME` became `>=`: KILLED (an `exp` exactly the maximum ahead);
-//! - 23, one method: the `client_secret` check became `if false`: KILLED;
-//! - 23, store: `MemoryGrantStore` keyed by `(String::new(), jti)` in `src/grants.rs`: KILLED (also in `tests/grant_store.rs`);
-//! - 4, several resources: `let [resource] = &p.resources[..]` became `p.resources.first()`: KILLED;
-//! - 4, client resources: `|| !client.resources.contains(resource)` removed: KILLED;
-//! - 6, default: `.filter(|s| client.scopes.contains(s))` became `.filter(|_| true)`: KILLED;
-//! - 6, requested: the client-allowed scope check became `if false`: KILLED;
-//! - 26, `Cache-Control: no-store` became `private`: KILLED.
+//! Mutants this test is to fail under (ADR-0003), each applied as a
+//! one-line edit, the tests run, and reverted. A line marked `7928bdf`
+//! was KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
+//! on that commit; a line marked new has not run yet. Every line is
+//! queued again at the current code, and its result there is pending:
+//! - 23, `aud`: the list check `matches!(&list[..], [serde_json::Value::String(a)] if a == issuer)` became `list.iter().any(|v| v == issuer)` in `src/token.rs` (the issuer beside a second audience): `7928bdf`;
+//! - 23, replay: `Ok(AssertionUse::Replayed) => Err(bad(..))` became `Ok((id, client))`: `7928bdf`;
+//! - 23, `iss`: the `iss` = `sub` check became `if false`: `7928bdf`;
+//! - 23, lifetime: `left > MAX_ASSERTION_LIFETIME` became `>=` (an `exp` exactly the maximum ahead): `7928bdf`;
+//! - 23, one method: the `client_secret` check became `if false`: `7928bdf`;
+//! - 23, store: `MemoryGrantStore` keyed by `(String::new(), jti)` in `src/grants.rs` (also in `tests/grant_store.rs`): `7928bdf`;
+//! - 23, `typ`: `let t = t.strip_prefix("application/").unwrap_or(&t);` became `let t = t.as_str();`: new;
+//! - 4, several resources: `let [resource] = &p.resources[..]` became `p.resources.first()`: `7928bdf`;
+//! - 4, client resources: `|| !client.resources.contains(resource)` removed: `7928bdf`;
+//! - 6, default: the default's filter became `.filter(|_| true)`: `7928bdf`, against the exact-name filter it had then;
+//! - 6, requested: the client-allowed scope check became `if false`: `7928bdf`, likewise;
+//! - 6, implications, requested: `if !scopes.satisfies(&allowed, &[name])` became `if !client.scopes.iter().any(|c| c == name)`, exact names: new;
+//! - 6, implications, default: `.filter(|s| scopes.satisfies(&allowed, &[s.as_str()]))` became `.filter(|s| client.scopes.contains(s))`: new;
+//! - 26, `Cache-Control: no-store` became `private`: `7928bdf`.
 
 mod common;
 

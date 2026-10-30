@@ -10,11 +10,14 @@
 //! ships (ADR-0003, "Storage contracts run against every backend"); a host
 //! runs `contract` against its own.
 //!
-//! Mutants this test was seen to fail under (ADR-0003), each applied as a
-//! one-line edit, the tests run, and reverted; all KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
-//! (on `7928bdf`):
-//! - 23, store: `MemoryGrantStore` keyed by `(String::new(), jti)` in `src/grants.rs`, so one client's `jti` replays another's: KILLED;
-//! - 23, replay at the endpoint: `Ok(AssertionUse::Replayed) => Err(bad(..))` became `Ok((id, client))` in `src/token.rs`: KILLED (with `tests/token_model.rs`).
+//! Mutants this test is to fail under (ADR-0003), each applied as a
+//! one-line edit, the tests run, and reverted. A line marked `7928bdf`
+//! was KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
+//! on that commit; a line marked new has not run yet. Every line is
+//! queued again at the current code, and its result there is pending:
+//! - 23, store: `MemoryGrantStore` keyed by `(String::new(), jti)` in `src/grants.rs`, so one client's `jti` replays another's: `7928bdf`;
+//! - 23, replay at the endpoint: `Ok(AssertionUse::Replayed) => Err(bad(..))` became `Ok((id, client))` in `src/token.rs` (with `tests/token_model.rs`): `7928bdf`;
+//! - 23, store expiry: `held.retain(|_, until| *until > now);` became `held.retain(|_, _| true);` in `src/grants.rs`, so a use is held past its `exp`: new.
 
 mod common;
 

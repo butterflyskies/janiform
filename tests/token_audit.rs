@@ -28,16 +28,18 @@
 //!   empty body and carries `no-store`, `Pragma: no-cache` and CORS
 //!   (rows 13 and 26).
 //!
-//! Mutants this test was seen to fail under (ADR-0003), each applied as a
-//! one-line edit, the tests run, and reverted; all KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
-//! (on `7928bdf`):
-//! - 28, `Reject` ignored: `if let OnFail::Reject(status) = e.write(..).await` became `let _ = e.write(..).await; if let OnFail::Reject(status) = OnFail::Proceed` in `src/token.rs`: KILLED.
-//!
-//! Further mutants, each applied as a one-line edit, the tests run, and
-//! reverted. All killed, in
-//! job 20261029T234139Z-taliesin-janiform-42-r2-mutants-d0326415, at 0c7d1dd (a failing target, cargo exit 101).
-//! - 26, the audit `Reject` before issuance unfinished: `return finish(status.into_response());` became `return status.into_response();` in `src/token.rs`, so no `no-store` and no CORS: killed;
-//! - 13, a grant store failure named: the `grant_store` 500's `StatusCode::INTERNAL_SERVER_ERROR.into_response()` became `(StatusCode::INTERNAL_SERVER_ERROR, "grant store backend failed: the test store is down").into_response()` in `src/token.rs`: killed.
+//! Mutants this test is to fail under (ADR-0003), each applied as a
+//! one-line edit, the tests run, and reverted. A line marked `7928bdf`
+//! was KILLED in job 20261029T163356Z-taliesin-janiform-25-inc2-mutants3-5b098192
+//! on that commit, one marked `0c7d1dd` in
+//! job 20261029T234139Z-taliesin-janiform-42-r2-mutants-d0326415
+//! on that one (a failing target, cargo exit 101), and one marked new has
+//! not run yet. Every line is queued again at the current code, and its
+//! result there is pending:
+//! - 28, `Reject` ignored: `if let OnFail::Reject(status) = e.write(..).await` became `let _ = e.write(..).await; if let OnFail::Reject(status) = OnFail::Proceed` in `src/token.rs`: `7928bdf`;
+//! - 26, the audit `Reject` before issuance unfinished: `return finish(status.into_response());` became `return status.into_response();` in `src/token.rs`, so no `no-store` and no CORS: `0c7d1dd`;
+//! - 13, a grant store failure named: the `grant_store` 500's `StatusCode::INTERNAL_SERVER_ERROR.into_response()` became `(StatusCode::INTERNAL_SERVER_ERROR, "grant store backend failed: the test store is down").into_response()` in `src/token.rs`: `0c7d1dd`;
+//! - the issuance failure's tag: `Outcome::Error(err.reason())` became `Outcome::Error("key_store")` in `src/token.rs`: new.
 
 mod common;
 
