@@ -605,10 +605,16 @@ cargo deny check                                      # advisories, bans, licens
   isolated from real identities and production credentials"
   (`docs/design.md`, "Acceptance cases"). `APP_SECRET` in `tests/common/dex.rs` is a throwaway
   that only the test Dex sees. Never put a real credential in a test.
-- **Known gaps:** two parts of ADR-0005 step 6, the audience check and
-  ID-token expiry, have no test of their own. They rely on openidconnect's
-  defaults (ADR-0005). A PR that adds those tests is welcome. Do not claim
-  coverage that does not exist.
+- **Known gaps:** one part of ADR-0005 step 6, ID-token expiry, has no
+  test of its own. It relies on openidconnect's defaults (ADR-0005). A PR
+  that adds that test is welcome. Do not claim coverage that does not
+  exist. The audience check is covered: `bad_claims_with_a_known_kid_are_not_fetched`
+  (`tests/oidc_jwks_refresh.rs`) sends a wrong audience, a wrong issuer and
+  a wrong nonce through the controlled provider's callback, and expects
+  each refused by the verifier. Its unknown-kid twin checks only that such
+  tokens earn no key fetch. The nonce check is also tested against Dex, by swapping
+  the expected nonce inside the crate
+  (`an_id_token_minted_for_another_nonce_is_rejected`, `src/oidc.rs`).
 
 ### 5.3 Code conventions (from `src/`)
 

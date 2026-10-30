@@ -124,14 +124,18 @@ has to carry. Getting this wrong opens a known set of attacks:
   `layer()`. Handlers see only a `Principal`, never tokens or claims.
 - Each numbered check, the provider-error check's place in the order, the
   cookie attributes, the logout guards and the table bound has a test that
-  fails when that piece is removed or moved. Two parts of step 6 have no
-  test of their own: the audience check and ID token expiry. They rely on
-  the openidconnect verifier's defaults. Positive flows run against a
+  fails when that piece is removed or moved. One part of step 6 has no
+  test of its own: ID token expiry. It relies on the openidconnect
+  verifier's defaults. Positive flows run against a
   real provider, a pinned Dex binary started as a local process. Negative
-  tokens (wrong issuer, unpublished key, symmetric signature) and a hung
-  token endpoint come from a small provider controlled by the test, because
-  a real provider does not produce them. The nonce check is tested by
-  swapping the expected nonce inside the crate, for the same reason.
+  tokens (wrong issuer, audience or nonce, unpublished key, symmetric
+  signature) and a hung token endpoint come from a small provider
+  controlled by the test, because a real provider does not produce them.
+  The audience and nonce checks are tested through that provider's
+  callback (`bad_claims_with_a_known_kid_are_not_fetched`,
+  `tests/oidc_jwks_refresh.rs`); its unknown-kid twin checks that such
+  tokens earn no key fetch. The nonce check is also tested against
+  Dex, by swapping the expected nonce inside the crate.
 - Pending logins are lost on restart, so users who were mid-login try again.
 - Provider-side logout (RP-initiated logout) is not covered. Janiform's
   logout ends the janiform session only.
