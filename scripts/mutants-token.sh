@@ -12,7 +12,8 @@
 #
 # `DRY=1 sh scripts/mutants-token.sh` applies and shows each edit,
 # restores the originals and runs no cargo; `DRY=check` runs only
-# `cargo check --tests` on each mutant. A full run takes a few minutes.
+# `cargo check --tests` on each mutant. `ONLY="name name"` runs the
+# baseline and only the mutants named. A full run takes a few minutes.
 #
 # Each mutant is one sed edit, applied to a copy of the original file and
 # written over the tree's file; the originals are restored before each
@@ -29,7 +30,7 @@
 
 set -u
 
-FILES="token.rs grants.rs clients.rs lib.rs"
+FILES="token.rs grants.rs clients.rs lib.rs issuer.rs"
 
 for f in Cargo.toml $(for x in $FILES; do echo "src/$x"; done); do
     if [ ! -f "$f" ]; then
@@ -53,14 +54,24 @@ trap restore EXIT
 trap 'restore; exit 130' INT TERM
 
 DRY=${DRY:-0}
+ONLY=${ONLY:-}
 killed=0
 survived=0
 other=0
 
-# cargo_target NAME TARGET: runs one test target; sets rc and log.
+# cargo_target NAME TARGET: runs one test target, or with `lib:FILTER`
+# the library's unit tests whose names match FILTER; sets rc and log.
 cargo_target() {
-    log="$ORIG/$1.$2.log"
-    cargo test --offline -j 2 --test "$2" > "$log" 2>&1
+    case $2 in
+        lib:*)
+            log="$ORIG/$1.lib.log"
+            cargo test --offline -j 2 --lib "${2#lib:}" > "$log" 2>&1
+            ;;
+        *)
+            log="$ORIG/$1.$2.log"
+            cargo test --offline -j 2 --test "$2" > "$log" 2>&1
+            ;;
+    esac
     rc=$?
 }
 
@@ -69,10 +80,11 @@ baseline=pass
 if [ "$DRY" != 0 ]; then
     baseline="not run (DRY)"
 else
-    for t in token_model grant_store token_endpoint token_audit; do
+    for t in token_model grant_store token_endpoint token_audit \
+        lib:each_issuance_failure_has_its_documented_tag; do
         cargo_target baseline "$t"
         if [ "$rc" -ne 0 ]; then
-            baseline="FAIL ($t, exit $rc, $ORIG/baseline.$t.log)"
+            baseline="FAIL ($t, exit $rc, $log)"
             break
         fi
     done
@@ -85,6 +97,12 @@ mutant() {
     file=$2
     expr=$3
     shift 3
+    if [ -n "$ONLY" ]; then
+        case " $ONLY " in
+            *" $name "*) ;;
+            *) return ;;
+        esac
+    fi
     restore
     sed "$expr" "$ORIG/$file" > "src/$file"
     if cmp -s "$ORIG/$file" "src/$file"; then
@@ -227,6 +245,12 @@ mutant issue-tag token.rs \
     's#Outcome::Error(err\.reason())#Outcome::Error("key_store")#' \
     token_audit
 
+# The issuance failure's tag: the random generator's failure tagged
+# not_configured.
+mutant issue-tag-random issuer.rs \
+    's#IssueError::Keys(SigningKeyError::Random(_)) => "random",#IssueError::Keys(SigningKeyError::Random(_)) => "not_configured",#' \
+    lib:each_issuance_failure_has_its_documented_tag
+
 # ----- tests/token_endpoint.rs -----
 
 # 27, cookie: /token refuses a request that carries a cookie.
@@ -252,6 +276,11 @@ mutant jwks-failing token.rs \
 # expires_in from the assertion maximum, not the configured lifetime.
 mutant expires-in token.rs \
     's#e\.server\.config\.access_token_ttl()\.as_secs(),#MAX_ASSERTION_LIFETIME.as_secs(),#' \
+    token_endpoint
+
+# 23, one key by kid: an assertion with no kid takes the first key.
+mutant 23-key-choice token.rs \
+    's#^        (Some(k), None) => k,$#        (Some(k), _) => k,#' \
     token_endpoint
 
 # Registration: a key with no kid beside another is accepted.
