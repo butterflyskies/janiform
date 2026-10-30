@@ -194,6 +194,30 @@ async fn an_authorization_header_is_refused_with_its_scheme() {
     assert_eq!(again.status, StatusCode::OK, "{}", again.text());
 }
 
+/// The scheme echoed in `WWW-Authenticate` is the one the client used, in
+/// its canonical case, and only a scheme janiform knows: `Bearer` for a
+/// bearer header, `Basic` for `basic` in lower case, and no header for
+/// another scheme. Each is `invalid_client`, 401.
+#[tokio::test]
+async fn the_echoed_scheme_is_the_clients_own_and_only_a_known_one() {
+    let k = known();
+    let h = host(&k, AuditMode::DiagnosticOnly).await;
+    for (i, (sent, echoed)) in [
+        ("Bearer x", Some("Bearer")),
+        ("basic aW5kZXhlcjpz", Some("Basic")),
+        ("Digest x", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let f = form(&assertion(&k[0], &format!("scheme-{i}"), T0), MCP, None);
+        let got = post_token(&h.router, &f, &[("authorization", sent)]).await;
+        assert_eq!(got.status, StatusCode::UNAUTHORIZED, "{sent}");
+        assert_eq!(got.json(), json!({ "error": "invalid_client" }), "{sent}");
+        assert_eq!(got.header("www-authenticate"), echoed, "{sent}");
+    }
+}
+
 /// The success response: RFC 6749 section 5.1 JSON, no-store, and the
 /// legacy `Pragma: no-cache` the same section requires.
 #[tokio::test]
