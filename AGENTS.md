@@ -218,7 +218,8 @@ here weakens what a refusal, a forged logout or a full table may change.
     - Token, client credentials: validate (`use_assertion` included), then
       write, then sign and answer. If signing then fails, a second
       `Error` record follows, tagged by what failed (`key_store`, `random`
-      or `clock`; `IssueError::reason` in `src/issuer.rs`).
+      or `clock`, or, should an invariant the endpoint checked break, that
+      check's tag; `IssueError::reason` in `src/issuer.rs`).
 
     Moving a write across its state change breaks what `Reject` can promise.
 21. **What `Reject` does to a response.** A rejected request never gains a

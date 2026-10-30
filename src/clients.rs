@@ -128,7 +128,10 @@ pub enum ClientError {
         /// The id given twice.
         id: String,
     },
-    /// A client's key set is not a set of Ed25519 public keys.
+    /// A client's key set could not verify an assertion: it is not a
+    /// set of Ed25519 public keys of more than small order, or, though
+    /// each key is valid, it gives a key id twice, or holds a key with no
+    /// key id beside another key, which no assertion could choose.
     #[error("client {id:?} has an invalid key set: {reason}")]
     InvalidKeys {
         /// The client.

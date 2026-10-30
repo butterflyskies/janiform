@@ -51,7 +51,10 @@ release has to change.
   `grant_store`, and for issuance that fails after the request was
   allowed, a second record tagged by what failed: `key_store` (the key
   ring could not be read or written), `random` (no key could be made) or
-  `clock` (the host clock reads before 1970). The `janiform::audit` event carries
+  `clock` (the host clock reads before 1970), or, should an invariant
+  the endpoint checked break, that check's tag (`unknown_resource`,
+  `undeclared_scope`, `unknown_upstream`, `empty_identifier`,
+  `not_configured`). The `janiform::audit` event carries
   `point = "token"`.
 - The issuer core of janiform's own authorization server (#25, increment
   1). `Janiform::with_authorization_server(AuthorizationServerConfig,
