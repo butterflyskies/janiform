@@ -114,15 +114,16 @@ ends the grant).
   can still be accepted, and lives until that token's `exp` plus 60 s
   (D12, D12a). So live entries ≤ 3 × (`I` × `T` + `B`) per instance, with
   `T` = access token lifetime + 60 s (360 s by default): 3 × (100 × 360
-  + 1,000) = 111,000 at the defaults. Clocks ahead by up to 60 s can
-  bring 60 s of refill forward once, which in the worst case adds `I` ×
-  60 s inside the brackets (D35). An instance whose clock is more than
+  + 1,000) = 111,000 at the defaults with clocks in step. Clocks ahead
+  by up to 60 s can bring 60 s of refill forward once, so the bound at
+  the defaults is 3 × (100 × 420 + 1,000) = 129,000 (D35). An instance whose clock is more than
   60 s off is not held to the bound jointly with the others until its
   clock is fixed, though it never freezes their issuance (D35): alert on
   drift (below). A changed access token lifetime moves
   `T`, and with it the bound.
-- **Client assertions held:** at most `I` × (5 min + 60 s) + `B` =
-  37,000 `jti` entries in the store at the defaults (D35).
+- **Client assertions held:** at most `I` × (5 min + 60 s + 60 s of
+  skew) + `B` = 100 × 420 + 1,000 = 43,000 `jti` entries in the store at
+  the defaults (37,000 with clocks in step; D35).
 - **Published key set:** up to three keys in normal rotation, Retired,
   Current and Next. A manual rotation inside an earlier key's Retired
   window keeps each Retired key until its own window ends, so there may
@@ -213,7 +214,11 @@ its client's share. The audit record is `Rejected`, tagged
 `issuance_limit`. A `/token` client retries after `Retry-After`. One
 client answered 503 while others are issued tokens is over its share:
 a client misbehaving, or a captured assertion being replayed until its
-`exp` (D35); a new assertion of its own succeeds once its share refills. A `/revoke` client must
+`exp` (D35). While the replays go on they can keep its share empty;
+once the captured assertion has expired, its own new assertion succeeds
+when its share has regained a charge. An instance whose clock is behind
+another's by up to 60 s can also wait up to that much longer for a
+bucket the other emptied; `Retry-After` counts it. A `/revoke` client must
 assume the token is still live and retry after `Retry-After` (RFC 7009
 section 2.2.1). Revoking a grant or a person is never limited: its list
 entry is always written while it has live tokens.

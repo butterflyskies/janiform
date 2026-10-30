@@ -1037,7 +1037,7 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 | `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12) |
 | `revoke_token(issuer, jti, until)` / `revocations_since(cursor)` | the revocation list: an entry is written with its expiry; the read returns entries after a cursor, for the poll (D12) |
 | `use_assertion(client, jti, exp, now) -> Fresh \| Replayed` | compare-and-set: at most one caller gets `Fresh` for a client's `jti`, which is then refused as `Replayed` until its `exp` (D21) and kept until `exp` + 60 s, so a caller whose clock is ahead cannot drop a use another instance still sees as live. A `jti` is at most 256 bytes (`MAX_JTI_BYTES`). Entries are bounded by the assertions accepted within the maximum assertion lifetime (D34) plus 60 s; where the `/token` bucket (D12a) is charged, and so the bound under load, is D35, below |
-| `charge_issuance(client, limit, now) -> Charged \| Exhausted { retry_after }` | one linearizable step over two token buckets, the deployment's and `client`'s share (D12a, D35): each kept as `full_at`, the instant it is full again (none: full); a charge is taken at `t`, the later of `now` and the store's clock (the `t` of its last charge) while that clock is at most 60 s (`MAX_CLOCK_SKEW`) past `now`, else `now`; each of the two buckets' `full_at` is lowered to at most `t + C × T` (never more than empty) and kept, whatever the answer; with capacity `C` and interval `T`, a charge fits from `start` = max(`full_at`, `t`) when `start + T − t ≤ C × T`; when it fits both, both become `start + T` and the clock `t`, otherwise nothing more changes and `retry_after` is the longer wait. A clock behind is neither refused for the skew nor refills more; a clock far ahead empties at most the buckets it charged, which refill on the other clocks. A client's bucket may be forgotten once full at the store's clock. Of concurrent charges, no more succeed than the buckets hold |
+| `charge_issuance(client, limit, now) -> Charged \| Exhausted { retry_after }` | one linearizable step over two token buckets, the deployment's and `client`'s share (D12a, D35): each kept as `full_at`, the instant it is full again (none: full); a charge is taken at `t`, the later of `now` and the store's clock (the `t` of its last charge) while that clock is at most 60 s (`MAX_CLOCK_SKEW`) past `now`, else `now`; each of the two buckets' `full_at` is lowered to at most `t + C × T` (never more than empty) and kept, whatever the answer; with capacity `C` and interval `T`, a charge fits from `start` = max(`full_at`, `t`) when `start + T − t ≤ C × T`; when it fits both, both become `start + T` and the clock `t`, otherwise nothing more changes and `retry_after` is the longer wait. `retry_after` is the wait on the caller's own clock. A clock behind sees the buckets as the clock ahead left them, and refills nothing more: a bucket holding charges serves it, one the clock ahead emptied makes it wait up to the skew longer; a clock far ahead empties at most the buckets it charged, which refill on the other clocks. A client's bucket may be forgotten once full at the store's clock. Of concurrent charges, no more succeed than the buckets hold |
 | `consent` / `put_consent` / `revoke_consent` | remembered consent (D13): a read, and two single writes keyed by principal, client and resource; `put_consent` only for a pre-registered client |
 
 **Where the `/token` bucket is charged** (**Decided (D35)**; the
@@ -1093,7 +1093,10 @@ charge is in `authenticate` (`src/token.rs`), after the signature,
 `aud`, `exp` and `nbf` checks and the `jti`'s presence and length, and
 before `use_assertion`. Over the limit `/token` answers 503 with
 `Retry-After` in whole seconds, rounded up and at least 1 (D12a), and
-no body, since it is not an RFC 6749 error; its audit record is
+no body, since it is not an RFC 6749 error (`Retry-After` is not
+listed in `Access-Control-Expose-Headers`, so a browser-based client
+cannot read it: no such client exists before increment 3, which should
+expose it); its audit record is
 `Rejected`, tagged `issuance_limit`, with no client, like every refusal
 before `use_assertion`. A refused request records no `jti`, so the same
 assertion succeeds once the bucket refills.
@@ -1109,20 +1112,34 @@ need not know it exists; janiform#43). Each is an optional
 | client share, `with_client_share` | 1/10: 100 at once and 10 a second per client | a service account asks once per lifetime per worker, so 100 at once covers a fleet's restart; one client, or one replayed assertion, cannot spend more than a tenth of the deployment's issuance |
 
 `with_authorization_server` refuses a zero rate or capacity, a share
-outside (0, 1], and a share of under one request of `B`. At the
-defaults, with `T` = 360 s, D12a's revocation list holds at most 3 ×
-(100 × 360 + 1,000) = 111,000 entries, and `use_assertion` at most 100
-× (300 + 60) + 1,000 = 37,000. The buckets refill on the latest of the
+outside (0, 1], and a share of under one request of `B`.
+
+**Bounds at the defaults.** `T` = 360 s (the 5-minute token lifetime
+plus 60 s), and `L` + 60 s = 360 s for a `jti` (D34). With every clock
+agreeing, D12a's revocation list holds at most 3 × (100 × 360 + 1,000)
+= 3 × 37,000 = 111,000 entries, and `use_assertion` at most 100 × 360 +
+1,000 = 37,000. With clocks up to 60 s apart (below), a window holds 60
+s more refill: 3 × (100 × (360 + 60) + 1,000) = 3 × 43,000 = **129,000**
+entries, and 100 × 420 + 1,000 = **43,000** `jti` entries. Those are the
+bounds; the first pair holds only with clocks in step.
+
+The buckets refill on the latest of the
 callers' host clocks within the runbook's skew: the store takes each
 charge at the later of its `now` and its own clock, the time of its
 last charge, while that clock is at most 60 s (`MAX_CLOCK_SKEW`) past
 `now`. A call from an instance whose clock is behind (by up to 60 s,
 the multi-instance runbook, item 4) then sees the buckets as the
-instance ahead left them: measured on its own clock they would look up
-to 60 s from full, and it would refuse every request for the skew. The
-price is that a clock ahead brings at most 60 s of refill forward,
+instance ahead left them. While they hold charges it is served: on its
+own clock they would look up to 60 s from full, and it would refuse
+every request for the skew. When the instance ahead has emptied a
+bucket and gone quiet, though, the bucket refills on the time of that
+instance's last charge, and the caller behind waits up to the skew
+longer than a caller in step would; `retry_after`, and so
+`Retry-After`, counts that wait on the caller's own clock, so a client
+is not sent back once a second to be refused. The price of the other
+direction is that a clock ahead brings at most 60 s of refill forward,
 once, so over any window `W` the deployment issues at most `I × (W +
-60 s) + B`: in the worst case the bounds above take `T` + 60 s for `T`.
+60 s) + B`, the bounds above.
 
 A store clock more than 60 s past a caller's `now` (an instance whose
 clock jumped ahead: an NTP step, a resumed virtual machine) is not
@@ -1307,7 +1324,9 @@ rule ends it.
     `exp` present and within the maximum lifetime, and `jti` present. An
     assertion that differs in exactly one of these, or uses another
     client's key, or another authentication method, is refused with
-    `invalid_client`. A `jti` is accepted at most once per client until its
+    `invalid_client`, except over the issuance limit (31), which answers
+    503 for an assertion that passed the checks before it. A `jti` is
+    accepted at most once per client until its
     assertion's `exp`, under any concurrency and across instances sharing a
     store whose clocks are within 60 s of each other (`use_assertion`). A
     `jti` over 256 bytes is `invalid_client`, and the store is never asked

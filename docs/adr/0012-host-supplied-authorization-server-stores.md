@@ -111,8 +111,10 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     capacity `C` and interval `T` from `limit`, a charge fits from
     `start` = max(`full_at`, `t`) when `start + T − t ≤ C × T`, and when
     it fits both, both become `start + T` and the clock `t`. Otherwise
-    nothing more changes and the answer names the wait. The limit is an argument, so
-    the store holds state and janiform the configuration.
+    nothing more changes and the answer names the wait on the caller's
+    own clock: `t − now` longer for a caller behind, since a bucket the
+    clock ahead emptied refills on that clock's time. The limit is an
+    argument, so the store holds state and janiform the configuration.
   - **Admission limits.** Authentication bounds who writes, not how
     often. The store holds a cap on live codes and on live grants, per
     principal and per client: `put_code`, and the grant reservation in
