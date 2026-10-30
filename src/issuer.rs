@@ -367,6 +367,25 @@ pub(crate) enum IssueError {
     Clock,
 }
 
+impl IssueError {
+    /// The stable reason tag of the token endpoint's `Error` record when
+    /// issuance fails after the request was allowed (D27). The four
+    /// request checks repeat ones the endpoint made already, so their
+    /// tags mark a broken invariant, not a refusal.
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            IssueError::Keys(SigningKeyError::Store(_) | SigningKeyError::Contended) => "key_store",
+            IssueError::Keys(SigningKeyError::Random(_)) => "random",
+            IssueError::Keys(SigningKeyError::NotConfigured) => "not_configured",
+            IssueError::Clock => "clock",
+            IssueError::UnknownResource => "unknown_resource",
+            IssueError::UndeclaredScope => "undeclared_scope",
+            IssueError::UnknownUpstream => "unknown_upstream",
+            IssueError::EmptyIdentifier => "empty_identifier",
+        }
+    }
+}
+
 impl AuthorizationServer {
     /// Issues one access token (ADR-0013): a compact JWS whose header is
     /// exactly `alg` `EdDSA`, `typ` `at+jwt` and the Current key's `kid`,

@@ -21,8 +21,9 @@
 //! - A store that fails: the grant store's failure is a 500 with an
 //!   `Error` record (`grant_store`) and no token; a key store failing
 //!   after the request was allowed is a 500 with a second record, `Error`
-//!   (`key_store`), after the `Ok` one, and no token. A host `Reject` on
-//!   either record replaces the 500.
+//!   (`key_store`), after the `Ok` one, and no token; a host clock before
+//!   1970 gives the same answer with that record tagged `clock`. A host
+//!   `Reject` on either record replaces the 500.
 //! - Each of those answers, the 500s and a host `Reject`'s status, has an
 //!   empty body and carries `no-store`, `Pragma: no-cache` and CORS
 //!   (rows 13 and 26).
@@ -43,15 +44,18 @@ mod common;
 use std::sync::Arc;
 
 use http::StatusCode;
-use janiform::{AuditMode, AuditOutcome, AuditPoint, IssuerId, OnFail, SubjectId};
+use janiform::{
+    AuditMode, AuditOutcome, AuditPoint, IssuerId, ManualClock, MemoryGrantStore,
+    MemorySigningKeyStore, OnFail, SubjectId,
+};
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use serde_json::json;
 
 use common::audit::{Decide, Gate, Sink};
 use common::token::{
-    assertion, form, host, known, post_token, router_on, stranger_key, Answer, FailingGrantStore,
-    FailingKeyStore, ISSUER, MCP, T0,
+    assertion, form, host, host_on, known, post_token, router_on, stranger_key, Answer,
+    FailingGrantStore, FailingKeyStore, ISSUER, MCP, T0,
 };
 use common::trace::{install, install_all, Collect, CollectAll};
 
@@ -519,6 +523,47 @@ async fn a_key_store_failing_after_the_allow_writes_a_second_error_record() {
         vec![
             (AuditPoint::Token, AuditOutcome::Ok, None),
             (AuditPoint::Token, AuditOutcome::Error, Some("key_store")),
+        ]
+    );
+}
+
+/// Issuance that fails after the request was allowed is tagged by what
+/// failed, not always `key_store`: with the host clock before 1970, no
+/// `iat` can be written, and the second record is `Error` tagged `clock`.
+/// The answer is the same bare 500.
+#[tokio::test]
+async fn a_host_clock_before_1970_tags_the_second_record_clock() {
+    let k = known();
+    let sink = Sink::acking();
+    let before = std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(1);
+    let h = host_on(
+        &k,
+        required(sink.clone(), Decide::new(OnFail::Proceed)),
+        Arc::new(ManualClock::new(before)),
+        Arc::new(MemorySigningKeyStore::default()),
+        Arc::new(MemoryGrantStore::default()),
+    )
+    .await;
+    // Made at the epoch and good for 60 s: its `exp` is 61 s after the
+    // host clock, within the maximum assertion lifetime.
+    let got = post_token(
+        &h.router,
+        &form(&assertion(&k[0], "pre", 0), MCP, None),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        got.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        got.text()
+    );
+    assert_eq!(bare(&got), Ok(()));
+    assert_eq!(
+        sink.summary(),
+        vec![
+            (AuditPoint::Token, AuditOutcome::Ok, None),
+            (AuditPoint::Token, AuditOutcome::Error, Some("clock")),
         ]
     );
 }

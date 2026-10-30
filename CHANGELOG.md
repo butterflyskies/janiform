@@ -45,7 +45,10 @@ release has to change.
   and written like any refusal. Refusal tags:
   `invalid_request`, `unsupported_grant_type`, `invalid_client`,
   `unauthorized_client`, `invalid_target`, `invalid_scope`; error tags
-  `grant_store` and `key_store`. The `janiform::audit` event carries
+  `grant_store`, and for issuance that fails after the request was
+  allowed, a second record tagged by what failed: `key_store` (the key
+  ring could not be read or written), `random` (no key could be made) or
+  `clock` (the host clock reads before 1970). The `janiform::audit` event carries
   `point = "token"`.
 - The issuer core of janiform's own authorization server (#25, increment
   1). `Janiform::with_authorization_server(AuthorizationServerConfig,

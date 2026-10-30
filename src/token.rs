@@ -320,8 +320,10 @@ async fn token(
         Err(err) => {
             tracing::warn!(error = %crate::oidc::error_chain(&err), "access token could not be issued");
             // A second record, as the callback writes when its save fails
-            // (ADR-0006): the first said the request was allowed.
-            let decision = e.audit(Outcome::Error("key_store"), &facts).await;
+            // (ADR-0006): the first said the request was allowed. Its tag
+            // names the failure: `key_store` for the key ring, `clock` for
+            // a host clock before 1970, and so on (`IssueError::reason`).
+            let decision = e.audit(Outcome::Error(err.reason()), &facts).await;
             finish(overrule(
                 decision,
                 StatusCode::INTERNAL_SERVER_ERROR.into_response(),

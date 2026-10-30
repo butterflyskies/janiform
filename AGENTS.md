@@ -217,7 +217,8 @@ here weakens what a refusal, a forged logout or a full table may change.
     - Check: evaluate, then write and await the sink, then return.
     - Token, client credentials: validate (`use_assertion` included), then
       write, then sign and answer. If signing then fails, a second
-      `Error`/`key_store` record follows.
+      `Error` record follows, tagged by what failed (`key_store`, `random`
+      or `clock`; `IssueError::reason` in `src/issuer.rs`).
 
     Moving a write across its state change breaks what `Reject` can promise.
 21. **What `Reject` does to a response.** A rejected request never gains a
