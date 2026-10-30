@@ -575,10 +575,9 @@ async fn authenticate<'e>(
         _ => return Err(bad("no single key")),
     };
     let signature = b64.decode(s).map_err(|_| bad("the signature"))?;
-    let public = ed25519_dalek::VerifyingKey::from_bytes(&key.x).map_err(|_| bad("the key"))?;
     let signature =
         ed25519_dalek::Signature::from_slice(&signature).map_err(|_| bad("the signature"))?;
-    public
+    key.public
         .verify_strict(&assertion.as_bytes()[..h.len() + 1 + c.len()], &signature)
         .map_err(|_| bad("the signature"))?;
     let issuer = e.server.config.issuer();

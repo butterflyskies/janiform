@@ -39,9 +39,13 @@ impl Client {
     /// that could authenticate as the client.
     ///
     /// Each key is an Ed25519 public key: `kty` `OKP`, `crv` `Ed25519` and
-    /// a 32-byte `x`, with no private member `d`; `use`, when present, is
-    /// `sig`, and `alg`, when present, is `EdDSA`. Key ids, when given, are
-    /// distinct. [`Clients::new`] checks the set.
+    /// a 32-byte `x` that encodes a point of the curve of more than small
+    /// order, with no private member `d`; `use`, when present, is `sig`,
+    /// and `alg`, when present, is `EdDSA`. In a set of more than one key,
+    /// every key has a `kid`, and no two share one: an assertion names its
+    /// key by `kid`, or with none uses the client's only key, so a key
+    /// without one beside another could never verify. [`Clients::new`]
+    /// checks the set.
     ///
     /// The client is allowed no scope, no resource and no grant until
     /// [`Client::scopes`], [`Client::resources`] and
@@ -138,8 +142,8 @@ pub enum ClientError {
 #[derive(Clone)]
 pub(crate) struct ClientKey {
     pub(crate) kid: Option<String>,
-    /// The raw 32-byte public key.
-    pub(crate) x: [u8; 32],
+    /// The public key, decoded once at registration.
+    pub(crate) public: ed25519_dalek::VerifyingKey,
 }
 
 /// A client as the token endpoint reads it.
@@ -174,8 +178,10 @@ impl Clients {
     /// [`ClientError::DuplicateId`] for an id given twice, and
     /// [`ClientError::InvalidKeys`] for a key set that is not JSON, holds no
     /// key, or holds a key that is not an Ed25519 public key as
-    /// [`Client::private_key_jwt`] describes, a private member, or a key id
-    /// twice. Whether each client's scopes are declared and its resources
+    /// [`Client::private_key_jwt`] describes, a private member, a key id
+    /// twice, or, beside another key, a key with no key id: a set no
+    /// assertion could verify against is refused here, not at every
+    /// request. Whether each client's scopes are declared and its resources
     /// configured is checked by
     /// [`Janiform::with_authorization_server`](crate::Janiform::with_authorization_server).
     pub fn new(clients: impl IntoIterator<Item = Client>) -> Result<Self, ClientError> {
@@ -253,6 +259,12 @@ fn parse_keys(jwks: &str) -> Result<Vec<ClientKey>, String> {
             })
             .and_then(|x| x.try_into().ok())
             .ok_or("a key's \"x\" is not 32 bytes, base64url")?;
+        // `verify_strict` refuses a small-order public key (D32), so such
+        // a key could verify nothing.
+        let public = ed25519_dalek::VerifyingKey::from_bytes(&x)
+            .ok()
+            .filter(|k| !k.is_weak())
+            .ok_or("a key's \"x\" is not an Ed25519 point of more than small order")?;
         let kid = match text("kid") {
             None => None,
             Some(Ok(kid)) => Some(kid.to_string()),
@@ -261,7 +273,13 @@ fn parse_keys(jwks: &str) -> Result<Vec<ClientKey>, String> {
         if kid.is_some() && keys.iter().any(|k| k.kid == kid) {
             return Err("a key id is given twice".into());
         }
-        keys.push(ClientKey { kid, x });
+        keys.push(ClientKey { kid, public });
+    }
+    // An assertion with no `kid` needs the client's only key, and one with
+    // a `kid` finds only a key that has it: beside another key, a key with
+    // no `kid` is never chosen.
+    if keys.len() > 1 && keys.iter().any(|k| k.kid.is_none()) {
+        return Err("a key has no \"kid\" beside another key".into());
     }
     Ok(keys)
 }

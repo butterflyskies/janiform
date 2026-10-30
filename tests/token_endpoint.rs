@@ -565,12 +565,28 @@ fn key_set(jwk: serde_json::Value) -> String {
     json!({ "keys": [jwk] }).to_string()
 }
 
+/// A JWK `x` encoding `y` as RFC 8032, section 5.1.2 does, little-endian
+/// with the sign bit of `x` clear: `y` = 1 is the identity point, of order
+/// 1, and `y` = 2 is on no point of the curve, since (y² − 1) / (d·y² + 1)
+/// is then not a square mod 2^255 − 19.
+fn point_x(y: u8) -> String {
+    let mut b = [0u8; 32];
+    b[0] = y;
+    base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, b)
+}
+
 #[test]
 fn a_client_with_a_bad_key_set_or_id_is_refused() {
     let good = ClientKey::new(1, Some("k"));
     let x = good.x();
     let ok = Clients::new([Client::private_key_jwt("svc", jwks(&[&good]))]);
     assert!(ok.is_ok());
+    // Two keys, each with its own key id, are a usable set.
+    let two = Clients::new([Client::private_key_jwt(
+        "svc",
+        jwks(&[&good, &ClientKey::new(2, Some("k2"))]),
+    )]);
+    assert!(two.is_ok(), "{two:?}");
     for (jwks_text, what) in [
         ("not json".to_string(), "not JSON"),
         (json!({}).to_string(), "no keys member"),
@@ -607,6 +623,30 @@ fn a_client_with_a_bad_key_set_or_id_is_refused() {
             ] })
             .to_string(),
             "a key id twice",
+        ),
+        (
+            json!({ "keys": [
+                { "kty": "OKP", "crv": "Ed25519", "x": x },
+                { "kty": "OKP", "crv": "Ed25519", "x": ClientKey::new(2, None).x() },
+            ] })
+            .to_string(),
+            "two keys with no key id",
+        ),
+        (
+            json!({ "keys": [
+                { "kty": "OKP", "crv": "Ed25519", "x": x, "kid": "k" },
+                { "kty": "OKP", "crv": "Ed25519", "x": ClientKey::new(2, None).x() },
+            ] })
+            .to_string(),
+            "a key with no key id beside another",
+        ),
+        (
+            key_set(json!({ "kty": "OKP", "crv": "Ed25519", "x": point_x(1) })),
+            "the identity point, of small order",
+        ),
+        (
+            key_set(json!({ "kty": "OKP", "crv": "Ed25519", "x": point_x(2) })),
+            "a y with no point on the curve",
         ),
     ] {
         let got = Clients::new([Client::private_key_jwt("svc", jwks_text)]);

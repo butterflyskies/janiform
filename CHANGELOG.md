@@ -36,7 +36,9 @@ release has to change.
   compare-and-set answering `AssertionUse::Fresh` once per client and
   `jti` and `Replayed` until `exp`; `GrantStoreError`; and
   `MemoryGrantStore`. `Clients::new` refuses an empty or repeated id and
-  a key set that is not Ed25519 public keys (`ClientError`).
+  a key set no assertion could verify against (`ClientError`): one that
+  is not Ed25519 public keys, holds an `x` that is not a curve point of
+  more than small order, or, beside another key, a key with no `kid`.
 - `AuditPoint::Token`: each token request writes one record, before
   anything is signed, so a host `Reject` leaves no token; a body over
   axum's 2 MiB limit is refused by the endpoint, 413 `invalid_request`,
