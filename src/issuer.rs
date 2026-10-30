@@ -296,16 +296,16 @@ impl AuthorizationServer {
 
 /// Who a token is issued to (ADR-0017).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "built by /token from increment 2; tests build it now (D26)"
-    )
-)]
 pub(crate) enum Holder {
     /// A person, signed in through the upstream provider: `sub` is the
     /// upstream subject, and `jf_idp` names the upstream issuer.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "built by the authorization code grant from increment 3; tests build it now (D26)"
+        )
+    )]
     User {
         subject: String,
         upstream: String,
@@ -367,13 +367,6 @@ impl AuthorizationServer {
     /// signing (ADR-0014).
     ///
     /// Crate-internal: no public function mints a token (D26).
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "called by /token from increment 2; tests call it now (D26)"
-        )
-    )]
     pub(crate) async fn issue(
         &self,
         req: &TokenRequest,
