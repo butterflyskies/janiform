@@ -821,8 +821,9 @@ fn the_models_corners_are_each_visited() {
 
 /// A client allowed a scope is allowed every scope it implies (ADR-0015):
 /// `reporter`, allowed `admin` and `calendar:read`, is granted
-/// `notes:read` and `notes:write` when it asks for them, and the default
-/// `notes:read` when it asks for nothing, each name as asked. `indexer`,
+/// `notes:read` and `notes:write` when it asks for them, each name as
+/// asked, and the whole default, `notes:read` and `calendar:read`, when it
+/// asks for nothing. `indexer`,
 /// allowed `notes:write` and `notes:read`, is still refused `admin`, which
 /// implies them and is not implied by them. Matching names exactly, not
 /// through the implications, fails the first three requests.
