@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use crate::principal::ClientId;
 use crate::BoxFut;
 
 /// The outcome of [`GrantStore::use_assertion`].
@@ -59,7 +60,7 @@ pub trait GrantStore: Send + Sync + 'static {
     /// assertion lifetime.
     fn use_assertion<'a>(
         &'a self,
-        client: &'a str,
+        client: &'a ClientId,
         jti: &'a str,
         exp: SystemTime,
         now: SystemTime,
@@ -88,7 +89,7 @@ impl MemoryGrantStore {
 impl GrantStore for MemoryGrantStore {
     fn use_assertion<'a>(
         &'a self,
-        client: &'a str,
+        client: &'a ClientId,
         jti: &'a str,
         exp: SystemTime,
         now: SystemTime,
@@ -98,7 +99,7 @@ impl GrantStore for MemoryGrantStore {
             // Uses whose `exp` has passed are dead: forget them, so the map
             // holds only assertions that could still be presented.
             held.retain(|_, until| *until > now);
-            match held.entry((client.to_string(), jti.to_string())) {
+            match held.entry((client.as_str().to_string(), jti.to_string())) {
                 std::collections::hash_map::Entry::Occupied(_) => AssertionUse::Replayed,
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(exp);

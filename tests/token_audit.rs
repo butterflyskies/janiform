@@ -45,7 +45,7 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use janiform::{
-    AuditMode, AuditOutcome, AuditPoint, IssuerId, ManualClock, MemoryGrantStore,
+    AuditMode, AuditOutcome, AuditPoint, ClientId, IssuerId, ManualClock, MemoryGrantStore,
     MemorySigningKeyStore, OnFail, SubjectId,
 };
 use proptest::prelude::*;
@@ -123,7 +123,7 @@ async fn each_token_request_writes_one_record_with_its_details() {
 
     let r = &records[0];
     assert_eq!((r.outcome, r.reason), (AuditOutcome::Ok, None));
-    assert_eq!(r.client_id.as_deref(), Some("indexer"));
+    assert_eq!(r.client_id.as_ref().map(ClientId::as_str), Some("indexer"));
     assert_eq!(r.grant_type, Some("client_credentials"));
     assert_eq!(r.scope.as_deref(), Some("notes:write"));
     assert_eq!(r.audience.as_deref(), Some(MCP));
@@ -144,14 +144,14 @@ async fn each_token_request_writes_one_record_with_its_details() {
         (r.outcome, r.reason),
         (AuditOutcome::Rejected, Some("unauthorized_client"))
     );
-    assert_eq!(r.client_id.as_deref(), Some("dormant"));
+    assert_eq!(r.client_id.as_ref().map(ClientId::as_str), Some("dormant"));
 
     let r = &records[3];
     assert_eq!(
         (r.outcome, r.reason),
         (AuditOutcome::Rejected, Some("invalid_target"))
     );
-    assert_eq!(r.client_id.as_deref(), Some("indexer"));
+    assert_eq!(r.client_id.as_ref().map(ClientId::as_str), Some("indexer"));
     assert_eq!(r.scope, None);
 }
 
@@ -491,13 +491,19 @@ async fn a_key_store_failing_after_the_allow_writes_a_second_error_record() {
     assert_eq!(records.len(), 3, "{records:?}");
     let (first, second) = (&records[1], &records[2]);
     assert_eq!((first.outcome, first.reason), (AuditOutcome::Ok, None));
-    assert_eq!(first.client_id.as_deref(), Some("indexer"));
+    assert_eq!(
+        first.client_id.as_ref().map(ClientId::as_str),
+        Some("indexer")
+    );
     assert_eq!(
         (second.outcome, second.reason),
         (AuditOutcome::Error, Some("key_store"))
     );
     assert_eq!(second.point, AuditPoint::Token);
-    assert_eq!(second.client_id.as_deref(), Some("indexer"));
+    assert_eq!(
+        second.client_id.as_ref().map(ClientId::as_str),
+        Some("indexer")
+    );
     assert_eq!(second.grant_type, Some("client_credentials"));
 
     let keys = Arc::new(FailingKeyStore::default());

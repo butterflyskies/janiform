@@ -20,10 +20,11 @@ use axum::Router;
 use base64::Engine as _;
 use http::{header, HeaderMap, Request, StatusCode};
 use janiform::{
-    require_principal, AssertionUse, AuditMode, AuthorizationServerConfig, BoxFut, Client, Clients,
-    CompareAndSet, Config, DefaultScopes, GrantStore, GrantStoreError, Janiform, KeyRing,
-    KeyStoreError, ManualClock, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore,
-    Principal, ProtectedResource, ProviderConfig, Scope, Scopes, SessionStore, SigningKeyStore,
+    require_principal, AssertionUse, AuditMode, AuthorizationServerConfig, BoxFut, Client,
+    ClientId, Clients, CompareAndSet, Config, DefaultScopes, GrantStore, GrantStoreError, Janiform,
+    KeyRing, KeyStoreError, ManualClock, MemoryGrantStore, MemorySessionStore,
+    MemorySigningKeyStore, Principal, ProtectedResource, ProviderConfig, Scope, Scopes,
+    SessionStore, SigningKeyStore,
 };
 use openidconnect::url::form_urlencoded;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -407,7 +408,7 @@ pub struct FailingGrantStore;
 impl GrantStore for FailingGrantStore {
     fn use_assertion<'a>(
         &'a self,
-        _client: &'a str,
+        _client: &'a ClientId,
         _jti: &'a str,
         _exp: SystemTime,
         _now: SystemTime,

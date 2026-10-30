@@ -32,7 +32,10 @@ release has to change.
   now lists `token_endpoint`, `jwks_uri`, `grant_types_supported`,
   `token_endpoint_auth_methods_supported` and
   `token_endpoint_auth_signing_alg_values_supported`.
-- `GrantStore` with `use_assertion(client, jti, exp, now)`, a
+- `ClientId`, a client id as a type of its own beside `SubjectId` and
+  `IssuerId`, taken by `GrantStore::use_assertion` and held in
+  `AuditRecord::client_id`, so a client id and a `jti` cannot be swapped.
+- `GrantStore` with `use_assertion(client: &ClientId, jti, exp, now)`, a
   compare-and-set answering `AssertionUse::Fresh` once per client and
   `jti` and `Replayed` until `exp`; `GrantStoreError`; and
   `MemoryGrantStore`. `Clients::new` refuses an empty or repeated id and

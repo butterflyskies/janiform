@@ -23,12 +23,17 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use janiform::{
-    AssertionUse, AuditMode, GrantStore, ManualClock, MemoryGrantStore, MemorySigningKeyStore,
+    AssertionUse, AuditMode, ClientId, GrantStore, ManualClock, MemoryGrantStore,
+    MemorySigningKeyStore,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 
 use common::token::{assertion, form, host_on, known, post_token, t0, MCP, T0};
+
+fn id(client: &str) -> ClientId {
+    ClientId::new(client)
+}
 
 fn at(secs: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
@@ -41,7 +46,7 @@ async fn contract(store: &dyn GrantStore) {
     // One use is fresh; every later one before `exp` is a replay.
     assert_eq!(
         store
-            .use_assertion("a", "j1", at(exp), at(now))
+            .use_assertion(&id("a"), "j1", at(exp), at(now))
             .await
             .unwrap(),
         AssertionUse::Fresh
@@ -49,7 +54,7 @@ async fn contract(store: &dyn GrantStore) {
     for later in [now, now + 1, exp - 1] {
         assert_eq!(
             store
-                .use_assertion("a", "j1", at(exp), at(later))
+                .use_assertion(&id("a"), "j1", at(exp), at(later))
                 .await
                 .unwrap(),
             AssertionUse::Replayed,
@@ -59,14 +64,14 @@ async fn contract(store: &dyn GrantStore) {
     // A replay with a later `exp` changes nothing: the first use holds.
     assert_eq!(
         store
-            .use_assertion("a", "j1", at(exp + 600), at(now + 2))
+            .use_assertion(&id("a"), "j1", at(exp + 600), at(now + 2))
             .await
             .unwrap(),
         AssertionUse::Replayed
     );
     assert_eq!(
         store
-            .use_assertion("a", "j1", at(exp), at(exp - 1))
+            .use_assertion(&id("a"), "j1", at(exp), at(exp - 1))
             .await
             .unwrap(),
         AssertionUse::Replayed
@@ -74,7 +79,7 @@ async fn contract(store: &dyn GrantStore) {
     // The same `jti` of another client is its own entry.
     assert_eq!(
         store
-            .use_assertion("b", "j1", at(exp), at(now))
+            .use_assertion(&id("b"), "j1", at(exp), at(now))
             .await
             .unwrap(),
         AssertionUse::Fresh
@@ -82,7 +87,7 @@ async fn contract(store: &dyn GrantStore) {
     // Another `jti` of the same client is its own entry.
     assert_eq!(
         store
-            .use_assertion("a", "j2", at(exp), at(now))
+            .use_assertion(&id("a"), "j2", at(exp), at(now))
             .await
             .unwrap(),
         AssertionUse::Fresh
@@ -90,14 +95,14 @@ async fn contract(store: &dyn GrantStore) {
     // Client and `jti` are not joined into one string that two pairs share.
     assert_eq!(
         store
-            .use_assertion("a:", "x", at(exp), at(now))
+            .use_assertion(&id("a:"), "x", at(exp), at(now))
             .await
             .unwrap(),
         AssertionUse::Fresh
     );
     assert_eq!(
         store
-            .use_assertion("a", ":x", at(exp), at(now))
+            .use_assertion(&id("a"), ":x", at(exp), at(now))
             .await
             .unwrap(),
         AssertionUse::Fresh
@@ -107,7 +112,7 @@ async fn contract(store: &dyn GrantStore) {
     // recorded in turn.
     assert_eq!(
         store
-            .use_assertion("a", "j1", at(exp + 60), at(exp))
+            .use_assertion(&id("a"), "j1", at(exp + 60), at(exp))
             .await
             .unwrap(),
         AssertionUse::Fresh,
@@ -115,7 +120,7 @@ async fn contract(store: &dyn GrantStore) {
     );
     assert_eq!(
         store
-            .use_assertion("a", "j1", at(exp + 60), at(exp + 1))
+            .use_assertion(&id("a"), "j1", at(exp + 60), at(exp + 1))
             .await
             .unwrap(),
         AssertionUse::Replayed,
@@ -123,7 +128,7 @@ async fn contract(store: &dyn GrantStore) {
     );
     assert_eq!(
         store
-            .use_assertion("b", "j1", at(exp + 61), at(exp + 1))
+            .use_assertion(&id("b"), "j1", at(exp + 61), at(exp + 1))
             .await
             .unwrap(),
         AssertionUse::Fresh,
@@ -160,7 +165,12 @@ fn uses_match_the_model() {
                     now += wait;
                     let exp = now + life;
                     let got = store
-                        .use_assertion(&format!("c{client}"), &format!("j{jti}"), at(exp), at(now))
+                        .use_assertion(
+                            &id(&format!("c{client}")),
+                            &format!("j{jti}"),
+                            at(exp),
+                            at(now),
+                        )
                         .await
                         .unwrap();
                     let held = alive.get(&(client, jti)).is_some_and(|e| *e > now);
@@ -217,7 +227,7 @@ fn of_concurrent_uses_of_one_jti_exactly_one_is_fresh() {
             let jti = jti.clone();
             async move {
                 store
-                    .use_assertion("a", &jti, at(T0 + 60), at(T0))
+                    .use_assertion(&id("a"), &jti, at(T0 + 60), at(T0))
                     .await
                     .unwrap()
             }

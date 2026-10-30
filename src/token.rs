@@ -50,7 +50,7 @@ use crate::clients::Registered;
 use crate::clock::Clock;
 use crate::grants::AssertionUse;
 use crate::issuer::{AuthorizationServer, Holder, TokenRequest};
-use crate::principal::{IssuerId, SubjectId};
+use crate::principal::{ClientId, IssuerId, SubjectId};
 
 /// The longest an assertion may still have to live when it arrives: its
 /// `exp` may be at most this far after the host clock. RFC 7523, section
@@ -621,7 +621,13 @@ async fn authenticate<'e>(
         }
     }
     let jti = text(&claims.jti).ok_or_else(|| bad("jti"))?;
-    match e.server.grants.use_assertion(&id, &jti, exp, now).await {
+    let client_id = ClientId::new(id.as_str());
+    match e
+        .server
+        .grants
+        .use_assertion(&client_id, &jti, exp, now)
+        .await
+    {
         Ok(AssertionUse::Fresh) => Ok((id, client)),
         Ok(AssertionUse::Replayed) => Err(bad("a replayed jti")),
         Err(err) => {
@@ -661,7 +667,7 @@ impl Endpoint {
         };
         let mut rec = AuditRecord::new(AuditPoint::Token, kind, self.clock.now());
         rec.reason = reason;
-        rec.client_id = facts.client.clone();
+        rec.client_id = facts.client.clone().map(ClientId::new);
         rec.grant_type = facts.grant;
         if let Some(client) = &facts.client {
             rec.subject = Some(SubjectId::new(client.clone()));

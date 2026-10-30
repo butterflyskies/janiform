@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use http::StatusCode;
 
 use crate::check::{Action, Decision, Resource};
-use crate::principal::{IssuerId, SubjectId};
+use crate::principal::{ClientId, IssuerId, SubjectId};
 use crate::BoxFut;
 
 /// The host's audit choice.
@@ -102,7 +102,7 @@ pub struct AuditRecord {
     /// At the token endpoint, the client the request authenticated as.
     /// Absent when client authentication failed: an unauthenticated
     /// request's claimed id is not recorded as a client (D27).
-    pub client_id: Option<String>,
+    pub client_id: Option<ClientId>,
     /// At the token endpoint, the grant type, such as
     /// `client_credentials`, once it is one janiform supports (D27).
     pub grant_type: Option<&'static str>,
