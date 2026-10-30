@@ -14,12 +14,15 @@
 //! in one step. A bucket of capacity C and interval T holds at most C
 //! charges and regains one per T on the callers' clocks; a charge that
 //! either bucket cannot cover changes nothing and names the wait until
-//! both could, on the caller's own clock. A call from a clock behind is
-//! taken at the store's clock, the latest charge's: a bucket holding
-//! charges serves it, and one the clock ahead emptied makes it wait up to
-//! the skew longer, which the wait it is told includes; a store clock more than 60 s ahead of the caller is not trusted,
-//! and a far-ahead charge empties at most the buckets it touched, which
-//! refill on the correct clocks. Of concurrent charges, no more succeed than the buckets hold.
+//! both could, on the caller's own clock. A call from a clock behind by
+//! up to 60 s is taken at the store's clock: a bucket holding charges
+//! serves it, and one the clock ahead emptied makes it wait up to the
+//! skew longer, which the wait it is told includes. A clock further
+//! behind is disputed and moves nothing; the store gives way only after
+//! 60 s of dispute with no trusted charge, so a clock far behind never
+//! moves the buckets while correct clocks charge, and a clock far ahead
+//! holds the others off for at most 60 s after its last charge. Of
+//! concurrent charges, no more succeed than the buckets hold.
 //!
 //! The contract runs against `MemoryGrantStore`, the one backend janiform
 //! ships (ADR-0003, "Storage contracts run against every backend"); a host
@@ -39,9 +42,11 @@
 //! - D35, a refusal takes from the deployment (`d35-refusal-takes`): the `Exhausted` arm writes the deployment's `full_at` when the deployment fit (with `tests/token_issuance.rs`);
 //! - D35, the last charge refused (`d35-fit-boundary`): `ahead <= window` became `<` in `src/grants.rs`;
 //! - D35, the wait counted from the store's clock (`d35-retry-store-clock`): `.saturating_add(t.duration_since(now).unwrap_or_default())` removed in `src/grants.rs`, so a caller behind is told to retry too soon;
-//! - D35, the store's clock ignored (`d35-store-clock`): `Some(clock) => clock.max(now)` became `Some(_) => now` in `src/grants.rs`, so a clock behind is refused for the skew (also `a_use_outlives_a_skewed_clock_so_a_replay_is_refused_on_every_instance`);
-//! - D35, the store's clock uncapped (`d35-clock-uncapped`): `.is_some_and(|most| clock > most)` became `.is_some_and(|_| false)` in `src/grants.rs`, so one charge from a clock far ahead holds every refill back (also `tests/token_issuance.rs`);
-//! - D35, a far-ahead `full_at` kept (`d35-full-at-kept`): `Some(most) => full_at.min(most)` became `Some(_) => full_at` in `src/grants.rs`, so a bucket a far-ahead charge touched stays empty until real time catches up.
+//! - D35, the store's clock ignored (`d35-store-clock`): `let t = held.clock.map_or(now, |clock| clock.max(now));` became `let t = now;` in `src/grants.rs`, so a clock behind is refused for the skew (also `a_use_outlives_a_skewed_clock_so_a_replay_is_refused_on_every_instance`);
+//! - D35, no dispute (`d35-dispute-off`): `.filter(|behind| *behind > MAX_CLOCK_SKEW)` became `.filter(|_| false)` in `src/grants.rs`, so a clock far behind is served on its own clock and a clock far ahead freezes the others (also `tests/token_issuance.rs`);
+//! - D35, never giving way (`d35-never-give-way`): `if lasted < MAX_CLOCK_SKEW {` became `if true {`, so a clock far ahead holds the others off until real time catches up;
+//! - D35, a dispute outliving a trusted charge (`d35-dispute-kept`): the charged arm no longer unsets `disputed_since`, so a clock far behind gets its way while correct clocks charge;
+//! - D35, giving way without emptying (`d35-full-at-kept`): `Some(most) => full_at.min(most)` became `Some(_) => full_at` in `src/grants.rs`, so after giving way the far clock's buckets stay empty until real time catches up.
 //!
 //! The store's bound, that a use is forgotten once a call's clock reaches
 //! its `exp` plus 60 s, is not visible through `use_assertion`, which may
@@ -534,12 +539,19 @@ async fn issuance_contract(store: &dyn GrantStore) {
     );
 }
 
+fn disputed(behind_ms: u64, retry_after_ms: u64) -> IssuanceCharge {
+    IssuanceCharge::ClockDisputed {
+        behind: Duration::from_millis(behind_ms),
+        retry_after: Duration::from_millis(retry_after_ms),
+    }
+}
+
 /// The issuance contract for a clock far ahead (an NTP step, a resumed
-/// virtual machine), against a fresh `store`. Its charges empty at most
-/// the buckets they touch; the correct clocks' charges are then served as
-/// those buckets refill on the correct clocks, with no restart. Trusting
-/// the far clock instead would hold every charge at its time, an hour on,
-/// and nothing would refill until real time caught up.
+/// virtual machine), against a fresh `store`. Its charges are served on
+/// its own clock and move the store's clock an hour on, so the correctly
+/// clocked callers are disputed and move nothing. They take the buckets
+/// back 60 s after the far clock's last charge: no freeze until real time
+/// catches up, and no restart.
 async fn far_ahead_contract(store: &dyn GrantStore) {
     let limit = IssuanceLimit {
         deployment: bucket(4, 1000),
@@ -551,8 +563,6 @@ async fn far_ahead_contract(store: &dyn GrantStore) {
             .await
             .unwrap()
     };
-    // An instance an hour ahead spends the deployment's 4, through two
-    // clients' shares of 2.
     let hour = 3_600_000;
     for client in ["z1", "z1", "z2", "z2"] {
         assert_eq!(
@@ -561,40 +571,87 @@ async fn far_ahead_contract(store: &dyn GrantStore) {
             "{client}, an hour on"
         );
     }
-    // A correct clock at 0 finds the deployment empty: waits 1 s.
+    // A correct clock at 0 is an hour behind the store's: disputed, told
+    // to come back in 60 s; 30 s on, in 30 s.
+    assert_eq!(charge("a", 0).await, disputed(hour, 60_000));
+    assert_eq!(charge("a", 30_000).await, disputed(hour - 30_000, 30_000));
+    // The far clock charges again, 10 s on its clock: that restarts the
+    // dispute, which now dates from the next disputed call.
     assert_eq!(
-        charge("a", 0).await,
-        exhausted(1000),
-        "the deployment, emptied"
-    );
-    // 1 s later, the deployment has regained one, on the correct clock.
-    assert_eq!(charge("a", 1000).await, charged(), "refilled 1 s on");
-    // It goes on refilling at its rate: one more a second.
-    assert_eq!(charge("b", 1000).await, exhausted(1000));
-    assert_eq!(charge("b", 2000).await, charged());
-    // A client the far clock spent waits for its own share to refill on
-    // the correct clock, 2 s a charge, not for the hour: at 2 s its share
-    // is empty (2 s), at 4 s it has one again.
-    assert_eq!(
-        charge("z1", 2000).await,
-        exhausted(2000),
-        "z1's share, emptied"
-    );
-    assert_eq!(charge("z1", 4000).await, charged(), "z1 refilled");
-    // A clock 60 s ahead of the last charge is still trusted, as any skew
-    // the runbook allows: a call from 60 s behind it is taken at its time.
-    assert_eq!(charge("c", 64_000).await, charged());
-    assert_eq!(
-        charge("d", 4_000).await,
+        charge("z3", hour + 10_000).await,
         charged(),
-        "60 s behind is trusted"
+        "the far clock"
     );
+    assert_eq!(
+        charge("a", 50_000).await,
+        disputed(hour + 10_000 - 50_000, 60_000)
+    );
+    assert_eq!(
+        charge("a", 109_000).await,
+        disputed(hour + 10_000 - 109_000, 1000)
+    );
+    // 60 s of dispute with no trusted charge: the store gives way. Its
+    // clock goes to 110 s and every bucket is at most empty there, so this
+    // call finds the deployment empty, waits 1 s, and the next is served.
+    assert_eq!(charge("a", 110_000).await, exhausted(1000), "given way");
+    assert_eq!(charge("a", 111_000).await, charged(), "served 1 s on");
+    // A client the far clock spent is empty at 110 s and regains one at
+    // 112 s, on the correct clock.
+    assert_eq!(charge("z1", 112_000).await, charged(), "z1 refilled");
+}
+
+/// The issuance contract for a clock far behind, against a fresh
+/// `store`. Each second, a correct clock asks three times for client `c`
+/// and a clock an hour behind once for client `b`. The clock behind is
+/// disputed every time and moves nothing; the correct clock's charges, in
+/// both buckets of capacity 4 refilling one a second, are exactly the
+/// bound, 4 + 119 = 123 over 120 s. Once the clock behind is fixed, it is
+/// served. With no trusted charge for 60 s, it gets its way.
+async fn far_behind_contract(store: &dyn GrantStore) {
+    let limit = IssuanceLimit {
+        deployment: bucket(4, 1000),
+        client: bucket(4, 1000),
+    };
+    let charge = |client: &'static str, t: u64| async move {
+        store
+            .charge_issuance(&id(client), &limit, ms(t))
+            .await
+            .unwrap()
+    };
+    let r = 7_200_000;
+    let hour = 3_600_000;
+    let mut served = 0;
+    for i in 0..120u64 {
+        for _ in 0..3 {
+            if charge("c", r + i * 1000).await == charged() {
+                served += 1;
+            }
+        }
+        let got = charge("b", r - hour + i * 1000).await;
+        assert!(
+            matches!(got, IssuanceCharge::ClockDisputed { .. }),
+            "second {i}: {got:?}"
+        );
+    }
+    // 3 at 0 s, 2 at 1 s, then 1 a second: C + I × 119 s.
+    assert_eq!(served, 123, "the correct clock's issuance, at its bound");
+    // Fixed, the clock behind is served.
+    assert_eq!(charge("b", r + 121_000).await, charged(), "fixed");
+    // A clock behind with no trusted charge for 60 s gets its way: the
+    // store's clock goes to it and the buckets are empty there.
+    assert_eq!(
+        charge("b", r - hour).await,
+        disputed(hour + 121_000, 60_000)
+    );
+    assert_eq!(charge("b", r - hour + 60_000).await, exhausted(1000));
+    assert_eq!(charge("b", r - hour + 61_000).await, charged());
 }
 
 #[tokio::test]
 async fn the_memory_store_meets_the_issuance_contract() {
     issuance_contract(&MemoryGrantStore::default()).await;
     far_ahead_contract(&MemoryGrantStore::default()).await;
+    far_behind_contract(&MemoryGrantStore::default()).await;
 }
 
 /// A random history of charges, with time only moving forward, against a

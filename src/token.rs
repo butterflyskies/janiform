@@ -82,6 +82,34 @@ pub(crate) struct Endpoint {
     pub(crate) server: Arc<AuthorizationServer>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) audit: AuditMode,
+    /// When this instance last warned that the grant store disputed its
+    /// clock, on the host clock: at most one warning per
+    /// [`crate::MAX_CLOCK_SKEW`].
+    pub(crate) clock_warned: std::sync::Mutex<Option<SystemTime>>,
+}
+
+impl Endpoint {
+    /// Whether a clock dispute at `now` should be logged at `warn`: the
+    /// first, then at most one per [`crate::MAX_CLOCK_SKEW`] on the host
+    /// clock (a clock that moved back warns again).
+    fn warn_clock_now(&self, now: SystemTime) -> bool {
+        // A panic while holding the lock cannot leave it half-written: the
+        // critical section is one read and one write of an `Option`.
+        let mut last = self
+            .clock_warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let due = match *last {
+            None => true,
+            Some(at) => now
+                .duration_since(at)
+                .map_or(true, |since| since >= crate::MAX_CLOCK_SKEW),
+        };
+        if due {
+            *last = Some(now);
+        }
+        due
+    }
 }
 
 /// The router `compose` nests at the issuer's path: the token endpoint and
@@ -345,6 +373,10 @@ async fn token(
             let decision = e.audit(Outcome::Rejected("issuance_limit"), &facts).await;
             return finish(overrule(decision, limited(retry_after)));
         }
+        Err(Failure::ClockDisputed(retry_after)) => {
+            let decision = e.audit(Outcome::Rejected("issuance_clock"), &facts).await;
+            return finish(overrule(decision, limited(retry_after)));
+        }
     };
     // Validate, write, then issue and answer ("Audit" on the design page):
     // on `Reject` nothing is signed.
@@ -385,6 +417,9 @@ enum Failure {
     /// The issuance limit, the deployment's or the client's share, holds
     /// no charge (D12a, D35): 503, retry after this long.
     Limited(Duration),
+    /// The grant store disputes this instance's clock (D35): 503, retry
+    /// after this long.
+    ClockDisputed(Duration),
 }
 
 /// The answer over the issuance limit (D12a): 503 with `Retry-After` in
@@ -715,6 +750,18 @@ async fn charge(e: &Endpoint, client: &ClientId, now: SystemTime) -> Result<(), 
         Ok(IssuanceCharge::Exhausted { retry_after }) => {
             tracing::debug!(client = client.as_str(), "issuance limit reached");
             Err(Failure::Limited(retry_after))
+        }
+        Ok(IssuanceCharge::ClockDisputed {
+            behind,
+            retry_after,
+        }) => {
+            if e.warn_clock_now(now) {
+                tracing::warn!(
+                    behind_secs = behind.as_secs(),
+                    "issuance clock disputed: this instance's clock is more than 60 s behind the grant store's, so token requests answer 503 (D35)"
+                );
+            }
+            Err(Failure::ClockDisputed(retry_after))
         }
         Err(err) => {
             tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");

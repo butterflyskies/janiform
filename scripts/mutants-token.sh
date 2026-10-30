@@ -81,7 +81,7 @@ baseline=pass
 if [ "$DRY" != 0 ]; then
     baseline="not run (DRY)"
 else
-    for t in token_model grant_store token_endpoint token_audit token_issuance \
+    for t in token_model grant_store token_endpoint token_audit token_issuance token_issuance_clock \
         lib:each_issuance_failure_has_its_documented_tag \
         lib:a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then \
         lib:a_retry_after_is_whole_seconds_rounded_up_and_at_least_1; do
@@ -266,7 +266,7 @@ mutant d35-fit-boundary grants.rs \
 
 # D35, the store's clock ignored: a clock behind is refused for the skew.
 mutant d35-store-clock grants.rs \
-    's#Some(clock) => clock\.max(now),#Some(_) => now,#' \
+    's#let t = held\.clock\.map_or(now, |clock| clock\.max(now));#let t = now;#' \
     grant_store
 
 # D35, the wait counted from the store's clock: a caller behind is told
@@ -275,14 +275,26 @@ mutant d35-retry-store-clock grants.rs \
     's#\.saturating_add(t\.duration_since(now)\.unwrap_or_default()),#,#' \
     grant_store
 
-# D35, the store's clock uncapped: one charge from a clock far ahead holds
-# every instance's refill back until real time catches up.
-mutant d35-clock-uncapped grants.rs \
-    's#\.is_some_and(|most| clock > most) =>#.is_some_and(|_| false) =>#' \
+# D35, no dispute: a clock far behind is served on its own clock, and a
+# clock far ahead freezes the others.
+mutant d35-dispute-off grants.rs \
+    's#\.filter(|behind| \*behind > MAX_CLOCK_SKEW);#.filter(|_| false);#' \
+    grant_store token_issuance_clock token_issuance
+
+# D35, never giving way: a clock far ahead holds the others off until real
+# time catches up.
+mutant d35-never-give-way grants.rs \
+    's#if lasted < MAX_CLOCK_SKEW {#if true {#' \
     grant_store token_issuance
 
-# D35, a far-ahead full_at kept: a bucket a far-ahead charge touched stays
-# empty until real time catches up.
+# D35, a dispute outliving a trusted charge: a clock far behind gets its
+# way while correct clocks charge.
+mutant d35-dispute-kept grants.rs \
+    '/held\.clock = Some(t);/{n;s#held\.disputed_since = None;#();#;}' \
+    grant_store
+
+# D35, giving way without emptying: the far clock's buckets stay empty
+# until real time catches up.
 mutant d35-full-at-kept grants.rs \
     's#Some(most) => full_at\.min(most),#Some(_) => full_at,#' \
     grant_store token_issuance
@@ -298,6 +310,11 @@ mutant d35-charge-error-open token.rs \
 mutant d35-charge-before-jti token.rs \
     '/^    charge(e, &client_id, now)\.await?;$/d; s#^    let jti = text(&claims\.jti)#    charge(e, \&ClientId::new(id.as_str()), now).await?;\n    let jti = text(\&claims.jti)#' \
     token_issuance
+
+# D35, the clock warning not rate-limited: every disputed request warns.
+mutant d35-warn-every token.rs \
+    's#\.map_or(true, |since| since >= crate::MAX_CLOCK_SKEW),#.map_or(true, |_| true),#' \
+    token_issuance_clock
 
 # D35, Retry-After rounded down, so a client that waits it is refused again.
 mutant d35-retry-floor token.rs \

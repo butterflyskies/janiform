@@ -30,7 +30,7 @@
 //! in `scripts/mutants-token.sh`, the one list:
 //! - D35, the limit ignored (`d35-no-limit`): `Err(Failure::Limited(retry_after))` became `Ok(())` in `charge`, `src/token.rs`, so an exhausted charge passes;
 //! - D35, the charge before the `jti` checks (`d35-charge-before-jti`): the `charge(..)` line moved above `let jti = ..` in `src/token.rs`, so a request with no `jti`, or one over 256 bytes, is charged;
-//! - D35, the store's clock uncapped and a far-ahead `full_at` kept (`d35-clock-uncapped`, `d35-full-at-kept`, with `tests/grant_store.rs`): one instance with its clock an hour ahead freezes issuance for the others;
+//! - D35, no dispute, never giving way, giving way without emptying (`d35-dispute-off`, `d35-never-give-way`, `d35-full-at-kept`, with `tests/grant_store.rs`): one instance with its clock an hour ahead holds the others off until real time catches up;
 //! - D35, the share ignored (`d35-no-share`): the client's bucket fitted against `&limit.deployment` instead of `&limit.client` in `src/grants.rs` (also in `tests/grant_store.rs`);
 //! - D35, a refusal takes from the deployment (`d35-refusal-takes`): the `Exhausted` arm in `src/grants.rs` writes the deployment's `full_at` when the deployment fit (also in `tests/grant_store.rs`);
 //! - D35, a failed charge passes (`d35-charge-error-open`): the grant store error arm of `charge` became `Ok(())` in `src/token.rs`, so a store whose buckets are down issues tokens without limit;
@@ -414,34 +414,60 @@ async fn a_failing_charge_is_a_500_not_a_refusal_and_never_a_token() {
     );
 }
 
+/// A token request of client `c` with a fresh assertion `jti`, made at
+/// `secs` after the epoch.
+async fn ask_at(router: &axum::Router, c: &Known, jti: &str, secs: u64) -> Answer {
+    post_token(
+        router,
+        &form(&assertion(c, jti, secs), c.resources[0], None),
+        &[],
+    )
+    .await
+}
+
 /// Two instances on one store, one with its clock an hour ahead. Its
-/// charges empty the deployment's bucket; the instance with the correct
-/// clock is refused for one interval, 1 s, and then served as the bucket
-/// refills on its clock, not refused until real time reaches the far
-/// clock's hour. Nothing is restarted.
+/// charges are served on its clock and move the store's clock an hour
+/// on; the instance with the correct clock is then disputed, 503 with
+/// `Retry-After` counting down the 60 s dispute, while the far one keeps
+/// charging. 60 s after the far one's last charge the store gives way,
+/// and the correct instance is served after one interval: not refused
+/// until real time reaches the far clock's hour, and nothing restarted.
 #[tokio::test]
-async fn an_instance_with_its_clock_far_ahead_does_not_freeze_issuance() {
+async fn an_instance_with_its_clock_far_ahead_holds_the_others_off_only_while_it_charges() {
     let k = known();
     let (a, b, c) = (&k[0], &k[1], &k[3]);
     let grants: Arc<dyn GrantStore> = Arc::new(MemoryGrantStore::default());
-    let hour = Duration::from_secs(3600);
+    let far_clock = Arc::new(ManualClock::new(t0() + Duration::from_secs(3600)));
     let far = router_with_limit(
         &k,
         AuditMode::DiagnosticOnly,
-        Arc::new(ManualClock::new(t0() + hour)),
+        far_clock.clone(),
         grants.clone(),
         LIMIT,
     )
     .await;
     let clock = Arc::new(ManualClock::new(t0()));
     let near = router_with_limit(&k, AuditMode::DiagnosticOnly, clock.clone(), grants, LIMIT).await;
-    let later = |c: &Known, jti: &str| form(&assertion(c, jti, T0 + 3600), c.resources[0], None);
+    let far_at = T0 + 3600;
     for (who, jti) in [(a, "f1"), (a, "f2"), (b, "f3"), (b, "f4")] {
-        assert_ok(&post_token(&far, &later(who, jti), &[]).await, jti);
+        assert_ok(&ask_at(&far, who, jti, far_at).await, jti);
     }
-    assert_limited(&ask(&near, c, "n1").await, "1", "the deployment, emptied");
-    clock.set(t0() + Duration::from_secs(1));
-    assert_ok(&ask(&near, c, "n1").await, "1 s on the correct clock");
-    clock.set(t0() + Duration::from_secs(2));
-    assert_ok(&ask(&near, c, "n2").await, "2 s on");
+    assert_limited(&ask_at(&near, c, "n1", T0).await, "60", "disputed");
+    clock.set(t0() + Duration::from_secs(30));
+    assert_limited(&ask_at(&near, c, "n2", T0 + 30).await, "30", "30 s left");
+    // The far instance charges again, 40 s on its clock: the dispute
+    // starts over.
+    far_clock.set(t0() + Duration::from_secs(3640));
+    assert_ok(
+        &ask_at(&far, a, "f5", far_at + 40).await,
+        "the far one, again",
+    );
+    clock.set(t0() + Duration::from_secs(60));
+    assert_limited(&ask_at(&near, c, "n3", T0 + 60).await, "60", "started over");
+    // 60 s with no charge from the far one: the store gives way. The
+    // deployment is empty at 120 s, so 1 s more, then served.
+    clock.set(t0() + Duration::from_secs(120));
+    assert_limited(&ask_at(&near, c, "n4", T0 + 120).await, "1", "given way");
+    clock.set(t0() + Duration::from_secs(121));
+    assert_ok(&ask_at(&near, c, "n5", T0 + 121).await, "served");
 }

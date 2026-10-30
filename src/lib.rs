@@ -246,6 +246,7 @@ impl Janiform {
             server: server.clone(),
             clock: self.clock.clone(),
             audit: self.audit.clone(),
+            clock_warned: std::sync::Mutex::new(None),
         });
         let metadata_path = format!("{}{path}", token::AUTHORIZATION_SERVER_METADATA_PATH);
         Ok(axum::Router::new()
