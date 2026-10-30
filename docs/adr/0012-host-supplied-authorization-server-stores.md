@@ -12,9 +12,15 @@ Increment 2 built the first operation of `GrantStore`,
 `GrantStoreError` and `MemoryGrantStore` (`src/grants.rs`), and its
 contract tests (`tests/grant_store.rs`): a model of random uses, parallel
 uses of one `jti`, and one assertion sent to two instances sharing the
-store. The rest of `GrantStore`, the browser-leg table and their
-contract tests are not built. Where the token endpoint's rate bucket
-(D12a) keeps its shared state is open (design page, D35).
+store. The token endpoint's issuance limit (D12a) followed
+(janiform#43): the maintainer decided that its bucket lives in the
+store, one for the deployment, as a second operation,
+`charge_issuance(client, limit, now) -> Charged | Exhausted {
+retry_after }` (design page, D35), with `IssuanceLimit`,
+`IssuanceBucket` and `IssuanceCharge`, in `MemoryGrantStore` and the
+same contract tests (a worked sequence, a model of random charges,
+and parallel charges). The rest of `GrantStore`, the browser-leg table
+and their contract tests are not built.
 
 ## Context
 As an authorization server (see [the design](../authorization-server.md)),
@@ -92,6 +98,16 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     principal and advances the subject's generation in one step; a grant
     reserved by `take_code` records the generation in its own
     linearizable step, so the two are ordered by the store (design, D12).
+  - `charge_issuance(client, limit, now)` takes one charge from two
+    token buckets in one step, the deployment's and `client`'s share,
+    or from neither (D12a, D35). Each bucket is kept as `full_at`, the
+    instant it is full again; with capacity `C` and interval `T` from
+    `limit`, a charge fits from `start` = max(`full_at`, `now`) when
+    `start + T − now ≤ C × T`, and when it fits both, both become
+    `start + T`. Otherwise nothing changes and the answer names the
+    wait. A clock behind refills nothing; a client's bucket is kept
+    until `full_at` + 60 s, as an assertion's use is. The limit is an
+    argument, so the store holds state and janiform the configuration.
   - **Admission limits.** Authentication bounds who writes, not how
     often. The store holds a cap on live codes and on live grants, per
     principal and per client: `put_code`, and the grant reservation in

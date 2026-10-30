@@ -252,10 +252,14 @@ and optionally `scope`. Checks, in order:
      (draft-ietf-oauth-rfc7523bis-11, against audience injection);
    - `exp` is present, after the host clock, and within a short maximum
      lifetime of it;
-   - `jti` is present, at most 256 bytes (`MAX_JTI_BYTES`; RFC 7519 sets
-     no limit, and the cap lets a store size its key), and
-     `use_assertion` (below) has not seen it: a second use before the
-     assertion's `exp` is refused. RFC 7523 leaves replay protection
+   - `jti` is present and at most 256 bytes (`MAX_JTI_BYTES`; RFC 7519
+     sets no limit, and the cap lets a store size its key);
+   - the request is then charged to the issuance limit,
+     `charge_issuance` (D12a, D35, below): over the deployment's bucket
+     or the client's share, 503 with `Retry-After`, not
+     `invalid_client`, and no `jti` is recorded;
+   - `use_assertion` (below) has not seen the `jti`: a second use before
+     the assertion's `exp` is refused. RFC 7523 leaves replay protection
      optional; janiform requires it. The store keeps each use until
      `exp` + 60 s, as the revocation entries are kept (Revocation,
      below), because instances ask it with their own clocks: a use
@@ -621,11 +625,14 @@ it can no longer refresh.
   on the instance that revoked, and at the others' next notice or poll.
   A subject's entry is replaced by its newest generation, never added
   beside it.
-- **Issuance is limited** (where it is charged: D35, proposed below the
+- **Issuance is limited** (where it is charged: D35, decided below the
   stores table) by a token bucket on `/token` across the
-  deployment (rate `I` per second, burst `B`; host-set), covering first
-  tokens, refreshes and service-account tokens alike, with a per-client
-  share. Over it, `/token` answers 503 with `Retry-After`.
+  deployment (rate `I` per second, burst `B`; host-set, with defaults:
+  D35), covering first tokens, refreshes and service-account tokens
+  alike, with a per-client share, one fixed fraction of `B` and `I`.
+  Over it, `/token` answers 503 with `Retry-After`. Built for client
+  credentials (janiform#43); the grants of increments 3 and 5 charge it
+  as they are built.
 - **`/revoke` with an access token** writes its `(iss, jti)`, for a token
   of janiform's own issuer that is still live. Over the per-client share
   of the same limit it answers 503 with `Retry-After`; RFC 7009 section
@@ -1030,16 +1037,17 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 | `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12) |
 | `revoke_token(issuer, jti, until)` / `revocations_since(cursor)` | the revocation list: an entry is written with its expiry; the read returns entries after a cursor, for the poll (D12) |
 | `use_assertion(client, jti, exp, now) -> Fresh \| Replayed` | compare-and-set: at most one caller gets `Fresh` for a client's `jti`, which is then refused as `Replayed` until its `exp` (D21) and kept until `exp` + 60 s, so a caller whose clock is ahead cannot drop a use another instance still sees as live. A `jti` is at most 256 bytes (`MAX_JTI_BYTES`). Entries are bounded by the assertions accepted within the maximum assertion lifetime (D34) plus 60 s; where the `/token` bucket (D12a) is charged, and so the bound under load, is D35, below |
+| `charge_issuance(client, limit, now) -> Charged \| Exhausted { retry_after }` | one linearizable step over two token buckets, the deployment's and `client`'s share (D12a, D35): each kept as `full_at`, the instant it is full again (none: full); with capacity `C` and interval `T`, a charge fits from `start` = max(`full_at`, `now`) when `start + T − now ≤ C × T`; when it fits both, both become `start + T`, otherwise neither changes and `retry_after` is the longer wait. A clock behind refills nothing. A client's bucket may be forgotten only at `full_at` + 60 s. Of concurrent charges, no more succeed than the buckets hold |
 | `consent` / `put_consent` / `revoke_consent` | remembered consent (D13): a read, and two single writes keyed by principal, client and resource; `put_consent` only for a pre-registered client |
 
-**Where the `/token` bucket is charged** (**Decision for review
-(D35)**, proposed in increment 2, which settles the question above).
-The two readings this table left open were per request, before client
-authentication, and per issued token. The proposal is neither: **once
-per request that authenticates as a client**, after the assertion's
-signature and claims have verified and before `use_assertion`, against
-the deployment's rate and that client's share, whatever the request
-then asks for.
+**Where the `/token` bucket is charged** (**Decided (D35)**; the
+maintainer, janiform#43, 2026-10-30, accepting the proposal of
+increment 2). The two readings this table left open were per request,
+before client authentication, and per issued token. The decision is
+neither: **once per request that authenticates as a client**, after the
+assertion's signature and claims have verified and before
+`use_assertion`, against the deployment's bucket and that client's
+share, whatever the request then asks for.
 
 - Charged before client authentication, any sender, with no key at
   all, drains the deployment's issuance, and the per-client share is
@@ -1060,23 +1068,56 @@ then asks for.
 - The cost: someone who has captured one valid assertion (in transit or
   in a log, the threat named in [Threats](#threats-considered)) can
   replay it until its `exp`, and each replay is charged to that
-  client's share before `use_assertion` refuses it. That denies the one
-  client issuance for at most the assertion's remaining life (≤ `L`),
-  and gains the attacker no token.
+  client's share before `use_assertion` refuses it, so the replays can
+  keep the share empty. The client is then refused issuance (503) until
+  the assertion's `exp`, at most `L` after the capture, plus the time
+  its share takes to refill once the replays stop: one client interval,
+  `1 / (I × share)` (0.1 s at the defaults below), before its next
+  token, and `B / I` (10 s at the defaults) before its whole burst is
+  back. The share confines the denial to that one client: the replays
+  spend at most the share's rate of the deployment's bucket, and every
+  other client keeps the rest. The attacker gains no token.
 
-**Not built in increment 2; open for the maintainer.** D12a's bucket
-is "across the deployment", which needs state every instance shares,
-and the stores tables hold no operation for it. Either `GrantStore`
-gains a compare-and-set that takes from the bucket (a new atomic step
-in ADR-0012's contract, run by its contract tests), or each instance
-keeps its own bucket and D12a's bound becomes `N × (I × T + B)` for
-`N` instances, which "across the deployment" does not say. The size of
-a client's share (set per client by the host, or a fixed fraction of
-`B`) is not stated either. Increment 2 builds neither the bucket nor a
-charging point. The place D35 names is in `authenticate`
-(`src/token.rs`), after the signature, `aud`, `exp` and `nbf` checks
-and before `use_assertion`, where a charge can be added without
-reordering the checks.
+**As built (janiform#43).** The bucket lives in the grant store, as a
+new atomic step of ADR-0012's contract, `charge_issuance` (table
+above), run by its contract tests (`tests/grant_store.rs`): one bucket
+for the deployment, shared by every instance on the store, so D12a's
+bound holds for the deployment and not `N` times over for `N`
+instances. A client's share is **one fixed fraction of `B`, the same
+for every client** (**Decided**, janiform#43; no per-client setting),
+and the same fraction of `I`: a share refilling at the whole rate
+would let one client hold the deployment's whole rate once its burst
+was spent. Each request is charged to both buckets, and is refused
+unless both hold a charge; a refused charge takes from neither. The
+charge is in `authenticate` (`src/token.rs`), after the signature,
+`aud`, `exp` and `nbf` checks and the `jti`'s presence and length, and
+before `use_assertion`. Over the limit `/token` answers 503 with
+`Retry-After` in whole seconds, rounded up and at least 1 (D12a), and
+no body, since it is not an RFC 6749 error; its audit record is
+`Rejected`, tagged `issuance_limit`, with no client, like every refusal
+before `use_assertion`. A refused request records no `jti`, so the same
+assertion succeeds once the bucket refills.
+
+**Defaults** (**Decided**: the limit has sensible defaults, so a host
+need not know it exists; janiform#43). Each is an optional
+`AuthorizationServerConfig` setting:
+
+| Setting | Default | Why |
+|---|---|---|
+| `I`, `with_issuance_rate` | 100 requests a second | a token lives 5 minutes (D6), so 100 a second serves 30,000 clients or sessions renewing once per lifetime, more than one host of an embedded library is sized for |
+| `B`, `with_issuance_capacity` | 1,000 requests | ten seconds of `I`: a restart of many workers that each ask for a token at once is not refused |
+| client share, `with_client_share` | 1/10: 100 at once and 10 a second per client | a service account asks once per lifetime per worker, so 100 at once covers a fleet's restart; one client, or one replayed assertion, cannot spend more than a tenth of the deployment's issuance |
+
+`with_authorization_server` refuses a zero rate or capacity, a share
+outside (0, 1], and a share of under one request of `B`. At the
+defaults, with `T` = 360 s, D12a's revocation list holds at most 3 ×
+(100 × 360 + 1,000) = 111,000 entries, and `use_assertion` at most 100
+× (300 + 60) + 1,000 = 37,000. The buckets refill on the callers' host
+clocks. A clock behind refills nothing; a clock ahead by up to 60 s
+(the multi-instance runbook, item 4) can bring at most 60 s of refill
+forward, once, so over any window `W` the deployment issues at most `I
+× (W + 60 s) + B`: in the worst case the bounds above take `T` + 60 s
+for `T`.
 
 `SigningKeyStore` (new):
 
@@ -1285,6 +1326,15 @@ rule ends it.
 30. Once a principal or a client holds the store's cap of live codes, or
     of live grants, no further one is created for it, across every
     instance sharing the store.
+31. Every token request that authenticates as a client is charged once
+    to the issuance limit, after its assertion's signature, `aud`, `exp`
+    and `nbf` checks and before `use_assertion`, and no request is
+    charged before them. Across every instance sharing the store, no
+    client is charged more than its share holds and no more are charged
+    than the deployment's bucket holds; a request over either is
+    refused with 503 and `Retry-After`, takes nothing from either
+    bucket, and records no `jti` (D12a, D35; `tests/token_issuance.rs`,
+    `tests/grant_store.rs`).
 
 **RFC 8725, JWT best current practices**
 
@@ -1398,10 +1448,18 @@ that bear on it. A row with no test yet is marked open.
   `/login`.
 - **Denial of service, work per request.** The token endpoint's work per
   request is a hash (for a confidential client, also an assertion's
-  signature check and a `use_assertion` write), a grant store read for
-  the grants that have one and, when it issues, a key store read. A
-  `use_assertion` write follows a valid signature only, so only a
-  registered client's key can make one. Forged unknown-`kid` tokens are
+  signature check, a `charge_issuance` write and a `use_assertion`
+  write), a grant store read for the grants that have one and, when it
+  issues, a key store read. Both writes follow a valid signature only,
+  so only a registered client's key can make one, and the charge
+  bounds them: a client over its share, or the deployment over its
+  bucket, writes no `jti` (D35).
+- **Denial of service, issuance.** A client, or a replay of one
+  captured assertion, can spend that client's share of the issuance
+  limit and no more: other clients keep the rest of the deployment's
+  bucket, and the replaying client is refused only until the
+  assertion's `exp` plus its share's refill (D35). A sender with no
+  registered key spends nothing. Forged unknown-`kid` tokens are
   bounded by ADR-0008's interval. CIMD fetches are bounded in time, size
   and rate (increment 4).
 - **Server-side request forgery** through CIMD: increment 4 (ADR-0016).
@@ -1518,8 +1576,10 @@ allowed nothing until it is given it), `Clients::new`,
 token endpoint, `/jwks`, the metadata route, `AuditPoint::Token` with
 the four record fields of D27, and the CORS and cookie-blindness cases
 of `/token`, `/jwks` and the metadata (D20; invariants 27 and 29 for
-these routes). Proposed for review: D33, D34, D35 and D36, and D37
-below. Not built: the `/token` bucket (D35 names why). A client token
+these routes). Proposed for review: D33, D34 and D36, and D37 below.
+The `/token` bucket followed in janiform#43 (D35, decided):
+`GrantStore::charge_issuance`, the charge in `authenticate`, the 503,
+and the defaults of `AuthorizationServerConfig`. A client token
 carries `jf_gen` 0 until increment 5 makes a subject generation (D12).
 `Client::public` waits for increment 3, the first flow that uses it.
 
@@ -1624,7 +1684,7 @@ reasoning.
 | D10 | Unknown requested scope | **Decided:** refuse with `invalid_scope`; an unknown name is a configuration or protocol mismatch, so the client's intent cannot be known. A declared name the client's allowed scopes do not satisfy (`Scopes::satisfies`) is `invalid_scope` too | ADR-0015 |
 | D11 | Refresh rotation and reuse | **Decided:** rotate for every client; strict, no grace window | Request flows |
 | D12 | Revoking an access token | **Decided:** a revocation list of `(iss, jti)`, grant and subject-generation entries, held in memory behind `ArcSwap`, fed by store notice or poll; stale falls back to `exp` or fails closed, by host choice; size bounded by D12a | Request flows |
-| D12a | Bounding the revocation list | **Decided:** entries only for revocations with a live JWT (`live_until` on the grant and subject records, written atomically with issuance); grant and subject entries always written; issuance limited by a token bucket on `/token`, `/revoke` of an access token 503 over its share; entries ≤ 3 × JWTs issued in lifetime + 60 s | Request flows |
+| D12a | Bounding the revocation list | **Decided:** entries only for revocations with a live JWT (`live_until` on the grant and subject records, written atomically with issuance); grant and subject entries always written; issuance limited by a token bucket on `/token`, shared by the deployment in the grant store, with a per-client share (D35), `/revoke` of an access token 503 over its share; entries ≤ 3 × JWTs issued in lifetime + 60 s | Request flows |
 | D13 | Remembered consent | **Decided:** in increment 3, for pre-registered clients only; CIMD clients always see the page | Request flows |
 | D14 | Consent theming | **Decided:** plain default page; optional host `ConsentRenderer`; no template engine for now | Request flows |
 | D15 | Registration order | **Decided:** pre-registered (increment 2), CIMD straight after the authorization code (increment 4), DCR only if a named client needs it; clients as a value until DCR | ADR-0016 |
@@ -1651,7 +1711,7 @@ reasoning.
 | D32 | `verify_strict` scope | **Decided:** janiform's own tokens in increment 1; upstream stays on openidconnect's plain `verify` until its Core types have a built-in strictness switch (issue upstream) or a custom key type is built | Increments |
 | D33 | Client assertion algorithms | Proposed (increment 2): `EdDSA` (Ed25519) only, with `verify_strict`; registered keys are Ed25519 public keys | Request flows |
 | D34 | Maximum client assertion lifetime | Proposed (increment 2): `exp − now` ≤ 5 minutes, the boundary accepted; not a host setting | Request flows |
-| D35 | Where the `/token` bucket is charged | Proposed (increment 2): once per request that authenticates as a client, after the assertion verifies and before `use_assertion`; bounds both issued tokens and `jti` entries (≤ `I × (L + 60 s) + B`). Where the deployment-wide bucket lives, and a client's share, are open: not built | The stores |
+| D35 | Where the `/token` bucket is charged | **Decided** (janiform#43): once per request that authenticates as a client, after the assertion verifies and before `use_assertion`; bounds both issued tokens and `jti` entries (≤ `I × (L + 60 s) + B`). The bucket is in the grant store (`charge_issuance`), one for the deployment; a client's share is one fixed fraction of `B` and `I` for every client; defaults 100 a second, 1,000, a tenth; over it 503 with `Retry-After` | The stores |
 | D36 | Client assertion `typ` | Proposed (increment 2): absent, `JWT` or `client-authentication+jwt`; anything else, `at+jwt` included, refused; `crit` refused | Request flows |
 | D37 | A client's grants, scopes and resources | Proposed (increment 2): allowed only when the host says so (`client_credentials()`, `scopes`, `resources`); a client given none gets `unauthorized_client`, or only empty-scope tokens, or `invalid_target`; each allowed scope must be declared and each resource configured, or `with_authorization_server` fails | ADR-0016 |
 

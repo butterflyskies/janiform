@@ -56,7 +56,10 @@ composed.
    256 bytes (`MAX_JTI_BYTES`) fit every call. With clocks within 60 s
    of each other (item 4), a replayed assertion is then refused on every
    instance: a request at an instance whose clock is ahead cannot make
-   the store forget a use that a slower instance still sees as live. Run
+   the store forget a use that a slower instance still sees as live. The
+   store also keeps the issuance limit's buckets, one for the deployment
+   and one per client, and charges both or neither in one step
+   (`charge_issuance`, D35), so the limit holds across instances. Run
    janiform's store contract tests against the backend before it carries
    traffic (ADR-0012, Consequences). The store holds private signing keys
    as Ed25519 seeds; protect it at rest (ADR-0012).
@@ -77,7 +80,7 @@ composed.
 
 ## Settings
 
-Defaults are the design's (D6, D12, D12a, D28; ADR-0005, ADR-0008).
+Defaults are the design's (D6, D12, D12a, D28, D35; ADR-0005, ADR-0008).
 "Code" means the integrator fixes it; "operator" means it is worth
 exposing.
 
@@ -94,7 +97,7 @@ exposing.
 | Own key ring hard deadline | 5 min (D28), reloaded before it; host-configurable like the external set's | operator | longer: another instance accepts a compromised key for longer; shorter: more key store reads, and a store outage refuses bearer requests sooner (below) |
 | External key set refresh / hard deadline | 5 min / 15 min (D28) | operator | the same, for an external issuer |
 | Unknown-`kid` refetch interval | 60 s (ADR-0008) | code | longer: a new key is picked up later, and `/jwks`, which refreshes its snapshot once per interval (at most half the publish lead and half the key ring deadline, at least 1 s) and is cached for less than that, publishes another instance's new key later; shorter: more key store reads from `/jwks` (janiform#45) |
-| Issuance limit on `/token`, `I` and `B`, with a per-client share | none given (D12a) | operator | higher: more tokens a second, and a larger revocation list bound (below); lower: `/token` and `/revoke` answer 503 sooner |
+| Issuance limit on `/token`: `I` (`with_issuance_rate`), `B` (`with_issuance_capacity`) and each client's share (`with_client_share`) | 100 a second, 1,000, and a tenth of each per client (D35) | operator | higher: more tokens a second, and a larger revocation list bound (below); lower: `/token` and `/revoke` answer 503 sooner. A larger share lets one client, or one replayed assertion, spend more of the deployment's issuance |
 | Revocation-list trusted age | 30 s (D12) | code | longer: an instance runs on a stale list for longer before it counts as stale; shorter: store hiccups make it stale more often |
 | Stale revocation list | fall back to `exp` (D12) | operator | fail-closed instead: every bearer request is refused with 503 while the list is stale. Either way, the own key ring's 5-minute deadline still applies: the fallback never extends it (D28) |
 | Audit delivery | (ADR-0006) | code | `AuditMode::Required` with `OnAuditFailure::Reject` makes an audit write failure refuse the request |
@@ -110,9 +113,13 @@ ends the grant).
 - **Revocation list:** an entry exists only while a token it could match
   can still be accepted, and lives until that token's `exp` plus 60 s
   (D12, D12a). So live entries ≤ 3 × (`I` × `T` + `B`) per instance, with
-  `T` = access token lifetime + 60 s (360 s by default). The design gives
-  no default for `I` or `B`, so there is no default figure yet. A changed
-  access token lifetime moves `T`, and with it the bound.
+  `T` = access token lifetime + 60 s (360 s by default): 3 × (100 × 360
+  + 1,000) = 111,000 at the defaults. Clocks ahead by up to 60 s can
+  bring 60 s of refill forward once, which in the worst case adds `I` ×
+  60 s inside the brackets (D35). A changed access token lifetime moves
+  `T`, and with it the bound.
+- **Client assertions held:** at most `I` × (5 min + 60 s) + `B` =
+  37,000 `jti` entries in the store at the defaults (D35).
 - **Published key set:** up to three keys in normal rotation, Retired,
   Current and Next. A manual rotation inside an earlier key's Retired
   window keeps each Retired key until its own window ends, so there may
@@ -198,8 +205,12 @@ fail-closed refusals are 503 and not an invalid token (D12).
 ### `/token` or `/revoke` answers 503
 
 The issuance limit (D12a) is reached: `/token` over the deployment's
-bucket, or `/revoke` with an access token over its client's share. A
-`/token` client retries after `Retry-After`. A `/revoke` client must
+bucket or its client's share, or `/revoke` with an access token over
+its client's share. The audit record is `Rejected`, tagged
+`issuance_limit`. A `/token` client retries after `Retry-After`. One
+client answered 503 while others are issued tokens is over its share:
+a client misbehaving, or a captured assertion being replayed until its
+`exp` (D35); a new assertion of its own succeeds once its share refills. A `/revoke` client must
 assume the token is still live and retry after `Retry-After` (RFC 7009
 section 2.2.1). Revoking a grant or a person is never limited: its list
 entry is always written while it has live tokens.
@@ -220,16 +231,11 @@ Each of these is a number or a choice the design does not give yet:
 
 1. The poll interval for the revocation list ("every few seconds", D12).
 2. Defaults for the admission caps on codes and grants (ADR-0012).
-3. Defaults for the issuance limit, `I` and `B`, and its per-client share
-   (D12a).
-4. Whether the access token lifetime should be a setting at all. It moves
+3. Whether the access token lifetime should be a setting at all. It moves
    the revocation fallback window, the list's size bound and `/token`
    load together.
-5. The accepted client assertion algorithms and the assertion's maximum
+4. The accepted client assertion algorithms and the assertion's maximum
    lifetime (D21; settled in increment 2).
-6. Whether the `/token` issuance bucket is charged per request, before
-   client authentication, or per issued token. It decides what bounds the
-   `use_assertion` entries (D21, D12a).
-7. Whether `LOGIN_TTL` and `MAX_PENDING_LOGINS`, constants today, become
+5. Whether `LOGIN_TTL` and `MAX_PENDING_LOGINS`, constants today, become
    settings once a deployment has several instances. Under D18b a shorter
    `LOGIN_TTL` is also how a host tightens the freshness bound.
