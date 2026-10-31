@@ -440,7 +440,7 @@ async fn a_failing_grant_store_is_a_500_with_an_error_record() {
         &k,
         required(sink.clone(), Decide::new(OnFail::Proceed)),
         Arc::new(janiform::MemorySigningKeyStore::default()),
-        Arc::new(FailingGrantStore),
+        Arc::new(FailingGrantStore::use_assertion_fails()),
     )
     .await;
     let f = form(&assertion(&k[0], "g1", T0), MCP, None);
@@ -471,7 +471,7 @@ async fn a_failing_grant_store_is_a_500_with_an_error_record() {
             Decide::new(OnFail::Reject(StatusCode::SERVICE_UNAVAILABLE)),
         ),
         Arc::new(janiform::MemorySigningKeyStore::default()),
-        Arc::new(FailingGrantStore),
+        Arc::new(FailingGrantStore::use_assertion_fails()),
     )
     .await;
     let got = post_token(&reject, &f, &[]).await;

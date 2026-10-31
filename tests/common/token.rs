@@ -21,10 +21,10 @@ use base64::Engine as _;
 use http::{header, HeaderMap, Request, StatusCode};
 use janiform::{
     require_principal, AssertionUse, AuditMode, AuthorizationServerConfig, BoxFut, Client,
-    ClientId, Clients, CompareAndSet, Config, DefaultScopes, GrantStore, GrantStoreError, Janiform,
-    KeyRing, KeyStoreError, ManualClock, MemoryGrantStore, MemorySessionStore,
-    MemorySigningKeyStore, Principal, ProtectedResource, ProviderConfig, Scope, Scopes,
-    SessionStore, SigningKeyStore, DEFAULT_KEY_PUBLISH_LEAD,
+    ClientId, Clients, CompareAndSet, Config, DefaultScopes, GrantStore, GrantStoreError,
+    InstanceId, IssuanceCharge, IssuanceLimit, Janiform, KeyRing, KeyStoreError, ManualClock,
+    MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore, Principal, ProtectedResource,
+    ProviderConfig, Scope, Scopes, SessionStore, SigningKeyStore, DEFAULT_KEY_PUBLISH_LEAD,
 };
 use openidconnect::url::form_urlencoded;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -396,16 +396,54 @@ pub async fn router_with_ttl(known: &[Known], ttl: u64) -> Router {
     .1
 }
 
+/// The issuance limit a host is built with: rate `I` a second, capacity
+/// `B`, and each client's share as `(numerator, denominator)`.
+#[derive(Debug, Clone, Copy)]
+pub struct Limit {
+    pub rate: u32,
+    pub capacity: u32,
+    pub share: (u32, u32),
+}
+
+/// The router of a host on `clock`, `grants` and `audit`, whose issuance
+/// limit is `limit` instead of the default.
+pub async fn router_with_limit(
+    known: &[Known],
+    audit: AuditMode,
+    clock: Arc<ManualClock>,
+    grants: Arc<dyn GrantStore>,
+    limit: Limit,
+) -> Router {
+    let mut lifetimes = Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD);
+    lifetimes.limit = Some(limit);
+    compose_on(
+        known,
+        audit,
+        clock,
+        Arc::new(MemorySigningKeyStore::default()),
+        grants,
+        Arc::new(MemorySessionStore::default()),
+        lifetimes,
+    )
+    .await
+    .1
+}
+
 /// The access token lifetime, in seconds, and the key publish lead a
-/// host is built with.
+/// host is built with, and its issuance limit, the default when `None`.
 struct Lifetimes {
     ttl: u64,
     lead: Duration,
+    limit: Option<Limit>,
 }
 
 impl Lifetimes {
     fn new(ttl: u64, lead: Duration) -> Self {
-        Self { ttl, lead }
+        Self {
+            ttl,
+            lead,
+            limit: None,
+        }
     }
 }
 
@@ -466,9 +504,18 @@ async fn compose_clients(
     .unwrap()
     .with_clock(clock.clone())
     .with_authorization_server(
-        AuthorizationServerConfig::new(ISSUER, RESOURCES)
-            .with_access_token_ttl(Duration::from_secs(lifetimes.ttl))
-            .with_key_publish_lead(lifetimes.lead),
+        {
+            let c = AuthorizationServerConfig::new(ISSUER, RESOURCES)
+                .with_access_token_ttl(Duration::from_secs(lifetimes.ttl))
+                .with_key_publish_lead(lifetimes.lead);
+            match lifetimes.limit {
+                None => c,
+                Some(l) => c
+                    .with_issuance_rate(l.rate)
+                    .with_issuance_capacity(l.capacity)
+                    .with_client_share(l.share.0, l.share.1),
+            }
+        },
         scopes(),
         clients,
         grants,
@@ -485,34 +532,93 @@ async fn compose_clients(
 #[error("the test store is down")]
 struct Down;
 
-/// A grant store whose every `use_assertion` fails.
+/// A grant store with one failing operation, the other answered by a
+/// working memory store, so a test sees which failure the endpoint
+/// answers: [`FailingGrantStore::use_assertion_fails`] or
+/// [`FailingGrantStore::charge_fails`].
 #[derive(Debug, Default)]
-pub struct FailingGrantStore;
+pub struct FailingGrantStore {
+    inner: MemoryGrantStore,
+    charge_fails: bool,
+    /// How many `use_assertion` calls it has had.
+    pub uses: std::sync::atomic::AtomicUsize,
+}
+
+impl FailingGrantStore {
+    /// Every `use_assertion` fails; every charge succeeds.
+    pub fn use_assertion_fails() -> Self {
+        Self::default()
+    }
+
+    /// Every `charge_issuance` fails; `use_assertion` works, so a request
+    /// that went on past a failed charge would be issued a token.
+    pub fn charge_fails() -> Self {
+        Self {
+            charge_fails: true,
+            ..Self::default()
+        }
+    }
+}
 
 impl GrantStore for FailingGrantStore {
     fn use_assertion<'a>(
         &'a self,
-        _client: &'a ClientId,
-        _jti: &'a str,
-        _exp: SystemTime,
-        _now: SystemTime,
+        client: &'a ClientId,
+        jti: &'a str,
+        exp: SystemTime,
+        now: SystemTime,
     ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>> {
-        Box::pin(async { Err(GrantStoreError::Backend(Box::new(Down))) })
+        self.uses.fetch_add(1, Ordering::SeqCst);
+        if self.charge_fails {
+            self.inner.use_assertion(client, jti, exp, now)
+        } else {
+            Box::pin(async { Err(GrantStoreError::Backend(Box::new(Down))) })
+        }
+    }
+
+    fn charge_issuance<'a>(
+        &'a self,
+        client: &'a ClientId,
+        limit: &'a IssuanceLimit,
+        instance: &'a InstanceId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
+        if self.charge_fails {
+            Box::pin(async { Err(GrantStoreError::Backend(Box::new(Down))) })
+        } else {
+            self.inner.charge_issuance(client, limit, instance, now)
+        }
     }
 }
 
 /// A memory grant store that records the `jti` of every `use_assertion`
-/// call it gets, so a test can tell whether the endpoint asked it.
+/// call it gets, and the client and answer of every `charge_issuance`
+/// call, so a test can tell whether, and in which order, the endpoint
+/// asked it.
 #[derive(Debug, Default)]
 pub struct CountingGrantStore {
     inner: MemoryGrantStore,
     asked: std::sync::Mutex<Vec<String>>,
+    charged: std::sync::Mutex<Vec<(String, IssuanceCharge)>>,
+    /// Every call of either kind, in order: `use <jti>` or `charge <client>`.
+    calls: std::sync::Mutex<Vec<String>>,
 }
 
 impl CountingGrantStore {
-    /// The `jti` of each call so far, in order.
+    /// The `jti` of each `use_assertion` call so far, in order.
     pub fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().clone()
+    }
+
+    /// The client and answer of each `charge_issuance` call so far, in
+    /// order.
+    pub fn charged(&self) -> Vec<(String, IssuanceCharge)> {
+        self.charged.lock().unwrap().clone()
+    }
+
+    /// Every call so far, in order: `use <jti>` or `charge <client>`.
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
     }
 }
 
@@ -525,7 +631,32 @@ impl GrantStore for CountingGrantStore {
         now: SystemTime,
     ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>> {
         self.asked.lock().unwrap().push(jti.to_string());
+        self.calls.lock().unwrap().push(format!("use {jti}"));
         self.inner.use_assertion(client, jti, exp, now)
+    }
+
+    fn charge_issuance<'a>(
+        &'a self,
+        client: &'a ClientId,
+        limit: &'a IssuanceLimit,
+        instance: &'a InstanceId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("charge {}", client.as_str()));
+        Box::pin(async move {
+            let got = self
+                .inner
+                .charge_issuance(client, limit, instance, now)
+                .await?;
+            self.charged
+                .lock()
+                .unwrap()
+                .push((client.as_str().to_string(), got));
+            Ok(got)
+        })
     }
 }
 

@@ -7,6 +7,39 @@ release has to change.
 ## Unreleased
 
 ### Added
+- The token endpoint's issuance limit (D12a, D35, janiform#43). Every
+  token request whose client assertion verifies (signature, `aud`,
+  `exp`, `nbf`, and a `jti` within the cap) is charged once, before the
+  `jti` is recorded, to a token bucket shared by the deployment and to
+  its client's share, through the new
+  `GrantStore::charge_issuance(client, limit, instance, now)`, a compare-and-set
+  that answers `IssuanceCharge::Charged` or `Exhausted { retry_after }`
+  and takes from both buckets or neither. A caller whose clock is more
+  than `MAX_CLOCK_SKEW` (60 s) behind the store's clock (the time of its
+  last charge) is answered `IssuanceCharge::ClockDisputed { behind,
+  retry_after }` and moves nothing, until the dispute of its instance
+  has lasted 60 s on that instance's clock with no trusted call
+  (charged or refused), when the store gives way; a dispute begins again
+  when the instance's `now` is more than `DISPUTE_WINDOW` (120 s) past
+  its start, and the store gives way to one instance at most once per
+  60 s of its clock, a cooldown no call ends. The `InstanceId`, which janiform makes once per composed
+  token endpoint and sends with every charge, keeps each dispute on one
+  clock. `/token` answers a disputed charge 503 with `Retry-After`,
+  audits it `Rejected` tagged `issuance_clock`, and logs "issuance clock
+  disputed" at `warn`, at most once a minute of real time (the
+  monotonic reading) per instance, with `behind_secs`. `IssuanceLimit`
+  and `IssuanceBucket` (capacity and interval) are its argument;
+  `MemoryGrantStore` implements it, and a host's own store implements
+  it to the contract in its docs, which the contract tests in
+  `tests/grant_store.rs` run. Over the limit, `/token` answers 503 with
+  `Retry-After` in whole seconds (rounded up, at least 1) and no body,
+  records no `jti`, and writes one `Rejected` record tagged
+  `issuance_limit`. `AuthorizationServerConfig` gains
+  `with_issuance_rate` (`I`, `DEFAULT_ISSUANCE_RATE`, 100 a second),
+  `with_issuance_capacity` (`B`, `DEFAULT_ISSUANCE_CAPACITY`, 1,000) and
+  `with_client_share(numerator, denominator)` (`DEFAULT_CLIENT_SHARE`,
+  1/10: every client a bucket with that fraction of `B`, rounded down,
+  and of `I`), with their getters; a host that sets none gets those.
 - Janiform's authorization server issues tokens to service accounts (#25,
   increment 2). `Janiform::compose(app)` mounts it in front of the
   host's app (D19a): `POST {issuer}/token`, `GET {issuer}/jwks` and the
@@ -260,6 +293,11 @@ release has to change.
 - `ConfigError` gains `ClientScope`, `ClientResource`,
   `NoAuthorizationServer`, `RootIssuer`, `IssuerPath` and
   `IssuerPathShadows`.
+- `ConfigError` gains `ZeroIssuanceLimit { setting }` (a zero issuance
+  rate or capacity), `InvalidClientShare { numerator, denominator }` (a
+  client share outside (0, 1]) and `ClientShareBelowOne` (a share of
+  under one request of the capacity), returned by
+  `with_authorization_server` (janiform#43).
 - `AuditPoint` gains `Token`, and `AuditRecord` gains `client_id`,
   `grant_type`, `scope` and `audience` (D27's `resource`; the name is
   taken by a check's resource). A host that builds `AuditRecord` with a

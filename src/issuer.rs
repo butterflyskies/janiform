@@ -12,7 +12,7 @@ use openidconnect::url::Url;
 use crate::clients::Clients;
 use crate::clock::Clock;
 use crate::config::{AuthorizationServerConfig, ConfigError, ProviderConfig};
-use crate::grants::{GrantStore, MemoryGrantStore};
+use crate::grants::{GrantStore, IssuanceBucket, IssuanceLimit, MemoryGrantStore};
 use crate::keys::{
     drop_compromised, fresh_seed, plan, rotate_away, CompareAndSet, KeyRing, KeyState,
     KeyStoreError, Rotation, SigningKeyStore,
@@ -72,6 +72,9 @@ pub(crate) struct AuthorizationServer {
     pub(crate) clients: Clients,
     /// The host's grant store (ADR-0012).
     pub(crate) grants: Arc<dyn GrantStore>,
+    /// The issuance limit each token request is charged to (D12a, D35),
+    /// from the configured rate, capacity and client share.
+    pub(crate) issuance: IssuanceLimit,
     /// The issuer, as parsed when it was checked: `compose` routes its
     /// path (D19a).
     pub(crate) issuer_url: Url,
@@ -107,6 +110,7 @@ impl AuthorizationServer {
         if config.key_publish_lead() >= config.key_rotation_period() {
             return Err(ConfigError::PublishLeadNotBelowRotation);
         }
+        let issuance = issuance_limit(&config)?;
         // The copy is due a reload from half its deadline; a reload held
         // back by the interval past the other half would leave it stale.
         if provider.jwks_refetch_interval >= config.key_ring_deadline() / 2 {
@@ -148,6 +152,7 @@ impl AuthorizationServer {
             max_remaining,
             clients: Clients::default(),
             grants: Arc::new(MemoryGrantStore::default()),
+            issuance,
             issuer_url,
             app_urls,
         })
@@ -487,6 +492,59 @@ fn seed() -> Result<[u8; 32], SigningKeyError> {
     fresh_seed().map_err(|e| SigningKeyError::Random(Box::new(e)))
 }
 
+/// One second, in nanoseconds.
+const SECOND_NANOS: u128 = 1_000_000_000;
+
+/// The issuance limit `config` names (D12a, D35), checked: the
+/// deployment's bucket holds `B` and regains one charge every `1 / I`
+/// seconds; each client's holds `B × share`, rounded down, and regains one
+/// every `1 / (I × share)` seconds. Each interval is rounded up to a whole
+/// nanosecond, so no bucket refills faster than configured.
+pub(crate) fn issuance_limit(
+    config: &AuthorizationServerConfig,
+) -> Result<IssuanceLimit, ConfigError> {
+    let rate = config.issuance_rate();
+    let capacity = config.issuance_capacity();
+    let (numerator, denominator) = config.client_share();
+    for (setting, value) in [("issuance_rate", rate), ("issuance_capacity", capacity)] {
+        if value == 0 {
+            return Err(ConfigError::ZeroIssuanceLimit { setting });
+        }
+    }
+    if numerator == 0 || denominator == 0 || numerator > denominator {
+        return Err(ConfigError::InvalidClientShare {
+            numerator,
+            denominator,
+        });
+    }
+    // At most `capacity`, since the share is at most 1.
+    let client_capacity =
+        u32::try_from(u64::from(capacity) * u64::from(numerator) / u64::from(denominator))
+            .expect("a share of at most 1 of a u32 fits a u32");
+    if client_capacity == 0 {
+        return Err(ConfigError::ClientShareBelowOne);
+    }
+    // Nanoseconds per charge, rounded up: 1e9 / rate, and for a client
+    // 1e9 × denominator / (rate × numerator), at most 1e9 × u32::MAX.
+    let interval = |per: u128, over: u128| {
+        let nanos = (SECOND_NANOS * per).div_ceil(over);
+        Duration::from_nanos(u64::try_from(nanos).expect("at most 1e9 × u32::MAX nanoseconds"))
+    };
+    Ok(IssuanceLimit {
+        deployment: IssuanceBucket {
+            capacity,
+            interval: interval(1, u128::from(rate)),
+        },
+        client: IssuanceBucket {
+            capacity: client_capacity,
+            interval: interval(
+                u128::from(denominator),
+                u128::from(rate) * u128::from(numerator),
+            ),
+        },
+    })
+}
+
 /// Checks the issuer: an `https` URL with a host and no user information,
 /// query or fragment (RFC 8414, section 2), on the origin of the redirect
 /// URL. Answers both, parsed.
@@ -711,6 +769,120 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// With nothing configured, the issuance limit is the documented
+    /// default, written out here: the deployment holds 1,000 requests and
+    /// regains one every 10 ms (100 a second); each client holds 100 and
+    /// regains one every 100 ms (10 a second).
+    #[test]
+    fn the_issuance_limit_defaults_to_100_a_second_1000_at_once_and_a_tenth_per_client() {
+        use crate::grants::{IssuanceBucket, IssuanceLimit};
+        let c = config();
+        assert_eq!(c.issuance_rate(), 100);
+        assert_eq!(c.issuance_capacity(), 1000);
+        assert_eq!(c.client_share(), (1, 10));
+        assert_eq!(
+            build(c).unwrap().issuance,
+            IssuanceLimit {
+                deployment: IssuanceBucket {
+                    capacity: 1000,
+                    interval: Duration::from_millis(10),
+                },
+                client: IssuanceBucket {
+                    capacity: 100,
+                    interval: Duration::from_millis(100),
+                },
+            }
+        );
+    }
+
+    /// The configured limit, worked by hand: a rate that does not divide a
+    /// second is rounded up to whole nanoseconds, never down, so no bucket
+    /// refills faster than configured; a client's capacity is rounded
+    /// down.
+    #[test]
+    fn the_issuance_limit_is_rounded_toward_fewer_requests() {
+        use crate::grants::{IssuanceBucket, IssuanceLimit};
+        let got = build(
+            config()
+                .with_issuance_rate(3)
+                .with_issuance_capacity(10)
+                .with_client_share(1, 3),
+        )
+        .unwrap()
+        .issuance;
+        assert_eq!(
+            got,
+            IssuanceLimit {
+                // 1e9 / 3 = 333,333,333.3 ns, rounded up.
+                deployment: IssuanceBucket {
+                    capacity: 10,
+                    interval: Duration::from_nanos(333_333_334),
+                },
+                // 10 / 3 = 3.3, rounded down; 1 / (3 × 1/3) = 1 s.
+                client: IssuanceBucket {
+                    capacity: 3,
+                    interval: Duration::from_secs(1),
+                },
+            }
+        );
+        // A share of the whole: the client's bucket is the deployment's.
+        let whole = build(config().with_client_share(7, 7)).unwrap().issuance;
+        assert_eq!(whole.client, whole.deployment);
+        // The largest values fit.
+        assert!(build(
+            config()
+                .with_issuance_rate(1)
+                .with_issuance_capacity(u32::MAX)
+                .with_client_share(1, u32::MAX)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_zero_issuance_limit_or_a_share_outside_zero_to_one_is_refused() {
+        assert_eq!(
+            build(config().with_issuance_rate(0)).err(),
+            Some(ConfigError::ZeroIssuanceLimit {
+                setting: "issuance_rate"
+            })
+        );
+        assert_eq!(
+            build(config().with_issuance_capacity(0)).err(),
+            Some(ConfigError::ZeroIssuanceLimit {
+                setting: "issuance_capacity"
+            })
+        );
+        for (numerator, denominator) in [(0, 10), (1, 0), (0, 0), (11, 10), (2, 1)] {
+            assert_eq!(
+                build(config().with_client_share(numerator, denominator)).err(),
+                Some(ConfigError::InvalidClientShare {
+                    numerator,
+                    denominator
+                }),
+                "{numerator}/{denominator}"
+            );
+        }
+        for (numerator, denominator) in [(1, 1), (10, 10), (1, 1000)] {
+            assert!(
+                build(config().with_client_share(numerator, denominator)).is_ok(),
+                "{numerator}/{denominator}"
+            );
+        }
+    }
+
+    /// A share whose part of the capacity rounds down to nothing would
+    /// refuse every request of every client: refused, and one request
+    /// exactly is accepted.
+    #[test]
+    fn a_client_share_below_one_request_is_refused() {
+        let c = || config().with_issuance_capacity(10);
+        assert_eq!(
+            build(c().with_client_share(1, 11)).err(),
+            Some(ConfigError::ClientShareBelowOne)
+        );
+        assert!(build(c().with_client_share(1, 10)).is_ok());
     }
 
     /// Each issuance failure's audit tag, as the CHANGELOG and AGENTS.md

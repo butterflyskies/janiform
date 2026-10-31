@@ -2,8 +2,9 @@
 # The recorded mutants of the authorization server's token endpoint
 # (ADR-0003): the tier-1 tables in the module docs of
 # tests/token_model.rs (invariants 23, 4, 6 and 26), tests/grant_store.rs
-# (23), tests/token_audit.rs (28) and tests/token_endpoint.rs (27), with
-# the other mutants those docs list.
+# (23 and the issuance limit, D35), tests/token_issuance.rs (D35),
+# tests/token_audit.rs (28) and tests/token_endpoint.rs (27), with the
+# other mutants those docs list.
 #
 # Run from the repository root, or the root of an extracted tree (no
 # network and no .git needed; the crates must be in cargo's cache):
@@ -80,9 +81,12 @@ baseline=pass
 if [ "$DRY" != 0 ]; then
     baseline="not run (DRY)"
 else
-    for t in token_model grant_store token_endpoint token_audit \
+    for t in token_model grant_store token_endpoint token_audit token_issuance token_issuance_clock \
         lib:each_issuance_failure_has_its_documented_tag \
-        lib:a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then; do
+        lib:a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then \
+        lib:at_most_64_disputes_are_kept_and_a_trusted_call_ends_them_all \
+        lib:at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them \
+        lib:a_retry_after_is_whole_seconds_rounded_up_and_at_least_1; do
         cargo_target baseline "$t"
         if [ "$rc" -ne 0 ]; then
             baseline="FAIL ($t, exit $rc, $log)"
@@ -239,6 +243,127 @@ mutant 6-exact-default token.rs \
 mutant 26-no-store token.rs \
     's#HeaderValue::from_static("no-store")#HeaderValue::from_static("private")#' \
     token_model
+
+# ----- tests/token_issuance.rs (and tests/grant_store.rs): D35 -----
+
+# D35, the limit ignored: an exhausted charge passes.
+mutant d35-no-limit token.rs \
+    's#^            Err(Failure::Limited(retry_after))$#            Ok(())#' \
+    token_issuance
+
+# D35, the share ignored: a client's bucket is fitted as the deployment's.
+mutant d35-no-share grants.rs \
+    's#&limit\.client,#\&limit.deployment,#' \
+    grant_store token_issuance
+
+# D35, a refusal takes from the deployment when the deployment had room.
+mutant d35-refusal-takes grants.rs \
+    's#^                    retry_after: deployment$#                    retry_after: { held.deployment = deployment.ok().or(held.deployment); deployment }#' \
+    grant_store token_issuance
+
+# D35, the last charge a bucket holds is refused.
+mutant d35-fit-boundary grants.rs \
+    's#if ahead <= window {#if ahead < window {#' \
+    grant_store token_issuance
+
+# D35, the store's clock ignored: a clock behind is refused for the skew.
+mutant d35-store-clock grants.rs \
+    's#let t = held\.clock\.map_or(now, |clock| clock\.max(now));#let t = now;#' \
+    grant_store
+
+# D35, the wait counted from the store's clock: a caller behind is told
+# to retry too soon.
+mutant d35-retry-store-clock grants.rs \
+    's#\.saturating_add(t\.duration_since(now)\.unwrap_or_default()),#,#' \
+    grant_store
+
+# D35, no dispute: a clock far behind is served on its own clock, and a
+# clock far ahead freezes the others.
+mutant d35-dispute-off grants.rs \
+    's#\.filter(|behind| \*behind > MAX_CLOCK_SKEW);#.filter(|_| false);#' \
+    grant_store token_issuance_clock token_issuance
+
+# D35, never giving way: a clock far ahead holds the others off until real
+# time catches up.
+mutant d35-never-give-way grants.rs \
+    's#if !wait\.is_zero() {#if true {#' \
+    grant_store token_issuance
+
+# D35, a dispute outliving a trusted call: a clock far behind gets its
+# way while correct clocks charge.
+mutant d35-dispute-kept grants.rs \
+    '/^            held\.disputes\.clear();$/d' \
+    grant_store
+
+# D35, disputes ended only by a charge: a trusted refusal leaves them, and
+# giving way leaves another instance's stale `since` to win at once.
+mutant d35-dispute-kept-refused grants.rs \
+    '/^            held\.disputes\.clear();$/d; s#^                    held\.clock = Some(t);$#                    held.clock = Some(t);\n                    held.disputes.clear();#' \
+    grant_store
+
+# D35, one dispute shared by every instance: two clocks behind by amounts
+# within the window of each other make the store give way at once.
+mutant d35-dispute-shared grants.rs \
+    '/^                    \.disputes$/{n;s#\.get(instance\.as_str())#.get("")#;}; s#insert_capped(&mut held\.disputes, instance\.as_str(), now);#insert_capped(\&mut held.disputes, "", now);#' \
+    grant_store
+
+# D35, no window: one clock that jumps forward while disputed ends its
+# dispute at once.
+mutant d35-window-off grants.rs \
+    's#\.filter(|lasted| \*lasted <= DISPUTE_WINDOW);#.filter(|_| true);#' \
+    grant_store
+
+# D35, disputes and give-ways not capped: the store keeps one per
+# instance without limit.
+mutant d35-dispute-cap grants.rs \
+    's#&& map\.len() >= MAX_DISPUTES {#\&\& false {#' \
+    lib:at_most_64_disputes_are_kept_and_a_trusted_call_ends_them_all \
+    lib:at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them
+
+# D35, no cooldown: one clock flapping within the window makes the store
+# give way on every flap.
+mutant d35-cooldown-off grants.rs \
+    's#let wait = MAX_CLOCK_SKEW\.saturating_sub(lasted)\.max(cooling);#let wait = MAX_CLOCK_SKEW.saturating_sub(lasted);#' \
+    grant_store
+
+# D35, the cooldown ended by a trusted call: wiped with the disputes, it
+# no longer outlasts the correct clocks' calls.
+mutant d35-cooldown-cleared grants.rs \
+    's#^            held\.disputes\.clear();$#            held.disputes.clear();\n            held.gave_way.clear();#' \
+    grant_store lib:at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them
+
+# D35, giving way without emptying: the far clock's buckets stay empty
+# until real time catches up.
+mutant d35-full-at-kept grants.rs \
+    's#Some(most) => full_at\.min(most),#Some(_) => full_at,#' \
+    grant_store token_issuance
+
+# D35, a failed charge passes: a store whose buckets are down issues
+# tokens without limit.
+mutant d35-charge-error-open token.rs \
+    '/^async fn charge(/,/^}/s#^            Err(Failure::Store)$#            Ok(())#' \
+    token_issuance
+
+# D35, the charge before the jti checks: a request with no jti, or one
+# over the cap, is charged.
+mutant d35-charge-before-jti token.rs \
+    '/^    charge(e, &client_id, now)\.await?;$/d; s#^    let jti = text(&claims\.jti)#    charge(e, \&ClientId::new(id.as_str()), now).await?;\n    let jti = text(\&claims.jti)#' \
+    token_issuance
+
+# D35, the clock warning not rate-limited: every disputed request warns.
+mutant d35-warn-every token.rs \
+    's#Some(at) => now\.saturating_sub(at) >= crate::MAX_CLOCK_SKEW,#Some(_) => true,#' \
+    token_issuance_clock
+
+# D35, Retry-After rounded down, so a client that waits it is refused again.
+mutant d35-retry-floor token.rs \
+    's#(retry_after\.as_secs() + u64::from(retry_after\.subsec_nanos() > 0))\.max(1)#retry_after.as_secs().max(1)#' \
+    lib:a_retry_after_is_whole_seconds_rounded_up_and_at_least_1 token_issuance
+
+# D35, Retry-After of 0 for a store that answers a zero wait.
+mutant d35-retry-zero token.rs \
+    's#u64::from(retry_after\.subsec_nanos() > 0))\.max(1)#u64::from(retry_after.subsec_nanos() > 0))#' \
+    lib:a_retry_after_is_whole_seconds_rounded_up_and_at_least_1
 
 # ----- tests/token_audit.rs -----
 

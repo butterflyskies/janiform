@@ -45,11 +45,13 @@ pub use clients::{Client, ClientError, Clients};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
     AuthorizationServerConfig, Config, ConfigError, ProviderConfig, DEFAULT_ACCESS_TOKEN_TTL,
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_JWKS_REFETCH_INTERVAL, DEFAULT_KEY_PUBLISH_LEAD,
+    DEFAULT_CLIENT_SHARE, DEFAULT_CONNECT_TIMEOUT, DEFAULT_ISSUANCE_CAPACITY,
+    DEFAULT_ISSUANCE_RATE, DEFAULT_JWKS_REFETCH_INTERVAL, DEFAULT_KEY_PUBLISH_LEAD,
     DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD, DEFAULT_REQUEST_TIMEOUT,
 };
 pub use grants::{
-    AssertionUse, GrantStore, GrantStoreError, MemoryGrantStore, ASSERTION_KEPT_AFTER_EXP,
+    AssertionUse, GrantStore, GrantStoreError, InstanceId, IssuanceBucket, IssuanceCharge,
+    IssuanceLimit, MemoryGrantStore, ASSERTION_KEPT_AFTER_EXP, DISPUTE_WINDOW, MAX_CLOCK_SKEW,
     MAX_JTI_BYTES,
 };
 pub use issuer::SigningKeyError;
@@ -131,6 +133,11 @@ impl Janiform {
     /// # Errors
     ///
     /// [`ConfigError::ZeroDuration`] for a zero lifetime or deadline;
+    /// [`ConfigError::ZeroIssuanceLimit`] for a zero issuance rate or
+    /// capacity; [`ConfigError::InvalidClientShare`] for a client share
+    /// that is not a fraction above 0 and at most 1, and
+    /// [`ConfigError::ClientShareBelowOne`] for one whose share of the
+    /// capacity is less than one request;
     /// [`ConfigError::FractionalAccessTokenTtl`] for an access token
     /// lifetime that is not whole seconds;
     /// [`ConfigError::AccessTokenTtlTooLong`] for one that, plus the 60 s
@@ -240,6 +247,8 @@ impl Janiform {
             server: server.clone(),
             clock: self.clock.clone(),
             audit: self.audit.clone(),
+            clock_warned: std::sync::Mutex::new(None),
+            instance: crate::grants::InstanceId::random(),
         });
         let metadata_path = format!("{}{path}", token::AUTHORIZATION_SERVER_METADATA_PATH);
         Ok(axum::Router::new()

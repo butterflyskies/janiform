@@ -123,6 +123,26 @@ pub enum ConfigError {
         /// The setting, by its builder's name, such as `access_token_ttl`.
         setting: &'static str,
     },
+    /// The issuance limit's rate or capacity is zero, so `/token` would
+    /// refuse every request (D12a).
+    #[error("{setting} must be greater than zero")]
+    ZeroIssuanceLimit {
+        /// The setting: `issuance_rate` or `issuance_capacity`.
+        setting: &'static str,
+    },
+    /// The client share is not a fraction in (0, 1]: its numerator is
+    /// zero, its denominator is zero, or its numerator is larger.
+    #[error("the client share {numerator}/{denominator} must be a fraction above 0 and at most 1")]
+    InvalidClientShare {
+        /// The numerator, as given.
+        numerator: u32,
+        /// The denominator, as given.
+        denominator: u32,
+    },
+    /// The client share of the issuance capacity is less than one charge,
+    /// so every client would be refused every token.
+    #[error("the client share of the issuance capacity must be at least one request")]
+    ClientShareBelowOne,
     /// The access token lifetime is not a whole number of seconds, so
     /// `exp − iat` could not equal it in a JWT's whole-second times.
     #[error("access_token_ttl must be a whole number of seconds")]
@@ -236,6 +256,25 @@ pub const DEFAULT_KEY_PUBLISH_LEAD: Duration = Duration::from_secs(60 * 60);
 /// The default [`AuthorizationServerConfig::key_ring_deadline`]: 5 minutes
 /// (D28).
 pub const DEFAULT_KEY_RING_DEADLINE: Duration = Duration::from_secs(5 * 60);
+/// The default [`AuthorizationServerConfig::issuance_rate`], `I`: 100
+/// token requests a second across the deployment (D12a). A token lives 5
+/// minutes, so 100 a second keeps 30,000 clients or sessions refreshing
+/// once per lifetime, more than one host of an embedded library serves;
+/// and it holds D12a's bound on the revocation list at the defaults to 3
+/// × (100 × (360 + 60) + 1,000) = 129,000 entries, counting 60 s of clock
+/// skew (`docs/authorization-server.md`, D35).
+pub const DEFAULT_ISSUANCE_RATE: u32 = 100;
+/// The default [`AuthorizationServerConfig::issuance_capacity`], `B`: 1,000
+/// token requests at once across the deployment, ten seconds of the
+/// default rate, so a restart of many workers that each ask for a token
+/// at once is not refused.
+pub const DEFAULT_ISSUANCE_CAPACITY: u32 = 1000;
+/// The default [`AuthorizationServerConfig::client_share`]: one tenth of
+/// the deployment's capacity and rate for each client, 100 at once and 10
+/// a second at the defaults. A service account asks once per token
+/// lifetime per worker; one client, or one captured assertion replayed,
+/// cannot spend more than a tenth of what the deployment issues.
+pub const DEFAULT_CLIENT_SHARE: (u32, u32) = (1, 10);
 
 /// Janiform's authorization server: its issuer, the resources it issues
 /// access tokens for, and its lifetimes. Given to
@@ -249,6 +288,9 @@ pub struct AuthorizationServerConfig {
     key_rotation_period: Duration,
     key_publish_lead: Duration,
     key_ring_deadline: Duration,
+    issuance_rate: u32,
+    issuance_capacity: u32,
+    client_share: (u32, u32),
 }
 
 impl AuthorizationServerConfig {
@@ -268,6 +310,9 @@ impl AuthorizationServerConfig {
             key_rotation_period: DEFAULT_KEY_ROTATION_PERIOD,
             key_publish_lead: DEFAULT_KEY_PUBLISH_LEAD,
             key_ring_deadline: DEFAULT_KEY_RING_DEADLINE,
+            issuance_rate: DEFAULT_ISSUANCE_RATE,
+            issuance_capacity: DEFAULT_ISSUANCE_CAPACITY,
+            client_share: DEFAULT_CLIENT_SHARE,
         }
     }
 
@@ -307,6 +352,35 @@ impl AuthorizationServerConfig {
         self
     }
 
+    /// Replaces the issuance limit's rate, `I` ([`DEFAULT_ISSUANCE_RATE`]
+    /// by default): how many token requests a second the deployment's
+    /// bucket regains, shared by every instance on one grant store (D12a,
+    /// D35). Not zero.
+    pub fn with_issuance_rate(mut self, per_second: u32) -> Self {
+        self.issuance_rate = per_second;
+        self
+    }
+
+    /// Replaces the issuance limit's capacity, `B`
+    /// ([`DEFAULT_ISSUANCE_CAPACITY`] by default): how many token requests
+    /// the deployment's bucket holds when full, its burst. Not zero.
+    pub fn with_issuance_capacity(mut self, capacity: u32) -> Self {
+        self.issuance_capacity = capacity;
+        self
+    }
+
+    /// Replaces each client's share of the issuance limit,
+    /// `numerator / denominator` ([`DEFAULT_CLIENT_SHARE`], one tenth, by
+    /// default): every client has a bucket of its own with that fraction
+    /// of the capacity, rounded down, and that fraction of the rate, and a
+    /// request is refused when either its client's bucket or the
+    /// deployment's is empty. A fraction above 0 and at most 1, whose
+    /// share of the capacity is at least one request.
+    pub fn with_client_share(mut self, numerator: u32, denominator: u32) -> Self {
+        self.client_share = (numerator, denominator);
+        self
+    }
+
     /// The issuer, as given.
     pub fn issuer(&self) -> &str {
         &self.issuer
@@ -335,5 +409,21 @@ impl AuthorizationServerConfig {
     /// The own key ring's hard deadline.
     pub fn key_ring_deadline(&self) -> Duration {
         self.key_ring_deadline
+    }
+
+    /// The issuance limit's rate, `I`, in token requests a second.
+    pub fn issuance_rate(&self) -> u32 {
+        self.issuance_rate
+    }
+
+    /// The issuance limit's capacity, `B`, in token requests.
+    pub fn issuance_capacity(&self) -> u32 {
+        self.issuance_capacity
+    }
+
+    /// Each client's share of the issuance limit, as `(numerator,
+    /// denominator)`.
+    pub fn client_share(&self) -> (u32, u32) {
+        self.client_share
     }
 }

@@ -9,6 +9,27 @@
 //! `exp` plus 60 s never makes the store forget a use that a clock still
 //! before `exp` would find live.
 //!
+//! The issuance limit (D12a, D35): `GrantStore::charge_issuance` takes one
+//! charge from the deployment's bucket and the client's, both or neither,
+//! in one step. A bucket of capacity C and interval T holds at most C
+//! charges and regains one per T on the callers' clocks; a charge that
+//! either bucket cannot cover changes nothing and names the wait until
+//! both could, on the caller's own clock. A call from a clock behind by
+//! up to 60 s is taken at the store's clock: a bucket holding charges
+//! serves it, and one the clock ahead emptied makes it wait up to the
+//! skew longer, which the wait it is told includes. A clock further
+//! behind is disputed and moves nothing; the store gives way only after
+//! 60 s of one instance's dispute, on that instance's clock, with no
+//! trusted call, so clocks far behind, however many and by however much,
+//! never move the buckets while correct clocks call, and a clock far
+//! ahead holds the others off until 60 s into a dispute begun after its
+//! last call. A dispute begins again when its instance's clock jumps more
+//! than 120 s past its start. A clock that jumps forward by 60 s to 120 s
+//! while disputed still ends its dispute at once, but the store gives way
+//! to one instance at most once per 60 s on its clock, a cooldown that no
+//! trusted call ends. Of concurrent charges, no more succeed than the
+//! buckets hold.
+//!
 //! The contract runs against `MemoryGrantStore`, the one backend janiform
 //! ships (ADR-0003, "Storage contracts run against every backend"); a host
 //! runs `contract` against its own.
@@ -22,13 +43,33 @@
 //! - 23, store (`23-store`): `MemoryGrantStore` keyed by `(String::new(), jti)` in `src/grants.rs`, so one client's `jti` replays another's;
 //! - 23, replay at the endpoint (`23-replay`): `Ok(AssertionUse::Replayed) => Err(bad(..))` became `Ok((id, client))` in `src/token.rs` (with `tests/token_model.rs`);
 //! - 23, store expiry (`23-store-expiry`): the guard `Occupied(slot) if *slot.get() > now` became `Occupied(slot) if true` in `src/grants.rs`, so a use kept past its `exp` is still a replay;
-//! - 23, store skew (`23-store-skew`): `.checked_add(ASSERTION_KEPT_AFTER_EXP)` became `.checked_add(Duration::ZERO)` in `src/grants.rs`, so a use is forgotten at `exp` by the earliest clock to reach it.
+//! - 23, store skew (`23-store-skew`): `.checked_add(ASSERTION_KEPT_AFTER_EXP)` became `.checked_add(Duration::ZERO)` in `src/grants.rs`, so a use is forgotten at `exp` by the earliest clock to reach it;
+//! - D35, the share ignored (`d35-no-share`): the client's bucket fitted against `&limit.deployment` in `src/grants.rs` (with `tests/token_issuance.rs`);
+//! - D35, a refusal takes from the deployment (`d35-refusal-takes`): the `Exhausted` arm writes the deployment's `full_at` when the deployment fit (with `tests/token_issuance.rs`);
+//! - D35, the last charge refused (`d35-fit-boundary`): `ahead <= window` became `<` in `src/grants.rs`;
+//! - D35, the wait counted from the store's clock (`d35-retry-store-clock`): `.saturating_add(t.duration_since(now).unwrap_or_default())` removed in `src/grants.rs`, so a caller behind is told to retry too soon;
+//! - D35, the store's clock ignored (`d35-store-clock`): `let t = held.clock.map_or(now, |clock| clock.max(now));` became `let t = now;` in `src/grants.rs`, so a clock behind is refused for the skew (also `a_use_outlives_a_skewed_clock_so_a_replay_is_refused_on_every_instance`);
+//! - D35, no dispute (`d35-dispute-off`): `.filter(|behind| *behind > MAX_CLOCK_SKEW)` became `.filter(|_| false)` in `src/grants.rs`, so a clock far behind is served on its own clock and a clock far ahead freezes the others (also `tests/token_issuance.rs`);
+//! - D35, never giving way (`d35-never-give-way`): `if lasted < MAX_CLOCK_SKEW {` became `if true {`, so a clock far ahead holds the others off until real time catches up;
+//! - D35, a dispute outliving a trusted call (`d35-dispute-kept`): `held.disputes.clear();` removed in `src/grants.rs`, so a clock far behind gets its way while correct clocks charge;
+//! - D35, disputes ended only by a charge (`d35-dispute-kept-refused`): that `clear()` moved into the charged arm, so a trusted refusal leaves a dispute running (`a_trusted_refusal_ends_a_dispute`), and giving way leaves another instance's stale `since` to win at once (`giving_way_ends_every_dispute`; review 2804, additions 1 and 2);
+//! - D35, one dispute for every instance (`d35-dispute-shared`): the dispute keyed by `""` instead of the instance id, so two clocks behind by amounts within 120 s of each other make the store give way at once (`two_clocks_behind_90_s_apart_move_nothing`; review 2803);
+//! - D35, no window (`d35-window-off`): `.filter(|lasted| *lasted <= DISPUTE_WINDOW)` became `.filter(|_| true)`, so one clock flapping between two offsets behind ends its dispute at once (`one_clock_flapping_between_two_far_behind_offsets_moves_nothing`);
+//! - D35, no cooldown (`d35-cooldown-off`): `.max(cooling)` removed from `let wait = ..` in `src/grants.rs`, so one clock flapping between offsets 60 s to 120 s apart makes the store give way on every flap (`one_clock_flapping_within_the_window_gives_way_at_most_once_a_minute`; review 2806);
+//! - D35, the cooldown ended by a trusted call (`d35-cooldown-cleared`): `held.gave_way.clear();` added after `held.disputes.clear();`, the same (also `at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them`);
+//! - D35, giving way without emptying (`d35-full-at-kept`): `Some(most) => full_at.min(most)` became `Some(_) => full_at` in `src/grants.rs`, so after giving way the far clock's buckets stay empty until real time catches up.
 //!
 //! The store's bound, that a use is forgotten once a call's clock reaches
 //! its `exp` plus 60 s, is not visible through `use_assertion`, which may
 //! keep a use longer. The unit test
 //! `a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then` in
 //! `src/grants.rs` reads the map, and kills `23-store-forget` (`.is_none_or(|end| end > now)` became `.is_none_or(|_| true)`, so nothing is forgotten) and `23-store-forget-at` (`>` became `>=`).
+//! Likewise the cap of 64 disputes: the unit test
+//! `at_most_64_disputes_are_kept_and_a_trusted_call_ends_them_all` reads
+//! the map, and with
+//! `at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them` kills
+//! `d35-dispute-cap` (`&& map.len() >= MAX_DISPUTES` became `&& false`,
+//! so neither disputes nor give-ways are capped).
 
 mod common;
 
@@ -37,8 +78,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use janiform::{
-    AssertionUse, AuditMode, ClientId, GrantStore, ManualClock, MemoryGrantStore,
-    MemorySigningKeyStore,
+    AssertionUse, AuditMode, ClientId, GrantStore, InstanceId, IssuanceBucket, IssuanceCharge,
+    IssuanceLimit, ManualClock, MemoryGrantStore, MemorySigningKeyStore,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
@@ -49,6 +90,11 @@ use common::token::{
 
 fn id(client: &str) -> ClientId {
     ClientId::new(client)
+}
+
+/// The instance a charge comes from: one per host clock.
+fn on(instance: &str) -> InstanceId {
+    InstanceId::new(instance)
 }
 
 fn at(secs: u64) -> SystemTime {
@@ -364,4 +410,609 @@ async fn a_use_outlives_a_skewed_clock_so_a_replay_is_refused_on_every_instance(
         again.text()
     );
     assert_eq!(again.error().as_deref(), Some("invalid_client"));
+}
+
+// ----- The issuance limit (D12a, D35): `charge_issuance` -----
+
+fn bucket(capacity: u32, interval_ms: u64) -> IssuanceBucket {
+    IssuanceBucket {
+        capacity,
+        interval: Duration::from_millis(interval_ms),
+    }
+}
+
+fn charged() -> IssuanceCharge {
+    IssuanceCharge::Charged
+}
+
+fn exhausted(retry_after_ms: u64) -> IssuanceCharge {
+    IssuanceCharge::Exhausted {
+        retry_after: Duration::from_millis(retry_after_ms),
+    }
+}
+
+/// `at(T0)` plus `ms` milliseconds.
+fn ms(ms: u64) -> SystemTime {
+    at(T0) + Duration::from_millis(ms)
+}
+
+/// The issuance contract, against `store`. Every expected answer is worked
+/// out by hand in the comments, from the bucket's level: a bucket of
+/// capacity C and interval T holds C charges when full and regains one per
+/// T.
+async fn issuance_contract(store: &dyn GrantStore) {
+    // The deployment holds 4 and regains one a second; each client holds
+    // 2 and regains one every 2 s.
+    let limit = IssuanceLimit {
+        deployment: bucket(4, 1000),
+        client: bucket(2, 2000),
+    };
+    let charge = |client: &'static str, t: u64| async move {
+        store
+            .charge_issuance(&id(client), &limit, &on("i"), ms(t))
+            .await
+            .unwrap()
+    };
+    // `a` spends its share of 2; its third charge waits 2 s for its share
+    // to regain one, though the deployment still holds 2.
+    assert_eq!(charge("a", 0).await, charged());
+    assert_eq!(charge("a", 0).await, charged());
+    assert_eq!(charge("a", 0).await, exhausted(2000), "a's share is spent");
+    // `b` is not held back by `a`: the deployment still holds 2.
+    assert_eq!(charge("b", 0).await, charged());
+    assert_eq!(charge("b", 0).await, charged());
+    // The deployment is spent (4 of 4), though `c`'s share is full: `c`
+    // waits 1 s for the deployment.
+    assert_eq!(
+        charge("c", 0).await,
+        exhausted(1000),
+        "the deployment is spent"
+    );
+    // Those refusals took nothing. At 1 s the deployment has regained one,
+    // which `c` takes; had a refusal taken one, it would be short.
+    assert_eq!(charge("c", 999).await, exhausted(1), "one ms short");
+    assert_eq!(charge("c", 1000).await, charged(), "refilled after 1 s");
+    // Deployment empty again at 1 s; `a`'s share regains one at 2 s, and
+    // the deployment one at 2 s too.
+    assert_eq!(charge("a", 1999).await, exhausted(1));
+    assert_eq!(charge("a", 2000).await, charged());
+    // A bucket never holds more than its capacity: after a long idle, `b`
+    // has 2 again and no more, though the deployment has 4.
+    assert_eq!(charge("b", 60_000).await, charged());
+    assert_eq!(charge("b", 60_000).await, charged());
+    assert_eq!(charge("b", 60_000).await, exhausted(2000), "capped at 2");
+    // A refusal by both buckets names the longer wait. The deployment holds
+    // 2 more; `d` spends them, then `e`, full, waits on the deployment, 1
+    // s, and `b` on both, the longer of 1 s and 2 s.
+    assert_eq!(charge("d", 60_000).await, charged());
+    assert_eq!(charge("d", 60_000).await, charged());
+    assert_eq!(charge("e", 60_000).await, exhausted(1000));
+    assert_eq!(
+        charge("b", 60_000).await,
+        exhausted(2000),
+        "the longer wait"
+    );
+    // A clock behind (another instance, up to 60 s back) is taken at the
+    // store's clock, the latest charge's, 60 s, and refills nothing more:
+    // the deployment regains one at 61 s, which is 31 s on the caller's
+    // own clock, the wait it is told.
+    assert_eq!(
+        charge("f", 30_000).await,
+        exhausted(31_000),
+        "a clock behind waits on the clock ahead's time"
+    );
+    // A clock ahead refills what its own clock says, and a clock behind it
+    // then sees the buckets as that charge left them, at 61 s: one more at
+    // 62 s, 1.5 s on its own clock.
+    assert_eq!(charge("f", 61_000).await, charged(), "a clock ahead");
+    assert_eq!(charge("g", 60_500).await, exhausted(1500));
+
+    // Client ids are distinct keys. The deployment here holds 100 s of
+    // charges, so only the clients' shares refuse below.
+    let one = IssuanceLimit {
+        deployment: bucket(100_000, 1),
+        client: bucket(1, 10_000),
+    };
+    let at_z = ms(1_000_000);
+    for client in ["x:", "x", ":y", "x:y"] {
+        assert_eq!(
+            store
+                .charge_issuance(&id(client), &one, &on("i"), at_z)
+                .await
+                .unwrap(),
+            charged(),
+            "{client}"
+        );
+    }
+
+    // A clock 40 s behind is not refused for the skew. The deployment
+    // holds 2 and regains one a second; a charge from a clock 100 s on
+    // leaves it holding 1 at 100 s. A charge from a clock 40 s behind that
+    // one is taken at 100 s and fits; taken at its own clock, it would
+    // find the deployment full 41 s ahead and be refused.
+    let tight = IssuanceLimit {
+        deployment: bucket(2, 1000),
+        client: bucket(1, 10_000),
+    };
+    let u = 3_000_000;
+    assert_eq!(
+        store
+            .charge_issuance(&id("p"), &tight, &on("i"), ms(u + 100_000))
+            .await
+            .unwrap(),
+        charged()
+    );
+    assert_eq!(
+        store
+            .charge_issuance(&id("q"), &tight, &on("i"), ms(u + 60_000))
+            .await
+            .unwrap(),
+        charged(),
+        "a clock 40 s behind"
+    );
+    // And it sees what it left, at 100 s: `q`'s share waits 10 s from
+    // there, the deployment 1 s; on `q`'s own clock, 40 s behind, 50 s.
+    assert_eq!(
+        store
+            .charge_issuance(&id("q"), &tight, &on("i"), ms(u + 60_000))
+            .await
+            .unwrap(),
+        exhausted(50_000)
+    );
+}
+
+fn disputed(behind_ms: u64, retry_after_ms: u64) -> IssuanceCharge {
+    IssuanceCharge::ClockDisputed {
+        behind: Duration::from_millis(behind_ms),
+        retry_after: Duration::from_millis(retry_after_ms),
+    }
+}
+
+/// The issuance contract for a clock far ahead (an NTP step, a resumed
+/// virtual machine), against a fresh `store`. Its charges are served on
+/// its own clock and move the store's clock an hour on, so the correctly
+/// clocked callers are disputed and move nothing. They take the buckets
+/// back 60 s into a dispute begun after the far clock's last call: no
+/// freeze until real time catches up, and no restart.
+async fn far_ahead_contract(store: &dyn GrantStore) {
+    let limit = IssuanceLimit {
+        deployment: bucket(4, 1000),
+        client: bucket(2, 2000),
+    };
+    // The far clock's clients are `z1`, `z2` and `z3`; the correct
+    // clock's, `a`.
+    let charge = |client: &'static str, t: u64| async move {
+        let instance = if client.starts_with('z') {
+            "far"
+        } else {
+            "near"
+        };
+        store
+            .charge_issuance(&id(client), &limit, &on(instance), ms(t))
+            .await
+            .unwrap()
+    };
+    let hour = 3_600_000;
+    for client in ["z1", "z1", "z2", "z2"] {
+        assert_eq!(
+            charge(client, hour).await,
+            charged(),
+            "{client}, an hour on"
+        );
+    }
+    // A correct clock at 0 is an hour behind the store's: disputed, told
+    // to come back in 60 s; 30 s on, in 30 s.
+    assert_eq!(charge("a", 0).await, disputed(hour, 60_000));
+    assert_eq!(charge("a", 30_000).await, disputed(hour - 30_000, 30_000));
+    // The far clock charges again, 10 s on its clock: that restarts the
+    // dispute, which now dates from the next disputed call.
+    assert_eq!(
+        charge("z3", hour + 10_000).await,
+        charged(),
+        "the far clock"
+    );
+    assert_eq!(
+        charge("a", 50_000).await,
+        disputed(hour + 10_000 - 50_000, 60_000)
+    );
+    assert_eq!(
+        charge("a", 109_000).await,
+        disputed(hour + 10_000 - 109_000, 1000)
+    );
+    // 60 s of dispute with no trusted call: the store gives way. Its
+    // clock goes to 110 s and every bucket is at most empty there, so this
+    // call finds the deployment empty, waits 1 s, and the next is served.
+    assert_eq!(charge("a", 110_000).await, exhausted(1000), "given way");
+    assert_eq!(charge("a", 111_000).await, charged(), "served 1 s on");
+    // A client the far clock spent is empty at 110 s and regains one at
+    // 112 s, on the correct clock.
+    assert_eq!(charge("z1", 112_000).await, charged(), "z1 refilled");
+}
+
+/// The issuance contract for a clock far behind, against a fresh
+/// `store`. Each second, a correct clock asks three times for client `c`
+/// and a clock an hour behind once for client `b`. The clock behind is
+/// disputed every time and moves nothing; the correct clock's charges, in
+/// both buckets of capacity 4 refilling one a second, are exactly the
+/// bound, 4 + 119 = 123 over 120 s. Once the clock behind is fixed, it is
+/// served. With no trusted call for 60 s, it gets its way.
+async fn far_behind_contract(store: &dyn GrantStore) {
+    let limit = IssuanceLimit {
+        deployment: bucket(4, 1000),
+        client: bucket(4, 1000),
+    };
+    // `c` asks from the correct clock, `b` from the one behind.
+    let charge = |client: &'static str, t: u64| async move {
+        let instance = if client == "b" { "behind" } else { "correct" };
+        store
+            .charge_issuance(&id(client), &limit, &on(instance), ms(t))
+            .await
+            .unwrap()
+    };
+    let r = 7_200_000;
+    let hour = 3_600_000;
+    let mut served = 0;
+    for i in 0..120u64 {
+        for _ in 0..3 {
+            if charge("c", r + i * 1000).await == charged() {
+                served += 1;
+            }
+        }
+        let got = charge("b", r - hour + i * 1000).await;
+        assert!(
+            matches!(got, IssuanceCharge::ClockDisputed { .. }),
+            "second {i}: {got:?}"
+        );
+    }
+    // 3 at 0 s, 2 at 1 s, then 1 a second: C + I × 119 s.
+    assert_eq!(served, 123, "the correct clock's issuance, at its bound");
+    // Fixed, the clock behind is served.
+    assert_eq!(charge("b", r + 121_000).await, charged(), "fixed");
+    // A clock behind with no trusted call for 60 s gets its way: the
+    // store's clock goes to it and the buckets are empty there.
+    assert_eq!(
+        charge("b", r - hour).await,
+        disputed(hour + 121_000, 60_000)
+    );
+    assert_eq!(charge("b", r - hour + 60_000).await, exhausted(1000));
+    assert_eq!(charge("b", r - hour + 61_000).await, charged());
+}
+
+/// The charges a correct clock gets over `seconds` s, against a fresh
+/// `store`, when each second it asks ten times for client `a` (instance
+/// `correct`) and then each `(instance, behind)` of `others` asks once,
+/// for a client named after its instance, from a clock `behind` seconds
+/// behind. Both buckets hold 4 and regain one a second, so the correct
+/// clock's bound is 4 + (`seconds` − 1).
+async fn correct_charges(store: &dyn GrantStore, seconds: u64, others: &[(&str, u64)]) -> u32 {
+    let b = bucket(4, 1000);
+    let limit = IssuanceLimit {
+        deployment: b,
+        client: b,
+    };
+    let t0 = at(T0);
+    let mut charged = 0;
+    for s in 0..seconds {
+        let now = t0 + Duration::from_secs(s);
+        for _ in 0..10 {
+            let got = store
+                .charge_issuance(&id("a"), &limit, &on("correct"), now)
+                .await
+                .unwrap();
+            if got == IssuanceCharge::Charged {
+                charged += 1;
+            }
+        }
+        for (instance, behind) in others {
+            store
+                .charge_issuance(
+                    &id(instance),
+                    &limit,
+                    &on(instance),
+                    now - Duration::from_secs(*behind),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    charged
+}
+
+/// Two instances behind by different amounts, 120 s and 300 s (Lain's
+/// repro, review 2803): each dispute is measured on its own clock, so
+/// neither makes the store give way, and the correct clock gets exactly
+/// its bound over 120 s, 4 + 119 = 123, as with one clock behind. With
+/// one `since` shared across instances it got 480, its bucket full every
+/// second.
+#[tokio::test]
+async fn two_clocks_behind_by_different_amounts_move_nothing() {
+    let one = correct_charges(&MemoryGrantStore::default(), 120, &[("x", 120)]).await;
+    assert_eq!(one, 123, "one clock behind");
+    let two = correct_charges(&MemoryGrantStore::default(), 120, &[("y", 300), ("x", 120)]).await;
+    assert_eq!(two, 123, "two clocks behind, 120 s and 300 s");
+}
+
+/// Two instances two hours and an hour behind, each asking once a second,
+/// the further behind first (Vesper's probe, review 2804): the correct
+/// clock gets its bound over 10 s, 4 + 9 = 13, where a shared `since` gave
+/// it 40. The order matters: with the nearer clock first, the further one
+/// only moves a shared `since` back, and the old logic passed.
+#[tokio::test]
+async fn two_clocks_hours_behind_move_nothing() {
+    let got = correct_charges(
+        &MemoryGrantStore::default(),
+        10,
+        &[("h2", 7200), ("h1", 3600)],
+    )
+    .await;
+    assert_eq!(got, 13);
+}
+
+/// Two instances behind by amounts only 90 s apart, 210 s and 300 s:
+/// within [`janiform::DISPUTE_WINDOW`] of each other, so only keying the
+/// dispute by instance, not the window, keeps one clock's `since` from
+/// being measured against the other's `now`.
+#[tokio::test]
+async fn two_clocks_behind_90_s_apart_move_nothing() {
+    let got = correct_charges(&MemoryGrantStore::default(), 120, &[("y", 300), ("x", 210)]).await;
+    assert_eq!(got, 123);
+}
+
+/// One instance whose clock flaps between 300 s and 120 s behind, twice
+/// a second: each jump forward, 180 s, is past the window after its
+/// dispute's `since`, so the dispute begins again rather than ending at
+/// once, and the correct clock gets its bound, 123 over 120 s.
+#[tokio::test]
+async fn one_clock_flapping_between_two_far_behind_offsets_moves_nothing() {
+    let got = correct_charges(
+        &MemoryGrantStore::default(),
+        120,
+        &[("flap", 300), ("flap", 120)],
+    )
+    .await;
+    assert_eq!(got, 123);
+}
+
+/// One instance whose clock flaps between 200 s and 110 s behind, twice a
+/// second (Vesper's probe, review 2806): each jump forward, 90 s, is
+/// within the window, so it ends the dispute begun by the call before,
+/// and the store gives way. The cooldown allows that once per 60 s on the
+/// flapping clock: at 0 s and at 60 s here. Each give-way leaves the
+/// buckets empty 110 s behind the correct clock, so full to it, a burst of
+/// 4 it would not have had. Its bound over 120 s is then 4 + 119 + 2 × 4
+/// = 131 (129 as charged: 4 more at 1 s and at 61 s, 3 of them extra
+/// each). Without the cooldown the store gave way every second, and the
+/// correct clock got 480.
+#[tokio::test]
+async fn one_clock_flapping_within_the_window_gives_way_at_most_once_a_minute() {
+    let got = correct_charges(
+        &MemoryGrantStore::default(),
+        120,
+        &[("flap", 200), ("flap", 110)],
+    )
+    .await;
+    assert!(got <= 4 + 119 + 2 * 4, "{got}");
+}
+
+/// A trusted call that is refused still ends a dispute (Vesper's addition
+/// 2, review 2804): a correct instance whose only client is over its share
+/// protects the store as one that charges does.
+#[tokio::test]
+async fn a_trusted_refusal_ends_a_dispute() {
+    let store = MemoryGrantStore::default();
+    let limit = IssuanceLimit {
+        deployment: bucket(4, 1000),
+        client: bucket(1, 1_000_000),
+    };
+    let t = 10_000;
+    let charge = |instance: &'static str, client: &'static str, secs: u64| {
+        let store = &store;
+        async move {
+            store
+                .charge_issuance(&id(client), &limit, &on(instance), at(T0 + secs))
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(charge("good", "a", t).await, charged());
+    assert_eq!(
+        charge("bad", "b", t - 3600).await,
+        disputed(3_600_000, 60_000)
+    );
+    // `a`'s share of 1 is spent for 1000 s: refused, but trusted.
+    assert!(matches!(
+        charge("good", "a", t + 30).await,
+        IssuanceCharge::Exhausted { .. }
+    ));
+    // 60 s into the clock behind's dispute, it has begun again.
+    assert_eq!(
+        charge("bad", "b", t - 3600 + 60).await,
+        disputed(3_540_000, 60_000),
+        "the refusal ended the dispute"
+    );
+}
+
+/// Giving way ends every dispute, not only the instance's that won: one
+/// another instance began before is not left to win at once later (the
+/// mutant of review 2804, addition 1). The call that gives way here is
+/// refused, as it usually is: the buckets are empty where it lowered them.
+#[tokio::test]
+async fn giving_way_ends_every_dispute() {
+    let store = MemoryGrantStore::default();
+    let b = bucket(4, 1000);
+    let limit = IssuanceLimit {
+        deployment: b,
+        client: b,
+    };
+    let charge = |instance: &'static str, secs: u64| {
+        let store = &store;
+        async move {
+            store
+                .charge_issuance(&id(instance), &limit, &on(instance), at(T0 + secs))
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(charge("good", 10_000).await, charged());
+    assert_eq!(charge("z", 5_000).await, disputed(5_000_000, 60_000));
+    assert_eq!(charge("x", 7_940).await, disputed(2_060_000, 60_000));
+    // 60 s on `x`'s clock: the store gives way to it. Its clock goes to
+    // 8,000 s, and the deployment, empty there, regains one at 8,001 s.
+    assert_eq!(charge("x", 8_000).await, exhausted(1000), "given way");
+    // `z`, 70 s on its own clock and 2,930 s behind the store's: its
+    // dispute ended with the give-way, so it begins again.
+    assert_eq!(
+        charge("z", 5_070).await,
+        disputed(2_930_000, 60_000),
+        "z's dispute began again"
+    );
+}
+
+#[tokio::test]
+async fn the_memory_store_meets_the_issuance_contract() {
+    issuance_contract(&MemoryGrantStore::default()).await;
+    far_ahead_contract(&MemoryGrantStore::default()).await;
+    far_behind_contract(&MemoryGrantStore::default()).await;
+}
+
+/// A random history of charges, with time only moving forward, against a
+/// model written as a plain token bucket: each bucket's level, in
+/// nanoseconds of refill (one charge is `interval` of them), grows by the
+/// time passed up to `capacity × interval`, and a charge that both levels
+/// cover takes `interval` from each. The store's contract is written with
+/// `full_at` instead; the two agree, and the model does not use it.
+#[test]
+fn charges_match_the_token_bucket_model() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let limits = (1u32..6, 1u64..2000, 1u32..4, 1u64..5000);
+    let step = (0usize..3, 0u64..3000);
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases: 256,
+        ..ProptestConfig::default()
+    });
+    runner
+        .run(
+            &(limits, prop::collection::vec(step, 1..60)),
+            |((dc, dt, cc, ct), steps)| {
+                rt.block_on(async {
+                    let limit = IssuanceLimit {
+                        deployment: bucket(dc, dt),
+                        client: bucket(cc, ct),
+                    };
+                    let nanos = |ms: u64| u128::from(ms) * 1_000_000;
+                    let (d_t, c_t) = (nanos(dt), nanos(ct));
+                    let (d_full, c_full) = (u128::from(dc) * d_t, u128::from(cc) * c_t);
+                    let store = MemoryGrantStore::default();
+                    let mut deployment = d_full;
+                    let mut clients = [c_full; 3];
+                    let mut now = 0u64;
+                    for (client, wait) in steps {
+                        now += wait;
+                        let passed = nanos(wait);
+                        deployment = (deployment + passed).min(d_full);
+                        for level in &mut clients {
+                            *level = (*level + passed).min(c_full);
+                        }
+                        let got = store
+                            .charge_issuance(&id(&format!("c{client}")), &limit, &on("i"), ms(now))
+                            .await
+                            .unwrap();
+                        let want = if deployment >= d_t && clients[client] >= c_t {
+                            deployment -= d_t;
+                            clients[client] -= c_t;
+                            IssuanceCharge::Charged
+                        } else {
+                            let short = |level: u128, need: u128| need.saturating_sub(level);
+                            let wait = short(deployment, d_t).max(short(clients[client], c_t));
+                            IssuanceCharge::Exhausted {
+                                retry_after: Duration::from_nanos(u64::try_from(wait).unwrap()),
+                            }
+                        };
+                        prop_assert_eq!(got, want, "c{} at {} ms", client, now);
+                    }
+                    Ok(())
+                })
+            },
+        )
+        .unwrap();
+}
+
+/// Many charges of one client at one instant from parallel threads: exactly
+/// as many are charged as its share holds.
+#[test]
+fn of_concurrent_charges_of_one_client_exactly_its_share_is_charged() {
+    let limit = IssuanceLimit {
+        deployment: bucket(1000, 1000),
+        client: bucket(5, 1000),
+    };
+    for round in 0..20 {
+        let store = Arc::new(MemoryGrantStore::default());
+        let got = at_once(16, move |_| {
+            let store = store.clone();
+            async move {
+                store
+                    .charge_issuance(&id("a"), &limit, &on("i"), at(T0))
+                    .await
+                    .unwrap()
+            }
+        });
+        let n = got
+            .iter()
+            .filter(|c| **c == IssuanceCharge::Charged)
+            .count();
+        assert_eq!(n, 5, "round {round}");
+    }
+}
+
+/// Many charges of several clients at one instant from parallel threads:
+/// exactly as many are charged as the deployment holds, and none of the
+/// refused ones took from it.
+#[test]
+fn of_concurrent_charges_of_several_clients_exactly_the_deployment_is_charged() {
+    let limit = IssuanceLimit {
+        deployment: bucket(6, 1000),
+        client: bucket(4, 1000),
+    };
+    for round in 0..20 {
+        let store = Arc::new(MemoryGrantStore::default());
+        let shared = store.clone();
+        let got = at_once(16, move |i| {
+            let store = shared.clone();
+            async move {
+                store
+                    .charge_issuance(&id(&format!("c{}", i % 4)), &limit, &on("i"), at(T0))
+                    .await
+                    .unwrap()
+            }
+        });
+        let n = got
+            .iter()
+            .filter(|c| **c == IssuanceCharge::Charged)
+            .count();
+        assert_eq!(n, 6, "round {round}");
+        // One second on, the deployment has regained exactly one.
+        let later = at(T0) + Duration::from_secs(1);
+        let next = |c: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .charge_issuance(&id(c), &limit, &on("i"), later)
+                    .await
+                    .unwrap()
+            }
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // A client with a whole share: c0..c3 each spent at most 4 of 6.
+        let fresh = rt.block_on(next("fresh"));
+        assert_eq!(fresh, IssuanceCharge::Charged, "round {round}");
+        let again = rt.block_on(next("fresh2"));
+        assert!(
+            matches!(again, IssuanceCharge::Exhausted { .. }),
+            "round {round}: {again:?}"
+        );
+    }
 }

@@ -10,7 +10,10 @@
 //!    (`invalid_request`, answered with the status axum gives the failure:
 //!    413 over the limit), a form body, no parameter twice, a `grant_type`
 //!    (`invalid_request`), and one janiform serves (`unsupported_grant_type`);
-//! 1. client authentication ([`authenticate`]; `invalid_client`, 401);
+//! 1. client authentication ([`authenticate`]; `invalid_client`, 401),
+//!    which charges every request whose assertion verifies to the
+//!    issuance limit before its `jti` is recorded (D35; over the limit,
+//!    503 with `Retry-After` and no body);
 //! 2. the client is registered for the grant (`unauthorized_client`);
 //! 3. exactly one `resource`, configured and allowed to the client
 //!    (`invalid_target`);
@@ -54,7 +57,7 @@ use serde::Deserialize;
 use crate::audit::{AuditMode, AuditOutcome, AuditPoint, AuditRecord, OnFail};
 use crate::clients::Registered;
 use crate::clock::Clock;
-use crate::grants::AssertionUse;
+use crate::grants::{AssertionUse, IssuanceCharge};
 use crate::issuer::{AuthorizationServer, Holder, TokenRequest};
 use crate::principal::{ClientId, IssuerId, SubjectId};
 
@@ -79,6 +82,37 @@ pub(crate) struct Endpoint {
     pub(crate) server: Arc<AuthorizationServer>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) audit: AuditMode,
+    /// When this instance last warned that the grant store disputed its
+    /// clock, on the monotonic reading ([`Clock::monotonic`]): at most one
+    /// warning per [`crate::MAX_CLOCK_SKEW`] of real time, however the
+    /// host's wall clock is stepped.
+    pub(crate) clock_warned: std::sync::Mutex<Option<Duration>>,
+    /// This instance, to the grant store's issuance limit: made once, when
+    /// the endpoint is composed, so every charge it makes names it (D35).
+    pub(crate) instance: crate::grants::InstanceId,
+}
+
+impl Endpoint {
+    /// Whether a clock dispute at the monotonic reading `now` should be
+    /// logged at `warn`: the first, then at most one per
+    /// [`crate::MAX_CLOCK_SKEW`]. The wall clock is the one in dispute, and
+    /// may be flapping, so the limit is not kept on it.
+    fn warn_clock_now(&self, now: Duration) -> bool {
+        // A panic while holding the lock cannot leave it half-written: the
+        // critical section is one read and one write of an `Option`.
+        let mut last = self
+            .clock_warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let due = match *last {
+            None => true,
+            Some(at) => now.saturating_sub(at) >= crate::MAX_CLOCK_SKEW,
+        };
+        if due {
+            *last = Some(now);
+        }
+        due
+    }
 }
 
 /// The router `compose` nests at the issuer's path: the token endpoint and
@@ -338,6 +372,14 @@ async fn token(
                 StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             ));
         }
+        Err(Failure::Limited(retry_after)) => {
+            let decision = e.audit(Outcome::Rejected("issuance_limit"), &facts).await;
+            return finish(overrule(decision, limited(retry_after)));
+        }
+        Err(Failure::ClockDisputed(retry_after)) => {
+            let decision = e.audit(Outcome::Rejected("issuance_clock"), &facts).await;
+            return finish(overrule(decision, limited(retry_after)));
+        }
     };
     // Validate, write, then issue and answer ("Audit" on the design page):
     // on `Reject` nothing is signed.
@@ -375,6 +417,26 @@ enum Failure {
     Refused(Refused),
     /// The grant store failed: 500, never a refusal (ADR-0012).
     Store,
+    /// The issuance limit, the deployment's or the client's share, holds
+    /// no charge (D12a, D35): 503, retry after this long.
+    Limited(Duration),
+    /// The grant store disputes this instance's clock (D35): 503, retry
+    /// after this long.
+    ClockDisputed(Duration),
+}
+
+/// The answer over the issuance limit (D12a): 503 with `Retry-After` in
+/// whole seconds, rounded up and at least 1, and no body, as the grant
+/// store's 500 has none. It is not an RFC 6749 error: the request was
+/// not wrong, and the same one may succeed later.
+fn limited(retry_after: Duration) -> Response {
+    let secs = (retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0)).max(1);
+    let mut resp = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    resp.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_str(&secs.to_string()).expect("a decimal number is a valid header value"),
+    );
+    resp
 }
 
 impl From<Refused> for Failure {
@@ -510,8 +572,14 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::
 /// - `exp` is after the host clock and at most [`MAX_ASSERTION_LIFETIME`]
 ///   after it, and `nbf`, when present, a NumericDate (RFC 7519, section
 ///   4.1.5) not after it;
-/// - `jti` is a non-empty string of at most [`crate::MAX_JTI_BYTES`] bytes,
-///   and [`crate::GrantStore::use_assertion`] finds it fresh.
+/// - `jti` is a non-empty string of at most [`crate::MAX_JTI_BYTES`] bytes;
+/// - the request is charged to the issuance limit,
+///   [`crate::GrantStore::charge_issuance`] (D35): here, once the
+///   assertion has verified, so a sender with no registered key cannot
+///   spend the deployment's limit or a client's share, and before
+///   `use_assertion`, so a replayed assertion is charged too and the
+///   store's `jti` entries are bounded by the limit;
+/// - and [`crate::GrantStore::use_assertion`] finds the `jti` fresh.
 async fn authenticate<'e>(
     e: &'e Endpoint,
     headers: &HeaderMap,
@@ -656,6 +724,7 @@ async fn authenticate<'e>(
         return Err(bad("jti too long"));
     }
     let client_id = ClientId::new(id.as_str());
+    charge(e, &client_id, now).await?;
     match e
         .server
         .grants
@@ -664,6 +733,39 @@ async fn authenticate<'e>(
     {
         Ok(AssertionUse::Fresh) => Ok((id, client)),
         Ok(AssertionUse::Replayed) => Err(bad("a replayed jti")),
+        Err(err) => {
+            tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+            Err(Failure::Store)
+        }
+    }
+}
+
+/// Charges a request of `client` to the issuance limit (D35): `Ok` when
+/// charged, the 503 over the limit, or the grant store's 500.
+async fn charge(e: &Endpoint, client: &ClientId, now: SystemTime) -> Result<(), Failure> {
+    match e
+        .server
+        .grants
+        .charge_issuance(client, &e.server.issuance, &e.instance, now)
+        .await
+    {
+        Ok(IssuanceCharge::Charged) => Ok(()),
+        Ok(IssuanceCharge::Exhausted { retry_after }) => {
+            tracing::debug!(client = client.as_str(), "issuance limit reached");
+            Err(Failure::Limited(retry_after))
+        }
+        Ok(IssuanceCharge::ClockDisputed {
+            behind,
+            retry_after,
+        }) => {
+            if e.warn_clock_now(e.clock.monotonic()) {
+                tracing::warn!(
+                    behind_secs = behind.as_secs(),
+                    "issuance clock disputed: this instance's clock is more than 60 s behind the grant store's, so token requests answer 503 (D35)"
+                );
+            }
+            Err(Failure::ClockDisputed(retry_after))
+        }
         Err(err) => {
             tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
             Err(Failure::Store)
@@ -756,5 +858,35 @@ fn overrule(decision: OnFail, resp: Response) -> Response {
     match decision {
         OnFail::Proceed => resp,
         OnFail::Reject(status) => status.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::http::{header, StatusCode};
+
+    /// `Retry-After` is whole seconds, rounded up so a client that waits
+    /// it is not refused again, and at least 1, so a store that answers
+    /// a wait of zero does not invite an immediate retry.
+    #[test]
+    fn a_retry_after_is_whole_seconds_rounded_up_and_at_least_1() {
+        for (wait, want) in [
+            (Duration::ZERO, "1"),
+            (Duration::from_nanos(1), "1"),
+            (Duration::from_secs(1), "1"),
+            (Duration::from_millis(1500), "2"),
+            (Duration::from_secs(2), "2"),
+            (Duration::from_secs(2) + Duration::from_nanos(1), "3"),
+        ] {
+            let resp = super::limited(wait);
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                resp.headers().get(header::RETRY_AFTER).unwrap(),
+                want,
+                "{wait:?}"
+            );
+        }
     }
 }

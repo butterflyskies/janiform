@@ -409,11 +409,13 @@ src/issuer.rs     AuthorizationServer: config checks, the signer's ring read wit
                   src/issuer/ holds its in-crate tests (models, oracle, round trip)
 src/clients.rs    Client (private_key_jwt; scopes, resources, client_credentials),
                   Clients, ClientError: pre-registered clients (ADR-0016)
-src/grants.rs     GrantStore (use_assertion), AssertionUse, GrantStoreError,
-                  MemoryGrantStore (ADR-0012, D21)
+src/grants.rs     GrantStore (use_assertion, charge_issuance), AssertionUse,
+                  IssuanceLimit, IssuanceBucket, IssuanceCharge, InstanceId,
+                  GrantStoreError, MemoryGrantStore (ADR-0012, D21, D35)
 src/token.rs      the authorization server's routes for compose(): /token
-                  (client credentials, private_key_jwt), /jwks, the RFC 8414
-                  metadata route, the Token audit point (#25 increment 2)
+                  (client credentials, private_key_jwt, the issuance charge and
+                  its 503, D35), /jwks, the RFC 8414 metadata route, the Token
+                  audit point (#25 increment 2)
 src/own_keys.rs   OwnKeys: the validator's copy of the key ring, its monotonic
                   deadline and reloads (D28)
 src/published_keys.rs  PublishedKeys: the snapshot /jwks serves, refreshed at most

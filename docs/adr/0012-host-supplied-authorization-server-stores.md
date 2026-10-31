@@ -12,9 +12,16 @@ Increment 2 built the first operation of `GrantStore`,
 `GrantStoreError` and `MemoryGrantStore` (`src/grants.rs`), and its
 contract tests (`tests/grant_store.rs`): a model of random uses, parallel
 uses of one `jti`, and one assertion sent to two instances sharing the
-store. The rest of `GrantStore`, the browser-leg table and their
-contract tests are not built. Where the token endpoint's rate bucket
-(D12a) keeps its shared state is open (design page, D35).
+store. The token endpoint's issuance limit (D12a) followed
+(janiform#43): the maintainer decided that its bucket lives in the
+store, one for the deployment, as a second operation,
+`charge_issuance(client, limit, instance, now) -> Charged | Exhausted {
+retry_after } | ClockDisputed { behind, retry_after }` (design page,
+D35), with `IssuanceLimit`, `IssuanceBucket`, `IssuanceCharge` and
+`InstanceId`, in `MemoryGrantStore` and the
+same contract tests (a worked sequence, a model of random charges,
+and parallel charges). The rest of `GrantStore`, the browser-leg table
+and their contract tests are not built.
 
 ## Context
 As an authorization server (see [the design](../authorization-server.md)),
@@ -92,6 +99,30 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     principal and advances the subject's generation in one step; a grant
     reserved by `take_code` records the generation in its own
     linearizable step, so the two are ordered by the store (design, D12).
+  - `charge_issuance(client, limit, instance, now)` takes one charge
+    from two token buckets in one step, the deployment's and `client`'s
+    share, or from neither (D12a, D35). The store keeps a clock, the
+    time of its last charge. A caller more than 60 s (`MAX_CLOCK_SKEW`)
+    behind it is answered `ClockDisputed` and moves nothing, until the
+    dispute of its `instance` (an id janiform makes once per composed
+    token endpoint), measured on that instance's own clock, has lasted
+    60 s with no trusted call, charged or refused: then the store gives
+    way, setting its clock to the caller's `now` and lowering every
+    bucket to empty there. A dispute begins again when its instance's
+    `now` is more than 120 s (`DISPUTE_WINDOW`) past its start, and the
+    store gives way to one instance at most once per 60 s of that
+    instance's clock, a cooldown no call ends. Otherwise a charge is
+    taken at `t`, the later of `now` and the clock, so a caller behind by up to 60 s sees the buckets as
+    the one ahead left them. Each bucket is kept as `full_at`, the
+    instant it is full again; with capacity `C` and interval `T` from
+    `limit`, a charge fits from `start` = max(`full_at`, `t`) when
+    `start + T − t ≤ C × T`, and when it fits both, both become
+    `start + T` and the clock `t`. Otherwise nothing more changes and
+    the answer names the wait on the caller's own clock. No charge
+    lowers a `full_at`. The limit is an argument, so the store holds
+    state and janiform the configuration. Time from the backend (the
+    store's own `now()`) would remove the dispute rule; it is a
+    follow-up (design page, D35).
   - **Admission limits.** Authentication bounds who writes, not how
     often. The store holds a cap on live codes and on live grants, per
     principal and per client: `put_code`, and the grant reservation in
