@@ -30,8 +30,21 @@ pub const ASSERTION_KEPT_AFTER_EXP: Duration = crate::bearer::EXP_ALLOWANCE;
 /// multi-instance runbook, item 4; [`ASSERTION_KEPT_AFTER_EXP`] is the
 /// same figure). [`GrantStore::charge_issuance`] disputes a caller whose
 /// clock is further behind its own clock, and gives way once a dispute has
-/// lasted this long with no trusted charge.
+/// lasted this long on the disputing instance's clock with no trusted
+/// call.
 pub const MAX_CLOCK_SKEW: Duration = crate::bearer::EXP_ALLOWANCE;
+
+/// How far past the `since` of an instance's clock dispute its disputed
+/// `now` may be and the dispute still be the same one: 120 s, twice
+/// [`MAX_CLOCK_SKEW`]. A later `now` begins the dispute again, so a clock
+/// that jumps forward by more than this while disputed does not end its
+/// dispute at once ([`GrantStore::charge_issuance`], step 1).
+pub const DISPUTE_WINDOW: Duration = Duration::from_secs(2 * MAX_CLOCK_SKEW.as_secs());
+
+/// The most instances' disputes [`MemoryGrantStore`] keeps at once: 64,
+/// more instances than one deployment runs. To make room it drops the dispute with
+/// the earliest `since`, which only makes that one begin again.
+const MAX_DISPUTES: usize = 64;
 
 /// The longest client assertion `jti` janiform hands a [`GrantStore`]: 256
 /// bytes of UTF-8. RFC 7519, section 4.1.7, sets no limit. A `jti` is a
@@ -123,14 +136,15 @@ pub enum IssuanceCharge {
     /// The caller's clock is more than [`MAX_CLOCK_SKEW`] behind the
     /// store's clock, so nothing was taken and nothing moved: either the
     /// caller's clock is wrong, or the store's clock was set by a caller
-    /// whose clock was far ahead. The store gives way once the
-    /// disagreement has lasted [`MAX_CLOCK_SKEW`] with no charge it
-    /// trusts in between (the contract of [`GrantStore::charge_issuance`]).
+    /// whose clock was far ahead. The store gives way once this
+    /// instance's dispute has lasted [`MAX_CLOCK_SKEW`] on its clock with
+    /// no call the store trusts in between (the contract of
+    /// [`GrantStore::charge_issuance`]).
     ClockDisputed {
         /// How far the caller's clock is behind the store's.
         behind: Duration,
-        /// How long until the store would give way, if no trusted charge
-        /// came first.
+        /// How long until the store would give way to this instance, if
+        /// no trusted call came first.
         retry_after: Duration,
     },
 }
@@ -194,37 +208,40 @@ pub trait GrantStore: Send + Sync + 'static {
     ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>>;
 
     /// Charges one token request of `client` to the issuance limit
-    /// `limit`, at `now` on the host clock, in one linearizable step
-    /// (compare-and-set, D12a, D35). The token endpoint calls it once per
-    /// request whose client assertion has verified, before
-    /// [`GrantStore::use_assertion`].
+    /// `limit`, at `now` on the host clock of `instance`, in one
+    /// linearizable step (compare-and-set, D12a, D35). The token endpoint
+    /// calls it once per request whose client assertion has verified,
+    /// before [`GrantStore::use_assertion`].
     ///
     /// The store keeps a clock of its own, `clock`, the `t` of the last
-    /// charge it made (none before the first), `disputed_since`, the
-    /// caller's `now` at the first disputed call since that charge (none
-    /// if there was none), and two token buckets: the deployment's, one
-    /// for every client, and `client`'s own. For each bucket it keeps
-    /// `full_at`, the instant the bucket is full again; a bucket it holds
-    /// nothing for is full. With `C` and `T` a bucket's `capacity` and
-    /// `interval` in `limit`, a call at `now`:
+    /// charge it made (none before the first); `since` for each instance
+    /// that is disputing, that instance's `now` when its dispute began
+    /// (none for an instance that is not); and two token buckets: the
+    /// deployment's, one for every client, and `client`'s own. For each
+    /// bucket it keeps `full_at`, the instant the bucket is full again; a
+    /// bucket it holds nothing for is full. With `C` and `T` a bucket's
+    /// `capacity` and `interval` in `limit`, a call at `now`:
     ///
     /// 1. **is disputed** when `now` is more than [`MAX_CLOCK_SKEW`]
-    ///    (60 s) before `clock`. If `disputed_since` is unset, or after
-    ///    `now`, it becomes `now`. Then, while `now − disputed_since` is
-    ///    under 60 s, the store answers [`IssuanceCharge::ClockDisputed`]
-    ///    with `behind` = `clock − now` and `retry_after` = 60 s −
-    ///    (`now − disputed_since`), and moves nothing else: no bucket, not
-    ///    `clock`. Once it has lasted 60 s, the store **gives way**: it
-    ///    sets `clock` to `now`, lowers every bucket's `full_at` to at most
-    ///    `now + C × T` (empty at `now`), unsets `disputed_since`, and goes
-    ///    on to step 2;
-    /// 2. is taken at `t`, the later of `now` and `clock`;
-    /// 3. starts each bucket's charge from `start`, the later of its
+    ///    (60 s) before `clock`. `instance`'s dispute is kept when it has
+    ///    a `since` at or before `now` and at most [`DISPUTE_WINDOW`]
+    ///    (120 s) before it; otherwise it begins again, `since` = `now`.
+    ///    Then, while `now − since` is under 60 s, the store answers
+    ///    [`IssuanceCharge::ClockDisputed`] with `behind` = `clock − now`
+    ///    and `retry_after` = 60 s − (`now − since`), and moves nothing
+    ///    else: no bucket, not `clock`, no other instance's `since`. Once
+    ///    it has lasted 60 s, the store **gives way**: it sets `clock` to
+    ///    `now`, lowers every bucket's `full_at` to at most `now + C × T`
+    ///    (empty at `now`), and goes on;
+    /// 2. not disputed, or given way, unsets every instance's `since`: a
+    ///    call the store trusts, charged or refused, ends every dispute;
+    /// 3. is taken at `t`, the later of `now` and `clock`;
+    /// 4. starts each bucket's charge from `start`, the later of its
     ///    `full_at` and `t`, which fits the bucket when `start + T − t ≤ C
     ///    × T` (it holds at least one charge):
     ///    - when it fits both buckets, the store sets each one's `full_at`
-    ///      to its `start + T`, `clock` to `t`, unsets `disputed_since`,
-    ///      and answers [`IssuanceCharge::Charged`];
+    ///      to its `start + T` and `clock` to `t`, and answers
+    ///      [`IssuanceCharge::Charged`];
     ///    - otherwise it changes nothing more, and answers
     ///      [`IssuanceCharge::Exhausted`] with `retry_after` the larger of
     ///      the two `start + T − C × T − now`, a bucket that fits counting
@@ -242,21 +259,39 @@ pub trait GrantStore: Send + Sync + 'static {
     ///
     /// A clock further off is not trusted, in either direction, to move
     /// the buckets for the others. A caller far behind is disputed and
-    /// moves nothing; while any trusted charge comes within each 60 s, it
-    /// never gets its way. A caller far ahead looks like a store that was
-    /// idle, so it is served on its own clock and moves `clock` ahead; the
-    /// correctly clocked callers are then disputed, and take the
-    /// buckets back 60 s after its last charge (or after its clock is
-    /// fixed, when it is disputed too). Issuance stays bounded throughout:
-    /// no charge lowers a bucket, and giving way empties them. Of any
-    /// number of concurrent calls, from any instance sharing the store, no
-    /// more are `Charged` than the buckets hold.
+    /// moves nothing; while any trusted call comes within each 60 s, it
+    /// never gets its way, however many instances are behind and by how
+    /// much: each dispute is measured on the clock of the instance that
+    /// disputes, never from one clock's `since` to another's `now`. A
+    /// caller far ahead looks like a store that was idle, so it is served
+    /// on its own clock and moves `clock` ahead; the correctly clocked
+    /// callers are then disputed, and take the buckets back at least 60 s
+    /// after its last call (or after its clock is fixed, when it is
+    /// disputed too). Issuance stays bounded throughout: no charge lowers
+    /// a bucket, and giving way empties them. Of any number of concurrent
+    /// calls, from any instance sharing the store, no more are `Charged`
+    /// than the buckets hold.
+    ///
+    /// The window bounds what one clock can do: a clock that jumps forward
+    /// more than 120 s while disputed begins its dispute again rather than
+    /// ending it at once. Its cost is that an instance must call between
+    /// 60 s and 120 s into its dispute to win it: one that calls less
+    /// often than once a minute can miss that window each time, and then
+    /// never wins (it stays refused, 503, until a trusted call or its
+    /// clock is fixed). A clock that jumps forward by 60 s to 120 s while
+    /// disputed still ends its own dispute early, as a single dispute
+    /// could before.
     ///
     /// `client` is the id of a client the host registered, and janiform
     /// passes a `capacity` of at least 1 and a non-zero `interval`. A
     /// store may forget a client's bucket once its `full_at` is at or
     /// before `clock`: it is then full, as one the store holds nothing
-    /// for.
+    /// for. A store may forget an instance's `since` at any time, which
+    /// only makes that dispute begin again; `MemoryGrantStore` keeps at
+    /// most 64, dropping the earliest `since` to make room. Only disputed
+    /// calls add one, and step 2 empties them all, so they number at most
+    /// the instances (one per process lifetime) that have been disputed
+    /// since the last trusted call.
     fn charge_issuance<'a>(
         &'a self,
         client: &'a ClientId,
@@ -314,13 +349,34 @@ fn fit(
 }
 
 /// The issuance limit's state in [`MemoryGrantStore`]: the store's clock,
-/// the deployment's `full_at`, and each client's, by client id.
+/// the `since` of each disputing instance, by instance id, the
+/// deployment's `full_at`, and each client's, by client id.
 #[derive(Debug, Default)]
 struct Buckets {
     clock: Option<SystemTime>,
-    disputed_since: Option<SystemTime>,
+    disputes: HashMap<String, SystemTime>,
     deployment: Option<SystemTime>,
     clients: HashMap<String, SystemTime>,
+}
+
+impl Buckets {
+    /// Begins `instance`'s dispute at `since`, keeping at most
+    /// [`MAX_DISPUTES`]: when full, the one with the earliest `since` is
+    /// dropped (those are read on different clocks, so "earliest" is only
+    /// a rule for choosing; dropping any of them only restarts it).
+    fn begin_dispute(&mut self, instance: &str, since: SystemTime) {
+        if !self.disputes.contains_key(instance) && self.disputes.len() >= MAX_DISPUTES {
+            let earliest = self
+                .disputes
+                .iter()
+                .min_by_key(|(_, since)| **since)
+                .map(|(id, _)| id.clone());
+            if let Some(earliest) = earliest {
+                self.disputes.remove(&earliest);
+            }
+        }
+        self.disputes.insert(instance.to_string(), since);
+    }
 }
 
 /// An in-process grant store for tests and examples. What it holds does
@@ -338,10 +394,10 @@ impl MemoryGrantStore {
     fn buckets(&self) -> std::sync::MutexGuard<'_, Buckets> {
         // A panic while holding the lock cannot leave the buckets
         // half-written: every critical section is one call of
-        // `charge_issuance`, whose first writes each lower one `full_at`,
-        // a state the contract allows on its own, and which then charges
-        // both buckets or neither, after every computation that could
-        // panic.
+        // `charge_issuance`, whose first writes each begin or end a
+        // dispute or lower one `full_at`, states the contract allows on
+        // their own, and which then charges both buckets or neither, after
+        // every computation that could panic.
         self.buckets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -400,7 +456,7 @@ impl GrantStore for MemoryGrantStore {
         &'a self,
         client: &'a ClientId,
         limit: &'a IssuanceLimit,
-        _instance: &'a InstanceId,
+        instance: &'a InstanceId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
         let outcome = {
@@ -414,12 +470,21 @@ impl GrantStore for MemoryGrantStore {
                 .and_then(|clock| clock.duration_since(now).ok())
                 .filter(|behind| *behind > MAX_CLOCK_SKEW);
             if let Some(behind) = behind {
-                let since = match held.disputed_since {
-                    Some(since) if since <= now => since,
-                    _ => now,
+                // This instance's own dispute, measured on its own clock,
+                // is kept while `now` is within the window after its
+                // `since`; otherwise it begins again at `now`.
+                let lasted = held
+                    .disputes
+                    .get(instance.as_str())
+                    .and_then(|since| now.duration_since(*since).ok())
+                    .filter(|lasted| *lasted <= DISPUTE_WINDOW);
+                let lasted = match lasted {
+                    Some(lasted) => lasted,
+                    None => {
+                        held.begin_dispute(instance.as_str(), now);
+                        Duration::ZERO
+                    }
                 };
-                held.disputed_since = Some(since);
-                let lasted = now.duration_since(since).unwrap_or_default();
                 if lasted < MAX_CLOCK_SKEW {
                     return Box::pin(async move {
                         Ok(IssuanceCharge::ClockDisputed {
@@ -431,21 +496,22 @@ impl GrantStore for MemoryGrantStore {
                 // The store gives way: its clock goes to `now`, and every
                 // bucket is at most empty there.
                 held.clock = Some(now);
-                held.disputed_since = None;
                 held.deployment = at_most_empty(held.deployment, &limit.deployment, now);
                 for full_at in held.clients.values_mut() {
                     *full_at =
                         at_most_empty(Some(*full_at), &limit.client, now).unwrap_or(*full_at);
                 }
             }
-            // Step 2.
+            // Step 2: a trusted call, or one the store gave way to, ends
+            // every dispute, charged or refused.
+            held.disputes.clear();
+            // Step 3.
             let t = held.clock.map_or(now, |clock| clock.max(now));
             let deployment = fit(held.deployment, &limit.deployment, t);
             let own = fit(held.clients.get(&key).copied(), &limit.client, t);
             match (deployment, own) {
                 (Ok(deployment), Ok(own)) => {
                     held.clock = Some(t);
-                    held.disputed_since = None;
                     held.deployment = Some(deployment);
                     held.clients.insert(key, own);
                     IssuanceCharge::Charged
@@ -515,5 +581,57 @@ mod tests {
             .unwrap();
         assert!(!holds(&store, "a", "kept"), "forgotten at exp + 60 s");
         assert!(holds(&store, "a", "other"), "a live use is kept");
+    }
+
+    /// The disputes the store keeps stay bounded: 100 instances an hour
+    /// behind, each disputed once, leave the 64 latest `since`s, and a
+    /// trusted call leaves none. The contract allows forgetting a dispute
+    /// at any time, so no answer can show the cap; this reads the map.
+    #[tokio::test]
+    async fn at_most_64_disputes_are_kept_and_a_trusted_call_ends_them_all() {
+        let store = MemoryGrantStore::default();
+        let b = IssuanceBucket {
+            capacity: 4,
+            interval: Duration::from_secs(1),
+        };
+        let limit = IssuanceLimit {
+            deployment: b,
+            client: b,
+        };
+        let c = ClientId::new("c");
+        let good = InstanceId::new("good");
+        let t = 2_000_000_000;
+        store
+            .charge_issuance(&c, &limit, &good, at(t))
+            .await
+            .unwrap();
+        for i in 0..100u64 {
+            let got = store
+                .charge_issuance(
+                    &c,
+                    &limit,
+                    &InstanceId::new(format!("b{i}")),
+                    at(t - 3600 + i),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(got, IssuanceCharge::ClockDisputed { .. }),
+                "b{i}: {got:?}"
+            );
+        }
+        {
+            let held = store.buckets();
+            assert_eq!(held.disputes.len(), 64);
+            assert!((36..100).all(|i| held.disputes.contains_key(&format!("b{i}"))));
+        }
+        store
+            .charge_issuance(&c, &limit, &good, at(t + 1))
+            .await
+            .unwrap();
+        assert!(
+            store.buckets().disputes.is_empty(),
+            "a trusted call ends every dispute"
+        );
     }
 }

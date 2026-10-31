@@ -84,6 +84,7 @@ else
     for t in token_model grant_store token_endpoint token_audit token_issuance token_issuance_clock \
         lib:each_issuance_failure_has_its_documented_tag \
         lib:a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then \
+        lib:at_most_64_disputes_are_kept_and_a_trusted_call_ends_them_all \
         lib:a_retry_after_is_whole_seconds_rounded_up_and_at_least_1; do
         cargo_target baseline "$t"
         if [ "$rc" -ne 0 ]; then
@@ -287,11 +288,35 @@ mutant d35-never-give-way grants.rs \
     's#if lasted < MAX_CLOCK_SKEW {#if true {#' \
     grant_store token_issuance
 
-# D35, a dispute outliving a trusted charge: a clock far behind gets its
+# D35, a dispute outliving a trusted call: a clock far behind gets its
 # way while correct clocks charge.
 mutant d35-dispute-kept grants.rs \
-    '/held\.clock = Some(t);/{n;s#held\.disputed_since = None;#();#;}' \
+    '/^            held\.disputes\.clear();$/d' \
     grant_store
+
+# D35, disputes ended only by a charge: a trusted refusal leaves them, and
+# giving way leaves another instance's stale `since` to win at once.
+mutant d35-dispute-kept-refused grants.rs \
+    '/^            held\.disputes\.clear();$/d; s#^                    held\.clock = Some(t);$#                    held.clock = Some(t);\n                    held.disputes.clear();#' \
+    grant_store
+
+# D35, one dispute shared by every instance: two clocks behind by amounts
+# within the window of each other make the store give way at once.
+mutant d35-dispute-shared grants.rs \
+    's#\.get(instance\.as_str())#.get("")#; s#held\.begin_dispute(instance\.as_str(), now);#held.begin_dispute("", now);#' \
+    grant_store
+
+# D35, no window: one clock that jumps forward while disputed ends its
+# dispute at once.
+mutant d35-window-off grants.rs \
+    's#\.filter(|lasted| \*lasted <= DISPUTE_WINDOW);#.filter(|_| true);#' \
+    grant_store
+
+# D35, disputes not capped: the store keeps one per disputing instance
+# without limit.
+mutant d35-dispute-cap grants.rs \
+    's#&& self\.disputes\.len() >= MAX_DISPUTES {#\&\& false {#' \
+    lib:at_most_64_disputes_are_kept_and_a_trusted_call_ends_them_all
 
 # D35, giving way without emptying: the far clock's buckets stay empty
 # until real time catches up.
