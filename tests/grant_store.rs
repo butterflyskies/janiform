@@ -724,15 +724,17 @@ async fn two_clocks_behind_by_different_amounts_move_nothing() {
     assert_eq!(two, 123, "two clocks behind, 120 s and 300 s");
 }
 
-/// Two instances an hour and two hours behind, each asking once a second
-/// (Vesper's probe, review 2804): the correct clock gets its bound over
-/// 10 s, 4 + 9 = 13, where a shared `since` gave it 40.
+/// Two instances two hours and an hour behind, each asking once a second,
+/// the further behind first (Vesper's probe, review 2804): the correct
+/// clock gets its bound over 10 s, 4 + 9 = 13, where a shared `since` gave
+/// it 40. The order matters: with the nearer clock first, the further one
+/// only moves a shared `since` back, and the old logic passed.
 #[tokio::test]
 async fn two_clocks_hours_behind_move_nothing() {
     let got = correct_charges(
         &MemoryGrantStore::default(),
         10,
-        &[("h1", 3600), ("h2", 7200)],
+        &[("h2", 7200), ("h1", 3600)],
     )
     .await;
     assert_eq!(got, 13);
