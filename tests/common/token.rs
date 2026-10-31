@@ -22,9 +22,9 @@ use http::{header, HeaderMap, Request, StatusCode};
 use janiform::{
     require_principal, AssertionUse, AuditMode, AuthorizationServerConfig, BoxFut, Client,
     ClientId, Clients, CompareAndSet, Config, DefaultScopes, GrantStore, GrantStoreError,
-    IssuanceCharge, IssuanceLimit, Janiform, KeyRing, KeyStoreError, ManualClock, MemoryGrantStore,
-    MemorySessionStore, MemorySigningKeyStore, Principal, ProtectedResource, ProviderConfig, Scope,
-    Scopes, SessionStore, SigningKeyStore, DEFAULT_KEY_PUBLISH_LEAD,
+    InstanceId, IssuanceCharge, IssuanceLimit, Janiform, KeyRing, KeyStoreError, ManualClock,
+    MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore, Principal, ProtectedResource,
+    ProviderConfig, Scope, Scopes, SessionStore, SigningKeyStore, DEFAULT_KEY_PUBLISH_LEAD,
 };
 use openidconnect::url::form_urlencoded;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -580,12 +580,13 @@ impl GrantStore for FailingGrantStore {
         &'a self,
         client: &'a ClientId,
         limit: &'a IssuanceLimit,
+        instance: &'a InstanceId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
         if self.charge_fails {
             Box::pin(async { Err(GrantStoreError::Backend(Box::new(Down))) })
         } else {
-            self.inner.charge_issuance(client, limit, now)
+            self.inner.charge_issuance(client, limit, instance, now)
         }
     }
 }
@@ -638,6 +639,7 @@ impl GrantStore for CountingGrantStore {
         &'a self,
         client: &'a ClientId,
         limit: &'a IssuanceLimit,
+        instance: &'a InstanceId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
         self.calls
@@ -645,7 +647,10 @@ impl GrantStore for CountingGrantStore {
             .unwrap()
             .push(format!("charge {}", client.as_str()));
         Box::pin(async move {
-            let got = self.inner.charge_issuance(client, limit, now).await?;
+            let got = self
+                .inner
+                .charge_issuance(client, limit, instance, now)
+                .await?;
             self.charged
                 .lock()
                 .unwrap()

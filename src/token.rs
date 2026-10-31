@@ -86,6 +86,9 @@ pub(crate) struct Endpoint {
     /// clock, on the host clock: at most one warning per
     /// [`crate::MAX_CLOCK_SKEW`].
     pub(crate) clock_warned: std::sync::Mutex<Option<SystemTime>>,
+    /// This instance, to the grant store's issuance limit: made once, when
+    /// the endpoint is composed, so every charge it makes names it (D35).
+    pub(crate) instance: crate::grants::InstanceId,
 }
 
 impl Endpoint {
@@ -743,7 +746,7 @@ async fn charge(e: &Endpoint, client: &ClientId, now: SystemTime) -> Result<(), 
     match e
         .server
         .grants
-        .charge_issuance(client, &e.server.issuance, now)
+        .charge_issuance(client, &e.server.issuance, &e.instance, now)
         .await
     {
         Ok(IssuanceCharge::Charged) => Ok(()),

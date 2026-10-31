@@ -79,6 +79,35 @@ pub struct IssuanceLimit {
     pub client: IssuanceBucket,
 }
 
+/// The instance of the host a [`GrantStore::charge_issuance`] call comes
+/// from: an opaque string janiform makes once for each composed token
+/// endpoint ([`crate::Janiform::compose`]), so once per process that
+/// serves `/token`, from 16 random bytes (22 characters of unpadded
+/// base64url). Every call from one instance reads one host clock, so the
+/// store can measure a clock dispute on the clock of the instance that
+/// disputes, and never across two clocks.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InstanceId(String);
+
+impl InstanceId {
+    /// Wraps an identifier string.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The identifier as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// A fresh id, from 16 bytes of the random number generator.
+    pub(crate) fn random() -> Self {
+        use base64::Engine as _;
+        let bytes: [u8; 16] = rand::random();
+        Self(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+    }
+}
+
 /// The outcome of [`GrantStore::charge_issuance`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssuanceCharge {
@@ -232,6 +261,7 @@ pub trait GrantStore: Send + Sync + 'static {
         &'a self,
         client: &'a ClientId,
         limit: &'a IssuanceLimit,
+        instance: &'a InstanceId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>>;
 }
@@ -370,6 +400,7 @@ impl GrantStore for MemoryGrantStore {
         &'a self,
         client: &'a ClientId,
         limit: &'a IssuanceLimit,
+        _instance: &'a InstanceId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
         let outcome = {

@@ -50,8 +50,8 @@ pub use config::{
     DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD, DEFAULT_REQUEST_TIMEOUT,
 };
 pub use grants::{
-    AssertionUse, GrantStore, GrantStoreError, IssuanceBucket, IssuanceCharge, IssuanceLimit,
-    MemoryGrantStore, ASSERTION_KEPT_AFTER_EXP, MAX_CLOCK_SKEW, MAX_JTI_BYTES,
+    AssertionUse, GrantStore, GrantStoreError, InstanceId, IssuanceBucket, IssuanceCharge,
+    IssuanceLimit, MemoryGrantStore, ASSERTION_KEPT_AFTER_EXP, MAX_CLOCK_SKEW, MAX_JTI_BYTES,
 };
 pub use issuer::SigningKeyError;
 pub use keys::{
@@ -247,6 +247,7 @@ impl Janiform {
             clock: self.clock.clone(),
             audit: self.audit.clone(),
             clock_warned: std::sync::Mutex::new(None),
+            instance: crate::grants::InstanceId::random(),
         });
         let metadata_path = format!("{}{path}", token::AUTHORIZATION_SERVER_METADATA_PATH);
         Ok(axum::Router::new()
