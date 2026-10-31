@@ -21,7 +21,8 @@ release has to change.
   has lasted 60 s on that instance's clock with no trusted call
   (charged or refused), when the store gives way; a dispute begins again
   when the instance's `now` is more than `DISPUTE_WINDOW` (120 s) past
-  its start. The `InstanceId`, which janiform makes once per composed
+  its start, and the store gives way to one instance at most once per
+  60 s of its clock, a cooldown no call ends. The `InstanceId`, which janiform makes once per composed
   token endpoint and sends with every charge, keeps each dispute on one
   clock. `/token` answers a disputed charge 503 with `Retry-After`,
   audits it `Rejected` tagged `issuance_clock`, and logs "issuance clock

@@ -109,8 +109,10 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     60 s with no trusted call, charged or refused: then the store gives
     way, setting its clock to the caller's `now` and lowering every
     bucket to empty there. A dispute begins again when its instance's
-    `now` is more than 120 s (`DISPUTE_WINDOW`) past its start. Otherwise a charge is taken at `t`, the later of `now`
-    and the clock, so a caller behind by up to 60 s sees the buckets as
+    `now` is more than 120 s (`DISPUTE_WINDOW`) past its start, and the
+    store gives way to one instance at most once per 60 s of that
+    instance's clock, a cooldown no call ends. Otherwise a charge is
+    taken at `t`, the later of `now` and the clock, so a caller behind by up to 60 s sees the buckets as
     the one ahead left them. Each bucket is kept as `full_at`, the
     instant it is full again; with capacity `C` and interval `T` from
     `limit`, a charge fits from `start` = max(`full_at`, `t`) when

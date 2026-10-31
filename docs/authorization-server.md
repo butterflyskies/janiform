@@ -1037,7 +1037,7 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 | `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12) |
 | `revoke_token(issuer, jti, until)` / `revocations_since(cursor)` | the revocation list: an entry is written with its expiry; the read returns entries after a cursor, for the poll (D12) |
 | `use_assertion(client, jti, exp, now) -> Fresh \| Replayed` | compare-and-set: at most one caller gets `Fresh` for a client's `jti`, which is then refused as `Replayed` until its `exp` (D21) and kept until `exp` + 60 s, so a caller whose clock is ahead cannot drop a use another instance still sees as live. A `jti` is at most 256 bytes (`MAX_JTI_BYTES`). Entries are bounded by the assertions accepted within the maximum assertion lifetime (D34) plus 60 s; where the `/token` bucket (D12a) is charged, and so the bound under load, is D35, below |
-| `charge_issuance(client, limit, instance, now) -> Charged \| Exhausted { retry_after } \| ClockDisputed { behind, retry_after }` | one linearizable step over two token buckets, the deployment's and `client`'s share (D12a, D35): each kept as `full_at`, the instant it is full again (none: full); a caller more than 60 s (`MAX_CLOCK_SKEW`) behind the store's clock (the `t` of its last charge) is `ClockDisputed` and moves nothing, until the dispute of its `instance`, measured on that instance's clock, has lasted 60 s with no trusted call (charged or refused), when the store gives way (its clock to `now`, every bucket lowered to empty there); a dispute begins again when its instance's `now` is more than 120 s (`DISPUTE_WINDOW`) past its start; otherwise a charge is taken at `t`, the later of `now` and the store's clock; with capacity `C` and interval `T`, a charge fits from `start` = max(`full_at`, `t`) when `start + T − t ≤ C × T`; when it fits both, both become `start + T` and the clock `t`, otherwise nothing more changes and `retry_after` is the longer wait. `retry_after` is the wait on the caller's own clock. No charge lowers a `full_at`. A clock behind by up to 60 s sees the buckets as the clock ahead left them; a clock further off is handled as in D35, below. A client's bucket may be forgotten once full at the store's clock. Of concurrent charges, no more succeed than the buckets hold |
+| `charge_issuance(client, limit, instance, now) -> Charged \| Exhausted { retry_after } \| ClockDisputed { behind, retry_after }` | one linearizable step over two token buckets, the deployment's and `client`'s share (D12a, D35): each kept as `full_at`, the instant it is full again (none: full); a caller more than 60 s (`MAX_CLOCK_SKEW`) behind the store's clock (the `t` of its last charge) is `ClockDisputed` and moves nothing, until the dispute of its `instance`, measured on that instance's clock, has lasted 60 s with no trusted call (charged or refused) and that instance's `now` is 60 s past its last give-way, if any, when the store gives way (its clock to `now`, every bucket lowered to empty there, and the give-way recorded); a dispute begins again when its instance's `now` is more than 120 s (`DISPUTE_WINDOW`) past its start; otherwise a charge is taken at `t`, the later of `now` and the store's clock; with capacity `C` and interval `T`, a charge fits from `start` = max(`full_at`, `t`) when `start + T − t ≤ C × T`; when it fits both, both become `start + T` and the clock `t`, otherwise nothing more changes and `retry_after` is the longer wait. `retry_after` is the wait on the caller's own clock. No charge lowers a `full_at`. A clock behind by up to 60 s sees the buckets as the clock ahead left them; a clock further off is handled as in D35, below. A client's bucket may be forgotten once full at the store's clock. Of concurrent charges, no more succeed than the buckets hold |
 | `consent` / `put_consent` / `revoke_consent` | remembered consent (D13): a read, and two single writes keyed by principal, client and resource; `put_consent` only for a pre-registered client |
 
 **Where the `/token` bucket is charged** (**Decided (D35)**; the
@@ -1154,8 +1154,9 @@ looks the same as a store whose clock a far-ahead caller set. So:
   instance, so nothing a disputed caller sends may do it.
 - **The store gives way** only once one instance's dispute has lasted
   60 s, on that instance's own clock, with no call it trusts in
-  between: any call that is not disputed, charged or refused, ends every
-  dispute. Then its clock goes to the caller's `now`, and every bucket
+  between (any call that is not disputed, charged or refused, ends every
+  dispute), and not within 60 s of its last give-way to that instance
+  (below). Then its clock goes to the caller's `now`, and every bucket
   is lowered to empty there, the one point where a `full_at` is lowered.
   Janiform names the instance in each charge (`InstanceId`, made once
   per composed token endpoint, from 16 random bytes), so a dispute is
@@ -1174,6 +1175,19 @@ looks the same as a store whose clock a far-ahead caller set. So:
   stays refused, 503). A clock that jumps forward by between 60 s and
   120 s while disputed still ends its own dispute early: within the
   window, the store has no way to tell that jump from time passing.
+- **One give-way per instance per 60 s on its clock.** The store
+  records each instance's `now` when it gives way to it, and does not
+  give way to that instance again until its `now` is 60 s past that; no
+  call, trusted or not, ends this cooldown. So one clock flapping
+  between two offsets behind that are 60 s to 120 s apart, which ends
+  its dispute on every flap, is given way to at most once a minute
+  (review 2806 of janiform#53: without the cooldown, 480 charges
+  against a bound of 123 over 120 s, and 600,000 against 60,900 over 10
+  minutes at the defaults). The cooldown runs on that instance's clock,
+  so it is one per minute of real time for a clock that does not jump
+  forward while disputed; a clock that does can shorten its own
+  cooldown by the jump, and one stepped back after a give-way waits
+  longer.
 - **A caller far ahead is served on its own clock** (an idle store
   must refill), and moves the store's clock ahead.
 
@@ -1198,13 +1212,20 @@ What follows, in each direction:
   runs on its own instance's clock, so they do not add up: as with one,
   none is given way to while a correct instance calls at least once a
   minute.
+- *One instance whose clock flaps* between offsets behind 60 s to 120 s
+  apart: it is given way to once a minute, even while correct instances
+  call, and each time the correct instances find a full burst `B`.
 - Each time the store changes hands, the side that takes it may find a
   full burst `B` it would not have had, so the joint bound can be
-  exceeded by up to `B` per change of hands, and a change needs 60 s of
-  one instance's dispute on its own clock, with no trusted call: at
-  most one a minute, unless that clock jumps forward by 60 s to 120 s
-  while disputed (above). Either way the effect lasts as long as the
-  drift does, not once.
+  exceeded by up to `B` per give-way: over a window `W`, at most
+  `I × (W + 60 s) + B`, plus `B` for each give-way in `W`. Each
+  instance is given way to at most once per 60 s on its own clock (the
+  cooldown, above), so `N` instances far off can cause up to `N`
+  give-ways a minute, and a restarted process, a new instance id,
+  starts with no cooldown. A change also needs 60 s of one instance's
+  dispute with no trusted call, unless that instance's clock jumps
+  forward by 60 s to 120 s while disputed (above). Either way the
+  effect lasts as long as the drift does, not once.
 
 **What the operator sees.** The instance the store disputes logs at
 `warn`, at most once a minute of real time (kept on the monotonic
