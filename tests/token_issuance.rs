@@ -429,7 +429,8 @@ async fn ask_at(router: &axum::Router, c: &Known, jti: &str, secs: u64) -> Answe
 /// charges are served on its clock and move the store's clock an hour
 /// on; the instance with the correct clock is then disputed, 503 with
 /// `Retry-After` counting down the 60 s dispute, while the far one keeps
-/// charging. 60 s after the far one's last charge the store gives way,
+/// charging. 60 s into a dispute begun after the far one's last charge,
+/// the store gives way,
 /// and the correct instance is served after one interval: not refused
 /// until real time reaches the far clock's hour, and nothing restarted.
 #[tokio::test]

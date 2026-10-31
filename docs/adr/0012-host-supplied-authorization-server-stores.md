@@ -15,9 +15,10 @@ uses of one `jti`, and one assertion sent to two instances sharing the
 store. The token endpoint's issuance limit (D12a) followed
 (janiform#43): the maintainer decided that its bucket lives in the
 store, one for the deployment, as a second operation,
-`charge_issuance(client, limit, now) -> Charged | Exhausted {
-retry_after }` (design page, D35), with `IssuanceLimit`,
-`IssuanceBucket` and `IssuanceCharge`, in `MemoryGrantStore` and the
+`charge_issuance(client, limit, instance, now) -> Charged | Exhausted {
+retry_after } | ClockDisputed { behind, retry_after }` (design page,
+D35), with `IssuanceLimit`, `IssuanceBucket`, `IssuanceCharge` and
+`InstanceId`, in `MemoryGrantStore` and the
 same contract tests (a worked sequence, a model of random charges,
 and parallel charges). The rest of `GrantStore`, the browser-leg table
 and their contract tests are not built.
@@ -98,14 +99,17 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     principal and advances the subject's generation in one step; a grant
     reserved by `take_code` records the generation in its own
     linearizable step, so the two are ordered by the store (design, D12).
-  - `charge_issuance(client, limit, now)` takes one charge from two
-    token buckets in one step, the deployment's and `client`'s share,
-    or from neither (D12a, D35). The store keeps a clock, the time of
-    its last charge. A caller more than 60 s (`MAX_CLOCK_SKEW`) behind
-    it is answered `ClockDisputed` and moves nothing, until a dispute
-    has lasted 60 s with no trusted charge: then the store gives way,
-    setting its clock to the caller's `now` and lowering every bucket to
-    empty there. Otherwise a charge is taken at `t`, the later of `now`
+  - `charge_issuance(client, limit, instance, now)` takes one charge
+    from two token buckets in one step, the deployment's and `client`'s
+    share, or from neither (D12a, D35). The store keeps a clock, the
+    time of its last charge. A caller more than 60 s (`MAX_CLOCK_SKEW`)
+    behind it is answered `ClockDisputed` and moves nothing, until the
+    dispute of its `instance` (an id janiform makes once per composed
+    token endpoint), measured on that instance's own clock, has lasted
+    60 s with no trusted call, charged or refused: then the store gives
+    way, setting its clock to the caller's `now` and lowering every
+    bucket to empty there. A dispute begins again when its instance's
+    `now` is more than 120 s (`DISPUTE_WINDOW`) past its start. Otherwise a charge is taken at `t`, the later of `now`
     and the clock, so a caller behind by up to 60 s sees the buckets as
     the one ahead left them. Each bucket is kept as `full_at`, the
     instant it is full again; with capacity `C` and interval `T` from

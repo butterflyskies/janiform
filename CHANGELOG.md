@@ -12,17 +12,22 @@ release has to change.
   `exp`, `nbf`, and a `jti` within the cap) is charged once, before the
   `jti` is recorded, to a token bucket shared by the deployment and to
   its client's share, through the new
-  `GrantStore::charge_issuance(client, limit, now)`, a compare-and-set
+  `GrantStore::charge_issuance(client, limit, instance, now)`, a compare-and-set
   that answers `IssuanceCharge::Charged` or `Exhausted { retry_after }`
   and takes from both buckets or neither. A caller whose clock is more
   than `MAX_CLOCK_SKEW` (60 s) behind the store's clock (the time of its
   last charge) is answered `IssuanceCharge::ClockDisputed { behind,
-  retry_after }` and moves nothing, until a dispute has lasted 60 s
-  with no trusted charge, when the store gives way; `/token` answers it
-  503 with `Retry-After`, audits it `Rejected` tagged `issuance_clock`,
-  and logs "issuance clock disputed" at `warn`, at most once a minute
-  per instance, with `behind_secs`. `IssuanceLimit` and
-  `IssuanceBucket` (capacity and interval) are its argument;
+  retry_after }` and moves nothing, until the dispute of its instance
+  has lasted 60 s on that instance's clock with no trusted call
+  (charged or refused), when the store gives way; a dispute begins again
+  when the instance's `now` is more than `DISPUTE_WINDOW` (120 s) past
+  its start. The `InstanceId`, which janiform makes once per composed
+  token endpoint and sends with every charge, keeps each dispute on one
+  clock. `/token` answers a disputed charge 503 with `Retry-After`,
+  audits it `Rejected` tagged `issuance_clock`, and logs "issuance clock
+  disputed" at `warn`, at most once a minute of real time (the
+  monotonic reading) per instance, with `behind_secs`. `IssuanceLimit`
+  and `IssuanceBucket` (capacity and interval) are its argument;
   `MemoryGrantStore` implements it, and a host's own store implements
   it to the contract in its docs, which the contract tests in
   `tests/grant_store.rs` run. Over the limit, `/token` answers 503 with

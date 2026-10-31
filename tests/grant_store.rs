@@ -564,8 +564,8 @@ fn disputed(behind_ms: u64, retry_after_ms: u64) -> IssuanceCharge {
 /// virtual machine), against a fresh `store`. Its charges are served on
 /// its own clock and move the store's clock an hour on, so the correctly
 /// clocked callers are disputed and move nothing. They take the buckets
-/// back 60 s after the far clock's last charge: no freeze until real time
-/// catches up, and no restart.
+/// back 60 s into a dispute begun after the far clock's last call: no
+/// freeze until real time catches up, and no restart.
 async fn far_ahead_contract(store: &dyn GrantStore) {
     let limit = IssuanceLimit {
         deployment: bucket(4, 1000),
@@ -611,7 +611,7 @@ async fn far_ahead_contract(store: &dyn GrantStore) {
         charge("a", 109_000).await,
         disputed(hour + 10_000 - 109_000, 1000)
     );
-    // 60 s of dispute with no trusted charge: the store gives way. Its
+    // 60 s of dispute with no trusted call: the store gives way. Its
     // clock goes to 110 s and every bucket is at most empty there, so this
     // call finds the deployment empty, waits 1 s, and the next is served.
     assert_eq!(charge("a", 110_000).await, exhausted(1000), "given way");
@@ -627,7 +627,7 @@ async fn far_ahead_contract(store: &dyn GrantStore) {
 /// disputed every time and moves nothing; the correct clock's charges, in
 /// both buckets of capacity 4 refilling one a second, are exactly the
 /// bound, 4 + 119 = 123 over 120 s. Once the clock behind is fixed, it is
-/// served. With no trusted charge for 60 s, it gets its way.
+/// served. With no trusted call for 60 s, it gets its way.
 async fn far_behind_contract(store: &dyn GrantStore) {
     let limit = IssuanceLimit {
         deployment: bucket(4, 1000),
@@ -660,7 +660,7 @@ async fn far_behind_contract(store: &dyn GrantStore) {
     assert_eq!(served, 123, "the correct clock's issuance, at its bound");
     // Fixed, the clock behind is served.
     assert_eq!(charge("b", r + 121_000).await, charged(), "fixed");
-    // A clock behind with no trusted charge for 60 s gets its way: the
+    // A clock behind with no trusted call for 60 s gets its way: the
     // store's clock goes to it and the buckets are empty there.
     assert_eq!(
         charge("b", r - hour).await,

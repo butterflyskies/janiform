@@ -410,8 +410,8 @@ src/issuer.rs     AuthorizationServer: config checks, the signer's ring read wit
 src/clients.rs    Client (private_key_jwt; scopes, resources, client_credentials),
                   Clients, ClientError: pre-registered clients (ADR-0016)
 src/grants.rs     GrantStore (use_assertion, charge_issuance), AssertionUse,
-                  IssuanceLimit, IssuanceBucket, IssuanceCharge, GrantStoreError,
-                  MemoryGrantStore (ADR-0012, D21, D35)
+                  IssuanceLimit, IssuanceBucket, IssuanceCharge, InstanceId,
+                  GrantStoreError, MemoryGrantStore (ADR-0012, D21, D35)
 src/token.rs      the authorization server's routes for compose(): /token
                   (client credentials, private_key_jwt, the issuance charge and
                   its 503, D35), /jwks, the RFC 8414 metadata route, the Token

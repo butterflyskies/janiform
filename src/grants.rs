@@ -276,11 +276,11 @@ pub trait GrantStore: Send + Sync + 'static {
     /// more than 120 s while disputed begins its dispute again rather than
     /// ending it at once. Its cost is that an instance must call between
     /// 60 s and 120 s into its dispute to win it: one that calls less
-    /// often than once a minute can miss that window each time, and then
-    /// never wins (it stays refused, 503, until a trusted call or its
-    /// clock is fixed). A clock that jumps forward by 60 s to 120 s while
-    /// disputed still ends its own dispute early, as a single dispute
-    /// could before.
+    /// often than once a minute can miss that window each time, and so may
+    /// never win (it stays refused, 503, until its clock and the store's
+    /// agree again). A clock that jumps forward by 60 s to 120 s while
+    /// disputed still ends its own dispute early: within the window the
+    /// store cannot tell that jump from time passing.
     ///
     /// `client` is the id of a client the host registered, and janiform
     /// passes a `capacity` of at least 1 and a non-zero `interval`. A
@@ -290,8 +290,8 @@ pub trait GrantStore: Send + Sync + 'static {
     /// only makes that dispute begin again; `MemoryGrantStore` keeps at
     /// most 64, dropping the earliest `since` to make room. Only disputed
     /// calls add one, and step 2 empties them all, so they number at most
-    /// the instances (one per process lifetime) that have been disputed
-    /// since the last trusted call.
+    /// the instances that have been disputed since the last trusted call:
+    /// one per composed endpoint, so a restarted process is a new one.
     fn charge_issuance<'a>(
         &'a self,
         client: &'a ClientId,
@@ -464,7 +464,7 @@ impl GrantStore for MemoryGrantStore {
             let key = client.as_str().to_string();
             // Step 1: a caller more than the skew behind the store's clock
             // is disputed, and moves nothing until the dispute has lasted
-            // the skew with no trusted charge.
+            // the skew with no trusted call.
             let behind = held
                 .clock
                 .and_then(|clock| clock.duration_since(now).ok())
