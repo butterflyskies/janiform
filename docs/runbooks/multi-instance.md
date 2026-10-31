@@ -123,7 +123,11 @@ ends the grant).
   clock (one per real minute unless that clock jumps forward while
   disputed), so `N` instances far off add at most `N` × `B` a minute,
   each restart counting as a new instance, for as long as the drift
-  lasts (D35): alert on drift (below). A changed access token lifetime
+  lasts (D35): alert on drift (below). A clock behind by `A` that keeps
+  jumping forward 60 s to 120 s on each call while disputed can earn up
+  to about `A / 60 s` give-ways more than that, each worth up to `B`
+  (about 1,440 × 1,000 = 1,440,000 for a clock a day behind, at the
+  defaults), until it has caught up. A changed access token lifetime
   moves `T`, and with it the bound.
 - **Client assertions held:** at most `I` × (5 min + 60 s + 60 s of
   skew) + `B` = 100 × 420 + 1,000 = 43,000 `jti` entries in the store at

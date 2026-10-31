@@ -323,7 +323,31 @@ mutant d35-dispute-cap grants.rs \
 # D35, no cooldown: one clock flapping within the window makes the store
 # give way on every flap.
 mutant d35-cooldown-off grants.rs \
-    's#let wait = MAX_CLOCK_SKEW\.saturating_sub(lasted)\.max(cooling);#let wait = MAX_CLOCK_SKEW.saturating_sub(lasted);#' \
+    's#^                    \.max(cooling\.min(MAX_CLOCK_SKEW));$#;#' \
+    grant_store
+
+# D35, one give-way record shared by every instance: an instance's
+# cooldown is measured from another's give-way, on another clock.
+mutant d35-cooldown-shared grants.rs \
+    '/^                    \.gave_way$/{n;s#\.get(instance\.as_str())#.get("")#;}; s#insert_capped(&mut held\.gave_way, instance\.as_str(), now);#insert_capped(\&mut held.gave_way, "", now);#' \
+    grant_store
+
+# D35, the cooldown 1 ns longer: at exactly 60 s past its last give-way
+# on its clock, an instance is still refused.
+mutant d35-cooldown-late grants.rs \
+    's#\.and_then(|at| at\.checked_add(MAX_CLOCK_SKEW))#.and_then(|at| at.checked_add(MAX_CLOCK_SKEW + Duration::from_nanos(1)))#' \
+    grant_store
+
+# D35, the cooldown 1 ns shorter: 1 ns before 60 s past its last give-way,
+# an instance is given way to.
+mutant d35-cooldown-early grants.rs \
+    's#\.and_then(|at| at\.checked_add(MAX_CLOCK_SKEW))#.and_then(|at| at.checked_add(MAX_CLOCK_SKEW - Duration::from_nanos(1)))#' \
+    grant_store
+
+# D35, the cooldown's wait not capped: a clock stepped a day back after a
+# give-way is told to retry in a day.
+mutant d35-cooldown-uncapped grants.rs \
+    's#^                    \.max(cooling\.min(MAX_CLOCK_SKEW));$#                    .max(cooling);#' \
     grant_store
 
 # D35, the cooldown ended by a trusted call: wiped with the disputes, it

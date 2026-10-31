@@ -55,7 +55,10 @@
 //! - D35, disputes ended only by a charge (`d35-dispute-kept-refused`): that `clear()` moved into the charged arm, so a trusted refusal leaves a dispute running (`a_trusted_refusal_ends_a_dispute`), and giving way leaves another instance's stale `since` to win at once (`giving_way_ends_every_dispute`; review 2804, additions 1 and 2);
 //! - D35, one dispute for every instance (`d35-dispute-shared`): the dispute keyed by `""` instead of the instance id, so two clocks behind by amounts within 120 s of each other make the store give way at once (`two_clocks_behind_90_s_apart_move_nothing`; review 2803);
 //! - D35, no window (`d35-window-off`): `.filter(|lasted| *lasted <= DISPUTE_WINDOW)` became `.filter(|_| true)`, so one clock flapping between two offsets behind ends its dispute at once (`one_clock_flapping_between_two_far_behind_offsets_moves_nothing`);
-//! - D35, no cooldown (`d35-cooldown-off`): `.max(cooling)` removed from `let wait = ..` in `src/grants.rs`, so one clock flapping between offsets 60 s to 120 s apart makes the store give way on every flap (`one_clock_flapping_within_the_window_gives_way_at_most_once_a_minute`; review 2806);
+//! - D35, no cooldown (`d35-cooldown-off`): `.max(cooling.min(MAX_CLOCK_SKEW))` removed from `let wait = ..` in `src/grants.rs`, so one clock flapping between offsets 60 s to 120 s apart makes the store give way on every flap (`one_clock_flapping_within_the_window_gives_way_at_most_once_a_minute`; review 2806);
+//! - D35, one give-way record for every instance (`d35-cooldown-shared`): the give-way keyed by `""` instead of the instance id, so an instance further behind than the last one given way to is refused until its clock passes that give-way (`a_give_way_to_one_instance_starts_no_cooldown_for_another`; janiform#55);
+//! - D35, the cooldown's edge (`d35-cooldown-late`, `d35-cooldown-early`): `at.checked_add(MAX_CLOCK_SKEW)` in the cooldown became `MAX_CLOCK_SKEW + Duration::from_nanos(1)`, or `- Duration::from_nanos(1)`, so the cooldown ends 1 ns after 60 s or 1 ns before (`a_cooldown_ends_at_exactly_60_s_on_the_instance_clock`; janiform#55);
+//! - D35, the cooldown's wait not capped (`d35-cooldown-uncapped`): `cooling.min(MAX_CLOCK_SKEW)` became `cooling`, so a clock stepped a day back after a give-way is told to retry in a day (`a_cooldown_counts_at_most_60_s_in_the_wait`; janiform#55);
 //! - D35, the cooldown ended by a trusted call (`d35-cooldown-cleared`): `held.gave_way.clear();` added after `held.disputes.clear();`, the same (also `at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them`);
 //! - D35, giving way without emptying (`d35-full-at-kept`): `Some(most) => full_at.min(most)` became `Some(_) => full_at` in `src/grants.rs`, so after giving way the far clock's buckets stay empty until real time catches up.
 //!
@@ -865,6 +868,134 @@ async fn giving_way_ends_every_dispute() {
         charge("z", 5_070).await,
         disputed(2_930_000, 60_000),
         "z's dispute began again"
+    );
+}
+
+/// The give-way records are kept per instance, as the disputes are
+/// (janiform#55, item 4): a cooldown is measured on one instance's clock,
+/// from that instance's last give-way. `y`, an instance further behind
+/// than `x` was, is given way to 60 s into its own dispute though the
+/// store gave way to `x` a moment before. With one record shared by every
+/// instance, `y`'s clock would be measured against `x`'s give-way, and
+/// `y` refused until its clock passed it: 4,060 s here (Vesper saw 7,139
+/// s of refusals against 60 s, review 2809).
+#[tokio::test]
+async fn a_give_way_to_one_instance_starts_no_cooldown_for_another() {
+    let store = MemoryGrantStore::default();
+    let b = bucket(4, 1000);
+    let limit = IssuanceLimit {
+        deployment: b,
+        client: b,
+    };
+    let charge = |instance: &'static str, secs: u64| {
+        let store = &store;
+        async move {
+            store
+                .charge_issuance(&id(instance), &limit, &on(instance), at(T0 + secs))
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(charge("good", 10_000).await, charged());
+    assert_eq!(charge("x", 5_000).await, disputed(5_000_000, 60_000));
+    assert_eq!(charge("x", 5_060).await, exhausted(1000), "given way to x");
+    assert_eq!(charge("good", 10_001).await, charged());
+    assert_eq!(charge("y", 1_000).await, disputed(9_001_000, 60_000));
+    // 60 s into `y`'s dispute, on its clock: the store gives way to it.
+    // Its clock goes to 1,060 s, and the deployment, empty there, regains
+    // one at 1,061 s.
+    assert_eq!(charge("y", 1_060).await, exhausted(1000), "given way to y");
+}
+
+/// The cooldown ends at exactly 60 s on the instance's clock after its
+/// last give-way, and not one nanosecond before (janiform#55, item 3). To
+/// see the cooldown alone, the dispute must have lasted 60 s already when
+/// it ends: `x`'s second dispute begins 10 s before its first give-way on
+/// its clock, a request that read its clock before the one that won
+/// reached the store after it.
+#[tokio::test]
+async fn a_cooldown_ends_at_exactly_60_s_on_the_instance_clock() {
+    let store = MemoryGrantStore::default();
+    let b = bucket(4, 1000);
+    let limit = IssuanceLimit {
+        deployment: b,
+        client: b,
+    };
+    let charge = |instance: &'static str, now: SystemTime| {
+        let store = &store;
+        async move {
+            store
+                .charge_issuance(&id(instance), &limit, &on(instance), now)
+                .await
+                .unwrap()
+        }
+    };
+    let s = |secs: u64| at(T0 + secs);
+    let ns = Duration::from_nanos(1);
+    assert_eq!(charge("good", s(10_000)).await, charged());
+    assert_eq!(charge("x", s(5_000)).await, disputed(5_000_000, 60_000));
+    assert_eq!(charge("x", s(5_060)).await, exhausted(1000), "given way");
+    assert_eq!(charge("good", s(10_001)).await, charged());
+    // The late request: a dispute begins at 5,050 s, in the cooldown.
+    assert_eq!(charge("x", s(5_050)).await, disputed(4_951_000, 60_000));
+    // 70 s into that dispute, 1 ns short of 60 s past the give-way: the
+    // cooldown alone refuses it, for 1 ns.
+    assert_eq!(
+        charge("x", s(5_120) - ns).await,
+        IssuanceCharge::ClockDisputed {
+            behind: Duration::from_secs(4_881) + ns,
+            retry_after: ns,
+        },
+        "1 ns short of the cooldown's end"
+    );
+    // At exactly 60 s past it, the store gives way again: its clock goes
+    // to 5,120 s, and the deployment, empty there, regains one at 5,121 s.
+    assert_eq!(
+        charge("x", s(5_120)).await,
+        exhausted(1000),
+        "the cooldown ends at 60 s"
+    );
+}
+
+/// The wait a disputed caller is told counts at most 60 s of its cooldown
+/// (janiform#55; Vesper saw 3,516 s in review 2809). An instance given way
+/// to whose clock is then stepped back a day is still in its cooldown for
+/// a day on that clock, but is told to come back in 60 s, not a day: once
+/// as its dispute begins, and again 60 s on, when the dispute has lasted
+/// 60 s and only the cooldown refuses it.
+#[tokio::test]
+async fn a_cooldown_counts_at_most_60_s_in_the_wait() {
+    let store = MemoryGrantStore::default();
+    let b = bucket(4, 1000);
+    let limit = IssuanceLimit {
+        deployment: b,
+        client: b,
+    };
+    let charge = |instance: &'static str, secs: u64| {
+        let store = &store;
+        async move {
+            store
+                .charge_issuance(&id(instance), &limit, &on(instance), at(T0 + secs))
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(charge("good", 100_000).await, charged());
+    assert_eq!(charge("x", 95_000).await, disputed(5_000_000, 60_000));
+    assert_eq!(charge("x", 95_060).await, exhausted(1000), "given way");
+    assert_eq!(charge("good", 100_001).await, charged());
+    // `x`'s clock is stepped back a day: its cooldown ends at 95,120 s on
+    // it, 86,460 s on, but the wait it is told is 60 s.
+    let back = 95_060 - 86_400;
+    assert_eq!(
+        charge("x", back).await,
+        disputed((100_001 - back) * 1000, 60_000)
+    );
+    // 60 s into that dispute, only the cooldown refuses it: still 60 s.
+    assert_eq!(
+        charge("x", back + 60).await,
+        disputed((100_001 - back - 60) * 1000, 60_000),
+        "the cooldown's wait, capped"
     );
 }
 
