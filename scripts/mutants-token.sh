@@ -326,6 +326,18 @@ mutant d35-cooldown-off grants.rs \
     's#^                    \.max(cooling\.min(MAX_CLOCK_SKEW));$#;#' \
     grant_store
 
+# D35, the cooldown 1 ns longer: at exactly 60 s past its last give-way
+# on its clock, an instance is still refused.
+mutant d35-cooldown-late grants.rs \
+    's#\.and_then(|at| at\.checked_add(MAX_CLOCK_SKEW))#.and_then(|at| at.checked_add(MAX_CLOCK_SKEW + Duration::from_nanos(1)))#' \
+    grant_store
+
+# D35, the cooldown 1 ns shorter: 1 ns before 60 s past its last give-way,
+# an instance is given way to.
+mutant d35-cooldown-early grants.rs \
+    's#\.and_then(|at| at\.checked_add(MAX_CLOCK_SKEW))#.and_then(|at| at.checked_add(MAX_CLOCK_SKEW - Duration::from_nanos(1)))#' \
+    grant_store
+
 # D35, the cooldown's wait not capped: a clock stepped a day back after a
 # give-way is told to retry in a day.
 mutant d35-cooldown-uncapped grants.rs \
