@@ -144,8 +144,9 @@ pub enum IssuanceCharge {
     ClockDisputed {
         /// How far the caller's clock is behind the store's.
         behind: Duration,
-        /// How long until the store would give way to this instance, if
-        /// no trusted call came first.
+        /// How long to wait before asking again: until the store would
+        /// give way to this instance, if no trusted call came first, or
+        /// 60 s ([`MAX_CLOCK_SKEW`]) when that is longer.
         retry_after: Duration,
     },
 }
@@ -233,8 +234,12 @@ pub trait GrantStore: Send + Sync + 'static {
     ///    `instance`'s `gave_way` + 60 s (its cooldown), the store answers
     ///    [`IssuanceCharge::ClockDisputed`] with `behind` = `clock − now`
     ///    and `retry_after` the longer of 60 s − (`now − since`) and the
-    ///    time to the cooldown's end, and moves nothing else: no bucket,
-    ///    not `clock`, no other instance's `since`. Once the dispute has
+    ///    time to the cooldown's end, the latter counted at most 60 s (so
+    ///    `retry_after` is never over 60 s; the cooldown of a clock
+    ///    stepped back after a give-way can be longer, and it is then told
+    ///    to come back sooner and disputed again), and moves nothing
+    ///    else: no bucket, not `clock`, no other instance's `since`.
+    ///    Once the dispute has
     ///    lasted 60 s and any cooldown has passed, the store **gives way**:
     ///    it sets `instance`'s `gave_way` to `now`, sets `clock` to `now`,
     ///    lowers every bucket's `full_at` to at most `now + C × T` (empty at
@@ -515,7 +520,14 @@ impl GrantStore for MemoryGrantStore {
                     .and_then(|at| at.checked_add(MAX_CLOCK_SKEW))
                     .and_then(|end| end.duration_since(now).ok())
                     .unwrap_or_default();
-                let wait = MAX_CLOCK_SKEW.saturating_sub(lasted).max(cooling);
+                // The wait it is told counts at most the skew of the
+                // cooldown: a clock stepped far back after a give-way is
+                // told to come back in 60 s, not in however long its clock
+                // takes to pass its last give-way (a day, for a clock a
+                // day back). Only a zero cooldown lets the store give way.
+                let wait = MAX_CLOCK_SKEW
+                    .saturating_sub(lasted)
+                    .max(cooling.min(MAX_CLOCK_SKEW));
                 if !wait.is_zero() {
                     return Box::pin(async move {
                         Ok(IssuanceCharge::ClockDisputed {

@@ -1148,7 +1148,9 @@ looks the same as a store whose clock a far-ahead caller set. So:
 
 - **A caller more than 60 s behind the store's clock is disputed.** It
   is answered `ClockDisputed`, which `/token` turns into 503 with
-  `Retry-After` and an audit record tagged `issuance_clock`, and it
+  `Retry-After` (at most 60 s: the time until the store would give way,
+  counting no more than 60 s of a cooldown, below; janiform#55) and an
+  audit record tagged `issuance_clock`, and it
   moves nothing: no bucket, and not the store's clock. Lowering a
   bucket from a clock behind would make it read full to every correct
   instance, so nothing a disputed caller sends may do it.

@@ -323,7 +323,13 @@ mutant d35-dispute-cap grants.rs \
 # D35, no cooldown: one clock flapping within the window makes the store
 # give way on every flap.
 mutant d35-cooldown-off grants.rs \
-    's#let wait = MAX_CLOCK_SKEW\.saturating_sub(lasted)\.max(cooling);#let wait = MAX_CLOCK_SKEW.saturating_sub(lasted);#' \
+    's#^                    \.max(cooling\.min(MAX_CLOCK_SKEW));$#;#' \
+    grant_store
+
+# D35, the cooldown's wait not capped: a clock stepped a day back after a
+# give-way is told to retry in a day.
+mutant d35-cooldown-uncapped grants.rs \
+    's#^                    \.max(cooling\.min(MAX_CLOCK_SKEW));$#                    .max(cooling);#' \
     grant_store
 
 # D35, the cooldown ended by a trusted call: wiped with the disputes, it
