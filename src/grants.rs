@@ -41,9 +41,10 @@ pub const MAX_CLOCK_SKEW: Duration = crate::bearer::EXP_ALLOWANCE;
 /// dispute at once ([`GrantStore::charge_issuance`], step 1).
 pub const DISPUTE_WINDOW: Duration = Duration::from_secs(2 * MAX_CLOCK_SKEW.as_secs());
 
-/// The most instances' disputes [`MemoryGrantStore`] keeps at once: 64,
-/// more instances than one deployment runs. To make room it drops the dispute with
-/// the earliest `since`, which only makes that one begin again.
+/// The most instances' disputes, and the most instances' last give-ways,
+/// [`MemoryGrantStore`] keeps at once: 64 of each, more instances than
+/// one deployment runs. To make room it drops the entry with the earliest
+/// instant: a dispute then begins again, and a give-way's cooldown ends.
 const MAX_DISPUTES: usize = 64;
 
 /// The longest client assertion `jti` janiform hands a [`GrantStore`]: 256
@@ -216,7 +217,9 @@ pub trait GrantStore: Send + Sync + 'static {
     /// The store keeps a clock of its own, `clock`, the `t` of the last
     /// charge it made (none before the first); `since` for each instance
     /// that is disputing, that instance's `now` when its dispute began
-    /// (none for an instance that is not); and two token buckets: the
+    /// (none for an instance that is not); `gave_way` for each instance the
+    /// store has given way to, that instance's `now` then; and two token
+    /// buckets: the
     /// deployment's, one for every client, and `client`'s own. For each
     /// bucket it keeps `full_at`, the instant the bucket is full again; a
     /// bucket it holds nothing for is full. With `C` and `T` a bucket's
@@ -226,15 +229,19 @@ pub trait GrantStore: Send + Sync + 'static {
     ///    (60 s) before `clock`. `instance`'s dispute is kept when it has
     ///    a `since` at or before `now` and at most [`DISPUTE_WINDOW`]
     ///    (120 s) before it; otherwise it begins again, `since` = `now`.
-    ///    Then, while `now − since` is under 60 s, the store answers
+    ///    Then, while `now − since` is under 60 s, or `now` is before
+    ///    `instance`'s `gave_way` + 60 s (its cooldown), the store answers
     ///    [`IssuanceCharge::ClockDisputed`] with `behind` = `clock − now`
-    ///    and `retry_after` = 60 s − (`now − since`), and moves nothing
-    ///    else: no bucket, not `clock`, no other instance's `since`. Once
-    ///    it has lasted 60 s, the store **gives way**: it sets `clock` to
-    ///    `now`, lowers every bucket's `full_at` to at most `now + C × T`
-    ///    (empty at `now`), and goes on;
+    ///    and `retry_after` the longer of 60 s − (`now − since`) and the
+    ///    time to the cooldown's end, and moves nothing else: no bucket,
+    ///    not `clock`, no other instance's `since`. Once the dispute has
+    ///    lasted 60 s and any cooldown has passed, the store **gives way**:
+    ///    it sets `instance`'s `gave_way` to `now`, sets `clock` to `now`,
+    ///    lowers every bucket's `full_at` to at most `now + C × T` (empty at
+    ///    `now`), and goes on;
     /// 2. not disputed, or given way, unsets every instance's `since`: a
-    ///    call the store trusts, charged or refused, ends every dispute;
+    ///    call the store trusts, charged or refused, ends every dispute.
+    ///    It leaves every `gave_way`: nothing ends a cooldown early;
     /// 3. is taken at `t`, the later of `now` and `clock`;
     /// 4. starts each bucket's charge from `start`, the later of its
     ///    `full_at` and `t`, which fits the bucket when `start + T − t ≤ C
@@ -267,10 +274,17 @@ pub trait GrantStore: Send + Sync + 'static {
     /// on its own clock and moves `clock` ahead; the correctly clocked
     /// callers are then disputed, and take the buckets back at least 60 s
     /// after its last call (or after its clock is fixed, when it is
-    /// disputed too). Issuance stays bounded throughout: no charge lowers
-    /// a bucket, and giving way empties them. Of any number of concurrent
-    /// calls, from any instance sharing the store, no more are `Charged`
-    /// than the buckets hold.
+    /// disputed too). No charge lowers a bucket, and giving way empties
+    /// them; but each give-way can hand the clocks that then charge a full
+    /// burst they would not otherwise have had, so over a window `W` the
+    /// deployment issues at most `I × (W + 60 s) + B` plus `B` for each
+    /// give-way in it. The cooldown allows each instance at most one
+    /// give-way per 60 s on its own clock, which is one per minute of real
+    /// time for a clock that does not jump forward while disputed: `N`
+    /// instances far off can make up to `N` a minute, and a restarted
+    /// process is a new instance. Of any number of concurrent calls, from
+    /// any instance sharing the store, no more are `Charged` than the
+    /// buckets hold.
     ///
     /// The window bounds what one clock can do: a clock that jumps forward
     /// more than 120 s while disputed begins its dispute again rather than
@@ -280,7 +294,9 @@ pub trait GrantStore: Send + Sync + 'static {
     /// never win (it stays refused, 503, until its clock and the store's
     /// agree again). A clock that jumps forward by 60 s to 120 s while
     /// disputed still ends its own dispute early: within the window the
-    /// store cannot tell that jump from time passing.
+    /// store cannot tell that jump from time passing. The cooldown then
+    /// keeps such a clock, flapping between two offsets behind, to one
+    /// give-way a minute.
     ///
     /// `client` is the id of a client the host registered, and janiform
     /// passes a `capacity` of at least 1 and a non-zero `interval`. A
@@ -291,7 +307,12 @@ pub trait GrantStore: Send + Sync + 'static {
     /// most 64, dropping the earliest `since` to make room. Only disputed
     /// calls add one, and step 2 empties them all, so they number at most
     /// the instances that have been disputed since the last trusted call:
-    /// one per composed endpoint, so a restarted process is a new one.
+    /// one per composed endpoint, so a restarted process is a new one. A
+    /// store may forget a `gave_way` once a call's `now` from that
+    /// instance is 60 s past it; it may keep fewer only at the price of
+    /// ending a cooldown early, which loosens the bound above.
+    /// `MemoryGrantStore` keeps at most 64, dropping the earliest, so only
+    /// with more than 64 instances given way to can a cooldown end early.
     fn charge_issuance<'a>(
         &'a self,
         client: &'a ClientId,
@@ -349,34 +370,34 @@ fn fit(
 }
 
 /// The issuance limit's state in [`MemoryGrantStore`]: the store's clock,
-/// the `since` of each disputing instance, by instance id, the
-/// deployment's `full_at`, and each client's, by client id.
+/// the `since` of each disputing instance and the `now` of each
+/// instance's last give-way, by instance id, the deployment's `full_at`,
+/// and each client's, by client id.
 #[derive(Debug, Default)]
 struct Buckets {
     clock: Option<SystemTime>,
     disputes: HashMap<String, SystemTime>,
+    gave_way: HashMap<String, SystemTime>,
     deployment: Option<SystemTime>,
     clients: HashMap<String, SystemTime>,
 }
 
-impl Buckets {
-    /// Begins `instance`'s dispute at `since`, keeping at most
-    /// [`MAX_DISPUTES`]: when full, the one with the earliest `since` is
-    /// dropped (those are read on different clocks, so "earliest" is only
-    /// a rule for choosing; dropping any of them only restarts it).
-    fn begin_dispute(&mut self, instance: &str, since: SystemTime) {
-        if !self.disputes.contains_key(instance) && self.disputes.len() >= MAX_DISPUTES {
-            let earliest = self
-                .disputes
-                .iter()
-                .min_by_key(|(_, since)| **since)
-                .map(|(id, _)| id.clone());
-            if let Some(earliest) = earliest {
-                self.disputes.remove(&earliest);
-            }
+/// Sets `instance`'s instant in `map` to `at`, keeping at most
+/// [`MAX_DISPUTES`] entries: when full, the one with the earliest instant
+/// is dropped. Those are read on different clocks, so "earliest" is only
+/// a rule for choosing; dropping a dispute only restarts it, and dropping
+/// a give-way only ends its cooldown early.
+fn insert_capped(map: &mut HashMap<String, SystemTime>, instance: &str, at: SystemTime) {
+    if !map.contains_key(instance) && map.len() >= MAX_DISPUTES {
+        let earliest = map
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(id, _)| id.clone());
+        if let Some(earliest) = earliest {
+            map.remove(&earliest);
         }
-        self.disputes.insert(instance.to_string(), since);
     }
+    map.insert(instance.to_string(), at);
 }
 
 /// An in-process grant store for tests and examples. What it holds does
@@ -481,20 +502,31 @@ impl GrantStore for MemoryGrantStore {
                 let lasted = match lasted {
                     Some(lasted) => lasted,
                     None => {
-                        held.begin_dispute(instance.as_str(), now);
+                        insert_capped(&mut held.disputes, instance.as_str(), now);
                         Duration::ZERO
                     }
                 };
-                if lasted < MAX_CLOCK_SKEW {
+                // And no second give-way to this instance until its clock
+                // has passed its last give-way by the skew: a cooldown that
+                // no trusted call ends.
+                let cooling = held
+                    .gave_way
+                    .get(instance.as_str())
+                    .and_then(|at| at.checked_add(MAX_CLOCK_SKEW))
+                    .and_then(|end| end.duration_since(now).ok())
+                    .unwrap_or_default();
+                let wait = MAX_CLOCK_SKEW.saturating_sub(lasted).max(cooling);
+                if !wait.is_zero() {
                     return Box::pin(async move {
                         Ok(IssuanceCharge::ClockDisputed {
                             behind,
-                            retry_after: MAX_CLOCK_SKEW - lasted,
+                            retry_after: wait,
                         })
                     });
                 }
                 // The store gives way: its clock goes to `now`, and every
                 // bucket is at most empty there.
+                insert_capped(&mut held.gave_way, instance.as_str(), now);
                 held.clock = Some(now);
                 held.deployment = at_most_empty(held.deployment, &limit.deployment, now);
                 for full_at in held.clients.values_mut() {
@@ -503,7 +535,7 @@ impl GrantStore for MemoryGrantStore {
                 }
             }
             // Step 2: a trusted call, or one the store gave way to, ends
-            // every dispute, charged or refused.
+            // every dispute, charged or refused. Give-ways' cooldowns stay.
             held.disputes.clear();
             // Step 3.
             let t = held.clock.map_or(now, |clock| clock.max(now));
@@ -632,6 +664,61 @@ mod tests {
         assert!(
             store.buckets().disputes.is_empty(),
             "a trusted call ends every dispute"
+        );
+    }
+
+    /// The give-ways the store remembers stay bounded too: 100 instances,
+    /// each further behind than the last, each given way to once, leave 64,
+    /// and a trusted call leaves them all, as the cooldowns they are.
+    #[tokio::test]
+    async fn at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them() {
+        let store = MemoryGrantStore::default();
+        let b = IssuanceBucket {
+            capacity: 4,
+            interval: Duration::from_secs(1),
+        };
+        let limit = IssuanceLimit {
+            deployment: b,
+            client: b,
+        };
+        let c = ClientId::new("c");
+        let good = InstanceId::new("good");
+        let t = 2_000_000_000;
+        store
+            .charge_issuance(&c, &limit, &good, at(t))
+            .await
+            .unwrap();
+        for i in 0..100u64 {
+            // 10,000 s further back each time: behind the clock the last
+            // give-way left, by more than 60 s.
+            let id = InstanceId::new(format!("b{i}"));
+            let start = t - 10_000 * (i + 1);
+            let first = store
+                .charge_issuance(&c, &limit, &id, at(start))
+                .await
+                .unwrap();
+            assert!(
+                matches!(first, IssuanceCharge::ClockDisputed { .. }),
+                "b{i}: {first:?}"
+            );
+            let then = store
+                .charge_issuance(&c, &limit, &id, at(start + 60))
+                .await
+                .unwrap();
+            assert!(
+                !matches!(then, IssuanceCharge::ClockDisputed { .. }),
+                "b{i} given way: {then:?}"
+            );
+        }
+        assert_eq!(store.buckets().gave_way.len(), 64);
+        store
+            .charge_issuance(&c, &limit, &good, at(t + 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.buckets().gave_way.len(),
+            64,
+            "a trusted call ends no cooldown"
         );
     }
 }

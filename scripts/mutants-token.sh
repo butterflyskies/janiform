@@ -85,6 +85,7 @@ else
         lib:each_issuance_failure_has_its_documented_tag \
         lib:a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then \
         lib:at_most_64_disputes_are_kept_and_a_trusted_call_ends_them_all \
+        lib:at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them \
         lib:a_retry_after_is_whole_seconds_rounded_up_and_at_least_1; do
         cargo_target baseline "$t"
         if [ "$rc" -ne 0 ]; then
@@ -285,7 +286,7 @@ mutant d35-dispute-off grants.rs \
 # D35, never giving way: a clock far ahead holds the others off until real
 # time catches up.
 mutant d35-never-give-way grants.rs \
-    's#if lasted < MAX_CLOCK_SKEW {#if true {#' \
+    's#if !wait\.is_zero() {#if true {#' \
     grant_store token_issuance
 
 # D35, a dispute outliving a trusted call: a clock far behind gets its
@@ -303,7 +304,7 @@ mutant d35-dispute-kept-refused grants.rs \
 # D35, one dispute shared by every instance: two clocks behind by amounts
 # within the window of each other make the store give way at once.
 mutant d35-dispute-shared grants.rs \
-    's#\.get(instance\.as_str())#.get("")#; s#held\.begin_dispute(instance\.as_str(), now);#held.begin_dispute("", now);#' \
+    '/^                    \.disputes$/{n;s#\.get(instance\.as_str())#.get("")#;}; s#insert_capped(&mut held\.disputes, instance\.as_str(), now);#insert_capped(\&mut held.disputes, "", now);#' \
     grant_store
 
 # D35, no window: one clock that jumps forward while disputed ends its
@@ -312,11 +313,24 @@ mutant d35-window-off grants.rs \
     's#\.filter(|lasted| \*lasted <= DISPUTE_WINDOW);#.filter(|_| true);#' \
     grant_store
 
-# D35, disputes not capped: the store keeps one per disputing instance
-# without limit.
+# D35, disputes and give-ways not capped: the store keeps one per
+# instance without limit.
 mutant d35-dispute-cap grants.rs \
-    's#&& self\.disputes\.len() >= MAX_DISPUTES {#\&\& false {#' \
-    lib:at_most_64_disputes_are_kept_and_a_trusted_call_ends_them_all
+    's#&& map\.len() >= MAX_DISPUTES {#\&\& false {#' \
+    lib:at_most_64_disputes_are_kept_and_a_trusted_call_ends_them_all \
+    lib:at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them
+
+# D35, no cooldown: one clock flapping within the window makes the store
+# give way on every flap.
+mutant d35-cooldown-off grants.rs \
+    's#let wait = MAX_CLOCK_SKEW\.saturating_sub(lasted)\.max(cooling);#let wait = MAX_CLOCK_SKEW.saturating_sub(lasted);#' \
+    grant_store
+
+# D35, the cooldown ended by a trusted call: wiped with the disputes, it
+# no longer outlasts the correct clocks' calls.
+mutant d35-cooldown-cleared grants.rs \
+    's#^            held\.disputes\.clear();$#            held.disputes.clear();\n            held.gave_way.clear();#' \
+    grant_store lib:at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them
 
 # D35, giving way without emptying: the far clock's buckets stay empty
 # until real time catches up.

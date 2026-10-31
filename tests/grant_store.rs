@@ -24,8 +24,11 @@
 //! never move the buckets while correct clocks call, and a clock far
 //! ahead holds the others off until 60 s into a dispute begun after its
 //! last call. A dispute begins again when its instance's clock jumps more
-//! than 120 s past its start. Of concurrent charges, no more succeed than
-//! the buckets hold.
+//! than 120 s past its start. A clock that jumps forward by 60 s to 120 s
+//! while disputed still ends its dispute at once, but the store gives way
+//! to one instance at most once per 60 s on its clock, a cooldown that no
+//! trusted call ends. Of concurrent charges, no more succeed than the
+//! buckets hold.
 //!
 //! The contract runs against `MemoryGrantStore`, the one backend janiform
 //! ships (ADR-0003, "Storage contracts run against every backend"); a host
@@ -52,6 +55,8 @@
 //! - D35, disputes ended only by a charge (`d35-dispute-kept-refused`): that `clear()` moved into the charged arm, so a trusted refusal leaves a dispute running (`a_trusted_refusal_ends_a_dispute`), and giving way leaves another instance's stale `since` to win at once (`giving_way_ends_every_dispute`; review 2804, additions 1 and 2);
 //! - D35, one dispute for every instance (`d35-dispute-shared`): the dispute keyed by `""` instead of the instance id, so two clocks behind by amounts within 120 s of each other make the store give way at once (`two_clocks_behind_90_s_apart_move_nothing`; review 2803);
 //! - D35, no window (`d35-window-off`): `.filter(|lasted| *lasted <= DISPUTE_WINDOW)` became `.filter(|_| true)`, so one clock flapping between two offsets behind ends its dispute at once (`one_clock_flapping_between_two_far_behind_offsets_moves_nothing`);
+//! - D35, no cooldown (`d35-cooldown-off`): `.max(cooling)` removed from `let wait = ..` in `src/grants.rs`, so one clock flapping between offsets 60 s to 120 s apart makes the store give way on every flap (`one_clock_flapping_within_the_window_gives_way_at_most_once_a_minute`; review 2806);
+//! - D35, the cooldown ended by a trusted call (`d35-cooldown-cleared`): `held.gave_way.clear();` added after `held.disputes.clear();`, the same (also `at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them`);
 //! - D35, giving way without emptying (`d35-full-at-kept`): `Some(most) => full_at.min(most)` became `Some(_) => full_at` in `src/grants.rs`, so after giving way the far clock's buckets stay empty until real time catches up.
 //!
 //! The store's bound, that a use is forgotten once a call's clock reaches
@@ -61,7 +66,10 @@
 //! `src/grants.rs` reads the map, and kills `23-store-forget` (`.is_none_or(|end| end > now)` became `.is_none_or(|_| true)`, so nothing is forgotten) and `23-store-forget-at` (`>` became `>=`).
 //! Likewise the cap of 64 disputes: the unit test
 //! `at_most_64_disputes_are_kept_and_a_trusted_call_ends_them_all` reads
-//! the map, and kills `d35-dispute-cap` (`&& self.disputes.len() >= MAX_DISPUTES` became `&& false`).
+//! the map, and with
+//! `at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them` kills
+//! `d35-dispute-cap` (`&& map.len() >= MAX_DISPUTES` became `&& false`,
+//! so neither disputes nor give-ways are capped).
 
 mod common;
 
@@ -763,6 +771,27 @@ async fn one_clock_flapping_between_two_far_behind_offsets_moves_nothing() {
     )
     .await;
     assert_eq!(got, 123);
+}
+
+/// One instance whose clock flaps between 200 s and 110 s behind, twice a
+/// second (Vesper's probe, review 2806): each jump forward, 90 s, is
+/// within the window, so it ends the dispute begun by the call before,
+/// and the store gives way. The cooldown allows that once per 60 s on the
+/// flapping clock: at 0 s and at 60 s here. Each give-way leaves the
+/// buckets empty 110 s behind the correct clock, so full to it, a burst of
+/// 4 it would not have had. Its bound over 120 s is then 4 + 119 + 2 × 4
+/// = 131 (129 as charged: 4 more at 1 s and at 61 s, 3 of them extra
+/// each). Without the cooldown the store gave way every second, and the
+/// correct clock got 480.
+#[tokio::test]
+async fn one_clock_flapping_within_the_window_gives_way_at_most_once_a_minute() {
+    let got = correct_charges(
+        &MemoryGrantStore::default(),
+        120,
+        &[("flap", 200), ("flap", 110)],
+    )
+    .await;
+    assert!(got <= 4 + 119 + 2 * 4, "{got}");
 }
 
 /// A trusted call that is refused still ends a dispute (Vesper's addition
