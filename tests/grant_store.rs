@@ -56,6 +56,7 @@
 //! - D35, one dispute for every instance (`d35-dispute-shared`): the dispute keyed by `""` instead of the instance id, so two clocks behind by amounts within 120 s of each other make the store give way at once (`two_clocks_behind_90_s_apart_move_nothing`; review 2803);
 //! - D35, no window (`d35-window-off`): `.filter(|lasted| *lasted <= DISPUTE_WINDOW)` became `.filter(|_| true)`, so one clock flapping between two offsets behind ends its dispute at once (`one_clock_flapping_between_two_far_behind_offsets_moves_nothing`);
 //! - D35, no cooldown (`d35-cooldown-off`): `.max(cooling.min(MAX_CLOCK_SKEW))` removed from `let wait = ..` in `src/grants.rs`, so one clock flapping between offsets 60 s to 120 s apart makes the store give way on every flap (`one_clock_flapping_within_the_window_gives_way_at_most_once_a_minute`; review 2806);
+//! - D35, one give-way record for every instance (`d35-cooldown-shared`): the give-way keyed by `""` instead of the instance id, so an instance further behind than the last one given way to is refused until its clock passes that give-way (`a_give_way_to_one_instance_starts_no_cooldown_for_another`; janiform#55);
 //! - D35, the cooldown's edge (`d35-cooldown-late`, `d35-cooldown-early`): `at.checked_add(MAX_CLOCK_SKEW)` in the cooldown became `MAX_CLOCK_SKEW + Duration::from_nanos(1)`, or `- Duration::from_nanos(1)`, so the cooldown ends 1 ns after 60 s or 1 ns before (`a_cooldown_ends_at_exactly_60_s_on_the_instance_clock`; janiform#55);
 //! - D35, the cooldown's wait not capped (`d35-cooldown-uncapped`): `cooling.min(MAX_CLOCK_SKEW)` became `cooling`, so a clock stepped a day back after a give-way is told to retry in a day (`a_cooldown_counts_at_most_60_s_in_the_wait`; janiform#55);
 //! - D35, the cooldown ended by a trusted call (`d35-cooldown-cleared`): `held.gave_way.clear();` added after `held.disputes.clear();`, the same (also `at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them`);
@@ -868,6 +869,42 @@ async fn giving_way_ends_every_dispute() {
         disputed(2_930_000, 60_000),
         "z's dispute began again"
     );
+}
+
+/// The give-way records are kept per instance, as the disputes are
+/// (janiform#55, item 4): a cooldown is measured on one instance's clock,
+/// from that instance's last give-way. `y`, an instance further behind
+/// than `x` was, is given way to 60 s into its own dispute though the
+/// store gave way to `x` a moment before. With one record shared by every
+/// instance, `y`'s clock would be measured against `x`'s give-way, and
+/// `y` refused until its clock passed it: 4,060 s here (Vesper saw 7,139
+/// s of refusals against 60 s, review 2809).
+#[tokio::test]
+async fn a_give_way_to_one_instance_starts_no_cooldown_for_another() {
+    let store = MemoryGrantStore::default();
+    let b = bucket(4, 1000);
+    let limit = IssuanceLimit {
+        deployment: b,
+        client: b,
+    };
+    let charge = |instance: &'static str, secs: u64| {
+        let store = &store;
+        async move {
+            store
+                .charge_issuance(&id(instance), &limit, &on(instance), at(T0 + secs))
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(charge("good", 10_000).await, charged());
+    assert_eq!(charge("x", 5_000).await, disputed(5_000_000, 60_000));
+    assert_eq!(charge("x", 5_060).await, exhausted(1000), "given way to x");
+    assert_eq!(charge("good", 10_001).await, charged());
+    assert_eq!(charge("y", 1_000).await, disputed(9_001_000, 60_000));
+    // 60 s into `y`'s dispute, on its clock: the store gives way to it.
+    // Its clock goes to 1,060 s, and the deployment, empty there, regains
+    // one at 1,061 s.
+    assert_eq!(charge("y", 1_060).await, exhausted(1000), "given way to y");
 }
 
 /// The cooldown ends at exactly 60 s on the instance's clock after its

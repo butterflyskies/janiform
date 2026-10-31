@@ -326,6 +326,12 @@ mutant d35-cooldown-off grants.rs \
     's#^                    \.max(cooling\.min(MAX_CLOCK_SKEW));$#;#' \
     grant_store
 
+# D35, one give-way record shared by every instance: an instance's
+# cooldown is measured from another's give-way, on another clock.
+mutant d35-cooldown-shared grants.rs \
+    '/^                    \.gave_way$/{n;s#\.get(instance\.as_str())#.get("")#;}; s#insert_capped(&mut held\.gave_way, instance\.as_str(), now);#insert_capped(\&mut held.gave_way, "", now);#' \
+    grant_store
+
 # D35, the cooldown 1 ns longer: at exactly 60 s past its last give-way
 # on its clock, an instance is still refused.
 mutant d35-cooldown-late grants.rs \
