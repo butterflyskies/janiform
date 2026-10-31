@@ -338,7 +338,7 @@ mutant d35-charge-before-jti token.rs \
 
 # D35, the clock warning not rate-limited: every disputed request warns.
 mutant d35-warn-every token.rs \
-    's#\.map_or(true, |since| since >= crate::MAX_CLOCK_SKEW),#.map_or(true, |_| true),#' \
+    's#Some(at) => now\.saturating_sub(at) >= crate::MAX_CLOCK_SKEW,#Some(_) => true,#' \
     token_issuance_clock
 
 # D35, Retry-After rounded down, so a client that waits it is refused again.

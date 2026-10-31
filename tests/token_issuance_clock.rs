@@ -2,8 +2,9 @@
 //! others' (D35, janiform#43): its token requests are refused, 503 tagged
 //! `issuance_clock`, and move nothing, so the correctly clocked instance's
 //! issuance stays at its bound however the two interleave; the refused
-//! instance logs one `warn` per 60 s on its clock, naming the skew; and it
-//! is served once its clock is fixed.
+//! instance logs one `warn` per 60 s of real time (its monotonic reading,
+//! not its wall clock, which is the one in dispute), naming the skew; and
+//! it is served once its clock is fixed.
 //!
 //! The one test here installs a `tracing` subscriber, as every test of a
 //! file that reads events must (`tests/audit_trace.rs`).
@@ -27,7 +28,8 @@ const WARNING: &str = "issuance clock disputed: this instance's clock is more th
 /// of at most 60. The correct one's tokens are exactly its bound: its
 /// share holds 2 and regains one every 2 s, so 2 + 14 = 16 over 0 to 29 s.
 /// One warning in those 30 s of the clock behind; another once 60 s have
-/// passed on it. Fixed, the instance behind is served.
+/// passed on it; none when its wall clock is stepped back, though it is
+/// still refused. Fixed, the instance behind is served.
 #[tokio::test]
 async fn an_instance_an_hour_behind_is_refused_and_moves_nothing_for_the_others() {
     let events = CollectAll::default();
@@ -71,7 +73,11 @@ async fn an_instance_an_hour_behind_is_refused_and_moves_nothing_for_the_others(
                 served += 1;
             }
         }
-        bad_clock.set(t0() - Duration::from_secs(3600) + Duration::from_secs(i));
+        // Real time passes on the clock behind: its wall time and its
+        // monotonic reading move together.
+        if i > 0 {
+            bad_clock.advance(Duration::from_secs(1));
+        }
         let f = form(
             &assertion(b, &format!("b{i}"), T0 - 3600 + i),
             b.resources[0],
@@ -100,13 +106,28 @@ async fn an_instance_an_hour_behind_is_refused_and_moves_nothing_for_the_others(
     good_clock.set(t0() + Duration::from_secs(89));
     let f = form(&assertion(a, "g89", T0 + 89), a.resources[0], None);
     assert_eq!(post_token(&good, &f, &[]).await.status, StatusCode::OK);
-    bad_clock.set(t0() - Duration::from_secs(3600) + Duration::from_secs(89));
+    bad_clock.advance(Duration::from_secs(60));
     let f = form(&assertion(b, "b89", T0 - 3600 + 89), b.resources[0], None);
     assert_eq!(
         post_token(&bad, &f, &[]).await.status,
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(events.with_message(WARNING).len(), 2, "again after 60 s");
+
+    // Its wall clock stepped back 59 s, with no real time passing: still
+    // refused, and no warning, though on the wall clock the last one is
+    // now in the future.
+    bad_clock.set(t0() - Duration::from_secs(3600) + Duration::from_secs(30));
+    let f = form(&assertion(b, "back", T0 - 3600 + 30), b.resources[0], None);
+    assert_eq!(
+        post_token(&bad, &f, &[]).await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        events.with_message(WARNING).len(),
+        2,
+        "no warning for a clock stepped back"
+    );
 
     // Its clock fixed, the instance behind is served.
     bad_clock.set(t0() + Duration::from_secs(90));

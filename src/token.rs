@@ -83,19 +83,21 @@ pub(crate) struct Endpoint {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) audit: AuditMode,
     /// When this instance last warned that the grant store disputed its
-    /// clock, on the host clock: at most one warning per
-    /// [`crate::MAX_CLOCK_SKEW`].
-    pub(crate) clock_warned: std::sync::Mutex<Option<SystemTime>>,
+    /// clock, on the monotonic reading ([`Clock::monotonic`]): at most one
+    /// warning per [`crate::MAX_CLOCK_SKEW`] of real time, however the
+    /// host's wall clock is stepped.
+    pub(crate) clock_warned: std::sync::Mutex<Option<Duration>>,
     /// This instance, to the grant store's issuance limit: made once, when
     /// the endpoint is composed, so every charge it makes names it (D35).
     pub(crate) instance: crate::grants::InstanceId,
 }
 
 impl Endpoint {
-    /// Whether a clock dispute at `now` should be logged at `warn`: the
-    /// first, then at most one per [`crate::MAX_CLOCK_SKEW`] on the host
-    /// clock (a clock that moved back warns again).
-    fn warn_clock_now(&self, now: SystemTime) -> bool {
+    /// Whether a clock dispute at the monotonic reading `now` should be
+    /// logged at `warn`: the first, then at most one per
+    /// [`crate::MAX_CLOCK_SKEW`]. The wall clock is the one in dispute, and
+    /// may be flapping, so the limit is not kept on it.
+    fn warn_clock_now(&self, now: Duration) -> bool {
         // A panic while holding the lock cannot leave it half-written: the
         // critical section is one read and one write of an `Option`.
         let mut last = self
@@ -104,9 +106,7 @@ impl Endpoint {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let due = match *last {
             None => true,
-            Some(at) => now
-                .duration_since(at)
-                .map_or(true, |since| since >= crate::MAX_CLOCK_SKEW),
+            Some(at) => now.saturating_sub(at) >= crate::MAX_CLOCK_SKEW,
         };
         if due {
             *last = Some(now);
@@ -758,7 +758,7 @@ async fn charge(e: &Endpoint, client: &ClientId, now: SystemTime) -> Result<(), 
             behind,
             retry_after,
         }) => {
-            if e.warn_clock_now(now) {
+            if e.warn_clock_now(e.clock.monotonic()) {
                 tracing::warn!(
                     behind_secs = behind.as_secs(),
                     "issuance clock disputed: this instance's clock is more than 60 s behind the grant store's, so token requests answer 503 (D35)"
