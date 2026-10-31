@@ -287,9 +287,18 @@ pub trait GrantStore: Send + Sync + 'static {
     /// give-way per 60 s on its own clock, which is one per minute of real
     /// time for a clock that does not jump forward while disputed: `N`
     /// instances far off can make up to `N` a minute, and a restarted
-    /// process is a new instance. Of any number of concurrent calls, from
-    /// any instance sharing the store, no more are `Charged` than the
-    /// buckets hold.
+    /// process is a new instance. A clock that does jump forward can make
+    /// more: one behind by `A` that steps forward 60 s to 120 s on each
+    /// call while disputed can earn up to about `A / 60 s` give-ways
+    /// beyond one a minute, each worth up to `B` (a day behind: about
+    /// 1,440). Its give-ways fall at least 60 s apart on its own clock, and
+    /// each more than 60 s behind the store's, which the correct clocks
+    /// keep at real time, so over a window `W` they span at most `W + A`
+    /// of its clock: at most about `1 + (W + A) / 60 s`, with `A` how far
+    /// behind it was at the first. Stepping back again earns no more, as
+    /// each give-way needs its clock 60 s past the last. Of any number of
+    /// concurrent calls, from any instance sharing the store, no more are
+    /// `Charged` than the buckets hold.
     ///
     /// The window bounds what one clock can do: a clock that jumps forward
     /// more than 120 s while disputed begins its dispute again rather than
@@ -301,7 +310,8 @@ pub trait GrantStore: Send + Sync + 'static {
     /// disputed still ends its own dispute early: within the window the
     /// store cannot tell that jump from time passing. The cooldown then
     /// keeps such a clock, flapping between two offsets behind, to one
-    /// give-way a minute.
+    /// give-way a minute; one that only steps forward gets the `A / 60 s`
+    /// more above.
     ///
     /// `client` is the id of a client the host registered, and janiform
     /// passes a `capacity` of at least 1 and a non-zero `interval`. A

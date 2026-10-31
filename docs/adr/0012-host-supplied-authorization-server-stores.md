@@ -111,7 +111,11 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     bucket to empty there. A dispute begins again when its instance's
     `now` is more than 120 s (`DISPUTE_WINDOW`) past its start, and the
     store gives way to one instance at most once per 60 s of that
-    instance's clock, a cooldown no call ends. Otherwise a charge is
+    instance's clock, a cooldown no call ends: `N` instances far off
+    are given way to at most `N` times a minute, but one behind by `A`
+    whose clock keeps jumping forward 60 s to 120 s on each call while
+    disputed up to about `A / 60 s` times more (design page, D35;
+    janiform#55). Otherwise a charge is
     taken at `t`, the later of `now` and the clock, so a caller behind by up to 60 s sees the buckets as
     the one ahead left them. Each bucket is kept as `full_at`, the
     instant it is full again; with capacity `C` and interval `T` from

@@ -1188,8 +1188,9 @@ looks the same as a store whose clock a far-ahead caller set. So:
   minutes at the defaults). The cooldown runs on that instance's clock,
   so it is one per minute of real time for a clock that does not jump
   forward while disputed; a clock that does can shorten its own
-  cooldown by the jump, and one stepped back after a give-way waits
-  longer.
+  cooldown by the jump (one behind by `A` that keeps doing it, about
+  `A / 60 s` give-ways more, below), and one stepped back after a
+  give-way waits longer, though it is told at most 60 s.
 - **A caller far ahead is served on its own clock** (an idle store
   must refill), and moves the store's clock ahead.
 
@@ -1217,14 +1218,36 @@ What follows, in each direction:
 - *One instance whose clock flaps* between offsets behind 60 s to 120 s
   apart: it is given way to once a minute, even while correct instances
   call, and each time the correct instances find a full burst `B`.
+- *One instance far behind whose clock keeps jumping forward,* by 60 s
+  to 120 s on each call while disputed (review 2809 of janiform#53):
+  each jump ends its dispute, and each one past its last give-way by
+  60 s on its clock ends its cooldown, so it is given way to faster
+  than once a minute until its clock has caught up. A clock behind by
+  `A` earns up to about `A / 60 s` give-ways more than one a minute
+  (about 1,440 for a clock a day behind), each worth up to `B`. Its
+  give-ways fall at least 60 s apart on its clock and each more than
+  60 s behind the store's, which the correct clocks keep at real time,
+  so over a window `W` they number at most about `1 + (W + A) / 60 s`,
+  with `A` how far behind it was at the first; stepping back to jump
+  forward again earns no more. Requiring the store's clock as well to
+  advance 60 s between give-ways to one instance was not done
+  (janiform#55): the store's clock goes back at each give-way and
+  forward with any caller's. Measured from the clock the store gave way
+  from, one reading far ahead (a clock once set a year on) would hold
+  that instance's next give-way off until real time reached it, even
+  when it is the correct clock taking the store back from another far
+  ahead; measured from the clock it went to, it is the instance's own
+  `now`, which the cooldown already uses.
 - Each time the store changes hands, the side that takes it may find a
   full burst `B` it would not have had, so the joint bound can be
   exceeded by up to `B` per give-way: over a window `W`, at most
   `I × (W + 60 s) + B`, plus `B` for each give-way in `W`. Each
   instance is given way to at most once per 60 s on its own clock (the
-  cooldown, above), so `N` instances far off can cause up to `N`
-  give-ways a minute, and a restarted process, a new instance id,
-  starts with no cooldown. A change also needs 60 s of one instance's
+  cooldown, above), so `N` instances far off whose clocks do not jump
+  forward while disputed can cause up to `N` give-ways a minute (one
+  that keeps jumping forward, about `A / 60 s` more, above), and a
+  restarted process, a new instance id, starts with no cooldown. A
+  change also needs 60 s of one instance's
   dispute with no trusted call, unless that instance's clock jumps
   forward by 60 s to 120 s while disputed (above). Either way the
   effect lasts as long as the drift does, not once.
