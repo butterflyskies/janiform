@@ -5,8 +5,10 @@
 //! Janiform's own mode, which reads the claim, is tested in
 //! `src/issuer/round_trip.rs`.
 //!
-//! Mutant this test is meant to catch (ADR-0003). NOT YET RECORDED: to be
-//! confirmed by the mutant run: `jf_idp` honoured in external mode.
+//! Mutant (ADR-0003), applied and seen to fail at `68f6198`, in runner job
+//! `20261031T180716Z-taliesin-janiform-57-mutants-authorize-59ab938d`
+//! (`scripts/mutants-authorize.sh`, `rt-jf-idp-external`): `jf_idp`
+//! honoured in external mode.
 
 mod common;
 

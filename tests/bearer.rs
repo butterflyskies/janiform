@@ -598,6 +598,7 @@ async fn the_session_cookie_is_not_read() {
             subject: SubjectId::new(USER),
             issuer: IssuerId::new(&rs.idp.issuer),
             expires_at: common::bearer::t0() + Duration::from_secs(3600),
+            auth_time: None,
         })
         .await
         .unwrap();

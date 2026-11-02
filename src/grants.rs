@@ -4,14 +4,18 @@
 //! across every instance that shares the store (D21), and
 //! [`GrantStore::charge_issuance`], which takes one charge from the
 //! deployment's issuance limit and the client's share of it (D12a, D35,
-//! janiform#43). Codes, grants, refresh tokens and consents arrive with
-//! the increments that use them (D31).
+//! janiform#43). Increment 3 adds the operations of the authorization
+//! code grant: codes ([`GrantStore::put_code`], [`GrantStore::take_code`]),
+//! grants ([`GrantStore::activate_grant`], [`GrantStore::revoke_grant`]),
+//! under the admission caps on live codes and live grants (design
+//! invariant 30), and remembered consent (D13). Refresh tokens arrive with
+//! increment 5 (D31).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use crate::principal::ClientId;
+use crate::principal::{ClientId, IssuerId, SubjectId};
 use crate::BoxFut;
 
 /// How long past its `exp` a store keeps an assertion's use: 60 s, the
@@ -151,6 +155,110 @@ pub enum IssuanceCharge {
     },
 }
 
+/// The SHA-256 digest of a code or refresh token: the only form in which
+/// either reaches the store (ADR-0012, "Secrets are stored only as
+/// digests"; design invariant 13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TokenDigest([u8; 32]);
+
+impl TokenDigest {
+    /// The digest of `token`, SHA-256 of its bytes.
+    pub fn of(token: &str) -> Self {
+        use sha2::Digest as _;
+        Self(sha2::Sha256::digest(token.as_bytes()).into())
+    }
+
+    /// Wraps a digest computed elsewhere, as a store reads it back.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The digest's bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// The id of a grant: an opaque string janiform makes when a code is
+/// redeemed ([`GrantStore::take_code`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GrantId(String);
+
+impl GrantId {
+    /// Wraps an identifier string.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The identifier as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// An authorization code as the store holds it (design page, "`POST
+/// {issuer}/consent`"): its digest, never the code, with what it was
+/// issued for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeRecord {
+    /// The SHA-256 digest of the code.
+    pub digest: TokenDigest,
+    /// The client the code was issued to.
+    pub client_id: ClientId,
+    /// The redirect URI of the authorization request, verbatim.
+    pub redirect_uri: String,
+    /// The request's `code_challenge` (S256).
+    pub code_challenge: String,
+    /// The subject of the principal who consented.
+    pub subject: SubjectId,
+    /// That principal's issuer, the upstream provider.
+    pub issuer: IssuerId,
+    /// The granted scope names, unexpanded (D8).
+    pub scope: Vec<String>,
+    /// The one resource the code is for (D7).
+    pub resource: String,
+    /// The code is dead at and after this instant on the host clock.
+    pub expires_at: SystemTime,
+}
+
+/// The outcome of [`GrantStore::put_code`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodePut {
+    /// The code is stored.
+    Stored,
+    /// The code's principal already holds the store's cap of live codes
+    /// per principal at the code's client (D54), or its client the cap per
+    /// client; nothing is stored.
+    AtCapacity,
+}
+
+/// The outcome of [`GrantStore::take_code`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeTake {
+    /// The caller is the one redeemer: the code is now the tombstone
+    /// `Redeemed { grant }` and the grant is `Pending`.
+    Fresh(CodeRecord),
+    /// The code was redeemed before, reserving `grant`.
+    Redeemed {
+        /// The grant the first redemption reserved.
+        grant: GrantId,
+    },
+    /// No such code, or its tombstone has expired.
+    Unknown,
+    /// The principal or client already holds the cap of live grants: the
+    /// code is spent and no grant appears.
+    AtCapacity,
+}
+
+/// The outcome of [`GrantStore::activate_grant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantActivation {
+    /// The grant moved from `Pending` to `Active`.
+    Activated,
+    /// The grant was revoked; it never activates.
+    Revoked,
+}
+
 /// A grant store backend failed.
 #[derive(Debug, thiserror::Error)]
 pub enum GrantStoreError {
@@ -213,7 +321,10 @@ pub trait GrantStore: Send + Sync + 'static {
     /// `limit`, at `now` on the host clock of `instance`, in one
     /// linearizable step (compare-and-set, D12a, D35). The token endpoint
     /// calls it once per request whose client assertion has verified,
-    /// before [`GrantStore::use_assertion`].
+    /// before [`GrantStore::use_assertion`]; and once for a public
+    /// client's code redemption, only after [`GrantStore::take_code`] is
+    /// [`CodeTake::Fresh`] and checks 3 to 7 have passed, with nothing
+    /// charged before (D49).
     ///
     /// The store keeps a clock of its own, `clock`, the `t` of the last
     /// charge it made (none before the first); `since` for each instance
@@ -335,6 +446,113 @@ pub trait GrantStore: Send + Sync + 'static {
         instance: &'a InstanceId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>>;
+
+    /// Stores `code`, a single write, refused as [`CodePut::AtCapacity`]
+    /// when its principal (issuer and subject) already holds the store's
+    /// cap of live codes per principal at the code's client, or its client
+    /// its cap per client, at `now` (design page, "Admission limits";
+    /// invariant 30). The cap per principal is far below the client's, so
+    /// that one person cannot hold all of a client's codes, and it counts
+    /// a principal's codes at each client apart (D54): codes at one client
+    /// never refuse a code at another. A code is live from its `put_code`
+    /// until it is taken or its `expires_at`, dead at that instant.
+    ///
+    /// The design names `put_code(CodeRecord)`; `now` is added so the store
+    /// can tell which codes are live.
+    fn put_code(
+        &self,
+        code: CodeRecord,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<CodePut, GrantStoreError>>;
+
+    /// Redeems the code whose digest is `digest`, in one linearizable step
+    /// (ADR-0012): at most one caller gets [`CodeTake::Fresh`], and for it
+    /// the code becomes the tombstone `Redeemed { grant }`, which lives until
+    /// the code's expiry, and a grant record with id `grant` appears as
+    /// `Pending`. [`CodeTake::AtCapacity`] when the code's principal or
+    /// client already holds the cap of live grants at `now`: the code is
+    /// spent, and no grant appears.
+    ///
+    /// A grant is live from the take (D38: a `Pending` grant counts toward
+    /// the cap) until it is revoked, and no longer than this (D47):
+    ///
+    /// - `Pending`, until its code's `expires_at` plus
+    ///   [`ASSERTION_KEPT_AFTER_EXP`] (60 s): janiform activates a grant
+    ///   only for a code it found unexpired, so one still `Pending` then
+    ///   belongs to a request that ended without activating it;
+    /// - `Active`, until the `live_until` [`GrantStore::activate_grant`]
+    ///   stored with it, when the last token it issued is dead.
+    ///
+    /// A grant is dead at that instant on the caller's clock. A store may
+    /// forget a grant once it is not live; [`GrantStore::activate_grant`]
+    /// then answers [`GrantActivation::Revoked`] for it, and
+    /// [`GrantStore::revoke_grant`] has nothing to do.
+    ///
+    /// The store need not refuse a code past its `expires_at`: janiform
+    /// checks the expiry after the take (design page, check 5), and a
+    /// code taken late is spent all the same. It may forget a code, and a
+    /// tombstone, once `expires_at` plus [`ASSERTION_KEPT_AFTER_EXP`] has
+    /// passed, for the reason a used assertion is kept that long: instances
+    /// ask with clocks up to 60 s apart.
+    fn take_code<'a>(
+        &'a self,
+        digest: &'a TokenDigest,
+        grant: &'a GrantId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<CodeTake, GrantStoreError>>;
+
+    /// Compare-and-set `Pending → Active` on `grant`, storing the first
+    /// refresh token's digest, if any, and `live_until` (D12a) in the same
+    /// step; [`GrantActivation::Revoked`] when the grant was revoked. The
+    /// step fails, as `Revoked`, for any grant that is not `Pending`: one
+    /// already active, or one the store does not hold, a grant it has
+    /// forgotten included. From `live_until` on the grant no longer counts
+    /// toward the cap of live grants (D47; [`GrantStore::take_code`]).
+    fn activate_grant<'a>(
+        &'a self,
+        grant: &'a GrantId,
+        refresh: Option<TokenDigest>,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<GrantActivation, GrantStoreError>>;
+
+    /// Revokes `grant`. Sticky: after `Ok`, a `Pending` grant never
+    /// activates.
+    fn revoke_grant<'a>(&'a self, grant: &'a GrantId) -> BoxFut<'a, Result<(), GrantStoreError>>;
+
+    /// The scopes a principal approved for a client and resource, if a
+    /// consent is remembered (D13).
+    fn consent<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+    ) -> BoxFut<'a, Result<Option<Vec<String>>, GrantStoreError>>;
+
+    /// Remembers that a principal approved `scope` for a client and
+    /// resource (D13), replacing what was remembered. Janiform calls it
+    /// only for a pre-registered client that is not public, with the
+    /// names remembered before and the names just approved, so a narrower
+    /// consent never shrinks a wider one. A public client's consent is
+    /// never written (D50): each fresh authorization by one shows the
+    /// page, so a store is never asked to remember it.
+    fn put_consent<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+        scope: &'a [String],
+    ) -> BoxFut<'a, Result<(), GrantStoreError>>;
+
+    /// Forgets a remembered consent (D13): the host's revocation.
+    fn revoke_consent<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+    ) -> BoxFut<'a, Result<(), GrantStoreError>>;
 }
 
 /// The time a bucket takes from empty to full, `C × T`; a window longer
@@ -397,6 +615,22 @@ struct Buckets {
     clients: HashMap<String, SystemTime>,
 }
 
+/// A remembered consent's key: principal (issuer and subject), client and
+/// resource (D13).
+fn consent_key(
+    issuer: &IssuerId,
+    subject: &SubjectId,
+    client: &ClientId,
+    resource: &str,
+) -> (String, String, String, String) {
+    (
+        issuer.as_str().to_string(),
+        subject.as_str().to_string(),
+        client.as_str().to_string(),
+        resource.to_string(),
+    )
+}
+
 /// Sets `instance`'s instant in `map` to `at`, keeping at most
 /// [`MAX_DISPUTES`] entries: when full, the one with the earliest instant
 /// is dropped. Those are read on different clocks, so "earliest" is only
@@ -424,9 +658,193 @@ pub struct MemoryGrantStore {
     /// The issuance limit's buckets. A client's is never forgotten: there
     /// is one per registered client, a number the host fixes.
     buckets: Mutex<Buckets>,
+    /// The admission caps, codes per client and grants, when the host set
+    /// them; the defaults otherwise.
+    caps: Option<(usize, usize)>,
+    /// The cap of live codes per principal, when the host set it;
+    /// [`DEFAULT_PRINCIPAL_CODE_CAP`] otherwise.
+    principal_codes: Option<usize>,
+    /// Codes, grants and remembered consents.
+    codes: Mutex<Codes>,
+}
+
+/// The memory store's default cap of live codes per client: a code lives
+/// 120 s (D6, D51), so this is a thousand consents in two minutes for one
+/// client.
+pub const DEFAULT_CODE_CAP: usize = 1_000;
+
+/// The memory store's default cap of live codes per principal at one
+/// client (D54): twenty consents in two minutes for one person at one
+/// client, far below [`DEFAULT_CODE_CAP`], so that one person cannot hold
+/// all of a client's live codes. Her codes at other clients do not count.
+pub const DEFAULT_PRINCIPAL_CODE_CAP: usize = 20;
+
+/// The memory store's default cap of live grants per principal and per
+/// client. A grant outlives its code, so the cap is wider; a public client
+/// many people use holds one grant for each of them.
+pub const DEFAULT_GRANT_CAP: usize = 100_000;
+
+/// A principal, as the caps count it: issuer and subject.
+type PrincipalKey = (String, String);
+
+/// What the memory store holds for the authorization code grant.
+#[derive(Debug, Default)]
+struct Codes {
+    /// Each code by digest: live, or the tombstone of a taken one.
+    codes: HashMap<TokenDigest, CodeSlot>,
+    /// Each grant by id.
+    grants: HashMap<GrantId, Grant>,
+    /// Remembered consents, by issuer, subject, client and resource.
+    consents: HashMap<(String, String, String, String), Vec<String>>,
+}
+
+#[derive(Debug)]
+enum CodeSlot {
+    Live(CodeRecord),
+    /// Taken, reserving `grant`; kept until the code's expiry (and the
+    /// skew allowance), so a replay is told which grant to revoke.
+    Redeemed {
+        grant: GrantId,
+        expires_at: SystemTime,
+    },
+}
+
+impl CodeSlot {
+    fn expires_at(&self) -> SystemTime {
+        match self {
+            CodeSlot::Live(rec) => rec.expires_at,
+            CodeSlot::Redeemed { expires_at, .. } => *expires_at,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Grant {
+    principal: PrincipalKey,
+    client: String,
+    state: GrantState,
+    /// The grant is dead at this instant, revoked or not (D47): its
+    /// code's expiry plus the skew allowance while `Pending`, its
+    /// `live_until` once `Active`. `None` when that instant is past what a
+    /// `SystemTime` holds: never dead by time.
+    until: Option<SystemTime>,
+}
+
+impl Grant {
+    /// Whether the grant counts toward the cap at `now` (D38, D47).
+    fn is_live_at(&self, now: SystemTime) -> bool {
+        self.state != GrantState::Revoked && self.until.is_none_or(|until| now < until)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrantState {
+    Pending,
+    Active,
+    Revoked,
+}
+
+impl Codes {
+    /// Forgets codes and tombstones past their expiry plus the skew
+    /// allowance on this caller's clock (as `use_assertion` keeps a use).
+    fn forget_dead(&mut self, now: SystemTime) {
+        self.codes.retain(|_, slot| {
+            slot.expires_at()
+                .checked_add(ASSERTION_KEPT_AFTER_EXP)
+                .is_none_or(|end| end > now)
+        });
+    }
+
+    /// The live codes at `now` of `principal` at `client`, and of
+    /// `client` for everyone (D54: a person's codes are counted per
+    /// client).
+    fn live_codes(
+        &self,
+        principal: &PrincipalKey,
+        client: &str,
+        now: SystemTime,
+    ) -> (usize, usize) {
+        let live = self.codes.values().filter_map(|slot| match slot {
+            CodeSlot::Live(rec) if now < rec.expires_at => Some(rec),
+            _ => None,
+        });
+        let (mut by_principal, mut by_client) = (0, 0);
+        for rec in live.filter(|rec| rec.client_id.as_str() == client) {
+            by_client += 1;
+            if rec.issuer.as_str() == principal.0 && rec.subject.as_str() == principal.1 {
+                by_principal += 1;
+            }
+        }
+        (by_principal, by_client)
+    }
+
+    /// Forgets grants that are no longer live at `now`, revoked or past
+    /// their `until` (D47), so the map holds only grants the caps count.
+    fn forget_dead_grants(&mut self, now: SystemTime) {
+        self.grants.retain(|_, g| g.is_live_at(now));
+    }
+
+    /// The live grants at `now`, `Pending` or `Active` and not past their
+    /// `until`, of `principal` and of `client` (D38, D47).
+    fn live_grants(
+        &self,
+        principal: &PrincipalKey,
+        client: &str,
+        now: SystemTime,
+    ) -> (usize, usize) {
+        let live = self.grants.values().filter(|g| g.is_live_at(now));
+        let (mut by_principal, mut by_client) = (0, 0);
+        for g in live {
+            if g.principal == *principal {
+                by_principal += 1;
+            }
+            if g.client == client {
+                by_client += 1;
+            }
+        }
+        (by_principal, by_client)
+    }
 }
 
 impl MemoryGrantStore {
+    /// A store whose cap of live codes per client is `codes`, and of live
+    /// grants per principal and per client is `grants` (design page,
+    /// "Admission limits"; invariant 30), in place of [`DEFAULT_CODE_CAP`]
+    /// and [`DEFAULT_GRANT_CAP`]. The cap of live codes per principal is
+    /// set apart, by [`MemoryGrantStore::with_principal_code_cap`].
+    pub fn with_caps(mut self, codes: usize, grants: usize) -> Self {
+        self.caps = Some((codes, grants));
+        self
+    }
+
+    /// A store whose cap of live codes per principal at one client is
+    /// `codes`, in place of [`DEFAULT_PRINCIPAL_CODE_CAP`] (invariant 30,
+    /// D54).
+    pub fn with_principal_code_cap(mut self, codes: usize) -> Self {
+        self.principal_codes = Some(codes);
+        self
+    }
+
+    fn caps(&self) -> (usize, usize) {
+        self.caps.unwrap_or((DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP))
+    }
+
+    fn principal_code_cap(&self) -> usize {
+        self.principal_codes.unwrap_or(DEFAULT_PRINCIPAL_CODE_CAP)
+    }
+
+    fn codes(&self) -> std::sync::MutexGuard<'_, Codes> {
+        // A panic while holding the lock cannot leave the maps
+        // half-written: every critical section is one operation, whose
+        // writes come after every computation that could panic, and each
+        // write is one insert, remove or retain, two inserts that
+        // `take_code` makes together after its checks, or the two field
+        // writes of an activation (state and `until`), which cannot panic.
+        self.codes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn buckets(&self) -> std::sync::MutexGuard<'_, Buckets> {
         // A panic while holding the lock cannot leave the buckets
         // half-written: every critical section is one call of
@@ -585,6 +1003,168 @@ impl GrantStore for MemoryGrantStore {
         };
         Box::pin(async move { Ok(outcome) })
     }
+
+    fn put_code(
+        &self,
+        code: CodeRecord,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<CodePut, GrantStoreError>> {
+        let (cap, _) = self.caps();
+        let principal_cap = self.principal_code_cap();
+        let outcome = {
+            let mut held = self.codes();
+            held.forget_dead(now);
+            let principal = (
+                code.issuer.as_str().to_string(),
+                code.subject.as_str().to_string(),
+            );
+            let (by_principal, by_client) =
+                held.live_codes(&principal, code.client_id.as_str(), now);
+            // At the cap is full: each cap is the most a principal or a
+            // client may hold, so a code that would be one more is refused.
+            if by_principal >= principal_cap
+                || by_client >= cap
+                || held.codes.contains_key(&code.digest)
+            {
+                CodePut::AtCapacity
+            } else {
+                held.codes.insert(code.digest, CodeSlot::Live(code));
+                CodePut::Stored
+            }
+        };
+        Box::pin(async move { Ok(outcome) })
+    }
+
+    fn take_code<'a>(
+        &'a self,
+        digest: &'a TokenDigest,
+        grant: &'a GrantId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<CodeTake, GrantStoreError>> {
+        let (_, cap) = self.caps();
+        let outcome = {
+            let mut held = self.codes();
+            held.forget_dead(now);
+            held.forget_dead_grants(now);
+            match held.codes.get(digest) {
+                None => CodeTake::Unknown,
+                Some(CodeSlot::Redeemed { grant: first, .. }) => CodeTake::Redeemed {
+                    grant: first.clone(),
+                },
+                Some(CodeSlot::Live(rec)) => {
+                    let rec = rec.clone();
+                    let principal = (
+                        rec.issuer.as_str().to_string(),
+                        rec.subject.as_str().to_string(),
+                    );
+                    let (by_principal, by_client) =
+                        held.live_grants(&principal, rec.client_id.as_str(), now);
+                    if by_principal >= cap || by_client >= cap || held.grants.contains_key(grant) {
+                        // Spent, and no grant appears: a second take finds
+                        // nothing.
+                        held.codes.remove(digest);
+                        CodeTake::AtCapacity
+                    } else {
+                        held.codes.insert(
+                            *digest,
+                            CodeSlot::Redeemed {
+                                grant: grant.clone(),
+                                expires_at: rec.expires_at,
+                            },
+                        );
+                        held.grants.insert(
+                            grant.clone(),
+                            Grant {
+                                principal,
+                                client: rec.client_id.as_str().to_string(),
+                                state: GrantState::Pending,
+                                until: rec.expires_at.checked_add(ASSERTION_KEPT_AFTER_EXP),
+                            },
+                        );
+                        CodeTake::Fresh(rec)
+                    }
+                }
+            }
+        };
+        Box::pin(async move { Ok(outcome) })
+    }
+
+    fn activate_grant<'a>(
+        &'a self,
+        grant: &'a GrantId,
+        refresh: Option<TokenDigest>,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<GrantActivation, GrantStoreError>> {
+        // The memory store keeps no refresh token before increment 5, and
+        // no revocation list; `live_until` ends the grant's place in the cap
+        // (D47).
+        let _ = refresh;
+        let outcome = {
+            let mut held = self.codes();
+            match held.grants.get_mut(grant) {
+                Some(g) if g.state == GrantState::Pending => {
+                    g.state = GrantState::Active;
+                    g.until = Some(live_until);
+                    GrantActivation::Activated
+                }
+                _ => GrantActivation::Revoked,
+            }
+        };
+        Box::pin(async move { Ok(outcome) })
+    }
+
+    fn revoke_grant<'a>(&'a self, grant: &'a GrantId) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        {
+            let mut held = self.codes();
+            if let Some(g) = held.grants.get_mut(grant) {
+                g.state = GrantState::Revoked;
+            }
+        }
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn consent<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+    ) -> BoxFut<'a, Result<Option<Vec<String>>, GrantStoreError>> {
+        let got = self
+            .codes()
+            .consents
+            .get(&consent_key(issuer, subject, client, resource))
+            .cloned();
+        Box::pin(async move { Ok(got) })
+    }
+
+    fn put_consent<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+        scope: &'a [String],
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        self.codes().consents.insert(
+            consent_key(issuer, subject, client, resource),
+            scope.to_vec(),
+        );
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn revoke_consent<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        self.codes()
+            .consents
+            .remove(&consent_key(issuer, subject, client, resource));
+        Box::pin(async move { Ok(()) })
+    }
 }
 
 #[cfg(test)]
@@ -742,5 +1322,24 @@ mod tests {
             64,
             "a trusted call ends no cooldown"
         );
+    }
+
+    /// A host that sets no caps gets the documented ones: 1,000 live codes
+    /// per client, 20 per principal and 100,000 live grants (invariant
+    /// 30). Every cap test elsewhere sets its own caps, so only this reads
+    /// the defaults; the numbers are written out, not taken from the
+    /// constants, so a wrong constant fails here too. Setting one cap
+    /// leaves the others at their defaults.
+    #[test]
+    fn a_store_with_no_caps_set_uses_the_documented_defaults() {
+        let store = MemoryGrantStore::default();
+        assert_eq!(store.caps(), (1_000, 100_000), "codes per client, grants");
+        assert_eq!(store.principal_code_cap(), 20, "codes per principal");
+        let caps = MemoryGrantStore::default().with_caps(3, 4);
+        assert_eq!(caps.caps(), (3, 4));
+        assert_eq!(caps.principal_code_cap(), 20);
+        let principal = MemoryGrantStore::default().with_principal_code_cap(2);
+        assert_eq!(principal.caps(), (1_000, 100_000));
+        assert_eq!(principal.principal_code_cap(), 2);
     }
 }

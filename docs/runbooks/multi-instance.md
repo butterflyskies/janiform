@@ -80,14 +80,14 @@ composed.
 
 ## Settings
 
-Defaults are the design's (D6, D12, D12a, D28, D35; ADR-0005, ADR-0008).
+Defaults are the design's (D6, D12, D12a, D28, D35, D51; ADR-0005, ADR-0008).
 "Code" means the integrator fixes it; "operator" means it is worth
 exposing.
 
 | Setting | Default | Who | Trade-off |
 |---|---|---|---|
 | Access token lifetime | 5 min | code | longer: an unseen revocation, and every remote validator, waits longer for `exp`, and the revocation list's size bound grows (below); shorter: more refreshes, so more `/token` traffic, each with one key store read |
-| Authorization code | 60 s | code | longer: a stolen code stays redeemable longer; shorter: slow clients fail the redemption |
+| Authorization code | 120 s (D51) | fixed | a constant today. Two minutes, so a code checked on an instance whose clock is up to 60 s ahead of the issuer's still has a minute. Longer: a stolen code stays redeemable longer; shorter: slow clients, or skewed instances, fail the redemption |
 | Pending authorization | 10 min (`LOGIN_TTL`) | fixed | a constant today. It is D18b's request lifetime: `max_age` is measured from the request's creation, so a grant's authentication is up to `max_age` + `LOGIN_TTL` old when it is made, and refreshes do not renew it |
 | Pending logins per instance | 10,000 (`MAX_PENDING_LOGINS`) | fixed | bounds memory per instance; N instances admit N times as many, and a flood that fills one gives real sign-ins 503 until `LOGIN_TTL` passes (janiform#31, item 4) |
 | Refresh token | 7 days | operator | longer: idle sessions survive; shorter: idle people sign in again sooner |

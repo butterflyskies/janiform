@@ -324,6 +324,10 @@ because the redirect target is not yet trusted (RFC 6749 section
 2. `redirect_uri` is present and equals one of the client's registered
    URIs, as a string, except the port of a loopback IP literal (D16).
 
+A `state` longer than `MAX_STATE_BYTES` (512 bytes, as decoded) is then
+refused on the same error page, before any later check, so it is
+neither stored in the pending table nor echoed in a redirect.
+
 From here on, a refusal redirects to that URI with `error`, the request's
 `state` verbatim, and `iss` (RFC 9207 section 2):
 
@@ -378,7 +382,19 @@ what the elapsed time is measured to; this is the reading Authelia and
 Hydra implement.
 ADR-0005's session record gains the upstream `auth_time`, since neither
 the callback's time nor the cookie's age stands for it. Built in
-increment 3. Otherwise
+increment 3.
+
+**A provider that may not send `auth_time`** (**Decided (D52)**). With a
+maximum authentication age set, janiform reads the provider's
+`claims_supported` in the discovery document it already fetches once per
+handle. A list without `auth_time` is a warning at discovery that
+compatibility is unconfirmed, and janiform starts all the same: OpenID
+Connect Discovery 1.0, section 3, says the list "might not be an
+exhaustive list". No list is an `info` line. Every sign-in still refuses
+a missing or stale `auth_time`. The pinned Dex, v2.41.1, omits
+`auth_time` from `claims_supported`, and its ID tokens carry none
+(`tests/authorize_upstream.rs`), so under a maximum age every Dex
+sign-in is refused as stale. Otherwise
 janiform starts the upstream login itself, through the same `Oidc` code
 path as `/login`, with the pending authorization id recorded in the
 pending login (`Pending` in `src/oidc.rs` gains a field). The callback
@@ -414,7 +430,18 @@ It carries a form whose hidden token is the pending id. With no live
 pending authorization for the cookie (none, used, or older than
 `LOGIN_TTL`), it answers 400 on janiform's error page. The response
 sets `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options:
-DENY`, `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+DENY`, `Cache-Control: no-store` and `Referrer-Policy: same-origin`
+(**Decided (D46)**). Not
+`no-referrer`: under it a browser posts the form with `Origin: null`
+(Fetch, "append a request `Origin` header"), which the consent answer
+refuses, so no consent could be given; `same-origin` sends no referrer
+to any other origin and keeps the issuer's `Origin` on the form's
+`POST`. When the host's freshness requirement (D18a) refuses the
+session's authentication, typically just after the callback, the page
+answers 400 on the error page and writes the `Authorize` record the
+consent answer writes for it, `Rejected` tagged `auth_stale`, once per
+pending authorization: a refresh of the page answers 400 again and adds
+no record (**Decided (D53)**).
 
 **Consent theming** (**Decided (D14)**). Janiform renders a
 plain default page, with every string HTML-escaped. A host may supply a
@@ -426,10 +453,17 @@ renders. No template engine, for now; a built-in
 engine would be its own decision.
 
 **Remembered consent** (**Decided (D13)**: in increment 3, for
-pre-registered clients only). Consent is remembered per principal,
+pre-registered clients only, and never for a public client, **Decided
+(D50)**). A public client, native or command-line on a loopback
+redirect URI, cannot prove it is the client registered under its id:
+any program on the machine can name it, so a fresh authorization by one
+always shows the page (RFC 8252, section 8.6), and no consent is
+written for it. Refresh tokens are unchanged by this. Consent is remembered per principal,
 client and resource, with the scopes approved; the page is skipped only
 when the requested scopes are within the remembered ones, and the host
-can revoke a remembered consent. A CIMD client (increment 4) always sees
+can revoke a remembered consent. Skipping the page never issues a code
+from a `GET`: `/authorize` answers with a page that posts the consent
+answer for the browser (proposed, D42). A CIMD client (increment 4) always sees
 the page: its metadata describes it, and does not mean the host vouches
 for it; remembering for CIMD clients would be its own decision.
 
@@ -447,18 +481,21 @@ token. Checks, in order:
 Failures 1 to 5 answer 400 on janiform's error page (403 for 1). On
 `deny`, the browser is redirected with `error=access_denied`, `state` and
 `iss`. On `allow`: the audit record is written, then a code is created
-(256-bit random, 60 s default lifetime, D6) and stored as its digest with
+(256-bit random, 120 s lifetime, D6, D51) and stored as its digest with
 the client, redirect URI, code challenge, principal, granted scopes and
 resource, and the browser is redirected to the redirect URI with `code`,
 `state` and `iss`. A code is never issued from a `GET`. `put_code` is
-refused when the principal or the client already holds the store's cap
-of live codes ([The stores](#the-stores)); then no code is created.
+refused when the principal already holds its cap of live codes at that
+client (D54), or the client its own, larger, cap ([The
+stores](#the-stores)); then no code is created.
 
 **`POST {issuer}/token` with `grant_type=authorization_code`.** Checks, in
 order:
 
-1. Client authentication: a confidential client as above; a public client
-   by `client_id` alone. Otherwise `invalid_client`.
+1. Client authentication: a confidential client as above, charged to
+   the issuance limit as there (D35); a public client by `client_id`
+   alone, charged nothing yet (**Decided (D49)**). Otherwise
+   `invalid_client`.
 2. `take_code(digest, grant, now)` (ADR-0012), with a new grant id
    janiform made. In one atomic step the code moves to `Redeemed { grant
    }` and a grant record with that id appears as `Pending`. `Unknown`:
@@ -475,6 +512,14 @@ order:
    compared in constant time, with a verifier of 43 to 128 characters of
    RFC 7636's alphabet; otherwise `invalid_grant`.
 7. `resource`, if present, equals the code's; otherwise `invalid_target`.
+   Once 3 to 7 have passed, a public client's request is charged to the
+   issuance limit, the deployment's bucket and its own share together,
+   both or neither (D49). Over either, or with its clock disputed, it
+   answers 503 with no `Retry-After`, the code spent and its grant
+   revoked, so the client starts the authorization again; the record is
+   tagged `issuance_limit_code_spent` or `issuance_clock_code_spent`. A
+   `Retry-After` would send the client back with the same request, to
+   meet the spent code and be refused as `code_reused`.
 8. `activate_grant(grant, refresh)`: compare-and-set `Pending → Active`,
    storing the first refresh token (if the client is registered for the
    `refresh_token` grant, D11) in the same step. It fails on `Revoked`,
@@ -491,9 +536,34 @@ Reserving the grant at the take is what lets a replay win against the
 first redemption. A replay that arrives while the winner is between steps
 2 and 8 finds `Redeemed`, revokes the `Pending` grant, and the winner's
 activation then fails: neither request gets a token, and no live grant
-remains. Only the request that took the code activates its grant, so a
-grant left `Pending` by a later refusal or an audit `Reject` yields
-nothing.
+remains. Only the request that took the code activates its grant. Every
+refusal after step 2 (a check, an audit `Reject`, an issuance that fails
+after step 8) revokes the grant the take reserved, best-effort, and
+keeps its own answer (**Decided (D48)**); a grant a crash or a failed
+revoke leaves `Pending` yields nothing, and stops counting toward the
+cap at its code's expiry plus 60 s (D47).
+
+**Why a public client's charge waits for the code** (**Decided
+(D49)**; the maintainer's answer to Decision 3, option A, Lacuna
+1566628216351887361). A public client authenticates by `client_id`
+alone, which anyone can send. Charged to its share at client
+authentication, as a confidential client is, a stranger could keep that
+share empty with requests that carry no code at all, and the client's
+users would be refused with 503. Charged to the deployment's bucket
+there, as this design first had it, the same stranger, naming any one
+public client, empties the deployment, and every client is refused. So
+a public client's request is charged nothing until `take_code` answers
+`Fresh` and steps 3 to 7 have passed (the code's client, redirect URI,
+expiry and PKCE verifier), when the request has shown a live code of
+that client; it is then charged to the deployment's bucket and its own
+share together, both or neither, as a confidential client's is. A flood
+of junk codes then costs nobody any allowance. Nothing in janiform
+limits that flood, though: each junk request is still a lookup in the
+host's grant store, so bounding it falls to a rate limit the host puts
+in front of janiform. The cost: a public client over the limit learns it
+after its code is spent, and starts again; the take is the only read of
+the code, so the charge cannot move ahead of it without a second round
+trip to the store.
 
 ### Refresh with rotation (increment 5)
 
@@ -701,7 +771,9 @@ origin, so some routes answer CORS:
   a cookie (invariant 27), so a foreign origin learns from them nothing a
   direct request would not show.
 - **The consent routes never answer CORS.** They read the session and
-  pending-authorization cookies.
+  pending-authorization cookies. As built (increment 3), the issuer's
+  routes are registered through a route table whose two kinds hold this
+  by construction (proposed, D45).
 - **No response carries `Access-Control-Allow-Credentials`.**
 - **The challenge is readable.** Janiform's layer always adds
   `Access-Control-Expose-Headers: WWW-Authenticate` to the 401 and 403
@@ -761,7 +833,7 @@ a default and each refused at zero (**Decided (D6)**):
 | Lifetime | Default |
 |---|---|
 | access token | 5 minutes |
-| authorization code | 60 seconds (RFC 6749 section 4.1.2 recommends at most 10 minutes) |
+| authorization code | 120 seconds (**Decided (D51)**; RFC 6749 section 4.1.2 recommends at most 10 minutes), not yet a setting |
 | pending authorization (browser leg) | `LOGIN_TTL`, 10 minutes |
 | refresh token | 7 days |
 | grant, absolute | 30 days |
@@ -1020,7 +1092,15 @@ built, may come later.
 client or a signed-in principal could otherwise fill the store with live
 codes or grants. The store contract therefore includes a cap on live
 codes and on live grants, per principal and per client, and refuses a
-write once either is reached. It is part of the contract, not an
+write once either is reached. A principal's cap of live codes is far
+below a client's, so one person cannot hold all of a client's codes and
+lock out its other users, and it counts her codes at each client apart
+(**Decided (D54)**): twenty unredeemed codes at one client do not refuse
+her a code at another. A grant counts toward the cap from the take
+(D38) until it is revoked, and no longer than its code's expiry plus
+60 s while `Pending`, or its `live_until` once `Active` (**Decided
+(D47)**): the cap bounds the grants alive at once, not the grants a
+person or client may ever have. It is part of the contract, not an
 in-process counter, so it holds across instances (janiform#31).
 
 `GrantStore` (new). Tokens and codes appear only as `TokenDigest`, the
@@ -1028,17 +1108,17 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 
 | Operation | Atomicity required |
 |---|---|
-| `put_code(CodeRecord) -> Stored \| AtCapacity` | a single write, refused when the code's principal or client already holds the cap of live codes |
-| `take_code(digest, grant, now) -> Fresh(CodeRecord) \| Redeemed { grant } \| Unknown \| AtCapacity` | one linearizable step: at most one caller gets `Fresh`, and for it the code becomes a tombstone `Redeemed { grant }` and a grant record with that id appears as `Pending`; the tombstone lives until the code's expiry. `AtCapacity` when the principal or client already holds the cap of live grants: the code is spent and no grant appears (which error the endpoint then answers is not yet chosen) |
-| `activate_grant(grant, refresh, live_until) -> Activated \| Revoked` | compare-and-set `Pending → Active`, storing the first refresh token, if any, and `live_until` (D12a) in the same step; fails on `Revoked` |
+| `put_code(CodeRecord) -> Stored \| AtCapacity` | a single write, refused when the code's principal already holds its cap of live codes at the code's client (D54), or its client its own, larger, cap |
+| `take_code(digest, grant, now) -> Fresh(CodeRecord) \| Redeemed { grant } \| Unknown \| AtCapacity` | one linearizable step: at most one caller gets `Fresh`, and for it the code becomes a tombstone `Redeemed { grant }` and a grant record with that id appears as `Pending`; the tombstone lives until the code's expiry. `AtCapacity` when the principal or client already holds the cap of live grants at `now`: the code is spent and no grant appears (answered `invalid_grant`, recorded `grant_capacity`). A grant is live until it is revoked, and a `Pending` one no longer than its code's expiry plus 60 s, an `Active` one no longer than its `live_until` (D47); a store may forget a grant once it is not live |
+| `activate_grant(grant, refresh, live_until) -> Activated \| Revoked` | compare-and-set `Pending → Active`, storing the first refresh token, if any, and `live_until` (D12a) in the same step; fails on `Revoked`, and on a grant the store does not hold (one it forgot included). From `live_until` the grant no longer counts toward the cap (D47) |
 | `refresh(digest) -> Option<RefreshView>` | a read, used for the early checks |
 | `rotate_refresh(presented, next, now, live_until) -> Rotated(grant) \| Reused { grant } \| Unknown` | one step: if `presented` is current, unused, unexpired and the grant live, mark it used, make `next` current and raise `live_until` to the max of its old value and the new one (D12a); if it is a used token of a live grant, revoke the grant in the same step, whether or not the used token has expired. Used digests are kept until the grant's absolute end |
 | `revoke_grant(grant)` | after `Ok`, no rotation of that grant succeeds, and a `Pending` grant never activates: revocation is sticky |
 | `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12) |
 | `revoke_token(issuer, jti, until)` / `revocations_since(cursor)` | the revocation list: an entry is written with its expiry; the read returns entries after a cursor, for the poll (D12) |
 | `use_assertion(client, jti, exp, now) -> Fresh \| Replayed` | compare-and-set: at most one caller gets `Fresh` for a client's `jti`, which is then refused as `Replayed` until its `exp` (D21) and kept until `exp` + 60 s, so a caller whose clock is ahead cannot drop a use another instance still sees as live. A `jti` is at most 256 bytes (`MAX_JTI_BYTES`). Entries are bounded by the assertions accepted within the maximum assertion lifetime (D34) plus 60 s; where the `/token` bucket (D12a) is charged, and so the bound under load, is D35, below |
-| `charge_issuance(client, limit, instance, now) -> Charged \| Exhausted { retry_after } \| ClockDisputed { behind, retry_after }` | one linearizable step over two token buckets, the deployment's and `client`'s share (D12a, D35): each kept as `full_at`, the instant it is full again (none: full); a caller more than 60 s (`MAX_CLOCK_SKEW`) behind the store's clock (the `t` of its last charge) is `ClockDisputed` and moves nothing, until the dispute of its `instance`, measured on that instance's clock, has lasted 60 s with no trusted call (charged or refused) and that instance's `now` is 60 s past its last give-way, if any, when the store gives way (its clock to `now`, every bucket lowered to empty there, and the give-way recorded); a dispute begins again when its instance's `now` is more than 120 s (`DISPUTE_WINDOW`) past its start; otherwise a charge is taken at `t`, the later of `now` and the store's clock; with capacity `C` and interval `T`, a charge fits from `start` = max(`full_at`, `t`) when `start + T − t ≤ C × T`; when it fits both, both become `start + T` and the clock `t`, otherwise nothing more changes and `retry_after` is the longer wait. `retry_after` is the wait on the caller's own clock. No charge lowers a `full_at`. A clock behind by up to 60 s sees the buckets as the clock ahead left them; a clock further off is handled as in D35, below. A client's bucket may be forgotten once full at the store's clock. Of concurrent charges, no more succeed than the buckets hold |
-| `consent` / `put_consent` / `revoke_consent` | remembered consent (D13): a read, and two single writes keyed by principal, client and resource; `put_consent` only for a pre-registered client |
+| `charge_issuance(client, limit, instance, now) -> Charged \| Exhausted { retry_after } \| ClockDisputed { behind, retry_after }` | one linearizable step over two token buckets, the deployment's and `client`'s share (D12a, D35), charged both or neither by every call, a public client's redemption only once its code checks out (D49): each kept as `full_at`, the instant it is full again (none: full); a caller more than 60 s (`MAX_CLOCK_SKEW`) behind the store's clock (the `t` of its last charge) is `ClockDisputed` and moves nothing, until the dispute of its `instance`, measured on that instance's clock, has lasted 60 s with no trusted call (charged or refused) and that instance's `now` is 60 s past its last give-way, if any, when the store gives way (its clock to `now`, every bucket lowered to empty there, and the give-way recorded); a dispute begins again when its instance's `now` is more than 120 s (`DISPUTE_WINDOW`) past its start; otherwise a charge is taken at `t`, the later of `now` and the store's clock; with capacity `C` and interval `T`, a charge fits from `start` = max(`full_at`, `t`) when `start + T − t ≤ C × T`; when it fits both, both become `start + T` and the clock `t`, otherwise nothing more changes and `retry_after` is the longer wait. `retry_after` is the wait on the caller's own clock. No charge lowers a `full_at`. A clock behind by up to 60 s sees the buckets as the clock ahead left them; a clock further off is handled as in D35, below. A client's bucket may be forgotten once full at the store's clock. Of concurrent charges, no more succeed than the buckets hold |
+| `consent` / `put_consent` / `revoke_consent` | remembered consent (D13): a read, and two single writes keyed by principal, client and resource; `put_consent` only for a pre-registered client that is not public (D50) |
 
 **Where the `/token` bucket is charged** (**Decided (D35)**; the
 maintainer, janiform#43, 2026-10-30, accepting the proposal of
@@ -1047,7 +1127,12 @@ before client authentication, and per issued token. The decision is
 neither: **once per request that authenticates as a client**, after the
 assertion's signature and claims have verified and before
 `use_assertion`, against the deployment's bucket and that client's
-share, whatever the request then asks for.
+share, whatever the request then asks for. **One exception, a public
+client** (**Decided (D49)**): it authenticates by `client_id` alone, so
+its code redemption is charged nothing before `take_code`, and to the
+deployment's bucket and its own share together once the take is `Fresh`
+and steps 3 to 7 have passed (above, "Why a public client's charge waits
+for the code").
 
 - Charged before client authentication, any sender, with no key at
   all, drains the deployment's issuance, and the per-client share is
@@ -1310,10 +1395,15 @@ login. Write order, so that `Reject` can always prevent what it rejects
 
 - **Consent allow**: validate, write, then create the code. On `Reject`,
   no code and no redirect with one.
+- **Consent page**: a stale authentication at `GET {issuer}/consent`
+  writes `Rejected` `auth_stale` once per pending authorization (D53),
+  and a failed write goes to `OnAuditFailure` as at the answer and is
+  written again at the next refresh.
 - **Token, authorization code**: take the code, which reserves the grant
   as `Pending` (the code is spent either way, as the callback's pending
   login is), validate, write, then activate the grant and answer. On
-  `Reject`, the grant stays `Pending`, so no live grant and no token.
+  `Reject`, the grant is revoked (D48), so no live grant and no token;
+  if signing fails after activation, the grant is revoked too.
 - **Token, client credentials**: validate, write, then sign and answer.
   If signing then fails, a second `Error` record follows, tagged by what
   failed (`IssueError::reason`).
@@ -1337,7 +1427,8 @@ with counts and the generation, not audited (ADR-0014).
 Each is stated so that a test can fail it, in the manner of ADR-0003.
 "Refused" means no token or code is issued and no state changes but
 those the flow makes on every outcome: a code taken is spent, a grant
-reserved by it stays `Pending`, and a refresh that the audit rejects
+reserved by it is revoked (D48; or, should that revoke fail, left
+`Pending` until its code's expiry plus 60 s, D47), and a refresh that the audit rejects
 leaves the existing grant as it was, unless the reuse or revocation
 rule ends it.
 
@@ -1412,8 +1503,10 @@ rule ends it.
     authorization that is unused and unexpired, from a live session of
     the principal the page was shown to.
 18. The consent page is never framed (`frame-ancestors 'none'`,
-    `X-Frame-Options: DENY`), and the default page escapes every string
-    that came from a client.
+    `X-Frame-Options: DENY`), is served `Referrer-Policy: same-origin`,
+    so a browser's `POST` of its form carries the issuer's `Origin` and
+    no other origin is sent a referrer, and the default page escapes
+    every string that came from a client.
 19. The principal in a code is the one the upstream login or the live
     session authenticated, never a value from the request.
 
@@ -1472,17 +1565,23 @@ rule ends it.
 
 **Stores**
 
-30. Once a principal or a client holds the store's cap of live codes, or
-    of live grants, no further one is created for it, across every
-    instance sharing the store.
+30. Once a principal holds its cap of live codes at a client (D54), or a
+    client its own, larger, cap of live codes, no further code is
+    created for it there; once a
+    principal or a client holds the cap of live grants, no further grant
+    is, a grant being live until it is revoked or past its bound (D47).
+    Each holds across every instance sharing the store.
 31. Every token request that authenticates as a client is charged once
     to the issuance limit, after its assertion's signature, `aud`, `exp`
     and `nbf` checks and before `use_assertion`, and no request is
-    charged before them. Across every instance sharing the store, no
+    charged before them; a public client's code redemption is charged
+    once, to both buckets, only after a fresh take and steps 3 to 7, and
+    nothing before (D49). Across every instance sharing the store, no
     client is charged more than its share holds and no more are charged
     than the deployment's bucket holds; a request over either is
-    refused with 503 and `Retry-After`, takes nothing from either
-    bucket, and records no `jti`. A caller whose clock is more than 60 s
+    refused with 503, takes nothing from either bucket, and records no
+    `jti`; the 503 carries `Retry-After`, but for a public client's
+    redemption, whose code the take has spent. A caller whose clock is more than 60 s
     behind the store's moves no bucket while correctly clocked callers
     charge (D12a, D35; `tests/token_issuance.rs`,
     `tests/token_issuance_clock.rs`, `tests/grant_store.rs`).
@@ -1567,7 +1666,11 @@ that bear on it. A row with no test yet is marked open.
   skew into refusals: an issuer whose clock runs Δ ahead of a validator
   mints tokens with `exp − now` = lifetime + Δ there, refused once Δ
   exceeds 60 s. So clocks within 60 s of each other (NTP on every
-  instance) are a deployment requirement (janiform#33). The host
+  instance) are a deployment requirement (janiform#33). A code is
+  checked for expiry on the clock of the instance that redeems it, up to
+  60 s ahead of the one that issued it; the code lifetime, 120 s
+  (D51), covers that skew and leaves a code at least a minute on any
+  instance. The host
   keeps its clock right; tests pin every boundary with `ManualClock`.
 - **Upstream deprovisioning.** Janiform keeps no upstream refresh token,
   so a grant outlives the person's upstream account. Bounded by the
@@ -1769,6 +1872,105 @@ succeeds. Also:
 - the admission caps on live codes and live grants (invariant 30),
   against `MemoryGrantStore`.
 
+*As built* (janiform#25, increment 3): `GET {issuer}/authorize` with the
+checks above in order, and one more between check 2 and check 3, a
+parameter given twice (`invalid_request`, RFC 6749 section 3.1); the
+pending-authorization table (`MAX_PENDING_AUTHORIZATIONS`,
+`AUTHORIZE_COOKIE`) in `src/consent.rs`; `GET` and `POST
+{issuer}/consent`, the default page and `ConsentRenderer` (given by
+`Janiform::with_consent_renderer`, name provisional), remembered
+consent for pre-registered clients (D13), stored with the names
+approved before so a narrower consent never shrinks a wider one; the
+host's freshness requirement
+(`AuthorizationServerConfig::with_max_auth_age`, name provisional),
+checked at `/authorize` before remembered consent and again at the
+consent page and its answer, against `SessionRecord::auth_time`, which
+the callback now records; the shared `Oidc` (`SharedOidc`, discovered
+once per handle) and the continuation (D17: `Pending` gains the
+authorization, and the callback binds the pending authorization to who
+signed in, or discards it if it was started under another); code
+redemption at `/token`; `Client::public` and `Client::redirect_uris`;
+`GrantStore`'s code, grant and consent operations and their memory
+store, under caps per principal and per client (defaults
+`DEFAULT_CODE_CAP`, 1,000 codes per client,
+`DEFAULT_PRINCIPAL_CODE_CAP`, 20 codes per principal, and
+`DEFAULT_GRANT_CAP`, 100,000 grants per principal and per client); the
+`Authorize` audit point; the metadata's authorization endpoint,
+`response_types_supported`, the grant and the method `none`. A code
+lives 120 s (D6, D51); there is no setting for it yet. A public client's
+redemption is charged nothing at its client authentication, and to the
+deployment's bucket and its own share together after a fresh take and
+steps 3 to 7 (D49, D35's exception). The consent answer's refusal tags are
+`cross_origin`, `consent_forged`, `invalid_request` (a decision other
+than `allow` or `deny`, which spends nothing), `pending_unknown`,
+`pending_expired`, `no_session`, `principal_mismatch`,
+`access_denied` and `auth_stale`, and after the `Ok` record a second
+one, `code_capacity` (the code cap; the client is sent
+`temporarily_unavailable`) or `grant_store` (`server_error`); the code
+grant's at `/token` are `invalid_grant`, `code_reused`,
+`grant_capacity` (the grant cap at the take, answered `invalid_grant`),
+`grant_revoked` (a replay revoked the grant before it activated), and
+for a public client `issuance_limit_code_spent` and
+`issuance_clock_code_spent` (its charge refused after the take, 503 with
+no `Retry-After`, D49).
+Where the design was open, these are proposed for review (Tal's
+readings on #25; the tests agree with them):
+
+- **Proposed (D38)**: a `Pending` grant counts toward the cap of live
+  grants: it is a grant record the principal holds, from the take until
+  it is revoked, or until its code's expiry plus 60 s should it never
+  be activated or revoked (D47). A redemption refused after the take
+  revokes its grant (D48).
+- **Proposed (D39)**: `/authorize` with no live session, or one too old,
+  redirects straight to the configured upstream provider's
+  authorization endpoint through the shared `Oidc`, not to janiform's
+  `/login`; the `Location` property of the plan accepts that as a third
+  kind, a URL on the configured upstream issuer, never one from the
+  request.
+- **Proposed (D40)**: freshness: an authentication exactly `max_age`
+  old at the request's creation is fresh (`age ≤ max_age`), the age
+  counted in whole seconds, since `auth_time` is a NumericDate (the
+  request's creation time floored to the second, a fraction of a second
+  in the configured maximum ignored), and the
+  `max_age` sent upstream is the configured value in whole seconds, not
+  a smaller remainder.
+- **Proposed (D41)**: the consent answer's audit tags `cross_origin`
+  (check 1, as logout's) and `access_denied` (a denial, the RFC 6749
+  error the client is sent).
+- **Proposed (D42)**: remembered consent never issues a code from a
+  `GET`. When the page is skipped, `/authorize` answers 200 with a
+  minimal page whose form posts `decision=allow` and the token to the
+  consent route, submitted by its one inline script, allowed by its
+  SHA-256 in `script-src`, under the consent page's headers
+  (`frame-ancestors 'none'`, `X-Frame-Options: DENY`, `no-store`,
+  `Referrer-Policy: same-origin`), with a button for a browser that runs no script. The
+  `POST` runs the consent answer's checks as any other. Invariant 17
+  holds as written.
+- **Proposed (D43)**: D37 at `/authorize`: after checks 5 and 6, the
+  resource and each requested scope must be allowed to the client
+  (`Scopes::satisfies`, as at `/token`), refused with `/token`'s tags,
+  `invalid_target` then `invalid_scope`; with no `scope`, the default's
+  names the client is allowed.
+- **Proposed (D44)**: `GET {issuer}/consent` under a live session whose
+  principal is not the one the pending authorization was started under,
+  or first shown to, answers 400 and discards the pending
+  authorization. With no session it answers 400 and discards nothing.
+- **Proposed (D45)**: no `trybuild`, so the CORS route table has no
+  compile-fail case. It is enforced by construction: `Routes` in
+  `src/token.rs` takes a route only through `cookie_free`, which removes
+  the request's `Cookie` headers before the handler runs, or
+  `reads_cookies`, which removes every `Access-Control-*` header from
+  its answers, and `cors` is private to that module, so the consent
+  handlers cannot call it.
+
+Decided since (the maintainer's answers of 2026-11-01): a redemption
+refused after the take revokes its grant (D48), and a grant stops
+counting at its expiry (D47); a public client's share is charged only
+after a fresh take and steps 3 to 7 (D49), and since the answer to
+Decision 3 its deployment's bucket with it, nothing before; a code
+lives 120 s (D51).
+Open after increment 3: whether the code lifetime needs a setting.
+
 **4. Client registration by CIMD.** Straight after 3, as its own PR so 3
 stays reviewable (D15): the metadata fetch (SSRF bounds, size cap,
 cache), the client's name and logo on the consent page, and the CIMD
@@ -1828,7 +2030,7 @@ reasoning.
 | D3 | Where does the browser leg's state live? | **Decided:** in process, bounded, cookie-bound, like pending logins; codes and grants in the store, under admission caps | ADR-0012 |
 | D4 | Signing algorithm | **Decided:** Ed25519 only, through openidconnect's existing signer | ADR-0014 |
 | D5 | Who rotates keys? | **Decided:** Janiform, lazily at issuance on the ring read from the store, compare-and-set; plus a host call for immediate rotation, seen by every instance's next issuance | ADR-0014 |
-| D6 | Default lifetimes | **Decided:** Access 5 min, code 60 s, refresh 7 d, grant 30 d, rotation 6 h (as Dex's default), publish lead 1 h | Access tokens |
+| D6 | Default lifetimes | **Decided:** Access 5 min, code 120 s (D51; was 60 s), refresh 7 d, grant 30 d, rotation 6 h (as Dex's default), publish lead 1 h | Access tokens |
 | D7 | Resources per token | **Decided:** Exactly one; none or several refused with `invalid_target` | ADR-0013 |
 | D8 | `scope` claim expanded or not | **Decided:** Granted names, unexpanded | ADR-0015 |
 | D9 | Request with no scope | **Decided:** the host's default, a required choice: `DefaultScopes::Some(names)`, or `DefaultScopes::None` for an empty scope; at the token endpoint, the default's names that the client's allowed scopes satisfy (`Scopes::satisfies`) | ADR-0015 |
@@ -1836,7 +2038,7 @@ reasoning.
 | D11 | Refresh rotation and reuse | **Decided:** rotate for every client; strict, no grace window | Request flows |
 | D12 | Revoking an access token | **Decided:** a revocation list of `(iss, jti)`, grant and subject-generation entries, held in memory behind `ArcSwap`, fed by store notice or poll; stale falls back to `exp` or fails closed, by host choice; size bounded by D12a | Request flows |
 | D12a | Bounding the revocation list | **Decided:** entries only for revocations with a live JWT (`live_until` on the grant and subject records, written atomically with issuance); grant and subject entries always written; issuance limited by a token bucket on `/token`, shared by the deployment in the grant store, with a per-client share (D35), `/revoke` of an access token 503 over its share; entries ≤ 3 × JWTs issued in lifetime + 60 s | Request flows |
-| D13 | Remembered consent | **Decided:** in increment 3, for pre-registered clients only; CIMD clients always see the page | Request flows |
+| D13 | Remembered consent | **Decided:** in increment 3, for pre-registered clients only, never for a public client (D50); CIMD clients always see the page | Request flows |
 | D14 | Consent theming | **Decided:** plain default page; optional host `ConsentRenderer`; no template engine for now | Request flows |
 | D15 | Registration order | **Decided:** pre-registered (increment 2), CIMD straight after the authorization code (increment 4), DCR only if a named client needs it; clients as a value until DCR | ADR-0016 |
 | D16 | Loopback redirect ports | **Decided:** any port for a loopback IP literal (RFC 8252 section 7.3); `localhost` exact | ADR-0016 |
@@ -1862,9 +2064,26 @@ reasoning.
 | D32 | `verify_strict` scope | **Decided:** janiform's own tokens in increment 1; upstream stays on openidconnect's plain `verify` until its Core types have a built-in strictness switch (issue upstream) or a custom key type is built | Increments |
 | D33 | Client assertion algorithms | Proposed (increment 2): `EdDSA` (Ed25519) only, with `verify_strict`; registered keys are Ed25519 public keys | Request flows |
 | D34 | Maximum client assertion lifetime | Proposed (increment 2): `exp − now` ≤ 5 minutes, the boundary accepted; not a host setting | Request flows |
-| D35 | Where the `/token` bucket is charged | **Decided** (janiform#43): once per request that authenticates as a client, after the assertion verifies and before `use_assertion`; bounds both issued tokens and `jti` entries (≤ `I × (L + 60 s) + B`). The bucket is in the grant store (`charge_issuance`), one for the deployment; a client's share is one fixed fraction of `B` and `I` for every client; defaults 100 a second, 1,000, a tenth; over it 503 with `Retry-After` | The stores |
+| D35 | Where the `/token` bucket is charged | **Decided** (janiform#43): once per request that authenticates as a client, after the assertion verifies and before `use_assertion`, except a public client's code redemption, charged nothing before `take_code` and to both buckets together after a fresh take and steps 3 to 7 (D49); bounds both issued tokens and `jti` entries (≤ `I × (L + 60 s) + B`). The bucket is in the grant store (`charge_issuance`), one for the deployment; a client's share is one fixed fraction of `B` and `I` for every client; defaults 100 a second, 1,000, a tenth; over it 503 with `Retry-After` | The stores |
 | D36 | Client assertion `typ` | Proposed (increment 2): absent, `JWT` or `client-authentication+jwt`; anything else, `at+jwt` included, refused; `crit` refused | Request flows |
 | D37 | A client's grants, scopes and resources | Proposed (increment 2): allowed only when the host says so (`client_credentials()`, `scopes`, `resources`); a client given none gets `unauthorized_client`, or only empty-scope tokens, or `invalid_target`; each allowed scope must be declared and each resource configured, or `with_authorization_server` fails | ADR-0016 |
+| D38 | Does a `Pending` grant count toward the cap of live grants? | Proposed (increment 3): yes, from the take until it is revoked, or until its code's expiry plus 60 s (D47) | The stores; Increment plan, 3 |
+| D39 | Where `/authorize` sends a browser that must sign in | Proposed (increment 3): straight to the upstream provider's authorization endpoint, through the shared `Oidc`; the `Location` property accepts it as a third kind | Increment plan, 3 |
+| D40 | Freshness boundary and the `max_age` sent | Proposed (increment 3): age equal to `max_age` is fresh, counted in whole seconds; the configured value is sent | Request flows; Increment plan, 3 |
+| D41 | Consent audit tags for check 1 and a denial | Proposed (increment 3): `cross_origin` and `access_denied` | Audit; Increment plan, 3 |
+| D42 | Remembered consent without a code from a `GET` | Proposed (increment 3): `/authorize` answers a self-submitting form that posts the consent answer, its one script allowed by hash, under the consent page's headers; the `POST`'s checks run as usual | Request flows; Increment plan, 3 |
+| D43 | D37 at `/authorize` | Proposed (increment 3): a resource or scope the client is not allowed is refused, after checks 5 and 6, with `/token`'s tags | ADR-0016; Increment plan, 3 |
+| D44 | The consent page under another principal | Proposed (increment 3): 400, and the pending authorization is discarded | Request flows; Increment plan, 3 |
+| D45 | The CORS route table without `trybuild` | Proposed (increment 3): enforced by construction in a route table type with two kinds of route, cookie-free (cookies removed) and cookie-reading (CORS headers removed) | Cross-origin requests; Increment plan, 3 |
+| D46 | The consent pages' `Referrer-Policy` | **Decided:** `same-origin`, whoever renders the page, so a browser's `POST` of the form carries the issuer's `Origin` (under `no-referrer` it sends `Origin: null`, which check 1 refuses) | Request flows |
+| D47 | When a grant stops counting toward the cap | **Decided:** an `Active` grant at its `live_until`, a `Pending` one at its code's expiry plus 60 s, a revoked one at once; the store may forget it then; amends D38 | The stores |
+| D48 | A redemption refused after the take | **Decided:** revokes the `Pending` grant best-effort on every refusal after `take_code` (a check, a rejected audit record, a signing failure) and keeps its answer; D47's expiry is the backstop | Request flows |
+| D49 | A public client's issuance charge | **Decided:** nothing before `take_code`; the deployment's bucket and the client's own share together, as every charge is, only after a fresh take and steps 3 to 7, so junk codes spend no allowance, and limiting their flood falls to the host's rate limit in front of janiform; refused there, 503 with no `Retry-After`, the code spent. Changed from "the deployment's bucket before `take_code`" by the maintainer's answer to Decision 3 (option A, Lacuna 1566628216351887361); D35's one exception | Request flows; The stores |
+| D50 | Remembered consent for a public client | **Decided:** never; a fresh authorization by a public client always shows the page (RFC 8252 section 8.6); refresh tokens unchanged; amends D13 | Request flows |
+| D51 | The authorization code's lifetime | **Decided:** 120 s, so the 60 s instance skew leaves a code at least a minute; amends D6 | Access tokens; Threats considered |
+| D52 | A provider whose `claims_supported` lacks `auth_time` under `max_age` | **Decided:** start, and warn at discovery that compatibility is unconfirmed (the list may not be exhaustive); no list, an `info` line; every sign-in still refuses a missing or stale `auth_time` | Request flows |
+| D53 | A stale authentication at `GET /consent` | **Decided:** audited `Rejected` `auth_stale`, once per pending authorization; a refresh adds no record once one is written, and writes it again after a failed write | Request flows; Audit |
+| D54 | What the per-person code cap counts | **Decided:** a person's live codes per (person, client), not across all clients | The stores |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires

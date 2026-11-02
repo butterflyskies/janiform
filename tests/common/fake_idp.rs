@@ -113,6 +113,14 @@ struct Inner {
     jwks_release: tokio::sync::Notify,
     /// Extra JWKs `/jwks` publishes beside the signing keys.
     extra: Mutex<Vec<Value>>,
+    /// The `auth_time` ID tokens carry, in seconds after the epoch, if any.
+    auth_time: Mutex<Option<i64>>,
+    /// The `sub` ID tokens carry.
+    subject: Mutex<String>,
+    /// The query string of every `/authorize` request, in order.
+    authorize_queries: Mutex<Vec<String>>,
+    /// The discovery document's `claims_supported`, or none.
+    claims_supported: Mutex<Option<Vec<String>>>,
 }
 
 pub struct FakeIdp {
@@ -163,6 +171,10 @@ impl FakeIdp {
             jwks_entered: tokio::sync::Notify::new(),
             jwks_release: tokio::sync::Notify::new(),
             extra: Mutex::new(Vec::new()),
+            auth_time: Mutex::new(None),
+            subject: Mutex::new(SUBJECT.to_string()),
+            authorize_queries: Mutex::new(Vec::new()),
+            claims_supported: Mutex::new(None),
         });
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -182,6 +194,29 @@ impl FakeIdp {
 
     pub fn set_mode(&self, mode: Mode) {
         *self.inner.mode.lock().unwrap() = mode;
+    }
+
+    /// Makes ID tokens carry `auth_time` (seconds after the epoch), or
+    /// none, from now on (OIDC Core 1.0, section 2).
+    pub fn set_auth_time(&self, auth_time: Option<i64>) {
+        *self.inner.auth_time.lock().unwrap() = auth_time;
+    }
+
+    /// Makes the discovery document list `claims` as `claims_supported`,
+    /// or leave it out (at first), from now on.
+    pub fn set_claims_supported(&self, claims: Option<&[&str]>) {
+        *self.inner.claims_supported.lock().unwrap() =
+            claims.map(|c| c.iter().map(|s| s.to_string()).collect());
+    }
+
+    /// Makes ID tokens name `subject` from now on ([`SUBJECT`] at first).
+    pub fn set_subject(&self, subject: &str) {
+        *self.inner.subject.lock().unwrap() = subject.to_string();
+    }
+
+    /// The query string of every `/authorize` request so far, in order.
+    pub fn authorize_queries(&self) -> Vec<String> {
+        self.inner.authorize_queries.lock().unwrap().clone()
     }
 
     /// Rotates the signing key: the next key signs from now on, and `/jwks`
@@ -312,7 +347,12 @@ impl FakeIdp {
             .unwrap();
         let resp = http.get(authorize_url).send().await.unwrap();
         let loc = resp.headers()["location"].to_str().unwrap().to_string();
-        loc.strip_prefix("http://app.test").unwrap().to_string()
+        // The app is `http://app.test` for the login tests, and
+        // `https://app.test` where it is an authorization server too.
+        loc.strip_prefix("http://app.test")
+            .or_else(|| loc.strip_prefix("https://app.test"))
+            .unwrap()
+            .to_string()
     }
 }
 
@@ -324,7 +364,7 @@ impl Drop for FakeIdp {
 
 async fn discovery(State(idp): State<Arc<Inner>>) -> impl IntoResponse {
     let i = &idp.issuer;
-    Json(json!({
+    let mut doc = json!({
         "issuer": i,
         "authorization_endpoint": format!("{i}/authorize"),
         "token_endpoint": format!("{i}/token"),
@@ -333,7 +373,11 @@ async fn discovery(State(idp): State<Arc<Inner>>) -> impl IntoResponse {
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["EdDSA", "HS256"],
         "code_challenge_methods_supported": ["S256"],
-    }))
+    });
+    if let Some(claims) = idp.claims_supported.lock().unwrap().clone() {
+        doc["claims_supported"] = json!(claims);
+    }
+    Json(doc)
 }
 
 async fn jwks(State(idp): State<Arc<Inner>>) -> axum::response::Response {
@@ -366,8 +410,13 @@ struct AuthorizeParams {
 
 async fn authorize(
     State(idp): State<Arc<Inner>>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     Query(p): Query<AuthorizeParams>,
 ) -> impl IntoResponse {
+    idp.authorize_queries
+        .lock()
+        .unwrap()
+        .push(raw.unwrap_or_default());
     let code = format!("fake-code-{}", idp.codes.fetch_add(1, Ordering::SeqCst));
     idp.nonces.lock().unwrap().insert(code.clone(), p.nonce);
     Redirect::to(&format!("{}?code={code}&state={}", p.redirect_uri, p.state))
@@ -405,10 +454,16 @@ async fn token(State(idp): State<Arc<Inner>>, body: String) -> axum::response::R
         vec![Audience::new(audience)],
         now + chrono::Duration::minutes(5),
         now,
-        StandardClaims::new(SubjectIdentifier::new(SUBJECT.into())),
+        StandardClaims::new(SubjectIdentifier::new(idp.subject.lock().unwrap().clone())),
         EmptyAdditionalClaims {},
     )
-    .set_nonce(Some(Nonce::new(nonce)));
+    .set_nonce(Some(Nonce::new(nonce)))
+    .set_auth_time(
+        idp.auth_time
+            .lock()
+            .unwrap()
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0)),
+    );
     if mode == Mode::WrongKeyType {
         return token_response(es256_under_published_kid(&claims));
     }

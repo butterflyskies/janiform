@@ -22,7 +22,13 @@
 //!    none, the declared default's names the client is allowed so (D9);
 //! 5. the audit record is written, then the token is issued and answered.
 //!
-//! None of these routes reads a cookie (design invariant 27). Every answer
+//! The authorization code grant (#25 increment 3) has its own steps after
+//! step 0, listed at [`authorization_code`]: client authentication, the
+//! take, the code's checks, then the write, the grant's activation, and
+//! issuance.
+//!
+//! None of these routes reads a cookie (design invariant 27): the route
+//! table removes the `Cookie` headers before they run (D45). Every answer
 //! of the metadata, key set and token handlers, and of the preflights,
 //! carries `Access-Control-Allow-Origin: *` and no credentials (D20), and
 //! every answer of the token handler, to a `POST`, carries `Cache-Control:
@@ -48,7 +54,7 @@ use axum::extract::rejection::BytesRejection;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, MethodRouter};
 use axum::Router;
 use base64::Engine as _;
 use openidconnect::url::form_urlencoded;
@@ -57,7 +63,9 @@ use serde::Deserialize;
 use crate::audit::{AuditMode, AuditOutcome, AuditPoint, AuditRecord, OnFail};
 use crate::clients::Registered;
 use crate::clock::Clock;
-use crate::grants::{AssertionUse, IssuanceCharge};
+use crate::grants::{
+    AssertionUse, CodeRecord, CodeTake, GrantActivation, GrantId, IssuanceCharge, TokenDigest,
+};
 use crate::issuer::{AuthorizationServer, Holder, TokenRequest};
 use crate::principal::{ClientId, IssuerId, SubjectId};
 
@@ -90,6 +98,16 @@ pub(crate) struct Endpoint {
     /// This instance, to the grant store's issuance limit: made once, when
     /// the endpoint is composed, so every charge it makes names it (D35).
     pub(crate) instance: crate::grants::InstanceId,
+    /// The host's sessions, which `/authorize` and the consent routes read
+    /// (#25 increment 3; never the token routes, invariant 27).
+    pub(crate) sessions: Arc<dyn crate::session::SessionStore>,
+    /// The handle's one OpenID Connect client, which `/authorize` starts
+    /// the upstream login through (D17).
+    pub(crate) oidc: crate::oidc::SharedOidc,
+    /// The pending authorizations of this instance (D3).
+    pub(crate) authorizations: Arc<crate::consent::Authorizations>,
+    /// The host's consent page, if it gave one (D14).
+    pub(crate) renderer: Option<Arc<dyn crate::consent::ConsentRenderer>>,
 }
 
 impl Endpoint {
@@ -115,25 +133,99 @@ impl Endpoint {
     }
 }
 
+/// The route table of janiform's authorization server (D20; design
+/// invariants 27 and 29; D45). Every route is added through one of its two
+/// methods, which says whether the route reads cookies:
+///
+/// - [`Routes::cookie_free`]: the request's `Cookie` headers are removed
+///   before the handler runs, so it cannot read one, and it may answer
+///   CORS, through [`cors`];
+/// - [`Routes::reads_cookies`]: every `Access-Control-*` header is removed
+///   from its answers, whatever its handler wrote.
+///
+/// So a cookie route never answers CORS and a CORS route never reads a
+/// cookie, by construction: `Routes` keeps its router private, and has no
+/// other way in. What the type cannot hold at compile time (no `trybuild`
+/// here, D45) is that no handler of this module is registered elsewhere;
+/// [`cors`] is private to this module, so the consent handlers, in
+/// `consent.rs`, cannot call it.
+struct Routes(Router<Arc<Endpoint>>);
+
+impl Routes {
+    fn new() -> Self {
+        Self(Router::new())
+    }
+
+    /// A route that reads no cookie and may answer CORS.
+    fn cookie_free(self, path: &str, route: MethodRouter<Arc<Endpoint>>) -> Self {
+        Self(
+            self.0
+                .route(path, route.layer(axum::middleware::map_request(no_cookies))),
+        )
+    }
+
+    /// A route that reads the session or pending-authorization cookie,
+    /// and so never answers CORS.
+    fn reads_cookies(self, path: &str, route: MethodRouter<Arc<Endpoint>>) -> Self {
+        Self(
+            self.0
+                .route(path, route.layer(axum::middleware::map_response(no_cors))),
+        )
+    }
+
+    /// The router, answering 404 for every other path under it.
+    fn finish(self, endpoint: Arc<Endpoint>) -> Router {
+        self.0
+            .fallback(|| async { StatusCode::NOT_FOUND })
+            .with_state(endpoint)
+    }
+}
+
+/// A cookie-free route's request, with every `Cookie` header removed.
+async fn no_cookies(mut req: axum::extract::Request) -> axum::extract::Request {
+    req.headers_mut().remove(header::COOKIE);
+    req
+}
+
+/// A cookie route's answer, with every `Access-Control-*` header removed.
+async fn no_cors(mut resp: Response) -> Response {
+    let names: Vec<_> = resp
+        .headers()
+        .keys()
+        .filter(|k| k.as_str().starts_with("access-control-"))
+        .cloned()
+        .collect();
+    for name in names {
+        resp.headers_mut().remove(name);
+    }
+    resp
+}
+
 /// The router `compose` nests at the issuer's path: the token endpoint and
-/// the key set, and a 404 for every other path under it, so the whole
-/// prefix is janiform's (D19a).
+/// the key set, `/authorize` and the consent routes, and a 404 for every
+/// other path under it, so the whole prefix is janiform's (D19a).
 pub(crate) fn issuer_router(endpoint: Arc<Endpoint>) -> Router {
-    Router::new()
-        .route("/token", post(token).options(preflight))
-        .route("/jwks", get(jwks).options(preflight))
-        .fallback(|| async { StatusCode::NOT_FOUND })
-        .with_state(endpoint)
+    Routes::new()
+        .cookie_free("/token", post(token).options(preflight))
+        .cookie_free("/jwks", get(jwks).options(preflight))
+        .reads_cookies("/authorize", get(crate::consent::authorize))
+        .reads_cookies(
+            "/consent",
+            get(crate::consent::consent_page).post(crate::consent::consent_answer),
+        )
+        .finish(endpoint)
 }
 
 /// The metadata route, at `metadata_path`.
 pub(crate) fn metadata_router(endpoint: Arc<Endpoint>, metadata_path: &str) -> Router {
-    Router::new()
-        .route(metadata_path, get(metadata).options(preflight))
+    Routes::new()
+        .cookie_free(metadata_path, get(metadata).options(preflight))
+        .0
         .with_state(endpoint)
 }
 
-/// D20: any origin, never credentials.
+/// D20: any origin, never credentials. Only the handlers of cookie-free
+/// routes, all in this module, call it.
 fn cors(mut resp: Response) -> Response {
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -222,6 +314,10 @@ enum Refused {
     UnauthorizedClient,
     InvalidTarget,
     InvalidScope,
+    /// `invalid_grant`, recorded with this tag: `invalid_grant` itself, or
+    /// one that says more (`code_reused`, `grant_capacity`,
+    /// `grant_revoked`).
+    InvalidGrant(&'static str),
 }
 
 /// An `Authorization` scheme the client used, when it is one of these:
@@ -242,6 +338,16 @@ impl Refused {
             Refused::UnauthorizedClient => "unauthorized_client",
             Refused::InvalidTarget => "invalid_target",
             Refused::InvalidScope => "invalid_scope",
+            Refused::InvalidGrant(_) => "invalid_grant",
+        }
+    }
+
+    /// The audit tag: the error code, or for `invalid_grant` the tag it
+    /// was refused with.
+    fn tag(self) -> &'static str {
+        match self {
+            Refused::InvalidGrant(tag) => tag,
+            other => other.code(),
         }
     }
 
@@ -253,7 +359,8 @@ impl Refused {
             | Refused::UnsupportedGrantType
             | Refused::UnauthorizedClient
             | Refused::InvalidTarget
-            | Refused::InvalidScope => StatusCode::BAD_REQUEST,
+            | Refused::InvalidScope
+            | Refused::InvalidGrant(_) => StatusCode::BAD_REQUEST,
         };
         let mut resp = json(status, &serde_json::json!({ "error": self.code() }));
         let scheme = match self {
@@ -265,7 +372,8 @@ impl Refused {
             | Refused::UnsupportedGrantType
             | Refused::UnauthorizedClient
             | Refused::InvalidTarget
-            | Refused::InvalidScope => None,
+            | Refused::InvalidScope
+            | Refused::InvalidGrant(_) => None,
         };
         if let Some(s) = scheme {
             resp.headers_mut()
@@ -332,12 +440,15 @@ fn params(headers: &HeaderMap, body: &[u8]) -> Result<Params, Refused> {
     Ok(Params { one, resources })
 }
 
-/// What a client credentials request has proved so far, for its audit
-/// record.
+/// What a token request has proved so far, for its audit record.
 #[derive(Default)]
 struct Seen {
     client: Option<String>,
     grant: Option<&'static str>,
+    /// The person a taken code was issued to: her subject and the
+    /// upstream issuer that vouched for it. Set from the take on, so every
+    /// record after it names her (the client is in `client`).
+    person: Option<(SubjectId, IssuerId)>,
     scope: Option<String>,
     audience: Option<String>,
 }
@@ -358,11 +469,11 @@ async fn token(
             Err(Refused::Body(rejection.status()).into())
         }
     };
-    let req = match checked {
+    let Granted { req, grant } = match checked {
         Ok(ok) => ok,
         Err(Failure::Refused(r)) => {
-            tracing::debug!(reason = r.code(), "token request refused");
-            let decision = e.audit(Outcome::Rejected(r.code()), &facts).await;
+            tracing::debug!(reason = r.tag(), "token request refused");
+            let decision = e.audit(Outcome::Rejected(r.tag()), &facts).await;
             return finish(overrule(decision, r.response()));
         }
         Err(Failure::Store) => {
@@ -380,14 +491,56 @@ async fn token(
             let decision = e.audit(Outcome::Rejected("issuance_clock"), &facts).await;
             return finish(overrule(decision, limited(retry_after)));
         }
+        Err(Failure::Spent(tag)) => {
+            let decision = e.audit(Outcome::Rejected(tag), &facts).await;
+            return finish(overrule(
+                decision,
+                StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            ));
+        }
     };
     // Validate, write, then issue and answer ("Audit" on the design page):
-    // on `Reject` nothing is signed.
+    // on `Reject` nothing is signed, and a grant the code reserved is
+    // revoked (D48).
     if let OnFail::Reject(status) = e.write(Outcome::Ok, &facts).await {
         trace(Outcome::Rejected("audit_write"), &facts);
+        if let Some(reserved) = &grant {
+            abandon(&e, reserved).await;
+        }
         return finish(status.into_response());
     }
     trace(Outcome::Ok, &facts);
+    // The authorization code grant: `Pending → Active` before anything is
+    // signed (design page, check 8). A replay that revoked the grant
+    // since the take wins: no token (invariant 11).
+    if let Some(grant) = &grant {
+        let live_until = e.clock.now() + e.server.max_remaining;
+        match e
+            .server
+            .grants
+            .activate_grant(grant, None, live_until)
+            .await
+        {
+            Ok(GrantActivation::Activated) => {}
+            Ok(GrantActivation::Revoked) => {
+                tracing::debug!("the grant was revoked before it activated");
+                let refused = Refused::InvalidGrant("grant_revoked");
+                let decision = e.audit(Outcome::Rejected(refused.tag()), &facts).await;
+                return finish(overrule(decision, refused.response()));
+            }
+            Err(err) => {
+                tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+                // Whether the step happened is unknown: the grant is
+                // revoked either way, so it never issues (D48).
+                abandon(&e, grant).await;
+                let decision = e.audit(Outcome::Error("grant_store"), &facts).await;
+                return finish(overrule(
+                    decision,
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                ));
+            }
+        }
+    }
     match e.server.issue(&req, &e.clock).await {
         Ok(token) => {
             let body = serde_json::json!({
@@ -400,6 +553,10 @@ async fn token(
         }
         Err(err) => {
             tracing::warn!(error = %crate::oidc::error_chain(&err), "access token could not be issued");
+            // The grant activated, and issued nothing: revoked (D48).
+            if let Some(reserved) = &grant {
+                abandon(&e, reserved).await;
+            }
             // A second record, as the callback writes when its save fails
             // (ADR-0006): the first said the request was allowed. Its tag
             // names the failure: `key_store` for the key ring, `clock` for
@@ -423,6 +580,11 @@ enum Failure {
     /// The grant store disputes this instance's clock (D35): 503, retry
     /// after this long.
     ClockDisputed(Duration),
+    /// A public client's charge refused after its code was taken (D49),
+    /// over the limit or disputed, audited with this tag: 503 with no
+    /// `Retry-After`, since the code is spent and the same request would
+    /// be refused as `code_reused`.
+    Spent(&'static str),
 }
 
 /// The answer over the issuance limit (D12a): 503 with `Retry-After` in
@@ -445,20 +607,234 @@ impl From<Refused> for Failure {
     }
 }
 
-/// Steps 0 to 4.
+/// What a request that passed its checks is granted: the token to issue,
+/// and for the authorization code grant the grant the code reserved, to
+/// activate before it is issued.
+struct Granted {
+    req: TokenRequest,
+    grant: Option<GrantId>,
+}
+
+/// Step 0, then the grant's own steps.
 async fn check(
     e: &Endpoint,
     headers: &HeaderMap,
     body: &[u8],
     facts: &mut Seen,
-) -> Result<TokenRequest, Failure> {
+) -> Result<Granted, Failure> {
     let p = params(headers, body)?;
     match p.get("grant_type") {
-        None => return Err(Refused::InvalidRequest.into()),
-        Some("client_credentials") => facts.grant = Some("client_credentials"),
-        Some(_) => return Err(Refused::UnsupportedGrantType.into()),
+        None => Err(Refused::InvalidRequest.into()),
+        Some("client_credentials") => {
+            facts.grant = Some("client_credentials");
+            let req = client_credentials(e, headers, &p, facts).await?;
+            Ok(Granted { req, grant: None })
+        }
+        Some("authorization_code") => {
+            facts.grant = Some("authorization_code");
+            authorization_code(e, headers, &p, facts).await
+        }
+        Some(_) => Err(Refused::UnsupportedGrantType.into()),
     }
-    let (id, client) = authenticate(e, headers, &p).await?;
+}
+
+/// The authorization code grant (#25 increment 3; design page, "`POST
+/// {issuer}/token` with `grant_type=authorization_code`"), checks 1 to 7
+/// in order; check 8, the activation, follows the audit write in
+/// [`token`]:
+///
+/// 1. client authentication: a confidential client by its assertion, as
+///    for client credentials, and charged to the issuance limit there
+///    (D35); a public client by `client_id` alone, with no `Authorization`
+///    header and no secret (`invalid_client`), and charged nothing there
+///    (D49);
+/// 2. `take_code` with a new grant id: `Unknown` is `invalid_grant`; a
+///    code redeemed before has its grant revoked (`code_reused`); one at
+///    the grant cap is spent (`grant_capacity`);
+/// 3. the code's client is this one;
+/// 4. `redirect_uri` is the code's;
+/// 5. the host clock is before the code's expiry;
+/// 6. the verifier is 43 to 128 characters of RFC 7636's alphabet, and
+///    its S256 hash is the code's challenge, compared in constant time
+///    (3 to 6: `invalid_grant`);
+/// 7. `resource`, if given, is the code's alone (`invalid_target`).
+///
+/// A public client is charged, to the deployment's bucket and its own
+/// share together (D49), only once checks 3 to 7 have passed; over the
+/// limit, or with its clock disputed, it answers 503 with no
+/// `Retry-After`, the code spent and its grant revoked, audited
+/// `issuance_limit_code_spent` or `issuance_clock_code_spent`.
+///
+/// The code is taken before checks 3 to 7, so a code presented wrongly is
+/// spent; its grant is revoked, best-effort, and never activated (D48).
+async fn authorization_code(
+    e: &Endpoint,
+    headers: &HeaderMap,
+    p: &Params,
+    facts: &mut Seen,
+) -> Result<Granted, Failure> {
+    // 1.
+    let public = p.get("client_assertion").is_none() && p.get("client_assertion_type").is_none();
+    let id = if public {
+        public_client(e, headers, p)?
+    } else {
+        authenticate(e, headers, p).await?.0
+    };
+    facts.client = Some(id.clone());
+    let Some(code) = p.get("code") else {
+        return Err(Refused::InvalidRequest.into());
+    };
+    // 2. The take: at most one request gets the code.
+    let grant = GrantId::new(crate::oidc::random_token());
+    let now = e.clock.now();
+    let grants = &e.server.grants;
+    let store = |err: crate::GrantStoreError| {
+        tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+        Failure::Store
+    };
+    let rec = match grants.take_code(&TokenDigest::of(code), &grant, now).await {
+        Ok(CodeTake::Fresh(rec)) => rec,
+        Ok(CodeTake::Unknown) => return Err(Refused::InvalidGrant("invalid_grant").into()),
+        Ok(CodeTake::AtCapacity) => return Err(Refused::InvalidGrant("grant_capacity").into()),
+        Ok(CodeTake::Redeemed { grant: first }) => {
+            // RFC 6749, section 4.1.2: a code used twice revokes what the
+            // first use reserved; sticky on a `Pending` grant.
+            grants.revoke_grant(&first).await.map_err(store)?;
+            return Err(Refused::InvalidGrant("code_reused").into());
+        }
+        Err(err) => return Err(store(err)),
+    };
+    facts.person = Some((rec.subject.clone(), rec.issuer.clone()));
+    // 3 to 7. A refusal revokes the grant the take reserved, so it stops
+    // counting toward the cap now rather than at its expiry (D47, D48).
+    if let Err(refused) = after_take(p, &id, &rec, now) {
+        abandon(e, &grant).await;
+        return Err(refused.into());
+    }
+    // A public client's charge, to the deployment's bucket and its share
+    // together, once the request has shown a live code of this client and
+    // passed steps 3 to 7 (D49): a request with no such code spends no
+    // bucket. Refused here, the code is spent and its grant revoked (D48),
+    // so the 503 carries no `Retry-After`: a retry would meet the spent
+    // code.
+    if public {
+        if let Err(failure) = charge(e, &ClientId::new(id.as_str()), now).await {
+            abandon(e, &grant).await;
+            return Err(match failure {
+                Failure::Limited(_) => Failure::Spent("issuance_limit_code_spent"),
+                Failure::ClockDisputed(_) => Failure::Spent("issuance_clock_code_spent"),
+                other => other,
+            });
+        }
+    }
+    facts.scope = Some(rec.scope.join(" "));
+    facts.audience = Some(rec.resource.clone());
+    Ok(Granted {
+        req: TokenRequest {
+            holder: Holder::User {
+                subject: rec.subject.as_str().to_string(),
+                upstream: rec.issuer.as_str().to_string(),
+                grant: grant.as_str().to_string(),
+            },
+            client_id: id,
+            resource: rec.resource,
+            scope: rec.scope,
+            // No subject generation exists before increment 5 (D12).
+            generation: 0,
+        },
+        grant: Some(grant),
+    })
+}
+
+/// Checks 3 to 7 of [`authorization_code`], on the code `rec` the take
+/// returned, for the client `id`.
+fn after_take(p: &Params, id: &str, rec: &CodeRecord, now: SystemTime) -> Result<(), Refused> {
+    let bad = || Refused::InvalidGrant("invalid_grant");
+    // 3.
+    if rec.client_id.as_str() != id {
+        return Err(bad());
+    }
+    // 4.
+    if p.get("redirect_uri") != Some(rec.redirect_uri.as_str()) {
+        return Err(bad());
+    }
+    // 5. Dead at its expiry.
+    if now >= rec.expires_at {
+        return Err(bad());
+    }
+    // 6.
+    let verifier_ok = p.get("code_verifier").is_some_and(|v| {
+        use sha2::Digest as _;
+        (43..=128).contains(&v.len())
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+            && crate::consent::constant_time_eq(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(sha2::Sha256::digest(v.as_bytes()))
+                    .as_bytes(),
+                rec.code_challenge.as_bytes(),
+            )
+    });
+    if !verifier_ok {
+        return Err(bad());
+    }
+    // 7.
+    if !p.resources.is_empty() && p.resources[..] != [rec.resource.clone()] {
+        return Err(Refused::InvalidTarget);
+    }
+    Ok(())
+}
+
+/// Revokes `grant`, which a redemption's take reserved and which will
+/// issue nothing, on a refusal or a failure after the take (D48):
+/// best-effort, since the answer is already decided and stays as it is.
+/// A grant this misses stops counting toward the cap at its code's expiry
+/// plus 60 s, or its `live_until` (D47).
+async fn abandon(e: &Endpoint, grant: &GrantId) {
+    if let Err(err) = e.server.grants.revoke_grant(grant).await {
+        tracing::warn!(
+            error = %crate::oidc::error_chain(&err),
+            "grant store failed revoking a grant that issued nothing; it stops counting at its expiry (D47)"
+        );
+    }
+}
+
+/// Client authentication of a public client (`token_endpoint_auth_method`
+/// `none`): no `Authorization` header and no `client_secret`, and a
+/// `client_id` naming a registered public client; otherwise
+/// `invalid_client`. Nothing is charged here (D49): anyone can name a
+/// public client, so its request is charged, to the deployment's bucket
+/// and its share together, only once its code is taken fresh and checks
+/// 3 to 7 have passed, in [`authorization_code`].
+fn public_client(e: &Endpoint, headers: &HeaderMap, p: &Params) -> Result<String, Failure> {
+    let bad = |why: &'static str| {
+        tracing::debug!(why, "client authentication failed");
+        Failure::Refused(Refused::InvalidClient(None))
+    };
+    if headers.contains_key(header::AUTHORIZATION) {
+        return Err(bad("an Authorization header"));
+    }
+    if p.get("client_secret").is_some() {
+        return Err(bad("a client secret"));
+    }
+    let id = p.get("client_id").ok_or_else(|| bad("no client_id"))?;
+    match e.server.clients.get(id) {
+        Some(client) if client.public => {}
+        // A confidential client uses only its registered method (D21).
+        Some(_) => return Err(bad("a confidential client without its assertion")),
+        None => return Err(bad("an unknown client")),
+    }
+    Ok(id.to_string())
+}
+
+/// The client credentials grant: steps 1 to 4 of the module's list.
+async fn client_credentials(
+    e: &Endpoint,
+    headers: &HeaderMap,
+    p: &Params,
+    facts: &mut Seen,
+) -> Result<TokenRequest, Failure> {
+    let (id, client) = authenticate(e, headers, p).await?;
     facts.client = Some(id.clone());
     if !client.client_credentials {
         return Err(Refused::UnauthorizedClient.into());
@@ -805,7 +1181,12 @@ impl Endpoint {
         rec.reason = reason;
         rec.client_id = facts.client.clone().map(ClientId::new);
         rec.grant_type = facts.grant;
-        if let Some(client) = &facts.client {
+        // The code grant's person once her code is taken (her token's
+        // `sub`); otherwise the client, a client token's `sub` (ADR-0017).
+        if let Some((subject, upstream)) = &facts.person {
+            rec.subject = Some(subject.clone());
+            rec.issuer = Some(upstream.clone());
+        } else if let Some(client) = &facts.client {
             rec.subject = Some(SubjectId::new(client.clone()));
             rec.issuer = Some(IssuerId::new(self.server.config.issuer()));
         }

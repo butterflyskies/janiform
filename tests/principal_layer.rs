@@ -59,6 +59,7 @@ fn record(id: &str, subject: &str, expires_at: SystemTime) -> SessionRecord {
         subject: SubjectId::new(subject),
         issuer: IssuerId::new("https://idp.test"),
         expires_at,
+        auth_time: None,
     }
 }
 

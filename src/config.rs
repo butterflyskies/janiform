@@ -291,6 +291,7 @@ pub struct AuthorizationServerConfig {
     issuance_rate: u32,
     issuance_capacity: u32,
     client_share: (u32, u32),
+    max_auth_age: Option<Duration>,
 }
 
 impl AuthorizationServerConfig {
@@ -313,7 +314,33 @@ impl AuthorizationServerConfig {
             issuance_rate: DEFAULT_ISSUANCE_RATE,
             issuance_capacity: DEFAULT_ISSUANCE_CAPACITY,
             client_share: DEFAULT_CLIENT_SHARE,
+            max_auth_age: None,
         }
+    }
+
+    /// Requires the person's upstream authentication to be at most
+    /// `max_age` old when an authorization request is made (D18a, D18b):
+    /// janiform asks the provider with OIDC `max_age` and verifies the
+    /// signed `auth_time` of the ID token it returns, refusing one that is
+    /// missing or too old. No requirement by default.
+    ///
+    /// The age is measured at the request's creation (D18b): an
+    /// authentication exactly `max_age` old then is fresh (D40). A live
+    /// session too old, or with no `auth_time`, signs in again, with
+    /// `max_age` this setting in whole seconds; the consent page and its
+    /// answer refuse an authentication still too old (`auth_stale`). It is
+    /// checked before a remembered consent can skip the page (D13).
+    ///
+    /// The design names the setting but not its builder; this name is
+    /// provisional.
+    pub fn with_max_auth_age(mut self, max_age: Duration) -> Self {
+        self.max_auth_age = Some(max_age);
+        self
+    }
+
+    /// The freshness requirement of [`Self::with_max_auth_age`], if any.
+    pub fn max_auth_age(&self) -> Option<Duration> {
+        self.max_auth_age
     }
 
     /// Replaces the access token lifetime ([`DEFAULT_ACCESS_TOKEN_TTL`] by

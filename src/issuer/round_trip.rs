@@ -12,8 +12,9 @@
 //! does not, so a token passes there exactly when its scope list holds one
 //! of the first three; otherwise it is answered 403.
 //!
-//! Mutants this test is meant to catch (ADR-0003). NOT YET RECORDED: none
-//! has been applied and seen to fail; to be confirmed by the mutant run:
+//! Mutants (ADR-0003), applied and seen to fail at `68f6198`, in runner
+//! job `20261031T180716Z-taliesin-janiform-57-mutants-authorize-59ab938d`
+//! (`scripts/mutants-authorize.sh`, `rt-*`):
 //! - the principal's issuer taken from `iss` for a user token;
 //! - `jf_idp` copied into the principal instead of the configured value;
 //! - `jf_idp` honoured in external mode (`tests/bearer_upstream_claim.rs`);
@@ -250,6 +251,7 @@ async fn a_user_token_names_the_sessions_principal_and_never_a_clients() {
         subject: crate::principal::SubjectId::new("desktop-mcp"),
         issuer: crate::principal::IssuerId::new(UPSTREAM),
         expires_at: t0() + std::time::Duration::from_secs(3600),
+        auth_time: None,
     }
     .principal();
     let as_user = h
@@ -338,10 +340,12 @@ async fn the_metadata_and_the_key_set_are_the_documented_values() {
         h.server().metadata(),
         json!({
             "issuer": ISSUER,
+            "authorization_endpoint": format!("{ISSUER}/authorize"),
             "token_endpoint": format!("{ISSUER}/token"),
             "jwks_uri": format!("{ISSUER}/jwks"),
-            "grant_types_supported": ["client_credentials"],
-            "token_endpoint_auth_methods_supported": ["private_key_jwt"],
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "client_credentials"],
+            "token_endpoint_auth_methods_supported": ["private_key_jwt", "none"],
             "token_endpoint_auth_signing_alg_values_supported": ["EdDSA"],
             "scopes_supported": ["admin", "calendar:read", "notes:read", "notes:write"],
             "code_challenge_methods_supported": ["S256"],

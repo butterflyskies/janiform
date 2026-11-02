@@ -194,25 +194,23 @@ impl AuthorizationServer {
     /// `issuer` verbatim, `scopes_supported` every declared name,
     /// `code_challenge_methods_supported` `["S256"]` (ADR-0002) and
     /// `authorization_response_iss_parameter_supported` `true` (RFC 9207).
-    /// It lists the endpoints that exist, the token endpoint and the key
-    /// set, with the grant, the client authentication method and its
-    /// algorithms; the authorization endpoint and the others are added by
-    /// the increments that build them.
-    ///
-    /// `response_types_supported` is omitted. Section 2 calls it required,
-    /// but section 3.2 says claims with zero elements MUST be omitted, and
-    /// with no authorization endpoint this server has no response type
-    /// (RFC 7591, section 2.1). Reported erratum 7793 makes it required only
-    /// when a grant uses the authorization endpoint; the increment that
-    /// builds one adds it.
+    /// It lists the endpoints that exist, the authorization endpoint, the
+    /// token endpoint and the key set (#25 increment 3), with
+    /// `response_types_supported` `["code"]`, the two grants, and the
+    /// client authentication methods, `private_key_jwt` and `none` for a
+    /// public client, with the assertion algorithms; the revocation
+    /// endpoint and the others are added by the increments that build
+    /// them.
     pub(crate) fn metadata(&self) -> serde_json::Value {
         let issuer = self.config.issuer();
         serde_json::json!({
             "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
             "token_endpoint": format!("{issuer}/token"),
             "jwks_uri": format!("{issuer}/jwks"),
-            "grant_types_supported": ["client_credentials"],
-            "token_endpoint_auth_methods_supported": ["private_key_jwt"],
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "client_credentials"],
+            "token_endpoint_auth_methods_supported": ["private_key_jwt", "none"],
             "token_endpoint_auth_signing_alg_values_supported": ["EdDSA"],
             "scopes_supported": self.scopes.names().collect::<Vec<_>>(),
             "code_challenge_methods_supported": ["S256"],
@@ -336,14 +334,8 @@ impl AuthorizationServer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Holder {
     /// A person, signed in through the upstream provider: `sub` is the
-    /// upstream subject, and `jf_idp` names the upstream issuer.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "built by the authorization code grant from increment 3; tests build it now (D26)"
-        )
-    )]
+    /// upstream subject, and `jf_idp` names the upstream issuer. Built by
+    /// the authorization code grant (#25 increment 3).
     User {
         subject: String,
         upstream: String,

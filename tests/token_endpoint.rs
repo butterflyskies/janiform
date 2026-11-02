@@ -17,8 +17,10 @@
 //! test targets that are to kill it, and reverts it. Run `sh
 //! scripts/mutants-token.sh` from the repository root (`DRY=1` shows each
 //! edit without running cargo):
-//! - 27, the cookie read (`27-cookie`): in `params` in `src/token.rs`, `if !form {` became `if !form || headers.contains_key(header::COOKIE) {`, so `/token` reads the cookie;
-//! - 27, the token changed by a cookie (`27-cookie-token`): in `check` in `src/token.rs`, `client_id: id,` became `client_id: if headers.contains_key(header::COOKIE) { format!("{id}x") } else { id },` (it survived while the property compared only status and error);
+//! - 27 (`27-cookie`, `27-cookie-token`): retired at this commit as
+//!   equivalent, since D45's route table strips cookies on cookie-free
+//!   routes; invariant 27 is held by `27-token-cookie` in
+//!   `scripts/mutants-authorize.sh` (`tests/token_code.rs`);
 //! - D19a, an issuer path over the app's own (`d19a-shadow`): `if url.origin() == issuer.origin() && reserves(path, url.path())` became `if false && url.origin() == …` in `src/lib.rs`;
 //! - the key set on a failing store (`jwks-failing`): in `jwks` in `src/token.rs`, `cors(StatusCode::INTERNAL_SERVER_ERROR.into_response())` became `cors(json(StatusCode::OK, &serde_json::json!({ "keys": [] })))`;
 //! - `expires_in` from another lifetime (`expires-in`): in `token` in `src/token.rs`, `e.server.config.access_token_ttl().as_secs()` became `MAX_ASSERTION_LIFETIME.as_secs()`;
@@ -575,8 +577,9 @@ fn the_routes_answer_alike_with_and_without_a_session_cookie() {
 
 // ----- Metadata and key set -----
 
-/// The metadata lists the endpoints this increment builds, and no other:
-/// no authorization, registration or revocation endpoint before it exists.
+/// The metadata lists the endpoints that are built, and no other: the
+/// authorization endpoint (increment 3), the token endpoint and the key
+/// set, and no registration or revocation endpoint before it exists.
 #[tokio::test]
 async fn the_metadata_lists_the_token_endpoint_and_the_key_set() {
     let k = known();
@@ -590,10 +593,18 @@ async fn the_metadata_lists_the_token_endpoint_and_the_key_set() {
     assert_eq!(doc["issuer"], json!(ISSUER));
     assert_eq!(doc["token_endpoint"], json!(format!("{ISSUER}/token")));
     assert_eq!(doc["jwks_uri"], json!(format!("{ISSUER}/jwks")));
-    assert_eq!(doc["grant_types_supported"], json!(["client_credentials"]));
+    assert_eq!(
+        doc["authorization_endpoint"],
+        json!(format!("{ISSUER}/authorize"))
+    );
+    assert_eq!(doc["response_types_supported"], json!(["code"]));
+    assert_eq!(
+        doc["grant_types_supported"],
+        json!(["authorization_code", "client_credentials"])
+    );
     assert_eq!(
         doc["token_endpoint_auth_methods_supported"],
-        json!(["private_key_jwt"])
+        json!(["private_key_jwt", "none"])
     );
     assert_eq!(
         doc["token_endpoint_auth_signing_alg_values_supported"],
@@ -604,7 +615,6 @@ async fn the_metadata_lists_the_token_endpoint_and_the_key_set() {
         json!(["admin", "calendar:read", "notes:read", "notes:write"])
     );
     for absent in [
-        "authorization_endpoint",
         "registration_endpoint",
         "revocation_endpoint",
         "introspection_endpoint",

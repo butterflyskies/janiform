@@ -70,6 +70,7 @@ impl Sink {
             AuditPoint::Logout,
             AuditPoint::Check,
             AuditPoint::Token,
+            AuditPoint::Authorize,
         ])
     }
 

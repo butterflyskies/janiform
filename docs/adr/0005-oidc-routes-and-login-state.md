@@ -90,9 +90,20 @@ has to carry. Getting this wrong opens a known set of attacks:
   consent route when the login was started by an authorization (amended
   by #25 increment 3, D17 in [the authorization server
   design](../authorization-server.md): it first read that the browser is
-  always redirected to `/`; until increment 3 is built, it still is). The
-  continuation is an id janiform holds, never a URL from the request, so
-  this is not the `return_to` deferred below.
+  always redirected to `/`). The continuation is an id janiform holds,
+  never a URL from the request, so this is not the `return_to` deferred
+  below. As built: `/authorize` starts the login through the same code
+  path as `/login` (`Oidc::start`), with the pending authorization's id
+  and the consent route in the pending login, and, when the host requires
+  freshness, OIDC `max_age` (D18a). The callback runs the checks above
+  unchanged and creates the session as before, recording the ID token's
+  signed `auth_time`; finding the id, it tells the pending authorization
+  who signed in (bound to that principal, or discarded if it was started
+  under another) and redirects to `{issuer}/consent`. The handle discovers
+  the provider once and shares that one client, and its table of pending
+  logins, between every router `routes()` returns and the authorization
+  server, so the callback finds a login `/authorize` started in the same
+  process (janiform#31 for several).
 
 ## Alternatives considered
 - **Login state in a signed or encrypted cookie.** This would need no server

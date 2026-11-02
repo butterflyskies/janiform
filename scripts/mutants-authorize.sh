@@ -1,0 +1,679 @@
+#!/bin/sh
+# The recorded mutants of the authorization code flow (#25 increment 3,
+# ADR-0003): the invariants in the module doc of tests/authorize_model.rs
+# (11, 12, 13, 14, 15, 16, 17, 18, 19, 27, 29 and 30), with the mutants
+# the module docs of tests/grant_store_codes.rs, tests/code_replay.rs,
+# tests/code_abandon.rs, tests/authorize_location.rs, tests/authorize_cors.rs,
+# tests/authorize_upstream.rs, tests/authorize_trace.rs and tests/discovery_auth_time.rs
+# list; and the mutants of
+# src/issuer/round_trip.rs and tests/bearer_upstream_claim.rs (ADR-0017);
+# and the default admission caps, pinned by src/grants.rs's unit tests.
+# The token endpoint's are in scripts/mutants-token.sh.
+#
+# Run from the repository root, or the root of an extracted tree (no
+# network and no .git needed; the crates must be in cargo's cache):
+#
+#     sh scripts/mutants-authorize.sh
+#
+# `DRY=1` applies and shows each edit, restores the originals and runs no
+# cargo; `DRY=check` runs only `cargo check --tests` on each mutant.
+# `ONLY="name name"` runs the baseline and only the mutants named.
+#
+# Each mutant is one sed program, applied to a copy of the original file
+# and written over the tree's file; the originals are restored before each
+# mutant and on exit, so run it on a clean tree. A mutant is KILLED when a
+# listed target fails (any cargo exit status but 0) without a build
+# failure, SURVIVED when every target passes, NOT APPLIED when the sed
+# program changed nothing (the code moved: update it), and BUILD FAILED
+# when cargo could not compile the mutant (not a kill). A KILLED line
+# names the target and the tests that failed in it.
+#
+# Every test target runs with `--skip dex_`: the tests named `dex_*` need
+# a running Dex (tests/common/dex.rs), which a tree with no network lacks.
+# A mutant only Dex tests would catch is listed at the end, not run.
+#
+# Exit status: 0 when the baseline passes and every mutant is KILLED; 1
+# otherwise; 2 when not run from a janiform tree.
+
+set -u
+
+FILES="consent.rs token.rs grants.rs bearer.rs clients.rs oidc.rs"
+
+for f in Cargo.toml $(for x in $FILES; do echo "src/$x"; done); do
+    if [ ! -f "$f" ]; then
+        echo "run from the root of the janiform tree ($f missing)" >&2
+        exit 2
+    fi
+done
+
+ORIG=$(mktemp -d)
+for f in $FILES; do
+    cp "src/$f" "$ORIG/$f"
+done
+echo "originals and logs: $ORIG"
+
+restore() {
+    for f in $FILES; do
+        cp "$ORIG/$f" "src/$f"
+    done
+}
+trap restore EXIT
+trap 'restore; exit 130' INT TERM
+
+DRY=${DRY:-0}
+ONLY=${ONLY:-}
+killed=0
+survived=0
+other=0
+TSV="$ORIG/summary.tsv"
+printf 'mutant\tverdict\ttarget\tfailed tests\n' > "$TSV"
+
+# cargo_target NAME TARGET: runs one test target, or with `lib:FILTER`
+# the library's unit tests whose names match FILTER; sets rc and log.
+cargo_target() {
+    case $2 in
+        lib:*)
+            log="$ORIG/$1.lib.log"
+            cargo test --offline -j 2 --lib "${2#lib:}" -- --skip dex_ > "$log" 2>&1
+            ;;
+        *)
+            log="$ORIG/$1.$2.log"
+            cargo test --offline -j 2 --test "$2" -- --skip dex_ > "$log" 2>&1
+            ;;
+    esac
+    rc=$?
+}
+
+# The names of the tests a log shows failing, on one line.
+failed_tests() {
+    grep -E '^test .* \.\.\. FAILED$' "$1" | sed 's/^test //; s/ \.\.\. FAILED$//' | tr '\n' ' ' | sed 's/ $//'
+}
+
+# Baseline: the unmutated targets must pass, or no kill below means much.
+baseline=pass
+if [ "$DRY" != 0 ]; then
+    baseline="not run (DRY)"
+else
+    for t in authorize_model code_replay code_abandon grant_store_codes token_code consent authorize_audit \
+        authorize_endpoint authorize_location authorize_cors authorize_upstream token_endpoint \
+        bearer_upstream_claim code_flow_limits authorize_trace discovery_auth_time lib:consent::tests \
+        lib:issuer::round_trip lib:grants::tests; do
+        cargo_target baseline "$t"
+        if [ "$rc" -ne 0 ]; then
+            baseline="FAIL ($t, exit $rc, $log)"
+            break
+        fi
+    done
+fi
+echo "BASELINE: $baseline"
+
+# mutant NAME FILE SED-PROGRAM TARGET...
+mutant() {
+    name=$1
+    file=$2
+    expr=$3
+    shift 3
+    if [ -n "$ONLY" ]; then
+        case " $ONLY " in
+            *" $name "*) ;;
+            *) return ;;
+        esac
+    fi
+    restore
+    sed "$expr" "$ORIG/$file" > "src/$file"
+    if cmp -s "$ORIG/$file" "src/$file"; then
+        echo "$name: NOT APPLIED (src/$file unchanged)"
+        printf '%s\tNOT APPLIED\t\t\n' "$name" >> "$TSV"
+        other=$((other + 1))
+        return
+    fi
+    if [ "$DRY" = 1 ]; then
+        echo "$name: APPLIED (src/$file)"
+        diff "$ORIG/$file" "src/$file"
+        return
+    fi
+    if [ "$DRY" = check ]; then
+        log="$ORIG/$name.check.log"
+        cargo check --offline --tests > "$log" 2>&1
+        rc=$?
+        echo "$name: APPLIED, cargo check exit $rc"
+        if [ "$rc" -ne 0 ]; then
+            other=$((other + 1))
+        fi
+        return
+    fi
+    verdict=SURVIVED
+    target=""
+    tests=""
+    for t in "$@"; do
+        cargo_target "$name" "$t"
+        if [ "$rc" -ne 0 ]; then
+            target=$t
+            if grep -q "could not compile" "$log"; then
+                verdict="BUILD FAILED"
+            else
+                verdict=KILLED
+                tests=$(failed_tests "$log")
+            fi
+            break
+        fi
+    done
+    case $verdict in
+        KILLED)
+            echo "$name: KILLED ($target, exit $rc: $tests)"
+            killed=$((killed + 1))
+            ;;
+        SURVIVED)
+            echo "$name: SURVIVED ($*)"
+            target="$*"
+            survived=$((survived + 1))
+            ;;
+        *)
+            echo "$name: $verdict ($target, exit $rc, $log)"
+            other=$((other + 1))
+            ;;
+    esac
+    printf '%s\t%s\t%s\t%s\n' "$name" "$verdict" "$target" "$tests" >> "$TSV"
+}
+
+# ----- 11 (tier 1, replay): tests/code_replay.rs, tests/grant_store_codes.rs -----
+
+# 11, a replayed code answered invalid_grant without revoking the grant
+# the first redemption reserved.
+mutant 11-no-revoke token.rs \
+    's#grants\.revoke_grant(&first)\.await\.map_err(store)?;#let _ = \&first;#' \
+    code_replay authorize_model
+
+# 11, activate_grant's Revoked ignored: the token is issued anyway.
+mutant 11-revoked-ignored token.rs \
+    's#Ok(GrantActivation::Activated) => {}#Ok(GrantActivation::Activated | GrantActivation::Revoked) => {}#' \
+    code_replay
+
+# 11, the grant activated at the take, before the checks that follow it
+# (one step instead of reserve, then activate).
+mutant 11-activate-early token.rs \
+    's#Ok(CodeTake::Fresh(rec)) => rec,#Ok(CodeTake::Fresh(rec)) => { let _ = grants.activate_grant(\&grant, None, now).await; rec }#; s#if let Some(grant) = &grant {#if let Some(grant) = \&None::<GrantId> {#' \
+    code_replay token_code authorize_audit
+
+# 11, store half: activate_grant answers Activated for a revoked grant.
+mutant 11-store-activate grants.rs \
+    's#Some(g) if g\.state == GrantState::Pending => {#Some(g) if g.state != GrantState::Active => {#' \
+    grant_store_codes code_replay
+
+# D48, a check after the take that refuses leaves the grant Pending.
+mutant d48-check token.rs \
+    '/if let Err(refused) = after_take(p, &id, &rec, now) {/{n;s#abandon(e, &grant)\.await;#let _ = \&grant;#;}' \
+    code_abandon
+
+# D48, a rejected Token write leaves the grant Pending.
+mutant d48-reject token.rs \
+    '/trace(Outcome::Rejected("audit_write"), &facts);/,/return finish/s#abandon(&e, reserved)\.await;#let _ = reserved;#' \
+    code_abandon
+
+# D48, an issuance that fails after activation leaves the grant Active.
+mutant d48-issue token.rs \
+    '/"access token could not be issued"/,/let decision/s#abandon(&e, reserved)\.await;#let _ = reserved;#' \
+    code_abandon
+
+# ----- 12 (tier 1, expiry and validation) -----
+
+# 12, a code live at its expiry (`now < expires_at` written `<=`).
+mutant 12-expiry token.rs \
+    's#if now >= rec\.expires_at {#if now > rec.expires_at {#' \
+    authorize_model token_code
+
+# 12, the redirect URI check skipped.
+mutant 12-redirect token.rs \
+    's#if p\.get("redirect_uri") != Some(rec\.redirect_uri\.as_str()) {#if false {#' \
+    authorize_model token_code
+
+# 12, the verifier compared with the challenge unhashed (plain).
+mutant 12-plain token.rs \
+    '/^                base64::engine::general_purpose::URL_SAFE_NO_PAD$/{N;N;s#.*#                v.as_bytes(),#;}' \
+    authorize_model token_code
+
+# ----- 13 (tier 1, token handling) -----
+
+# 13, put_code given the code's bytes as its digest.
+mutant 13-code-bytes consent.rs \
+    's#digest: TokenDigest::of(&code),#digest: TokenDigest::from_bytes(code.as_bytes()[..32].try_into().expect("a code is 43 bytes")),#' \
+    consent authorize_audit
+
+# ----- 14 (tier 1, redirect URIs): tests/authorize_location.rs -----
+
+# 14, the redirect URI compared by prefix.
+mutant 14-prefix consent.rs \
+    's#if registered == given {#if given.starts_with(registered) {#' \
+    authorize_location authorize_endpoint authorize_model
+
+# 14, the loopback rule (any port) applied to localhost.
+mutant 14-localhost consent.rs \
+    's#for host in \["http://127\.0\.0\.1", "http://\[::1\]"\] {#for host in ["http://127.0.0.1", "http://[::1]", "http://localhost"] {#' \
+    authorize_location authorize_endpoint
+
+# 14, the loopback rule applied to any host: the registered URI's own
+# scheme and host, on any port.
+mutant 14-any-host consent.rs \
+    's#for host in \["http://127\.0\.0\.1", "http://\[::1\]"\] {#for host in [Url::parse(registered).map(|u| format!("{}://{}", u.scheme(), u.host_str().unwrap_or(""))).unwrap_or_default()] {#; s#(registered\.strip_prefix(host), given\.strip_prefix(host))#(registered.strip_prefix(host.as_str()), given.strip_prefix(host.as_str()))#' \
+    authorize_location authorize_endpoint
+
+# 14, an error redirect sent before the client is known: an unknown
+# client is redirected to the redirect_uri it gave.
+mutant 14-early-redirect consent.rs \
+    '/"authorize: unknown client"/{n;s#return error_page(StatusCode::BAD_REQUEST);#return q.get("redirect_uri").map_or_else(|| error_page(StatusCode::BAD_REQUEST), |r| error_redirect(\&e, r, q.get("state"), "invalid_request"));#;}' \
+    authorize_location authorize_endpoint
+
+# ----- 15, 16 -----
+
+# 15, iss left off error redirects.
+mutant 15-no-iss-on-errors consent.rs \
+    's#^    q\.append_pair("iss", e\.server\.config\.issuer());$#    if !params.iter().any(|(k, _)| *k == "error") { q.append_pair("iss", e.server.config.issuer()); }#' \
+    consent authorize_endpoint authorize_model
+
+# 16 (tier 1, PKCE), a missing method read as S256.
+mutant 16-missing-method consent.rs \
+    's#q\.get("code_challenge_method") != Some("S256")#q.get("code_challenge_method").unwrap_or("S256") != "S256"#' \
+    authorize_model authorize_endpoint
+
+# ----- 17 (tier 1, the consent answer) -----
+
+# 17, the Origin check skipped.
+mutant 17-origin consent.rs \
+    's#\.any(|o| o\.as_bytes() != origin\.as_bytes())#.any(|o| o.as_bytes() != o.as_bytes())#' \
+    authorize_model consent authorize_cors
+
+# 17, the pending entry not removed on use.
+mutant 17-pending-kept consent.rs \
+    '/fn take(&self, id: &str) -> Option<Pending> {/{n;s#self\.lock()\.remove(id)#self.lock().get(id).cloned()#;}' \
+    authorize_model consent
+
+# 17, LOGIN_TTL compared with <=: a pending authorization live at
+# created + LOGIN_TTL.
+mutant 17-ttl consent.rs \
+    's#now >= created + LOGIN_TTL#now > created + LOGIN_TTL#' \
+    authorize_model consent
+
+# 17, the session principal not compared.
+mutant 17-principal consent.rs \
+    's#if p\.principal\.as_ref() != Some(&who) {#if false {#' \
+    authorize_model consent
+
+# ----- 18, 19 -----
+
+# 18, X-Frame-Options dropped.
+mutant 18-frame consent.rs \
+    '/h\.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));/d' \
+    consent
+
+# 19 (tier 1, identity), the code's principal from the session at the
+# page: the page binds the pending authorization to whoever views it,
+# instead of keeping the principal it was started under or shown to.
+mutant 19-page-session consent.rs \
+    's#^        match &p\.principal {$#        match \&None::<Who> {#' \
+    authorize_model consent
+
+# ----- 27, 29: tests/token_code.rs, tests/authorize_cors.rs -----
+
+# 27, /token reads the session cookie: no_cookies returns the request
+# unchanged, and a request with a cookie is refused.
+mutant 27-token-cookie token.rs \
+    's#req\.headers_mut()\.remove(header::COOKIE);#let _ = req.headers_mut();#; s#^    if !form {$#    if !form || headers.contains_key(header::COOKIE) {#' \
+    token_code authorize_cors token_endpoint
+
+# 29, CORS on the consent routes: no_cors adds CORS instead of removing it.
+mutant 29-cors-consent token.rs \
+    's#^async fn no_cors(mut resp: Response) -> Response {$#async fn no_cors(resp: Response) -> Response {\n    cors(resp)\n}\n\nasync fn no_cors_unused(mut resp: Response) -> Response {#' \
+    authorize_cors
+
+# 29, allow-credentials on: cors adds Access-Control-Allow-Credentials.
+mutant 29-allow-credentials token.rs \
+    '/^fn cors(mut resp: Response) -> Response {$/,/^}$/s#^    resp$#    resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));\n    resp#' \
+    authorize_cors token_code
+
+# ----- 30 (tier 1, atomicity): tests/grant_store_codes.rs -----
+
+# 30, codes: the live-code counts compared with > instead of >=.
+mutant 30-codes-gt grants.rs \
+    's#if by_principal >= principal_cap$#if by_principal > principal_cap#; s#^\( *\)|| by_client >= cap$#\1|| by_client > cap#' \
+    grant_store_codes authorize_model
+
+# 30, codes per client: only the principal's count checked.
+mutant 30-codes-client grants.rs \
+    's#^\( *\)|| by_client >= cap$#\1|| false#' \
+    grant_store_codes
+
+# 30, codes per principal: the principal's count held to the client's cap,
+# so one person can fill a client's codes (review 2812, P2-D).
+mutant 30-codes-principal-cap grants.rs \
+    's#if by_principal >= principal_cap$#if by_principal >= cap#' \
+    grant_store_codes code_flow_limits
+
+# D47, a grant counted as live until it is revoked, whatever its until:
+# the grant cap a lifetime quota again.
+mutant d47-forever grants.rs \
+    's#self\.state != GrantState::Revoked && self\.until\.is_none_or(|until| now < until)#self.state != GrantState::Revoked#' \
+    grant_store_codes
+
+# D47, a grant live at its until, dead only after it.
+mutant d47-boundary grants.rs \
+    's#self\.until\.is_none_or(|until| now < until)#self.until.is_none_or(|until| now <= until)#' \
+    grant_store_codes
+
+# D54, a person's live codes counted across every client, not at the
+# code's client alone.
+mutant d54-across-clients grants.rs \
+    's#for rec in live\.filter(|rec| rec\.client_id\.as_str() == client) {#for rec in live.filter(|rec| rec.client_id.as_str() == client || rec.subject.as_str() == principal.1) {#' \
+    grant_store_codes
+
+# 30, expiry: a code counted as live at and after its expires_at.
+mutant 30-codes-expiry grants.rs \
+    's#CodeSlot::Live(rec) if now < rec\.expires_at => Some(rec),#CodeSlot::Live(rec) => Some(rec),#' \
+    grant_store_codes
+
+# 30, grants: take_code reserves a grant without counting the
+# principal's live grants.
+mutant 30-grants-principal grants.rs \
+    's#if by_principal >= cap || by_client >= cap || held\.grants#if by_client >= cap || held.grants#' \
+    grant_store_codes
+
+# ----- D18a, D18b: tests/authorize_upstream.rs -----
+
+# D18a, an authentication without auth_time passed as fresh.
+mutant d18a-no-auth-time consent.rs \
+    's#^        None => false,$#        None => true,#' \
+    authorize_upstream lib:consent::tests
+
+# D18a, `age > max_age` written `age >= max_age`: exactly max_age is stale.
+mutant d18a-boundary consent.rs \
+    's#whole_secs(at) - whole_secs(t) <= i128#whole_secs(at) - whole_secs(t) < i128#' \
+    authorize_upstream lib:consent::tests
+
+# D18b, freshness measured at the page and the answer, not at the
+# request's creation.
+mutant d18b-at-answer consent.rs \
+    's#session\.auth_time, p\.created)#session.auth_time, now)#' \
+    authorize_upstream
+
+# D18a/D13, the remembered-consent shortcut taken before the freshness
+# check.
+mutant d18-remembered-first consent.rs \
+    's#^    match session {$#    let remembered_first = match \&session { Some(s) => remembered(\&e, \&s.principal(), client_id, client, resource, \&scope).await, None => false };\n    match session {#; s#Some(s) if fresh_enough(max_age, s\.auth_time, now) => {#Some(s) if remembered_first || fresh_enough(max_age, s.auth_time, now) => {#' \
+    authorize_upstream consent
+
+# D50, a public client's remembered consent honoured.
+mutant d50-public-remembered consent.rs \
+    '/^async fn remembered(/,/^}$/s#^    if client\.public {$#    if false {#' \
+    consent
+
+# D50, a public client's consent written, though never honoured.
+mutant d50-public-written consent.rs \
+    's#if e\.server\.clients\.get(&p\.client_id)\.is_none_or(|c| c\.public) {#if false {#' \
+    consent
+
+# D53, the stale consent page recorded on every refresh.
+mutant d53-every-refresh consent.rs \
+    's#if !e\.authorizations\.first_stale(id) {#if { let _ = e.authorizations.first_stale(id); false } {#' \
+    authorize_upstream
+
+# D53, the stale consent page not recorded.
+mutant d53-unrecorded consent.rs \
+    's#if !e\.authorizations\.first_stale(id) {#if true {#' \
+    authorize_upstream
+
+# D52, the warning on a claims_supported without auth_time logged at info.
+mutant d52-warn-level oidc.rs \
+    's#^        AuthTimeClaim::Unlisted => tracing::warn!($#        AuthTimeClaim::Unlisted => tracing::info!(#' \
+    discovery_auth_time
+
+# D52, no warning on a claims_supported without auth_time.
+mutant d52-no-warning oidc.rs \
+    's#^        AuthTimeClaim::Listed => {}$#        AuthTimeClaim::Listed | AuthTimeClaim::Unlisted => {}#; s#^        AuthTimeClaim::Unlisted => tracing::warn!($#        _ if false => tracing::warn!(#' \
+    discovery_auth_time
+
+# ----- Review 2812's gaps: behaviours no test failed on -----
+
+# 11, revoke_grant ends only a Pending grant: an Active one stays live.
+mutant 11-revoke-active grants.rs \
+    's#if let Some(g) = held\.grants\.get_mut(grant) {#if let Some(g) = held.grants.get_mut(grant).filter(|g| g.state == GrantState::Pending) {#' \
+    grant_store_codes
+
+# A tombstone forgotten at its code's expiry, with no skew allowance.
+mutant tomb-no-allowance grants.rs \
+    '/fn forget_dead/,/^    }$/s#\.checked_add(ASSERTION_KEPT_AFTER_EXP)#.checked_add(Duration::ZERO)#' \
+    grant_store_codes
+
+# A tombstone kept at its code's expiry plus 60 s, not forgotten there.
+mutant tomb-boundary grants.rs \
+    '/fn forget_dead/,/^    }$/s#\.is_none_or(|end| end > now)#.is_none_or(|end| end >= now)#' \
+    grant_store_codes
+
+# 30, the code cap's AtCapacity treated as Stored at the consent answer.
+mutant 30-code-cap-ignored consent.rs \
+    's#Ok(CodePut::Stored) => {}#Ok(CodePut::Stored | CodePut::AtCapacity) => {}#' \
+    code_flow_limits
+
+# 30, the take's AtCapacity answered as a store error (500).
+mutant 30-grant-cap-500 token.rs \
+    's#Ok(CodeTake::AtCapacity) => return Err(Refused::InvalidGrant("grant_capacity")\.into()),#Ok(CodeTake::AtCapacity) => return Err(Failure::Store),#' \
+    code_flow_limits
+
+# A store error storing a code treated as stored: a code no store holds.
+mutant store-error-put-ignored consent.rs \
+    's#Ok(CodePut::Stored) => {}#Ok(CodePut::Stored) | Err(_) => {}#' \
+    code_flow_limits
+
+# A store error at the take answered invalid_grant (ADR-0012: errors are
+# not answers).
+mutant store-error-take-refused token.rs \
+    's#Err(err) => return Err(store(err)),#Err(_) => return Err(Refused::InvalidGrant("invalid_grant").into()),#' \
+    code_flow_limits
+
+# A parameter given twice at /authorize let through.
+mutant dup-param consent.rs \
+    's#if !q\.twice\.is_empty() {#if false {#' \
+    authorize_endpoint
+
+# A public client's client_secret let through.
+mutant pub-secret token.rs \
+    '/^fn public_client/,/^}$/s#if p\.get("client_secret")\.is_some() {#if false {#' \
+    token_code
+
+# A public client's Authorization header let through.
+mutant pub-auth-header token.rs \
+    's#if headers\.contains_key(header::AUTHORIZATION) {#if false {#' \
+    token_code
+
+# A public client's redemption not charged to the issuance limit (D35).
+mutant pub-charge token.rs \
+    's#if let Err(failure) = charge(e, &ClientId::new(id\.as_str()), now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#' \
+    code_flow_limits
+
+# D49, a public client's charge made before the take, as janiform charged
+# its deployment's bucket before the maintainer's answer to Decision 3,
+# and none after. A stranger's junk codes then spend the buckets.
+mutant d49-charge-early token.rs \
+    '/^async fn authorization_code/,/^}$/s#^    facts\.client = Some(id\.clone());$#&\n    if public {\n        charge(e, \&ClientId::new(id.as_str()), e.clock.now()).await?;\n    }#; s#if let Err(failure) = charge(e, &ClientId::new(id\.as_str()), now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#' \
+    code_flow_limits
+
+# D49, a public client's charge made once check 3 has passed, before
+# checks 4 to 7: a code of this client sent with the wrong redirect URI or
+# without its verifier spends the buckets. The charge after after_take is
+# dropped and the same charge put before after_take, behind check 3's test.
+mutant d49-share-after-check-3 token.rs \
+    's#if let Err(failure) = charge(e, &ClientId::new(id\.as_str()), now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#; s#^    if let Err(refused) = after_take(p, &id, &rec, now) {$#    if public \&\& rec.client_id.as_str() == id {\n        if let Err(over) = charge(e, \&ClientId::new(id.as_str()), now).await {\n            abandon(e, \&grant).await;\n            return Err(over);\n        }\n    }\n&#' \
+    code_flow_limits
+
+# D49, a public client over the limit after the take told to retry,
+# though its code is spent.
+mutant d49-spent-retry-after token.rs \
+    's#Failure::Limited(_) => Failure::Spent("issuance_limit_code_spent"),#Failure::Limited(r) => Failure::Limited(r),#' \
+    code_flow_limits
+
+# D49, a public client disputed after the take told to retry.
+mutant d49-spent-clock-retry-after token.rs \
+    's#Failure::ClockDisputed(_) => Failure::Spent("issuance_clock_code_spent"),#Failure::ClockDisputed(r) => Failure::ClockDisputed(r),#' \
+    code_flow_limits
+
+# D49, a refusal over the limit after the take recorded under the tag of
+# one before it, which leaves the code redeemable.
+mutant d49-spent-tag token.rs \
+    's#Failure::Spent("issuance_limit_code_spent")#Failure::Spent("issuance_limit")#' \
+    code_flow_limits
+
+# 12, the verifier's length clause dropped (RFC 7636, section 4.1).
+mutant pkce-length token.rs \
+    's#(43\.\.=128)\.contains(&v\.len())#true#' \
+    token_code
+
+# 12, the verifier's alphabet clause dropped.
+mutant pkce-alphabet token.rs \
+    's#b\.is_ascii_alphanumeric() || matches!#true || matches!#' \
+    token_code
+
+# 26, a registered redirect URI's fragment let through (RFC 6749,
+# section 3.1.2).
+mutant redirect-fragment clients.rs \
+    's#is_ok_and(|u| u\.fragment()\.is_none() && #is_ok_and(|u| #' \
+    authorize_endpoint
+
+# ----- Review round 2: reviews 2812 and 2813 -----
+
+# 18, the consent pages served no-referrer again: a browser posts the
+# form with Origin: null, which check 1 refuses (review 2813, P1).
+mutant 18-no-referrer consent.rs \
+    's#HeaderValue::from_static("same-origin"),#HeaderValue::from_static("no-referrer"),#' \
+    lib:consent::tests consent
+
+# An over-long state let through, stored and echoed.
+mutant state-unbounded consent.rs \
+    's#if state\.is_some_and(|s| s\.len() > MAX_STATE_BYTES) {#if false {#' \
+    authorize_endpoint
+
+# The state bound off by one: exactly MAX_STATE_BYTES refused.
+mutant state-boundary consent.rs \
+    's#s\.len() > MAX_STATE_BYTES#s.len() >= MAX_STATE_BYTES#' \
+    authorize_endpoint
+
+# A code grant's token record names the client, not the code's person
+# (review 2813, P2.2).
+mutant audit-person-dropped token.rs \
+    's#if let Some((subject, upstream)) = &facts\.person {#if let Some((subject, upstream)) = \&None::<(SubjectId, IssuerId)> {#' \
+    authorize_audit
+
+# ----- Review round 3 -----
+
+# 30, the default cap of live codes per client changed: a host that sets
+# no caps gets a cap other than the documented one.
+mutant 30-default-code-cap grants.rs \
+    's#^pub const DEFAULT_CODE_CAP: usize = 1_000;$#pub const DEFAULT_CODE_CAP: usize = 10_000;#' \
+    lib:grants::tests
+
+# 30, the default cap of live codes per principal changed.
+mutant 30-default-principal-code-cap grants.rs \
+    's#^pub const DEFAULT_PRINCIPAL_CODE_CAP: usize = 20;$#pub const DEFAULT_PRINCIPAL_CODE_CAP: usize = 1_000;#' \
+    lib:grants::tests
+
+# 30, the default cap of live grants changed.
+mutant 30-default-grant-cap grants.rs \
+    's#^pub const DEFAULT_GRANT_CAP: usize = 100_000;$#pub const DEFAULT_GRANT_CAP: usize = 1_000_000;#' \
+    lib:grants::tests
+
+# D18a, max_age sent upstream only when a stale session exists: a browser
+# with no session signs in with no max_age asked.
+mutant d18a-no-max-age-signed-out consent.rs \
+    's#let mut resp = oidc\.start(max_age, Some(continuation))\.await;#let mut resp = oidc.start(max_age.filter(|_| session.is_some()), Some(continuation)).await;#' \
+    authorize_upstream
+
+# A repeated resource refused as a parameter given twice (RFC 8707 lets
+# it repeat): several resources answer invalid_request, not invalid_target.
+mutant dup-resource consent.rs \
+    's#if name != "resource" && !seen\.insert(name\.to_string()) {#if !seen.insert(name.to_string()) {#' \
+    authorize_endpoint
+
+# ----- ADR-0017: src/issuer/round_trip.rs, tests/bearer_upstream_claim.rs -----
+
+# The principal's issuer taken from iss (janiform's) for a user token.
+mutant rt-iss-for-user bearer.rs \
+    's#(Mode::Own { \.\. }, Upstream::Absent) => self\.issuer\.clone(),#(Mode::Own { .. }, Upstream::Absent | Upstream::Named(_)) => self.issuer.clone(),#' \
+    lib:issuer::round_trip
+
+# jf_idp copied into the principal when it names no configured upstream.
+mutant rt-jf-idp-copied bearer.rs \
+    's#\.ok_or(Refusal::Upstream)?,#.unwrap_or(named),#' \
+    lib:issuer::round_trip
+
+# jf_idp honoured in external mode.
+mutant rt-jf-idp-external bearer.rs \
+    's#(Mode::External, _) => Upstream::Absent,#(Mode::External, Some(serde_json::Value::String(s))) => Upstream::Named(s),\n                (Mode::External, _) => Upstream::Absent,#; s#(Mode::External, _) => self\.issuer\.clone(),#(Mode::External, Upstream::Named(n)) => n,\n            (Mode::External, _) => self.issuer.clone(),#' \
+    bearer_upstream_claim
+
+# The scope check reverted to an exact match (fails on admin).
+mutant rt-scope-exact bearer.rs \
+    's#scopes\.satisfies(&names, &\[required\.as_str()\])#names.contains(\&required.as_str())#' \
+    lib:issuer::round_trip
+
+# Any non-empty scope taken as satisfying (fails on calendar:read).
+mutant rt-scope-any bearer.rs \
+    's#scopes\.satisfies(&names, &\[required\.as_str()\])#!names.is_empty()#' \
+    lib:issuer::round_trip
+
+# ----- Review 2815 -----
+
+# A code grant's person named only once check 3 has passed: a code
+# presented by another client is recorded naming that client, not the
+# person whose code it was.
+mutant audit-person-after-check-3 token.rs \
+    's#^    facts\.person = Some((#    facts.person = (rec.client_id.as_str() == id).then(|| (#' \
+    authorize_audit
+
+# 30, the code cap's refusal recorded with another tag: the answer is
+# unchanged, the tag a host alerts on is not code_capacity.
+mutant code-capacity-tag consent.rs \
+    's#Outcome::Rejected("code_capacity")#Outcome::Rejected("code_reused")#' \
+    code_flow_limits
+
+# 30, the take at the grant cap recorded as a plain invalid_grant.
+mutant grant-capacity-tag token.rs \
+    's#Refused::InvalidGrant("grant_capacity")#Refused::InvalidGrant("invalid_grant")#' \
+    code_flow_limits
+
+# An over-long state logged at debug only, invisible to an operator.
+mutant state-log-debug consent.rs \
+    '/if state\.is_some_and(|s| s\.len() > MAX_STATE_BYTES) {/,/return error_page/s#tracing::warn!(#tracing::debug!(#' \
+    authorize_trace
+
+# An over-long state logged with the state itself.
+mutant state-logged consent.rs \
+    's#state_len = state\.map_or(0, str::len),#state_len = state.map_or(0, str::len), state,#' \
+    authorize_trace
+
+# 14, a registered redirect URI taken as the parser reads it: one with
+# trailing whitespace, or `https:host/cb`, registers.
+mutant redirect-round-trip clients.rs \
+    's# && u\.as_str() == uri)#)#' \
+    authorize_endpoint
+
+# 14, only the first of a client's redirect URIs checked at registration.
+mutant redirect-first-only clients.rs \
+    's#client\.redirect_uris\.iter()\.find(#client.redirect_uris.iter().take(1).find(#' \
+    authorize_endpoint
+
+restore
+echo "NOT RUN (needs Dex): D17, the callback's continuation read from a request parameter (tests/authorize_upstream.rs, the dex_ tests)"
+if [ "$DRY" != 0 ]; then
+    if [ "$other" -ne 0 ]; then
+        echo "NOT APPLIED OR NOT CHECKED: $other"
+        exit 1
+    fi
+    exit 0
+fi
+echo "SUMMARY (TSV):"
+cat "$TSV"
+if [ "$other" -ne 0 ]; then
+    echo "NOT COUNTED: $other (not applied or did not build)"
+fi
+echo "MUTANTS: $killed killed, $survived survived"
+if [ "$baseline" = pass ] && [ "$survived" -eq 0 ] && [ "$other" -eq 0 ]; then
+    exit 0
+fi
+exit 1

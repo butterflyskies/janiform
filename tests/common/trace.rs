@@ -40,7 +40,8 @@ impl<S: tracing::Subscriber> Layer<S> for Collect {
 }
 
 /// A subscriber that keeps every event of every target: its fields, its
-/// message under `message` and its target under `target`.
+/// message under `message`, its target under `target` and its level
+/// under `level` (`WARN`, `DEBUG`, ...).
 #[derive(Clone, Default)]
 pub struct CollectAll(pub Arc<Mutex<Vec<Event>>>);
 
@@ -49,6 +50,7 @@ impl<S: tracing::Subscriber> Layer<S> for CollectAll {
         let mut fields = Event::new();
         event.record(&mut Fields(&mut fields));
         fields.insert("target".to_string(), event.metadata().target().to_string());
+        fields.insert("level".to_string(), event.metadata().level().to_string());
         self.0.lock().unwrap().push(fields);
     }
 }

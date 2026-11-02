@@ -47,6 +47,8 @@ pub struct Dex {
     config: PathBuf,
     pub issuer: String,
     http: reqwest::Client,
+    /// The origin of the redirect URL Dex was started with.
+    redirect_origin: String,
 }
 
 fn free_port() -> u16 {
@@ -58,6 +60,14 @@ fn free_port() -> u16 {
 
 impl Dex {
     pub async fn start() -> Dex {
+        Self::start_for(REDIRECT_URL, REDIRECT_ORIGIN).await
+    }
+
+    /// Dex with `redirect_url`, on `redirect_origin`, as its client's one
+    /// redirect URL: `https://app.test/auth/callback` for a host that is
+    /// its own authorization server, whose issuer must be `https` on the
+    /// redirect URL's origin.
+    pub async fn start_for(redirect_url: &str, redirect_origin: &str) -> Dex {
         let bin = std::env::var("JANIFORM_DEX_BIN").expect(
             "the OIDC tests need a Dex binary: export JANIFORM_DEX_BIN=\"$(scripts/fetch-dex.sh)\"",
         );
@@ -82,7 +92,7 @@ impl Dex {
                  enablePasswordDB: true\n\
                  staticPasswords:\n{users}\
                  staticClients:\n\
-                 - id: {CLIENT_ID}\n  secret: {APP_SECRET}\n  name: janiform\n  redirectURIs: [\"{REDIRECT_URL}\"]\n"
+                 - id: {CLIENT_ID}\n  secret: {APP_SECRET}\n  name: janiform\n  redirectURIs: [\"{redirect_url}\"]\n"
             ),
         )
         .unwrap();
@@ -102,6 +112,7 @@ impl Dex {
             config,
             issuer,
             http,
+            redirect_origin: redirect_origin.to_string(),
         };
         let discovery = format!("{}/.well-known/openid-configuration", dex.issuer);
         for _ in 0..100 {
@@ -135,7 +146,7 @@ impl Dex {
                     .unwrap();
                 let back = location(&resp);
                 return back
-                    .strip_prefix(REDIRECT_ORIGIN)
+                    .strip_prefix(self.redirect_origin.as_str())
                     .unwrap_or_else(|| panic!("Dex did not redirect to the app: {back}"))
                     .to_string();
             }

@@ -15,6 +15,9 @@ use base64::Engine as _;
 enum Method {
     /// RFC 7523, section 2.2: a JWT signed with one of these keys.
     PrivateKeyJwt { jwks: String },
+    /// A public client: no authentication beyond its `client_id`
+    /// (`token_endpoint_auth_method` `none`; #25 increment 3).
+    Public,
 }
 
 /// One pre-registered client (ADR-0016). Built by a constructor, one per
@@ -29,9 +32,52 @@ pub struct Client {
     scopes: Vec<String>,
     resources: Vec<String>,
     client_credentials: bool,
+    redirect_uris: Vec<String>,
 }
 
 impl Client {
+    /// A public client (ADR-0016): it authenticates by its `client_id`
+    /// alone, and uses the authorization code grant with PKCE, redirecting
+    /// the browser only to one of `redirect_uris`, matched as a string,
+    /// except the port of a loopback IP literal (D16). Each must be an
+    /// absolute URI with no fragment, written exactly as it parses, or
+    /// [`Clients::new`] refuses it.
+    ///
+    /// Like every client, it is allowed no scope and no resource until
+    /// [`Client::scopes`] and [`Client::resources`] allow them (D37, at
+    /// `/authorize` as at `/token`). It is never registered for client
+    /// credentials: it has no key to authenticate with.
+    pub fn public<I, S>(id: impl Into<String>, redirect_uris: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            id: id.into(),
+            method: Method::Public,
+            scopes: Vec::new(),
+            resources: Vec::new(),
+            client_credentials: false,
+            redirect_uris: redirect_uris.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// The redirect URIs of a confidential client that uses the
+    /// authorization code grant (#25 increment 3), as for
+    /// [`Client::public`]. A confidential client redeems its codes with its
+    /// `private_key_jwt` assertion.
+    ///
+    /// The name is provisional: the design names no builder for a
+    /// confidential client's redirect URIs.
+    pub fn redirect_uris<I, S>(mut self, redirect_uris: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.redirect_uris = redirect_uris.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// A confidential client that authenticates by `private_key_jwt`
     /// (RFC 7523): at the token endpoint it presents a JWT signed with the
     /// private half of one of `jwks`, a JSON Web Key Set (RFC 7517) of its
@@ -57,6 +103,7 @@ impl Client {
             scopes: Vec::new(),
             resources: Vec::new(),
             client_credentials: false,
+            redirect_uris: Vec::new(),
         }
     }
 
@@ -105,6 +152,7 @@ impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let method = match self.method {
             Method::PrivateKeyJwt { .. } => "private_key_jwt",
+            Method::Public => "none",
         };
         f.debug_struct("Client")
             .field("id", &self.id)
@@ -112,6 +160,7 @@ impl std::fmt::Debug for Client {
             .field("scopes", &self.scopes)
             .field("resources", &self.resources)
             .field("client_credentials", &self.client_credentials)
+            .field("redirect_uris", &self.redirect_uris)
             .finish()
     }
 }
@@ -139,6 +188,23 @@ pub enum ClientError {
         /// Why its keys were refused.
         reason: String,
     },
+    /// A client's redirect URI is not an absolute URI, or carries a
+    /// fragment (RFC 6749, section 3.1.2), or is not written exactly as it
+    /// parses. Janiform appends the code to a redirect URI's query, so
+    /// behind a fragment the code would travel in the fragment (design
+    /// invariant 26). Redirect URIs are matched exactly, so one the parser
+    /// rewrites, such as one with trailing whitespace, could never match,
+    /// and `https:host/cb`, which parses as `https://host/cb`, a browser
+    /// resolves against the issuer instead.
+    #[error(
+        "client {id:?} has a redirect URI that is not absolute, has a fragment or is not written as it parses: {uri:?}"
+    )]
+    InvalidRedirectUri {
+        /// The client.
+        id: String,
+        /// The redirect URI, as given.
+        uri: String,
+    },
 }
 
 /// One registered Ed25519 public key.
@@ -156,6 +222,11 @@ pub(crate) struct Registered {
     pub(crate) scopes: Vec<String>,
     pub(crate) resources: Vec<String>,
     pub(crate) client_credentials: bool,
+    /// The registered redirect URIs (#25 increment 3).
+    pub(crate) redirect_uris: Vec<String>,
+    /// A public client: it authenticates by its `client_id` alone, and
+    /// only for the authorization code grant.
+    pub(crate) public: bool,
 }
 
 /// The host's pre-registered clients (ADR-0016), checked.
@@ -184,7 +255,9 @@ impl Clients {
     /// [`Client::private_key_jwt`] describes, a private member, a key id
     /// twice, or, beside another key, a key with no key id: a set no
     /// assertion could verify against is refused here, not at every
-    /// request. Whether each client's scopes are declared and its resources
+    /// request. [`ClientError::InvalidRedirectUri`] for a redirect URI that
+    /// is not an absolute URI, carries a fragment (RFC 6749, section
+    /// 3.1.2), or is not written exactly as it parses. Whether each client's scopes are declared and its resources
     /// configured is checked by
     /// [`Janiform::with_authorization_server`](crate::Janiform::with_authorization_server).
     pub fn new(clients: impl IntoIterator<Item = Client>) -> Result<Self, ClientError> {
@@ -196,11 +269,23 @@ impl Clients {
             if by_id.contains_key(&client.id) {
                 return Err(ClientError::DuplicateId { id: client.id });
             }
-            let Method::PrivateKeyJwt { jwks } = &client.method;
-            let keys = parse_keys(jwks).map_err(|reason| ClientError::InvalidKeys {
-                id: client.id.clone(),
-                reason,
-            })?;
+            if let Some(uri) = client.redirect_uris.iter().find(|u| !redirect_uri_ok(u)) {
+                return Err(ClientError::InvalidRedirectUri {
+                    id: client.id,
+                    uri: uri.clone(),
+                });
+            }
+            let keys = match &client.method {
+                Method::PrivateKeyJwt { jwks } => {
+                    parse_keys(jwks).map_err(|reason| ClientError::InvalidKeys {
+                        id: client.id.clone(),
+                        reason,
+                    })?
+                }
+                // A public client has no key: it cannot authenticate by an
+                // assertion, so client credentials stays closed to it.
+                Method::Public => Vec::new(),
+            };
             by_id.insert(
                 client.id,
                 Registered {
@@ -208,6 +293,8 @@ impl Clients {
                     scopes: client.scopes,
                     resources: client.resources,
                     client_credentials: client.client_credentials,
+                    redirect_uris: client.redirect_uris,
+                    public: matches!(client.method, Method::Public),
                 },
             );
         }
@@ -223,6 +310,17 @@ impl Clients {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Registered)> {
         self.by_id.iter().map(|(id, c)| (id.as_str(), c))
     }
+}
+
+/// Whether `uri` may be registered as a redirect URI: an absolute URI with
+/// no fragment, not even an empty one (RFC 6749, section 3.1.2), that
+/// reads back from the parser exactly as written. Matching at
+/// `/authorize` is exact, so a URI the parser rewrites (whitespace it
+/// drops, `https:host` it reads as `https://host`, a case or a default
+/// port it normalises) would register as one string and be matched as
+/// another. Which schemes and hosts a client may name is not decided here.
+fn redirect_uri_ok(uri: &str) -> bool {
+    openidconnect::url::Url::parse(uri).is_ok_and(|u| u.fragment().is_none() && u.as_str() == uri)
 }
 
 /// The Ed25519 public keys of a JSON Web Key Set (RFC 7517, section 5;

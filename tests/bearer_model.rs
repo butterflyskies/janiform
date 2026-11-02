@@ -639,6 +639,7 @@ fn bearer_validation_matches_the_model() {
                 subject: SubjectId::new(USER),
                 issuer: IssuerId::new(&rs.idp.issuer),
                 expires_at: common::bearer::t0() + Duration::from_secs(1 << 30),
+                auth_time: None,
             })
             .await
             .unwrap();

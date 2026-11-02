@@ -10,7 +10,17 @@ checks assertions as the Decision below says (`src/token.rs`). Proposed
 there, for review: Ed25519 assertions only (D33), a 5-minute maximum
 assertion lifetime (D34), the `typ` values accepted (D36), and a client
 allowed no grant, scope or resource until the host gives it (D37).
-`Client::public` and redirect URIs arrive with increment 3.
+Increment 3 built `Client::public(id, redirect_uris)`, a public client
+that authenticates at the token endpoint by `client_id` alone
+(`token_endpoint_auth_method` `none`) and only for the authorization
+code grant, and `Client::redirect_uris` for a confidential client that
+uses that grant, which redeems its codes with its assertion (the name is
+provisional: the design names no builder for it). A client uses only its
+registered method: a confidential client presenting `client_id` alone
+is `invalid_client`. Redirect URIs are matched as strings, but a
+loopback IP literal's port (D16). D37 now holds at `/authorize` too:
+a resource or scope the client is not allowed is refused there, with
+`/token`'s tags, after the design's checks 5 and 6 (D43, proposed).
 
 ## Context
 A client needs a `client_id` the authorization server recognizes. The MCP

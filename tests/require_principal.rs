@@ -200,6 +200,7 @@ fn record(id: &str, subject: &str, expires_at: SystemTime) -> SessionRecord {
         subject: SubjectId::new(subject),
         issuer: IssuerId::new(ISSUER),
         expires_at,
+        auth_time: None,
     }
 }
 

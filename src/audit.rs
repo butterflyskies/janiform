@@ -53,6 +53,9 @@ pub enum AuditPoint {
     /// A request to the authorization server's token endpoint, for any
     /// grant and any outcome (D27).
     Token,
+    /// The authorization endpoint's consent answer, `POST
+    /// {issuer}/consent`, for any outcome (D27).
+    Authorize,
 }
 
 /// How the request at an audit point ended.
@@ -82,13 +85,17 @@ pub struct AuditRecord {
     /// carries.
     pub reason: Option<&'static str>,
     /// The caller's subject, when the request is tied to one. At login,
-    /// callback, logout and check, the subject the upstream identity
-    /// provider asserted; at the token endpoint, the client id of the
-    /// authenticated client, which is a client token's `sub` (ADR-0017).
+    /// callback, logout, check and the consent answer (`Authorize`), the
+    /// subject the upstream identity provider asserted; at the token
+    /// endpoint, for the authorization code grant once the code is
+    /// taken, the subject the code was issued to (the token's `sub`), and
+    /// otherwise the client id of the authenticated client, which is a
+    /// client token's `sub` (ADR-0017).
     pub subject: Option<SubjectId>,
     /// Who vouched for `subject`, when known: the upstream identity
-    /// provider, or at the token endpoint janiform's own authorization
-    /// server, by its issuer, since it authenticated the client.
+    /// provider, or, where `subject` is a client id at the token
+    /// endpoint, janiform's own authorization server, by its issuer,
+    /// since it authenticated the client.
     pub issuer: Option<IssuerId>,
     /// When the record was produced, read from the clock janiform was
     /// given ([`crate::Janiform::with_clock`]).
@@ -101,17 +108,29 @@ pub struct AuditRecord {
     pub resource: Option<Resource>,
     /// At the token endpoint, the client the request authenticated as.
     /// Absent when client authentication failed: an unauthenticated
-    /// request's claimed id is not recorded as a client (D27).
+    /// request's claimed id is not recorded as a client (D27). At the
+    /// consent answer (`Authorize`), the client the pending authorization
+    /// was started for, once the answer's pending authorization is found.
+    ///
+    /// For a public client (ADR-0016) this is a claim, not proof: it
+    /// authenticates by its `client_id` alone, so anyone can present that
+    /// id, at `/authorize` as at `/token`. Only a confidential client's id
+    /// was proved, by its assertion.
     pub client_id: Option<ClientId>,
     /// At the token endpoint, the grant type, such as
     /// `client_credentials`, once it is one janiform supports (D27).
     pub grant_type: Option<&'static str>,
     /// At the token endpoint, for an issued token, the granted scope names,
-    /// space-separated as in the token (D27).
+    /// space-separated as in the token (D27). At the consent answer
+    /// (`Authorize`), the scope names asked for, once the answer is tied to
+    /// the session's principal: on an allowed answer, and on a denial or
+    /// refusal from there on.
     pub scope: Option<String>,
     /// At the token endpoint, for an issued token, the one resource it was
     /// issued for, its `aud` (RFC 8707; D27, which names this field
-    /// `resource`, a name [`AuditRecord::resource`] already holds).
+    /// `resource`, a name [`AuditRecord::resource`] already holds). At the
+    /// consent answer (`Authorize`), the resource asked for, when `scope`
+    /// is set.
     pub audience: Option<String>,
 }
 
@@ -168,7 +187,14 @@ pub enum AuditError {
 ///   writes after every check and before anything is signed, so a
 ///   rejected write leaves no token. If issuance then fails, a second
 ///   record (`Error`, tagged by what failed, such as `key_store`)
-///   follows.
+///   follows. For the authorization code grant it writes after the code
+///   is taken and checked and before the grant is activated, so a
+///   rejected write leaves the grant `Pending` and sends no token.
+/// - The consent answer, `POST {issuer}/consent`, writes one record per
+///   answer at [`AuditPoint::Authorize`]. For an allowed consent it writes
+///   after every check and before the code is created, so a rejected write
+///   leaves no code. If the store then refuses the code, a second record
+///   (`code_capacity` or `grant_store`) follows.
 ///
 /// A write that never completes holds the request open: janiform puts no
 /// timeout on it. A sink that can stall should bound its own writes and
@@ -180,7 +206,9 @@ pub trait AuditSink: Send + Sync + 'static {
 }
 
 /// Host-supplied decision for a failed required audit write at login,
-/// callback, logout or the token endpoint ([`AuditPoint::Token`]). The
+/// callback, logout, the token endpoint ([`AuditPoint::Token`]) or the
+/// consent answer ([`AuditPoint::Authorize`], where `Proceed` on an
+/// allowed consent issues the code though its record was not written). The
 /// principal layer only reads an existing session and is not an audit
 /// point. A check does not consult it: an Allow whose write failed is an
 /// error, and a Deny is returned with the failed write.

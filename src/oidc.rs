@@ -63,7 +63,9 @@ pub(crate) const ASYMMETRIC_ALGS: [CoreJwsSigningAlgorithm; 10] = [
     CoreJwsSigningAlgorithm::EdDsa,
 ];
 
-/// Where the browser goes after login and logout.
+/// Where the browser goes after logout, and after a login that no
+/// authorization started (a login `/authorize` started continues to the
+/// consent route, D17; ADR-0005 as amended).
 const AFTER_AUTH: &str = "/";
 
 /// The routes could not be built: the provider configuration or the provider
@@ -146,6 +148,53 @@ pub(crate) fn supports_s256(methods: Option<&[String]>) -> bool {
     methods.is_none_or(|m| m.iter().any(|x| x == "S256"))
 }
 
+/// What the provider's discovery document says of the `auth_time` claim,
+/// which a host freshness requirement needs in every ID token (D18a,
+/// D52).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthTimeClaim {
+    /// `claims_supported` lists `auth_time`.
+    Listed,
+    /// `claims_supported` is present and does not list it.
+    Unlisted,
+    /// The document has no `claims_supported`.
+    NoList,
+}
+
+impl AuthTimeClaim {
+    fn of(claims: Option<&Vec<CoreClaimName>>) -> Self {
+        match claims {
+            None => AuthTimeClaim::NoList,
+            Some(c) if c.iter().any(|n| n.as_str() == "auth_time") => AuthTimeClaim::Listed,
+            Some(_) => AuthTimeClaim::Unlisted,
+        }
+    }
+}
+
+/// Logs, once a provider is discovered, what its discovery document says
+/// of `auth_time` when the host requires freshness (D52). Discovery never
+/// fails for it: OpenID Connect Discovery 1.0, section 3, says the list
+/// "might not be an exhaustive list", so a provider may send `auth_time`
+/// without listing it, and every sign-in still refuses a missing or stale
+/// one (D18a). A list without it is a warning; no list is an `info` line;
+/// with no requirement, nothing is logged.
+pub(crate) fn log_auth_time_claim(max_auth_age: Option<Duration>, claim: AuthTimeClaim) {
+    let Some(max) = max_auth_age else {
+        return;
+    };
+    match claim {
+        AuthTimeClaim::Listed => {}
+        AuthTimeClaim::Unlisted => tracing::warn!(
+            max_auth_age_secs = max.as_secs(),
+            "the provider's claims_supported does not list auth_time: with a maximum authentication age every sign-in needs a signed auth_time, so compatibility is unconfirmed, and sign-ins without one are refused as stale (D52)"
+        ),
+        AuthTimeClaim::NoList => tracing::info!(
+            max_auth_age_secs = max.as_secs(),
+            "the provider's discovery document has no claims_supported: whether its ID tokens carry auth_time, which a maximum authentication age needs, is unconfirmed (D52)"
+        ),
+    }
+}
+
 /// The configured issuer as an [`IssuerUrl`].
 pub(crate) fn issuer_url(provider: &ProviderConfig) -> Result<IssuerUrl, OidcError> {
     IssuerUrl::new(provider.issuer_url.clone()).map_err(|e| OidcError::InvalidUrl {
@@ -178,11 +227,101 @@ pub(crate) async fn discover(
         .map_err(|e| OidcError::Discovery(error_chain(&e)))
 }
 
+/// The one [`Oidc`] of a handle, discovered at its first use and shared by
+/// [`crate::Janiform::routes`] and the authorization server's routes
+/// (design page: "the handle has to build one `Oidc`"), so the callback
+/// that completes a login started by `/authorize` finds it in the same
+/// pending-login table. One process holds one table; a login is not shared
+/// across processes (janiform#31).
+#[derive(Clone)]
+pub(crate) struct SharedOidc {
+    cell: Arc<tokio::sync::OnceCell<Arc<Oidc>>>,
+    provider: ProviderConfig,
+    sessions: Arc<dyn SessionStore>,
+    clock: Arc<dyn Clock>,
+    session_ttl: Duration,
+    audit: AuditMode,
+    /// The authorization server's freshness requirement, if any, for the
+    /// log line on `auth_time` at discovery (D52).
+    max_auth_age: Option<Duration>,
+}
+
+impl SharedOidc {
+    /// What [`SharedOidc::get`] discovers with, held in `cell`; every
+    /// `SharedOidc` built over one cell answers with one `Oidc`.
+    pub(crate) fn new(
+        cell: Arc<tokio::sync::OnceCell<Arc<Oidc>>>,
+        provider: ProviderConfig,
+        sessions: Arc<dyn SessionStore>,
+        clock: Arc<dyn Clock>,
+        session_ttl: Duration,
+        audit: AuditMode,
+        max_auth_age: Option<Duration>,
+    ) -> Self {
+        Self {
+            cell,
+            provider,
+            sessions,
+            clock,
+            session_ttl,
+            audit,
+            max_auth_age,
+        }
+    }
+
+    /// The handle's `Oidc`, discovered now if no call has yet. A failed
+    /// discovery is not kept: the next call tries again. A discovery that
+    /// succeeds logs what the provider says of `auth_time` when the
+    /// authorization server requires freshness (D52), once.
+    pub(crate) async fn get(&self) -> Result<Arc<Oidc>, OidcError> {
+        self.cell
+            .get_or_try_init(|| async {
+                let oidc = Oidc::discover(
+                    &self.provider,
+                    self.sessions.clone(),
+                    self.clock.clone(),
+                    self.session_ttl,
+                    self.audit.clone(),
+                )
+                .await?;
+                log_auth_time_claim(self.max_auth_age, oidc.auth_time_claim);
+                Ok(oidc)
+            })
+            .await
+            .cloned()
+    }
+}
+
 /// A login that has been started and not yet completed.
 struct Pending {
     nonce: Nonce,
     verifier: PkceCodeVerifier,
     started: SystemTime,
+    /// The pending authorization this login was started for, if
+    /// `/authorize` started it (D17).
+    continuation: Option<Continuation>,
+}
+
+/// Told by the callback who signed in for a pending authorization (D17,
+/// D18a): the authorization endpoint's table, which binds the pending
+/// authorization to that principal, or discards it when it was started
+/// under another.
+pub(crate) trait SignedIn: Send + Sync {
+    /// `who` signed in for the pending authorization `authorization`.
+    fn signed_in(&self, authorization: &str, who: &Principal);
+}
+
+/// Where a login started by `/authorize` continues (D17): the pending
+/// authorization's id, which janiform made and holds, and the consent
+/// route, from the configuration. Never a URL from the request, so this is
+/// not the `return_to` ADR-0005 deferred.
+pub(crate) struct Continuation {
+    /// The pending authorization's id.
+    pub(crate) authorization: String,
+    /// `{issuer}/consent`.
+    pub(crate) consent_url: String,
+    /// The table that holds the pending authorization.
+    pub(crate) table: Arc<dyn SignedIn>,
 }
 
 pub(crate) struct Oidc {
@@ -200,6 +339,8 @@ pub(crate) struct Oidc {
     session_ttl: Duration,
     audit: AuditMode,
     pending: Mutex<HashMap<String, Pending>>,
+    /// What discovery's `claims_supported` said of `auth_time` (D52).
+    auth_time_claim: AuthTimeClaim,
 }
 
 impl Oidc {
@@ -229,6 +370,7 @@ impl Oidc {
             return Err(OidcError::PkceS256Unsupported);
         }
         let app_origin = redirect_url.url().origin().ascii_serialization();
+        let auth_time_claim = AuthTimeClaim::of(metadata.claims_supported());
         let keys = Keys::new(
             metadata.jwks_uri().clone(),
             metadata.jwks().clone(),
@@ -253,6 +395,7 @@ impl Oidc {
             session_ttl,
             audit,
             pending: Mutex::new(HashMap::new()),
+            auth_time_claim,
         }))
     }
 
@@ -378,12 +521,14 @@ pub(crate) fn error_chain(err: &dyn std::error::Error) -> String {
 }
 
 /// 32 bytes from a CSPRNG, base64url without padding.
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     let bytes: [u8; 32] = rand::random();
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn cookie(name: &str, value: &str, max_age: Duration) -> HeaderValue {
+/// A host-bound cookie (ADR-0005): `__Host-` named by its callers,
+/// `Path=/`, `HttpOnly`, `Secure`, `SameSite=Lax`, no `Domain`.
+pub(crate) fn cookie(name: &str, value: &str, max_age: Duration) -> HeaderValue {
     let s = format!(
         "{name}={value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={}",
         max_age.as_secs()
@@ -417,6 +562,7 @@ fn trace(point: AuditPoint, outcome: Outcome, who: Option<&Principal>) {
         AuditPoint::Logout => "logout",
         AuditPoint::Check => "check",
         AuditPoint::Token => "token",
+        AuditPoint::Authorize => "authorize",
     };
     let subject = who.map(|p| p.subject.as_str());
     let issuer = who.map(|p| p.issuer.as_str());
@@ -474,38 +620,64 @@ enum Outcome {
 }
 
 async fn login(State(oidc): State<Arc<Oidc>>) -> Response {
-    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-    let (url, state, nonce) = oidc
-        .client
-        .authorize_url(
-            CoreAuthenticationFlow::AuthorizationCode,
-            CsrfToken::new_random,
-            Nonce::new_random,
-        )
-        .set_pkce_challenge(challenge)
-        .url();
-    let pending = Pending {
-        nonce,
-        verifier,
-        started: oidc.clock.now(),
-    };
-    let Some(reserved) = oidc.remember(state.secret().clone(), pending) else {
-        let decision = oidc
-            .audit(AuditPoint::Login, Outcome::Error("too_many_pending"), None)
-            .await;
-        return overrule(decision, StatusCode::SERVICE_UNAVAILABLE.into_response());
-    };
-    // The event is traced after the write, so a login the host rejects is
-    // traced as rejected, not as started.
-    if let OnFail::Reject(status) = oidc.write(AuditPoint::Login, Outcome::Ok, None).await {
-        trace(AuditPoint::Login, Outcome::Rejected("audit_write"), None);
-        // Dropping the reservation forgets the pending login; the browser
-        // never learns the state.
-        return status.into_response();
+    oidc.start(None, None).await
+}
+
+impl Oidc {
+    /// Starts a login: the `/login` route, and `/authorize` for a browser
+    /// with no live session, or one whose upstream authentication is older
+    /// than the host's freshness requirement (D18a), the one code path for
+    /// both (design page). With `max_age`, the provider is asked for an
+    /// authentication at most that old (OIDC `max_age`, the host's setting
+    /// in whole seconds). With `continuation`, the callback continues to
+    /// the consent route instead of `/` (D17).
+    ///
+    /// The answer is a redirect to the provider with the login cookie, or
+    /// 503 when the table is full, or the host's status when it rejects the
+    /// login's audit write: the only answers that set the cookie are the
+    /// redirects.
+    pub(crate) async fn start(
+        &self,
+        max_age: Option<Duration>,
+        continuation: Option<Continuation>,
+    ) -> Response {
+        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+        let mut request = self
+            .client
+            .authorize_url(
+                CoreAuthenticationFlow::AuthorizationCode,
+                CsrfToken::new_random,
+                Nonce::new_random,
+            )
+            .set_pkce_challenge(challenge);
+        if let Some(age) = max_age {
+            request = request.set_max_age(age);
+        }
+        let (url, state, nonce) = request.url();
+        let pending = Pending {
+            nonce,
+            verifier,
+            started: self.clock.now(),
+            continuation,
+        };
+        let Some(reserved) = self.remember(state.secret().clone(), pending) else {
+            let decision = self
+                .audit(AuditPoint::Login, Outcome::Error("too_many_pending"), None)
+                .await;
+            return overrule(decision, StatusCode::SERVICE_UNAVAILABLE.into_response());
+        };
+        // The event is traced after the write, so a login the host rejects
+        // is traced as rejected, not as started.
+        if let OnFail::Reject(status) = self.write(AuditPoint::Login, Outcome::Ok, None).await {
+            trace(AuditPoint::Login, Outcome::Rejected("audit_write"), None);
+            // Dropping the reservation forgets the pending login; the
+            // browser never learns the state.
+            return status.into_response();
+        }
+        let state = reserved.commit();
+        trace(AuditPoint::Login, Outcome::Ok, None);
+        see_other(url.as_str(), &[cookie(LOGIN_COOKIE, &state, LOGIN_TTL)])
     }
-    let state = reserved.commit();
-    trace(AuditPoint::Login, Outcome::Ok, None);
-    see_other(url.as_str(), &[cookie(LOGIN_COOKIE, &state, LOGIN_TTL)])
 }
 
 #[derive(Deserialize)]
@@ -622,6 +794,13 @@ async fn callback(
         subject: SubjectId::new(claims.subject().as_str()),
         issuer: oidc.issuer.clone(),
         expires_at: oidc.clock.now() + oidc.session_ttl,
+        // The verified ID token's signed `auth_time` (D18a), whole seconds
+        // after the epoch; one before it is not a time janiform can hold,
+        // and is recorded as none, which no freshness check accepts.
+        auth_time: claims
+            .auth_time()
+            .and_then(|t| u64::try_from(t.timestamp()).ok())
+            .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
     };
     let principal = record.principal();
     // The record is written before the session exists, so a rejected write
@@ -649,8 +828,20 @@ async fn callback(
         return spent(decision, StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
     trace(AuditPoint::Callback, Outcome::Ok, Some(&principal));
+    // A login started by `/authorize` continues to the consent route
+    // (D17), and its pending authorization learns who signed in: bound to
+    // that principal, or discarded if it was started under another
+    // (D18a). The id came from the pending login janiform holds, never
+    // from the request.
+    let to = match &pending.continuation {
+        Some(c) => {
+            c.table.signed_in(&c.authorization, &principal);
+            c.consent_url.as_str()
+        }
+        None => AFTER_AUTH,
+    };
     see_other(
-        AFTER_AUTH,
+        to,
         &[
             cookie(SESSION_COOKIE, id.as_str(), oidc.session_ttl),
             clear_cookie(LOGIN_COOKIE),
@@ -879,6 +1070,7 @@ mod tests {
                         nonce: Nonce::new_random(),
                         verifier,
                         started: std::time::SystemTime::now(),
+                        continuation: None,
                     },
                 );
             }
@@ -956,6 +1148,7 @@ mod tests {
                     nonce: Nonce::new_random(),
                     verifier,
                     started: std::time::SystemTime::now(),
+                    continuation: None,
                 },
             );
         }

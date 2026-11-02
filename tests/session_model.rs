@@ -126,6 +126,7 @@ fn record(i: usize, expires: u64) -> SessionRecord {
         subject: SubjectId::new(format!("user-{i}")),
         issuer: IssuerId::new(ISSUER),
         expires_at: at(expires),
+        auth_time: None,
     }
 }
 

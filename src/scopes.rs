@@ -194,6 +194,19 @@ impl Scopes {
         &self.default
     }
 
+    /// A declared scope's description and the names it implies, directly or
+    /// not, in sorted order, for the consent page (D14).
+    pub(crate) fn describe(&self, name: &str) -> Option<(&str, Vec<String>)> {
+        let scope = self.entries.get(name)?;
+        let implied = self
+            .closure(&[name])
+            .into_iter()
+            .filter(|n| *n != name)
+            .map(str::to_string)
+            .collect();
+        Some((scope.description(), implied))
+    }
+
     fn closure<'a>(&'a self, granted: &[&str]) -> BTreeSet<&'a str> {
         let mut seen = BTreeSet::new();
         let mut todo: Vec<&str> = granted

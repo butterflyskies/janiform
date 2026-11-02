@@ -7,6 +7,95 @@ release has to change.
 ## Unreleased
 
 ### Added
+- The maintainer's answers to D46 to D54 (#25 increment 3,
+  `docs/authorization-server.md`, Decisions). A grant stops counting
+  toward the cap of live grants at its `live_until` once `Active`, and at
+  its code's expiry plus 60 s while `Pending` (D47); `MemoryGrantStore`
+  forgets such grants, and revoked ones, at the next take. A redemption
+  refused after its take (a check, a host `Reject` of its `Token`
+  record, a signing failure after activation, a grant store error at
+  activation) revokes the grant it reserved, best-effort, and keeps its
+  answer (D48). A public client's redemption is charged nothing before
+  the take, and to the deployment's bucket and its own share together,
+  both or neither, only after a fresh take and checks 3 to 7 (the code's
+  client, redirect URI, expiry, PKCE; D49, as the maintainer answered
+  Decision 3), so a flood of junk codes spends no client's allowance; it
+  is still a grant store lookup each, which a host bounds with a rate
+  limit in front of janiform. Refused there, over the limit or with its
+  clock disputed, it answers 503 with no `Retry-After`, its code spent,
+  audited `issuance_limit_code_spent` or `issuance_clock_code_spent`
+  (under Breaks). A public client's consent is never
+  remembered or written: each fresh authorization by one shows the page
+  (D50). A code lives 120 s, not 60 s (D51). With
+  `with_max_auth_age`, discovery logs a warning when the provider's
+  `claims_supported` lacks `auth_time`, and an `info` line when it has
+  no `claims_supported`; it starts either way (D52). `GET
+  {issuer}/consent` writes an `Authorize` record, `Rejected` tagged
+  `auth_stale`, the first time it refuses a pending authorization's
+  stale authentication (D53; under Breaks). `DEFAULT_PRINCIPAL_CODE_CAP`
+  counts a person's codes at each client apart (D54). The consent
+  pages' `Referrer-Policy: same-origin` is D46.
+- The authorization code grant with PKCE, upstream login and consent
+  (#25 increment 3). `GET {issuer}/authorize` checks the client and its
+  registered redirect URI (exact, but a loopback IP literal's port, D16)
+  and answers janiform's error page when either fails, or when `state`
+  is longer than `MAX_STATE_BYTES` (512), then redirects
+  refusals to the client with `error`, `state` and `iss` (RFC 9207):
+  `unsupported_response_type`, `invalid_request` (a `code_challenge` of
+  43 base64url characters with method `S256` is required; a missing
+  method is refused), `invalid_target` and `invalid_scope`, the last two
+  also for a resource or scope the client is not allowed (D37, D43).
+  The request waits in a bounded in-process table
+  (`MAX_PENDING_AUTHORIZATIONS`), bound to the browser by
+  `AUTHORIZE_COOKIE`. A browser with a live session goes to `GET
+  {issuer}/consent`; one without, or whose session is older than the
+  host's `AuthorizationServerConfig::with_max_auth_age`, signs in
+  upstream first, straight at the provider (D39), with OIDC `max_age`
+  (D18a, D40), and the callback continues to the consent route (D17).
+  The consent page is janiform's plain page, every string escaped, or
+  the host's `ConsentRenderer` given with `Janiform::with_consent_renderer`
+  (`ConsentView`, `ConsentScope`; D14), and is never framed or cached,
+  and sends a referrer only to its own origin (`Referrer-Policy:
+  same-origin`, so a browser's `POST` of it carries the issuer's
+  `Origin`). `POST {issuer}/consent` checks the `Origin`, the form token
+  against the cookie, single use, `LOGIN_TTL` and the session's
+  principal, then redirects with `access_denied`, or writes the new
+  `AuditPoint::Authorize` record and redirects with `code`, `state` and
+  `iss`. A remembered consent (D13) skips the page through a page that
+  posts the answer, never a code from a `GET` (D42). `POST
+  {issuer}/token` redeems codes (`grant_type=authorization_code`): a
+  public client by `client_id` alone, a confidential one by its
+  assertion; a code is single-use, and a second redemption revokes the
+  grant the first reserved (its `Token` records: under Breaks). Its
+  refusal tags: `invalid_grant`, `code_reused`, `grant_capacity`,
+  `grant_revoked`; the consent answer's:
+  `cross_origin`, `consent_forged`, `invalid_request`, `pending_unknown`,
+  `pending_expired`, `no_session`, `principal_mismatch`,
+  `access_denied`, `auth_stale`, `code_capacity`, `grant_store`. The
+  metadata lists `authorization_endpoint`, `response_types_supported`
+  `["code"]`, the grant `authorization_code` and the method `none`.
+- `Client::public(id, redirect_uris)`, and `Client::redirect_uris` for a
+  confidential client that uses the authorization code grant (name
+  provisional). `Clients::new` refuses a redirect URI that is not an
+  absolute URI, carries a fragment, even an empty one (RFC 6749,
+  section 3.1.2), or is not written exactly as it parses, as
+  `ClientError::InvalidRedirectUri { id, uri }`: the code is appended to
+  the URI's query, which behind a fragment would put it in the fragment.
+- `GrantStore`'s code, grant and consent operations: `put_code`,
+  `take_code`, `activate_grant`, `revoke_grant`, `consent`,
+  `put_consent`, `revoke_consent`, with `TokenDigest`, `GrantId`,
+  `CodeRecord`, `CodePut`, `CodeTake` and `GrantActivation`;
+  `MemoryGrantStore` implements them under admission caps per principal
+  and per client (`MemoryGrantStore::with_caps`, defaults
+  `DEFAULT_CODE_CAP` per client and `DEFAULT_GRANT_CAP`; live codes per
+  principal under a cap of their own, far below the client's,
+  `MemoryGrantStore::with_principal_code_cap`, default
+  `DEFAULT_PRINCIPAL_CODE_CAP`, 20, counted at each client apart, D54).
+  A `Pending` grant counts toward the grant cap (D38) until its code's
+  expiry plus 60 s, an `Active` one until its `live_until` (D47).
+- `Janiform::routes` discovers the provider once per handle and shares
+  that client, and its pending logins, with the authorization server;
+  before, each call built its own.
 - The token endpoint's issuance limit (D12a, D35, janiform#43). Every
   token request whose client assertion verifies (signature, `aud`,
   `exp`, `nbf`, and a `jti` within the cap) is charged once, before the
@@ -35,8 +124,8 @@ release has to change.
   monotonic reading) per instance, with `behind_secs`. `IssuanceLimit`
   and `IssuanceBucket` (capacity and interval) are its argument;
   `MemoryGrantStore` implements it, and a host's own store implements
-  it to the contract in its docs, which the contract tests in
-  `tests/grant_store.rs` run. Over the limit, `/token` answers 503 with
+  it to the contract in its docs, against which
+  `tests/grant_store.rs` checks `MemoryGrantStore`. Over the limit, `/token` answers 503 with
   `Retry-After` in whole seconds (rounded up, at least 1) and no body,
   records no `jti`, and writes one `Rejected` record tagged
   `issuance_limit`. `AuthorizationServerConfig` gains
@@ -289,6 +378,56 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- A public client's redemption refused by the issuance limit, or by a
+  clock dispute, after its code is taken answers 503 with no
+  `Retry-After` and is audited `issuance_limit_code_spent` or
+  `issuance_clock_code_spent`, not `issuance_limit` or `issuance_clock`
+  (D49): its code is spent, so the same request would be refused as
+  `code_reused`. A host that alerts on the old tags for public clients
+  matches the new ones too.
+- `GrantStore`'s contract bounds a grant's place in the cap (D47): a
+  host's store stops counting an `Active` grant at the `live_until`
+  `activate_grant` gives it, and a `Pending` one at its code's expiry
+  plus 60 s; `activate_grant` may answer `Revoked` for a grant the store
+  has forgotten. A store that counted every unrevoked grant met the old
+  contract and does not meet this one.
+- `GET {issuer}/consent` now writes an `Authorize` record (`Rejected`,
+  `auth_stale`) for a stale authentication, once per pending
+  authorization, before the consent answer's own (D53): a host that
+  counts `auth_stale` records counts the page's too.
+- A public client no longer gets remembered consent (D50), and its
+  consent is no longer written with `put_consent`; a host that relied on
+  skipping the page for a public client sees the page each time.
+- An authorization code lives 120 s, where it lived 60 s (D51).
+- `SessionRecord` gains a public field, `auth_time: Option<SystemTime>`:
+  the upstream authentication time the callback reads from the verified
+  ID token's signed `auth_time` (D18a). A host that builds a
+  `SessionRecord` itself (a store that rebuilds records, a test) names
+  the field, `auth_time: None` when it has none; a host's
+  `SessionStore` must store and return it, or a freshness requirement
+  (`with_max_auth_age`) refuses every session it loads.
+- `GrantStore` gains the methods `put_code`, `take_code`,
+  `activate_grant`, `revoke_grant`, `consent`, `put_consent` and
+  `revoke_consent`: a host's own grant store implements them (ADR-0012's
+  contract), or keeps `MemoryGrantStore`.
+- `AuditPoint` gains `Authorize`; a host's exhaustive `match` names it.
+- `ClientError` gains `InvalidRedirectUri { id, uri }`; a host's
+  exhaustive `match` names it. `Clients::new` returns it for every
+  redirect URI in a client's list that is not written exactly as it
+  parses (`Url::parse(uri)?.as_str() == uri`), since matching is exact:
+  trailing whitespace, `https:host/cb` (which a browser resolves against
+  the issuer), an upper-case scheme or host, a default port, an empty
+  path or a character the parser percent-encodes. A host registers the
+  parsed form, such as `https://app.test/` for `https://app.test`.
+- The token endpoint now serves `grant_type=authorization_code`, which
+  was `unsupported_grant_type`, and the authorization server metadata
+  changes as listed under Added.
+- A `Token` audit record's `subject` is no longer always the client. For
+  the authorization code grant, from the take of the code on (an issued
+  token, and a refusal after the take), it is the person the code was
+  issued to, with her upstream `issuer`; the client is in `client_id`.
+  A host that reads `subject` at `AuditPoint::Token` as the client reads
+  `client_id`.
 - `Janiform::with_authorization_server` takes the clients and the grant
   store: `(server, scopes, clients, grants, keys)`. A host with no
   clients passes `Clients::new([])?` and a `MemoryGrantStore` or its own

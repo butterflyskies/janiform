@@ -3,8 +3,9 @@
 # (ADR-0003): the tier-1 tables in the module docs of
 # tests/token_model.rs (invariants 23, 4, 6 and 26), tests/grant_store.rs
 # (23 and the issuance limit, D35), tests/token_issuance.rs (D35),
-# tests/token_audit.rs (28) and tests/token_endpoint.rs (27), with the
-# other mutants those docs list.
+# tests/token_audit.rs (28) and tests/token_endpoint.rs, with the other
+# mutants those docs list. Invariant 27's mutant is in
+# scripts/mutants-authorize.sh.
 #
 # Run from the repository root, or the root of an extracted tree (no
 # network and no .git needed; the crates must be in cargo's cache):
@@ -419,15 +420,10 @@ mutant issue-tag-random issuer.rs \
 
 # ----- tests/token_endpoint.rs -----
 
-# 27, cookie: /token refuses a request that carries a cookie.
-mutant 27-cookie token.rs \
-    's#^    if !form {$#    if !form || headers.contains_key(header::COOKIE) {#' \
-    token_endpoint
-
-# 27, the token's client_id changed when a Cookie header is present.
-mutant 27-cookie-token token.rs \
-    's#^        client_id: id,$#        client_id: if headers.contains_key(header::COOKIE) { format!("{id}x") } else { id },#' \
-    token_endpoint
+# 27: 27-cookie and 27-cookie-token are retired as equivalent mutants
+# since D45's route table strips cookies on cookie-free routes, so /token
+# never sees one; invariant 27 is held by 27-token-cookie in
+# scripts/mutants-authorize.sh (tests/token_code.rs).
 
 # D19a, the issuer-path shadow check in compose disabled.
 mutant d19a-shadow lib.rs \

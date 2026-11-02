@@ -527,6 +527,80 @@ async fn compose_clients(
     (jf, router)
 }
 
+/// The code, grant and consent operations of [`GrantStore`] (#25
+/// increment 3), passed to the store in `self.$inner`, for the wrapping
+/// stores here, which change only the operations of increment 2.
+#[macro_export]
+macro_rules! delegate_code_ops {
+    ($inner:ident) => {
+        fn put_code(
+            &self,
+            code: janiform::CodeRecord,
+            now: std::time::SystemTime,
+        ) -> janiform::BoxFut<'_, Result<janiform::CodePut, janiform::GrantStoreError>> {
+            self.$inner.put_code(code, now)
+        }
+
+        fn take_code<'a>(
+            &'a self,
+            digest: &'a janiform::TokenDigest,
+            grant: &'a janiform::GrantId,
+            now: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<janiform::CodeTake, janiform::GrantStoreError>> {
+            self.$inner.take_code(digest, grant, now)
+        }
+
+        fn activate_grant<'a>(
+            &'a self,
+            grant: &'a janiform::GrantId,
+            refresh: Option<janiform::TokenDigest>,
+            live_until: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<janiform::GrantActivation, janiform::GrantStoreError>> {
+            self.$inner.activate_grant(grant, refresh, live_until)
+        }
+
+        fn revoke_grant<'a>(
+            &'a self,
+            grant: &'a janiform::GrantId,
+        ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
+            self.$inner.revoke_grant(grant)
+        }
+
+        fn consent<'a>(
+            &'a self,
+            issuer: &'a janiform::IssuerId,
+            subject: &'a janiform::SubjectId,
+            client: &'a janiform::ClientId,
+            resource: &'a str,
+        ) -> janiform::BoxFut<'a, Result<Option<Vec<String>>, janiform::GrantStoreError>> {
+            self.$inner.consent(issuer, subject, client, resource)
+        }
+
+        fn put_consent<'a>(
+            &'a self,
+            issuer: &'a janiform::IssuerId,
+            subject: &'a janiform::SubjectId,
+            client: &'a janiform::ClientId,
+            resource: &'a str,
+            scope: &'a [String],
+        ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
+            self.$inner
+                .put_consent(issuer, subject, client, resource, scope)
+        }
+
+        fn revoke_consent<'a>(
+            &'a self,
+            issuer: &'a janiform::IssuerId,
+            subject: &'a janiform::SubjectId,
+            client: &'a janiform::ClientId,
+            resource: &'a str,
+        ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
+            self.$inner
+                .revoke_consent(issuer, subject, client, resource)
+        }
+    };
+}
+
 /// The error the failing stores below report.
 #[derive(Debug, thiserror::Error)]
 #[error("the test store is down")]
@@ -589,6 +663,8 @@ impl GrantStore for FailingGrantStore {
             self.inner.charge_issuance(client, limit, instance, now)
         }
     }
+
+    crate::delegate_code_ops!(inner);
 }
 
 /// A memory grant store that records the `jti` of every `use_assertion`
@@ -658,6 +734,8 @@ impl GrantStore for CountingGrantStore {
             Ok(got)
         })
     }
+
+    crate::delegate_code_ops!(inner);
 }
 
 /// A memory key store whose `load` and `replace` fail once `fail` is set.
@@ -832,6 +910,7 @@ pub async fn session_cookie(sessions: &MemorySessionStore, subject: &str) -> Str
             subject: janiform::SubjectId::new(subject),
             issuer: janiform::IssuerId::new(UPSTREAM),
             expires_at: t0() + Duration::from_secs(86_400),
+            auth_time: None,
         })
         .await
         .unwrap();

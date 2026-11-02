@@ -18,6 +18,14 @@ pub struct SessionRecord {
     pub issuer: IssuerId,
     /// The session is invalid at and after this instant.
     pub expires_at: SystemTime,
+    /// When the upstream provider authenticated the subject: the ID
+    /// token's signed `auth_time`, when it carried one (D18a). Neither the
+    /// callback's time nor the cookie's age stands for it. The callback
+    /// records it from the verified ID token; a host's freshness
+    /// requirement
+    /// ([`AuthorizationServerConfig::with_max_auth_age`](crate::AuthorizationServerConfig::with_max_auth_age))
+    /// refuses a session with none.
+    pub auth_time: Option<SystemTime>,
 }
 
 impl SessionRecord {

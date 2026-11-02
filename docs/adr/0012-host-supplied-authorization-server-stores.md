@@ -20,8 +20,25 @@ retry_after } | ClockDisputed { behind, retry_after }` (design page,
 D35), with `IssuanceLimit`, `IssuanceBucket`, `IssuanceCharge` and
 `InstanceId`, in `MemoryGrantStore` and the
 same contract tests (a worked sequence, a model of random charges,
-and parallel charges). The rest of `GrantStore`, the browser-leg table
-and their contract tests are not built.
+and parallel charges). Increment 3 built the code, grant and consent
+operations: `put_code(code, now) -> Stored | AtCapacity`,
+`take_code(digest, grant, now) -> Fresh | Redeemed { grant } | Unknown
+| AtCapacity`, `activate_grant(grant, refresh, live_until) -> Activated |
+Revoked`, `revoke_grant`, and `consent`, `put_consent` and
+`revoke_consent` (D13), with `TokenDigest`, `GrantId`, `CodeRecord`, the
+admission caps in `MemoryGrantStore` (`with_caps`, defaults
+`DEFAULT_CODE_CAP` per client and `DEFAULT_GRANT_CAP`;
+`with_principal_code_cap`, default `DEFAULT_PRINCIPAL_CODE_CAP`, the
+codes one principal may hold at one client, far below the client's,
+D54), and the browser-leg table
+in process (`src/consent.rs`). `put_code` takes `now`, which the design
+did not name, so the store can tell which codes are live. A `Pending`
+grant counts toward the cap of live grants (D38, proposed), and no grant
+counts past its bound (D47, below). Their tests
+are `tests/grant_store_codes.rs` (the caps as models), and
+`tests/code_replay.rs` (the race below). Refresh, `rotate_refresh`,
+`revoke_subject`, the revocation list and the contract tests a host can
+run against its own store are increment 5's.
 
 ## Context
 As an authorization server (see [the design](../authorization-server.md)),
@@ -80,9 +97,11 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     a grant record with that id appears as `Pending`. The tombstone lives
     until the code's expiry, so a second redemption is told `Redeemed {
     grant }` and not `Unknown`, and revokes that grant.
-  - `activate_grant(grant, refresh)` is compare-and-set `Pending →
-    Active`, storing the first refresh token in the same step. It fails
-    on `Revoked`. A replay that revokes a `Pending` grant therefore wins:
+  - `activate_grant(grant, refresh, live_until)` is compare-and-set
+    `Pending → Active`, storing the first refresh token and `live_until`
+    in the same step. It fails on `Revoked`, and on a grant the store
+    does not hold, one it forgot once it was no longer live included
+    (D47). A replay that revokes a `Pending` grant therefore wins:
     the first redemption's activation fails, it answers `invalid_grant`,
     and no token is sent.
   - `rotate_refresh(presented, next, now)` succeeds only when `presented`
@@ -101,7 +120,10 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     linearizable step, so the two are ordered by the store (design, D12).
   - `charge_issuance(client, limit, instance, now)` takes one charge
     from two token buckets in one step, the deployment's and `client`'s
-    share, or from neither (D12a, D35). The store keeps a clock, the
+    share, or from neither (D12a, D35). Every call charges both: a
+    public client's redemption too, once its take is fresh and checks 3
+    to 7 have passed, and nothing before (D49, the maintainer's answer
+    to Decision 3). The store keeps a clock, the
     time of its last charge. A caller more than 60 s (`MAX_CLOCK_SKEW`)
     behind it is answered `ClockDisputed` and moves nothing, until the
     dispute of its `instance` (an id janiform makes once per composed
@@ -130,9 +152,20 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
   - **Admission limits.** Authentication bounds who writes, not how
     often. The store holds a cap on live codes and on live grants, per
     principal and per client: `put_code`, and the grant reservation in
-    `take_code`, are refused once either cap is reached. The cap is part
+    `take_code`, are refused once either cap is reached. A principal's
+    codes are counted at each client apart (D54). The cap is part
     of the contract, not an in-process counter, so it holds across
-    instances.
+    instances. A code is live from `put_code` until it is taken or its
+    expiry; a grant is live while `Pending` or `Active` (D38: `Pending`
+    counts), until it is revoked, and no longer than its bound (D47): a
+    `Pending` grant until its code's expiry plus 60 s
+    (`ASSERTION_KEPT_AFTER_EXP`), an `Active` one until the `live_until`
+    its activation stored, dead at that instant on the caller's clock.
+    A store may forget a grant once it is not live. `take_code` refused
+    at the cap spends the code, and no grant appears. The token endpoint
+    revokes, best-effort, the grant of a redemption refused after its
+    take (D48), so the bound is the backstop, not the usual way a grant
+    stops counting.
   - `SigningKeyStore::replace(expected_generation, ring)` writes only if
     the stored ring still has `expected_generation` (compare and set).
     `load()` on a store never written returns the empty ring with

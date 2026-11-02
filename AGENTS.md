@@ -203,8 +203,10 @@ here weakens what a refusal, a forged logout or a full table may change.
     `OnAuditFailure` is not consulted and janiform fails closed itself: an
     unacknowledged Allow is `CheckError::AuditUnacknowledged` (32;
     ADR-0007; ADR-0006, "No timeout").
-19. **The audit points are login, callback, logout, check and the token
-    endpoint** (`AuditPoint::Token`, D27; it writes before it signs). The
+19. **The audit points are login, callback, logout, check, the token
+    endpoint** (`AuditPoint::Token`, D27; it writes before it signs)
+    **and the consent answer** (`AuditPoint::Authorize`, D27; it writes
+    before it creates the code). The
     principal layer is not one (ADR-0001; `AuditPoint` in `src/audit.rs`;
     test `the_principal_layer_never_writes_audit_records`). Each point
     follows the failure contract of its own operation (ADR-0001).
@@ -409,13 +411,20 @@ src/issuer.rs     AuthorizationServer: config checks, the signer's ring read wit
                   src/issuer/ holds its in-crate tests (models, oracle, round trip)
 src/clients.rs    Client (private_key_jwt; scopes, resources, client_credentials),
                   Clients, ClientError: pre-registered clients (ADR-0016)
-src/grants.rs     GrantStore (use_assertion, charge_issuance), AssertionUse,
-                  IssuanceLimit, IssuanceBucket, IssuanceCharge, InstanceId,
-                  GrantStoreError, MemoryGrantStore (ADR-0012, D21, D35)
-src/token.rs      the authorization server's routes for compose(): /token
+src/grants.rs     GrantStore (use_assertion, charge_issuance; put_code, take_code,
+                  activate_grant, revoke_grant, consents), AssertionUse,
+                  IssuanceLimit, IssuanceBucket, IssuanceCharge,
+                  InstanceId, TokenDigest, GrantId, CodeRecord, GrantStoreError,
+                  MemoryGrantStore and its admission caps (ADR-0012, D21, D35,
+                  D38, D47, D49, D54)
+src/token.rs      the authorization server's routes for compose(), built through
+                  a route table of cookie-free and cookie routes (D45): /token
                   (client credentials, private_key_jwt, the issuance charge and
-                  its 503, D35), /jwks, the RFC 8414 metadata route, the Token
-                  audit point (#25 increment 2)
+                  its 503, D35; the authorization code grant), /jwks, the RFC
+                  8414 metadata route, the Token audit point (#25 increments 2, 3)
+src/consent.rs    /authorize, the pending-authorization table, GET and POST
+                  /consent, ConsentRenderer and the default page, remembered
+                  consent, freshness, the Authorize audit point (#25 increment 3)
 src/own_keys.rs   OwnKeys: the validator's copy of the key ring, its monotonic
                   deadline and reloads (D28)
 src/published_keys.rs  PublishedKeys: the snapshot /jwks serves, refreshed at most
@@ -431,9 +440,11 @@ src/audit.rs      AuditMode, AuditPoint, AuditOutcome, AuditRecord, AuditSink,
                   OnAuditFailure, OnFail, AuditError
 src/jwks.rs       KeySet: the cached signing key set (ArcSwap) and its refetch on an
                   unknown header kid (ADR-0008); Keys: ID token verification over it
-src/oidc.rs       discovery, /login, /callback, /logout, pending-login table, Reserved
-                  guard, audit write and trace, OidcError, LOGIN_COOKIE, LOGIN_TTL,
-                  MAX_PENDING_LOGINS; unit tests that need crate internals
+src/oidc.rs       discovery (once per handle, SharedOidc), /login and Oidc::start,
+                  /callback (and its continuation to consent, D17), /logout,
+                  pending-login table, Reserved guard, audit write and trace,
+                  OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS; unit
+                  tests that need crate internals
 src/check.rs      Action, Resource, EntityRef, FactValue, Facts (entity_of), Decision,
                   Checked, CheckError; principal-to-Cedar mapping, evaluate (deny on
                   error); Janiform::with_policies(), Janiform::check() and its audit

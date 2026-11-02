@@ -399,9 +399,18 @@ async fn a_refetch_is_logged_with_counts_and_never_a_key_id() {
     for e in &events {
         let mut keys: Vec<_> = e.keys().map(String::as_str).collect();
         keys.sort_unstable();
+        // `level` and `target` are the harness's own keys
+        // (`tests/common/trace.rs`), not fields janiform logged.
         assert_eq!(
             keys,
-            ["keys_after", "keys_before", "message", "outcome", "target"]
+            [
+                "keys_after",
+                "keys_before",
+                "level",
+                "message",
+                "outcome",
+                "target"
+            ]
         );
     }
 }

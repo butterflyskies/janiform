@@ -21,6 +21,7 @@ mod check;
 mod clients;
 mod clock;
 mod config;
+mod consent;
 mod cookie;
 mod grants;
 mod issuer;
@@ -49,10 +50,15 @@ pub use config::{
     DEFAULT_ISSUANCE_RATE, DEFAULT_JWKS_REFETCH_INTERVAL, DEFAULT_KEY_PUBLISH_LEAD,
     DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD, DEFAULT_REQUEST_TIMEOUT,
 };
+pub use consent::{
+    ConsentRenderer, ConsentScope, ConsentView, AUTHORIZE_COOKIE, MAX_PENDING_AUTHORIZATIONS,
+    MAX_STATE_BYTES,
+};
 pub use grants::{
-    AssertionUse, GrantStore, GrantStoreError, InstanceId, IssuanceBucket, IssuanceCharge,
-    IssuanceLimit, MemoryGrantStore, ASSERTION_KEPT_AFTER_EXP, DISPUTE_WINDOW, MAX_CLOCK_SKEW,
-    MAX_JTI_BYTES,
+    AssertionUse, CodePut, CodeRecord, CodeTake, GrantActivation, GrantId, GrantStore,
+    GrantStoreError, InstanceId, IssuanceBucket, IssuanceCharge, IssuanceLimit, MemoryGrantStore,
+    TokenDigest, ASSERTION_KEPT_AFTER_EXP, DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP,
+    DEFAULT_PRINCIPAL_CODE_CAP, DISPUTE_WINDOW, MAX_CLOCK_SKEW, MAX_JTI_BYTES,
 };
 pub use issuer::SigningKeyError;
 pub use keys::{
@@ -84,6 +90,11 @@ pub struct Janiform {
     clock: Arc<dyn Clock>,
     policies: Option<Arc<dyn PolicyStore>>,
     authorization_server: Option<Arc<issuer::AuthorizationServer>>,
+    consent_renderer: Option<Arc<dyn ConsentRenderer>>,
+    /// The handle's one OpenID Connect client, discovered at first use and
+    /// shared by [`Janiform::routes`] and the authorization server's routes
+    /// (#25 increment 3).
+    oidc: Arc<tokio::sync::OnceCell<Arc<oidc::Oidc>>>,
 }
 
 impl Janiform {
@@ -107,7 +118,25 @@ impl Janiform {
             clock: Arc::new(SystemClock),
             policies: None,
             authorization_server: None,
+            consent_renderer: None,
+            oidc: Arc::default(),
         })
+    }
+
+    /// The handle's shared OpenID Connect client, discovered with this
+    /// handle's settings at its first use.
+    fn shared_oidc(&self) -> oidc::SharedOidc {
+        oidc::SharedOidc::new(
+            self.oidc.clone(),
+            self.config.provider.clone(),
+            self.sessions.clone(),
+            self.clock.clone(),
+            self.config.session_ttl,
+            self.audit.clone(),
+            self.authorization_server
+                .as_ref()
+                .and_then(|a| a.config.max_auth_age()),
+        )
     }
 
     /// Replaces the clock session expiry is judged against and audit records
@@ -249,6 +278,10 @@ impl Janiform {
             audit: self.audit.clone(),
             clock_warned: std::sync::Mutex::new(None),
             instance: crate::grants::InstanceId::random(),
+            sessions: self.sessions.clone(),
+            oidc: self.shared_oidc(),
+            authorizations: Arc::default(),
+            renderer: self.consent_renderer.clone(),
         });
         let metadata_path = format!("{}{path}", token::AUTHORIZATION_SERVER_METADATA_PATH);
         Ok(axum::Router::new()
@@ -259,6 +292,18 @@ impl Janiform {
             .nest_service(path, token::issuer_router(endpoint.clone()))
             .merge(token::metadata_router(endpoint, &metadata_path))
             .fallback_service(app))
+    }
+
+    /// Renders the consent page with the host's `renderer` instead of
+    /// janiform's plain default (D14). Janiform still sets the page's
+    /// headers; escaping is the renderer's job. Give it before
+    /// [`Janiform::compose`], which builds the consent route with it.
+    ///
+    /// The design names the trait but not where a host gives it; this
+    /// builder's name is provisional.
+    pub fn with_consent_renderer(mut self, renderer: Arc<dyn ConsentRenderer>) -> Self {
+        self.consent_renderer = Some(renderer);
+        self
     }
 
     /// Rotates the authorization server's signing key at once, for every
@@ -455,20 +500,19 @@ impl Janiform {
     /// `/auth/callback`. Handlers never see tokens or claims: once a
     /// request carries a session, they receive a [`Principal`].
     ///
+    /// The provider is discovered once per handle, at the first call of
+    /// `routes` or the first sign-in the authorization server starts
+    /// ([`Janiform::compose`]); every router `routes` returns, and the
+    /// authorization server, share that one client and its table of
+    /// pending logins. A failed discovery is not kept: the next call tries
+    /// again.
+    ///
     /// # Errors
     ///
     /// [`OidcError`] when the configured URLs are invalid, discovery fails,
     /// or the provider cannot do PKCE with S256.
     pub async fn routes(&self) -> Result<axum::Router, OidcError> {
-        let oidc = oidc::Oidc::discover(
-            &self.config.provider,
-            self.sessions.clone(),
-            self.clock.clone(),
-            self.config.session_ttl,
-            self.audit.clone(),
-        )
-        .await?;
-        Ok(oidc.router())
+        Ok(self.shared_oidc().get().await?.router())
     }
 }
 

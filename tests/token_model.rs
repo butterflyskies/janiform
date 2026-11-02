@@ -40,8 +40,10 @@
 //!   alone, no description (AGENTS.md section 5.3).
 //!
 //! The order of the checks is the model's: the request's shape
-//! (`invalid_request`, then `unsupported_grant_type`), then client
-//! authentication, then the grant, the resource and the scope, as the
+//! (`invalid_request`), then client authentication, then, for an
+//! authorization code request with no `code`, `invalid_request`
+//! (increment 3), and for client credentials the grant, the resource and
+//! the scope, as the
 //! design page numbers them ("Request flows, Client credentials"). Issued
 //! tokens are checked by the increment 1 oracle (`ring`, no JWT crate),
 //! and opened at the MCP resource through the real layer.
@@ -89,7 +91,10 @@ use common::token::{
 #[derive(Debug, Clone, Copy)]
 enum Grant {
     ClientCredentials,
-    /// A grant this increment does not serve: `unsupported_grant_type`.
+    /// The authorization code grant (increment 3), sent with no `code`: it
+    /// authenticates the client as client credentials does, `jti` used
+    /// included, then is `invalid_request`. Its codes are
+    /// `tests/authorize_model.rs`'s.
     AuthorizationCode,
     /// No `grant_type`: `invalid_request`.
     Missing,
@@ -548,8 +553,7 @@ impl Model {
         let unauthorized = StatusCode::UNAUTHORIZED;
         match r.grant {
             Grant::Missing | Grant::Twice => return Error(bad_request, "invalid_request"),
-            Grant::AuthorizationCode => return Error(bad_request, "unsupported_grant_type"),
-            Grant::ClientCredentials => {}
+            Grant::AuthorizationCode | Grant::ClientCredentials => {}
         }
         let Auth::Assertion(Shape::Valid(_)) = r.auth else {
             return Error(unauthorized, "invalid_client");
@@ -567,6 +571,10 @@ impl Model {
             return Error(unauthorized, "invalid_client");
         }
         self.used.insert(key, exp);
+        if matches!(r.grant, Grant::AuthorizationCode) {
+            // No `code`: refused once the client has authenticated.
+            return Error(bad_request, "invalid_request");
+        }
         if !client.client_credentials {
             return Error(bad_request, "unauthorized_client");
         }
