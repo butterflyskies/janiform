@@ -661,11 +661,12 @@ cargo deny check                                      # advisories, bans, licens
   sentence stating the behaviour ("fix: a forged logout changes nothing").
   The body says why. Docs and ADR updates are separate commits within the
   same PR.
-- **PRs** (Recommendation, from the merged PRs #1, #2, #4, #6, #10 and
-  #11): one increment of the plan per PR (PR 1, 2a, 2b, 3, 4a, 4b), each a
-  series of commits merged with a merge commit. Fixes made after review are
-  added as new
-  commits (the `fix:` commits in PR 2b and PR 3), not squashed away. The
+- **PRs** (the maintainer's rule): every commit on `main` is one logical
+  change, atomic and bisectable. A PR should be one change, and is usually
+  squashed when it merges. Where squashing would lose fidelity, it is merged
+  with a merge commit or split into several PRs; a merge commit puts each of
+  the PR's commits on `main`, so each must build and pass on its own. One
+  increment of the plan per PR (PR 1, 2a, 2b, 3, 4a, 4b). The
   existing branches are named `<owner>/prN-topic`. When an increment is large,
   split it, as PR 2 was split into 2a and 2b, and PR 4 into 4a and 4b.
 
