@@ -1,5 +1,5 @@
 //! Client registration by Client ID Metadata Documents (CIMD, #25
-//! increment 4; ADR-0016, D55 to D71): a `client_id` that is an `https`
+//! increment 4; ADR-0016, D55 to D72): a `client_id` that is an `https`
 //! URL names a document the client publishes there, which janiform fetches
 //! under bounds and validates before `/authorize` trusts it.
 //!
@@ -9,8 +9,9 @@
 //! - [`address`]: the addresses a fetch may reach (D59).
 //! - [`transport`]: the fetch itself, its bounds and its seam (D60, D70).
 //! - [`document`]: what a document must hold (D65, D66).
-//! - [`cache`]: the resolver over the transport: the cache, the attempt
-//!   interval, shared and capped fetches (D60, D61).
+//! - [`cache`]: the resolver over the transport: the cache and its
+//!   revalidation, the attempt interval, the per-client fetch cap, shared
+//!   and capped fetches (D60, D61, D72).
 //!
 //! [`Cimd`] is one instance's share: `/authorize` resolves an id through
 //! it, and `/token` only checks an id's syntax with it, never fetching

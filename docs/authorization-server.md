@@ -1604,8 +1604,8 @@ rule ends it.
 
 **Client ID Metadata Documents (increment 4)**
 
-Proposed with increment 4, for review with D55 to D71 (D57 is decided;
-invariant 43 rests on it). "The draft" is
+Proposed with increment 4, for review with D55 to D72 (D57 and D72 are
+decided; invariant 43 rests on D57). "The draft" is
 draft-ietf-oauth-client-id-metadata-document-03. Tier 1 (ADR-0003) is
 marked; each tier-1 invariant records its mutant in its model test's
 module doc.
@@ -1630,11 +1630,16 @@ module doc.
     `client_id` within the attempt interval on the host clock: the
     attempt is stamped before the fetch is awaited, so a fetch whose
     caller went away uses the interval too (as ADR-0008's refetch does),
-    and the stamp is cleared when the fetch answers a valid document, so
-    a document marked `no-store`, `private` or `no-cache` does not lock
-    its client's users out. Concurrent requests for one `client_id`
-    share one fetch, and at most the attempt cap, 1,000 attempts, is
-    remembered per instance, the oldest forgotten first (D60).
+    and its hold is released when the fetch answers a valid document, so
+    a document that may not be reused does not lock its client's users
+    out. At most the fetch cap, 50 fetches of one `client_id`'s document,
+    revalidations included, start in its window, one attempt interval
+    from its first fetch, whatever its headers ask; a request past it is
+    answered 503 with no fetch, never with a stored document its headers
+    forbid reusing (D72). Concurrent requests for one `client_id`
+    share one fetch, and count once. At most the attempt cap, 1,000
+    attempts, is remembered per instance, the oldest forgotten first;
+    the fetch cap's counts are held in the same attempts (D60, D72).
 34. (tier 1) A document is accepted only if all of these hold, and any
     other is refused, with a stable tag, and never cached:
     - status 200 and a JSON content type (`application/json`, or a
@@ -1654,11 +1659,16 @@ module doc.
       `authorization_code` and `code` leaves something (the draft,
       sections 4, 4.1, 5 and 6; D65, D66).
 35. A cache entry is a valid document only. It expires on the host clock
-    within D61's floor and ceiling; a response marked `no-store`,
-    `private` or `no-cache` is never reused; a failure never enters the
-    cache, and an expired entry is never used, whatever the refetch
-    returns. The cache holds at most its capacity. A changed
-    `redirect_uris` is seen once the entry expires and not before.
+    within D61's floor and ceiling. A response marked `no-store` or
+    `private` is never kept, since the cache is shared. One marked
+    `no-cache` is kept only with a validator, and is never reused
+    without a conditional request first. An expired entry is used again
+    only when a conditional request for it is answered 304, never when
+    the refetch fails or answers anything else, and a 304 to a request
+    that sent no validator is a fetch error (D72). A failure never
+    enters the cache. The cache holds at most its capacity. A changed
+    `redirect_uris` is seen once the entry expires and not before, or,
+    for `no-cache`, at the next request.
 36. At `/authorize`, a fetch or validation failure answers janiform's
     error page, 400, or 503 for a transient failure or an instance over
     its fetch bounds, never a redirect (invariant 14). The redirect URI
@@ -2090,18 +2100,20 @@ cache), the client's name and logo on the consent page, and the CIMD
 client always seeing the page (D13). From here real MCP clients connect
 without pre-registration. DCR as its own PR only if a named client
 needs it.
-Proposed with it: invariants 32 to 43 and D55 to D71, D57 decided; the logo would
+Proposed with it: invariants 32 to 43 and D55 to D72, D57 and D72 decided; the logo would
 move to its own PR (D56, a question for the maintainer). Tests prove:
 the address table at both edges of every block and the embedded IPv4 of
 mapped and NAT64 forms, by a property against a bit-pattern oracle
 written apart from the code (32); the transport against real loopback
 sockets through the `cfg(test)` constructor (D70): a redirect, the size
 cap by `Content-Length` and by a chunked body, a slow body and a hung
-server, the request's headers, a rebinding resolver, an environment
-proxy (32, 33); the `client_id` table, one case per rule beside a valid
-control (32, 41, 42); one field off a valid document, each refused with
-its tag (34); the cache and the attempt interval by a model test on
-`ManualClock`, with shared, dropped and over-cap fetches (33, 35); and
+server, the request's headers, the conditional headers and a 304, a
+rebinding resolver, an environment proxy (32, 33, 35); the `client_id`
+table, one case per rule beside a valid control (32, 41, 42); one field
+off a valid document, each refused with its tag (34); the cache, the
+attempt interval and the fetch cap by a model test on `ManualClock`,
+with shared, dropped and over-cap fetches, and revalidation by example
+tests over the fake (33, 35); and
 the whole flow over a fake transport (36 to 42).
 
 **5. Refresh, grants and revocation.** `refresh_token` grant with
@@ -2215,8 +2227,8 @@ reasoning.
 | D57 | Store flooding with free client ids | **Decided:** charge the principal, not the free id. A second, larger cap of live codes per principal across all clients in `put_code`, pre-registered clients included (100 in `MemoryGrantStore`; invariant 43). A CIMD client's redemption is charged to its principal's issuance share, `IssuanceShare::Principal`, not to a share of its id; a pre-registered client keeps its own. Both change the `GrantStore` contract. A principal is an issuer and subject, so a workload identity fits the same keys later | The stores |
 | D58 | Turning CIMD on | Proposed (increment 4): off unless the host calls `Janiform::with_client_metadata_documents(policy)` (name provisional) before `compose`, in either order with `with_authorization_server`, `compose` checking the ceiling against the server it holds; without it nothing is ever fetched and the metadata has no `client_id_metadata_document_supported` | Host-facing surface |
 | D59 | Which addresses a fetch may reach | Proposed (increment 4): global unicast only. Refused, IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4` (multicast), `240.0.0.0/4`, `255.255.255.255/32`. IPv6: everything outside `2000::/3` (so `::`, `::1`, `100::/64`, `fc00::/7`, `fe80::/10`, `ff00::/8`, `5f00::/16`, `64:ff9b:1::/48` and the rest), and inside it `2001::/23`, `2001:db8::/32`, `2002::/16`, `3fff::/20`; `::ffff:0:0/96` and `64:ff9b::/96` are judged by the IPv4 address they embed. Checked against IANA's special-purpose registries (both updated 2025-10-09); the few globally reachable assignments inside `192.0.0.0/24` and `2001::/23` (anycast, AMT, AS112, ORCHIDv2, DETs) are refused with their blocks, as no client document is served from them. Applied to every resolved address and to IP-literal hosts; any port (the draft allows one). No loopback relaxation in the product; the tests use a `cfg(test)` constructor (D70) | Security invariants |
-| D60 | Fetch bounds | Proposed (increment 4): 5,120 bytes by default (the draft's number, section 10.11), with a host-settable maximum, a document of exactly the cap read and a longer one refused; connect 3 s and total 5 s, the body included, since a browser waits (ADR-0005's provider timeouts are too slow here); at most 16 fetches in flight per instance, a request over it 503; after a failed attempt (a fetch error or a refused document), none other for that `client_id` within 10 s on the host clock, stamped before the await and cleared when the fetch answers a valid document, so a fetch whose caller went away still counts, and an uncacheable document (D61) can be fetched again at the next sign-in rather than letting anyone who hits `/authorize` every 10 s lock its client's users out. The in-flight cap and the shared fetch bound how many such fetches run at once, not how often: a valid document that is not kept is fetched again at every `/authorize` request that does not join one already in flight, with no interval between them (whether a success should hold a short interval of its own is open with the maintainer); at most 1,000 attempts remembered per instance, the oldest forgotten first, with no request's work depending on how many are held (a forgotten id may be fetched again inside its interval, still under the in-flight cap); concurrent requests for one id share one fetch; no decompression. Trade-off, the 16 slots: about 3 requests a second of distinct ids at hosts that drip their answer for the full 5 s fill them, so every client whose document is not cached gets 503 meanwhile; cached clients and pre-registered ones are unaffected. Trade-off, name lookups: each runs on its own OS thread, which outlives the timeout, so a nameserver that never answers can keep on the order of 100 lookup threads alive at once, bounded by the 16 slots and the system resolver's own retries, not small | Security invariants |
-| D61 | Caching documents | Proposed (increment 4): `no-store`, `private` and `no-cache` mean "do not reuse", as the cache is shared between people; otherwise `s-maxage`, then `max-age`, on the host clock; with neither, 5 minutes; every lifetime held between a floor of 60 s and a ceiling of 1 h (so `max-age=0` is kept 60 s); at most 1,000 entries per instance; errors and invalid documents never cached; an expired entry never used, even when the refetch fails (the draft, section 6.1). Within the attempt interval of a failed attempt with nothing reusable, the request is answered 503 without a fetch; a valid document that may not be reused is fetched again at each request (D60) | Security invariants |
+| D60 | Fetch bounds | Proposed (increment 4): 5,120 bytes by default (the draft's number, section 10.11), with a host-settable maximum, a document of exactly the cap read and a longer one refused; connect 3 s and total 5 s, the body included, since a browser waits (ADR-0005's provider timeouts are too slow here); at most 16 fetches in flight per instance, a request over it 503; after a failed attempt (a fetch error or a refused document), none other for that `client_id` within 10 s on the host clock, stamped before the await and cleared when the fetch answers a valid document, so a fetch whose caller went away still counts, and a document that may not be reused (D61) can be fetched again at the next sign-in rather than letting anyone who hits `/authorize` every 10 s lock its client's users out. The in-flight cap and the shared fetch bound how many fetches run at once, and the fetch cap how often: at most 50 fetches of one `client_id`'s document, revalidations included, in a window of 10 s from its first, whatever its headers ask, and past it 503 (D72); at most 1,000 attempts remembered per instance, the fetch cap's counts among them, the oldest forgotten first, with no request's work depending on how many are held (a forgotten id may be fetched again inside its interval, and starts a new count, still under the in-flight cap); concurrent requests for one id share one fetch; no decompression. Trade-off, the 16 slots: about 3 requests a second of distinct ids at hosts that drip their answer for the full 5 s fill them, so every client whose document is not cached gets 503 meanwhile; cached clients and pre-registered ones are unaffected. Trade-off, name lookups: each runs on its own OS thread, which outlives the timeout, so a nameserver that never answers can keep on the order of 100 lookup threads alive at once, bounded by the 16 slots and the system resolver's own retries, not small | Security invariants |
+| D61 | Caching documents | Proposed (increment 4): `no-store` and `private` mean "do not keep", as the cache is shared between people; `no-cache` means "keep, and revalidate before each reuse" (D72); otherwise `s-maxage`, then `max-age`, on the host clock; with neither, 5 minutes; every lifetime held between a floor of 60 s and a ceiling of 1 h (so `max-age=0` is kept 60 s); at most 1,000 entries per instance; errors and invalid documents never cached; an expired entry never used, even when the refetch fails (the draft, section 6.1), except on a 304 to its conditional request (D72). Within the attempt interval of a failed attempt, or past the fetch cap, with nothing reusable, the request is answered 503 without a fetch; a valid document that may not be reused is fetched again at each request, under the fetch cap (D60, D72) | Security invariants |
 | D62 | A redirect from the document's URL | Proposed (increment 4): settled by the draft (section 6): any 3xx is an error, and no second request is made | Security invariants |
 | D63 | `/token` for a CIMD client | Proposed (increment 4): no fetch at `/token`, an unauthenticated endpoint that should cause no outbound request. A `client_id` that passes D64 with CIMD on, and names no pre-registered client, is taken as method `none`; step 3 (the code was issued to this id) and PKCE do the rest. Revisited in increment 5, where the draft's section 6.1 bears on refresh tokens and a changed document | Request flows |
 | D64 | `client_id` syntax | Proposed (increment 4): the draft's section 3 (`https`, no userinfo, a path other than `/`, no dot segments, no fragment), and further: no query; the string must equal its own parse (`Url::as_str`), so an uppercase host, `:443`, `/a/../b` or a trailing space is refused, without janiform normalizing (the draft: "MUST NOT normalize"); at most 2,048 bytes; not the issuer, not on the issuer's origin, not the upstream issuer (section 10.1); a host given as an IP literal in D59's refused table is refused here, so such an id is never recorded against the attempt interval or fetched (the fetch checks it again). A pre-registered id of that shape stays pre-registered | Security invariants |
@@ -2227,6 +2239,7 @@ reasoning.
 | D69 | Auditing CIMD | Proposed (increment 4): no new audit point. A fetch's outcome is a `tracing` event with a tag, as ADR-0008's refetch is; the `Authorize` record already carries the client id. No body is ever logged, and the id is length-capped and escaped wherever it is | Audit |
 | D70 | The test seam for fetches | Proposed (increment 4): a crate-internal transport trait with a fake, and a `cfg(test)` constructor of the real transport that allows loopback, which no release build contains; whole-flow tests in `src/`, as `src/issuer/harness.rs` is. Not a `#[doc(hidden)]` public hook, which would be a way to switch the address policy off | Increment plan, 4 |
 | D71 | A CIMD id that is also pre-registered | Proposed (increment 4): the pre-registered client wins and nothing is fetched; `Clients::new` is unchanged | ADR-0016 |
+| D72 | A document that may not be reused, and how often it is fetched | **Decided:** three rules. First, `no-store` and `private` are never kept, and the document is fetched at every sign-in: janiform's cache answers every person's sign-in, so it is a shared cache, which must not reuse a `private` response (RFC 9111, sections 3, 5.2.2.5 and 5.2.2.7); either wins over every other directive. Second, `no-cache` is kept with its `ETag` and `Last-Modified`, and before each reuse janiform sends a conditional `GET`, `If-None-Match` and `If-Modified-Since`, both when both are held (section 4.3.1); a 304 reuses the stored document, under the 304's `Cache-Control`, or the stored one's when it gives none; a 200 replaces it, validated as any fetch is; with no validator, nothing is kept and the next fetch is whole. Any expired entry with a validator is revalidated the same way. A 304 to a request that sent no validator is a fetch error, and so is a 304 that says `no-store` or `private`. A validator is kept only when given once, as visible ASCII, and at most 256 bytes. D61's floor still holds, so `max-age=0` is kept 60 s. Third, at most 50 fetches of one `client_id`'s document, revalidations included, in a window of 10 s from its first, whatever its headers ask (the draft, section 6.2): five a second, more than a handful of people signing in to one client at once, whose requests share a fetch in flight anyway. Past it, 503, never a stored document the headers forbid reusing, and never a queue. The counts live in D60's attempt stamps, under its bound of 1,000; an id forgotten at the bound starts a new count. The cap is per `client_id`, not per host: ids free to mint on one host each have their own | Security invariants |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires
