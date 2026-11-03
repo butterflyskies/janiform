@@ -90,7 +90,8 @@ pub(crate) enum Answer {
 pub(crate) enum FetchError {
     /// The host, or an address it resolved to, is refused (D59).
     Address,
-    /// The name did not resolve, or no connection could be made.
+    /// The name did not resolve, no lookup could start because every
+    /// lookup thread was busy (D60), or no connection could be made.
     Connect,
     /// A 3xx: never followed (D62).
     Redirect,
@@ -187,26 +188,98 @@ pub(crate) trait Resolve: Send + Sync + 'static {
 /// The system's resolver, `getaddrinfo` through the standard library, on a
 /// thread of its own so the lookup never blocks the runtime. The caller's
 /// connect and total timeouts bound how long it waits; a lookup the
-/// system leaves hanging ends its thread when the system gives up.
-struct SystemResolver;
+/// system leaves hanging ends its thread when the system gives up, and
+/// holds one of [`Lookups`]' permits until then, so the threads alive at
+/// once stay within the bound whatever callers go away (D60).
+struct SystemResolver {
+    lookups: Lookups,
+}
 
 impl Resolve for SystemResolver {
     fn resolve<'a>(&'a self, host: &'a str) -> BoxFut<'a, std::io::Result<Vec<IpAddr>>> {
         let host = host.to_string();
+        self.lookups.run(move || {
+            use std::net::ToSocketAddrs as _;
+            (host.as_str(), 0)
+                .to_socket_addrs()
+                .map(|addrs| addrs.map(|a| a.ip()).collect())
+        })
+    }
+}
+
+/// Blocking lookups, each on a thread of its own, at most `bound` threads
+/// alive at once (D60). A thread takes its permit before it is spawned and
+/// gives it back only when it ends, not when its caller stops waiting, so
+/// a caller cancelled by a timeout or a request that went away cannot free
+/// room for another thread while its own lookup still runs.
+struct Lookups {
+    live: Arc<std::sync::atomic::AtomicUsize>,
+    bound: usize,
+}
+
+/// One live lookup thread's share of [`Lookups`]' bound, given back when
+/// it is dropped: at the end of the thread's closure, or with the closure
+/// if the thread could not be spawned.
+struct Permit(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl Lookups {
+    fn new(bound: usize) -> Self {
+        Self {
+            live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            bound,
+        }
+    }
+
+    /// A permit, or none when `bound` threads hold one.
+    fn permit(&self) -> Option<Permit> {
+        self.live
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |n| (n < self.bound).then_some(n + 1),
+            )
+            .ok()
+            .map(|_| Permit(self.live.clone()))
+    }
+
+    /// Runs `lookup` on a thread of its own and waits for its answer. With
+    /// every permit held it fails at once, without waiting: the connector
+    /// reports it as no connection, `FetchError::Connect`, which is
+    /// transient (invariant 36).
+    fn run<T, F>(&self, lookup: F) -> BoxFut<'static, std::io::Result<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> std::io::Result<T> + Send + 'static,
+    {
+        let permit = self.permit();
         Box::pin(async move {
+            let Some(permit) = permit else {
+                return Err(std::io::Error::other("every lookup thread is busy (D60)"));
+            };
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::Builder::new()
                 .name("janiform-cimd-dns".into())
                 .spawn(move || {
-                    use std::net::ToSocketAddrs as _;
-                    let found = (host.as_str(), 0)
-                        .to_socket_addrs()
-                        .map(|addrs| addrs.map(|a| a.ip()).collect());
-                    let _ = tx.send(found);
+                    // Dropped when the closure ends, after the answer is
+                    // sent or on unwinding, never before.
+                    let _permit = permit;
+                    let _ = tx.send(lookup());
                 })?;
             rx.await
                 .unwrap_or_else(|_| Err(std::io::Error::other("the lookup thread ended")))
         })
+    }
+
+    /// The permits held: threads alive, or about to be spawned.
+    #[cfg(test)]
+    fn live(&self) -> usize {
+        self.live.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -283,10 +356,19 @@ pub(crate) struct HttpTransport {
 impl HttpTransport {
     /// The transport of the product: `https` only, the system resolver,
     /// every address checked against the table.
+    ///
+    /// At most [`super::MAX_IN_FLIGHT`] lookup threads alive at once: a
+    /// fetch makes one connection and so one lookup (no redirect followed,
+    /// no connection kept), so the bound refuses no lookup while each
+    /// running fetch has its own; it bites only when cancelled fetches'
+    /// lookups still run and new fetches have taken their slots.
     pub(crate) fn new(bounds: Bounds) -> Self {
+        let resolver = SystemResolver {
+            lookups: Lookups::new(super::MAX_IN_FLIGHT),
+        };
         Self {
             bounds,
-            client: client(bounds, Arc::new(SystemResolver), false),
+            client: client(bounds, Arc::new(resolver), false),
             #[cfg(test)]
             allow_loopback: false,
         }
@@ -494,20 +576,26 @@ impl Transport for HttpTransport {
 /// on `Content-Length` (`chunked_over_the_cap_is_refused`); the name
 /// resolved again for the connection (`rebinding_resolver_is_pinned_to_the_first_answer`);
 /// redirects followed (`a_302_is_an_error_and_no_second_request_is_made`);
-/// the environment's proxy honoured (`env_proxy_is_ignored`).
+/// the environment's proxy honoured (`env_proxy_is_ignored`); a lookup's
+/// permit given back when its caller goes away rather than when its thread
+/// ends (`cancelled_lookups_never_hold_more_threads_than_the_bound`), or
+/// never (`a_permit_comes_back_when_its_thread_ends`).
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::net::{IpAddr, SocketAddr};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     use openidconnect::url::Url;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{Answer, Bounds, FetchError, HttpTransport, Resolve, Transport, Validators};
+    use super::{
+        Answer, Bounds, FetchError, HttpTransport, Lookups, Resolve, SystemResolver, Transport,
+        Validators,
+    };
     use crate::BoxFut;
 
     const CAP: usize = 64;
@@ -1296,5 +1384,140 @@ mod tests {
         }
         assert_eq!(resolver.calls(), 2, "resolved and checked each time");
         assert_eq!(accepted.load(Ordering::SeqCst), 2, "a connection each");
+    }
+
+    /// Closed until `open` is called; lookup threads wait on it.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl Gate {
+        fn wait(&self) {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+    }
+
+    /// A lookup that blocks until `gate` opens, counting in `started` the
+    /// threads that began it.
+    fn gated(
+        lookups: &Lookups,
+        gate: &Arc<Gate>,
+        started: &Arc<AtomicUsize>,
+    ) -> BoxFut<'static, std::io::Result<()>> {
+        let gate = gate.clone();
+        let started = started.clone();
+        lookups.run(move || {
+            started.fetch_add(1, Ordering::SeqCst);
+            gate.wait();
+            Ok(())
+        })
+    }
+
+    /// Waits, up to five seconds, until `done` holds.
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Starts twice `bound` gated lookups, each caller cancelled by a
+    /// timeout while its lookup blocks, and returns how many were refused.
+    async fn cancel_twice_the_bound(
+        lookups: &Lookups,
+        bound: usize,
+        gate: &Arc<Gate>,
+        started: &Arc<AtomicUsize>,
+    ) -> usize {
+        let mut refused = 0;
+        for _ in 0..2 * bound {
+            let lookup = gated(lookups, gate, started);
+            match tokio::time::timeout(Duration::from_millis(20), lookup).await {
+                Err(_cancelled) => {}
+                Ok(Err(e)) => {
+                    assert!(e.to_string().contains("busy"), "{e}");
+                    refused += 1;
+                }
+                Ok(Ok(())) => panic!("a lookup ended while its gate was held"),
+            }
+        }
+        refused
+    }
+
+    #[tokio::test]
+    async fn cancelled_lookups_never_hold_more_threads_than_the_bound() {
+        // A cancelled caller's lookup thread keeps its permit, so callers
+        // past the bound are refused at once, and no more than the bound's
+        // threads ever start, however many callers went away (D60).
+        const BOUND: usize = 4;
+        let lookups = Lookups::new(BOUND);
+        let gate = Arc::new(Gate::default());
+        let started = Arc::new(AtomicUsize::new(0));
+        let refused = cancel_twice_the_bound(&lookups, BOUND, &gate, &started).await;
+        assert_eq!(refused, BOUND, "every caller past the bound");
+        wait_until("the bound's threads start", || {
+            started.load(Ordering::SeqCst) == BOUND
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(started.load(Ordering::SeqCst), BOUND, "and no more");
+        assert_eq!(lookups.live(), BOUND);
+        // Another lookup is refused without waiting for a permit.
+        let another = gated(&lookups, &gate, &started);
+        match tokio::time::timeout(Duration::from_secs(1), another).await {
+            Ok(Err(e)) => assert!(e.to_string().contains("busy"), "{e}"),
+            other => panic!("not refused at once: {other:?}"),
+        }
+        assert_eq!(started.load(Ordering::SeqCst), BOUND);
+        gate.open();
+        wait_until("the threads end", || lookups.live() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_permit_comes_back_when_its_thread_ends() {
+        // Once the blocked threads end, every permit is free again: the
+        // bound's lookups all run at once.
+        const BOUND: usize = 2;
+        let lookups = Lookups::new(BOUND);
+        let gate = Arc::new(Gate::default());
+        let started = Arc::new(AtomicUsize::new(0));
+        let refused = cancel_twice_the_bound(&lookups, BOUND, &gate, &started).await;
+        assert_eq!(refused, BOUND);
+        assert_eq!(lookups.live(), BOUND, "held while the threads block");
+        gate.open();
+        wait_until("the threads end", || lookups.live() == 0).await;
+        // Each `run` takes its permit when it is called, so both are taken
+        // before either thread ends.
+        let first = lookups.run(|| Ok(1));
+        let second = lookups.run(|| Ok(2));
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!((first.unwrap(), second.unwrap()), (1, 2));
+        wait_until("the new threads end", || lookups.live() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_with_no_permit_free_is_a_transient_fetch_error() {
+        // The system resolver with no permit to give refuses the lookup
+        // before `getaddrinfo` runs, and the fetch fails as no connection,
+        // answered 503, not 400 (invariant 36).
+        let resolver = SystemResolver {
+            lookups: Lookups::new(0),
+        };
+        let got = HttpTransport::allowing_loopback(bounds(), Arc::new(resolver))
+            .fetch(&Url::parse("http://doc.test:9/client").unwrap())
+            .await;
+        assert_eq!(got, Err(FetchError::Connect));
+        assert!(FetchError::Connect.transient());
     }
 }
