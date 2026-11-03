@@ -1586,6 +1586,94 @@ rule ends it.
     charge (D12a, D35; `tests/token_issuance.rs`,
     `tests/token_issuance_clock.rs`, `tests/grant_store.rs`).
 
+**Client ID Metadata Documents (increment 4)**
+
+Proposed with increment 4, for review with D55 to D71. "The draft" is
+draft-ietf-oauth-client-id-metadata-document-03. Tier 1 (ADR-0003) is
+marked; each tier-1 invariant records its mutant in its model test's
+module doc.
+
+32. (tier 1) A metadata document is fetched only for a `client_id` that
+    names no pre-registered client (D71) and passes the syntax check
+    (D64), and only from an address outside the refused table (D59).
+    This holds for every address a name resolves to (one refused address
+    refuses the name), for an IPv4-mapped or NAT64 address, judged by
+    the IPv4 address it embeds, and for a host given as an IP literal.
+    The connection is made to the address resolved for the check, which
+    is resolved once. No redirect is followed, no proxy is used, whatever
+    the environment says, and the request carries no `Cookie`,
+    `Authorization` or `Referer`, and `Accept: application/json` (the
+    draft, sections 6, 10.7 and 11.1).
+33. (tier 1) A fetch reads at most the size cap, refusing a
+    `Content-Length` over it unread and a body that reaches it before it
+    ends; it finishes within the total time, a slow body included; and
+    at most the in-flight cap of fetches run at once per instance, a
+    request over it answered 503 with no fetch. At most one attempt is
+    made per `client_id` per attempt interval on the host clock: the
+    attempt is stamped before the fetch is awaited, so a failed fetch,
+    or one whose caller went away, uses the interval too (as ADR-0008's
+    refetch does). Concurrent requests for one `client_id` share one
+    fetch (D60).
+34. (tier 1) A document is accepted only if all of these hold, and any
+    other is refused, with a stable tag, and never cached:
+    - status 200 and a JSON content type (`application/json`, or a
+      `+json` type); the body a JSON object with no member given twice;
+    - `client_id` equal, as a string, to the requested `client_id`,
+      which is the URL fetched;
+    - `redirect_uris` present and valid (D65), and `client_name` a
+      non-empty string;
+    - no `client_secret` or `client_secret_expires_at`; no key in
+      `jwks` with a private member; not both `jwks` and `jwks_uri`;
+    - the declared authentication methods (the plural property
+      preferred, `none` when neither is present, never RFC 7591's
+      `client_secret_basic` default) include `none` and no shared-secret
+      method, and filtering `grant_types` and `response_types` against
+      `authorization_code` and `code` leaves something (the draft,
+      sections 4, 4.1, 5 and 6; D65, D66).
+35. A cache entry is a valid document only. It expires on the host clock
+    within D61's floor and ceiling; a response marked `no-store`,
+    `private` or `no-cache` is never reused; a failure never enters the
+    cache, and an expired entry is never used, whatever the refetch
+    returns. The cache holds at most its capacity. A changed
+    `redirect_uris` is seen once the entry expires and not before.
+36. At `/authorize`, a fetch or validation failure answers janiform's
+    error page, 400, or 503 for a transient failure or an instance over
+    its fetch bounds, never a redirect (invariant 14). The redirect URI
+    must be one of the document's, matched as D16 says. The consent page
+    and the consent answer use the client as validated at `/authorize`,
+    held with the pending authorization, never a later cache read.
+37. (tier 1) A CIMD client sees the consent page at every authorization
+    (D13, D50): a consent in the store for its id, covering the request,
+    is never read, and an allow writes none.
+38. A CIMD client is public only. `/token` makes no outbound request for
+    it (D63). An assertion, an `Authorization` header or a
+    `client_secret` with a CIMD `client_id` is `invalid_client`;
+    `client_credentials` for one is `invalid_client` or
+    `unauthorized_client`, never a token; a pre-registered confidential
+    client whose id has the shape of a URL is still refused without its
+    assertion (`invalid_client`).
+39. A CIMD client may have exactly the host's ceiling of scopes and
+    resources (D55), never more, whatever its document says; its
+    `scope` member is ignored. A scope or resource outside the ceiling
+    is `invalid_scope` or `invalid_target`. Each name in the ceiling is
+    declared, and each resource configured, or the builder fails.
+40. The default consent page escapes a hostile name and `client_id`,
+    shows the name as the client's own claim (D67), the `client_id`'s
+    host and the redirect URI's host, and warns when every redirect URI
+    of the document is on a loopback host. Invariant 18's headers are
+    unchanged. A host renderer's view carries the same facts.
+41. The metadata carries `client_id_metadata_document_supported: true`
+    exactly when CIMD is enabled (D58). A `client_id` equal to the
+    issuer or the upstream issuer, or on the issuer's origin, is refused
+    without a fetch (the draft, section 10.1).
+42. No log line, audit record or error carries a document's body; a
+    `client_id` is logged length-capped and escaped. A `client_id` over
+    2,048 bytes is refused before any store call or fetch (D64, D69).
+43. (Conditional on D57.) Once a principal holds the cap of live codes
+    across all clients, no further code is created for it at any client,
+    across every instance sharing the store (the `GrantStore` contract
+    tests).
+
 **RFC 8725, JWT best current practices**
 
 One row per practice of RFC 8725 section 3, and the section 2 threats
@@ -1977,6 +2065,19 @@ cache), the client's name and logo on the consent page, and the CIMD
 client always seeing the page (D13). From here real MCP clients connect
 without pre-registration. DCR as its own PR only if a named client
 needs it.
+Proposed with it: invariants 32 to 43 and D55 to D71; the logo would
+move to its own PR (D56, a question for the maintainer). Tests prove:
+the address table at both edges of every block and the embedded IPv4 of
+mapped and NAT64 forms, by a property against a bit-pattern oracle
+written apart from the code (32); the transport against real loopback
+sockets through the `cfg(test)` constructor (D70): a redirect, the size
+cap by `Content-Length` and by a chunked body, a slow body and a hung
+server, the request's headers, a rebinding resolver, an environment
+proxy (32, 33); the `client_id` table, one case per rule beside a valid
+control (32, 41, 42); one field off a valid document, each refused with
+its tag (34); the cache and the attempt interval by a model test on
+`ManualClock`, with shared, dropped and over-cap fetches (33, 35); and
+the whole flow over a fake transport (36 to 42).
 
 **5. Refresh, grants and revocation.** `refresh_token` grant with
 rotation, `/revoke`, `revoke_subject`, the `Revoke` audit point, the
@@ -2084,6 +2185,23 @@ reasoning.
 | D52 | A provider whose `claims_supported` lacks `auth_time` under `max_age` | **Decided:** start, and warn at discovery that compatibility is unconfirmed (the list may not be exhaustive); no list, an `info` line; every sign-in still refuses a missing or stale `auth_time` | Request flows |
 | D53 | A stale authentication at `GET /consent` | **Decided:** audited `Rejected` `auth_stale`, once per pending authorization; a refresh adds no record once one is written, and writes it again after a failed write | Request flows; Audit |
 | D54 | What the per-person code cap counts | **Decided:** a person's live codes per (person, client), not across all clients | The stores |
+| D55 | What a CIMD client may have | Proposed (increment 4), question for the maintainer: under D37 a CIMD client would have no scope and no resource, so D43 would refuse every request. The host states one ceiling for every CIMD client on the policy, `scopes([...])` and `resources([...])`, with no default, so enabling CIMD is a deliberate choice, as D9 made the default scope; the document's `scope` is ignored, and the request's is bounded by the ceiling (invariant 39) | Security invariants; ADR-0016 |
+| D56 | The client's logo | Proposed (increment 4), question for the maintainer: the name only in increment 4, narrowing the plan's "name and logo". The draft (section 10.9) now requires a server that shows `logo_uri` to prefetch it, serve it itself and check it is an image. The logo is its own PR: fetched under the same bounds, size-capped, PNG, JPEG, WebP or GIF by signature (SVG refused), embedded as a `data:` URI under `img-src data:`, never hotlinked, which would leak the person's address and the page to the client | Increment plan, 4 |
+| D57 | Store flooding with free client ids | Proposed (increment 4), question for the maintainer: D54 caps live codes per (person, client), and a CIMD id costs nothing to mint, so one person could hold the cap at each of unboundedly many ids. A second, larger cap per principal across all clients in `put_code`, which changes the `GrantStore` contract and D54's premise (invariant 43) | The stores |
+| D58 | Turning CIMD on | Proposed (increment 4): off unless the host calls `Janiform::with_client_metadata_documents(policy)` (name provisional) after `with_authorization_server`; without it nothing is ever fetched and the metadata has no `client_id_metadata_document_supported` | Host-facing surface |
+| D59 | Which addresses a fetch may reach | Proposed (increment 4): global unicast only. Refused, IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4` (multicast), `240.0.0.0/4`, `255.255.255.255/32`. IPv6: everything outside `2000::/3` (so `::`, `::1`, `100::/64`, `fc00::/7`, `fe80::/10`, `ff00::/8`, `5f00::/16`, `64:ff9b:1::/48` and the rest), and inside it `2001::/23`, `2001:db8::/32`, `2002::/16`, `3fff::/20`; `::ffff:0:0/96` and `64:ff9b::/96` are judged by the IPv4 address they embed. Checked against IANA's special-purpose registries (both updated 2025-10-09); the few globally reachable assignments inside `192.0.0.0/24` and `2001::/23` (anycast, AMT, AS112, ORCHIDv2, DETs) are refused with their blocks, as no client document is served from them. Applied to every resolved address and to IP-literal hosts; any port (the draft allows one). No loopback relaxation in the product; the tests use a `cfg(test)` constructor (D70) | Security invariants |
+| D60 | Fetch bounds | Proposed (increment 4): 5,120 bytes by default (the draft's number, section 10.11), with a host-settable maximum; connect 3 s and total 5 s, the body included, since a browser waits (ADR-0005's provider timeouts are too slow here); at most 16 fetches in flight per instance, a request over it 503; at most one attempt per `client_id` per 10 s on the host clock, stamped before the await, failures included; concurrent requests for one id share one fetch; no decompression | Security invariants |
+| D61 | Caching documents | Proposed (increment 4): `no-store`, `private` and `no-cache` mean "do not reuse", as the cache is shared between people; otherwise `s-maxage`, then `max-age`, on the host clock; with neither, 5 minutes; every lifetime held between a floor of 60 s and a ceiling of 1 h (so `max-age=0` is kept 60 s); at most 1,000 entries per instance; errors and invalid documents never cached; an expired entry never used, even when the refetch fails (the draft, section 6.1). Within the attempt interval with nothing reusable, the request is answered 503 without a fetch | Security invariants |
+| D62 | A redirect from the document's URL | Proposed (increment 4): settled by the draft (section 6): any 3xx is an error, and no second request is made | Security invariants |
+| D63 | `/token` for a CIMD client | Proposed (increment 4): no fetch at `/token`, an unauthenticated endpoint that should cause no outbound request. A `client_id` that passes D64 with CIMD on, and names no pre-registered client, is taken as method `none`; step 3 (the code was issued to this id) and PKCE do the rest. Revisited in increment 5, where the draft's section 6.1 bears on refresh tokens and a changed document | Request flows |
+| D64 | `client_id` syntax | Proposed (increment 4): the draft's section 3 (`https`, no userinfo, a path other than `/`, no dot segments, no fragment), and further: no query; the string must equal its own parse (`Url::as_str`), so an uppercase host, `:443`, `/a/../b` or a trailing space is refused, without janiform normalizing (the draft: "MUST NOT normalize"); at most 2,048 bytes; not the issuer, not on the issuer's origin, not the upstream issuer (section 10.1). A pre-registered id of that shape stays pre-registered | Security invariants |
+| D65 | Document fields | Proposed (increment 4): `client_id`, `redirect_uris` and a non-empty `client_name` required (the MCP specification's MUST). Each redirect URI `https`, or `http` on a loopback host (`localhost`, `127.0.0.1`, `[::1]`), written as it parses, with no fragment or userinfo; custom schemes refused; 1 to 16 of them, each at most 2,048 bytes (janiform's choice). `grant_types` filtered to `authorization_code` (`refresh_token` waits for increment 5), `response_types` to `code`, each defaulting as RFC 7591 says when absent; nothing left is `invalid_client`. Unknown members ignored; `client_uri`, `policy_uri` and `tos_uri` not shown; `software_statement` not read | Security invariants |
+| D66 | `private_key_jwt` for a CIMD client | Proposed (increment 4): not in increment 4 (D15, "public only at first"). A document declaring only methods janiform does not support for CIMD is `invalid_client` (the draft, section 5); keys in a document that also declares `none` are not used. To confirm with the maintainer beside D55 to D57 | ADR-0016 |
+| D67 | What the consent page shows of a CIMD client | Proposed (increment 4): the name on a line labelled as the client's own claim, cut to 64 characters with control and bidirectional formatting characters removed; the `client_id`'s host; the redirect URI's host; the localhost warning from the document's redirect URIs | Request flows |
+| D68 | `ConsentView` grows | Proposed (increment 4): `client_name` and `client_id_host` added, a listed break in `CHANGELOG.md` as D27's were, and no `#[non_exhaustive]` (AGENTS.md, Public seams); the rustdoc says the name is untrusted and the renderer escapes it | Request flows |
+| D69 | Auditing CIMD | Proposed (increment 4): no new audit point. A fetch's outcome is a `tracing` event with a tag, as ADR-0008's refetch is; the `Authorize` record already carries the client id. No body is ever logged, and the id is length-capped and escaped wherever it is | Audit |
+| D70 | The test seam for fetches | Proposed (increment 4): a crate-internal transport trait with a fake, and a `cfg(test)` constructor of the real transport that allows loopback, which no release build contains; whole-flow tests in `src/`, as `src/issuer/harness.rs` is. Not a `#[doc(hidden)]` public hook, which would be a way to switch the address policy off | Increment plan, 4 |
+| D71 | A CIMD id that is also pre-registered | Proposed (increment 4): the pre-registered client wins and nothing is fetched; `Clients::new` is unchanged | ADR-0016 |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires

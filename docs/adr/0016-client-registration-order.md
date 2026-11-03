@@ -21,6 +21,11 @@ is `invalid_client`. Redirect URIs are matched as strings, but a
 loopback IP literal's port (D16). D37 now holds at `/authorize` too:
 a resource or scope the client is not allowed is refused there, with
 `/token`'s tags, after the design's checks 5 and 6 (D43, proposed).
+Amended 2026-11-02 for increment 4: the CIMD draft is now
+draft-ietf-oauth-client-id-metadata-document-03, where this ADR cited
+-00, so Context and "CIMD, when built" cite -03 and record what it
+added; the MCP specification's pages still cite -00, whose section
+numbers differ. Increment 4's details are D55 to D71.
 
 ## Context
 A client needs a `client_id` the authorization server recognizes. The MCP
@@ -28,9 +33,10 @@ specification (revision 2026-07-28) names three ways:
 
 - **Pre-registration**: the server's operator configures the client.
 - **Client ID Metadata Documents** (CIMD,
-  draft-ietf-oauth-client-id-metadata-document-00): the `client_id` is an
-  HTTPS URL, and the server fetches the client's metadata from it. The
-  specification says authorization servers and clients SHOULD support it.
+  draft-ietf-oauth-client-id-metadata-document-03; the MCP specification
+  cites -00): the `client_id` is an HTTPS URL, and the server fetches the
+  client's metadata from it. The specification says authorization
+  servers and clients SHOULD support it.
 - **Dynamic Client Registration** (RFC 7591): the specification calls it
   deprecated, retained for backwards compatibility, and MAY.
 
@@ -89,7 +95,14 @@ supported.
   respecting HTTP cache headers. The consent page shows the redirect
   host, marks the name as the client's own claim, and warns for a
   localhost-only client, as the specification asks. Its details are
-  increment 4's design.
+  increment 4's design. Draft -03 makes several of these requirements of
+  the draft itself: the server MUST NOT follow redirects (section 6),
+  MUST NOT fetch from a special-use address (RFC 6890; section 10.7),
+  SHOULD stop reading at a limit, 5 KB recommended (section 10.11), and
+  MUST take the method as `none` when the document names none, never
+  RFC 7591's `client_secret_basic` (section 5). It also adds that a
+  server showing `logo_uri` MUST fetch the image itself, serve it from
+  a server it trusts and check it is an image (section 10.9; D56).
 
 ## Alternatives considered
 - **CIMD first.** It is what the MCP specification prefers, but it brings
