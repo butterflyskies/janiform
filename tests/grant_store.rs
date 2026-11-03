@@ -1016,7 +1016,8 @@ fn principal(issuer: &str, subject: &str) -> IssuanceShare {
 /// Shares are one bucket exactly when they are equal (D57): a principal's
 /// share holds its own 2 however it is charged; another subject, the same
 /// subject at another issuer, and a client whose id is that subject each
-/// have their own, all within the deployment's 8.
+/// have their own, all within the deployment's 8. Pairs that one joined
+/// string would confuse, for any separator, are distinct shares too.
 async fn share_contract(store: &dyn GrantStore) {
     let limit = IssuanceLimit {
         deployment: bucket(8, 1000),
@@ -1045,6 +1046,54 @@ async fn share_contract(store: &dyn GrantStore) {
         assert_eq!(charge(other.clone()).await, charged(), "{what}");
         assert_eq!(charge(other).await, exhausted(2000), "{what}: its own 2");
     }
+
+    // A principal is the pair, not a string made of it: a store that keys
+    // `issuer + separator + subject` would merge two people's shares for
+    // some separator. Each share below holds one charge; the deployment
+    // here holds 100 s of charges, so only the shares refuse.
+    let one = IssuanceLimit {
+        deployment: bucket(100_000, 1),
+        client: bucket(1, 10_000),
+    };
+    let at_z = ms(1_000_000);
+    let shares = [
+        principal("a", "bc"),
+        principal("ab", "c"),
+        principal("a", "b:c"),
+        principal("a:b", "c"),
+        principal("a:", "b"),
+        principal("a", ":b"),
+        principal("a", "b/c"),
+        principal("a/b", "c"),
+        principal("a", "b|c"),
+        principal("a|b", "c"),
+        principal("a", "b\0c"),
+        principal("a\0b", "c"),
+        principal("a", "b c"),
+        principal("a b", "c"),
+        share("a:b"),
+        share("ab"),
+    ];
+    for s in &shares {
+        assert_eq!(
+            store
+                .charge_issuance(s, &one, &on("i"), at_z)
+                .await
+                .unwrap(),
+            charged(),
+            "{s:?}"
+        );
+    }
+    // The control: a second charge of any of them is refused, so each
+    // charge above found a share of its own.
+    assert_eq!(
+        store
+            .charge_issuance(&shares[0], &one, &on("i"), at_z)
+            .await
+            .unwrap(),
+        exhausted(10_000),
+        "one charge per share"
+    );
 }
 
 #[tokio::test]
