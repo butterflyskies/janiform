@@ -818,4 +818,41 @@ mod tests {
         assert!(r.resolver.resolve(&ids[16]).await.is_ok());
         assert_eq!(r.fake.all_calls(), 17);
     }
+
+    #[tokio::test]
+    async fn a_stale_attempt_never_clears_a_newer_one() {
+        // `x` succeeds (its stamp cleared, its queue entry left stale),
+        // then fails (a newer stamp). When the stale entry reaches the
+        // front and is dropped, the newer stamp must stay: `x` is still
+        // throttled. Kills the seq left unchanged, the stamp popped
+        // whatever its seq, and the front check ignoring the seq.
+        let r = rig(Settings::default());
+        let (x, y, z) = (
+            "https://client.example/x",
+            "https://client.example/y",
+            "https://client.example/z",
+        );
+        assert!(matches!(
+            r.resolver.resolve(y).await,
+            Err(ResolveError::Fetch(_))
+        ));
+        r.clock.advance(secs(1));
+        serve(&r, x, "X", Some("no-store"));
+        r.resolver.resolve(x).await.unwrap();
+        r.fake.fail(x, FetchError::Connect);
+        assert!(matches!(
+            r.resolver.resolve(x).await,
+            Err(ResolveError::Fetch(_))
+        ));
+        assert_eq!(r.resolver.stamps(), (2, 3), "y, x; y, x stale, x");
+        // `y` expires; `z`'s stamp drops it and the stale `x` behind it.
+        r.clock.advance(secs(9));
+        assert!(matches!(
+            r.resolver.resolve(z).await,
+            Err(ResolveError::Fetch(_))
+        ));
+        assert_eq!(r.resolver.stamps(), (2, 2), "x, z");
+        assert_eq!(r.resolver.resolve(x).await, Err(ResolveError::Throttled));
+        assert_eq!(r.fake.calls(x), 2);
+    }
 }
