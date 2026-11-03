@@ -53,8 +53,8 @@ pub use config::{
     DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD, DEFAULT_REQUEST_TIMEOUT,
 };
 pub use consent::{
-    ConsentRenderer, ConsentScope, ConsentView, AUTHORIZE_COOKIE, MAX_PENDING_AUTHORIZATIONS,
-    MAX_STATE_BYTES,
+    ClientKind, ConsentRenderer, ConsentScope, ConsentView, AUTHORIZE_COOKIE,
+    MAX_PENDING_AUTHORIZATIONS, MAX_STATE_BYTES,
 };
 pub use grants::{
     AssertionUse, CodePut, CodeRecord, CodeTake, GrantActivation, GrantId, GrantStore,

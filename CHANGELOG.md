@@ -437,14 +437,19 @@ release has to change.
 - `ConfigError` gains `ZeroSizeCap { setting }`, returned by
   `with_client_metadata_documents` for a `max_document_bytes` of zero
   (#25 increment 4).
-- `ConsentView` gains `client_name` and `client_id_host` (D68), both
-  `None` for a pre-registered client. A host that builds a
-  `ConsentView` in its own tests adds them; a renderer that shows
-  `client_name` presents it as the client's own claim and escapes it:
-  janiform removes control and bidirectional formatting characters and
-  cuts it to 64 characters, but the client wrote it. `registration` is
-  `client metadata document` for such a client, so a renderer that
-  matched on `pre-registered` alone sees a second value.
+- `ConsentView`'s `registration: &'static str` is replaced by
+  `kind: ClientKind` (D68): `ClientKind::PreRegistered`, or
+  `ClientKind::MetadataDocument { name, id_host }` for a client
+  registered by its metadata document, so a view cannot carry a name
+  without a host, or a pre-registered client with either.
+  `ClientKind::label` gives the old strings, `pre-registered` and
+  `client metadata document`. A host that builds a `ConsentView` in its
+  own tests sets `kind`; a renderer that matched on `registration`
+  matches on `kind`. A renderer that shows `name` presents it as the
+  client's own claim, beside `id_host`, and escapes it: janiform removes
+  control, bidirectional formatting and zero-width characters and the
+  line and paragraph separators, cuts it to 64 characters and refuses a
+  document whose name is left empty, but the client wrote it.
 - A public client's redemption refused by the issuance limit, or by a
   clock dispute, after its code is taken answers 503 with no
   `Retry-After` and is audited `issuance_limit_code_spent` or

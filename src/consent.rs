@@ -101,12 +101,6 @@ pub const MAX_STATE_BYTES: usize = 512;
 /// (`MAX_CLOCK_SKEW`) leaves a code a minute at least on any instance.
 const CODE_TTL: Duration = Duration::from_secs(120);
 
-/// How a client was registered, as the consent page names it (ADR-0016):
-/// pre-registered by the host, or by a Client ID Metadata Document (#25
-/// increment 4).
-const PRE_REGISTERED: &str = "pre-registered";
-const CLIENT_METADATA_DOCUMENT: &str = "client metadata document";
-
 /// The consent page's policy when janiform renders it: nothing loads,
 /// nothing frames it.
 const DEFAULT_PAGE_CSP: &str = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'";
@@ -130,6 +124,39 @@ pub struct ConsentScope {
     pub implies: Vec<String>,
 }
 
+/// How the client on a consent page was registered (ADR-0016, D68), and
+/// what janiform knows of it beyond its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientKind {
+    /// Configured by the host.
+    PreRegistered,
+    /// Registered by the Client ID Metadata Document at its `client_id`
+    /// (#25 increment 4).
+    MetadataDocument {
+        /// The name the document gives the client (D67), with control,
+        /// bidirectional formatting and zero-width characters and the line
+        /// and paragraph separators removed, cut to 64 characters, and
+        /// never empty. Untrusted all the same: the client wrote it, and
+        /// anyone can publish a document, so a renderer must present it as
+        /// the client's own claim, beside `id_host`, and HTML-escape it.
+        name: String,
+        /// The host of the `client_id` URL, which the page shows beside
+        /// the name (D67; the draft, section 10.6).
+        id_host: String,
+    },
+}
+
+impl ClientKind {
+    /// How the default page names the registration: `pre-registered` or
+    /// `client metadata document`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::PreRegistered => "pre-registered",
+            Self::MetadataDocument { .. } => "client metadata document",
+        }
+    }
+}
+
 /// What a [`ConsentRenderer`] is given for one pending authorization
 /// (D14): the client, the resource, the requested scopes and the form
 /// fields janiform requires.
@@ -137,22 +164,9 @@ pub struct ConsentScope {
 pub struct ConsentView {
     /// The client's id.
     pub client_id: String,
-    /// How the client was registered: `pre-registered`, or
-    /// `client metadata document` (#25 increment 4).
-    pub registration: &'static str,
-    /// For a client registered by metadata document, the name its document
-    /// gives itself (D67), with control, bidirectional formatting and
-    /// zero-width characters and the line and paragraph separators
-    /// removed, and cut to 64 characters. Untrusted all the
-    /// same: the client wrote it, and anyone can publish a document, so a
-    /// renderer must present it as the client's own claim, beside
-    /// [`ConsentView::client_id_host`], and HTML-escape it. `None` for a
-    /// pre-registered client.
-    pub client_name: Option<String>,
-    /// For a client registered by metadata document, the host of its
-    /// `client_id` URL, which the page shows beside the name (D67; the
-    /// draft, section 10.6). `None` for a pre-registered client.
-    pub client_id_host: Option<String>,
+    /// How the client was registered, with a metadata document's name and
+    /// host (D68).
+    pub kind: ClientKind,
     /// The host of the redirect URI the browser will be sent to.
     pub redirect_host: String,
     /// Whether every redirect URI of the client is on a loopback host, for
@@ -174,9 +188,7 @@ impl std::fmt::Debug for ConsentView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConsentView")
             .field("client_id", &self.client_id)
-            .field("registration", &self.registration)
-            .field("client_name", &self.client_name)
-            .field("client_id_host", &self.client_id_host)
+            .field("kind", &self.kind)
             .field("redirect_host", &self.redirect_host)
             .field("loopback_only", &self.loopback_only)
             .field("resource", &self.resource)
@@ -565,13 +577,13 @@ fn default_page(v: &ConsentView) -> String {
     };
     // A CIMD client's name is its own claim, shown as one beside the host
     // that published it (D67).
-    let claim = match &v.client_name {
-        Some(name) => format!(
+    let claim = match &v.kind {
+        ClientKind::MetadataDocument { name, id_host } => format!(
             "<p>The client calls itself <strong>{name}</strong>. That name is the client's own claim, not checked by this server. Its description is published by <strong>{origin}</strong>.</p>",
             name = escape(name),
-            origin = escape(v.client_id_host.as_deref().unwrap_or_default()),
+            origin = escape(id_host),
         ),
-        None => String::new(),
+        ClientKind::PreRegistered => String::new(),
     };
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Allow access?</title></head><body>\
@@ -584,7 +596,7 @@ fn default_page(v: &ConsentView) -> String {
          <button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>\
          </form></body></html>",
         resource = escape(&v.resource),
-        registration = escape(v.registration),
+        registration = escape(v.kind.label()),
         host = escape(&v.redirect_host),
         action = escape(&v.form_action),
         token = escape(&v.form_token),
@@ -998,20 +1010,24 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
     // The client as `/authorize` found it: a CIMD client from the document
     // held with the pending authorization, never a fresh cache read
     // (invariant 36).
-    let (registration, client_name, client_id_host, redirect_uris) = match &p.document {
+    let (kind, redirect_uris) = match &p.document {
         Some(doc) => (
-            CLIENT_METADATA_DOCUMENT,
-            Some(crate::cimd::shown_name(&doc.client_name)),
-            Url::parse(&p.client_id)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string)),
+            ClientKind::MetadataDocument {
+                name: crate::cimd::shown_name(&doc.client_name),
+                // The id passed the syntax check, an `https` URL with a
+                // host, before its document was fetched.
+                id_host: Url::parse(&p.client_id)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_default(),
+            },
             &doc.redirect_uris,
         ),
         None => {
             let Some(client) = e.server.clients.get(&p.client_id) else {
                 return error_page(StatusCode::BAD_REQUEST);
             };
-            (PRE_REGISTERED, None, None, &client.redirect_uris)
+            (ClientKind::PreRegistered, &client.redirect_uris)
         }
     };
     let scopes = p
@@ -1033,9 +1049,7 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
         .collect();
     let view = ConsentView {
         client_id: p.client_id.clone(),
-        registration,
-        client_name,
-        client_id_host,
+        kind,
         redirect_host: Url::parse(&p.redirect_uri)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))

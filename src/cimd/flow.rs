@@ -33,7 +33,7 @@ use super::ClientMetadataDocuments;
 use crate::clients::{Client, Clients};
 use crate::clock::{Clock, ManualClock};
 use crate::config::{AuthorizationServerConfig, Config, ConfigError, ProviderConfig};
-use crate::consent::{ConsentRenderer, ConsentView};
+use crate::consent::{ClientKind, ConsentRenderer, ConsentView};
 use crate::grants::{GrantStore, MemoryGrantStore};
 use crate::keys::MemorySigningKeyStore;
 use crate::principal::{ClientId, IssuerId, SessionId, SubjectId};
@@ -645,13 +645,34 @@ async fn consent_page_shows_claimed_name_hosts_and_warning() {
         .take(64)
         .collect();
     assert_eq!(views[0].client_id, CIMD);
-    assert_eq!(views[0].registration, "client metadata document");
-    assert_eq!(views[0].client_name.as_deref(), Some(want_name.as_str()));
-    assert_eq!(views[0].client_id_host.as_deref(), Some("meta.example"));
+    assert_eq!(
+        views[0].kind,
+        ClientKind::MetadataDocument {
+            name: want_name,
+            id_host: "meta.example".into(),
+        }
+    );
+    assert_eq!(views[0].kind.label(), "client metadata document");
     assert_eq!(views[0].redirect_host, "client.example");
     assert!(!views[0].loopback_only);
-    assert_eq!(views[1].client_name.as_deref(), Some("Tool"));
+    assert_eq!(
+        views[1].kind,
+        ClientKind::MetadataDocument {
+            name: "Tool".into(),
+            id_host: "cli.example".into(),
+        }
+    );
     assert!(views[1].loopback_only);
+
+    // A pre-registered client is that, with no name or host.
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    b.get(&f.router, &authorize(WEB, WEB_CB, MCP, None)).await;
+    b.get(&f.router, "/oauth/consent").await;
+    let views = keep.0.lock().unwrap().clone();
+    assert_eq!(views.len(), 3);
+    assert_eq!(views[2].client_id, WEB);
+    assert_eq!(views[2].kind, ClientKind::PreRegistered);
+    assert_eq!(views[2].kind.label(), "pre-registered");
 }
 
 #[tokio::test]
