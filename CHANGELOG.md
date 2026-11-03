@@ -447,9 +447,11 @@ release has to change.
   own tests sets `kind`; a renderer that matched on `registration`
   matches on `kind`. A renderer that shows `name` presents it as the
   client's own claim, beside `id_host`, and escapes it: janiform removes
-  control, bidirectional formatting and zero-width characters and the
-  line and paragraph separators, cuts it to 64 characters and refuses a
-  document whose name is left empty, but the client wrote it.
+  controls, every format and default-ignorable character (Unicode
+  16.0.0: the bidirectional, zero-width and soft-hyphen characters, the
+  variation selectors and the tags among them) and the line and
+  paragraph separators, cuts it to 64 characters and refuses a document
+  whose name is left empty, but the client wrote it (D67).
 - A public client's redemption refused by the issuance limit, or by a
   clock dispute, after its code is taken answers 503 with no
   `Retry-After` and is audited `issuance_limit_code_spent` or

@@ -133,9 +133,10 @@ pub enum ClientKind {
     /// Registered by the Client ID Metadata Document at its `client_id`
     /// (#25 increment 4).
     MetadataDocument {
-        /// The name the document gives the client (D67), with control,
-        /// bidirectional formatting and zero-width characters and the line
-        /// and paragraph separators removed, cut to 64 characters, and
+        /// The name the document gives the client (D67), with controls,
+        /// every format and default-ignorable character (Unicode 16.0.0)
+        /// and the line and paragraph separators removed, cut to 64
+        /// characters, and
         /// never empty. Untrusted all the same: the client wrote it, and
         /// anyone can publish a document, so a renderer must present it as
         /// the client's own claim, beside `id_host`, and HTML-escape it.

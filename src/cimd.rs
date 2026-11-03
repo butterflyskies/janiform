@@ -226,11 +226,11 @@ impl Cimd {
     }
 }
 
-/// The client name a consent page shows (D67): control, bidirectional
-/// formatting and zero-width characters and the line and paragraph
-/// separators removed, then cut to [`MAX_SHOWN_NAME_CHARS`] characters.
-/// It is still the client's own claim, and still escaped wherever it is
-/// placed.
+/// The client name a consent page shows (D67): controls (Cc), every
+/// format and default-ignorable character, the bidirectional formatting
+/// ones among them, and the line and paragraph separators removed, then
+/// cut to [`MAX_SHOWN_NAME_CHARS`] characters. It is still the client's
+/// own claim, and still escaped wherever it is placed.
 pub(crate) fn shown_name(name: &str) -> String {
     name.chars()
         .filter(|c| !c.is_control() && !bidi_format(*c) && !invisible(*c))
@@ -238,15 +238,48 @@ pub(crate) fn shown_name(name: &str) -> String {
         .collect()
 }
 
-/// The zero-width characters (U+200B space, U+200C non-joiner, U+200D
-/// joiner, U+2060 word joiner, U+FEFF no-break space) and the line and
-/// paragraph separators (U+2028, U+2029): none of them is a control, and
-/// each can hide or break a name's look.
+/// The characters a name may hold that show nothing, or change how what
+/// is around them looks, without being controls: General_Category Cf
+/// (UnicodeData.txt) and Default_Ignorable_Code_Point
+/// (DerivedCoreProperties.txt), Unicode 16.0.0, the two merged into
+/// ranges (read from the tables `ucd-generate` 0.3.1 made from UCD 16.0.0
+/// for regex-syntax 0.8.11: `FORMAT` and `DEFAULT_IGNORABLE_CODE_POINT`).
+/// Among them: the soft hyphen, the zero-width characters, the Arabic
+/// number marks, the Mongolian vowel separator and variation selectors,
+/// the invisible operators, the Hangul fillers, the interlinear
+/// annotation marks, the variation selectors and the tag block. Beside
+/// them, the line and paragraph separators (Zl, Zp), which break a name's
+/// line. A character assigned after 16.0.0 is kept until this is
+/// updated.
 fn invisible(c: char) -> bool {
     matches!(
         c,
-        '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}'
-    )
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    ) || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 /// The most characters of a client's name a consent page shows (D67).
@@ -283,10 +316,117 @@ mod tests {
         ] {
             assert_eq!(shown_name(&format!("a{c}b")), "ab", "U+{:04X}", c as u32);
         }
-        for c in ['\u{061B}', '\u{202F}', '\u{2065}', '\u{206A}'] {
+        // U+2065 and U+206A, beside the isolates, are default-ignorable
+        // and go too; the kept neighbours are in the test below.
+        for c in ['\u{061B}', '\u{061D}', '\u{202F}'] {
             let name = format!("a{c}b");
             assert_eq!(shown_name(&name), name, "U+{:04X}", c as u32);
         }
+    }
+
+    /// D67: every format (Cf) and default-ignorable character goes, each
+    /// range at both ends; the assigned character just outside each range
+    /// stays, so the class is no wider than Unicode's.
+    #[test]
+    fn every_format_and_default_ignorable_character_is_removed_from_a_shown_name() {
+        for c in [
+            '\u{00AD}',
+            '\u{034F}',
+            '\u{0600}',
+            '\u{0605}',
+            '\u{06DD}',
+            '\u{070F}',
+            '\u{0890}',
+            '\u{0891}',
+            '\u{08E2}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{17B4}',
+            '\u{17B5}',
+            '\u{180B}',
+            '\u{180E}',
+            '\u{180F}',
+            '\u{200B}',
+            '\u{200F}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2060}',
+            '\u{2061}',
+            '\u{2064}',
+            '\u{2065}',
+            '\u{206A}',
+            '\u{206F}',
+            '\u{3164}',
+            '\u{FE00}',
+            '\u{FE0F}',
+            '\u{FEFF}',
+            '\u{FFA0}',
+            '\u{FFF0}',
+            '\u{FFF9}',
+            '\u{FFFB}',
+            '\u{110BD}',
+            '\u{110CD}',
+            '\u{13430}',
+            '\u{1343F}',
+            '\u{1BCA0}',
+            '\u{1BCA3}',
+            '\u{1D173}',
+            '\u{1D17A}',
+            '\u{E0000}',
+            '\u{E0001}',
+            '\u{E0041}',
+            '\u{E007F}',
+            '\u{E0FFF}',
+        ] {
+            assert_eq!(shown_name(&format!("a{c}b")), "ab", "U+{:04X}", c as u32);
+        }
+        for c in [
+            '\u{00AC}',
+            '\u{00AE}',
+            '\u{034E}',
+            '\u{0350}',
+            '\u{0606}',
+            '\u{061B}',
+            '\u{061D}',
+            '\u{06DC}',
+            '\u{06DE}',
+            '\u{0710}',
+            '\u{08E1}',
+            '\u{08E3}',
+            '\u{115E}',
+            '\u{1161}',
+            '\u{17B3}',
+            '\u{17B6}',
+            '\u{180A}',
+            '\u{1810}',
+            '\u{200A}',
+            '\u{2010}',
+            '\u{2027}',
+            '\u{202F}',
+            '\u{205F}',
+            '\u{2070}',
+            '\u{3163}',
+            '\u{3165}',
+            '\u{FDFF}',
+            '\u{FE10}',
+            '\u{FF9F}',
+            '\u{FFA1}',
+            '\u{FFFC}',
+            '\u{110BC}',
+            '\u{110BE}',
+            '\u{1342F}',
+            '\u{13440}',
+            '\u{1BC9F}',
+            '\u{1D172}',
+            '\u{1D17B}',
+        ] {
+            let name = format!("a{c}b");
+            assert_eq!(shown_name(&name), name, "U+{:04X}", c as u32);
+        }
+        // The soft hyphen alone cleans to nothing, so such a document is
+        // refused (P3-5), and inside a name it is dropped.
+        assert_eq!(shown_name("\u{00AD}"), "");
+        assert_eq!(shown_name("Ac\u{00AD}me"), "Acme");
     }
 
     /// Invariant 42 (D69): at most 128 characters, counted before escaping,
