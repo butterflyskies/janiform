@@ -227,8 +227,8 @@ pub enum CodePut {
     /// The code is stored.
     Stored,
     /// The code's principal already holds the store's cap of live codes
-    /// per principal at the code's client (D54), or its client the cap per
-    /// client; nothing is stored.
+    /// per principal at the code's client (D54), or its cap across all
+    /// clients (D57), or its client the cap per client; nothing is stored.
     AtCapacity,
 }
 
@@ -448,14 +448,21 @@ pub trait GrantStore: Send + Sync + 'static {
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>>;
 
     /// Stores `code`, a single write, refused as [`CodePut::AtCapacity`]
-    /// when its principal (issuer and subject) already holds the store's
-    /// cap of live codes per principal at the code's client, or its client
-    /// its cap per client, at `now` (design page, "Admission limits";
-    /// invariant 30). The cap per principal is far below the client's, so
+    /// when, at `now`, its principal (issuer and subject) already holds
+    /// the store's cap of live codes per principal at the code's client,
+    /// or its cap of live codes across all clients, or its client its cap
+    /// per client (design page, "Admission limits"; invariants 30 and 43).
+    /// The cap per principal at one client is far below the client's, so
     /// that one person cannot hold all of a client's codes, and it counts
     /// a principal's codes at each client apart (D54): codes at one client
-    /// never refuse a code at another. A code is live from its `put_code`
-    /// until it is taken or its `expires_at`, dead at that instant.
+    /// never refuse a code at another until the principal's cap across
+    /// all clients is reached. That second, larger cap counts every live
+    /// code of the principal, at any client, pre-registered or not (D57):
+    /// a client metadata document's id costs nothing to mint, so without
+    /// it one principal could hold the cap at each of unboundedly many
+    /// clients. Each cap holds across every instance sharing the store. A
+    /// code is live from its `put_code` until it is taken or its
+    /// `expires_at`, dead at that instant.
     ///
     /// The design names `put_code(CodeRecord)`; `now` is added so the store
     /// can tell which codes are live.
@@ -664,6 +671,9 @@ pub struct MemoryGrantStore {
     /// The cap of live codes per principal, when the host set it;
     /// [`DEFAULT_PRINCIPAL_CODE_CAP`] otherwise.
     principal_codes: Option<usize>,
+    /// The cap of live codes per principal across all clients, when the
+    /// host set it; [`DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`] otherwise.
+    principal_total_codes: Option<usize>,
     /// Codes, grants and remembered consents.
     codes: Mutex<Codes>,
 }
@@ -676,8 +686,17 @@ pub const DEFAULT_CODE_CAP: usize = 1_000;
 /// The memory store's default cap of live codes per principal at one
 /// client (D54): twenty consents in two minutes for one person at one
 /// client, far below [`DEFAULT_CODE_CAP`], so that one person cannot hold
-/// all of a client's live codes. Her codes at other clients do not count.
+/// all of a client's live codes. Her codes at other clients do not count
+/// toward it, only toward [`DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`].
 pub const DEFAULT_PRINCIPAL_CODE_CAP: usize = 20;
+
+/// The memory store's default cap of live codes per principal across all
+/// clients (D57; invariant 43): a hundred consents in two minutes by one
+/// person, five clients' worth of [`DEFAULT_PRINCIPAL_CODE_CAP`], which no
+/// one signing in by hand reaches. A client metadata document's id is free
+/// to mint, so this, not the cap per client, bounds the live codes one
+/// person can hold, to a tenth of one client's [`DEFAULT_CODE_CAP`].
+pub const DEFAULT_PRINCIPAL_TOTAL_CODE_CAP: usize = 100;
 
 /// The memory store's default cap of live grants per principal and per
 /// client. A grant outlives its code, so the cap is wider; a public client
@@ -755,27 +774,34 @@ impl Codes {
         });
     }
 
-    /// The live codes at `now` of `principal` at `client`, and of
-    /// `client` for everyone (D54: a person's codes are counted per
-    /// client).
+    /// The live codes at `now` of `principal` at `client` (D54: a
+    /// person's codes are counted per client), of `principal` at every
+    /// client (D57), and of `client` for everyone.
     fn live_codes(
         &self,
         principal: &PrincipalKey,
         client: &str,
         now: SystemTime,
-    ) -> (usize, usize) {
+    ) -> (usize, usize, usize) {
         let live = self.codes.values().filter_map(|slot| match slot {
             CodeSlot::Live(rec) if now < rec.expires_at => Some(rec),
             _ => None,
         });
-        let (mut by_principal, mut by_client) = (0, 0);
-        for rec in live.filter(|rec| rec.client_id.as_str() == client) {
-            by_client += 1;
-            if rec.issuer.as_str() == principal.0 && rec.subject.as_str() == principal.1 {
+        let (mut by_principal, mut across_clients, mut by_client) = (0, 0, 0);
+        for rec in live {
+            let here = rec.client_id.as_str() == client;
+            let theirs = rec.issuer.as_str() == principal.0 && rec.subject.as_str() == principal.1;
+            if here {
+                by_client += 1;
+            }
+            if theirs {
+                across_clients += 1;
+            }
+            if here && theirs {
                 by_principal += 1;
             }
         }
-        (by_principal, by_client)
+        (by_principal, across_clients, by_client)
     }
 
     /// Forgets grants that are no longer live at `now`, revoked or past
@@ -811,7 +837,8 @@ impl MemoryGrantStore {
     /// grants per principal and per client is `grants` (design page,
     /// "Admission limits"; invariant 30), in place of [`DEFAULT_CODE_CAP`]
     /// and [`DEFAULT_GRANT_CAP`]. The cap of live codes per principal is
-    /// set apart, by [`MemoryGrantStore::with_principal_code_cap`].
+    /// set apart, by [`MemoryGrantStore::with_principal_code_cap`] and
+    /// [`MemoryGrantStore::with_principal_total_code_cap`].
     pub fn with_caps(mut self, codes: usize, grants: usize) -> Self {
         self.caps = Some((codes, grants));
         self
@@ -825,12 +852,26 @@ impl MemoryGrantStore {
         self
     }
 
+    /// A store whose cap of live codes per principal across all clients is
+    /// `codes`, in place of [`DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`]
+    /// (invariant 43, D57). A cap below the one per principal at one
+    /// client is allowed, and then binds first.
+    pub fn with_principal_total_code_cap(mut self, codes: usize) -> Self {
+        self.principal_total_codes = Some(codes);
+        self
+    }
+
     fn caps(&self) -> (usize, usize) {
         self.caps.unwrap_or((DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP))
     }
 
     fn principal_code_cap(&self) -> usize {
         self.principal_codes.unwrap_or(DEFAULT_PRINCIPAL_CODE_CAP)
+    }
+
+    fn principal_total_code_cap(&self) -> usize {
+        self.principal_total_codes
+            .unwrap_or(DEFAULT_PRINCIPAL_TOTAL_CODE_CAP)
     }
 
     fn codes(&self) -> std::sync::MutexGuard<'_, Codes> {
@@ -1011,6 +1052,7 @@ impl GrantStore for MemoryGrantStore {
     ) -> BoxFut<'_, Result<CodePut, GrantStoreError>> {
         let (cap, _) = self.caps();
         let principal_cap = self.principal_code_cap();
+        let total_cap = self.principal_total_code_cap();
         let outcome = {
             let mut held = self.codes();
             held.forget_dead(now);
@@ -1018,11 +1060,12 @@ impl GrantStore for MemoryGrantStore {
                 code.issuer.as_str().to_string(),
                 code.subject.as_str().to_string(),
             );
-            let (by_principal, by_client) =
+            let (by_principal, across_clients, by_client) =
                 held.live_codes(&principal, code.client_id.as_str(), now);
             // At the cap is full: each cap is the most a principal or a
             // client may hold, so a code that would be one more is refused.
             if by_principal >= principal_cap
+                || across_clients >= total_cap
                 || by_client >= cap
                 || held.codes.contains_key(&code.digest)
             {
@@ -1325,8 +1368,8 @@ mod tests {
     }
 
     /// A host that sets no caps gets the documented ones: 1,000 live codes
-    /// per client, 20 per principal and 100,000 live grants (invariant
-    /// 30). Every cap test elsewhere sets its own caps, so only this reads
+    /// per client, 20 per principal at one client, 100 per principal across
+    /// all clients and 100,000 live grants (invariants 30 and 43). Every cap test elsewhere sets its own caps, so only this reads
     /// the defaults; the numbers are written out, not taken from the
     /// constants, so a wrong constant fails here too. Setting one cap
     /// leaves the others at their defaults.
@@ -1335,11 +1378,18 @@ mod tests {
         let store = MemoryGrantStore::default();
         assert_eq!(store.caps(), (1_000, 100_000), "codes per client, grants");
         assert_eq!(store.principal_code_cap(), 20, "codes per principal");
+        assert_eq!(store.principal_total_code_cap(), 100, "across clients");
         let caps = MemoryGrantStore::default().with_caps(3, 4);
         assert_eq!(caps.caps(), (3, 4));
         assert_eq!(caps.principal_code_cap(), 20);
+        assert_eq!(caps.principal_total_code_cap(), 100);
         let principal = MemoryGrantStore::default().with_principal_code_cap(2);
         assert_eq!(principal.caps(), (1_000, 100_000));
         assert_eq!(principal.principal_code_cap(), 2);
+        assert_eq!(principal.principal_total_code_cap(), 100);
+        let total = MemoryGrantStore::default().with_principal_total_code_cap(5);
+        assert_eq!(total.caps(), (1_000, 100_000));
+        assert_eq!(total.principal_code_cap(), 20);
+        assert_eq!(total.principal_total_code_cap(), 5);
     }
 }

@@ -362,7 +362,29 @@ mutant d47-boundary grants.rs \
 # D54, a person's live codes counted across every client, not at the
 # code's client alone.
 mutant d54-across-clients grants.rs \
-    's#for rec in live\.filter(|rec| rec\.client_id\.as_str() == client) {#for rec in live.filter(|rec| rec.client_id.as_str() == client || rec.subject.as_str() == principal.1) {#' \
+    's#^            if here && theirs {$#            if theirs {#' \
+    grant_store_codes
+
+# D57, no cap across clients: one person holds the cap at each of
+# unboundedly many client ids.
+mutant d57-no-total grants.rs \
+    's#^\( *\)|| across_clients >= total_cap$#\1|| false#' \
+    grant_store_codes
+
+# D57, the cap across clients one too high: the cap is reached and passed.
+mutant d57-total-gt grants.rs \
+    's#^\( *\)|| across_clients >= total_cap$#\1|| across_clients > total_cap#' \
+    grant_store_codes
+
+# D57, the cap across clients counted at the code's client alone, as D54's.
+mutant d57-total-here grants.rs \
+    's#^            if theirs {$#            if here \&\& theirs {#' \
+    grant_store_codes
+
+# D57, a principal counted by subject alone: the same subject at two
+# issuers shares one cap.
+mutant d57-total-no-issuer grants.rs \
+    's#let theirs = rec\.issuer\.as_str() == principal\.0 && rec\.subject\.as_str() == principal\.1;#let theirs = rec.subject.as_str() == principal.1;#' \
     grant_store_codes
 
 # 30, expiry: a code counted as live at and after its expires_at.

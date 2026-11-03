@@ -486,8 +486,9 @@ the client, redirect URI, code challenge, principal, granted scopes and
 resource, and the browser is redirected to the redirect URI with `code`,
 `state` and `iss`. A code is never issued from a `GET`. `put_code` is
 refused when the principal already holds its cap of live codes at that
-client (D54), or the client its own, larger, cap ([The
-stores](#the-stores)); then no code is created.
+client (D54) or its larger cap across all clients (D57), or the client
+its own, larger, cap ([The stores](#the-stores)); then no code is
+created.
 
 **`POST {issuer}/token` with `grant_type=authorization_code`.** Checks, in
 order:
@@ -1096,7 +1097,12 @@ write once either is reached. A principal's cap of live codes is far
 below a client's, so one person cannot hold all of a client's codes and
 lock out its other users, and it counts her codes at each client apart
 (**Decided (D54)**): twenty unredeemed codes at one client do not refuse
-her a code at another. A grant counts toward the cap from the take
+her a code at another. A second, larger cap counts her live codes at
+every client together, pre-registered or not (**Decided (D57)**): a
+CIMD id costs nothing to mint, so without it one person could hold
+her cap at each of unboundedly many ids. `MemoryGrantStore` sets it to
+100 (`DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`), five clients' worth of the
+cap at one client and a tenth of one client's cap. A grant counts toward the cap from the take
 (D38) until it is revoked, and no longer than its code's expiry plus
 60 s while `Pending`, or its `live_until` once `Active` (**Decided
 (D47)**): the cap bounds the grants alive at once, not the grants a
@@ -1108,7 +1114,7 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 
 | Operation | Atomicity required |
 |---|---|
-| `put_code(CodeRecord) -> Stored \| AtCapacity` | a single write, refused when the code's principal already holds its cap of live codes at the code's client (D54), or its client its own, larger, cap |
+| `put_code(CodeRecord) -> Stored \| AtCapacity` | a single write, refused when the code's principal already holds its cap of live codes at the code's client (D54) or its larger cap across all clients (D57), or its client its own, larger, cap |
 | `take_code(digest, grant, now) -> Fresh(CodeRecord) \| Redeemed { grant } \| Unknown \| AtCapacity` | one linearizable step: at most one caller gets `Fresh`, and for it the code becomes a tombstone `Redeemed { grant }` and a grant record with that id appears as `Pending`; the tombstone lives until the code's expiry. `AtCapacity` when the principal or client already holds the cap of live grants at `now`: the code is spent and no grant appears (answered `invalid_grant`, recorded `grant_capacity`). A grant is live until it is revoked, and a `Pending` one no longer than its code's expiry plus 60 s, an `Active` one no longer than its `live_until` (D47); a store may forget a grant once it is not live |
 | `activate_grant(grant, refresh, live_until) -> Activated \| Revoked` | compare-and-set `Pending → Active`, storing the first refresh token, if any, and `live_until` (D12a) in the same step; fails on `Revoked`, and on a grant the store does not hold (one it forgot included). From `live_until` the grant no longer counts toward the cap (D47) |
 | `refresh(digest) -> Option<RefreshView>` | a read, used for the early checks |
@@ -1675,10 +1681,12 @@ module doc.
 42. No log line, audit record or error carries a document's body; a
     `client_id` is logged length-capped and escaped. A `client_id` over
     2,048 bytes is refused before any store call or fetch (D64, D69).
-43. (Conditional on D57.) Once a principal holds the cap of live codes
-    across all clients, no further code is created for it at any client,
-    across every instance sharing the store (the `GrantStore` contract
-    tests).
+43. Once a principal holds its cap of live codes across all clients
+    (D57), no further code is created for it at any client, CIMD or
+    pre-registered, across every instance sharing the store
+    (`tests/grant_store_codes.rs`: the cap at 99, 100 and 101 codes over
+    100 clients, another principal and the same subject at another
+    issuer not refused, and the model with the cap across clients).
 
 **RFC 8725, JWT best current practices**
 
@@ -2190,7 +2198,7 @@ reasoning.
 | D51 | The authorization code's lifetime | **Decided:** 120 s, so the 60 s instance skew leaves a code at least a minute; amends D6 | Access tokens; Threats considered |
 | D52 | A provider whose `claims_supported` lacks `auth_time` under `max_age` | **Decided:** start, and warn at discovery that compatibility is unconfirmed (the list may not be exhaustive); no list, an `info` line; every sign-in still refuses a missing or stale `auth_time` | Request flows |
 | D53 | A stale authentication at `GET /consent` | **Decided:** audited `Rejected` `auth_stale`, once per pending authorization; a refresh adds no record once one is written, and writes it again after a failed write | Request flows; Audit |
-| D54 | What the per-person code cap counts | **Decided:** a person's live codes per (person, client), not across all clients | The stores |
+| D54 | What the per-person code cap counts | **Decided:** a person's live codes per (person, client), not across all clients; a second, larger cap across all clients is D57's | The stores |
 | D55 | What a CIMD client may have | Proposed (increment 4), question for the maintainer: under D37 a CIMD client would have no scope and no resource, so D43 would refuse every request. The host states one ceiling for every CIMD client on the policy, `scopes([...])` and `resources([...])`, with no default, so enabling CIMD is a deliberate choice, as D9 made the default scope; the document's `scope` is ignored, and the request's is bounded by the ceiling (invariant 39) | Security invariants; ADR-0016 |
 | D56 | The client's logo | Proposed (increment 4), question for the maintainer: the name only in increment 4, narrowing the plan's "name and logo". The draft (section 10.9) now requires a server that shows `logo_uri` to prefetch it, serve it itself and check it is an image. The logo is its own PR: fetched under the same bounds, size-capped, PNG, JPEG, WebP or GIF by signature (SVG refused), embedded as a `data:` URI under `img-src data:`, never hotlinked, which would leak the person's address and the page to the client | Increment plan, 4 |
 | D57 | Store flooding with free client ids | Proposed (increment 4), question for the maintainer: D54 caps live codes per (person, client), and a CIMD id costs nothing to mint, so one person could hold the cap at each of unboundedly many ids. A second, larger cap per principal across all clients in `put_code`, which changes the `GrantStore` contract and D54's premise (invariant 43) | The stores |

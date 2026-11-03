@@ -7,6 +7,9 @@ release has to change.
 ## Unreleased
 
 ### Added
+- A cap of live codes per principal across all clients (D57, invariant
+  43; #25 increment 4): `DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`, 100, set
+  with `MemoryGrantStore::with_principal_total_code_cap` (under Breaks).
 - Client registration by Client ID Metadata Documents (#25 increment 4;
   invariants 32 to 42, D55 to D71, proposed; the draft is
   draft-ietf-oauth-client-id-metadata-document-03). Off unless the host
@@ -438,6 +441,15 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `GrantStore::put_code`'s contract adds a cap (D57, invariant 43): a
+  code is refused as `AtCapacity` when its principal already holds the
+  store's cap of live codes across all clients, pre-registered or not,
+  as well as at the code's client (D54). A client metadata document's id
+  costs nothing to mint, so the cap at one client no longer bounds one
+  person's codes. A host's store counts a principal's live codes at
+  every client and refuses past its cap, across every instance; a store
+  that counted them at the code's client alone met the old contract and
+  does not meet this one. `MemoryGrantStore` caps them at 100.
 - Every log line that names a client, pre-registered or not, names it
   cut to 128 characters and escaped (invariant 42, D69), CIMD on or off:
   the `client` field of the `janiform::audit` events of `/token` and of
