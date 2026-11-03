@@ -269,7 +269,29 @@ mod tests {
     use openidconnect::url::Url;
 
     use super::transport::{Bounds, FetchError};
-    use super::{ClientMetadataDocuments, Setup, DEFAULT_MAX_DOCUMENT_BYTES};
+    use super::{loggable, ClientMetadataDocuments, Setup, DEFAULT_MAX_DOCUMENT_BYTES};
+
+    /// Invariant 42 (D69): at most 128 characters, counted before escaping,
+    /// the cut marked; everything outside printable ASCII escaped.
+    #[test]
+    fn a_logged_id_is_cut_at_128_characters_and_escaped() {
+        let id = |n: usize| format!("https://c.example/{}", "a".repeat(n - 18));
+        assert_eq!(id(128).len(), 128);
+        assert_eq!(loggable("https://c.example/app"), "https://c.example/app");
+        assert_eq!(loggable(&id(128)), id(128), "at the cap: whole, unmarked");
+        assert_eq!(loggable(&id(129)), format!("{}...", id(128)));
+        assert_eq!(loggable(&id(300)), format!("{}...", id(128)));
+        assert_eq!(loggable(&id(2048)).len(), 131);
+        assert_eq!(
+            loggable("https://c.example/\u{202E}x\n\"\\"),
+            "https://c.example/\\u{202e}x\\n\\\"\\\\"
+        );
+        // Characters, not bytes, and cut before the escapes lengthen them.
+        assert_eq!(
+            loggable(&"é".repeat(200)),
+            format!("{}...", "\\u{e9}".repeat(128))
+        );
+    }
 
     /// The product's transport as the public builder makes it
     /// (`Setup::new`, `HttpTransport::new`): the host's size cap and D60's
