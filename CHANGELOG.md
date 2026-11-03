@@ -60,9 +60,10 @@ release has to change.
     each time. An expired entry with a validator is revalidated the same
     way (D72). After a failed fetch or a refused document, no other
     attempt for that id for 10 s; a valid document, even one never
-    reused, holds nothing, so a client with an uncacheable document is
-    fetched at each sign-in, up to 50 fetches of one id's document in
-    10 s, revalidations included, past which the answer is 503 (D72);
+    reused, releases that hold but still counts toward the fetch cap,
+    so a client with an uncacheable document is fetched at each
+    sign-in, up to 50 fetches of one id's document in 10 s,
+    revalidations included, past which the answer is 503 (D72);
     concurrent requests share one fetch; at most 16 fetches in flight
     and 1,000 attempts remembered per instance (D60).
   - A failure answers janiform's error page, 400, or 503 for a
