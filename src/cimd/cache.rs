@@ -109,7 +109,7 @@ pub(crate) enum Reuse {
 /// then `max-age`; with neither, or neither a number, the default; every
 /// lifetime held between the floor and the ceiling. Directive names are
 /// read in any case (RFC 9111, section 5.2).
-pub(crate) fn lifetime(cache_control: Option<&str>, settings: &Settings) -> Reuse {
+pub(crate) fn reuse_from(cache_control: Option<&str>, settings: &Settings) -> Reuse {
     let mut max_age = None;
     let mut s_maxage = None;
     let mut no_cache = false;
@@ -430,7 +430,7 @@ impl Resolver {
     ) -> Result<Arc<Document>, ResolveError> {
         let document =
             Arc::new(super::document::validate(id, &fetched.body).map_err(ResolveError::Document)?);
-        let reuse = lifetime(fetched.cache_control.as_deref(), &self.settings);
+        let reuse = reuse_from(fetched.cache_control.as_deref(), &self.settings);
         self.keep(id, document.clone(), at, fetched.validators, reuse);
         // Only a failure holds the id for the interval: a valid document
         // marked uncacheable is fetched again at the next request, under
@@ -456,7 +456,7 @@ impl Resolver {
         at: Duration,
     ) -> Result<Arc<Document>, ResolveError> {
         let reuse = match cache_control {
-            Some(cc) => lifetime(Some(cc), &self.settings),
+            Some(cc) => reuse_from(Some(cc), &self.settings),
             None => entry.reuse,
         };
         if reuse == Reuse::Never {
@@ -556,7 +556,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
-    use super::{lifetime, ResolveError, Resolver, Reuse, Settings};
+    use super::{reuse_from, ResolveError, Resolver, Reuse, Settings};
     use crate::cimd::document::DocRefusal;
     use crate::cimd::fake::{document, FakeTransport};
     use crate::cimd::transport::{FetchError, Validators};
@@ -656,7 +656,7 @@ mod tests {
             (Some("max-age=\"\""), f(300)),
             (Some("s-maxage=, max-age=120"), f(120)),
         ] {
-            assert_eq!(lifetime(cc, &s), want, "{cc:?}");
+            assert_eq!(reuse_from(cc, &s), want, "{cc:?}");
         }
     }
 

@@ -767,7 +767,7 @@ mod tests {
         assert_eq!(got.cache_control.as_deref(), Some("max-age=600, private"));
         let settings = crate::cimd::cache::Settings::default();
         assert_eq!(
-            crate::cimd::cache::lifetime(got.cache_control.as_deref(), &settings),
+            crate::cimd::cache::reuse_from(got.cache_control.as_deref(), &settings),
             crate::cimd::cache::Reuse::Never,
             "not reused"
         );

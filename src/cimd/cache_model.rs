@@ -95,7 +95,7 @@ fn op() -> impl Strategy<Value = Op> {
 }
 
 /// The model's lifetime for a `Cache-Control`, written out apart from
-/// `cache::lifetime`: `None` for never reused.
+/// `cache::reuse_from`: `None` for never reused.
 fn model_lifetime(cc: Option<&str>) -> Option<u64> {
     match cc {
         None => Some(300),
