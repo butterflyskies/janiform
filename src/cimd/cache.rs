@@ -841,6 +841,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_expired_document_with_no_validator_is_never_revived_by_a_304() {
+        // Defence in depth behind the transport, which refuses a 304 to a
+        // request with no condition: the resolver itself drops an expired
+        // entry it cannot ask about, so even a 304 reaching it never
+        // revives the expired document (the draft, section 6.1).
+        let r = rig(Settings::default());
+        serve(&r, ID, "Notes", Some("max-age=120"));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.resolver.cached(), 1);
+        r.clock.advance(secs(120));
+        r.fake.not_modified(ID, None);
+        assert_eq!(
+            r.resolver.resolve(ID).await,
+            Err(ResolveError::Fetch(FetchError::Status(304)))
+        );
+        assert_eq!(r.fake.sent(ID)[1], Validators::default());
+        assert_eq!(r.resolver.cached(), 0);
+    }
+
+    #[tokio::test]
     async fn a_no_cache_document_with_no_validator_is_fetched_whole() {
         let r = rig(Settings::default());
         serve(&r, ID, "First", Some("no-cache"));
