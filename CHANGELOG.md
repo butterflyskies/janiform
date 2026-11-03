@@ -7,6 +7,13 @@ release has to change.
 ## Unreleased
 
 ### Added
+- Client registration by Client ID Metadata Documents, in progress (#25
+  increment 4; D55 to D71, proposed): `ClientMetadataDocuments` (the
+  ceiling of scopes and resources for every CIMD client, D55, and the
+  document size cap, `DEFAULT_MAX_DOCUMENT_BYTES`, 5,120 bytes, D60) and
+  `Janiform::with_client_metadata_documents` (names provisional, D58).
+  Not yet working: the builder is a stub until the increment's
+  implementation lands.
 - The maintainer's answers to D46 to D54 (#25 increment 3,
   `docs/authorization-server.md`, Decisions). A grant stops counting
   toward the cap of live grants at its `live_until` once `Active`, and at
@@ -378,6 +385,10 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `ConsentView` gains `client_name` and `client_id_host` (D68), both
+  `None` for a pre-registered client. A host that builds a
+  `ConsentView` in its own tests adds them; a renderer that shows
+  `client_name` presents it as the client's own claim and escapes it.
 - A public client's redemption refused by the issuance limit, or by a
   clock dispute, after its code is taken answers 503 with no
   `Retry-After` and is audited `issuance_limit_code_spent` or

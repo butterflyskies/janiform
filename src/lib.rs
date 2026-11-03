@@ -18,6 +18,10 @@ use std::sync::Arc;
 mod audit;
 mod bearer;
 mod check;
+// Stubs until #25 increment 4 wires CIMD into the routes; only its tests
+// call it so far.
+#[allow(dead_code)]
+mod cimd;
 mod clients;
 mod clock;
 mod config;
@@ -42,6 +46,7 @@ pub use audit::{
     AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
 };
 pub use check::{Action, CheckError, Checked, Decision, EntityRef, FactValue, Facts, Resource};
+pub use cimd::{ClientMetadataDocuments, DEFAULT_MAX_DOCUMENT_BYTES};
 pub use clients::{Client, ClientError, Clients};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
@@ -304,6 +309,43 @@ impl Janiform {
     pub fn with_consent_renderer(mut self, renderer: Arc<dyn ConsentRenderer>) -> Self {
         self.consent_renderer = Some(renderer);
         self
+    }
+
+    /// Turns on client registration by Client ID Metadata Documents (#25
+    /// increment 4; D58, name provisional): a `client_id` that is an
+    /// `https` URL and names no pre-registered client is resolved by
+    /// fetching its document, under `policy`'s ceiling of scopes and
+    /// resources (D55). Without it nothing is ever fetched. Give it after
+    /// [`Janiform::with_authorization_server`] and before
+    /// [`Janiform::compose`].
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::NoAuthorizationServer`] without
+    /// [`Janiform::with_authorization_server`];
+    /// [`ConfigError::ClientScope`] for a ceiling scope the declaration
+    /// lacks, and [`ConfigError::ClientResource`] for a ceiling resource
+    /// the authorization server does not issue for, each naming the client
+    /// `client metadata documents`.
+    pub fn with_client_metadata_documents(
+        self,
+        policy: ClientMetadataDocuments,
+    ) -> Result<Self, ConfigError> {
+        let _ = policy;
+        todo!("#25 increment 4: the real transport (D58, D60)")
+    }
+
+    /// [`Janiform::with_client_metadata_documents`] over `transport`: the
+    /// seam the whole-flow tests give a fake (D70). Crate-internal.
+    // Called only by the tests until increment 4 builds the public one on it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_client_metadata_documents_over(
+        self,
+        policy: ClientMetadataDocuments,
+        transport: Arc<dyn cimd::transport::Transport>,
+    ) -> Result<Self, ConfigError> {
+        let _ = (policy, transport);
+        Ok(self)
     }
 
     /// Rotates the authorization server's signing key at once, for every

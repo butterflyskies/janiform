@@ -127,8 +127,18 @@ pub struct ConsentScope {
 pub struct ConsentView {
     /// The client's id.
     pub client_id: String,
-    /// How the client was registered, such as `pre-registered`.
+    /// How the client was registered: `pre-registered`, or
+    /// `client metadata document` (#25 increment 4).
     pub registration: &'static str,
+    /// For a client registered by metadata document, the name its document
+    /// gives itself (D67). Untrusted: the client wrote it, and a renderer
+    /// must present it as the client's own claim and escape it. `None` for
+    /// a pre-registered client.
+    pub client_name: Option<String>,
+    /// For a client registered by metadata document, the host of its
+    /// `client_id` URL, which the page shows beside the name (D67; the
+    /// draft, section 10.6). `None` for a pre-registered client.
+    pub client_id_host: Option<String>,
     /// The host of the redirect URI the browser will be sent to.
     pub redirect_host: String,
     /// Whether every redirect URI of the client is on a loopback host, for
@@ -151,6 +161,8 @@ impl std::fmt::Debug for ConsentView {
         f.debug_struct("ConsentView")
             .field("client_id", &self.client_id)
             .field("registration", &self.registration)
+            .field("client_name", &self.client_name)
+            .field("client_id_host", &self.client_id_host)
             .field("redirect_host", &self.redirect_host)
             .field("loopback_only", &self.loopback_only)
             .field("resource", &self.resource)
@@ -934,6 +946,8 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
     let view = ConsentView {
         client_id: p.client_id.clone(),
         registration: PRE_REGISTERED,
+        client_name: None,
+        client_id_host: None,
         redirect_host: Url::parse(&p.redirect_uri)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
