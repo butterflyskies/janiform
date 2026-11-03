@@ -71,3 +71,476 @@ pub(crate) fn validate(id: &str, body: &[u8]) -> Result<Document, DocRefusal> {
     let _ = (id, body);
     todo!("#25 increment 4: document validation (invariant 34)")
 }
+
+/// Invariant 34 (tier 1): one field off a valid document is refused with
+/// that field's refusal, for random valid bases; the named cases pin the
+/// rules a property draws too rarely to show. Each rule names the
+/// draft's section or the decision it encodes.
+///
+/// Mutant to record once validation is built: the duplicate-member check
+/// removed, so `{"client_id":"evil","client_id":"good"}` is read by
+/// whichever member the parser keeps (`duplicate_client_id_member`).
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    use serde_json::{json, Map, Value};
+
+    use super::{validate, DocRefusal, Document};
+
+    const ID: &str = "https://client.example/app";
+
+    fn base(name: &str, uris: &[String]) -> Map<String, Value> {
+        let Value::Object(m) = json!({
+            "client_id": ID,
+            "client_name": name,
+            "redirect_uris": uris,
+        }) else {
+            unreachable!()
+        };
+        m
+    }
+
+    fn bytes(m: &Map<String, Value>) -> Vec<u8> {
+        Value::Object(m.clone()).to_string().into_bytes()
+    }
+
+    /// One field off, and the refusal it must earn.
+    type Off = (&'static str, fn(&mut Map<String, Value>), DocRefusal);
+
+    const PUBLIC_JWKS: &str = r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#;
+
+    fn offs() -> Vec<Off> {
+        use DocRefusal::*;
+        vec![
+            // Section 4: client_id MUST equal the URL.
+            (
+                "no client_id",
+                |m| {
+                    m.remove("client_id");
+                },
+                ClientId,
+            ),
+            (
+                "another client_id",
+                |m| {
+                    m.insert("client_id".into(), json!("https://client.example/other"));
+                },
+                ClientId,
+            ),
+            (
+                "client_id with a trailing slash",
+                |m| {
+                    m.insert("client_id".into(), json!(format!("{ID}/")));
+                },
+                ClientId,
+            ),
+            (
+                "client_id in another case",
+                |m| {
+                    m.insert("client_id".into(), json!("https://CLIENT.example/app"));
+                },
+                ClientId,
+            ),
+            (
+                "client_id not a string",
+                |m| {
+                    m.insert("client_id".into(), json!(7));
+                },
+                ClientId,
+            ),
+            // D65 (MCP: required), section 4.2.
+            (
+                "no redirect_uris",
+                |m| {
+                    m.remove("redirect_uris");
+                },
+                RedirectUris,
+            ),
+            (
+                "empty redirect_uris",
+                |m| {
+                    m.insert("redirect_uris".into(), json!([]));
+                },
+                RedirectUris,
+            ),
+            (
+                "redirect_uris a string",
+                |m| {
+                    m.insert("redirect_uris".into(), json!("https://client.example/cb"));
+                },
+                RedirectUris,
+            ),
+            (
+                "an http redirect URI off loopback",
+                |m| {
+                    m.insert("redirect_uris".into(), json!(["http://client.example/cb"]));
+                },
+                RedirectUris,
+            ),
+            // D65 (MCP: required).
+            (
+                "no client_name",
+                |m| {
+                    m.remove("client_name");
+                },
+                ClientName,
+            ),
+            (
+                "empty client_name",
+                |m| {
+                    m.insert("client_name".into(), json!(""));
+                },
+                ClientName,
+            ),
+            (
+                "client_name not a string",
+                |m| {
+                    m.insert("client_name".into(), json!(["x"]));
+                },
+                ClientName,
+            ),
+            // Section 4.1.
+            (
+                "client_secret",
+                |m| {
+                    m.insert("client_secret".into(), json!("s3cret"));
+                },
+                ClientSecret,
+            ),
+            (
+                "client_secret_expires_at",
+                |m| {
+                    m.insert("client_secret_expires_at".into(), json!(0));
+                },
+                ClientSecret,
+            ),
+            (
+                "a private member in jwks",
+                |m| {
+                    m.insert(
+                        "jwks".into(),
+                        json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "x": "AA", "d": "AA"}]}),
+                    );
+                },
+                PrivateKey,
+            ),
+            (
+                "jwks and jwks_uri",
+                |m| {
+                    m.insert("jwks".into(), serde_json::from_str(PUBLIC_JWKS).unwrap());
+                    m.insert("jwks_uri".into(), json!("https://client.example/jwks"));
+                },
+                JwksAndJwksUri,
+            ),
+            (
+                "client_secret_basic",
+                |m| {
+                    m.insert(
+                        "token_endpoint_auth_method".into(),
+                        json!("client_secret_basic"),
+                    );
+                },
+                SharedSecretMethod,
+            ),
+            (
+                "client_secret_post beside none",
+                |m| {
+                    m.insert(
+                        "token_endpoint_auth_methods_supported".into(),
+                        json!(["none", "client_secret_post"]),
+                    );
+                },
+                SharedSecretMethod,
+            ),
+            // Section 5; D66.
+            (
+                "private_key_jwt only",
+                |m| {
+                    m.insert(
+                        "token_endpoint_auth_method".into(),
+                        json!("private_key_jwt"),
+                    );
+                    m.insert("jwks".into(), serde_json::from_str(PUBLIC_JWKS).unwrap());
+                },
+                AuthMethod,
+            ),
+            // Section 6: filtered against what janiform supports; D65.
+            (
+                "client_credentials only",
+                |m| {
+                    m.insert("grant_types".into(), json!(["client_credentials"]));
+                },
+                GrantTypes,
+            ),
+            (
+                "no grant type",
+                |m| {
+                    m.insert("grant_types".into(), json!([]));
+                },
+                GrantTypes,
+            ),
+            (
+                "token only",
+                |m| {
+                    m.insert("response_types".into(), json!(["token"]));
+                },
+                ResponseTypes,
+            ),
+        ]
+    }
+
+    fn name() -> impl Strategy<Value = String> {
+        "[A-Za-z0-9 ]{1,40}"
+    }
+
+    fn uris() -> impl Strategy<Value = Vec<String>> {
+        let one = prop_oneof![
+            "[a-z]{1,10}".prop_map(|p| format!("https://client.example/{p}")),
+            (1u16..65535, "[a-z]{1,10}")
+                .prop_map(|(port, p)| format!("http://127.0.0.1:{port}/{p}")),
+            "[a-z]{1,10}".prop_map(|p| format!("http://[::1]/{p}")),
+            "[a-z]{1,10}".prop_map(|p| format!("http://localhost/{p}")),
+        ];
+        proptest::collection::vec(one, 1..=16)
+    }
+
+    proptest! {
+        #[test]
+        fn one_field_off_is_refused_with_the_right_tag(
+            name in name(),
+            uris in uris(),
+            pick in any::<proptest::sample::Index>(),
+        ) {
+            let good = base(&name, &uris);
+            // The control: the base itself is accepted, as written.
+            prop_assert_eq!(
+                validate(ID, &bytes(&good)),
+                Ok(Document { client_id: ID.into(), client_name: name.clone(), redirect_uris: uris.clone() })
+            );
+            let offs = offs();
+            let (what, off, want) = offs[pick.index(offs.len())];
+            let mut bad = good.clone();
+            off(&mut bad);
+            prop_assert_eq!(validate(ID, &bytes(&bad)), Err(want), "{}", what);
+        }
+    }
+
+    fn ok(extra: Value) -> Result<Document, DocRefusal> {
+        let mut m = base("Notes", &["https://client.example/cb".into()]);
+        if let Value::Object(x) = extra {
+            m.extend(x);
+        }
+        validate(ID, &bytes(&m))
+    }
+
+    #[test]
+    fn not_json_or_not_an_object() {
+        assert_eq!(validate(ID, b"<html>"), Err(DocRefusal::NotJson));
+        assert_eq!(validate(ID, b""), Err(DocRefusal::NotJson));
+        assert_eq!(validate(ID, b"[]"), Err(DocRefusal::NotObject));
+        assert_eq!(validate(ID, br#""x""#), Err(DocRefusal::NotObject));
+        assert!(ok(json!({})).is_ok(), "control");
+    }
+
+    #[test]
+    fn duplicate_client_id_member() {
+        // Two parsers could keep different members; janiform keeps
+        // neither (as ADR-0010 for tokens).
+        for body in [
+            format!(
+                r#"{{"client_id":"https://evil.example/app","client_id":"{ID}","client_name":"N","redirect_uris":["https://client.example/cb"]}}"#
+            ),
+            format!(
+                r#"{{"client_id":"{ID}","client_id":"https://evil.example/app","client_name":"N","redirect_uris":["https://client.example/cb"]}}"#
+            ),
+            format!(
+                r#"{{"client_id":"{ID}","client_id":"{ID}","client_name":"N","redirect_uris":["https://client.example/cb"]}}"#
+            ),
+            format!(
+                r#"{{"client_id":"{ID}","client_name":"N","client_name":"M","redirect_uris":["https://client.example/cb"]}}"#
+            ),
+        ] {
+            assert_eq!(
+                validate(ID, body.as_bytes()),
+                Err(DocRefusal::DuplicateMember),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_secret_method() {
+        for m in [
+            "client_secret_basic",
+            "client_secret_post",
+            "client_secret_jwt",
+        ] {
+            assert_eq!(
+                ok(json!({"token_endpoint_auth_method": m})),
+                Err(DocRefusal::SharedSecretMethod),
+                "{m}"
+            );
+            assert_eq!(
+                ok(json!({"token_endpoint_auth_methods_supported": ["none", m]})),
+                Err(DocRefusal::SharedSecretMethod),
+                "{m} beside none"
+            );
+        }
+        // Section 5: neither property means `none`, never RFC 7591's
+        // `client_secret_basic` default.
+        assert!(ok(json!({})).is_ok());
+        assert!(ok(json!({"token_endpoint_auth_method": "none"})).is_ok());
+        assert!(
+            ok(json!({"token_endpoint_auth_methods_supported": ["private_key_jwt", "none"]}))
+                .is_ok()
+        );
+        // The plural property is preferred over the singular one.
+        assert!(ok(json!({"token_endpoint_auth_methods_supported": ["none"], "token_endpoint_auth_method": "private_key_jwt"})).is_ok());
+        assert_eq!(
+            ok(
+                json!({"token_endpoint_auth_methods_supported": ["private_key_jwt"], "token_endpoint_auth_method": "none"})
+            ),
+            Err(DocRefusal::AuthMethod)
+        );
+        assert_eq!(
+            ok(json!({"token_endpoint_auth_methods_supported": []})),
+            Err(DocRefusal::AuthMethod)
+        );
+    }
+
+    #[test]
+    fn private_member_in_jwks() {
+        // RFC 7518 section 6: the private members of EC, RSA, OKP and
+        // symmetric keys.
+        for member in ["d", "p", "q", "dp", "dq", "qi", "oth", "k"] {
+            let mut key: Map<String, Value> =
+                serde_json::from_str(r#"{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#).unwrap();
+            key.insert(member.into(), json!("AA"));
+            assert_eq!(
+                ok(json!({"jwks": {"keys": [key]}})),
+                Err(DocRefusal::PrivateKey),
+                "{member}"
+            );
+        }
+        // Control: a public key beside `none` is accepted, and not used
+        // (D66).
+        assert!(ok(json!({"jwks": serde_json::from_str::<Value>(PUBLIC_JWKS).unwrap()})).is_ok());
+    }
+
+    #[test]
+    fn jwks_and_jwks_uri() {
+        let jwks: Value = serde_json::from_str(PUBLIC_JWKS).unwrap();
+        assert_eq!(
+            ok(json!({"jwks": jwks, "jwks_uri": "https://client.example/jwks"})),
+            Err(DocRefusal::JwksAndJwksUri)
+        );
+        assert!(ok(json!({"jwks": jwks})).is_ok());
+        assert!(ok(json!({"jwks_uri": "https://client.example/jwks"})).is_ok());
+    }
+
+    #[test]
+    fn grant_types_without_authorization_code() {
+        for g in [
+            json!(["client_credentials"]),
+            json!(["refresh_token"]),
+            json!(["implicit"]),
+            json!([]),
+        ] {
+            assert_eq!(
+                ok(json!({"grant_types": g})),
+                Err(DocRefusal::GrantTypes),
+                "{g}"
+            );
+        }
+        for r in [json!(["token"]), json!(["id_token"]), json!([])] {
+            assert_eq!(
+                ok(json!({"response_types": r})),
+                Err(DocRefusal::ResponseTypes),
+                "{r}"
+            );
+        }
+        // Filtered, not refused, when authorization_code and code remain;
+        // RFC 7591's defaults when absent.
+        assert!(ok(
+            json!({"grant_types": ["authorization_code", "client_credentials", "refresh_token"]})
+        )
+        .is_ok());
+        assert!(ok(json!({"response_types": ["code", "token"]})).is_ok());
+        assert!(ok(json!({})).is_ok());
+    }
+
+    #[test]
+    fn unknown_members_and_scope_are_ignored() {
+        let d = ok(json!({
+            "scope": "admin notes:write",
+            "client_uri": "https://elsewhere.example/",
+            "logo_uri": "https://elsewhere.example/logo.png",
+            "software_statement": "eyJ.e30.x",
+            "x-anything": {"nested": true},
+        }))
+        .unwrap();
+        assert_eq!(
+            d.redirect_uris,
+            vec!["https://client.example/cb".to_string()]
+        );
+    }
+
+    #[test]
+    fn redirect_uri_kinds() {
+        let one = |u: &str| validate(ID, &bytes(&base("N", &[u.to_string()])));
+        for good in [
+            "https://client.example/cb",
+            "https://client.example:8443/cb?x=1",
+            "http://127.0.0.1/cb",
+            "http://127.0.0.1:8080/cb",
+            "http://[::1]/cb",
+            "http://[::1]:9/cb",
+            "http://localhost/cb",
+            "http://localhost:3000/cb",
+        ] {
+            assert!(one(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://client.example/cb", // http off loopback
+            "http://127.0.0.1.client.example/cb",
+            "com.example.app:/cb", // custom scheme (D65)
+            "custom://cb",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "https://client.example/cb#f",    // fragment
+            "https://user@client.example/cb", // userinfo
+            "/cb",                            // not absolute
+            "https://client.example/cb ",     // not as it parses
+            "https:client.example/cb",
+        ] {
+            assert_eq!(one(bad), Err(DocRefusal::RedirectUris), "{bad}");
+        }
+        // D65's caps: 16 URIs, 2,048 bytes each.
+        let sixteen: Vec<String> = (0..16)
+            .map(|i| format!("https://client.example/{i}"))
+            .collect();
+        assert!(validate(ID, &bytes(&base("N", &sixteen))).is_ok());
+        let mut seventeen = sixteen.clone();
+        seventeen.push("https://client.example/16".into());
+        assert_eq!(
+            validate(ID, &bytes(&base("N", &seventeen))),
+            Err(DocRefusal::RedirectUris)
+        );
+        let at_cap = format!("https://client.example/{}", "a".repeat(2048 - 23));
+        assert_eq!(at_cap.len(), 2048);
+        assert!(one(&at_cap).is_ok());
+        assert_eq!(one(&format!("{at_cap}a")), Err(DocRefusal::RedirectUris));
+        // Not strings.
+        assert_eq!(
+            validate(
+                ID,
+                &bytes(&{
+                    let mut m = base("N", &[]);
+                    m.insert("redirect_uris".into(), json!([7]));
+                    m
+                })
+            ),
+            Err(DocRefusal::RedirectUris)
+        );
+    }
+}
