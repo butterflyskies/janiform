@@ -23,8 +23,61 @@ use crate::BoxFut;
 pub(crate) struct Fetched {
     /// The response's `Cache-Control`, for the cache (D61).
     pub(crate) cache_control: Option<String>,
+    /// The response's `ETag` and `Last-Modified`, for a later
+    /// conditional request (D72).
+    pub(crate) validators: Validators,
     /// The body, at most the size cap.
     pub(crate) body: Vec<u8>,
+}
+
+/// The longest validator kept, in bytes (D72). An `ETag` is usually tens
+/// of bytes and an HTTP date 29, so this holds every ordinary one, and
+/// 1,000 cached entries hold at most about half a megabyte of them. A
+/// longer one is dropped, and the document is fetched whole next time.
+pub(crate) const MAX_VALIDATOR_BYTES: usize = 256;
+
+/// A response's validators (RFC 9110, section 8.8), each the header's
+/// value as sent: one header, visible ASCII, at most
+/// [`MAX_VALIDATOR_BYTES`]. A header given twice, or one that breaks
+/// those rules, is not kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Validators {
+    pub(crate) etag: Option<String>,
+    pub(crate) last_modified: Option<String>,
+}
+
+impl Validators {
+    /// The validators a response's headers carry.
+    fn read(headers: &http::HeaderMap) -> Self {
+        Self {
+            etag: one_header(headers, http::header::ETAG),
+            last_modified: one_header(headers, http::header::LAST_MODIFIED),
+        }
+    }
+}
+
+/// The value of `name` when it is given once, as visible ASCII, and at
+/// most [`MAX_VALIDATOR_BYTES`].
+fn one_header(headers: &http::HeaderMap, name: http::header::HeaderName) -> Option<String> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (Some(v), None) if v.len() <= MAX_VALIDATOR_BYTES => v.to_str().ok().map(str::to_string),
+        _ => None,
+    }
+}
+
+/// What a fetch answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// A document's response, status 200.
+    Document(Fetched),
+    /// `304 Not Modified` to a conditional request: the stored document is
+    /// still current. Its `Cache-Control` and validators replace the
+    /// stored ones where given (RFC 9111, section 4.3.4).
+    NotModified {
+        cache_control: Option<String>,
+        validators: Validators,
+    },
 }
 
 /// Why a fetch gave no document.
@@ -70,8 +123,29 @@ impl FetchError {
 
 /// Fetches a metadata document.
 pub(crate) trait Transport: Send + Sync + 'static {
-    /// One `GET` of `url`, with no retry.
-    fn fetch<'a>(&'a self, url: &'a Url) -> BoxFut<'a, Result<Fetched, FetchError>>;
+    /// One `GET` of `url`, with no retry, conditional on `validators`
+    /// when it holds any (D72): `If-None-Match` from the `ETag`,
+    /// `If-Modified-Since` from `Last-Modified`, both when both are held
+    /// (RFC 9111, section 4.3.1). A `304` is [`Answer::NotModified`] only
+    /// when a condition was sent; to a request with none it is
+    /// `FetchError::Status(304)`.
+    fn fetch_if<'a>(
+        &'a self,
+        url: &'a Url,
+        validators: &'a Validators,
+    ) -> BoxFut<'a, Result<Answer, FetchError>>;
+
+    /// One unconditional `GET` of `url`, for the transport's own tests.
+    #[cfg(test)]
+    fn fetch<'a>(&'a self, url: &'a Url) -> BoxFut<'a, Result<Fetched, FetchError>> {
+        Box::pin(async move {
+            let none = Validators::default();
+            match self.fetch_if(url, &none).await? {
+                Answer::Document(fetched) => Ok(fetched),
+                Answer::NotModified { .. } => Err(FetchError::Status(304)),
+            }
+        })
+    }
 
     /// The bounds the transport was built with, for the tests that read
     /// back what [`super::Setup::new`] gave it; `None` for a fake.
@@ -287,8 +361,17 @@ fn json_type(value: &str) -> bool {
             .is_some_and(|name| !name.is_empty() && !name.contains(['/', ' ']))
 }
 
+/// The value a stored validator is sent as, or `None` if it cannot be.
+fn header_value(v: Option<&String>) -> Option<http::HeaderValue> {
+    v.and_then(|v| http::HeaderValue::from_str(v).ok())
+}
+
 impl Transport for HttpTransport {
-    fn fetch<'a>(&'a self, url: &'a Url) -> BoxFut<'a, Result<Fetched, FetchError>> {
+    fn fetch_if<'a>(
+        &'a self,
+        url: &'a Url,
+        validators: &'a Validators,
+    ) -> BoxFut<'a, Result<Answer, FetchError>> {
         Box::pin(async move {
             let allow_loopback = self.allow_loopback();
             if url.scheme() != "https" && !(allow_loopback && url.scheme() == "http") {
@@ -309,13 +392,41 @@ impl Transport for HttpTransport {
                     return Err(FetchError::Connect);
                 }
             };
-            let mut resp = client
+            let mut request = client
                 .get(url.clone())
-                .header(http::header::ACCEPT, "application/json")
-                .send()
-                .await
-                .map_err(|e| failure(&e))?;
+                .header(http::header::ACCEPT, "application/json");
+            // Whether a condition went out: only then may a 304 mean the
+            // stored document (D72).
+            let mut conditional = false;
+            if let Some(v) = header_value(validators.etag.as_ref()) {
+                request = request.header(http::header::IF_NONE_MATCH, v);
+                conditional = true;
+            }
+            if let Some(v) = header_value(validators.last_modified.as_ref()) {
+                request = request.header(http::header::IF_MODIFIED_SINCE, v);
+                conditional = true;
+            }
+            let mut resp = request.send().await.map_err(|e| failure(&e))?;
             let status = resp.status();
+            let cache_control: Vec<&str> = resp
+                .headers()
+                .get_all(http::header::CACHE_CONTROL)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            let cache_control = (!cache_control.is_empty()).then(|| cache_control.join(", "));
+            let validators = Validators::read(resp.headers());
+            if status == http::StatusCode::NOT_MODIFIED {
+                // A 304 carries no body, so nothing below applies to it;
+                // one to a request that asked nothing is an error.
+                if !conditional {
+                    return Err(FetchError::Status(304));
+                }
+                return Ok(Answer::NotModified {
+                    cache_control,
+                    validators,
+                });
+            }
             if status.is_redirection() {
                 return Err(FetchError::Redirect);
             }
@@ -327,13 +438,6 @@ impl Transport for HttpTransport {
                 (Some(t), None) if t.to_str().is_ok_and(json_type) => {}
                 _ => return Err(FetchError::ContentType),
             }
-            let cache_control: Vec<&str> = resp
-                .headers()
-                .get_all(http::header::CACHE_CONTROL)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .collect();
-            let cache_control = (!cache_control.is_empty()).then(|| cache_control.join(", "));
             let max = self.bounds.max_bytes;
             // Refused unread when the head says it is too large; the read
             // below holds the cap whatever the head says.
@@ -350,10 +454,11 @@ impl Transport for HttpTransport {
                 }
                 body.extend_from_slice(&chunk);
             }
-            Ok(Fetched {
+            Ok(Answer::Document(Fetched {
                 cache_control,
+                validators,
                 body,
-            })
+            }))
         })
     }
 
@@ -388,7 +493,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{Bounds, FetchError, HttpTransport, Resolve, Transport};
+    use super::{Answer, Bounds, FetchError, HttpTransport, Resolve, Transport, Validators};
     use crate::BoxFut;
 
     const CAP: usize = 64;
@@ -651,6 +756,122 @@ mod tests {
             None,
             "not reused"
         );
+    }
+
+    /// The values of every `name` header in a request's head, in order.
+    fn header_values(head: &str, name: &str) -> Vec<String> {
+        head.lines()
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(n, _)| n.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn etag_and_last_modified_are_read_from_a_200() {
+        const LM: &str = "Wed, 21 Oct 2026 07:28:00 GMT";
+        let s = Server::start(Script::Respond(response(
+            "200 OK",
+            &[JSON, "ETag: W/\"v1\"", &format!("Last-Modified: {LM}")],
+            b"{}",
+        )))
+        .await;
+        let got = transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await
+            .unwrap();
+        assert_eq!(
+            got.validators,
+            Validators {
+                etag: Some("W/\"v1\"".into()),
+                last_modified: Some(LM.into()),
+            }
+        );
+        // Neither header: nothing kept, so the next fetch is plain.
+        let s = Server::start(Script::Respond(response("200 OK", &[JSON], b"{}"))).await;
+        let got = transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await
+            .unwrap();
+        assert_eq!(got.validators, Validators::default());
+    }
+
+    #[tokio::test]
+    async fn a_validator_given_twice_or_too_long_is_not_kept() {
+        let at_cap = format!("\"{}\"", "x".repeat(super::MAX_VALIDATOR_BYTES - 2));
+        let over = format!("\"{}\"", "x".repeat(super::MAX_VALIDATOR_BYTES - 1));
+        for (etag_headers, kept) in [
+            (vec!["ETag: \"a\"".to_string()], Some("\"a\"".to_string())),
+            (vec!["ETag: \"a\"".into(), "ETag: \"b\"".into()], None),
+            (vec![format!("ETag: {at_cap}")], Some(at_cap.clone())),
+            (vec![format!("ETag: {over}")], None),
+        ] {
+            let mut headers = vec![JSON];
+            headers.extend(etag_headers.iter().map(String::as_str));
+            let s = Server::start(Script::Respond(response("200 OK", &headers, b"{}"))).await;
+            let got = transport(Scripted::loopback())
+                .fetch(&s.url("/client"))
+                .await
+                .unwrap();
+            assert_eq!(got.validators.etag, kept, "{etag_headers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_conditional_fetch_sends_both_validators_and_reads_a_304() {
+        const LM: &str = "Wed, 21 Oct 2026 07:28:00 GMT";
+        let s = Server::start(Script::Respond(response(
+            "304 Not Modified",
+            &["ETag: \"v2\"", "Cache-Control: max-age=120"],
+            b"",
+        )))
+        .await;
+        let validators = Validators {
+            etag: Some("\"v1\"".into()),
+            last_modified: Some(LM.into()),
+        };
+        let got = transport(Scripted::loopback())
+            .fetch_if(&s.url("/client"), &validators)
+            .await;
+        assert_eq!(
+            got,
+            Ok(Answer::NotModified {
+                cache_control: Some("max-age=120".into()),
+                validators: Validators {
+                    etag: Some("\"v2\"".into()),
+                    last_modified: None,
+                },
+            })
+        );
+        let head = s.head(0);
+        assert_eq!(header_values(&head, "if-none-match"), ["\"v1\""], "{head}");
+        assert_eq!(header_values(&head, "if-modified-since"), [LM], "{head}");
+        // Only one of them: only its header goes.
+        let s = Server::start(Script::Respond(response("304 Not Modified", &[], b""))).await;
+        let only_date = Validators {
+            etag: None,
+            last_modified: Some(LM.into()),
+        };
+        let got = transport(Scripted::loopback())
+            .fetch_if(&s.url("/client"), &only_date)
+            .await;
+        assert!(matches!(got, Ok(Answer::NotModified { .. })), "{got:?}");
+        let head = s.head(0);
+        assert!(header_values(&head, "if-none-match").is_empty(), "{head}");
+        assert_eq!(header_values(&head, "if-modified-since"), [LM], "{head}");
+    }
+
+    #[tokio::test]
+    async fn a_304_to_a_request_with_no_validator_is_an_error() {
+        let s = Server::start(Script::Respond(response("304 Not Modified", &[], b""))).await;
+        let got = transport(Scripted::loopback())
+            .fetch_if(&s.url("/client"), &Validators::default())
+            .await;
+        assert_eq!(got, Err(FetchError::Status(304)));
+        let head = s.head(0);
+        for name in ["if-none-match", "if-modified-since"] {
+            assert!(!has_header(&head, name), "{name} in {head}");
+        }
     }
 
     #[tokio::test]

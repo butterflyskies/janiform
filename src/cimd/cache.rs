@@ -10,7 +10,7 @@ use openidconnect::url::Url;
 use tokio::sync::watch;
 
 use super::document::{DocRefusal, Document};
-use super::transport::{FetchError, Transport};
+use super::transport::{Answer, FetchError, Transport, Validators};
 use crate::clock::Clock;
 
 /// The resolver's limits.
@@ -278,24 +278,30 @@ impl Resolver {
             resolver: self,
             id: client_id,
         };
-        let outcome = match self.transport.fetch(&url).await {
+        let outcome = match self.transport.fetch_if(&url, &Validators::default()).await {
             Err(e) => Err(ResolveError::Fetch(e)),
-            Ok(fetched) => match super::document::validate(client_id, &fetched.body) {
-                Err(refusal) => Err(ResolveError::Document(refusal)),
-                Ok(document) => {
-                    let document = Arc::new(document);
-                    if let Some(life) = lifetime(fetched.cache_control.as_deref(), &self.settings) {
-                        self.keep(client_id, document.clone(), at + life);
+            // Nothing was asked, so a 304 has nothing to refer to.
+            Ok(Answer::NotModified { .. }) => Err(ResolveError::Fetch(FetchError::Status(304))),
+            Ok(Answer::Document(fetched)) => {
+                match super::document::validate(client_id, &fetched.body) {
+                    Err(refusal) => Err(ResolveError::Document(refusal)),
+                    Ok(document) => {
+                        let document = Arc::new(document);
+                        if let Some(life) =
+                            lifetime(fetched.cache_control.as_deref(), &self.settings)
+                        {
+                            self.keep(client_id, document.clone(), at + life);
+                        }
+                        // Only a failure holds the id for the interval: a
+                        // valid document marked uncacheable must not lock its
+                        // client's users out (D60). The stamp is cleared only
+                        // here, after the fetch, so a fetch whose caller went
+                        // away keeps it.
+                        self.unstamp(client_id);
+                        Ok(document)
                     }
-                    // Only a failure holds the id for the interval: a
-                    // valid document marked uncacheable must not lock its
-                    // client's users out (D60). The stamp is cleared only
-                    // here, after the fetch, so a fetch whose caller went
-                    // away keeps it.
-                    self.unstamp(client_id);
-                    Ok(document)
                 }
-            },
+            }
         };
         // ADR-0008's shape: an info event with an outcome tag, not an audit
         // point; never the body (invariant 42).
@@ -404,7 +410,7 @@ mod tests {
     use super::{lifetime, ResolveError, Resolver, Settings};
     use crate::cimd::document::DocRefusal;
     use crate::cimd::fake::{document, FakeTransport};
-    use crate::cimd::transport::FetchError;
+    use crate::cimd::transport::{FetchError, Validators};
     use crate::clock::{Clock, ManualClock};
 
     const ID: &str = "https://client.example/app";
@@ -623,6 +629,24 @@ mod tests {
         assert_eq!(
             ResolveError::Fetch(FetchError::Connect).status(),
             http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn a_304_to_a_fetch_that_sent_no_validator_is_a_fetch_error() {
+        // Nothing stored, so nothing asked: a 304 refers to no document,
+        // and nothing is reused or cached.
+        let r = rig(Settings::default());
+        r.fake.not_modified(ID, Some("max-age=600"));
+        assert_eq!(
+            r.resolver.resolve(ID).await,
+            Err(ResolveError::Fetch(FetchError::Status(304)))
+        );
+        assert_eq!(r.fake.sent(ID), [Validators::default()]);
+        assert_eq!(r.resolver.cached(), 0);
+        assert_eq!(
+            ResolveError::Fetch(FetchError::Status(304)).status(),
+            http::StatusCode::BAD_REQUEST
         );
     }
 
