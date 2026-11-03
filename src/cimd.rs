@@ -236,14 +236,19 @@ impl Cimd {
 
 /// The client name a consent page shows (D67): controls (Cc), every
 /// format and default-ignorable character, the bidirectional formatting
-/// ones among them, and the line and paragraph separators removed, then
-/// cut to [`MAX_SHOWN_NAME_CHARS`] characters. It is still the client's
+/// ones among them, and the line and paragraph separators removed, white
+/// space trimmed from both ends, then cut to [`MAX_SHOWN_NAME_CHARS`]
+/// characters. It is still the client's
 /// own claim, and still escaped wherever it is placed.
 pub(crate) fn shown_name(name: &str) -> String {
-    name.chars()
+    let cleaned: String = name
+        .chars()
         .filter(|c| !c.is_control() && !bidi_format(*c) && !invisible(*c))
-        .take(MAX_SHOWN_NAME_CHARS)
-        .collect()
+        .collect();
+    // White space at either end shows nothing, so it is trimmed before
+    // the cut, and after it in case the cut ends on a space.
+    let cut: String = cleaned.trim().chars().take(MAX_SHOWN_NAME_CHARS).collect();
+    cut.trim_end().to_string()
 }
 
 /// The characters a name may hold that show nothing, or change how what
@@ -435,6 +440,22 @@ mod tests {
         // refused (P3-5), and inside a name it is dropped.
         assert_eq!(shown_name("\u{00AD}"), "");
         assert_eq!(shown_name("Ac\u{00AD}me"), "Acme");
+    }
+
+    /// D67: white space is trimmed from a shown name's ends, before the
+    /// cut and after it; inside, it stays.
+    #[test]
+    fn a_shown_name_is_trimmed_at_its_ends() {
+        assert_eq!(shown_name("  Notes App\u{3000}"), "Notes App");
+        assert_eq!(shown_name("\u{200B} Notes \u{200B}"), "Notes");
+        assert_eq!(shown_name(" "), "");
+        assert_eq!(shown_name("\u{3000}"), "");
+        // Leading space does not count toward the 64; a cut that ends on a
+        // space drops it.
+        let name = format!("   {}", "x".repeat(70));
+        assert_eq!(shown_name(&name), "x".repeat(64));
+        let name = format!("{} tail", "x".repeat(63));
+        assert_eq!(shown_name(&name), "x".repeat(63));
     }
 
     /// Invariant 42 (D69): at most 128 characters, counted before escaping,

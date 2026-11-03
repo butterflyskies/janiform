@@ -35,8 +35,8 @@ release has to change.
   - A document is accepted only as invariant 34 says (D65, D66): a JSON
     object with no member twice, `client_id` equal to the id, 1 to 16
     redirect URIs, each `https` or `http` on a loopback host, a
-    `client_name` not empty once cleaned as the page shows it, no
-    client secret or private key, method `none`, and
+    `client_name` not empty once cleaned and trimmed as the page shows
+    it, no client secret or private key, method `none`, and
     `authorization_code` and `code` among its types.
   - Documents are cached per instance by `s-maxage`, then `max-age`,
     else 5 minutes, held between 60 s and an hour, never when marked
@@ -458,8 +458,9 @@ release has to change.
   controls, every format and default-ignorable character (Unicode
   16.0.0: the bidirectional, zero-width and soft-hyphen characters, the
   variation selectors and the tags among them) and the line and
-  paragraph separators, cuts it to 64 characters and refuses a document
-  whose name is left empty, but the client wrote it (D67).
+  paragraph separators, trims white space from its ends, cuts it to 64
+  characters and refuses a document whose name is left empty, but the
+  client wrote it (D67).
 - A public client's redemption refused by the issuance limit, or by a
   clock dispute, after its code is taken answers 503 with no
   `Retry-After` and is audited `issuance_limit_code_spent` or

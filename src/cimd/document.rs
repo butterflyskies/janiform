@@ -31,7 +31,7 @@ pub(crate) enum DocRefusal {
     /// `redirect_uris` missing, empty, too many, or one not valid (D65).
     RedirectUris,
     /// `client_name` missing, not a string, or empty once the characters
-    /// a consent page removes are removed (D67).
+    /// a consent page removes are removed and white space trimmed (D67).
     ClientName,
     /// `client_secret` or `client_secret_expires_at` present.
     ClientSecret,
@@ -101,8 +101,8 @@ pub(crate) fn validate(id: &str, body: &[u8]) -> Result<Document, DocRefusal> {
         return Err(DocRefusal::ClientId);
     }
     let redirect_uris = redirect_uris(m.get("redirect_uris")).ok_or(DocRefusal::RedirectUris)?;
-    // Required (MCP), and empty once cleaned for the consent page counts as
-    // missing: the page would show an empty claim (D67).
+    // Required (MCP), and empty once cleaned and trimmed for the consent
+    // page counts as missing: the page would show an empty claim (D67).
     let client_name = match m.get("client_name").and_then(Value::as_str) {
         Some(name) if !super::shown_name(name).is_empty() => name.to_string(),
         _ => return Err(DocRefusal::ClientName),
@@ -447,7 +447,9 @@ mod tests {
     }
 
     fn name() -> impl Strategy<Value = String> {
-        "[A-Za-z0-9 ]{1,40}"
+        // A name of spaces alone is refused (D67), so the base starts with
+        // a visible character.
+        "[A-Za-z0-9][A-Za-z0-9 ]{0,39}"
     }
 
     fn uris() -> impl Strategy<Value = Vec<String>> {
@@ -511,6 +513,10 @@ mod tests {
             "\u{202E}",
             "\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}",
             "\u{2066}\u{0007}\u{2028}\u{2029}\u{200E}",
+            // White space alone, once trimmed (D67).
+            " ",
+            "\u{3000}",
+            "\u{200B} \u{200B}",
         ] {
             assert_eq!(
                 ok(json!({ "client_name": name })),
@@ -521,6 +527,11 @@ mod tests {
         // Controls: one visible character is a name, kept as written.
         let d = ok(json!({ "client_name": "\u{202E}x\u{200B}" })).unwrap();
         assert_eq!(d.client_name, "\u{202E}x\u{200B}");
+        let d = ok(json!({ "client_name": " Notes App " })).unwrap();
+        assert_eq!(
+            d.client_name, " Notes App ",
+            "inner spaces kept, as written"
+        );
     }
 
     #[test]
