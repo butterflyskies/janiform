@@ -18,8 +18,8 @@ use axum::Router;
 use http::{header, Request, StatusCode};
 use janiform::{
     AuditMode, AuthorizationServerConfig, Client, ClientMetadataDocuments, Clients, Config,
-    DefaultScopes, Janiform, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore,
-    ProviderConfig, Scope, Scopes,
+    ConfigError, DefaultScopes, Janiform, MemoryGrantStore, MemorySessionStore,
+    MemorySigningKeyStore, ProviderConfig, Scope, Scopes,
 };
 use tower::ServiceExt;
 
@@ -31,11 +31,10 @@ const MCP: &str = "https://app.test/mcp";
 const CB: &str = "https://client.example/cb";
 const METADATA: &str = "/.well-known/oauth-authorization-server/oauth";
 
-/// A host with the authorization server, and CIMD on through the public
-/// builder when `cimd` is set.
-fn router(cimd: bool) -> Router {
+/// A handle with no authorization server yet.
+fn bare() -> Janiform {
     let provider = ProviderConfig::new("https://idp.test", "app", "https://app.test/auth/callback");
-    let jf = Janiform::new(
+    Janiform::new(
         Config {
             provider,
             session_ttl: Duration::from_secs(3600),
@@ -44,8 +43,13 @@ fn router(cimd: bool) -> Router {
         AuditMode::DiagnosticOnly,
     )
     .unwrap()
-    .with_authorization_server(
-        AuthorizationServerConfig::new(ISSUER, [MCP]),
+}
+
+/// `jf` with an authorization server for `resources`, declaring
+/// `notes:read` only.
+fn with_server<const N: usize>(jf: Janiform, resources: [&str; N]) -> Janiform {
+    jf.with_authorization_server(
+        AuthorizationServerConfig::new(ISSUER, resources),
         Scopes::new(
             [Scope::new("notes:read", "Read your notes").advertised()],
             DefaultScopes::Some(vec!["notes:read".into()]),
@@ -58,14 +62,22 @@ fn router(cimd: bool) -> Router {
         Arc::new(MemoryGrantStore::default()),
         Arc::new(MemorySigningKeyStore::default()),
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// The ceiling the tests give: `notes:read` on the MCP resource.
+fn ceiling() -> ClientMetadataDocuments {
+    ClientMetadataDocuments::new()
+        .scopes(["notes:read"])
+        .resources([MCP])
+}
+
+/// A host with the authorization server, and CIMD on through the public
+/// builder when `cimd` is set.
+fn router(cimd: bool) -> Router {
+    let jf = with_server(bare(), [MCP]);
     let jf = if cimd {
-        jf.with_client_metadata_documents(
-            ClientMetadataDocuments::new()
-                .scopes(["notes:read"])
-                .resources([MCP]),
-        )
-        .unwrap()
+        jf.with_client_metadata_documents(ceiling()).unwrap()
     } else {
         jf
     };
@@ -196,4 +208,22 @@ async fn the_public_builder_turns_cimd_on_and_refuses_a_loopback_literal_unfetch
         token_error(&off, "https://meta.example/app").await,
         "invalid_client"
     );
+}
+
+#[test]
+fn a_zero_document_size_cap_is_refused() {
+    // Zero would refuse every document; the builder says so.
+    let err = with_server(bare(), [MCP])
+        .with_client_metadata_documents(ceiling().max_document_bytes(0))
+        .err();
+    assert_eq!(
+        err,
+        Some(ConfigError::ZeroSizeCap {
+            setting: "max_document_bytes"
+        })
+    );
+    // Control: one byte is a cap, if a useless one.
+    assert!(with_server(bare(), [MCP])
+        .with_client_metadata_documents(ceiling().max_document_bytes(1))
+        .is_ok());
 }

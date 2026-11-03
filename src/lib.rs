@@ -326,6 +326,8 @@ impl Janiform {
     ///
     /// # Errors
     ///
+    /// [`ConfigError::ZeroSizeCap`] for a
+    /// [`ClientMetadataDocuments::max_document_bytes`] of zero;
     /// [`ConfigError::NoAuthorizationServer`] without
     /// [`Janiform::with_authorization_server`];
     /// [`ConfigError::ClientScope`] for a ceiling scope the declaration
@@ -357,6 +359,11 @@ impl Janiform {
     /// (invariant 39), and keeps `setup`.
     fn with_setup(mut self, setup: cimd::Setup) -> Result<Self, ConfigError> {
         const CLIENT: &str = "client metadata documents";
+        if setup.policy.max_document_bytes == 0 {
+            return Err(ConfigError::ZeroSizeCap {
+                setting: "max_document_bytes",
+            });
+        }
         let server = self
             .authorization_server
             .as_ref()

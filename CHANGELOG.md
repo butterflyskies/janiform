@@ -17,7 +17,8 @@ release has to change.
   declared or a resource not configured. `ClientMetadataDocuments` holds
   the ceiling of scopes and resources every CIMD client may have, with
   no default, whatever its document claims (D55), and the document size
-  cap, `DEFAULT_MAX_DOCUMENT_BYTES`, 5,120 bytes (D60). With it on:
+  cap, `DEFAULT_MAX_DOCUMENT_BYTES`, 5,120 bytes (D60); a cap of zero
+  is refused with `ConfigError::ZeroSizeCap`. With it on:
   - At `/authorize`, a `client_id` that names no pre-registered client
     (a pre-registered one always wins, D71) and is an `https` URL with a
     path, no userinfo, query, fragment or dot segment, written as it
@@ -431,6 +432,9 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `ConfigError` gains `ZeroSizeCap { setting }`, returned by
+  `with_client_metadata_documents` for a `max_document_bytes` of zero
+  (#25 increment 4).
 - `ConsentView` gains `client_name` and `client_id_host` (D68), both
   `None` for a pre-registered client. A host that builds a
   `ConsentView` in its own tests adds them; a renderer that shows

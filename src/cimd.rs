@@ -145,7 +145,8 @@ impl ClientMetadataDocuments {
     /// The most bytes of a document janiform reads (default
     /// [`DEFAULT_MAX_DOCUMENT_BYTES`]); a document of exactly this many
     /// bytes is read, and a longer one is refused, unread when its
-    /// `Content-Length` says so.
+    /// `Content-Length` says so. Not zero: the builder refuses it with
+    /// [`crate::ConfigError::ZeroSizeCap`].
     pub fn max_document_bytes(mut self, bytes: usize) -> Self {
         self.max_document_bytes = bytes;
         self

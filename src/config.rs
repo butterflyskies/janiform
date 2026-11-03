@@ -130,6 +130,13 @@ pub enum ConfigError {
         /// The setting: `issuance_rate` or `issuance_capacity`.
         setting: &'static str,
     },
+    /// A size cap of [`crate::ClientMetadataDocuments`] is zero, so every
+    /// document would be refused (D60).
+    #[error("{setting} must be greater than zero")]
+    ZeroSizeCap {
+        /// The setting: `max_document_bytes`.
+        setting: &'static str,
+    },
     /// The client share is not a fraction in (0, 1]: its numerator is
     /// zero, its denominator is zero, or its numerator is larger.
     #[error("the client share {numerator}/{denominator} must be a fraction above 0 and at most 1")]
