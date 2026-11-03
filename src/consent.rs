@@ -135,9 +135,8 @@ pub enum ClientKind {
     MetadataDocument {
         /// The name the document gives the client (D67), with controls,
         /// every format and default-ignorable character (Unicode 16.0.0)
-        /// and the line and paragraph separators removed, cut to 64
-        /// characters, and
-        /// never blank. Untrusted all the same: the client wrote it, and
+        /// and the line and paragraph separators removed, white space
+        /// trimmed from both ends, cut to 64 characters, and never blank. Untrusted all the same: the client wrote it, and
         /// anyone can publish a document, so a renderer must present it as
         /// the client's own claim, beside `id_host`, and HTML-escape it.
         name: String,
