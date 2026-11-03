@@ -127,7 +127,7 @@ pub struct ConsentScope {
 /// How the client on a consent page was registered (ADR-0016, D68), and
 /// what janiform knows of it beyond its id.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClientKind {
+pub enum ClientRegistration {
     /// Configured by the host.
     PreRegistered,
     /// Registered by the Client ID Metadata Document at its `client_id`
@@ -146,7 +146,7 @@ pub enum ClientKind {
     },
 }
 
-impl ClientKind {
+impl ClientRegistration {
     /// How the default page names the registration: `pre-registered` or
     /// `client metadata document`.
     pub fn label(&self) -> &'static str {
@@ -166,7 +166,7 @@ pub struct ConsentView {
     pub client_id: String,
     /// How the client was registered, with a metadata document's name and
     /// host (D68).
-    pub kind: ClientKind,
+    pub registration: ClientRegistration,
     /// The host of the redirect URI the browser will be sent to.
     pub redirect_host: String,
     /// Whether every redirect URI of the client is on a loopback host, for
@@ -188,7 +188,7 @@ impl std::fmt::Debug for ConsentView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConsentView")
             .field("client_id", &self.client_id)
-            .field("kind", &self.kind)
+            .field("registration", &self.registration)
             .field("redirect_host", &self.redirect_host)
             .field("loopback_only", &self.loopback_only)
             .field("resource", &self.resource)
@@ -577,13 +577,13 @@ fn default_page(v: &ConsentView) -> String {
     };
     // A CIMD client's name is its own claim, shown as one beside the host
     // that published it (D67).
-    let claim = match &v.kind {
-        ClientKind::MetadataDocument { name, id_host } => format!(
+    let claim = match &v.registration {
+        ClientRegistration::MetadataDocument { name, id_host } => format!(
             "<p>The client calls itself <strong>{name}</strong>. That name is the client's own claim, not checked by this server. Its description is published by <strong>{origin}</strong>.</p>",
             name = escape(name),
             origin = escape(id_host),
         ),
-        ClientKind::PreRegistered => String::new(),
+        ClientRegistration::PreRegistered => String::new(),
     };
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Allow access?</title></head><body>\
@@ -596,7 +596,7 @@ fn default_page(v: &ConsentView) -> String {
          <button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>\
          </form></body></html>",
         resource = escape(&v.resource),
-        registration = escape(v.kind.label()),
+        registration = escape(v.registration.label()),
         host = escape(&v.redirect_host),
         action = escape(&v.form_action),
         token = escape(&v.form_token),
@@ -1010,9 +1010,9 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
     // The client as `/authorize` found it: a CIMD client from the document
     // held with the pending authorization, never a fresh cache read
     // (invariant 36).
-    let (kind, redirect_uris) = match &p.document {
+    let (registration, redirect_uris) = match &p.document {
         Some(doc) => (
-            ClientKind::MetadataDocument {
+            ClientRegistration::MetadataDocument {
                 name: crate::cimd::shown_name(&doc.client_name),
                 // The id passed the syntax check, an `https` URL with a
                 // host, before its document was fetched.
@@ -1027,7 +1027,7 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
             let Some(client) = e.server.clients.get(&p.client_id) else {
                 return error_page(StatusCode::BAD_REQUEST);
             };
-            (ClientKind::PreRegistered, &client.redirect_uris)
+            (ClientRegistration::PreRegistered, &client.redirect_uris)
         }
     };
     let scopes = p
@@ -1049,7 +1049,7 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
         .collect();
     let view = ConsentView {
         client_id: p.client_id.clone(),
-        kind,
+        registration,
         redirect_host: Url::parse(&p.redirect_uri)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))

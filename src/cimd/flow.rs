@@ -33,7 +33,7 @@ use super::ClientMetadataDocuments;
 use crate::clients::{Client, Clients};
 use crate::clock::{Clock, ManualClock};
 use crate::config::{AuthorizationServerConfig, Config, ConfigError, ProviderConfig};
-use crate::consent::{ClientKind, ConsentRenderer, ConsentView};
+use crate::consent::{ClientRegistration, ConsentRenderer, ConsentView};
 use crate::grants::{GrantStore, MemoryGrantStore};
 use crate::keys::MemorySigningKeyStore;
 use crate::principal::{ClientId, IssuerId, SessionId, SubjectId};
@@ -678,17 +678,17 @@ async fn consent_page_shows_claimed_name_hosts_and_warning() {
         .collect();
     assert_eq!(views[0].client_id, CIMD);
     assert_eq!(
-        views[0].kind,
-        ClientKind::MetadataDocument {
+        views[0].registration,
+        ClientRegistration::MetadataDocument {
             name: want_name,
             id_host: "meta.example".into(),
         }
     );
-    assert_eq!(views[0].kind.label(), "client metadata document");
-    // The view's Debug shows the kind and hides the form token.
+    assert_eq!(views[0].registration.label(), "client metadata document");
+    // The view's Debug shows the registration and hides the form token.
     let debug = format!("{:?}", views[0]);
     assert!(
-        debug.contains(r#"kind: MetadataDocument { name: "Acme "#)
+        debug.contains(r#"registration: MetadataDocument { name: "Acme "#)
             && debug.contains(r#"id_host: "meta.example" }"#),
         "{debug}"
     );
@@ -700,8 +700,8 @@ async fn consent_page_shows_claimed_name_hosts_and_warning() {
     assert_eq!(views[0].redirect_host, "client.example");
     assert!(!views[0].loopback_only);
     assert_eq!(
-        views[1].kind,
-        ClientKind::MetadataDocument {
+        views[1].registration,
+        ClientRegistration::MetadataDocument {
             name: "Tool".into(),
             id_host: "cli.example".into(),
         }
@@ -715,8 +715,8 @@ async fn consent_page_shows_claimed_name_hosts_and_warning() {
     let views = keep.0.lock().unwrap().clone();
     assert_eq!(views.len(), 3);
     assert_eq!(views[2].client_id, WEB);
-    assert_eq!(views[2].kind, ClientKind::PreRegistered);
-    assert_eq!(views[2].kind.label(), "pre-registered");
+    assert_eq!(views[2].registration, ClientRegistration::PreRegistered);
+    assert_eq!(views[2].registration.label(), "pre-registered");
 }
 
 #[tokio::test]

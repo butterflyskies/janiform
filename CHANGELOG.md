@@ -451,17 +451,18 @@ release has to change.
 - `ConfigError` gains `ZeroSizeCap { setting }`, returned by
   `with_client_metadata_documents` for a `max_document_bytes` of zero
   (#25 increment 4).
-- `ConsentView`'s `registration: &'static str` is replaced by
-  `kind: ClientKind` (D68): `ClientKind::PreRegistered`, or
-  `ClientKind::MetadataDocument { name, id_host }` for a client
+- `ConsentView`'s `registration: &'static str` becomes
+  `registration: ClientRegistration` (D68):
+  `ClientRegistration::PreRegistered`, or
+  `ClientRegistration::MetadataDocument { name, id_host }` for a client
   registered by its metadata document, so a view cannot carry a name
   without a host, or a pre-registered client with either.
-  `ClientKind::label` gives the old strings, `pre-registered` and
-  `client metadata document`. A host that builds a `ConsentView` in its
-  own tests sets `kind`; a renderer that matched on `registration`
-  matches on `kind`. A renderer that shows `name` presents it as the
-  client's own claim, beside `id_host`, and escapes it: janiform removes
-  controls, every format and default-ignorable character (Unicode
+  `ClientRegistration::label` gives the old strings, `pre-registered`
+  and `client metadata document`. A host that builds a `ConsentView` in
+  its own tests sets it to a variant; a renderer that matched on the
+  string matches on the variant, or on `label()`. A renderer that shows
+  `name` presents it as the client's own claim, beside `id_host`, and
+  escapes it: janiform removes controls, every format and default-ignorable character (Unicode
   16.0.0: the bidirectional, zero-width and soft-hyphen characters, the
   variation selectors and the tags among them) and the line and
   paragraph separators, trims white space from its ends, cuts it to 64
