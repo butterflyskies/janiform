@@ -9,9 +9,11 @@
 //!   between 60 s and 3,600 s); `no-store`, `private` and `no-cache` are
 //!   never reused (D61; RFC 9111 sections 5.2.2.3, 5.2.2.5, 5.2.2.7, read
 //!   for a shared cache);
-//! - with nothing reusable, a fetch is made only if none was attempted
-//!   for the id in the last 10 s, failed or not; otherwise `Throttled`
-//!   (D60, ADR-0008's stamp-before-await);
+//! - with nothing reusable, a fetch is made only if no failed attempt
+//!   (a fetch error or an invalid document) was made for the id in the
+//!   last 10 s; otherwise `Throttled` (D60, ADR-0008's
+//!   stamp-before-await); a valid document, cacheable or not, leaves no
+//!   attempt behind;
 //! - a failure and an invalid document are answered, never cached, and an
 //!   expired entry is never used (the draft, sections 6.1 and 6.2);
 //! - the document answered is the one fetched last, so a changed one is
@@ -22,8 +24,9 @@
 //!
 //! Mutants to record once the resolver is built (ADR-0003, tier 1,
 //! invariant 33): a failed fetch not stamping the interval, so a failing
-//! id is fetched on every request; and, for invariant 35, a `no-store`
-//! document cached as if it had no header.
+//! id is fetched on every request; a valid `no-store` document leaving
+//! its stamp, so the next request within 10 s is `Throttled`; and, for
+//! invariant 35, a `no-store` document cached as if it had no header.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -189,6 +192,7 @@ fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
                                     if let Some(life) = model_lifetime(*cc) {
                                         m.entry = Some((*v, now + life));
                                     }
+                                    m.attempted = None;
                                     Seen::Doc(format!("v{v}"))
                                 }
                             }

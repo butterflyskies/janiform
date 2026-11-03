@@ -37,9 +37,12 @@ release has to change.
     `none`, and `authorization_code` and `code` among its types.
   - Documents are cached per instance by `s-maxage`, then `max-age`,
     else 5 minutes, held between 60 s and an hour, never when marked
-    `no-store`, `private` or `no-cache`, at most 1,000 (D61). One
-    attempt per id per 10 s, failed or not; concurrent requests share one
-    fetch; at most 16 fetches in flight per instance (D60).
+    `no-store`, `private` or `no-cache`, at most 1,000 (D61). After a
+    failed fetch or a refused document, no other attempt for that id for
+    10 s; a valid document, even one never reused, holds nothing, so a
+    client with an uncacheable document is fetched at each sign-in;
+    concurrent requests share one fetch; at most 16 fetches in flight
+    and 1,000 attempts remembered per instance (D60).
   - A failure answers janiform's error page, 400, or 503 for a
     transient failure, a throttled id or an instance at its in-flight
     cap, never a redirect (invariant 36).

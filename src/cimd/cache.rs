@@ -212,7 +212,8 @@ pub(crate) struct Resolver {
 enum Step {
     Answer(Result<Arc<Document>, ResolveError>),
     Wait(watch::Receiver<Outcome>),
-    Fetch(watch::Sender<Outcome>, Duration),
+    /// Fetch, with the monotonic reading and the attempt's `seq`.
+    Fetch(watch::Sender<Outcome>, Duration, u64),
 }
 
 /// Ends a fetch however its caller leaves: the id is no longer in flight,
@@ -256,13 +257,14 @@ impl Resolver {
     /// fetch already in flight for the id, whose answer is shared; else,
     /// within the attempt interval of the last attempt, `Throttled`; else,
     /// with the in-flight cap reached, `Overloaded`, with no attempt
-    /// stamped; else a fetch, stamped before it is awaited (D60, D61).
+    /// stamped; else a fetch, stamped before it is awaited, the stamp
+    /// cleared again if the fetch answers a valid document (D60, D61).
     pub(crate) async fn resolve(&self, client_id: &str) -> Result<Arc<Document>, ResolveError> {
         let Ok(url) = Url::parse(client_id) else {
             return Err(ResolveError::Fetch(FetchError::Address));
         };
         let step = self.step(client_id);
-        let (tx, at) = match step {
+        let (tx, at, seq) = match step {
             Step::Answer(answer) => return answer,
             Step::Wait(mut rx) => {
                 return match rx.wait_for(Option::is_some).await {
@@ -271,7 +273,7 @@ impl Resolver {
                     Err(_) => Err(ResolveError::Throttled),
                 };
             }
-            Step::Fetch(tx, at) => (tx, at),
+            Step::Fetch(tx, at, seq) => (tx, at, seq),
         };
         let _in_flight = InFlight {
             resolver: self,
@@ -286,6 +288,12 @@ impl Resolver {
                     if let Some(life) = lifetime(fetched.cache_control.as_deref(), &self.settings) {
                         self.keep(client_id, document.clone(), at + life);
                     }
+                    // Only a failure holds the id for the interval: a
+                    // valid document marked uncacheable must not lock its
+                    // client's users out (D60). The stamp is cleared only
+                    // here, after the fetch, so a fetch whose caller went
+                    // away keeps it.
+                    self.unstamp(client_id, seq);
                     Ok(document)
                 }
             },
@@ -328,11 +336,20 @@ impl Resolver {
         }
         // An expired entry is never used, whatever the fetch answers.
         s.entries.remove(id);
-        s.attempts
+        let seq = s
+            .attempts
             .stamp(id, now, interval, self.settings.attempt_capacity);
         let (tx, rx) = watch::channel(None);
         s.in_flight.insert(id.to_string(), rx);
-        Step::Fetch(tx, now)
+        Step::Fetch(tx, now, seq)
+    }
+
+    /// Forgets the attempt `seq` for `id`, unless a later one replaced it.
+    fn unstamp(&self, id: &str, seq: u64) {
+        let mut s = self.lock();
+        if s.attempts.last.get(id).is_some_and(|st| st.seq == seq) {
+            s.attempts.last.remove(id);
+        }
     }
 
     /// Caches `document` for `id` until `until`, making room when the cache
@@ -467,7 +484,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_age_s_maxage_and_no_store() {
+    async fn max_age_and_s_maxage() {
         let r = rig(Settings::default());
         serve(&r, ID, "Notes", Some("max-age=120"));
         assert!(r.resolver.resolve(ID).await.is_ok());
@@ -484,23 +501,22 @@ mod tests {
         r.clock.advance(secs(199));
         r.resolver.resolve(ID).await.unwrap();
         assert_eq!(r.fake.calls(ID), 1, "s-maxage wins over max-age");
+    }
 
+    #[tokio::test]
+    async fn an_uncacheable_document_does_not_lock_its_client_out() {
         for cc in ["no-store", "private, max-age=600", "no-cache"] {
             let r = rig(Settings::default());
             serve(&r, ID, "Notes", Some(cc));
             r.resolver.resolve(ID).await.unwrap();
-            // Within the attempt interval: nothing to reuse, and no fetch.
-            r.clock.advance(secs(9));
-            assert_eq!(
-                r.resolver.resolve(ID).await,
-                Err(ResolveError::Throttled),
-                "{cc}"
-            );
-            assert_eq!(r.fake.calls(ID), 1, "{cc}");
+            // A success does not hold the id for the interval, so a
+            // sign-in a second later fetches again and succeeds: anyone
+            // hitting /authorize for the id cannot lock its users out.
             r.clock.advance(secs(1));
             r.resolver.resolve(ID).await.unwrap();
-            assert_eq!(r.fake.calls(ID), 2, "{cc}: not reused");
+            assert_eq!(r.fake.calls(ID), 2, "{cc}: not reused, not throttled");
             assert_eq!(r.resolver.cached(), 0, "{cc}: never cached");
+            assert_eq!(r.resolver.stamps().0, 0, "{cc}: no stamp left");
         }
     }
 
