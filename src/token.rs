@@ -64,7 +64,8 @@ use crate::audit::{AuditMode, AuditOutcome, AuditPoint, AuditRecord, OnFail};
 use crate::clients::Registered;
 use crate::clock::Clock;
 use crate::grants::{
-    AssertionUse, CodeRecord, CodeTake, GrantActivation, GrantId, IssuanceCharge, TokenDigest,
+    AssertionUse, CodeRecord, CodeTake, GrantActivation, GrantId, IssuanceCharge, IssuanceShare,
+    TokenDigest,
 };
 use crate::issuer::{AuthorizationServer, Holder, TokenRequest};
 use crate::principal::{ClientId, IssuerId, SubjectId};
@@ -727,7 +728,9 @@ async fn authorization_code(
     // so the 503 carries no `Retry-After`: a retry would meet the spent
     // code.
     if public {
-        if let Err(failure) = charge(e, &ClientId::new(id.as_str()), now).await {
+        let client = ClientId::new(id.as_str());
+        let share = IssuanceShare::Client(client.clone());
+        if let Err(failure) = charge(e, &client, &share, now).await {
             abandon(e, &grant).await;
             return Err(match failure {
                 Failure::Limited(_) => Failure::Spent("issuance_limit_code_spent"),
@@ -1116,7 +1119,8 @@ async fn authenticate<'e>(
         return Err(bad("jti too long"));
     }
     let client_id = ClientId::new(id.as_str());
-    charge(e, &client_id, now).await?;
+    let share = IssuanceShare::Client(client_id.clone());
+    charge(e, &client_id, &share, now).await?;
     match e
         .server
         .grants
@@ -1132,13 +1136,19 @@ async fn authenticate<'e>(
     }
 }
 
-/// Charges a request of `client` to the issuance limit (D35): `Ok` when
-/// charged, the 503 over the limit, or the grant store's 500.
-async fn charge(e: &Endpoint, client: &ClientId, now: SystemTime) -> Result<(), Failure> {
+/// Charges a request of `client` to the issuance limit, against `share`
+/// (D35, D57): `Ok` when charged, the 503 over the limit, or the grant
+/// store's 500. `client` is only logged.
+async fn charge(
+    e: &Endpoint,
+    client: &ClientId,
+    share: &IssuanceShare,
+    now: SystemTime,
+) -> Result<(), Failure> {
     match e
         .server
         .grants
-        .charge_issuance(client, &e.server.issuance, &e.instance, now)
+        .charge_issuance(share, &e.server.issuance, &e.instance, now)
         .await
     {
         Ok(IssuanceCharge::Charged) => Ok(()),

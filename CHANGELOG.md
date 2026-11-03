@@ -450,6 +450,14 @@ release has to change.
   every client and refuses past its cap, across every instance; a store
   that counted them at the code's client alone met the old contract and
   does not meet this one. `MemoryGrantStore` caps them at 100.
+- `GrantStore::charge_issuance` takes `share: &IssuanceShare` in place
+  of `client: &ClientId` (D57): `IssuanceShare::Client(id)` for a
+  pre-registered client, as before, or `IssuanceShare::Principal {
+  issuer, subject }`. A host's store keys a share's bucket by the whole
+  value, so a client's and a principal's are never one bucket; it no
+  longer holds only one bucket per client the host registered.
+  `IssuanceLimit::client` is now the bucket of every share, and keeps
+  its name.
 - Every log line that names a client, pre-registered or not, names it
   cut to 128 characters and escaped (invariant 42, D69), CIMD on or off:
   the `client` field of the `janiform::audit` events of `/token` and of

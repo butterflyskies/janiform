@@ -372,7 +372,7 @@ mutant d35-charge-error-open token.rs \
 # D35, the charge before the jti checks: a request with no jti, or one
 # over the cap, is charged.
 mutant d35-charge-before-jti token.rs \
-    '/^    charge(e, &client_id, now)\.await?;$/d; s#^    let jti = text(&claims\.jti)#    charge(e, \&ClientId::new(id.as_str()), now).await?;\n    let jti = text(\&claims.jti)#' \
+    '/^    charge(e, &client_id, &share, now)\.await?;$/d; s#^    let jti = text(&claims\.jti)#    charge(e, \&ClientId::new(id.as_str()), \&IssuanceShare::Client(ClientId::new(id.as_str())), now).await?;\n    let jti = text(\&claims.jti)#' \
     token_issuance
 
 # D35, the clock warning not rate-limited: every disputed request warns.

@@ -507,14 +507,14 @@ mutant pub-auth-header token.rs \
 
 # A public client's redemption not charged to the issuance limit (D35).
 mutant pub-charge token.rs \
-    's#if let Err(failure) = charge(e, &ClientId::new(id\.as_str()), now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#' \
+    's#if let Err(failure) = charge(e, &client, &share, now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#' \
     code_flow_limits
 
 # D49, a public client's charge made before the take, as janiform charged
 # its deployment's bucket before the maintainer's answer to Decision 3,
 # and none after. A stranger's junk codes then spend the buckets.
 mutant d49-charge-early token.rs \
-    '/^async fn authorization_code/,/^}$/s#^    facts\.client = Some(id\.clone());$#&\n    if public {\n        charge(e, \&ClientId::new(id.as_str()), e.clock.now()).await?;\n    }#; s#if let Err(failure) = charge(e, &ClientId::new(id\.as_str()), now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#' \
+    '/^async fn authorization_code/,/^}$/s#^    facts\.client = Some(id\.clone());$#&\n    if public {\n        let early = ClientId::new(id.as_str());\n        charge(e, \&early, \&IssuanceShare::Client(early.clone()), e.clock.now()).await?;\n    }#; s#if let Err(failure) = charge(e, &client, &share, now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#' \
     code_flow_limits
 
 # D49, a public client's charge made once check 3 has passed, before
@@ -522,7 +522,7 @@ mutant d49-charge-early token.rs \
 # without its verifier spends the buckets. The charge after after_take is
 # dropped and the same charge put before after_take, behind check 3's test.
 mutant d49-share-after-check-3 token.rs \
-    's#if let Err(failure) = charge(e, &ClientId::new(id\.as_str()), now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#; s#^    if let Err(refused) = after_take(p, &id, &rec, now) {$#    if public \&\& rec.client_id.as_str() == id {\n        if let Err(over) = charge(e, \&ClientId::new(id.as_str()), now).await {\n            abandon(e, \&grant).await;\n            return Err(over);\n        }\n    }\n&#' \
+    's#if let Err(failure) = charge(e, &client, &share, now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#; s#^    if let Err(refused) = after_take(p, &id, &rec, now) {$#    if public \&\& rec.client_id.as_str() == id {\n        let early = ClientId::new(id.as_str());\n        if let Err(over) = charge(e, \&early, \&IssuanceShare::Client(early.clone()), now).await {\n            abandon(e, \&grant).await;\n            return Err(over);\n        }\n    }\n&#' \
     code_flow_limits
 
 # D49, a public client over the limit after the take told to retry,

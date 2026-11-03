@@ -48,7 +48,8 @@ use common::token::{post_token, Answer, ISSUER};
 use janiform::{
     AssertionUse, AuditOutcome, AuditPoint, BoxFut, ClientId, Clock, CodePut, CodeRecord, CodeTake,
     GrantActivation, GrantId, GrantStore, GrantStoreError, InstanceId, IssuanceBucket,
-    IssuanceCharge, IssuanceLimit, IssuerId, MemoryGrantStore, OnFail, SubjectId, TokenDigest,
+    IssuanceCharge, IssuanceLimit, IssuanceShare, IssuerId, MemoryGrantStore, OnFail, SubjectId,
+    TokenDigest,
 };
 
 const WEB_CB: &str = "https://client.test/cb";
@@ -224,12 +225,12 @@ impl GrantStore for Failing {
 
     fn charge_issuance<'a>(
         &'a self,
-        client: &'a ClientId,
+        share: &'a IssuanceShare,
         limit: &'a IssuanceLimit,
         instance: &'a InstanceId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
-        self.inner.charge_issuance(client, limit, instance, now)
+        self.inner.charge_issuance(share, limit, instance, now)
     }
 
     fn put_code(
@@ -652,7 +653,7 @@ async fn a_clock_dispute_after_the_take_does_not_invite_a_retry() {
     let ahead = h
         .grants
         .charge_issuance(
-            &ClientId::new(DESKTOP.id),
+            &IssuanceShare::Client(ClientId::new(DESKTOP.id)),
             &limit,
             &InstanceId::new("an-instance-an-hour-ahead"),
             h.clock.now() + Duration::from_secs(3600),

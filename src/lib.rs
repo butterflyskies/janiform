@@ -58,8 +58,8 @@ pub use consent::{
 };
 pub use grants::{
     AssertionUse, CodePut, CodeRecord, CodeTake, GrantActivation, GrantId, GrantStore,
-    GrantStoreError, InstanceId, IssuanceBucket, IssuanceCharge, IssuanceLimit, MemoryGrantStore,
-    TokenDigest, ASSERTION_KEPT_AFTER_EXP, DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP,
+    GrantStoreError, InstanceId, IssuanceBucket, IssuanceCharge, IssuanceLimit, IssuanceShare,
+    MemoryGrantStore, TokenDigest, ASSERTION_KEPT_AFTER_EXP, DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP,
     DEFAULT_PRINCIPAL_CODE_CAP, DEFAULT_PRINCIPAL_TOTAL_CODE_CAP, DISPUTE_WINDOW, MAX_CLOCK_SKEW,
     MAX_JTI_BYTES,
 };

@@ -82,7 +82,8 @@ use std::time::{Duration, SystemTime};
 
 use janiform::{
     AssertionUse, AuditMode, ClientId, GrantStore, InstanceId, IssuanceBucket, IssuanceCharge,
-    IssuanceLimit, ManualClock, MemoryGrantStore, MemorySigningKeyStore,
+    IssuanceLimit, IssuanceShare, IssuerId, ManualClock, MemoryGrantStore, MemorySigningKeyStore,
+    SubjectId,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
@@ -93,6 +94,11 @@ use common::token::{
 
 fn id(client: &str) -> ClientId {
     ClientId::new(client)
+}
+
+/// A pre-registered client's share of the issuance limit.
+fn share(client: &str) -> IssuanceShare {
+    IssuanceShare::Client(id(client))
 }
 
 /// The instance a charge comes from: one per host clock.
@@ -452,7 +458,7 @@ async fn issuance_contract(store: &dyn GrantStore) {
     };
     let charge = |client: &'static str, t: u64| async move {
         store
-            .charge_issuance(&id(client), &limit, &on("i"), ms(t))
+            .charge_issuance(&share(client), &limit, &on("i"), ms(t))
             .await
             .unwrap()
     };
@@ -520,7 +526,7 @@ async fn issuance_contract(store: &dyn GrantStore) {
     for client in ["x:", "x", ":y", "x:y"] {
         assert_eq!(
             store
-                .charge_issuance(&id(client), &one, &on("i"), at_z)
+                .charge_issuance(&share(client), &one, &on("i"), at_z)
                 .await
                 .unwrap(),
             charged(),
@@ -540,14 +546,14 @@ async fn issuance_contract(store: &dyn GrantStore) {
     let u = 3_000_000;
     assert_eq!(
         store
-            .charge_issuance(&id("p"), &tight, &on("i"), ms(u + 100_000))
+            .charge_issuance(&share("p"), &tight, &on("i"), ms(u + 100_000))
             .await
             .unwrap(),
         charged()
     );
     assert_eq!(
         store
-            .charge_issuance(&id("q"), &tight, &on("i"), ms(u + 60_000))
+            .charge_issuance(&share("q"), &tight, &on("i"), ms(u + 60_000))
             .await
             .unwrap(),
         charged(),
@@ -557,7 +563,7 @@ async fn issuance_contract(store: &dyn GrantStore) {
     // there, the deployment 1 s; on `q`'s own clock, 40 s behind, 50 s.
     assert_eq!(
         store
-            .charge_issuance(&id("q"), &tight, &on("i"), ms(u + 60_000))
+            .charge_issuance(&share("q"), &tight, &on("i"), ms(u + 60_000))
             .await
             .unwrap(),
         exhausted(50_000)
@@ -591,7 +597,7 @@ async fn far_ahead_contract(store: &dyn GrantStore) {
             "near"
         };
         store
-            .charge_issuance(&id(client), &limit, &on(instance), ms(t))
+            .charge_issuance(&share(client), &limit, &on(instance), ms(t))
             .await
             .unwrap()
     };
@@ -648,7 +654,7 @@ async fn far_behind_contract(store: &dyn GrantStore) {
     let charge = |client: &'static str, t: u64| async move {
         let instance = if client == "b" { "behind" } else { "correct" };
         store
-            .charge_issuance(&id(client), &limit, &on(instance), ms(t))
+            .charge_issuance(&share(client), &limit, &on(instance), ms(t))
             .await
             .unwrap()
     };
@@ -699,7 +705,7 @@ async fn correct_charges(store: &dyn GrantStore, seconds: u64, others: &[(&str, 
         let now = t0 + Duration::from_secs(s);
         for _ in 0..10 {
             let got = store
-                .charge_issuance(&id("a"), &limit, &on("correct"), now)
+                .charge_issuance(&share("a"), &limit, &on("correct"), now)
                 .await
                 .unwrap();
             if got == IssuanceCharge::Charged {
@@ -709,7 +715,7 @@ async fn correct_charges(store: &dyn GrantStore, seconds: u64, others: &[(&str, 
         for (instance, behind) in others {
             store
                 .charge_issuance(
-                    &id(instance),
+                    &share(instance),
                     &limit,
                     &on(instance),
                     now - Duration::from_secs(*behind),
@@ -812,7 +818,7 @@ async fn a_trusted_refusal_ends_a_dispute() {
         let store = &store;
         async move {
             store
-                .charge_issuance(&id(client), &limit, &on(instance), at(T0 + secs))
+                .charge_issuance(&share(client), &limit, &on(instance), at(T0 + secs))
                 .await
                 .unwrap()
         }
@@ -851,7 +857,7 @@ async fn giving_way_ends_every_dispute() {
         let store = &store;
         async move {
             store
-                .charge_issuance(&id(instance), &limit, &on(instance), at(T0 + secs))
+                .charge_issuance(&share(instance), &limit, &on(instance), at(T0 + secs))
                 .await
                 .unwrap()
         }
@@ -891,7 +897,7 @@ async fn a_give_way_to_one_instance_starts_no_cooldown_for_another() {
         let store = &store;
         async move {
             store
-                .charge_issuance(&id(instance), &limit, &on(instance), at(T0 + secs))
+                .charge_issuance(&share(instance), &limit, &on(instance), at(T0 + secs))
                 .await
                 .unwrap()
         }
@@ -925,7 +931,7 @@ async fn a_cooldown_ends_at_exactly_60_s_on_the_instance_clock() {
         let store = &store;
         async move {
             store
-                .charge_issuance(&id(instance), &limit, &on(instance), now)
+                .charge_issuance(&share(instance), &limit, &on(instance), now)
                 .await
                 .unwrap()
         }
@@ -975,7 +981,7 @@ async fn a_cooldown_counts_at_most_60_s_in_the_wait() {
         let store = &store;
         async move {
             store
-                .charge_issuance(&id(instance), &limit, &on(instance), at(T0 + secs))
+                .charge_issuance(&share(instance), &limit, &on(instance), at(T0 + secs))
                 .await
                 .unwrap()
         }
@@ -999,11 +1005,54 @@ async fn a_cooldown_counts_at_most_60_s_in_the_wait() {
     );
 }
 
+/// A principal's share (D57).
+fn principal(issuer: &str, subject: &str) -> IssuanceShare {
+    IssuanceShare::Principal {
+        issuer: IssuerId::new(issuer),
+        subject: SubjectId::new(subject),
+    }
+}
+
+/// Shares are one bucket exactly when they are equal (D57): a principal's
+/// share holds its own 2 however it is charged; another subject, the same
+/// subject at another issuer, and a client whose id is that subject each
+/// have their own, all within the deployment's 8.
+async fn share_contract(store: &dyn GrantStore) {
+    let limit = IssuanceLimit {
+        deployment: bucket(8, 1000),
+        client: bucket(2, 2000),
+    };
+    let charge = |share: IssuanceShare| async move {
+        store
+            .charge_issuance(&share, &limit, &on("i"), ms(0))
+            .await
+            .unwrap()
+    };
+    let alice = || principal("https://idp.test", "alice");
+    assert_eq!(charge(alice()).await, charged());
+    assert_eq!(charge(alice()).await, charged());
+    assert_eq!(
+        charge(alice()).await,
+        exhausted(2000),
+        "alice's share is spent"
+    );
+    for (other, what) in [
+        (principal("https://idp.test", "bob"), "another subject"),
+        (principal("https://other.test", "alice"), "another issuer"),
+        (share("alice"), "a client of that id"),
+    ] {
+        assert_eq!(charge(other.clone()).await, charged(), "{what}");
+        assert_eq!(charge(other.clone()).await, charged(), "{what}");
+        assert_eq!(charge(other).await, exhausted(2000), "{what}: its own 2");
+    }
+}
+
 #[tokio::test]
 async fn the_memory_store_meets_the_issuance_contract() {
     issuance_contract(&MemoryGrantStore::default()).await;
     far_ahead_contract(&MemoryGrantStore::default()).await;
     far_behind_contract(&MemoryGrantStore::default()).await;
+    share_contract(&MemoryGrantStore::default()).await;
 }
 
 /// A random history of charges, with time only moving forward, against a
@@ -1047,7 +1096,12 @@ fn charges_match_the_token_bucket_model() {
                             *level = (*level + passed).min(c_full);
                         }
                         let got = store
-                            .charge_issuance(&id(&format!("c{client}")), &limit, &on("i"), ms(now))
+                            .charge_issuance(
+                                &share(&format!("c{client}")),
+                                &limit,
+                                &on("i"),
+                                ms(now),
+                            )
                             .await
                             .unwrap();
                         let want = if deployment >= d_t && clients[client] >= c_t {
@@ -1084,7 +1138,7 @@ fn of_concurrent_charges_of_one_client_exactly_its_share_is_charged() {
             let store = store.clone();
             async move {
                 store
-                    .charge_issuance(&id("a"), &limit, &on("i"), at(T0))
+                    .charge_issuance(&share("a"), &limit, &on("i"), at(T0))
                     .await
                     .unwrap()
             }
@@ -1113,7 +1167,7 @@ fn of_concurrent_charges_of_several_clients_exactly_the_deployment_is_charged() 
             let store = shared.clone();
             async move {
                 store
-                    .charge_issuance(&id(&format!("c{}", i % 4)), &limit, &on("i"), at(T0))
+                    .charge_issuance(&share(&format!("c{}", i % 4)), &limit, &on("i"), at(T0))
                     .await
                     .unwrap()
             }
@@ -1129,7 +1183,7 @@ fn of_concurrent_charges_of_several_clients_exactly_the_deployment_is_charged() 
             let store = store.clone();
             async move {
                 store
-                    .charge_issuance(&id(c), &limit, &on("i"), later)
+                    .charge_issuance(&share(c), &limit, &on("i"), later)
                     .await
                     .unwrap()
             }

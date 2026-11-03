@@ -86,15 +86,36 @@ pub struct IssuanceBucket {
 
 /// The issuance limit a token request is charged to (D12a, D35): the
 /// deployment's bucket, shared by every client, and the bucket each
-/// client has as its share. Janiform builds it from
-/// [`crate::AuthorizationServerConfig`]; every client's share is the same
-/// fixed fraction of the deployment's capacity and rate.
+/// share has, an [`IssuanceShare`]. Janiform builds it from
+/// [`crate::AuthorizationServerConfig`]; every share is the same fixed
+/// fraction of the deployment's capacity and rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IssuanceLimit {
     /// The bucket every client's charges are taken from.
     pub deployment: IssuanceBucket,
-    /// The bucket each client has of its own.
+    /// The bucket each share has of its own: a pre-registered client's,
+    /// or a principal's (D57). The name is from when every share was a
+    /// client's.
     pub client: IssuanceBucket,
+}
+
+/// Whose share of the issuance limit a charge takes from, beside the
+/// deployment's bucket (D35, D57).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum IssuanceShare {
+    /// A pre-registered client's own share: there is one for each client
+    /// the host registered, a number the host fixes.
+    Client(ClientId),
+    /// A principal's share, taken by every client of it registered by a
+    /// client metadata document (D57). Such an id costs nothing to mint,
+    /// so the share is the principal's: one principal holds one share
+    /// however many ids it names.
+    Principal {
+        /// That principal's issuer.
+        issuer: IssuerId,
+        /// Its subject at that issuer.
+        subject: SubjectId,
+    },
 }
 
 /// The instance of the host a [`GrantStore::charge_issuance`] call comes
@@ -317,8 +338,8 @@ pub trait GrantStore: Send + Sync + 'static {
         now: SystemTime,
     ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>>;
 
-    /// Charges one token request of `client` to the issuance limit
-    /// `limit`, at `now` on the host clock of `instance`, in one
+    /// Charges one token request to the issuance limit `limit`, against
+    /// the deployment's bucket and `share`'s, at `now` on the host clock of `instance`, in one
     /// linearizable step (compare-and-set, D12a, D35). The token endpoint
     /// calls it once per request whose client assertion has verified,
     /// before [`GrantStore::use_assertion`]; and once for a public
@@ -332,7 +353,7 @@ pub trait GrantStore: Send + Sync + 'static {
     /// (none for an instance that is not); `gave_way` for each instance the
     /// store has given way to, that instance's `now` then; and two token
     /// buckets: the
-    /// deployment's, one for every client, and `client`'s own. For each
+    /// deployment's, one for every client, and `share`'s own. For each
     /// bucket it keeps `full_at`, the instant the bucket is full again; a
     /// bucket it holds nothing for is full. With `C` and `T` a bucket's
     /// `capacity` and `interval` in `limit`, a call at `now`:
@@ -424,11 +445,16 @@ pub trait GrantStore: Send + Sync + 'static {
     /// give-way a minute; one that only steps forward gets the `A / 60 s`
     /// more above.
     ///
-    /// `client` is the id of a client the host registered, and janiform
-    /// passes a `capacity` of at least 1 and a non-zero `interval`. A
-    /// store may forget a client's bucket once its `full_at` is at or
-    /// before `clock`: it is then full, as one the store holds nothing
-    /// for. A store may forget an instance's `since` at any time, which
+    /// `share` is [`IssuanceShare::Client`] for a client the host
+    /// registered, or [`IssuanceShare::Principal`] for a principal whose
+    /// client registered by a client metadata document (D57): its id is
+    /// free to mint, so a store must not key a bucket by it. Two shares
+    /// are one bucket exactly when they are equal; a client's and a
+    /// principal's never are. A principal's issuer and subject are those
+    /// of a code this store held. Janiform passes a `capacity` of at least 1 and
+    /// a non-zero `interval`. A store may forget a share's bucket once its
+    /// `full_at` is at or before `clock`: it is then full, as one the
+    /// store holds nothing for. A store may forget an instance's `since` at any time, which
     /// only makes that dispute begin again; `MemoryGrantStore` keeps at
     /// most 64, dropping the earliest `since` to make room. Only disputed
     /// calls add one, and step 2 empties them all, so they number at most
@@ -441,7 +467,7 @@ pub trait GrantStore: Send + Sync + 'static {
     /// with more than 64 instances given way to can a cooldown end early.
     fn charge_issuance<'a>(
         &'a self,
-        client: &'a ClientId,
+        share: &'a IssuanceShare,
         limit: &'a IssuanceLimit,
         instance: &'a InstanceId,
         now: SystemTime,
@@ -612,14 +638,14 @@ fn fit(
 /// The issuance limit's state in [`MemoryGrantStore`]: the store's clock,
 /// the `since` of each disputing instance and the `now` of each
 /// instance's last give-way, by instance id, the deployment's `full_at`,
-/// and each client's, by client id.
+/// and each share's, by share.
 #[derive(Debug, Default)]
 struct Buckets {
     clock: Option<SystemTime>,
     disputes: HashMap<String, SystemTime>,
     gave_way: HashMap<String, SystemTime>,
     deployment: Option<SystemTime>,
-    clients: HashMap<String, SystemTime>,
+    shares: HashMap<IssuanceShare, SystemTime>,
 }
 
 /// A remembered consent's key: principal (issuer and subject), client and
@@ -662,8 +688,8 @@ fn insert_capped(map: &mut HashMap<String, SystemTime>, instance: &str, at: Syst
 pub struct MemoryGrantStore {
     /// Each used assertion, by client and `jti`, with its `exp`.
     assertions: Mutex<HashMap<(String, String), SystemTime>>,
-    /// The issuance limit's buckets. A client's is never forgotten: there
-    /// is one per registered client, a number the host fixes.
+    /// The issuance limit's buckets. A share's is never forgotten: there
+    /// is one per share charged.
     buckets: Mutex<Buckets>,
     /// The admission caps, codes per client and grants, when the host set
     /// them; the defaults otherwise.
@@ -949,14 +975,13 @@ impl GrantStore for MemoryGrantStore {
 
     fn charge_issuance<'a>(
         &'a self,
-        client: &'a ClientId,
+        share: &'a IssuanceShare,
         limit: &'a IssuanceLimit,
         instance: &'a InstanceId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
         let outcome = {
             let mut held = self.buckets();
-            let key = client.as_str().to_string();
             // Step 1: a caller more than the skew behind the store's clock
             // is disputed, and moves nothing until the dispute has lasted
             // the skew with no trusted call.
@@ -1010,7 +1035,7 @@ impl GrantStore for MemoryGrantStore {
                 insert_capped(&mut held.gave_way, instance.as_str(), now);
                 held.clock = Some(now);
                 held.deployment = at_most_empty(held.deployment, &limit.deployment, now);
-                for full_at in held.clients.values_mut() {
+                for full_at in held.shares.values_mut() {
                     *full_at =
                         at_most_empty(Some(*full_at), &limit.client, now).unwrap_or(*full_at);
                 }
@@ -1021,12 +1046,12 @@ impl GrantStore for MemoryGrantStore {
             // Step 3.
             let t = held.clock.map_or(now, |clock| clock.max(now));
             let deployment = fit(held.deployment, &limit.deployment, t);
-            let own = fit(held.clients.get(&key).copied(), &limit.client, t);
+            let own = fit(held.shares.get(share).copied(), &limit.client, t);
             match (deployment, own) {
                 (Ok(deployment), Ok(own)) => {
                     held.clock = Some(t);
                     held.deployment = Some(deployment);
-                    held.clients.insert(key, own);
+                    held.shares.insert(share.clone(), own);
                     IssuanceCharge::Charged
                 }
                 // Neither bucket is charged: a refused charge takes
@@ -1275,7 +1300,7 @@ mod tests {
             deployment: b,
             client: b,
         };
-        let c = ClientId::new("c");
+        let c = IssuanceShare::Client(ClientId::new("c"));
         let good = InstanceId::new("good");
         let t = 2_000_000_000;
         store
@@ -1326,7 +1351,7 @@ mod tests {
             deployment: b,
             client: b,
         };
-        let c = ClientId::new("c");
+        let c = IssuanceShare::Client(ClientId::new("c"));
         let good = InstanceId::new("good");
         let t = 2_000_000_000;
         store
