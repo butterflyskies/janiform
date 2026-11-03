@@ -67,3 +67,85 @@ pub(crate) fn check(id: &str, cx: &IdContext<'_>) -> Result<Url, IdRefusal> {
     let _ = (id, cx.issuer, cx.upstream);
     todo!("#25 increment 4: the client_id syntax check (D64)")
 }
+
+/// Invariants 32, 41 and 42, the id half: one case per rule of the
+/// draft's section 3 and of D64, each beside a valid control, so a
+/// table that refused everything would fail too.
+#[cfg(test)]
+mod tests {
+    use super::{check, IdContext, IdRefusal};
+
+    const CX: IdContext<'static> = IdContext {
+        issuer: "https://app.test/oauth",
+        upstream: "https://idp.test/realms/staff",
+    };
+
+    #[test]
+    fn client_id_syntax() {
+        use IdRefusal::*;
+        let long_ok = format!("https://client.example/{}", "a".repeat(2048 - 23));
+        let long_bad = format!("{long_ok}a");
+        assert_eq!(long_ok.len(), 2048);
+        let cases: &[(&str, Option<IdRefusal>)] = &[
+            // Controls.
+            ("https://client.example/app", None),
+            ("https://client.example/app/metadata.json", None),
+            ("https://client.example:8443/app", None), // a port MAY be present
+            ("https://sub.client.example/a/b/c", None),
+            ("https://client.example/app/", None),
+            ("https://app.test.example/app", None), // not the issuer's origin
+            ("https://idp.test/realms/other", None), // the upstream's origin, not its issuer
+            (&long_ok, None),
+            // The draft, section 3.
+            ("http://client.example/app", Some(NotHttps)),
+            ("ftp://client.example/app", Some(NotHttps)),
+            ("https://user@client.example/app", Some(Userinfo)),
+            ("https://user:pw@client.example/app", Some(Userinfo)),
+            ("https://client.example/app#frag", Some(Fragment)),
+            ("https://client.example/app#", Some(Fragment)),
+            ("https://client.example", Some(NoPath)),
+            ("https://client.example/", Some(NoPath)),
+            ("https://client.example/a/../b", Some(DotSegment)),
+            ("https://client.example/a/./b", Some(DotSegment)),
+            ("https://client.example/a/%2e%2e/b", Some(DotSegment)),
+            ("https://client.example/a/%2E/b", Some(DotSegment)),
+            ("https://client.example/..", Some(DotSegment)),
+            // D64: a query (the draft: SHOULD NOT).
+            ("https://client.example/app?x=1", Some(Query)),
+            ("https://client.example/app?", Some(Query)),
+            // D64: never normalized, so an id that is not its own parse.
+            ("https://Client.Example/app", Some(NotAsParsed)),
+            ("HTTPS://client.example/app", Some(NotAsParsed)),
+            ("https://client.example:443/app", Some(NotAsParsed)),
+            ("https://client.example/app ", Some(NotAsParsed)),
+            ("https://client.example/a b", Some(NotAsParsed)),
+            // D64: the length cap, checked first.
+            (&long_bad, Some(TooLong)),
+            // Not a URL at all.
+            ("client.example/app", Some(NotUrl)),
+            ("", Some(NotUrl)),
+            // The draft, section 10.1, and D64.
+            ("https://app.test/oauth", Some(OwnIssuer)),
+            ("https://app.test/somewhere", Some(IssuerOrigin)),
+            ("https://app.test/oauth/client", Some(IssuerOrigin)),
+            ("https://idp.test/realms/staff", Some(Upstream)),
+        ];
+        for (id, want) in cases {
+            let got = check(id, &CX).err();
+            assert_eq!(got, *want, "{id:?}");
+        }
+        // An accepted id is fetched as written.
+        assert_eq!(
+            check("https://client.example/app", &CX).unwrap().as_str(),
+            "https://client.example/app"
+        );
+    }
+
+    #[test]
+    fn the_length_cap_is_checked_before_parsing() {
+        // Over the cap and not a URL: the length is what refuses it, so a
+        // huge id costs no parse.
+        let junk = "x".repeat(super::super::MAX_CLIENT_ID_BYTES + 1);
+        assert_eq!(check(&junk, &CX), Err(IdRefusal::TooLong));
+    }
+}
