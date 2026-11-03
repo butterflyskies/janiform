@@ -599,6 +599,30 @@ async fn consent_page_shows_claimed_name_hosts_and_warning() {
         !page.body.contains("<strong>Warning:</strong>"),
         "not loopback-only"
     );
+    // The claim's own line, with the id's host where the page says who
+    // published the description, and the registration named.
+    assert!(
+        page.body.contains(
+            "The client calls itself <strong>Acme Notes</strong>. That name is the client's own claim, not checked by this server. Its description is published by <strong>meta.example</strong>."
+        ),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.body.contains("(client metadata document)"),
+        "{}",
+        page.body
+    );
+
+    // A pre-registered client's page has no claim line, and names its
+    // registration.
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    b.get(&f.router, &authorize(WEB, WEB_CB, MCP, None)).await;
+    let page = b.get(&f.router, "/oauth/consent").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("(pre-registered)"), "{}", page.body);
+    assert!(!page.body.contains("calls itself"), "{}", page.body);
+    assert!(!page.body.contains("published by"), "{}", page.body);
 
     // A loopback-only document gets the warning.
     let cli = "https://cli.example/tool";
@@ -661,6 +685,18 @@ async fn consent_page_shows_claimed_name_hosts_and_warning() {
         }
     );
     assert_eq!(views[0].kind.label(), "client metadata document");
+    // The view's Debug shows the kind and hides the form token.
+    let debug = format!("{:?}", views[0]);
+    assert!(
+        debug.contains(r#"kind: MetadataDocument { name: "Acme "#)
+            && debug.contains(r#"id_host: "meta.example" }"#),
+        "{debug}"
+    );
+    assert!(
+        debug.contains(r#"form_token: "<redacted>""#)
+            && !debug.contains(views[0].form_token.as_str()),
+        "{debug}"
+    );
     assert_eq!(views[0].redirect_host, "client.example");
     assert!(!views[0].loopback_only);
     assert_eq!(
