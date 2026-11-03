@@ -67,11 +67,22 @@ impl FakeTransport {
     /// validator, to every request, conditional or not: the resolver
     /// must refuse one it did not ask for.
     pub(crate) fn not_modified(&self, url: &str, cache_control: Option<&str>) {
+        self.not_modified_with(url, cache_control, Validators::default());
+    }
+
+    /// `url` answers `304 Not Modified` with `cache_control` and
+    /// `validators`, as [`FakeTransport::not_modified`] does otherwise.
+    pub(crate) fn not_modified_with(
+        &self,
+        url: &str,
+        cache_control: Option<&str>,
+        validators: Validators,
+    ) {
         self.lock().answers.insert(
             url.to_string(),
             Ok(Answer::NotModified {
                 cache_control: cache_control.map(str::to_string),
-                validators: Validators::default(),
+                validators,
             }),
         );
     }

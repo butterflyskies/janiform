@@ -806,6 +806,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_304_replaces_the_validators_it_gives_and_keeps_the_rest() {
+        // RFC 9111, section 4.3.4: a validator the 304 gives replaces the
+        // stored one, and one it does not give is kept, so the next
+        // conditional request sends the newest of each.
+        let v = |etag: Option<&str>, lm: Option<&str>| Validators {
+            etag: etag.map(str::to_string),
+            last_modified: lm.map(str::to_string),
+        };
+        const L1: &str = "Wed, 21 Oct 2026 07:28:00 GMT";
+        const L2: &str = "Thu, 22 Oct 2026 07:28:00 GMT";
+        let r = rig(Settings::default());
+        serve_with(&r, "Notes", "no-cache", v(Some("\"v1\""), Some(L1)));
+        r.resolver.resolve(ID).await.unwrap();
+        // A new ETag, no Last-Modified.
+        r.fake.not_modified_with(ID, None, v(Some("\"v2\""), None));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.fake.sent(ID)[1], v(Some("\"v1\""), Some(L1)));
+        // A new Last-Modified, no ETag.
+        r.fake.not_modified_with(ID, None, v(None, Some(L2)));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(
+            r.fake.sent(ID)[2],
+            v(Some("\"v2\""), Some(L1)),
+            "the 304's ETag, the stored Last-Modified"
+        );
+        r.fake.not_modified(ID, None);
+        assert_eq!(r.resolver.resolve(ID).await.unwrap().client_name, "Notes");
+        assert_eq!(
+            r.fake.sent(ID)[3],
+            v(Some("\"v2\""), Some(L2)),
+            "the 304's Last-Modified, the stored ETag"
+        );
+    }
+
+    #[tokio::test]
     async fn a_no_cache_document_with_no_validator_is_fetched_whole() {
         let r = rig(Settings::default());
         serve(&r, ID, "First", Some("no-cache"));
