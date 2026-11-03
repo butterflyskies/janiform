@@ -1228,7 +1228,7 @@ fn limited_host(capacity: u32) -> Flow {
     }
 }
 
-/// D57 at `/token` (review 2877 of #67, P2-1): a CIMD client's redemption
+/// D57 at `/token`: a CIMD client's redemption
 /// is charged to the share of the principal its code was issued to, not
 /// to a share of its id, which costs nothing to mint. With a deployment
 /// of 20 and shares of 2, and the clock still, alice's ten CIMD ids give
