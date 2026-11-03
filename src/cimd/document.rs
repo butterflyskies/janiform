@@ -2,6 +2,9 @@
 //! draft, sections 4, 4.1, 5 and 6). The fetch has already checked the
 //! status and the content type; this reads the body.
 
+use openidconnect::url::Url;
+use serde_json::{Map, Value};
+
 /// A document janiform accepted: the facts the flow uses, and nothing
 /// else from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,10 +69,161 @@ impl DocRefusal {
     }
 }
 
-/// The document `body` fetched for `id`, if janiform accepts it.
+/// The authentication methods a document must not declare (the draft,
+/// section 4.1): each needs a shared secret.
+const SHARED_SECRET_METHODS: [&str; 3] = [
+    "client_secret_basic",
+    "client_secret_post",
+    "client_secret_jwt",
+];
+
+/// The private members of a JSON Web Key (RFC 7518, section 6): EC and
+/// OKP `d`; RSA `d`, `p`, `q`, `dp`, `dq`, `qi` and `oth`; symmetric `k`.
+const PRIVATE_KEY_MEMBERS: [&str; 8] = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
+
+/// The document `body` fetched for `id`, if janiform accepts it. The
+/// checks run in the order of [`DocRefusal`], and the first that fails
+/// refuses it.
 pub(crate) fn validate(id: &str, body: &[u8]) -> Result<Document, DocRefusal> {
-    let _ = (id, body);
-    todo!("#25 increment 4: document validation (invariant 34)")
+    let value: Value = serde_json::from_slice(body).map_err(|_| DocRefusal::NotJson)?;
+    let Value::Object(m) = value else {
+        return Err(DocRefusal::NotObject);
+    };
+    // The body is a JSON object, so the only way this read fails is a
+    // member given twice, which `serde_json` would otherwise resolve by
+    // keeping the last.
+    if crate::bearer::object::<Map<String, Value>>(body).is_none() {
+        return Err(DocRefusal::DuplicateMember);
+    }
+    // Section 4: equal to the URL, compared as strings, never normalized.
+    if m.get("client_id").and_then(Value::as_str) != Some(id) {
+        return Err(DocRefusal::ClientId);
+    }
+    let redirect_uris = redirect_uris(m.get("redirect_uris")).ok_or(DocRefusal::RedirectUris)?;
+    let client_name = match m.get("client_name").and_then(Value::as_str) {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => return Err(DocRefusal::ClientName),
+    };
+    // Section 4.1.
+    if m.contains_key("client_secret") || m.contains_key("client_secret_expires_at") {
+        return Err(DocRefusal::ClientSecret);
+    }
+    if private_key(m.get("jwks")) {
+        return Err(DocRefusal::PrivateKey);
+    }
+    if m.contains_key("jwks") && m.contains_key("jwks_uri") {
+        return Err(DocRefusal::JwksAndJwksUri);
+    }
+    // Section 4.1, in either property, whichever section 5 prefers.
+    let plural = m.get("token_endpoint_auth_methods_supported");
+    let singular = m.get("token_endpoint_auth_method");
+    let named = |v: Option<&Value>| -> Vec<String> {
+        match v {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    if named(plural)
+        .iter()
+        .chain(&named(singular))
+        .any(|method| SHARED_SECRET_METHODS.contains(&method.as_str()))
+    {
+        return Err(DocRefusal::SharedSecretMethod);
+    }
+    // Section 5: the plural property preferred; with neither, `none`, never
+    // RFC 7591's `client_secret_basic`. Only `none` is supported for a
+    // CIMD client (D66).
+    let declares_none = match (plural, singular) {
+        (Some(Value::Array(a)), _) => a.iter().any(|v| v.as_str() == Some("none")),
+        (Some(_), _) => false,
+        (None, Some(v)) => v.as_str() == Some("none"),
+        (None, None) => true,
+    };
+    if !declares_none {
+        return Err(DocRefusal::AuthMethod);
+    }
+    // Section 6: filtered against what janiform supports, each defaulting
+    // as RFC 7591, section 2, says when absent.
+    if !lists(m.get("grant_types"), "authorization_code") {
+        return Err(DocRefusal::GrantTypes);
+    }
+    if !lists(m.get("response_types"), "code") {
+        return Err(DocRefusal::ResponseTypes);
+    }
+    Ok(Document {
+        client_id: id.to_string(),
+        client_name,
+        redirect_uris,
+    })
+}
+
+/// Whether the list `v` holds `wanted`; an absent list is RFC 7591's
+/// default, which is `wanted` for both lists read here.
+fn lists(v: Option<&Value>, wanted: &str) -> bool {
+    match v {
+        None => true,
+        Some(Value::Array(a)) => a.iter().any(|g| g.as_str() == Some(wanted)),
+        Some(_) => false,
+    }
+}
+
+/// Whether a key in the key set `jwks` carries a private member.
+fn private_key(jwks: Option<&Value>) -> bool {
+    jwks.and_then(|j| j.get("keys"))
+        .and_then(Value::as_array)
+        .is_some_and(|keys| {
+            keys.iter().filter_map(Value::as_object).any(|key| {
+                PRIVATE_KEY_MEMBERS
+                    .iter()
+                    .any(|member| key.contains_key(*member))
+            })
+        })
+}
+
+/// The redirect URIs (D65): a list of 1 to [`super::MAX_REDIRECT_URIS`]
+/// strings, each valid.
+fn redirect_uris(v: Option<&Value>) -> Option<Vec<String>> {
+    let list = v?.as_array()?;
+    if list.is_empty() || list.len() > super::MAX_REDIRECT_URIS {
+        return None;
+    }
+    list.iter()
+        .map(|u| {
+            u.as_str()
+                .filter(|u| redirect_uri_ok(u))
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// One redirect URI (D65): at most [`super::MAX_REDIRECT_URI_BYTES`],
+/// written as it parses, with no fragment or userinfo, and `https`, or
+/// `http` on a loopback host (the MCP specification: "localhost or
+/// HTTPS"). Custom schemes are refused.
+fn redirect_uri_ok(uri: &str) -> bool {
+    if uri.len() > super::MAX_REDIRECT_URI_BYTES {
+        return false;
+    }
+    let Ok(u) = Url::parse(uri) else {
+        return false;
+    };
+    if u.as_str() != uri
+        || u.fragment().is_some()
+        || !u.username().is_empty()
+        || u.password().is_some()
+    {
+        return false;
+    }
+    match u.scheme() {
+        "https" => u.host_str().is_some_and(|h| !h.is_empty()),
+        "http" => matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    }
 }
 
 /// Invariant 34 (tier 1): one field off a valid document is refused with
