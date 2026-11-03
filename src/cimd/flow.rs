@@ -975,7 +975,11 @@ fn the_ceiling_must_be_declared_and_configured() {
             .resources([MCP]),
     );
     assert!(
-        matches!(err, Some(ConfigError::ClientScope { ref scope, .. }) if scope == "admin"),
+        matches!(
+            err,
+            Some(ConfigError::ClientScope { ref client, ref scope })
+                if client == "client metadata documents" && scope == "admin"
+        ),
         "{err:?}"
     );
     let err = composed(

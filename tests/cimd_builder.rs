@@ -265,6 +265,28 @@ fn a_zero_document_size_cap_is_refused() {
             setting: "max_document_bytes"
         })
     );
+    // The message names the setting and says what it must be, as the
+    // other zero settings' messages do.
+    assert_eq!(
+        err.unwrap().to_string(),
+        "max_document_bytes must be greater than zero"
+    );
+    for (e, want) in [
+        (
+            ConfigError::ZeroDuration {
+                setting: "access_token_ttl",
+            },
+            "access_token_ttl must be greater than zero",
+        ),
+        (
+            ConfigError::ZeroIssuanceLimit {
+                setting: "issuance_rate",
+            },
+            "issuance_rate must be greater than zero",
+        ),
+    ] {
+        assert_eq!(e.to_string(), want);
+    }
     // Control: one byte is a cap, if a useless one.
     assert!(with_server(bare(), [MCP])
         .with_client_metadata_documents(ceiling().max_document_bytes(1))
