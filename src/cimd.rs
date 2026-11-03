@@ -30,6 +30,24 @@ mod flow;
 
 use std::time::Duration;
 
+/// The most characters of a `client_id` a log line carries (D69).
+const LOGGED_ID_CHARS: usize = 128;
+
+/// `id` as a log line carries it (invariant 42, D69): at most
+/// [`LOGGED_ID_CHARS`] characters, the rest marked cut, every character
+/// outside printable ASCII escaped.
+pub(crate) fn loggable(id: &str) -> String {
+    let mut out: String = id
+        .chars()
+        .take(LOGGED_ID_CHARS)
+        .flat_map(char::escape_default)
+        .collect();
+    if id.chars().nth(LOGGED_ID_CHARS).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
 /// The most bytes of a document janiform reads by default, the draft's
 /// recommended maximum (section 10.11; D60).
 pub const DEFAULT_MAX_DOCUMENT_BYTES: usize = 5_120;

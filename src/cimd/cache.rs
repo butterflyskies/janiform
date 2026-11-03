@@ -2,8 +2,12 @@
 //! cache, the attempt interval, shared fetches and the in-flight cap
 //! (invariants 33 and 35; D60, D61).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+
+use openidconnect::url::Url;
+use tokio::sync::watch;
 
 use super::document::{DocRefusal, Document};
 use super::transport::{FetchError, Transport};
@@ -58,18 +62,108 @@ impl ResolveError {
     }
 }
 
+impl ResolveError {
+    /// The failure's stable tag, for `tracing`.
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            Self::Fetch(f) => f.tag(),
+            Self::Document(d) => d.tag(),
+            Self::Throttled => "throttled",
+            Self::Overloaded => "overloaded",
+        }
+    }
+}
+
 /// How long a document may be reused, from its response's
 /// `Cache-Control` (D61): `None` for "do not reuse".
+///
+/// The cache is shared between people, so `no-store`, `private` and
+/// `no-cache`, with or without a value, each mean "do not reuse" (RFC
+/// 9111, sections 5.2.2.3, 5.2.2.5 and 5.2.2.7, read for a shared cache).
+/// Otherwise `s-maxage`, then `max-age`; with neither, or neither a
+/// number, the default; every lifetime held between the floor and the
+/// ceiling. Directive names are read in any case (RFC 9111, section 5.2).
 pub(crate) fn lifetime(cache_control: Option<&str>, settings: &Settings) -> Option<Duration> {
-    let _ = (cache_control, settings);
-    todo!("#25 increment 4: cache lifetimes (D61)")
+    let mut max_age = None;
+    let mut s_maxage = None;
+    for directive in cache_control.unwrap_or_default().split(',') {
+        let (name, value) = match directive.split_once('=') {
+            Some((name, value)) => (name, Some(value.trim())),
+            None => (directive, None),
+        };
+        match name.trim().to_ascii_lowercase().as_str() {
+            "no-store" | "private" | "no-cache" => return None,
+            "max-age" => max_age = value.and_then(seconds),
+            "s-maxage" => s_maxage = value.and_then(seconds),
+            _ => {}
+        }
+    }
+    let life = s_maxage
+        .or(max_age)
+        .map_or(settings.default_ttl, Duration::from_secs);
+    Some(life.clamp(settings.floor, settings.ceiling))
+}
+
+/// A delta-seconds value (RFC 9111, section 1.2.2), quoted or not; one too
+/// large for a `u64` is read as the largest, which the ceiling cuts.
+fn seconds(v: &str) -> Option<u64> {
+    let v = v.trim_matches('"');
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(v.parse().unwrap_or(u64::MAX))
+}
+
+/// A cached document: reused while the monotonic reading is before
+/// `until`.
+struct Entry {
+    document: Arc<Document>,
+    until: Duration,
+}
+
+/// What a fetch in flight will answer, for the requests that wait on it:
+/// `None` until it does.
+type Outcome = Option<Result<Arc<Document>, ResolveError>>;
+
+#[derive(Default)]
+struct State {
+    entries: HashMap<String, Entry>,
+    /// The last attempt for each id, on the monotonic reading.
+    attempts: HashMap<String, Duration>,
+    /// The fetch in flight for each id.
+    in_flight: HashMap<String, watch::Receiver<Outcome>>,
 }
 
 /// Resolves `client_id`s to documents for one instance.
+///
+/// Times are [`Clock::monotonic`] readings, so a step of the host's wall
+/// clock neither ages nor revives an entry, nor reopens an interval.
 pub(crate) struct Resolver {
     transport: Arc<dyn Transport>,
     clock: Arc<dyn Clock>,
     settings: Settings,
+    state: Mutex<State>,
+}
+
+/// What a request does, decided under the lock.
+enum Step {
+    Answer(Result<Arc<Document>, ResolveError>),
+    Wait(watch::Receiver<Outcome>),
+    Fetch(watch::Sender<Outcome>, Duration),
+}
+
+/// Ends a fetch however its caller leaves: the id is no longer in flight,
+/// and the requests waiting on it are answered, `Throttled` if the caller
+/// went away before the fetch did (its attempt is stamped).
+struct InFlight<'r> {
+    resolver: &'r Resolver,
+    id: &'r str,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.resolver.lock().in_flight.remove(self.id);
+    }
 }
 
 impl Resolver {
@@ -82,19 +176,136 @@ impl Resolver {
             transport,
             clock,
             settings,
+            state: Mutex::default(),
         }
     }
 
+    // Every critical section is a few map operations after their checks,
+    // none of which can panic halfway, so a poisoned lock holds nothing
+    // half-written.
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The document for `client_id`, which has passed the syntax check.
+    ///
+    /// In order: a cached document still within its lifetime; else the
+    /// fetch already in flight for the id, whose answer is shared; else,
+    /// within the attempt interval of the last attempt, `Throttled`; else,
+    /// with the in-flight cap reached, `Overloaded`, with no attempt
+    /// stamped; else a fetch, stamped before it is awaited (D60, D61).
     pub(crate) async fn resolve(&self, client_id: &str) -> Result<Arc<Document>, ResolveError> {
-        let _ = (client_id, &self.transport, &self.clock, &self.settings);
-        todo!("#25 increment 4: the resolver (invariants 33, 35)")
+        let Ok(url) = Url::parse(client_id) else {
+            return Err(ResolveError::Fetch(FetchError::Address));
+        };
+        let step = self.step(client_id);
+        let (tx, at) = match step {
+            Step::Answer(answer) => return answer,
+            Step::Wait(mut rx) => {
+                return match rx.wait_for(Option::is_some).await {
+                    Ok(outcome) => outcome.clone().unwrap_or(Err(ResolveError::Throttled)),
+                    // The fetch's caller went away: its attempt counts.
+                    Err(_) => Err(ResolveError::Throttled),
+                };
+            }
+            Step::Fetch(tx, at) => (tx, at),
+        };
+        let _in_flight = InFlight {
+            resolver: self,
+            id: client_id,
+        };
+        let outcome = match self.transport.fetch(&url).await {
+            Err(e) => Err(ResolveError::Fetch(e)),
+            Ok(fetched) => match super::document::validate(client_id, &fetched.body) {
+                Err(refusal) => Err(ResolveError::Document(refusal)),
+                Ok(document) => {
+                    let document = Arc::new(document);
+                    if let Some(life) = lifetime(fetched.cache_control.as_deref(), &self.settings) {
+                        self.keep(client_id, document.clone(), at + life);
+                    }
+                    Ok(document)
+                }
+            },
+        };
+        // ADR-0008's shape: an info event with an outcome tag, not an audit
+        // point; never the body (invariant 42).
+        let id = super::loggable(client_id);
+        match &outcome {
+            Ok(_) => {
+                tracing::info!(outcome = "ok", client_id = %id, "client metadata document fetched")
+            }
+            Err(e) => {
+                tracing::info!(outcome = e.tag(), client_id = %id, "client metadata document fetched")
+            }
+        }
+        tx.send_replace(Some(outcome.clone()));
+        outcome
+    }
+
+    /// Decides what a request for `id` does, and for a fetch stamps the
+    /// attempt and marks it in flight, all under one lock.
+    fn step(&self, id: &str) -> Step {
+        let now = self.clock.monotonic();
+        let mut s = self.lock();
+        if let Some(e) = s.entries.get(id) {
+            if now < e.until {
+                return Step::Answer(Ok(e.document.clone()));
+            }
+        }
+        if let Some(rx) = s.in_flight.get(id) {
+            return Step::Wait(rx.clone());
+        }
+        if s.attempts
+            .get(id)
+            .is_some_and(|t| now < *t + self.settings.attempt_interval)
+        {
+            return Step::Answer(Err(ResolveError::Throttled));
+        }
+        if s.in_flight.len() >= self.settings.max_in_flight {
+            return Step::Answer(Err(ResolveError::Overloaded));
+        }
+        // An expired entry is never used, whatever the fetch answers.
+        s.entries.remove(id);
+        // Stamps older than the interval decide nothing: dropped once the
+        // map outgrows the cache, so free ids cannot grow it without bound.
+        if s.attempts.len() >= self.settings.capacity {
+            let interval = self.settings.attempt_interval;
+            s.attempts.retain(|_, t| now < *t + interval);
+        }
+        s.attempts.insert(id.to_string(), now);
+        let (tx, rx) = watch::channel(None);
+        s.in_flight.insert(id.to_string(), rx);
+        Step::Fetch(tx, now)
+    }
+
+    /// Caches `document` for `id` until `until`, making room when the cache
+    /// is full: expired entries first, then the entry that expires soonest.
+    fn keep(&self, id: &str, document: Arc<Document>, until: Duration) {
+        let now = self.clock.monotonic();
+        let mut s = self.lock();
+        if !s.entries.contains_key(id) && s.entries.len() >= self.settings.capacity {
+            s.entries.retain(|_, e| now < e.until);
+            while s.entries.len() >= self.settings.capacity {
+                let Some(soonest) = s
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.until)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                s.entries.remove(&soonest);
+            }
+        }
+        if self.settings.capacity > 0 {
+            s.entries.insert(id.to_string(), Entry { document, until });
+        }
     }
 
     /// How many documents the cache holds.
     #[cfg(test)]
     pub(crate) fn cached(&self) -> usize {
-        todo!("#25 increment 4: the cache (invariant 35)")
+        self.lock().entries.len()
     }
 }
 
