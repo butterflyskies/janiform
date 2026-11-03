@@ -26,7 +26,8 @@ pub(crate) struct Settings {
     pub(crate) attempt_capacity: usize,
     pub(crate) max_in_flight: usize,
     /// The most fetches of one id's document per window, one attempt
-    /// interval long; zero is read as one.
+    /// interval long. The fetch that opens a window is never refused by
+    /// the cap, so zero allows one, as one does.
     pub(crate) fetch_cap: usize,
 }
 
@@ -175,7 +176,8 @@ struct Stamp {
     /// stamp until it answers a valid document (D60).
     held: bool,
     /// When the id's fetch window began, one interval long, and how many
-    /// fetches started in it, revalidations included (D72).
+    /// fetches started in it, revalidations included (D72): at least
+    /// one, the fetch that opened it, as only [`Attempts::stamp`] sets it.
     window: Duration,
     fetches: usize,
 }
@@ -205,7 +207,7 @@ impl Attempts {
     fn throttled(&self, id: &str, now: Duration, interval: Duration, fetch_cap: usize) -> bool {
         self.last.get(id).is_some_and(|s| {
             (s.held && now < s.at + interval)
-                || (now < s.window + interval && s.fetches >= fetch_cap.max(1))
+                || (now < s.window + interval && s.fetches >= fetch_cap)
         })
     }
 
@@ -1286,6 +1288,22 @@ mod tests {
         r.clock.advance(secs(1));
         r.resolver.resolve(ID).await.unwrap();
         assert_eq!(r.fake.calls(ID), 4);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_cap_of_zero_allows_one_fetch_per_window() {
+        // The fetch that opens a window is never refused by the cap, and
+        // every stamp counts it, so zero behaves as one.
+        let r = rig(Settings {
+            fetch_cap: 0,
+            ..Settings::default()
+        });
+        serve(&r, ID, "Notes", Some("no-store"));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.resolver.resolve(ID).await, Err(ResolveError::Throttled));
+        r.clock.advance(secs(10));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.fake.calls(ID), 2);
     }
 
     #[tokio::test]
