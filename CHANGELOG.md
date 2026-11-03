@@ -15,7 +15,7 @@ release has to change.
   `charge_issuance` contract allows, so it holds only the shares charged
   within one share window.
 - Client registration by Client ID Metadata Documents (#25 increment 4;
-  invariants 32 to 42, D55 to D72, proposed but D57 and D72, decided; the draft is
+  invariants 32 to 42, D55 to D73, proposed but D57, D72 and D73, decided; the draft is
   draft-ietf-oauth-client-id-metadata-document-03). Off unless the host
   calls `Janiform::with_client_metadata_documents(policy)` before
   `compose`, in either order with `with_authorization_server` (names
@@ -69,6 +69,12 @@ release has to change.
   - A failure answers janiform's error page, 400, or 503 for a
     transient failure, a throttled id or an instance at its in-flight
     cap, never a redirect (invariant 36).
+  - Any sender can spend a client's fetch cap: about five `/authorize`
+    requests a second for a client whose document may not be reused
+    keep its users on the 503 page for as long as they go on. janiform has no
+    per-sender limit (D73). A host with CIMD on must put a per-sender
+    limit on `/authorize` at its edge, reusing the ingress protection it
+    already has, before it faces the internet.
   - A CIMD client is public: the consent page is shown at every
     authorization and no consent is remembered (D13, D50). The page
     names the registration `client metadata document`, shows the
