@@ -238,14 +238,20 @@ impl Lookups {
 
     /// A permit, or none when `bound` threads hold one.
     fn permit(&self) -> Option<Permit> {
-        self.live
-            .fetch_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-                |n| (n < self.bound).then_some(n + 1),
-            )
-            .ok()
-            .map(|_| Permit(self.live.clone()))
+        use std::sync::atomic::Ordering;
+        let mut n = self.live.load(Ordering::Acquire);
+        loop {
+            if n >= self.bound {
+                return None;
+            }
+            match self
+                .live
+                .compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(Permit(self.live.clone())),
+                Err(now) => n = now,
+            }
+        }
     }
 
     /// Runs `lookup` on a thread of its own and waits for its answer. With
