@@ -64,8 +64,64 @@ impl IdRefusal {
 
 /// The URL to fetch for `id`, or why there is none.
 pub(crate) fn check(id: &str, cx: &IdContext<'_>) -> Result<Url, IdRefusal> {
-    let _ = (id, cx.issuer, cx.upstream);
-    todo!("#25 increment 4: the client_id syntax check (D64)")
+    // First, so an id of any size costs no parse.
+    if id.len() > super::MAX_CLIENT_ID_BYTES {
+        return Err(IdRefusal::TooLong);
+    }
+    let url = Url::parse(id).map_err(|_| IdRefusal::NotUrl)?;
+    if url.scheme() != "https" {
+        return Err(IdRefusal::NotHttps);
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(IdRefusal::Userinfo);
+    }
+    if url.fragment().is_some() {
+        return Err(IdRefusal::Fragment);
+    }
+    if url.query().is_some() {
+        return Err(IdRefusal::Query);
+    }
+    // The path as written, not as parsed: the parser removes dot segments,
+    // so `/..` would read as `/`.
+    let path = written_path(id).unwrap_or_else(|| url.path());
+    if path.is_empty() || path == "/" {
+        return Err(IdRefusal::NoPath);
+    }
+    if path.split('/').any(dot_segment) {
+        return Err(IdRefusal::DotSegment);
+    }
+    if url.as_str() != id {
+        return Err(IdRefusal::NotAsParsed);
+    }
+    if id == cx.issuer {
+        return Err(IdRefusal::OwnIssuer);
+    }
+    if Url::parse(cx.issuer).is_ok_and(|issuer| issuer.origin() == url.origin()) {
+        return Err(IdRefusal::IssuerOrigin);
+    }
+    if id == cx.upstream {
+        return Err(IdRefusal::Upstream);
+    }
+    Ok(url)
+}
+
+/// The path of `id` as written: from the first `/` after `scheme://` to
+/// the end (a query and a fragment are refused before this is read).
+/// `None` when `id` has no `://`, which the parser may still read as a
+/// URL; it then differs from its parse, and is refused for that.
+fn written_path(id: &str) -> Option<&str> {
+    let (_, rest) = id.split_once("://")?;
+    Some(rest.find('/').map_or("", |i| &rest[i..]))
+}
+
+/// Whether a path segment is `.` or `..`, percent-encoded or not, in any
+/// case (the URL standard's single- and double-dot segments).
+fn dot_segment(seg: &str) -> bool {
+    let seg = seg.to_ascii_lowercase();
+    matches!(
+        seg.as_str(),
+        "." | "%2e" | ".." | ".%2e" | "%2e." | "%2e%2e"
+    )
 }
 
 /// Invariants 32, 41 and 42, the id half: one case per rule of the
