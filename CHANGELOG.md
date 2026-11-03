@@ -10,6 +10,10 @@ release has to change.
 - A cap of live codes per principal across all clients (D57, invariant
   43; #25 increment 4): `DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`, 100, set
   with `MemoryGrantStore::with_principal_total_code_cap` (under Breaks).
+- `MemoryGrantStore` forgets a share's issuance bucket at the first
+  charge that finds it full at the store's clock (D57), as the
+  `charge_issuance` contract allows, so it holds only the shares charged
+  within one share window.
 - Client registration by Client ID Metadata Documents (#25 increment 4;
   invariants 32 to 42, D55 to D71, proposed; the draft is
   draft-ietf-oauth-client-id-metadata-document-03). Off unless the host

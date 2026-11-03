@@ -688,8 +688,14 @@ fn insert_capped(map: &mut HashMap<String, SystemTime>, instance: &str, at: Syst
 pub struct MemoryGrantStore {
     /// Each used assertion, by client and `jti`, with its `exp`.
     assertions: Mutex<HashMap<(String, String), SystemTime>>,
-    /// The issuance limit's buckets. A share's is never forgotten: there
-    /// is one per share charged.
+    /// The issuance limit's buckets. A share's is forgotten at the first
+    /// charge that finds it full at the store's clock, so the map holds
+    /// only shares charged within one share window, `C × T` of the share,
+    /// before the clock. Each such charge took from the deployment too, so
+    /// with clocks in step there are at most the deployment's capacity
+    /// plus its refills in that window: 1,000 + 100 × 10 s = 2,000 at the
+    /// defaults, however many principals or clients have ever been
+    /// charged (each give-way can add one more capacity's worth).
     buckets: Mutex<Buckets>,
     /// The admission caps, codes per client and grants, when the host set
     /// them; the defaults otherwise.
@@ -1043,6 +1049,12 @@ impl GrantStore for MemoryGrantStore {
             // Step 2: a trusted call, or one the store gave way to, ends
             // every dispute, charged or refused. Give-ways' cooldowns stay.
             held.disputes.clear();
+            // A share's bucket full at the store's clock reads as one never
+            // charged, so it is forgotten (D57): the map holds only shares
+            // charged within one share window of the clock.
+            if let Some(clock) = held.clock {
+                held.shares.retain(|_, full_at| *full_at > clock);
+            }
             // Step 3.
             let t = held.clock.map_or(now, |clock| clock.max(now));
             let deployment = fit(held.deployment, &limit.deployment, t);
@@ -1390,6 +1402,67 @@ mod tests {
             64,
             "a trusted call ends no cooldown"
         );
+    }
+
+    /// A share's bucket is forgotten at the first charge that finds it full
+    /// at the store's clock, and not one nanosecond before (D57). A share
+    /// of 2 regaining one a second, charged once at `t`, is full at `t` +
+    /// 1 s; other shares' charges move the clock. The contract allows the
+    /// forgetting but no answer shows it, so this reads the map. Then a
+    /// hundred principals charged 2 s apart leave two buckets, not a
+    /// hundred: the last, and the one before it, which was not yet full
+    /// at the clock the last charge found. The map does not grow with
+    /// the shares ever charged.
+    #[tokio::test]
+    async fn a_full_share_is_forgotten_at_the_store_clock_and_not_before() {
+        let store = MemoryGrantStore::default();
+        let limit = IssuanceLimit {
+            deployment: IssuanceBucket {
+                capacity: 100,
+                interval: Duration::from_millis(1),
+            },
+            client: IssuanceBucket {
+                capacity: 2,
+                interval: Duration::from_secs(1),
+            },
+        };
+        let i = InstanceId::new("i");
+        let p = |n: u64| IssuanceShare::Principal {
+            issuer: IssuerId::new("https://idp.test"),
+            subject: SubjectId::new(format!("p{n}")),
+        };
+        let c = |n: u64| IssuanceShare::Client(ClientId::new(format!("c{n}")));
+        let t = at(2_000_000_000);
+        let full = t + Duration::from_secs(1);
+        let just_before = full - Duration::from_nanos(1);
+        let charge = |share: IssuanceShare, now: SystemTime| {
+            let store = &store;
+            let limit = &limit;
+            let i = &i;
+            async move {
+                let got = store.charge_issuance(&share, limit, i, now).await.unwrap();
+                assert_eq!(got, IssuanceCharge::Charged, "{share:?}");
+            }
+        };
+        charge(p(0), t).await;
+        charge(c(1), just_before).await;
+        charge(c(2), just_before).await;
+        assert!(
+            store.buckets().shares.contains_key(&p(0)),
+            "kept while the clock is 1 ns short of full"
+        );
+        charge(c(3), full).await;
+        charge(c(4), full).await;
+        assert!(
+            !store.buckets().shares.contains_key(&p(0)),
+            "forgotten once the clock is at full"
+        );
+        for n in 1..=100 {
+            charge(p(n), full + Duration::from_secs(2 * n)).await;
+        }
+        let held = store.buckets();
+        assert_eq!(held.shares.len(), 2, "{:?}", held.shares.keys());
+        assert!(held.shares.contains_key(&p(99)) && held.shares.contains_key(&p(100)));
     }
 
     /// A host that sets no caps gets the documented ones: 1,000 live codes

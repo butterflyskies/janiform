@@ -357,6 +357,17 @@ mutant d35-cooldown-cleared grants.rs \
     's#^            held\.disputes\.clear();$#            held.disputes.clear();\n            held.gave_way.clear();#' \
     grant_store lib:at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them
 
+# D57, a full share never forgotten: the map grows by one bucket for
+# every share ever charged.
+mutant d57-shares-kept grants.rs \
+    's#held\.shares\.retain(|_, full_at| \*full_at > clock);#let _ = clock;#' \
+    lib:a_full_share_is_forgotten_at_the_store_clock_and_not_before
+
+# D57, a share forgotten 1 ns early: one that is not yet full is dropped.
+mutant d57-shares-early grants.rs \
+    's#held\.shares\.retain(|_, full_at| \*full_at > clock);#held.shares.retain(|_, full_at| *full_at > clock + Duration::from_nanos(1));#' \
+    lib:a_full_share_is_forgotten_at_the_store_clock_and_not_before
+
 # D35, giving way without emptying: the far clock's buckets stay empty
 # until real time catches up.
 mutant d35-full-at-kept grants.rs \
