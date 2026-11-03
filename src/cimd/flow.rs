@@ -809,6 +809,41 @@ async fn cimd_cannot_use_client_credentials_or_assertions() {
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
 }
 
+/// `/token`'s gate for an id no client is registered under (D63): a public
+/// client only with CIMD on and an id that passes the syntax check. Each
+/// refusal is `invalid_client`, answered before the code is read; the
+/// control, a valid id with CIMD on, passes the gate and fails on the
+/// code instead, so a gate that refused everything fails here too.
+#[tokio::test]
+async fn token_takes_an_unregistered_id_only_with_cimd_on_and_a_valid_id() {
+    let error = |a: &Answer| a.json()["error"].as_str().unwrap_or_default().to_string();
+    let off = host(Opts {
+        cimd: None,
+        ..Opts::default()
+    })
+    .await;
+    let a = redeem(&off, &redeem_form(CIMD, "no-such-code", CB), &[]).await;
+    assert_eq!(error(&a), "invalid_client", "CIMD off: {}", a.body);
+
+    let on = host(Opts::default()).await;
+    for id in [
+        "https://meta.example/app?x=1",
+        "https://meta.example/",
+        "http://meta.example/app",
+        "https://user@meta.example/app",
+        "https://10.0.0.1/app",
+        ISSUER,
+        "https://app.test/elsewhere",
+        "nobody",
+    ] {
+        let a = redeem(&on, &redeem_form(id, "no-such-code", CB), &[]).await;
+        assert_eq!(error(&a), "invalid_client", "{id}: {}", a.body);
+    }
+    let a = redeem(&on, &redeem_form(CIMD, "no-such-code", CB), &[]).await;
+    assert_eq!(error(&a), "invalid_grant", "control: {}", a.body);
+    assert_eq!(on.fake.all_calls() + off.fake.all_calls(), 0, "no fetch");
+}
+
 /// The claims of a compact JWS, decoded by the test.
 fn claims(token: &str) -> serde_json::Value {
     let part = token.split('.').nth(1).unwrap();
