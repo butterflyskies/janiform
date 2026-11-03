@@ -418,7 +418,8 @@ impl Resolver {
     }
 
     /// A 200's answer: the document validated, kept as its
-    /// `Cache-Control` allows, and the stamp cleared if it is valid.
+    /// `Cache-Control` allows, and the stamp's hold released if it is
+    /// valid.
     fn fetched(
         &self,
         id: &str,
@@ -430,9 +431,9 @@ impl Resolver {
         let reuse = lifetime(fetched.cache_control.as_deref(), &self.settings);
         self.keep(id, document.clone(), at, fetched.validators, reuse);
         // Only a failure holds the id for the interval: a valid document
-        // marked uncacheable must not lock its client's users out (D60).
-        // The stamp is cleared only here, after the fetch, so a fetch
-        // whose caller went away keeps it.
+        // marked uncacheable is fetched again at the next request, under
+        // the fetch cap (D60, D72). The hold is released only here, after
+        // the fetch, so a fetch whose caller went away keeps it.
         self.unstamp(id);
         Ok(document)
     }
@@ -683,8 +684,8 @@ mod tests {
             serve(&r, ID, "Notes", Some(cc));
             r.resolver.resolve(ID).await.unwrap();
             // A success does not hold the id for the interval, so a
-            // sign-in a second later fetches again and succeeds: anyone
-            // hitting /authorize for the id cannot lock its users out.
+            // sign-in a second later fetches again and succeeds; only the
+            // fetch cap limits how often.
             r.clock.advance(secs(1));
             r.resolver.resolve(ID).await.unwrap();
             assert_eq!(r.fake.calls(ID), 2, "{cc}: not reused, not throttled");
@@ -1374,8 +1375,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_stale_attempt_never_clears_a_newer_one() {
-        // `x` succeeds (its stamp cleared, its queue entry left stale),
-        // then fails (a newer stamp). When the stale entry reaches the
+        // `x` succeeds (its hold released), then fails (a newer stamp,
+        // which leaves the first one's queue entry stale). When it reaches the
         // front and is dropped, the newer stamp must stay: `x` is still
         // throttled. Kills the seq left unchanged, the stamp popped
         // whatever its seq, and the front check ignoring the seq.
