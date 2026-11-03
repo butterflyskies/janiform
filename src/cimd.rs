@@ -12,8 +12,9 @@
 //! - [`cache`]: the resolver over the transport: the cache, the attempt
 //!   interval, shared and capped fetches (D60, D61).
 //!
-//! Stubs only: the invariants (32 to 43, `docs/authorization-server.md`)
-//! and their red tests come first (ADR-0003).
+//! [`Cimd`] is one instance's share: `/authorize` resolves an id through
+//! it, and `/token` only checks an id's syntax with it, never fetching
+//! (D63). The invariants are 32 to 43 of `docs/authorization-server.md`.
 
 pub(crate) mod address;
 pub(crate) mod cache;
@@ -28,7 +29,12 @@ pub(crate) mod fake;
 #[cfg(test)]
 mod flow;
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::clients::Registered;
+use crate::clock::Clock;
+use crate::issuer::AuthorizationServer;
 
 /// The most characters of a `client_id` a log line carries (D69).
 const LOGGED_ID_CHARS: usize = 128;
@@ -132,8 +138,9 @@ impl ClientMetadataDocuments {
     }
 
     /// The most bytes of a document janiform reads (default
-    /// [`DEFAULT_MAX_DOCUMENT_BYTES`]); a document that reaches it before
-    /// it ends is refused.
+    /// [`DEFAULT_MAX_DOCUMENT_BYTES`]); a document of exactly this many
+    /// bytes is read, and a longer one is refused, unread when its
+    /// `Content-Length` says so.
     pub fn max_document_bytes(mut self, bytes: usize) -> Self {
         self.max_document_bytes = bytes;
         self
@@ -144,4 +151,94 @@ impl Default for ClientMetadataDocuments {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// How a handle turns CIMD on: the host's policy and the transport its
+/// fetches go through, kept until [`crate::Janiform::compose`] builds an
+/// instance's [`Cimd`] from them.
+#[derive(Clone)]
+pub(crate) struct Setup {
+    pub(crate) policy: ClientMetadataDocuments,
+    pub(crate) transport: Arc<dyn transport::Transport>,
+}
+
+impl Setup {
+    /// The real transport under `policy`'s size cap and D60's timeouts.
+    pub(crate) fn new(policy: ClientMetadataDocuments) -> Self {
+        let bounds = transport::Bounds {
+            max_bytes: policy.max_document_bytes,
+            connect: CONNECT_TIMEOUT,
+            total: TOTAL_TIMEOUT,
+        };
+        Self {
+            policy,
+            transport: Arc::new(transport::HttpTransport::new(bounds)),
+        }
+    }
+}
+
+/// What one instance holds for CIMD: its resolver, with its own cache and
+/// bounds, and the host's ceiling.
+pub(crate) struct Cimd {
+    pub(crate) resolver: cache::Resolver,
+    ceiling: ClientMetadataDocuments,
+}
+
+impl Cimd {
+    pub(crate) fn new(setup: &Setup, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            resolver: cache::Resolver::new(
+                setup.transport.clone(),
+                clock,
+                cache::Settings::default(),
+            ),
+            ceiling: setup.policy.clone(),
+        }
+    }
+
+    /// What a `client_id` is checked against for `server` (D64).
+    pub(crate) fn context(server: &AuthorizationServer) -> id::IdContext<'_> {
+        id::IdContext {
+            issuer: server.config.issuer(),
+            upstream: &server.upstream,
+        }
+    }
+
+    /// The client `document` describes, as `/authorize` and the consent
+    /// routes read a client: public, its document's redirect URIs, and the
+    /// host's ceiling of scopes and resources, never anything the document
+    /// claims for itself (invariant 39).
+    pub(crate) fn client(&self, document: &document::Document) -> Registered {
+        Registered {
+            keys: Vec::new(),
+            scopes: self.ceiling.scopes.clone(),
+            resources: self.ceiling.resources.clone(),
+            client_credentials: false,
+            redirect_uris: document.redirect_uris.clone(),
+            public: true,
+        }
+    }
+}
+
+/// The client name a consent page shows (D67): control and bidirectional
+/// formatting characters removed, then cut to [`MAX_SHOWN_NAME_CHARS`]
+/// characters. It is still the client's own claim, and still escaped
+/// wherever it is placed.
+pub(crate) fn shown_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control() && !bidi_format(*c))
+        .take(MAX_SHOWN_NAME_CHARS)
+        .collect()
+}
+
+/// The most characters of a client's name a consent page shows (D67).
+const MAX_SHOWN_NAME_CHARS: usize = 64;
+
+/// The bidirectional formatting characters (Unicode Standard Annex #9,
+/// table 1): marks, embeddings, overrides and isolates.
+fn bidi_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }

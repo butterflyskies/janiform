@@ -108,6 +108,9 @@ pub(crate) struct Endpoint {
     pub(crate) authorizations: Arc<crate::consent::Authorizations>,
     /// The host's consent page, if it gave one (D14).
     pub(crate) renderer: Option<Arc<dyn crate::consent::ConsentRenderer>>,
+    /// Client registration by metadata document, when the host turned it
+    /// on (D58): this instance's resolver and the host's ceiling.
+    pub(crate) cimd: Option<Arc<crate::cimd::Cimd>>,
 }
 
 impl Endpoint {
@@ -263,8 +266,14 @@ fn json(status: StatusCode, body: &serde_json::Value) -> Response {
     resp
 }
 
+/// The metadata, with `client_id_metadata_document_supported: true`
+/// exactly when CIMD is on (D58; invariant 41).
 async fn metadata(State(e): State<Arc<Endpoint>>) -> Response {
-    cors(json(StatusCode::OK, &e.server.metadata()))
+    let mut m = e.server.metadata();
+    if e.cimd.is_some() {
+        m["client_id_metadata_document_supported"] = serde_json::Value::Bool(true);
+    }
+    cors(json(StatusCode::OK, &m))
 }
 
 /// The key set from the snapshot (`src/published_keys.rs`), never a key
@@ -806,6 +815,11 @@ async fn abandon(e: &Endpoint, grant: &GrantId) {
 /// public client, so its request is charged, to the deployment's bucket
 /// and its share together, only once its code is taken fresh and checks
 /// 3 to 7 have passed, in [`authorization_code`].
+///
+/// With CIMD on, a `client_id` that names no pre-registered client and
+/// passes the syntax check is a public client too, and nothing is fetched
+/// for it (D63, invariant 38): the code was issued to that id after its
+/// document was validated at `/authorize`, which step 3 and PKCE prove.
 fn public_client(e: &Endpoint, headers: &HeaderMap, p: &Params) -> Result<String, Failure> {
     let bad = |why: &'static str| {
         tracing::debug!(why, "client authentication failed");
@@ -822,6 +836,8 @@ fn public_client(e: &Endpoint, headers: &HeaderMap, p: &Params) -> Result<String
         Some(client) if client.public => {}
         // A confidential client uses only its registered method (D21).
         Some(_) => return Err(bad("a confidential client without its assertion")),
+        None if e.cimd.is_some()
+            && crate::cimd::id::check(id, &crate::cimd::Cimd::context(&e.server)).is_ok() => {}
         None => return Err(bad("an unknown client")),
     }
     Ok(id.to_string())

@@ -18,9 +18,6 @@ use std::sync::Arc;
 mod audit;
 mod bearer;
 mod check;
-// Stubs until #25 increment 4 wires CIMD into the routes; only its tests
-// call it so far.
-#[allow(dead_code)]
 mod cimd;
 mod clients;
 mod clock;
@@ -96,6 +93,9 @@ pub struct Janiform {
     policies: Option<Arc<dyn PolicyStore>>,
     authorization_server: Option<Arc<issuer::AuthorizationServer>>,
     consent_renderer: Option<Arc<dyn ConsentRenderer>>,
+    /// Client registration by metadata document, when the host turned it
+    /// on (D58): each composed instance builds its own resolver from it.
+    client_metadata_documents: Option<cimd::Setup>,
     /// The handle's one OpenID Connect client, discovered at first use and
     /// shared by [`Janiform::routes`] and the authorization server's routes
     /// (#25 increment 3).
@@ -124,6 +124,7 @@ impl Janiform {
             policies: None,
             authorization_server: None,
             consent_renderer: None,
+            client_metadata_documents: None,
             oidc: Arc::default(),
         })
     }
@@ -287,6 +288,10 @@ impl Janiform {
             oidc: self.shared_oidc(),
             authorizations: Arc::default(),
             renderer: self.consent_renderer.clone(),
+            cimd: self
+                .client_metadata_documents
+                .as_ref()
+                .map(|setup| Arc::new(cimd::Cimd::new(setup, self.clock.clone()))),
         });
         let metadata_path = format!("{}{path}", token::AUTHORIZATION_SERVER_METADATA_PATH);
         Ok(axum::Router::new()
@@ -331,20 +336,49 @@ impl Janiform {
         self,
         policy: ClientMetadataDocuments,
     ) -> Result<Self, ConfigError> {
-        let _ = policy;
-        todo!("#25 increment 4: the real transport (D58, D60)")
+        self.with_setup(cimd::Setup::new(policy))
     }
 
     /// [`Janiform::with_client_metadata_documents`] over `transport`: the
-    /// seam the whole-flow tests give a fake (D70). Crate-internal.
-    // Called only by the tests until increment 4 builds the public one on it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// seam the whole-flow tests give a fake (D70). Crate-internal, and
+    /// only in a test build: no release build has a way to put another
+    /// transport, or one without the address policy, under the resolver.
+    #[cfg(test)]
     pub(crate) fn with_client_metadata_documents_over(
         self,
         policy: ClientMetadataDocuments,
         transport: Arc<dyn cimd::transport::Transport>,
     ) -> Result<Self, ConfigError> {
-        let _ = (policy, transport);
+        self.with_setup(cimd::Setup { policy, transport })
+    }
+
+    /// Checks the ceiling against the authorization server, as
+    /// [`issuer::AuthorizationServer::with_clients`] checks a client's
+    /// (invariant 39), and keeps `setup`.
+    fn with_setup(mut self, setup: cimd::Setup) -> Result<Self, ConfigError> {
+        const CLIENT: &str = "client metadata documents";
+        let server = self
+            .authorization_server
+            .as_ref()
+            .ok_or(ConfigError::NoAuthorizationServer)?;
+        let policy = &setup.policy;
+        if let Some(scope) = policy.scopes.iter().find(|s| !server.scopes.is_declared(s)) {
+            return Err(ConfigError::ClientScope {
+                client: CLIENT.to_string(),
+                scope: scope.clone(),
+            });
+        }
+        if let Some(resource) = policy
+            .resources
+            .iter()
+            .find(|r| !server.config.resources().contains(r))
+        {
+            return Err(ConfigError::ClientResource {
+                client: CLIENT.to_string(),
+                resource: resource.clone(),
+            });
+        }
+        self.client_metadata_documents = Some(setup);
         Ok(self)
     }
 

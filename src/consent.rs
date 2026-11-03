@@ -6,10 +6,15 @@
 //! `GET {issuer}/authorize` checks, in order, and the first failure
 //! answers:
 //!
-//! 1. `client_id` names a registered client, and
-//! 2. `redirect_uri` is one of its registered URIs, as a string, except
-//!    the port of a loopback IP literal (D16): both answered on janiform's
-//!    error page (400), never by a redirect (RFC 6749, section 4.1.2.1).
+//! 1. `client_id` names a registered client, or, with client registration
+//!    by metadata document on (#25 increment 4, D58), names none and is a
+//!    URL whose document janiform fetches and accepts (D63 to D65, D71),
+//!    and
+//! 2. `redirect_uri` is one of its registered URIs, or its document's, as
+//!    a string, except the port of a loopback IP literal (D16): both
+//!    answered on janiform's error page (400, or 503 when a document's
+//!    fetch fails for now or the instance is over its fetch bounds), never
+//!    by a redirect (RFC 6749, section 4.1.2.1).
 //!
 //! From here a refusal redirects to that URI with `error`, the request's
 //! `state` verbatim and `iss` (RFC 9207):
@@ -50,6 +55,7 @@
 //! registered as cookie routes in `token.rs`'s route table, which removes
 //! every CORS header from their answers (D45).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -63,6 +69,8 @@ use base64::Engine as _;
 use openidconnect::url::{form_urlencoded, Url};
 
 use crate::audit::{AuditMode, AuditOutcome, AuditPoint, AuditRecord, OnFail};
+use crate::cimd::document::Document;
+use crate::cimd::Cimd;
 use crate::clients::Registered;
 use crate::cookie::single_cookie;
 use crate::grants::{CodePut, CodeRecord, TokenDigest};
@@ -93,9 +101,11 @@ pub const MAX_STATE_BYTES: usize = 512;
 /// (`MAX_CLOCK_SKEW`) leaves a code a minute at least on any instance.
 const CODE_TTL: Duration = Duration::from_secs(120);
 
-/// How a client was registered, as the consent page names it. Every
-/// client of increment 3 is pre-registered (ADR-0016).
+/// How a client was registered, as the consent page names it (ADR-0016):
+/// pre-registered by the host, or by a Client ID Metadata Document (#25
+/// increment 4).
 const PRE_REGISTERED: &str = "pre-registered";
+const CLIENT_METADATA_DOCUMENT: &str = "client metadata document";
 
 /// The consent page's policy when janiform renders it: nothing loads,
 /// nothing frames it.
@@ -221,6 +231,10 @@ struct Pending {
     /// refusal (D53), or is writing it now, so a refresh adds no record.
     /// A failed write clears it, so the next refresh tries again.
     stale_recorded: bool,
+    /// For a client registered by metadata document, the document as
+    /// `/authorize` validated it: the consent page reads this, never the
+    /// cache (invariant 36). `None` for a pre-registered client.
+    document: Option<Arc<Document>>,
 }
 
 /// Dead at its creation plus [`LOGIN_TTL`] on the host clock.
@@ -545,11 +559,21 @@ fn default_page(v: &ConsentView) -> String {
     } else {
         ""
     };
+    // A CIMD client's name is its own claim, shown as one beside the host
+    // that published it (D67).
+    let claim = match &v.client_name {
+        Some(name) => format!(
+            "<p>The client calls itself <strong>{name}</strong>. That name is the client's own claim, not checked by this server. Its description is published by <strong>{origin}</strong>.</p>",
+            name = escape(name),
+            origin = escape(v.client_id_host.as_deref().unwrap_or_default()),
+        ),
+        None => String::new(),
+    };
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Allow access?</title></head><body>\
          <h1>Allow {client} to access {resource}?</h1>\
          <p>The client <strong>{client}</strong> ({registration}) will be sent your answer at <strong>{host}</strong>.</p>\
-         {warning}{asks}\
+         {claim}{warning}{asks}\
          <form method=\"post\" action=\"{action}\">\
          <input type=\"hidden\" name=\"token\" value=\"{token}\">\
          <button type=\"submit\" name=\"decision\" value=\"allow\">Allow</button> \
@@ -690,6 +714,47 @@ fn granted(
     Ok(out)
 }
 
+/// Check 1: the client `client_id` names. A pre-registered client wins and
+/// nothing is fetched (D71). Otherwise, with CIMD on, an id that passes
+/// the syntax check (D64) is resolved to its document, `/authorize` being
+/// the only route that fetches one (D63), and the client is the
+/// document's redirect URIs under the host's ceiling, with the document
+/// kept for the pending authorization (invariant 36). Every failure is
+/// janiform's error page, never a redirect (invariant 14): 400, or 503 for
+/// a transient failure or an instance over its fetch bounds. No log line
+/// carries the id uncapped or anything of a document's body (invariant
+/// 42).
+async fn resolve_client<'e>(
+    e: &'e Endpoint,
+    client_id: &str,
+) -> Result<(Cow<'e, Registered>, Option<Arc<Document>>), Response> {
+    if let Some(client) = e.server.clients.get(client_id) {
+        return Ok((Cow::Borrowed(client), None));
+    }
+    let Some(cimd) = &e.cimd else {
+        tracing::debug!("authorize: unknown client");
+        return Err(error_page(StatusCode::BAD_REQUEST));
+    };
+    if let Err(refusal) = crate::cimd::id::check(client_id, &Cimd::context(&e.server)) {
+        tracing::debug!(
+            reason = refusal.tag(),
+            "authorize: unknown client, not a client metadata document URL"
+        );
+        return Err(error_page(StatusCode::BAD_REQUEST));
+    }
+    match cimd.resolver.resolve(client_id).await {
+        Ok(document) => Ok((Cow::Owned(cimd.client(&document)), Some(document))),
+        Err(err) => {
+            tracing::debug!(
+                reason = err.tag(),
+                client_id = %crate::cimd::loggable(client_id),
+                "authorize: client metadata document not resolved"
+            );
+            Err(error_page(err.status()))
+        }
+    }
+}
+
 /// `GET {issuer}/authorize`.
 pub(crate) async fn authorize(
     State(e): State<Arc<Endpoint>>,
@@ -698,12 +763,13 @@ pub(crate) async fn authorize(
 ) -> Response {
     let q = Params::parse(query.as_deref().unwrap_or("").as_bytes());
     // Checks 1 and 2: until both pass, the redirect URI is not trusted.
-    let Some((client_id, client)) = q
-        .get("client_id")
-        .and_then(|id| e.server.clients.get(id).map(|c| (id, c)))
-    else {
+    let Some(client_id) = q.get("client_id") else {
         tracing::debug!("authorize: unknown client");
         return error_page(StatusCode::BAD_REQUEST);
+    };
+    let (client, document) = match resolve_client(&e, client_id).await {
+        Ok(found) => found,
+        Err(resp) => return resp,
     };
     let Some(redirect) = q.get("redirect_uri").filter(|r| {
         client
@@ -756,13 +822,13 @@ pub(crate) async fn authorize(
     }
     // 6, then 7 (D37 at /authorize, D43): the resource, then the scopes.
     let asked = q.get("scope");
-    if let Err(ScopeRefusal::Undeclared) = granted(&e, client, asked) {
+    if let Err(ScopeRefusal::Undeclared) = granted(&e, &client, asked) {
         return refuse("invalid_scope");
     }
     if !client.resources.contains(resource) {
         return refuse("invalid_target");
     }
-    let Ok(scope) = granted(&e, client, asked) else {
+    let Ok(scope) = granted(&e, &client, asked) else {
         return refuse("invalid_scope");
     };
 
@@ -779,6 +845,7 @@ pub(crate) async fn authorize(
         scope: scope.clone(),
         principal: session.as_ref().map(|s| Who::of(&s.principal())),
         stale_recorded: false,
+        document,
     };
     if !e.authorizations.insert(id.clone(), pending, now) {
         tracing::warn!("too many pending authorizations: /authorize answers 503");
@@ -790,7 +857,7 @@ pub(crate) async fn authorize(
     match session {
         // D18, and D18a before D13: a live session fresh enough.
         Some(s) if fresh_enough(max_age, s.auth_time, now) => {
-            if remembered(&e, &s.principal(), client_id, client, resource, &scope).await {
+            if remembered(&e, &s.principal(), client_id, &client, resource, &scope).await {
                 let mut resp = remembered_page(&consent_url, &id);
                 resp.headers_mut().append(header::SET_COOKIE, set);
                 resp
@@ -923,8 +990,24 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
         };
         return overrule(decision, error_page(StatusCode::BAD_REQUEST));
     }
-    let Some(client) = e.server.clients.get(&p.client_id) else {
-        return error_page(StatusCode::BAD_REQUEST);
+    // The client as `/authorize` found it: a CIMD client from the document
+    // held with the pending authorization, never a fresh cache read
+    // (invariant 36).
+    let (registration, client_name, client_id_host, redirect_uris) = match &p.document {
+        Some(doc) => (
+            CLIENT_METADATA_DOCUMENT,
+            Some(crate::cimd::shown_name(&doc.client_name)),
+            Url::parse(&p.client_id)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string)),
+            &doc.redirect_uris,
+        ),
+        None => {
+            let Some(client) = e.server.clients.get(&p.client_id) else {
+                return error_page(StatusCode::BAD_REQUEST);
+            };
+            (PRE_REGISTERED, None, None, &client.redirect_uris)
+        }
     };
     let scopes = p
         .scope
@@ -945,15 +1028,14 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
         .collect();
     let view = ConsentView {
         client_id: p.client_id.clone(),
-        registration: PRE_REGISTERED,
-        client_name: None,
-        client_id_host: None,
+        registration,
+        client_name,
+        client_id_host,
         redirect_host: Url::parse(&p.redirect_uri)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_default(),
-        loopback_only: client
-            .redirect_uris
+        loopback_only: redirect_uris
             .iter()
             .all(|r| loopback(Url::parse(r).ok().as_ref().and_then(Url::host_str))),
         resource: p.resource.clone(),
@@ -1245,6 +1327,11 @@ pub(crate) async fn consent_answer(
 /// remembered (D50). A failure is logged and changes nothing else: the
 /// page is shown next time.
 async fn remember(e: &Endpoint, who: &Who, p: &Pending) {
+    // A CIMD client is public (D13, D50; invariant 37); checked by its
+    // kind, not only by the registry's answer.
+    if p.document.is_some() {
+        return;
+    }
     if e.server.clients.get(&p.client_id).is_none_or(|c| c.public) {
         return;
     }
