@@ -89,12 +89,96 @@ pub(crate) trait Resolve: Send + Sync + 'static {
     fn resolve<'a>(&'a self, host: &'a str) -> BoxFut<'a, std::io::Result<Vec<IpAddr>>>;
 }
 
+/// The system's resolver, `getaddrinfo` through the standard library, on a
+/// thread of its own so the lookup never blocks the runtime. The caller's
+/// connect and total timeouts bound how long it waits; a lookup the
+/// system leaves hanging ends its thread when the system gives up.
+struct SystemResolver;
+
+impl Resolve for SystemResolver {
+    fn resolve<'a>(&'a self, host: &'a str) -> BoxFut<'a, std::io::Result<Vec<IpAddr>>> {
+        let host = host.to_string();
+        Box::pin(async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("janiform-cimd-dns".into())
+                .spawn(move || {
+                    use std::net::ToSocketAddrs as _;
+                    let found = (host.as_str(), 0)
+                        .to_socket_addrs()
+                        .map(|addrs| addrs.map(|a| a.ip()).collect());
+                    let _ = tx.send(found);
+                })?;
+            rx.await
+                .unwrap_or_else(|_| Err(std::io::Error::other("the lookup thread ended")))
+        })
+    }
+}
+
+/// A resolved address the table refuses: the error the connector's
+/// resolver returns, found again in the request's error chain.
+#[derive(Debug)]
+struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a resolved address is refused (D59)")
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Whether the transport may connect to `ip`.
+fn allowed(ip: IpAddr, allow_loopback: bool) -> bool {
+    (allow_loopback && ip.to_canonical().is_loopback()) || !super::address::refused(ip)
+}
+
+/// The connector's resolver: one lookup per connection, every address
+/// checked, and the connection made only to the addresses checked, so a
+/// name cannot answer one address for the check and another for the
+/// connection (invariant 32).
+struct Checked {
+    resolver: Arc<dyn Resolve>,
+    allow_loopback: bool,
+}
+
+impl reqwest::dns::Resolve for Checked {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let resolver = self.resolver.clone();
+        let allow_loopback = self.allow_loopback;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let ips = resolver.resolve(&host).await?;
+            if ips.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "the name has no address",
+                )
+                .into());
+            }
+            // One refused address refuses the name.
+            if !ips.iter().all(|ip| allowed(*ip, allow_loopback)) {
+                return Err(Refused.into());
+            }
+            // Port 0: the connector puts the URL's port in.
+            let addrs: reqwest::dns::Addrs = Box::new(
+                ips.into_iter()
+                    .map(|ip| std::net::SocketAddr::new(ip, 0))
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            );
+            Ok(addrs)
+        })
+    }
+}
+
 /// The real transport: the address policy on every resolved address, the
 /// connection to the address that was checked, no redirect, no proxy, no
 /// cookie, and the bounds.
 pub(crate) struct HttpTransport {
     bounds: Bounds,
-    resolver: Arc<dyn Resolve>,
+    /// The client, or why it could not be built; built once.
+    client: Result<reqwest::Client, String>,
     /// Loopback addresses and plain `http` allowed, for the transport's
     /// own tests only (D70).
     #[cfg(test)]
@@ -105,8 +189,12 @@ impl HttpTransport {
     /// The transport of the product: `https` only, the system resolver,
     /// every address checked against the table.
     pub(crate) fn new(bounds: Bounds) -> Self {
-        let _ = bounds;
-        todo!("#25 increment 4: the real transport (D60)")
+        Self {
+            bounds,
+            client: client(bounds, Arc::new(SystemResolver), false),
+            #[cfg(test)]
+            allow_loopback: false,
+        }
     }
 
     /// A transport that may reach loopback addresses over plain `http`,
@@ -116,17 +204,152 @@ impl HttpTransport {
     pub(crate) fn allowing_loopback(bounds: Bounds, resolver: Arc<dyn Resolve>) -> Self {
         Self {
             bounds,
-            resolver,
+            client: client(bounds, resolver, true),
             allow_loopback: true,
         }
     }
+
+    fn allow_loopback(&self) -> bool {
+        #[cfg(test)]
+        return self.allow_loopback;
+        #[cfg(not(test))]
+        false
+    }
+}
+
+/// The fetch's client (invariants 32 and 33): redirects never followed
+/// (D62), no proxy whatever the environment says, no cookie store, no
+/// `Referer`, no decompression and so no `Accept-Encoding` (D60), no idle
+/// connection kept, so each fetch resolves and checks again, and the
+/// connect and total timeouts, the body included.
+fn client(
+    bounds: Bounds,
+    resolver: Arc<dyn Resolve>,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .referer(false)
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .pool_max_idle_per_host(0)
+        .https_only(!allow_loopback)
+        .connect_timeout(bounds.connect)
+        .timeout(bounds.total)
+        .dns_resolver(Arc::new(Checked {
+            resolver,
+            allow_loopback,
+        }))
+        .build()
+        .map_err(|e| crate::oidc::error_chain(&e))
+}
+
+/// A failed request's [`FetchError`]: a refused address the resolver
+/// found, a timeout, or otherwise no connection.
+fn failure(e: &reqwest::Error) -> FetchError {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = source {
+        if err.is::<Refused>() {
+            return FetchError::Address;
+        }
+        source = err.source();
+    }
+    if e.is_timeout() {
+        FetchError::Timeout
+    } else {
+        FetchError::Connect
+    }
+}
+
+/// Whether a `Content-Type` value names JSON: `application/json`, or an
+/// `application/…+json` type, its parameters ignored, in any case.
+fn json_type(value: &str) -> bool {
+    let essence = value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    essence == "application/json"
+        || essence
+            .strip_prefix("application/")
+            .and_then(|sub| sub.strip_suffix("+json"))
+            .is_some_and(|name| !name.is_empty() && !name.contains(['/', ' ']))
 }
 
 impl Transport for HttpTransport {
     fn fetch<'a>(&'a self, url: &'a Url) -> BoxFut<'a, Result<Fetched, FetchError>> {
         Box::pin(async move {
-            let _ = (url, &self.bounds, &self.resolver);
-            todo!("#25 increment 4: the bounded fetch (invariants 32, 33)")
+            let allow_loopback = self.allow_loopback();
+            if url.scheme() != "https" && !(allow_loopback && url.scheme() == "http") {
+                return Err(FetchError::Address);
+            }
+            // An IP literal never reaches the resolver, so it is checked
+            // here.
+            let literal = match url.host() {
+                Some(openidconnect::url::Host::Ipv4(a)) => Some(IpAddr::V4(a)),
+                Some(openidconnect::url::Host::Ipv6(a)) => Some(IpAddr::V6(a)),
+                Some(openidconnect::url::Host::Domain(_)) => None,
+                None => return Err(FetchError::Address),
+            };
+            if literal.is_some_and(|ip| !allowed(ip, allow_loopback)) {
+                return Err(FetchError::Address);
+            }
+            let client = match &self.client {
+                Ok(client) => client,
+                Err(reason) => {
+                    tracing::warn!(reason = %reason, "client metadata document fetch: no HTTP client");
+                    return Err(FetchError::Connect);
+                }
+            };
+            let mut resp = client
+                .get(url.clone())
+                .header(http::header::ACCEPT, "application/json")
+                .send()
+                .await
+                .map_err(|e| failure(&e))?;
+            let status = resp.status();
+            if status.is_redirection() {
+                return Err(FetchError::Redirect);
+            }
+            if status != http::StatusCode::OK {
+                return Err(FetchError::Status(status.as_u16()));
+            }
+            let mut types = resp.headers().get_all(http::header::CONTENT_TYPE).iter();
+            match (types.next(), types.next()) {
+                (Some(t), None) if t.to_str().is_ok_and(json_type) => {}
+                _ => return Err(FetchError::ContentType),
+            }
+            let cache_control: Vec<&str> = resp
+                .headers()
+                .get_all(http::header::CACHE_CONTROL)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            let cache_control = (!cache_control.is_empty()).then(|| cache_control.join(", "));
+            let max = self.bounds.max_bytes;
+            // Refused unread when the head says it is too large; the read
+            // below holds the cap whatever the head says.
+            if resp
+                .content_length()
+                .is_some_and(|n| n > u64::try_from(max).unwrap_or(u64::MAX))
+            {
+                return Err(FetchError::TooLarge);
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| failure(&e))? {
+                if body.len() + chunk.len() > max {
+                    return Err(FetchError::TooLarge);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(Fetched {
+                cache_control,
+                body,
+            })
         })
     }
 }
