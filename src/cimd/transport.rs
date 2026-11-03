@@ -296,13 +296,10 @@ impl Transport for HttpTransport {
             }
             // An IP literal never reaches the resolver, so it is checked
             // here.
-            let literal = match url.host() {
-                Some(openidconnect::url::Host::Ipv4(a)) => Some(IpAddr::V4(a)),
-                Some(openidconnect::url::Host::Ipv6(a)) => Some(IpAddr::V6(a)),
-                Some(openidconnect::url::Host::Domain(_)) => None,
-                None => return Err(FetchError::Address),
-            };
-            if literal.is_some_and(|ip| !allowed(ip, allow_loopback)) {
+            if url.host().is_none() {
+                return Err(FetchError::Address);
+            }
+            if super::address::literal(url).is_some_and(|ip| !allowed(ip, allow_loopback)) {
                 return Err(FetchError::Address);
             }
             let client = match &self.client {

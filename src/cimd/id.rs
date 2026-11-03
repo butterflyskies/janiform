@@ -2,9 +2,7 @@
 //! Janiform never normalizes an id: one that does not read back as its
 //! own parse is refused, not rewritten.
 
-use std::net::IpAddr;
-
-use openidconnect::url::{Host, Url};
+use openidconnect::url::Url;
 
 /// What an id is compared with: the authorization server's issuer and
 /// the configured upstream issuer.
@@ -102,12 +100,7 @@ pub(crate) fn check(id: &str, cx: &IdContext<'_>) -> Result<Url, IdRefusal> {
     // D59 for an IP literal, before anything is recorded or fetched: such
     // an id costs no DNS, so the fetch's own check would refuse it only
     // after the resolver had stamped it (the transport keeps that check).
-    let literal = match url.host() {
-        Some(Host::Ipv4(a)) => Some(IpAddr::V4(a)),
-        Some(Host::Ipv6(a)) => Some(IpAddr::V6(a)),
-        _ => None,
-    };
-    if literal.is_some_and(super::address::refused) {
+    if super::address::literal(&url).is_some_and(super::address::refused) {
         return Err(IdRefusal::Address);
     }
     if id == cx.issuer {

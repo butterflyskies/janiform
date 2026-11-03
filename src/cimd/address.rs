@@ -15,6 +15,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use openidconnect::url::{Host, Url};
+
 /// The refused IPv4 blocks, as (first address, prefix length).
 const V4: &[(Ipv4Addr, u32)] = &[
     (Ipv4Addr::new(0, 0, 0, 0), 8),
@@ -76,6 +78,17 @@ fn refused_v6(ip: Ipv6Addr) -> bool {
     }
     V6.iter()
         .any(|&(base, len)| within(a, u128::from(base), len, 128))
+}
+
+/// The address `url`'s host names when it is an IP literal, which no
+/// resolver sees, so the id check and the transport check it here; `None`
+/// for a domain or no host.
+pub(crate) fn literal(url: &Url) -> Option<IpAddr> {
+    match url.host()? {
+        Host::Ipv4(a) => Some(IpAddr::V4(a)),
+        Host::Ipv6(a) => Some(IpAddr::V6(a)),
+        Host::Domain(_) => None,
+    }
 }
 
 /// Whether a fetch must not connect to `ip`.
