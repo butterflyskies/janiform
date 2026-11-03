@@ -103,13 +103,21 @@ pub(crate) enum FetchError {
     TooLarge,
     /// Past the connect or the total timeout.
     Timeout,
+    /// A 304 to a conditional request whose `Cache-Control` says
+    /// `no-store` or `private`, forbidding the reuse it would allow
+    /// (D72). The stored document is dropped and the next fetch is
+    /// whole, so the failure may pass on its own.
+    NotModifiedNoStore,
 }
 
 impl FetchError {
     /// Whether the failure may pass on its own: answered 503, not 400
     /// (invariant 36).
     pub(crate) fn transient(self) -> bool {
-        matches!(self, Self::Connect | Self::Timeout) || matches!(self, Self::Status(s) if s >= 500)
+        matches!(
+            self,
+            Self::Connect | Self::Timeout | Self::NotModifiedNoStore
+        ) || matches!(self, Self::Status(s) if s >= 500)
     }
 
     /// The failure's stable tag, for `tracing`.
@@ -122,6 +130,7 @@ impl FetchError {
             Self::ContentType => "fetch_content_type",
             Self::TooLarge => "fetch_too_large",
             Self::Timeout => "fetch_timeout",
+            Self::NotModifiedNoStore => "fetch_not_modified_no_store",
         }
     }
 }
@@ -730,6 +739,7 @@ mod tests {
             assert_eq!(FetchError::Status(s).transient(), transient, "{s}");
         }
         assert!(FetchError::Connect.transient() && FetchError::Timeout.transient());
+        assert!(FetchError::NotModifiedNoStore.transient());
         for e in [
             FetchError::Address,
             FetchError::Redirect,

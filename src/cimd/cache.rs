@@ -445,7 +445,8 @@ impl Resolver {
     /// it gives none, and with any validator it gives (RFC 9111, section
     /// 4.3.4). A 304 whose `Cache-Control` says `no-store` or `private`
     /// forbids what it would allow, so it is a fetch error, and the entry
-    /// is gone: the next request fetches whole.
+    /// is gone: the next request fetches whole, so the error is transient
+    /// (invariant 36).
     fn not_modified(
         &self,
         id: &str,
@@ -459,7 +460,7 @@ impl Resolver {
             None => entry.reuse,
         };
         if reuse == Reuse::Never {
-            return Err(ResolveError::Fetch(FetchError::Status(304)));
+            return Err(ResolveError::Fetch(FetchError::NotModifiedNoStore));
         }
         let validators = Validators {
             etag: validators.etag.or(entry.validators.etag),
@@ -917,9 +918,17 @@ mod tests {
             serve_with(&r, "Notes", "no-cache", etag("\"v1\""));
             r.resolver.resolve(ID).await.unwrap();
             r.fake.not_modified(ID, Some(cc));
+            let got = r.resolver.resolve(ID).await;
             assert_eq!(
-                r.resolver.resolve(ID).await,
-                Err(ResolveError::Fetch(FetchError::Status(304))),
+                got,
+                Err(ResolveError::Fetch(FetchError::NotModifiedNoStore)),
+                "{cc}"
+            );
+            // The next whole fetch may succeed, so the person is told to
+            // try again, 503, not that the client is broken (invariant 36).
+            assert_eq!(
+                got.unwrap_err().status(),
+                http::StatusCode::SERVICE_UNAVAILABLE,
                 "{cc}"
             );
             assert_eq!(r.resolver.cached(), 0, "{cc}: the entry is gone");

@@ -448,6 +448,10 @@ async fn each_fetch_failure_is_an_error_page_not_a_redirect() {
         (FetchError::Timeout, StatusCode::SERVICE_UNAVAILABLE),
         (FetchError::Connect, StatusCode::SERVICE_UNAVAILABLE),
         (FetchError::Status(503), StatusCode::SERVICE_UNAVAILABLE),
+        (
+            FetchError::NotModifiedNoStore,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
     ];
     for (i, (err, status)) in cases.into_iter().enumerate() {
         let id = format!("https://meta.example/fail{i}");
