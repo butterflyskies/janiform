@@ -22,6 +22,8 @@ pub(crate) mod id;
 pub(crate) mod transport;
 
 #[cfg(test)]
+mod cache_model;
+#[cfg(test)]
 pub(crate) mod fake;
 
 use std::time::Duration;
