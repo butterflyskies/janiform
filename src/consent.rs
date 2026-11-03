@@ -726,24 +726,25 @@ fn granted(
 /// janiform's error page, never a redirect (invariant 14): 400, or 503 for
 /// a transient failure or an instance over its fetch bounds. No log line
 /// carries the id uncapped or anything of a document's body (invariant
-/// 42).
+/// 42). The error page is boxed, keeping the `Err` variant small
+/// (`clippy::result_large_err`).
 async fn resolve_client<'e>(
     e: &'e Endpoint,
     client_id: &str,
-) -> Result<(Cow<'e, Registered>, Option<Arc<Document>>), Response> {
+) -> Result<(Cow<'e, Registered>, Option<Arc<Document>>), Box<Response>> {
     if let Some(client) = e.server.clients.get(client_id) {
         return Ok((Cow::Borrowed(client), None));
     }
     let Some(cimd) = &e.cimd else {
         tracing::debug!("authorize: unknown client");
-        return Err(error_page(StatusCode::BAD_REQUEST));
+        return Err(Box::new(error_page(StatusCode::BAD_REQUEST)));
     };
     if let Err(refusal) = crate::cimd::id::check(client_id, &Cimd::context(&e.server)) {
         tracing::debug!(
             reason = refusal.tag(),
             "authorize: unknown client, not a client metadata document URL"
         );
-        return Err(error_page(StatusCode::BAD_REQUEST));
+        return Err(Box::new(error_page(StatusCode::BAD_REQUEST)));
     }
     match cimd.resolver.resolve(client_id).await {
         Ok(document) => Ok((Cow::Owned(cimd.client(&document)), Some(document))),
@@ -753,7 +754,7 @@ async fn resolve_client<'e>(
                 client_id = %crate::cimd::loggable(client_id),
                 "authorize: client metadata document not resolved"
             );
-            Err(error_page(err.status()))
+            Err(Box::new(error_page(err.status())))
         }
     }
 }
@@ -772,7 +773,7 @@ pub(crate) async fn authorize(
     };
     let (client, document) = match resolve_client(&e, client_id).await {
         Ok(found) => found,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let Some(redirect) = q.get("redirect_uri").filter(|r| {
         client
