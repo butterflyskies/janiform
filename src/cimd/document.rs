@@ -450,7 +450,12 @@ mod tests {
     fn uris() -> impl Strategy<Value = Vec<String>> {
         let one = prop_oneof![
             "[a-z]{1,10}".prop_map(|p| format!("https://client.example/{p}")),
-            (1u16..65535, "[a-z]{1,10}")
+            // Never http's default port: `:80` parses away, and D65
+            // rightly refuses a URI not written as it parses.
+            (
+                (1u16..65535).prop_filter("not http's default port", |p| *p != 80),
+                "[a-z]{1,10}"
+            )
                 .prop_map(|(port, p)| format!("http://127.0.0.1:{port}/{p}")),
             "[a-z]{1,10}".prop_map(|p| format!("http://[::1]/{p}")),
             "[a-z]{1,10}".prop_map(|p| format!("http://localhost/{p}")),
