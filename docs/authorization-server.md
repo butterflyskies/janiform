@@ -1616,8 +1616,8 @@ module doc.
     and the stamp is cleared when the fetch answers a valid document, so
     a document marked `no-store`, `private` or `no-cache` does not lock
     its client's users out. Concurrent requests for one `client_id`
-    share one fetch, and at most the attempt cap of attempts is
-    remembered (D60).
+    share one fetch, and at most the attempt cap, 1,000 attempts, is
+    remembered per instance, the oldest forgotten first (D60).
 34. (tier 1) A document is accepted only if all of these hold, and any
     other is refused, with a stable tag, and never cached:
     - status 200 and a JSON content type (`application/json`, or a
