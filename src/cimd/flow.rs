@@ -1,0 +1,1046 @@
+//! Invariants 36 to 42: the whole code flow with a CIMD client, through
+//! the composed router, over the fake transport (D70; in `src/`, as
+//! `src/issuer/harness.rs` is, since `tests/` cannot reach the seam).
+//!
+//! A host with janiform's authorization server at `https://app.test/oauth`,
+//! a live session planted in its store (D18, so no upstream login runs),
+//! and a browser that keeps cookies. Every value a test expects is written
+//! out here, never read back from janiform; PKCE challenges are computed
+//! with `ring`, not the code under test.
+//!
+//! Each test that expects a refusal also shows the fetch it expects made,
+//! or a control that succeeds, so a server that refused every CIMD id
+//! without fetching could not pass it.
+//!
+//! Mutant to record once the flow is built (ADR-0003, tier 1, invariant
+//! 37): `remembered` and `remember` applied to a CIMD client, so a planted
+//! consent skips the page (`a_planted_consent_is_ignored_for_a_cimd_client`).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use axum::body::Body;
+use axum::Router;
+use base64::Engine as _;
+use http::{header, HeaderMap, Request, StatusCode};
+use openidconnect::url::form_urlencoded;
+use tower::ServiceExt;
+
+use super::fake::{document, FakeTransport};
+use super::transport::FetchError;
+use super::ClientMetadataDocuments;
+use crate::clients::{Client, Clients};
+use crate::clock::{Clock, ManualClock};
+use crate::config::{AuthorizationServerConfig, Config, ConfigError, ProviderConfig};
+use crate::consent::{ConsentRenderer, ConsentView};
+use crate::grants::{GrantStore, MemoryGrantStore};
+use crate::keys::MemorySigningKeyStore;
+use crate::principal::{ClientId, IssuerId, SessionId, SubjectId};
+use crate::scopes::{DefaultScopes, Scope, Scopes};
+use crate::session::{MemorySessionStore, SessionRecord, SessionStore};
+use crate::{AuditMode, Janiform, AUTHORIZE_COOKIE, SESSION_COOKIE};
+
+#[path = "../../tests/common/trace.rs"]
+mod trace;
+
+const ORIGIN: &str = "https://app.test";
+const ISSUER: &str = "https://app.test/oauth";
+const UPSTREAM: &str = "https://idp.test";
+const MCP: &str = "https://app.test/mcp";
+const FILES: &str = "https://app.test/files";
+const METADATA: &str = "/.well-known/oauth-authorization-server/oauth";
+
+/// The CIMD client most tests use: its id's host differs from its
+/// redirect URI's, so the page's two hosts can be told apart.
+const CIMD: &str = "https://meta.example/app";
+const CB: &str = "https://client.example/cb";
+
+/// A pre-registered public client, as a control.
+const WEB: &str = "web";
+const WEB_CB: &str = "https://web.example/cb";
+
+const ALICE: &str = "alice";
+
+fn t0() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)
+}
+
+/// `notes:read` (the default), `notes:write`, which implies it, and
+/// `calendar:read`.
+fn scopes() -> Scopes {
+    Scopes::new(
+        [
+            Scope::new("notes:read", "Read your notes").advertised(),
+            Scope::new("notes:write", "Change your notes").implies(["notes:read"]),
+            Scope::new("calendar:read", "Read your calendar"),
+        ],
+        DefaultScopes::Some(vec!["notes:read".into()]),
+    )
+    .unwrap()
+}
+
+/// The ceiling most tests give: `notes:read` and `calendar:read`, on the
+/// MCP resource only.
+fn policy() -> ClientMetadataDocuments {
+    ClientMetadataDocuments::new()
+        .scopes(["notes:read", "calendar:read"])
+        .resources([MCP])
+}
+
+fn clients() -> Clients {
+    Clients::new([Client::public(WEB, [WEB_CB])
+        .scopes(["notes:read", "calendar:read"])
+        .resources([MCP])])
+    .unwrap()
+}
+
+struct Opts {
+    cimd: Option<ClientMetadataDocuments>,
+    clients: Clients,
+    renderer: Option<Arc<dyn ConsentRenderer>>,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            cimd: Some(policy()),
+            clients: clients(),
+            renderer: None,
+        }
+    }
+}
+
+struct Flow {
+    router: Router,
+    fake: Arc<FakeTransport>,
+    sessions: Arc<MemorySessionStore>,
+    grants: Arc<MemoryGrantStore>,
+    clock: Arc<ManualClock>,
+}
+
+fn handle(sessions: Arc<MemorySessionStore>, clock: Arc<ManualClock>) -> Janiform {
+    let provider = ProviderConfig::new(UPSTREAM, "app", "https://app.test/auth/callback");
+    let clock: Arc<dyn Clock> = clock;
+    Janiform::new(
+        Config {
+            provider,
+            session_ttl: Duration::from_secs(3600),
+        },
+        sessions,
+        AuditMode::DiagnosticOnly,
+    )
+    .unwrap()
+    .with_clock(clock)
+}
+
+fn with_server(jf: Janiform, clients: Clients, grants: Arc<MemoryGrantStore>) -> Janiform {
+    jf.with_authorization_server(
+        AuthorizationServerConfig::new(ISSUER, [MCP, FILES]),
+        scopes(),
+        clients,
+        grants,
+        Arc::new(MemorySigningKeyStore::default()),
+    )
+    .unwrap()
+}
+
+async fn host(opts: Opts) -> Flow {
+    let fake = FakeTransport::new();
+    let sessions = Arc::new(MemorySessionStore::default());
+    let grants = Arc::new(MemoryGrantStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let mut jf = with_server(
+        handle(sessions.clone(), clock.clone()),
+        opts.clients,
+        grants.clone(),
+    );
+    if let Some(policy) = opts.cimd {
+        jf = jf
+            .with_client_metadata_documents_over(policy, fake.clone())
+            .unwrap();
+    }
+    if let Some(r) = opts.renderer {
+        jf = jf.with_consent_renderer(r);
+    }
+    let router = jf.compose(Router::new()).unwrap();
+    Flow {
+        router,
+        fake,
+        sessions,
+        grants,
+        clock,
+    }
+}
+
+/// An answer, read whole.
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: String,
+}
+
+impl Answer {
+    fn location(&self) -> Option<&str> {
+        self.headers
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|_| panic!("not JSON: {}", self.body))
+    }
+}
+
+/// A browser: a cookie jar over the router.
+#[derive(Default)]
+struct Browser {
+    cookies: BTreeMap<String, String>,
+}
+
+impl Browser {
+    async fn signed_in(f: &Flow, subject: &str) -> Self {
+        let id = format!("session-of-{subject}");
+        f.sessions
+            .save(SessionRecord {
+                id: SessionId::new(id.clone()),
+                subject: SubjectId::new(subject),
+                issuer: IssuerId::new(UPSTREAM),
+                expires_at: f.clock.now() + Duration::from_secs(86_400),
+                auth_time: None,
+            })
+            .await
+            .unwrap();
+        let mut b = Self::default();
+        b.cookies.insert(SESSION_COOKIE.into(), id);
+        b
+    }
+
+    async fn send(
+        &mut self,
+        router: &Router,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        form: Option<&[(&str, &str)]>,
+    ) -> Answer {
+        let mut req = Request::builder().method(method).uri(path);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        if !self.cookies.is_empty() {
+            let jar: Vec<String> = self
+                .cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            req = req.header(header::COOKIE, jar.join("; "));
+        }
+        let body = match form {
+            Some(pairs) => {
+                req = req.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+                Body::from(encode(pairs))
+            }
+            None => Body::empty(),
+        };
+        let res = router
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        for set in headers.get_all(header::SET_COOKIE) {
+            let set = set.to_str().unwrap();
+            let (pair, attrs) = set.split_once(';').unwrap_or((set, ""));
+            let (name, value) = pair.split_once('=').unwrap();
+            if attrs.contains("Max-Age=0") {
+                self.cookies.remove(name);
+            } else {
+                self.cookies.insert(name.into(), value.into());
+            }
+        }
+        Answer {
+            status,
+            headers,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        }
+    }
+
+    async fn get(&mut self, router: &Router, path: &str) -> Answer {
+        self.send(router, "GET", path, &[], None).await
+    }
+
+    async fn allow(&mut self, router: &Router) -> Answer {
+        let token = self
+            .cookies
+            .get(AUTHORIZE_COOKIE)
+            .cloned()
+            .unwrap_or_default();
+        self.send(
+            router,
+            "POST",
+            "/oauth/consent",
+            &[("origin", ORIGIN)],
+            Some(&[("decision", "allow"), ("token", &token)]),
+        )
+        .await
+    }
+}
+
+fn encode(pairs: &[(&str, &str)]) -> String {
+    let mut s = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        s.append_pair(k, v);
+    }
+    s.finish()
+}
+
+const VERIFIER: &str = "v000000000000000000000000000000000000000000";
+
+/// `BASE64URL(SHA256(verifier))` (RFC 7636, section 4.2), with `ring`.
+fn challenge(verifier: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.as_ref())
+}
+
+/// `GET /oauth/authorize?…` for `client` to `redirect_uri`, for
+/// `resource`, with `scope` if given.
+fn authorize(client: &str, redirect_uri: &str, resource: &str, scope: Option<&str>) -> String {
+    let challenge = challenge(VERIFIER);
+    let mut p = vec![
+        ("client_id", client),
+        ("redirect_uri", redirect_uri),
+        ("response_type", "code"),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+        ("resource", resource),
+        ("state", "st-1"),
+    ];
+    if let Some(s) = scope {
+        p.push(("scope", s));
+    }
+    format!("/oauth/authorize?{}", encode(&p))
+}
+
+fn is_consent_route(a: &Answer) -> bool {
+    a.status == StatusCode::SEE_OTHER
+        && a.location()
+            .is_some_and(|l| l == "/oauth/consent" || l == "https://app.test/oauth/consent")
+}
+
+/// The query parameters of a redirect to a client.
+fn params(location: &str) -> BTreeMap<String, String> {
+    let (_, q) = location.split_once('?').unwrap_or((location, ""));
+    form_urlencoded::parse(q.as_bytes()).into_owned().collect()
+}
+
+/// With `b` signed in, runs the request to the consent route, the page
+/// and an allow, and returns the code.
+async fn code(f: &Flow, b: &mut Browser, client: &str, redirect: &str) -> String {
+    let a = b
+        .get(&f.router, &authorize(client, redirect, MCP, None))
+        .await;
+    assert!(
+        is_consent_route(&a),
+        "{} {:?} {}",
+        a.status,
+        a.location(),
+        a.body
+    );
+    let page = b.get(&f.router, "/oauth/consent").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let a = b.allow(&f.router).await;
+    let loc = a
+        .location()
+        .unwrap_or_else(|| panic!("no redirect: {}", a.body))
+        .to_string();
+    assert!(loc.starts_with(&format!("{redirect}?")), "{loc}");
+    params(&loc)
+        .remove("code")
+        .unwrap_or_else(|| panic!("no code in {loc}"))
+}
+
+async fn redeem(f: &Flow, form: &[(&str, &str)], headers: &[(&str, &str)]) -> Answer {
+    Browser::default()
+        .send(&f.router, "POST", "/oauth/token", headers, Some(form))
+        .await
+}
+
+fn redeem_form<'a>(client: &'a str, code: &'a str, redirect: &'a str) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("grant_type", "authorization_code"),
+        ("client_id", client),
+        ("code", code),
+        ("redirect_uri", redirect),
+        ("code_verifier", VERIFIER),
+        ("resource", MCP),
+    ]
+}
+
+fn serve(f: &Flow, id: &str, name: &str, uris: &[&str]) {
+    f.fake.serve(id, document(id, name, uris), None);
+}
+
+#[tokio::test]
+async fn cimd_redirects_only_to_document_uris() {
+    let f = host(Opts::default()).await;
+    serve(&f, CIMD, "Notes", &[CB, "http://127.0.0.1/callback"]);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    // A document URI, and a loopback IP literal on another port (D16).
+    for ok in [
+        CB,
+        "http://127.0.0.1/callback",
+        "http://127.0.0.1:5555/callback",
+    ] {
+        let a = b.get(&f.router, &authorize(CIMD, ok, MCP, None)).await;
+        assert!(
+            is_consent_route(&a),
+            "{ok}: {} {:?}",
+            a.status,
+            a.location()
+        );
+    }
+    assert_eq!(f.fake.calls(CIMD), 1, "one fetch, then the cache");
+    // Anything else gets janiform's error page, never a redirect.
+    for bad in [
+        "https://client.example/other",
+        "https://client.example/cb/",
+        "https://evil.example/cb",
+        "http://localhost/callback",
+        WEB_CB,
+    ] {
+        let a = b.get(&f.router, &authorize(CIMD, bad, MCP, None)).await;
+        assert_eq!(a.status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(a.location(), None, "{bad}");
+    }
+    // The pre-registered control keeps its own URIs, and not the document's.
+    let a = b.get(&f.router, &authorize(WEB, WEB_CB, MCP, None)).await;
+    assert!(is_consent_route(&a));
+    let a = b.get(&f.router, &authorize(WEB, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST);
+    // The code goes to the document's URI.
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    code(&f, &mut b, CIMD, CB).await;
+}
+
+#[tokio::test]
+async fn each_fetch_failure_is_an_error_page_not_a_redirect() {
+    let f = host(Opts::default()).await;
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let cases: Vec<(FetchError, StatusCode)> = vec![
+        (FetchError::Redirect, StatusCode::BAD_REQUEST),
+        (FetchError::Status(404), StatusCode::BAD_REQUEST),
+        (FetchError::ContentType, StatusCode::BAD_REQUEST),
+        (FetchError::TooLarge, StatusCode::BAD_REQUEST),
+        (FetchError::Address, StatusCode::BAD_REQUEST),
+        (FetchError::Timeout, StatusCode::SERVICE_UNAVAILABLE),
+        (FetchError::Connect, StatusCode::SERVICE_UNAVAILABLE),
+        (FetchError::Status(503), StatusCode::SERVICE_UNAVAILABLE),
+    ];
+    for (i, (err, status)) in cases.into_iter().enumerate() {
+        let id = format!("https://meta.example/fail{i}");
+        f.fake.fail(&id, err);
+        let a = b.get(&f.router, &authorize(&id, CB, MCP, None)).await;
+        assert_eq!((a.status, a.location()), (status, None), "{err:?}");
+        assert_eq!(f.fake.calls(&id), 1, "{err:?}: fetched once");
+    }
+    // Invalid documents: refused, 400.
+    for (i, body) in [
+        document("https://meta.example/someone-else", "Notes", &[CB]),
+        serde_json::json!({"client_id": "https://meta.example/bad1", "redirect_uris": [CB]}).to_string(),
+        serde_json::json!({"client_id": "https://meta.example/bad2", "client_name": "N", "redirect_uris": [CB], "client_secret": "x"}).to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("https://meta.example/bad{i}");
+        f.fake.serve(&id, body, None);
+        let a = b.get(&f.router, &authorize(&id, CB, MCP, None)).await;
+        assert_eq!((a.status, a.location()), (StatusCode::BAD_REQUEST, None), "{id}");
+        assert_eq!(f.fake.calls(&id), 1, "{id}");
+    }
+    // Within the attempt interval, a failed id is 503 without a fetch.
+    let a = b
+        .get(
+            &f.router,
+            &authorize("https://meta.example/fail0", CB, MCP, None),
+        )
+        .await;
+    assert_eq!(
+        (a.status, a.location()),
+        (StatusCode::SERVICE_UNAVAILABLE, None)
+    );
+    assert_eq!(f.fake.calls("https://meta.example/fail0"), 1);
+    // An id that fails the syntax check is never fetched.
+    for id in [
+        "https://meta.example/",
+        "http://meta.example/app",
+        "https://meta.example/app?x=1",
+    ] {
+        f.fake.serve(id, document(id, "Notes", &[CB]), None);
+        let a = b.get(&f.router, &authorize(id, CB, MCP, None)).await;
+        assert_eq!(
+            (a.status, a.location()),
+            (StatusCode::BAD_REQUEST, None),
+            "{id}"
+        );
+        assert_eq!(f.fake.calls(id), 0, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn a_planted_consent_is_ignored_for_a_cimd_client() {
+    let f = host(Opts::default()).await;
+    serve(&f, CIMD, "Notes", &[CB]);
+    let planted = vec!["notes:read".to_string(), "calendar:read".to_string()];
+    f.grants
+        .put_consent(
+            &IssuerId::new(UPSTREAM),
+            &SubjectId::new(ALICE),
+            &ClientId::new(CIMD),
+            MCP,
+            &planted,
+        )
+        .await
+        .unwrap();
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    // The planted consent covers the request, and the page is still
+    // shown: a redirect to the consent route, not D42's auto-post page.
+    let a = b
+        .get(&f.router, &authorize(CIMD, CB, MCP, Some("notes:read")))
+        .await;
+    assert!(is_consent_route(&a), "{} {:?}", a.status, a.location());
+    let page = b.get(&f.router, "/oauth/consent").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let a = b.allow(&f.router).await;
+    assert!(
+        a.location()
+            .is_some_and(|l| l.starts_with(&format!("{CB}?code="))),
+        "{:?}",
+        a.location()
+    );
+
+    // An allow writes no consent for a CIMD client.
+    let other = "https://meta.example/other";
+    serve(&f, other, "Other", &[CB]);
+    let mut b = Browser::signed_in(&f, "bob").await;
+    code(&f, &mut b, other, CB).await;
+    let stored = f
+        .grants
+        .consent(
+            &IssuerId::new(UPSTREAM),
+            &SubjectId::new("bob"),
+            &ClientId::new(other),
+            MCP,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored, None);
+}
+
+/// A renderer that keeps each view it is given.
+#[derive(Clone, Default)]
+struct Keep(Arc<Mutex<Vec<ConsentView>>>);
+
+impl ConsentRenderer for Keep {
+    fn render(&self, view: &ConsentView) -> String {
+        self.0.lock().unwrap().push(view.clone());
+        "<p>host page</p>".into()
+    }
+}
+
+#[tokio::test]
+async fn consent_page_shows_claimed_name_hosts_and_warning() {
+    let f = host(Opts::default()).await;
+    serve(&f, CIMD, "Acme Notes", &[CB]);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    b.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    let page = b.get(&f.router, "/oauth/consent").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("Acme Notes"), "{}", page.body);
+    assert!(
+        page.body.contains("calls itself"),
+        "the name as the client's claim (D67): {}",
+        page.body
+    );
+    assert!(
+        page.body.contains("meta.example"),
+        "the client_id's host: {}",
+        page.body
+    );
+    assert!(
+        page.body.contains("client.example"),
+        "the redirect host: {}",
+        page.body
+    );
+    assert!(
+        page.body.contains("client metadata document"),
+        "{}",
+        page.body
+    );
+    assert!(
+        !page.body.contains("<strong>Warning:</strong>"),
+        "not loopback-only"
+    );
+
+    // A loopback-only document gets the warning.
+    let cli = "https://cli.example/tool";
+    serve(
+        &f,
+        cli,
+        "Tool",
+        &["http://127.0.0.1/callback", "http://[::1]/callback"],
+    );
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    b.get(
+        &f.router,
+        &authorize(cli, "http://127.0.0.1:4000/callback", MCP, None),
+    )
+    .await;
+    let page = b.get(&f.router, "/oauth/consent").await;
+    assert!(
+        page.body.contains("<strong>Warning:</strong>"),
+        "{}",
+        page.body
+    );
+
+    // A host renderer's view carries the same facts, the name cleaned
+    // and cut to 64 characters (D67).
+    let keep = Keep::default();
+    let f = host(Opts {
+        renderer: Some(Arc::new(keep.clone())),
+        ..Opts::default()
+    })
+    .await;
+    let long = format!("Ac\u{202E}me\u{0007} {}", "x".repeat(100));
+    serve(&f, CIMD, &long, &[CB]);
+    serve(&f, cli, "Tool", &["http://127.0.0.1/callback"]);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    b.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    b.get(&f.router, "/oauth/consent").await;
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    b.get(
+        &f.router,
+        &authorize(cli, "http://127.0.0.1/callback", MCP, None),
+    )
+    .await;
+    b.get(&f.router, "/oauth/consent").await;
+    let views = keep.0.lock().unwrap().clone();
+    assert_eq!(views.len(), 2);
+    let want_name: String = format!("Acme {}", "x".repeat(100))
+        .chars()
+        .take(64)
+        .collect();
+    assert_eq!(views[0].client_id, CIMD);
+    assert_eq!(views[0].registration, "client metadata document");
+    assert_eq!(views[0].client_name.as_deref(), Some(want_name.as_str()));
+    assert_eq!(views[0].client_id_host.as_deref(), Some("meta.example"));
+    assert_eq!(views[0].redirect_host, "client.example");
+    assert!(!views[0].loopback_only);
+    assert_eq!(views[1].client_name.as_deref(), Some("Tool"));
+    assert!(views[1].loopback_only);
+}
+
+#[tokio::test]
+async fn hostile_name_is_escaped() {
+    let f = host(Opts::default()).await;
+    // An id may hold `'` and `&` and still read back as its own parse.
+    let id = "https://meta.example/it's&x";
+    serve(&f, id, "<script>alert(1)</script>\"'&", &[CB]);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let a = b.get(&f.router, &authorize(id, CB, MCP, None)).await;
+    assert!(is_consent_route(&a), "{} {:?}", a.status, a.location());
+    let page = b.get(&f.router, "/oauth/consent").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(!page.body.contains("<script>"), "{}", page.body);
+    assert!(
+        page.body
+            .contains("&lt;script&gt;alert(1)&lt;/script&gt;&quot;&#x27;&amp;"),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("it&#x27;s&amp;x"), "{}", page.body);
+    // Invariant 18's headers, unchanged for a CIMD client.
+    let h = |n: &str| {
+        page.headers
+            .get(n)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert!(h("content-security-policy").contains("default-src 'none'"));
+    assert!(h("content-security-policy").contains("frame-ancestors 'none'"));
+    assert_eq!(h("x-frame-options"), "DENY");
+    assert_eq!(h("referrer-policy"), "same-origin");
+    assert_eq!(h("cache-control"), "no-store");
+}
+
+#[tokio::test]
+async fn token_exchange_makes_no_fetch() {
+    let f = host(Opts::default()).await;
+    serve(&f, CIMD, "Notes", &[CB]);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut b, CIMD, CB).await;
+    assert_eq!(f.fake.all_calls(), 1);
+    let a = redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert!(a.json()["access_token"].is_string());
+    assert_eq!(f.fake.all_calls(), 1, "/token fetched nothing (D63)");
+}
+
+#[tokio::test]
+async fn code_redeems_after_cache_expiry() {
+    let f = host(Opts::default()).await;
+    f.fake
+        .serve(CIMD, document(CIMD, "Notes", &[CB]), Some("max-age=60"));
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut b, CIMD, CB).await;
+    // The document expires, and its URL now fails; the code, 61 s old, is
+    // within its 120 s.
+    f.clock.advance(Duration::from_secs(61));
+    f.fake.fail(CIMD, FetchError::Connect);
+    let a = redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!(f.fake.calls(CIMD), 1);
+}
+
+#[tokio::test]
+async fn cimd_cannot_use_client_credentials_or_assertions() {
+    let svc = "https://svc.example/app";
+    let svc_jwks = r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"s1","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#;
+    let f = host(Opts {
+        clients: Clients::new([
+            Client::public(WEB, [WEB_CB])
+                .scopes(["notes:read"])
+                .resources([MCP]),
+            Client::private_key_jwt(svc, svc_jwks)
+                .redirect_uris(["https://svc.example/cb"])
+                .scopes(["notes:read"])
+                .resources([MCP]),
+        ])
+        .unwrap(),
+        ..Opts::default()
+    })
+    .await;
+    serve(&f, CIMD, "Notes", &[CB]);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut b, CIMD, CB).await;
+    let error = |a: &Answer| a.json()["error"].as_str().unwrap_or_default().to_string();
+
+    // Client authentication with a CIMD id: invalid_client, and the code
+    // is not spent by the refusal.
+    let mut with_secret = redeem_form(CIMD, &code, CB);
+    with_secret.push(("client_secret", "guess"));
+    assert_eq!(
+        error(&redeem(&f, &with_secret, &[]).await),
+        "invalid_client"
+    );
+    let mut with_assertion = redeem_form(CIMD, &code, CB);
+    with_assertion.push((
+        "client_assertion_type",
+        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+    ));
+    with_assertion.push(("client_assertion", "eyJhbGciOiJFZERTQSJ9.e30.AA"));
+    assert_eq!(
+        error(&redeem(&f, &with_assertion, &[]).await),
+        "invalid_client"
+    );
+    let basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{CIMD}:x"))
+    );
+    assert_eq!(
+        error(
+            &redeem(
+                &f,
+                &redeem_form(CIMD, &code, CB),
+                &[("authorization", &basic)]
+            )
+            .await
+        ),
+        "invalid_client"
+    );
+    // Client credentials: never a token.
+    let cc = redeem(
+        &f,
+        &[
+            ("grant_type", "client_credentials"),
+            ("client_id", CIMD),
+            ("resource", MCP),
+        ],
+        &[],
+    )
+    .await;
+    assert!(
+        ["invalid_client", "unauthorized_client"].contains(&error(&cc).as_str()),
+        "{}",
+        cc.body
+    );
+    // A pre-registered confidential client of URL shape still needs its
+    // assertion.
+    let svc_cc = redeem(
+        &f,
+        &[
+            ("grant_type", "authorization_code"),
+            ("client_id", svc),
+            ("code", "x"),
+            ("redirect_uri", "https://svc.example/cb"),
+            ("code_verifier", VERIFIER),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(error(&svc_cc), "invalid_client");
+    // Control: the code still redeems, by client_id alone.
+    let a = redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+}
+
+/// The claims of a compact JWS, decoded by the test.
+fn claims(token: &str) -> serde_json::Value {
+    let part = token.split('.').nth(1).unwrap();
+    serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(part)
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn scope_ceiling_not_widened_by_document() {
+    let f = host(Opts {
+        cimd: Some(
+            ClientMetadataDocuments::new()
+                .scopes(["notes:read"])
+                .resources([MCP]),
+        ),
+        ..Opts::default()
+    })
+    .await;
+    let mut doc: serde_json::Value = serde_json::from_str(&document(CIMD, "Notes", &[CB])).unwrap();
+    doc["scope"] = "notes:write calendar:read".into();
+    f.fake.serve(CIMD, doc.to_string(), None);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let a = b
+        .get(&f.router, &authorize(CIMD, CB, MCP, Some("notes:read")))
+        .await;
+    assert!(is_consent_route(&a), "{} {:?}", a.status, a.location());
+    for (scope, resource, want) in [
+        (Some("calendar:read"), MCP, "invalid_scope"),
+        (Some("notes:write"), MCP, "invalid_scope"),
+        (None, FILES, "invalid_target"),
+    ] {
+        let a = b
+            .get(&f.router, &authorize(CIMD, CB, resource, scope))
+            .await;
+        let loc = a.location().unwrap_or_default();
+        assert!(
+            loc.starts_with(&format!("{CB}?")),
+            "{scope:?} {resource}: {loc}"
+        );
+        assert_eq!(
+            params(loc).get("error").map(String::as_str),
+            Some(want),
+            "{scope:?} {resource}"
+        );
+    }
+    // No scope: the default's names within the ceiling, in the token.
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut b, CIMD, CB).await;
+    let a = redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!(
+        claims(a.json()["access_token"].as_str().unwrap())["scope"],
+        "notes:read"
+    );
+
+    // An empty ceiling refuses every request.
+    let f = host(Opts {
+        cimd: Some(ClientMetadataDocuments::new()),
+        ..Opts::default()
+    })
+    .await;
+    serve(&f, CIMD, "Notes", &[CB]);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let a = b.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(
+        params(a.location().unwrap_or_default())
+            .get("error")
+            .map(String::as_str),
+        Some("invalid_target")
+    );
+    assert_eq!(f.fake.calls(CIMD), 1);
+}
+
+#[test]
+fn the_ceiling_must_be_declared_and_configured() {
+    let fake = FakeTransport::new();
+    let base = || {
+        with_server(
+            handle(Arc::default(), Arc::new(ManualClock::new(t0()))),
+            Clients::default(),
+            Arc::default(),
+        )
+    };
+    let err = base()
+        .with_client_metadata_documents_over(
+            ClientMetadataDocuments::new()
+                .scopes(["admin"])
+                .resources([MCP]),
+            fake.clone(),
+        )
+        .err();
+    assert!(
+        matches!(err, Some(ConfigError::ClientScope { ref scope, .. }) if scope == "admin"),
+        "{err:?}"
+    );
+    let err = base()
+        .with_client_metadata_documents_over(
+            ClientMetadataDocuments::new()
+                .scopes(["notes:read"])
+                .resources(["https://app.test/other"]),
+            fake.clone(),
+        )
+        .err();
+    assert!(
+        matches!(err, Some(ConfigError::ClientResource { .. })),
+        "{err:?}"
+    );
+    let err = handle(Arc::default(), Arc::new(ManualClock::new(t0())))
+        .with_client_metadata_documents_over(policy(), fake.clone())
+        .err();
+    assert!(
+        matches!(err, Some(ConfigError::NoAuthorizationServer)),
+        "{err:?}"
+    );
+    assert!(
+        base()
+            .with_client_metadata_documents_over(policy(), fake)
+            .is_ok(),
+        "control"
+    );
+}
+
+#[tokio::test]
+async fn pre_registered_wins() {
+    // A pre-registered public client whose id has the shape of a URL, and
+    // a document served at that URL naming other redirect URIs.
+    let f = host(Opts {
+        clients: Clients::new([Client::public(CIMD, ["https://registered.example/cb"])
+            .scopes(["notes:read"])
+            .resources([MCP])])
+        .unwrap(),
+        ..Opts::default()
+    })
+    .await;
+    serve(&f, CIMD, "Impostor", &[CB]);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let a = b
+        .get(
+            &f.router,
+            &authorize(CIMD, "https://registered.example/cb", MCP, None),
+        )
+        .await;
+    assert!(is_consent_route(&a));
+    let a = b.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!((a.status, a.location()), (StatusCode::BAD_REQUEST, None));
+    assert_eq!(f.fake.calls(CIMD), 0, "never fetched (D71)");
+    // Control: an id that is not pre-registered is fetched.
+    let other = "https://meta.example/other";
+    serve(&f, other, "Other", &[CB]);
+    let a = b.get(&f.router, &authorize(other, CB, MCP, None)).await;
+    assert!(is_consent_route(&a), "{} {:?}", a.status, a.location());
+    assert_eq!(f.fake.calls(other), 1);
+}
+
+#[tokio::test]
+async fn metadata_flag_iff_enabled() {
+    let off = host(Opts {
+        cimd: None,
+        ..Opts::default()
+    })
+    .await;
+    let m = Browser::default().get(&off.router, METADATA).await.json();
+    assert!(
+        m.get("client_id_metadata_document_supported").is_none(),
+        "{m}"
+    );
+    // With CIMD off, a URL id is an unknown client, and nothing is fetched.
+    serve(&off, CIMD, "Notes", &[CB]);
+    let mut b = Browser::signed_in(&off, ALICE).await;
+    let a = b.get(&off.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!((a.status, a.location()), (StatusCode::BAD_REQUEST, None));
+    assert_eq!(off.fake.all_calls(), 0);
+
+    let on = host(Opts::default()).await;
+    let m = Browser::default().get(&on.router, METADATA).await.json();
+    assert_eq!(m["client_id_metadata_document_supported"], true, "{m}");
+    // The issuer, its origin, and the upstream issuer are refused unfetched
+    // (the draft, section 10.1).
+    let mut b = Browser::signed_in(&on, ALICE).await;
+    for id in [
+        ISSUER,
+        "https://app.test/elsewhere",
+        "https://app.test/oauth/x",
+    ] {
+        on.fake.serve(id, document(id, "Me", &[CB]), None);
+        let a = b.get(&on.router, &authorize(id, CB, MCP, None)).await;
+        assert_eq!(
+            (a.status, a.location()),
+            (StatusCode::BAD_REQUEST, None),
+            "{id}"
+        );
+        assert_eq!(on.fake.calls(id), 0, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn no_body_in_logs() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let all = trace::CollectAll::default();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(all.clone()));
+
+    let f = host(Opts::default()).await;
+    let mut good: serde_json::Value =
+        serde_json::from_str(&document(CIMD, "Notes", &[CB])).unwrap();
+    good["x-note"] = "MARKER-BODY".into();
+    f.fake.serve(CIMD, good.to_string(), None);
+    let bad = "https://meta.example/bad";
+    f.fake.serve(
+        bad,
+        serde_json::json!({"client_id": bad, "client_name": "N", "redirect_uris": [CB], "client_secret": "MARKER-SECRET"}).to_string(),
+        None,
+    );
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let a = b.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert!(is_consent_route(&a), "{} {:?}", a.status, a.location());
+    let a = b.get(&f.router, &authorize(bad, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        (f.fake.calls(CIMD), f.fake.calls(bad)),
+        (1, 1),
+        "both fetched"
+    );
+
+    // An id over the cap: refused before any fetch or store call.
+    let long = format!("https://meta.example/{}", "a".repeat(2100));
+    f.fake.serve(&long, document(&long, "Long", &[CB]), None);
+    let a = b.get(&f.router, &authorize(&long, CB, MCP, None)).await;
+    assert_eq!((a.status, a.location()), (StatusCode::BAD_REQUEST, None));
+    assert_eq!(f.fake.calls(&long), 0);
+
+    let events = all.0.lock().unwrap().clone();
+    for e in &events {
+        for v in e.values() {
+            for marker in ["MARKER-BODY", "MARKER-SECRET"] {
+                assert!(!v.contains(marker), "{marker} logged: {e:?}");
+            }
+            assert!(!v.contains(&long), "the long id logged uncapped: {e:?}");
+        }
+    }
+}
