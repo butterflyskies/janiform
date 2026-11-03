@@ -608,6 +608,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_5xx_status_is_transient_and_a_4xx_is_not() {
+        // Invariant 36: 503 for what may pass on its own, 400 otherwise.
+        for (s, transient) in [
+            (400, false),
+            (404, false),
+            (499, false),
+            (500, true),
+            (502, true),
+            (503, true),
+            (599, true),
+        ] {
+            assert_eq!(FetchError::Status(s).transient(), transient, "{s}");
+        }
+        assert!(FetchError::Connect.transient() && FetchError::Timeout.transient());
+        for e in [
+            FetchError::Address,
+            FetchError::Redirect,
+            FetchError::ContentType,
+            FetchError::TooLarge,
+        ] {
+            assert!(!e.transient(), "{e:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_cache_control_header_is_read() {
+        // Two headers are one list (RFC 9110, section 5.3): a `private` in
+        // the second must reach the cache.
+        let s = Server::start(Script::Respond(response(
+            "200 OK",
+            &[JSON, "Cache-Control: max-age=600", "Cache-Control: private"],
+            b"{}",
+        )))
+        .await;
+        let got = transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await
+            .unwrap();
+        assert_eq!(got.cache_control.as_deref(), Some("max-age=600, private"));
+        let settings = crate::cimd::cache::Settings::default();
+        assert_eq!(
+            crate::cimd::cache::lifetime(got.cache_control.as_deref(), &settings),
+            None,
+            "not reused"
+        );
+    }
+
     #[tokio::test]
     async fn body_at_the_cap_passes_and_one_more_byte_fails() {
         let s = Server::start(Script::Respond(response(

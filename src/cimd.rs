@@ -269,7 +269,24 @@ mod tests {
     use openidconnect::url::Url;
 
     use super::transport::{Bounds, FetchError};
-    use super::{loggable, ClientMetadataDocuments, Setup, DEFAULT_MAX_DOCUMENT_BYTES};
+    use super::{loggable, shown_name, ClientMetadataDocuments, Setup, DEFAULT_MAX_DOCUMENT_BYTES};
+
+    /// D67: every bidirectional formatting character of UAX #9, table 1,
+    /// each at both ends of its range, is removed from a shown name; the
+    /// characters just outside each range are kept.
+    #[test]
+    fn every_bidi_formatting_character_is_removed_from_a_shown_name() {
+        for c in [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            assert_eq!(shown_name(&format!("a{c}b")), "ab", "U+{:04X}", c as u32);
+        }
+        for c in ['\u{061B}', '\u{202F}', '\u{2065}', '\u{206A}'] {
+            let name = format!("a{c}b");
+            assert_eq!(shown_name(&name), name, "U+{:04X}", c as u32);
+        }
+    }
 
     /// Invariant 42 (D69): at most 128 characters, counted before escaping,
     /// the cut marked; everything outside printable ASCII escaped.

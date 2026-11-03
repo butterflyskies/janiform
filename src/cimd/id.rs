@@ -174,6 +174,7 @@ mod tests {
             ("ftp://client.example/app", Some(NotHttps)),
             ("https://user@client.example/app", Some(Userinfo)),
             ("https://user:pw@client.example/app", Some(Userinfo)),
+            ("https://:pw@client.example/app", Some(Userinfo)), // a password alone
             ("https://client.example/app#frag", Some(Fragment)),
             ("https://client.example/app#", Some(Fragment)),
             ("https://client.example", Some(NoPath)),

@@ -478,6 +478,10 @@ mod tests {
             // Nothing usable: the default.
             (Some("max-age=soon"), Some(300)),
             (Some("public"), Some(300)),
+            // An empty value is no number, not the largest one.
+            (Some("max-age="), Some(300)),
+            (Some("max-age=\"\""), Some(300)),
+            (Some("s-maxage=, max-age=120"), Some(120)),
         ] {
             assert_eq!(lifetime(cc, &s), want.map(secs), "{cc:?}");
         }
@@ -664,6 +668,50 @@ mod tests {
             );
         }
         assert_eq!(r.resolver.cached(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_full_cache_evicts_the_entry_that_expires_soonest() {
+        // Lifetimes that differ, so the choice shows: the long-lived entry
+        // stays and the short-lived one goes, whatever their order in.
+        for (first, second) in [
+            ("max-age=600", "max-age=120"),
+            ("max-age=120", "max-age=600"),
+        ] {
+            let r = rig(Settings {
+                capacity: 2,
+                ..Settings::default()
+            });
+            let (a, b, c) = (
+                "https://client.example/a",
+                "https://client.example/b",
+                "https://client.example/c",
+            );
+            serve(&r, a, "A", Some(first));
+            serve(&r, b, "B", Some(second));
+            serve(&r, c, "C", None);
+            for id in [a, b, c] {
+                r.resolver.resolve(id).await.unwrap();
+            }
+            assert_eq!(r.resolver.cached(), 2);
+            let (long, short) = if first == "max-age=600" {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            r.resolver.resolve(long).await.unwrap();
+            assert_eq!(
+                r.fake.calls(long),
+                1,
+                "{first}, {second}: the long-lived one kept"
+            );
+            r.resolver.resolve(short).await.unwrap();
+            assert_eq!(
+                r.fake.calls(short),
+                2,
+                "{first}, {second}: the soonest evicted"
+            );
+        }
     }
 
     #[tokio::test]

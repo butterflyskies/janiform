@@ -565,6 +565,22 @@ mod tests {
             ok(json!({"token_endpoint_auth_methods_supported": []})),
             Err(DocRefusal::AuthMethod)
         );
+        // The plural property must be a list: a lone string, even `none`,
+        // or any other value declares no method, whatever the singular says.
+        for plural in [json!("none"), json!(7), json!({"none": true}), json!(null)] {
+            assert_eq!(
+                ok(json!({"token_endpoint_auth_methods_supported": plural})),
+                Err(DocRefusal::AuthMethod),
+                "{plural}"
+            );
+            assert_eq!(
+                ok(
+                    json!({"token_endpoint_auth_methods_supported": plural, "token_endpoint_auth_method": "none"})
+                ),
+                Err(DocRefusal::AuthMethod),
+                "{plural} beside the singular none"
+            );
+        }
     }
 
     #[test]
@@ -581,6 +597,22 @@ mod tests {
                 "{member}"
             );
         }
+        // One private key among public ones refuses the set.
+        let public: Value = serde_json::from_str::<Value>(PUBLIC_JWKS).unwrap()["keys"][0].clone();
+        let mut private = public.clone();
+        private["d"] = json!("AA");
+        for keys in [
+            json!([public, private]),
+            json!([private, public]),
+            json!([public, public, private]),
+        ] {
+            assert_eq!(
+                ok(json!({"jwks": {"keys": keys}})),
+                Err(DocRefusal::PrivateKey),
+                "{keys}"
+            );
+        }
+        assert!(ok(json!({"jwks": {"keys": [public, public]}})).is_ok());
         // Control: a public key beside `none` is accepted, and not used
         // (D66).
         assert!(ok(json!({"jwks": serde_json::from_str::<Value>(PUBLIC_JWKS).unwrap()})).is_ok());
@@ -668,12 +700,17 @@ mod tests {
             "data:text/html,x",
             "https://client.example/cb#f",    // fragment
             "https://user@client.example/cb", // userinfo
+            "https://:pw@client.example/cb",  // a password alone
             "/cb",                            // not absolute
             "https://client.example/cb ",     // not as it parses
             "https:client.example/cb",
         ] {
             assert_eq!(one(bad), Err(DocRefusal::RedirectUris), "{bad}");
         }
+        // The password alone reads back as written, so it is the userinfo
+        // rule that refuses it, not the as-parsed one.
+        let pw = "https://:pw@client.example/cb";
+        assert_eq!(openidconnect::url::Url::parse(pw).unwrap().as_str(), pw);
         // D65's caps: 16 URIs, 2,048 bytes each.
         let sixteen: Vec<String> = (0..16)
             .map(|i| format!("https://client.example/{i}"))
