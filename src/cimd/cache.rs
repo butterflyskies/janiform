@@ -1235,9 +1235,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_fetch_cap_allows_cap_fetches_of_one_id_per_window() {
-        // The default: FETCH_CAP fetches of an uncacheable document pass,
-        // each a success, and the next is 503 with no fetch (D72).
-        let cap = super::super::FETCH_CAP;
+        // The default, written out as D72 states it rather than read from
+        // the constants, so changing either changes this test: 50 fetches
+        // of an uncacheable document pass, each a success, and the next is
+        // 503 with no fetch, until 10 s after the first.
+        let cap = 50;
         let r = rig(Settings::default());
         serve(&r, ID, "Notes", Some("no-store"));
         for i in 0..cap {
@@ -1245,6 +1247,11 @@ mod tests {
         }
         assert_eq!(r.resolver.resolve(ID).await, Err(ResolveError::Throttled));
         assert_eq!(r.fake.calls(ID), cap);
+        r.clock.advance(Duration::from_millis(9_999));
+        assert_eq!(r.resolver.resolve(ID).await, Err(ResolveError::Throttled));
+        r.clock.advance(Duration::from_millis(1));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.fake.calls(ID), cap + 1, "a new window at 10 s");
 
         // cap - 1, cap, cap + 1, at a cap of 3.
         let r = rig(Settings {
