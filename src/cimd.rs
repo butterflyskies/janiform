@@ -245,9 +245,14 @@ pub(crate) fn shown_name(name: &str) -> String {
         .chars()
         .filter(|c| !c.is_control() && !invisible(*c))
         .collect();
-    // White space at either end shows nothing, so it is trimmed before
-    // the cut, and after it in case the cut ends on a space.
-    let cut: String = cleaned.trim().chars().take(MAX_SHOWN_NAME_CHARS).collect();
+    // White space at either end shows nothing. The start is trimmed before
+    // the cut, so it does not count toward it; the end after, which takes
+    // both the name's own end and a cut that ends on a space.
+    let cut: String = cleaned
+        .trim_start()
+        .chars()
+        .take(MAX_SHOWN_NAME_CHARS)
+        .collect();
     cut.trim_end().to_string()
 }
 
