@@ -201,6 +201,9 @@ mod tests {
             ("https://169.254.169.254/latest", Some(Address)),
             ("https://[::1]/app", Some(Address)),
             ("https://[fc00::1]/app", Some(Address)),
+            // An IPv4 address inside IPv6: mapped loopback, NAT64 private.
+            ("https://[::ffff:7f00:1]/app", Some(Address)),
+            ("https://[64:ff9b::a00:1]/app", Some(Address)),
             // D64: the length cap, checked first.
             (&long_bad, Some(TooLong)),
             // Not a URL at all.
