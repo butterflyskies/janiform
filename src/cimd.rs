@@ -42,7 +42,15 @@ const LOGGED_ID_CHARS: usize = 128;
 /// `id` as a log line carries it (invariant 42, D69): at most
 /// [`LOGGED_ID_CHARS`] characters, the rest marked cut, every character
 /// outside printable ASCII escaped.
-pub(crate) fn loggable(id: &str) -> String {
+///
+/// Borrowed, with no allocation, when `id` is already so: at most
+/// [`LOGGED_ID_CHARS`] bytes of printable ASCII, none of them a quote or a
+/// backslash, which `escape_default` would escape.
+pub(crate) fn loggable(id: &str) -> std::borrow::Cow<'_, str> {
+    let plain = |c: char| matches!(c, ' '..='~') && !matches!(c, '"' | '\'' | '\\');
+    if id.len() <= LOGGED_ID_CHARS && id.chars().all(plain) {
+        return std::borrow::Cow::Borrowed(id);
+    }
     let mut out: String = id
         .chars()
         .take(LOGGED_ID_CHARS)
@@ -51,7 +59,7 @@ pub(crate) fn loggable(id: &str) -> String {
     if id.chars().nth(LOGGED_ID_CHARS).is_some() {
         out.push_str("...");
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 /// The most bytes of a document janiform reads by default, the draft's
@@ -436,6 +444,24 @@ mod tests {
         let id = |n: usize| format!("https://c.example/{}", "a".repeat(n - 18));
         assert_eq!(id(128).len(), 128);
         assert_eq!(loggable("https://c.example/app"), "https://c.example/app");
+        // Already loggable: borrowed, not copied; a quote alone is not.
+        assert!(matches!(loggable(&id(128)), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(
+            loggable("https://c.example/it's"),
+            "https://c.example/it\\'s"
+        );
+        assert_eq!(
+            loggable("https://c.example/a\"b"),
+            "https://c.example/a\\\"b"
+        );
+        assert_eq!(
+            loggable("https://c.example/a\\b"),
+            "https://c.example/a\\\\b"
+        );
+        assert_eq!(
+            loggable("https://c.example/caf\u{e9}"),
+            "https://c.example/caf\\u{e9}"
+        );
         assert_eq!(loggable(&id(128)), id(128), "at the cap: whole, unmarked");
         assert_eq!(loggable(&id(129)), format!("{}...", id(128)));
         assert_eq!(loggable(&id(300)), format!("{}...", id(128)));
