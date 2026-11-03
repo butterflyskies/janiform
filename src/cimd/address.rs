@@ -13,12 +13,77 @@
 //! `::ffff:0:0/96` (IPv4-mapped) and `64:ff9b::/96` (NAT64) are judged by
 //! the IPv4 address in their last 32 bits.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// The refused IPv4 blocks, as (first address, prefix length).
+const V4: &[(Ipv4Addr, u32)] = &[
+    (Ipv4Addr::new(0, 0, 0, 0), 8),
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(100, 64, 0, 0), 10),
+    (Ipv4Addr::new(127, 0, 0, 0), 8),
+    (Ipv4Addr::new(169, 254, 0, 0), 16),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 0, 0, 0), 24),
+    (Ipv4Addr::new(192, 0, 2, 0), 24),
+    (Ipv4Addr::new(192, 88, 99, 0), 24),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+    (Ipv4Addr::new(198, 18, 0, 0), 15),
+    (Ipv4Addr::new(198, 51, 100, 0), 24),
+    (Ipv4Addr::new(203, 0, 113, 0), 24),
+    (Ipv4Addr::new(224, 0, 0, 0), 4),
+    (Ipv4Addr::new(240, 0, 0, 0), 4),
+];
+
+/// The refused IPv6 blocks inside `2000::/3`, as (first address, prefix
+/// length).
+const V6: &[(Ipv6Addr, u32)] = &[
+    (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23),
+    (Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32),
+    (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
+    (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
+];
+
+/// `::ffff:0:0/96`, IPv4-mapped (RFC 4291, section 2.5.5.2), as its first
+/// 96 bits.
+const MAPPED: u128 = 0xffff;
+
+/// `64:ff9b::/96`, the well-known NAT64 prefix (RFC 6052, section 2.1), as
+/// its first 96 bits.
+const NAT64: u128 = 0x0064_ff9b << 64;
+
+/// Whether `addr`, `bits` long, lies in the block `base`/`len`.
+fn within(addr: u128, base: u128, len: u32, bits: u32) -> bool {
+    let shift = bits - len;
+    addr >> shift == base >> shift
+}
+
+fn refused_v4(ip: Ipv4Addr) -> bool {
+    let a = u128::from(u32::from(ip));
+    V4.iter()
+        .any(|&(base, len)| within(a, u128::from(u32::from(base)), len, 32))
+}
+
+fn refused_v6(ip: Ipv6Addr) -> bool {
+    let a = u128::from(ip);
+    // Judged by the IPv4 address in the last 32 bits; truncation keeps
+    // exactly those bits.
+    if a >> 32 == MAPPED || a >> 32 == NAT64 {
+        return refused_v4(Ipv4Addr::from(a as u32));
+    }
+    // Global unicast is 2000::/3; everything outside it is refused.
+    if a >> 125 != 0b001 {
+        return true;
+    }
+    V6.iter()
+        .any(|&(base, len)| within(a, u128::from(base), len, 128))
+}
 
 /// Whether a fetch must not connect to `ip`.
 pub(crate) fn refused(ip: IpAddr) -> bool {
-    let _ = ip;
-    todo!("#25 increment 4: the address table (D59)")
+    match ip {
+        IpAddr::V4(a) => refused_v4(a),
+        IpAddr::V6(a) => refused_v6(a),
+    }
 }
 
 /// Invariant 32 (tier 1), the address half: every refused block is
