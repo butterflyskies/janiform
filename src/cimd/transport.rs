@@ -47,6 +47,11 @@ pub(crate) struct Validators {
 }
 
 impl Validators {
+    /// Whether neither is held, so no conditional request can be made.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.etag.is_none() && self.last_modified.is_none()
+    }
+
     /// The validators a response's headers carry.
     fn read(headers: &http::HeaderMap) -> Self {
         Self {
@@ -753,7 +758,7 @@ mod tests {
         let settings = crate::cimd::cache::Settings::default();
         assert_eq!(
             crate::cimd::cache::lifetime(got.cache_control.as_deref(), &settings),
-            None,
+            crate::cimd::cache::Reuse::Never,
             "not reused"
         );
     }

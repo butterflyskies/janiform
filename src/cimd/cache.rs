@@ -10,7 +10,7 @@ use openidconnect::url::Url;
 use tokio::sync::watch;
 
 use super::document::{DocRefusal, Document};
-use super::transport::{Answer, FetchError, Transport, Validators};
+use super::transport::{Answer, FetchError, Fetched, Transport, Validators};
 use crate::clock::Clock;
 
 /// The resolver's limits.
@@ -77,34 +77,55 @@ impl ResolveError {
     }
 }
 
-/// How long a document may be reused, from its response's
-/// `Cache-Control` (D61): `None` for "do not reuse".
+/// Whether, and how, a document may be reused (D61, D72).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reuse {
+    /// Never kept: fetched again at every request.
+    Never,
+    /// Kept, but asked about before every reuse, by a conditional request
+    /// when the response gave a validator; with none, not kept.
+    Revalidate,
+    /// Reused without asking for this long; after it, asked about as
+    /// [`Reuse::Revalidate`] is.
+    For(Duration),
+}
+
+/// How a document may be reused, from its response's `Cache-Control`
+/// (D61, D72).
 ///
-/// The cache is shared between people, so `no-store`, `private` and
-/// `no-cache`, with or without a value, each mean "do not reuse" (RFC
-/// 9111, sections 5.2.2.3, 5.2.2.5 and 5.2.2.7, read for a shared cache).
-/// Otherwise `s-maxage`, then `max-age`; with neither, or neither a
-/// number, the default; every lifetime held between the floor and the
-/// ceiling. Directive names are read in any case (RFC 9111, section 5.2).
-pub(crate) fn lifetime(cache_control: Option<&str>, settings: &Settings) -> Option<Duration> {
+/// janiform's cache answers every person's sign-in, so it is a shared
+/// cache (RFC 9111, section 3), and `no-store` and `private`, with or
+/// without a value, mean [`Reuse::Never`] (sections 5.2.2.5 and 5.2.2.7);
+/// either wins over everything else. `no-cache`, with or without a value,
+/// means [`Reuse::Revalidate`] (section 5.2.2.4; a field list is read as
+/// the whole response, which the section allows). Otherwise `s-maxage`,
+/// then `max-age`; with neither, or neither a number, the default; every
+/// lifetime held between the floor and the ceiling. Directive names are
+/// read in any case (RFC 9111, section 5.2).
+pub(crate) fn lifetime(cache_control: Option<&str>, settings: &Settings) -> Reuse {
     let mut max_age = None;
     let mut s_maxage = None;
+    let mut no_cache = false;
     for directive in cache_control.unwrap_or_default().split(',') {
         let (name, value) = match directive.split_once('=') {
             Some((name, value)) => (name, Some(value.trim())),
             None => (directive, None),
         };
         match name.trim().to_ascii_lowercase().as_str() {
-            "no-store" | "private" | "no-cache" => return None,
+            "no-store" | "private" => return Reuse::Never,
+            "no-cache" => no_cache = true,
             "max-age" => max_age = value.and_then(seconds),
             "s-maxage" => s_maxage = value.and_then(seconds),
             _ => {}
         }
     }
+    if no_cache {
+        return Reuse::Revalidate;
+    }
     let life = s_maxage
         .or(max_age)
         .map_or(settings.default_ttl, Duration::from_secs);
-    Some(life.clamp(settings.floor, settings.ceiling))
+    Reuse::For(life.clamp(settings.floor, settings.ceiling))
 }
 
 /// A delta-seconds value (RFC 9111, section 1.2.2), quoted or not; one too
@@ -117,11 +138,18 @@ fn seconds(v: &str) -> Option<u64> {
     Some(v.parse().unwrap_or(u64::MAX))
 }
 
-/// A cached document: reused while the monotonic reading is before
-/// `until`.
+/// A cached document: reused without asking while the monotonic reading
+/// is before `until`; at or after it, kept only to be revalidated, which
+/// needs a validator (D72).
 struct Entry {
     document: Arc<Document>,
     until: Duration,
+    /// What the conditional request sends. An entry past `until` with
+    /// none is dropped by [`Resolver::step`], never revalidated.
+    validators: Validators,
+    /// The stored response's rule, for a 304 that gives no
+    /// `Cache-Control` of its own (RFC 9111, section 4.3.4).
+    reuse: Reuse,
 }
 
 /// What a fetch in flight will answer, for the requests that wait on it:
@@ -211,8 +239,9 @@ pub(crate) struct Resolver {
 enum Step {
     Answer(Result<Arc<Document>, ResolveError>),
     Wait(watch::Receiver<Outcome>),
-    /// Fetch, with the monotonic reading.
-    Fetch(watch::Sender<Outcome>, Duration),
+    /// Fetch, with the monotonic reading, and the expired entry to
+    /// revalidate, if it has a validator.
+    Fetch(watch::Sender<Outcome>, Duration, Option<Entry>),
 }
 
 /// Ends a fetch however its caller leaves: the id is no longer in flight,
@@ -258,12 +287,14 @@ impl Resolver {
     /// with the in-flight cap reached, `Overloaded`, with no attempt
     /// stamped; else a fetch, stamped before it is awaited, the stamp
     /// cleared again if the fetch answers a valid document (D60, D61).
+    /// The fetch is conditional when an expired entry has a validator: a
+    /// 304 renews that entry, and a 200 replaces it (D72).
     pub(crate) async fn resolve(&self, client_id: &str) -> Result<Arc<Document>, ResolveError> {
         let Ok(url) = Url::parse(client_id) else {
             return Err(ResolveError::Fetch(FetchError::Address));
         };
         let step = self.step(client_id);
-        let (tx, at) = match step {
+        let (tx, at, stale) = match step {
             Step::Answer(answer) => return answer,
             Step::Wait(mut rx) => {
                 return match rx.wait_for(Option::is_some).await {
@@ -272,36 +303,28 @@ impl Resolver {
                     Err(_) => Err(ResolveError::Throttled),
                 };
             }
-            Step::Fetch(tx, at) => (tx, at),
+            Step::Fetch(tx, at, stale) => (tx, at, stale),
         };
         let _in_flight = InFlight {
             resolver: self,
             id: client_id,
         };
-        let outcome = match self.transport.fetch_if(&url, &Validators::default()).await {
+        let none = Validators::default();
+        let asked = stale.as_ref().map_or(&none, |e| &e.validators);
+        let answer = self.transport.fetch_if(&url, asked).await;
+        let outcome = match answer {
             Err(e) => Err(ResolveError::Fetch(e)),
-            // Nothing was asked, so a 304 has nothing to refer to.
-            Ok(Answer::NotModified { .. }) => Err(ResolveError::Fetch(FetchError::Status(304))),
-            Ok(Answer::Document(fetched)) => {
-                match super::document::validate(client_id, &fetched.body) {
-                    Err(refusal) => Err(ResolveError::Document(refusal)),
-                    Ok(document) => {
-                        let document = Arc::new(document);
-                        if let Some(life) =
-                            lifetime(fetched.cache_control.as_deref(), &self.settings)
-                        {
-                            self.keep(client_id, document.clone(), at + life);
-                        }
-                        // Only a failure holds the id for the interval: a
-                        // valid document marked uncacheable must not lock its
-                        // client's users out (D60). The stamp is cleared only
-                        // here, after the fetch, so a fetch whose caller went
-                        // away keeps it.
-                        self.unstamp(client_id);
-                        Ok(document)
-                    }
+            Ok(Answer::NotModified {
+                cache_control,
+                validators,
+            }) => match stale {
+                // Nothing was asked, so a 304 has nothing to refer to.
+                None => Err(ResolveError::Fetch(FetchError::Status(304))),
+                Some(entry) => {
+                    self.not_modified(client_id, entry, cache_control.as_deref(), validators, at)
                 }
-            }
+            },
+            Ok(Answer::Document(fetched)) => self.fetched(client_id, fetched, at),
         };
         // ADR-0008's shape: an info event with an outcome tag, not an audit
         // point; never the body (invariant 42).
@@ -339,13 +362,65 @@ impl Resolver {
         if s.in_flight.len() >= self.settings.max_in_flight {
             return Step::Answer(Err(ResolveError::Overloaded));
         }
-        // An expired entry is never used, whatever the fetch answers.
-        s.entries.remove(id);
+        // An expired entry leaves the cache whatever the fetch answers. It
+        // is used again only on a 304 to the condition it sends, so one
+        // with no validator is dropped here (D72).
+        let stale = s.entries.remove(id).filter(|e| !e.validators.is_empty());
         s.attempts
             .stamp(id, now, interval, self.settings.attempt_capacity);
         let (tx, rx) = watch::channel(None);
         s.in_flight.insert(id.to_string(), rx);
-        Step::Fetch(tx, now)
+        Step::Fetch(tx, now, stale)
+    }
+
+    /// A 200's answer: the document validated, kept as its
+    /// `Cache-Control` allows, and the stamp cleared if it is valid.
+    fn fetched(
+        &self,
+        id: &str,
+        fetched: Fetched,
+        at: Duration,
+    ) -> Result<Arc<Document>, ResolveError> {
+        let document =
+            Arc::new(super::document::validate(id, &fetched.body).map_err(ResolveError::Document)?);
+        let reuse = lifetime(fetched.cache_control.as_deref(), &self.settings);
+        self.keep(id, document.clone(), at, fetched.validators, reuse);
+        // Only a failure holds the id for the interval: a valid document
+        // marked uncacheable must not lock its client's users out (D60).
+        // The stamp is cleared only here, after the fetch, so a fetch
+        // whose caller went away keeps it.
+        self.unstamp(id);
+        Ok(document)
+    }
+
+    /// A 304's answer, to the condition `entry` sent: the stored document,
+    /// kept again under the 304's `Cache-Control`, or the stored one's when
+    /// it gives none, and with any validator it gives (RFC 9111, section
+    /// 4.3.4). A 304 whose `Cache-Control` says `no-store` or `private`
+    /// forbids what it would allow, so it is a fetch error, and the entry
+    /// is gone: the next request fetches whole.
+    fn not_modified(
+        &self,
+        id: &str,
+        entry: Entry,
+        cache_control: Option<&str>,
+        validators: Validators,
+        at: Duration,
+    ) -> Result<Arc<Document>, ResolveError> {
+        let reuse = match cache_control {
+            Some(cc) => lifetime(Some(cc), &self.settings),
+            None => entry.reuse,
+        };
+        if reuse == Reuse::Never {
+            return Err(ResolveError::Fetch(FetchError::Status(304)));
+        }
+        let validators = Validators {
+            etag: validators.etag.or(entry.validators.etag),
+            last_modified: validators.last_modified.or(entry.validators.last_modified),
+        };
+        self.keep(id, entry.document.clone(), at, validators, reuse);
+        self.unstamp(id);
+        Ok(entry.document)
     }
 
     /// Forgets the attempt for `id` that this fetch stamped. No other can
@@ -359,9 +434,26 @@ impl Resolver {
         self.lock().attempts.last.remove(id);
     }
 
-    /// Caches `document` for `id` until `until`, making room when the cache
-    /// is full: expired entries first, then the entry that expires soonest.
-    fn keep(&self, id: &str, document: Arc<Document>, until: Duration) {
+    /// Caches `document` for `id`, fetched or revalidated at `at`, as
+    /// `reuse` allows: [`Reuse::For`] reused until its end, and
+    /// [`Reuse::Revalidate`] kept already expired, so the next request
+    /// asks first; neither kept past its end without a validator, and
+    /// [`Reuse::Never`] not kept. Room is made when the cache is full:
+    /// expired entries first, then the entry that expires soonest.
+    fn keep(
+        &self,
+        id: &str,
+        document: Arc<Document>,
+        at: Duration,
+        validators: Validators,
+        reuse: Reuse,
+    ) {
+        let until = match reuse {
+            Reuse::Never => return,
+            Reuse::Revalidate if validators.is_empty() => return,
+            Reuse::Revalidate => at,
+            Reuse::For(life) => at + life,
+        };
         let now = self.clock.monotonic();
         let mut s = self.lock();
         if !s.entries.contains_key(id) && s.entries.len() >= self.settings.capacity {
@@ -379,7 +471,15 @@ impl Resolver {
             }
         }
         if self.settings.capacity > 0 {
-            s.entries.insert(id.to_string(), Entry { document, until });
+            s.entries.insert(
+                id.to_string(),
+                Entry {
+                    document,
+                    until,
+                    validators,
+                    reuse,
+                },
+            );
         }
     }
 
@@ -407,7 +507,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
-    use super::{lifetime, ResolveError, Resolver, Settings};
+    use super::{lifetime, ResolveError, Resolver, Reuse, Settings};
     use crate::cimd::document::DocRefusal;
     use crate::cimd::fake::{document, FakeTransport};
     use crate::cimd::transport::{FetchError, Validators};
@@ -463,34 +563,51 @@ mod tests {
     #[test]
     fn lifetimes_from_cache_control() {
         let s = Settings::default();
+        let never = Reuse::Never;
+        let ask = Reuse::Revalidate;
+        let f = |n| Reuse::For(secs(n));
         for (cc, want) in [
-            (None, Some(300)),
-            (Some("max-age=120"), Some(120)),
-            (Some("public, max-age=900"), Some(900)),
-            (Some("MAX-AGE=120"), Some(120)),
-            (Some("s-maxage=200, max-age=120"), Some(200)),
-            (Some("max-age=120, s-maxage=200"), Some(200)),
-            (Some("no-store"), None),
-            (Some("max-age=600, no-store"), None),
-            (Some("private, max-age=600"), None),
-            (Some("no-cache"), None),
-            (Some("no-cache, max-age=600"), None),
+            (None, f(300)),
+            (Some("max-age=120"), f(120)),
+            (Some("public, max-age=900"), f(900)),
+            (Some("MAX-AGE=120"), f(120)),
+            (Some("s-maxage=200, max-age=120"), f(200)),
+            (Some("max-age=120, s-maxage=200"), f(200)),
+            // A shared cache never keeps these (D72).
+            (Some("no-store"), never),
+            (Some("max-age=600, no-store"), never),
+            (Some("private, max-age=600"), never),
+            (Some("PRIVATE"), never),
+            (Some("private=\"set-cookie\""), never),
+            // Either wins over no-cache, in either order.
+            (Some("no-cache, no-store"), never),
+            (Some("no-store, no-cache"), never),
+            (Some("no-cache, private"), never),
+            // Kept, and asked about before each reuse (D72).
+            (Some("no-cache"), ask),
+            (Some("No-Cache"), ask),
+            (Some("no-cache, max-age=600"), ask),
+            (Some("max-age=600, no-cache"), ask),
+            (Some("no-cache=\"set-cookie\""), ask),
+            // must-revalidate changes nothing: nothing expired is used
+            // without asking.
+            (Some("max-age=120, must-revalidate"), f(120)),
             // The floor and the ceiling (D61).
-            (Some("max-age=0"), Some(60)),
-            (Some("max-age=59"), Some(60)),
-            (Some("max-age=60"), Some(60)),
-            (Some("max-age=3600"), Some(3600)),
-            (Some("max-age=3601"), Some(3600)),
-            (Some("max-age=99999999999999999999"), Some(3600)),
+            (Some("max-age=0"), f(60)),
+            (Some("max-age=59"), f(60)),
+            (Some("max-age=60"), f(60)),
+            (Some("max-age=3600"), f(3600)),
+            (Some("max-age=3601"), f(3600)),
+            (Some("max-age=99999999999999999999"), f(3600)),
             // Nothing usable: the default.
-            (Some("max-age=soon"), Some(300)),
-            (Some("public"), Some(300)),
+            (Some("max-age=soon"), f(300)),
+            (Some("public"), f(300)),
             // An empty value is no number, not the largest one.
-            (Some("max-age="), Some(300)),
-            (Some("max-age=\"\""), Some(300)),
-            (Some("s-maxage=, max-age=120"), Some(120)),
+            (Some("max-age="), f(300)),
+            (Some("max-age=\"\""), f(300)),
+            (Some("s-maxage=, max-age=120"), f(120)),
         ] {
-            assert_eq!(lifetime(cc, &s), want.map(secs), "{cc:?}");
+            assert_eq!(lifetime(cc, &s), want, "{cc:?}");
         }
     }
 
@@ -529,6 +646,208 @@ mod tests {
             assert_eq!(r.resolver.cached(), 0, "{cc}: never cached");
             assert_eq!(r.resolver.stamps().0, 0, "{cc}: no stamp left");
         }
+    }
+
+    fn etag(v: &str) -> Validators {
+        Validators {
+            etag: Some(v.into()),
+            last_modified: None,
+        }
+    }
+
+    fn serve_with(r: &Rig, name: &str, cache_control: &str, validators: Validators) {
+        r.fake.serve_with(
+            ID,
+            document(ID, name, &["https://client.example/cb"]),
+            Some(cache_control),
+            validators,
+        );
+    }
+
+    #[tokio::test]
+    async fn a_no_store_or_private_document_is_fetched_whole_every_time() {
+        // A shared cache keeps neither, validator or not (D72): the second
+        // sign-in asks nothing and gets the second body.
+        for cc in [
+            "no-store",
+            "private",
+            "private, no-cache",
+            "no-cache, no-store",
+        ] {
+            let r = rig(Settings::default());
+            serve_with(&r, "First", cc, etag("\"v1\""));
+            assert_eq!(r.resolver.resolve(ID).await.unwrap().client_name, "First");
+            serve_with(&r, "Second", cc, etag("\"v2\""));
+            assert_eq!(
+                r.resolver.resolve(ID).await.unwrap().client_name,
+                "Second",
+                "{cc}"
+            );
+            assert_eq!(
+                r.fake.sent(ID),
+                [Validators::default(), Validators::default()],
+                "{cc}"
+            );
+            assert_eq!(r.resolver.cached(), 0, "{cc}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_no_cache_document_is_revalidated_with_its_etag() {
+        let r = rig(Settings::default());
+        serve_with(&r, "Notes", "no-cache", etag("\"v1\""));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.resolver.cached(), 1, "kept, to be asked about");
+        // Asked about even at once: never reused without asking.
+        r.fake.not_modified(ID, None);
+        let doc = r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(doc.client_name, "Notes", "the stored document");
+        assert_eq!(r.fake.sent(ID)[1], etag("\"v1\""), "If-None-Match");
+        assert_eq!(r.fake.calls(ID), 2, "a 304 saves the body, not the request");
+        // A 200 replaces it, and its own validator is sent next.
+        r.clock.advance(secs(1));
+        serve_with(&r, "Renamed", "no-cache", etag("\"v2\""));
+        assert_eq!(r.resolver.resolve(ID).await.unwrap().client_name, "Renamed");
+        assert_eq!(r.fake.sent(ID)[2], etag("\"v1\""));
+        r.fake.not_modified(ID, None);
+        assert_eq!(r.resolver.resolve(ID).await.unwrap().client_name, "Renamed");
+        assert_eq!(r.fake.sent(ID)[3], etag("\"v2\""));
+        // A 200 is validated as any fetch is: a refused one is the
+        // answer, and nothing stored is used after it.
+        r.fake.serve_with(
+            ID,
+            document(
+                "https://client.example/other",
+                "X",
+                &["https://client.example/cb"],
+            ),
+            Some("no-cache"),
+            etag("\"v3\""),
+        );
+        assert_eq!(
+            r.resolver.resolve(ID).await,
+            Err(ResolveError::Document(DocRefusal::ClientId))
+        );
+        assert_eq!(r.resolver.cached(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_no_cache_document_is_revalidated_with_its_last_modified() {
+        const LM: &str = "Wed, 21 Oct 2026 07:28:00 GMT";
+        let date = Validators {
+            etag: None,
+            last_modified: Some(LM.into()),
+        };
+        let r = rig(Settings::default());
+        serve_with(&r, "Notes", "no-cache", date.clone());
+        r.resolver.resolve(ID).await.unwrap();
+        r.fake.not_modified(ID, None);
+        assert_eq!(r.resolver.resolve(ID).await.unwrap().client_name, "Notes");
+        assert_eq!(r.fake.sent(ID)[1], date, "If-Modified-Since");
+        // Both held: both sent (RFC 9111, section 4.3.1).
+        let both = Validators {
+            etag: Some("\"v1\"".into()),
+            last_modified: Some(LM.into()),
+        };
+        let r = rig(Settings::default());
+        serve_with(&r, "Notes", "no-cache", both.clone());
+        r.resolver.resolve(ID).await.unwrap();
+        r.fake.not_modified(ID, None);
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.fake.sent(ID)[1], both);
+    }
+
+    #[tokio::test]
+    async fn a_no_cache_document_with_no_validator_is_fetched_whole() {
+        let r = rig(Settings::default());
+        serve(&r, ID, "First", Some("no-cache"));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.resolver.cached(), 0, "nothing to ask with, so not kept");
+        serve(&r, ID, "Second", Some("no-cache"));
+        assert_eq!(r.resolver.resolve(ID).await.unwrap().client_name, "Second");
+        assert_eq!(
+            r.fake.sent(ID),
+            [Validators::default(), Validators::default()]
+        );
+        // A 304 to that plain request is an error, not the first body.
+        r.fake.not_modified(ID, None);
+        assert_eq!(
+            r.resolver.resolve(ID).await,
+            Err(ResolveError::Fetch(FetchError::Status(304)))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_document_with_an_etag_is_revalidated() {
+        // Stale, so revalidated (RFC 9111, section 4.3); a 304 with no
+        // Cache-Control keeps the stored lifetime, one with its own
+        // takes that.
+        let r = rig(Settings::default());
+        serve_with(&r, "Notes", "max-age=120", etag("\"v1\""));
+        r.resolver.resolve(ID).await.unwrap();
+        r.clock.advance(secs(120));
+        r.fake.not_modified(ID, None);
+        assert_eq!(r.resolver.resolve(ID).await.unwrap().client_name, "Notes");
+        assert_eq!(r.fake.sent(ID)[1], etag("\"v1\""));
+        r.clock.advance(secs(119));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.fake.calls(ID), 2, "fresh again for the stored 120 s");
+        r.clock.advance(secs(1));
+        r.fake.not_modified(ID, Some("max-age=600"));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.fake.calls(ID), 3);
+        r.clock.advance(secs(599));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.fake.calls(ID), 3, "the 304's own max-age");
+        // A 304 that says no-cache makes it asked about each time.
+        r.clock.advance(secs(1));
+        r.fake.not_modified(ID, Some("no-cache"));
+        r.resolver.resolve(ID).await.unwrap();
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.fake.calls(ID), 5);
+    }
+
+    #[tokio::test]
+    async fn a_304_that_says_no_store_or_private_is_not_a_reuse() {
+        for cc in ["no-store", "private"] {
+            let r = rig(Settings::default());
+            serve_with(&r, "Notes", "no-cache", etag("\"v1\""));
+            r.resolver.resolve(ID).await.unwrap();
+            r.fake.not_modified(ID, Some(cc));
+            assert_eq!(
+                r.resolver.resolve(ID).await,
+                Err(ResolveError::Fetch(FetchError::Status(304))),
+                "{cc}"
+            );
+            assert_eq!(r.resolver.cached(), 0, "{cc}: the entry is gone");
+            // Past the failure's interval, the next fetch asks nothing.
+            r.clock.advance(secs(10));
+            serve(&r, ID, "Notes", Some(cc));
+            r.resolver.resolve(ID).await.unwrap();
+            assert_eq!(r.fake.sent(ID)[2], Validators::default(), "{cc}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_revalidation_never_uses_the_stored_document() {
+        // The draft, section 6.1, as for any expired entry.
+        let r = rig(Settings::default());
+        serve_with(&r, "Notes", "no-cache", etag("\"v1\""));
+        r.resolver.resolve(ID).await.unwrap();
+        r.fake.fail(ID, FetchError::Connect);
+        assert_eq!(
+            r.resolver.resolve(ID).await,
+            Err(ResolveError::Fetch(FetchError::Connect))
+        );
+        assert_eq!(r.resolver.cached(), 0);
+        r.clock.advance(secs(10));
+        r.fake.not_modified(ID, None);
+        assert_eq!(
+            r.resolver.resolve(ID).await,
+            Err(ResolveError::Fetch(FetchError::Status(304))),
+            "nothing is left to ask about"
+        );
+        assert_eq!(r.fake.sent(ID)[2], Validators::default());
     }
 
     #[tokio::test]

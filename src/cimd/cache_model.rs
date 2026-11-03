@@ -6,9 +6,11 @@
 //! The model's rules, each with its source:
 //! - a valid document is reused while `now < fetched + lifetime`, the
 //!   lifetime from D61 (`s-maxage`, then `max-age`, else 300 s, held
-//!   between 60 s and 3,600 s); `no-store`, `private` and `no-cache` are
-//!   never reused (D61; RFC 9111 sections 5.2.2.3, 5.2.2.5, 5.2.2.7, read
-//!   for a shared cache);
+//!   between 60 s and 3,600 s); `no-store` and `private` are never reused
+//!   (D72; RFC 9111 sections 5.2.2.5 and 5.2.2.7, read for a shared
+//!   cache), and neither is `no-cache` here, since the fake serves no
+//!   validator to revalidate with (D72; the example tests in `cache.rs`
+//!   hold revalidation);
 //! - with nothing reusable, a fetch is made only if no failed attempt
 //!   (a fetch error or an invalid document) was made for the id in the
 //!   last 10 s; otherwise `Throttled` (D60, ADR-0008's
