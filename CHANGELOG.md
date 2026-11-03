@@ -35,8 +35,9 @@ release has to change.
   - A document is accepted only as invariant 34 says (D65, D66): a JSON
     object with no member twice, `client_id` equal to the id, 1 to 16
     redirect URIs, each `https` or `http` on a loopback host, a
-    non-empty `client_name`, no client secret or private key, method
-    `none`, and `authorization_code` and `code` among its types.
+    `client_name` not empty once cleaned as the page shows it, no
+    client secret or private key, method `none`, and
+    `authorization_code` and `code` among its types.
   - Documents are cached per instance by `s-maxage`, then `max-age`,
     else 5 minutes, held between 60 s and an hour, never when marked
     `no-store`, `private` or `no-cache`, at most 1,000 (D61). After a

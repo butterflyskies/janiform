@@ -30,7 +30,8 @@ pub(crate) enum DocRefusal {
     ClientId,
     /// `redirect_uris` missing, empty, too many, or one not valid (D65).
     RedirectUris,
-    /// `client_name` missing, not a string, or empty.
+    /// `client_name` missing, not a string, or empty once the characters
+    /// a consent page removes are removed (D67).
     ClientName,
     /// `client_secret` or `client_secret_expires_at` present.
     ClientSecret,
@@ -100,8 +101,10 @@ pub(crate) fn validate(id: &str, body: &[u8]) -> Result<Document, DocRefusal> {
         return Err(DocRefusal::ClientId);
     }
     let redirect_uris = redirect_uris(m.get("redirect_uris")).ok_or(DocRefusal::RedirectUris)?;
+    // Required (MCP), and empty once cleaned for the consent page counts as
+    // missing: the page would show an empty claim (D67).
     let client_name = match m.get("client_name").and_then(Value::as_str) {
-        Some(name) if !name.is_empty() => name.to_string(),
+        Some(name) if !super::shown_name(name).is_empty() => name.to_string(),
         _ => return Err(DocRefusal::ClientName),
     };
     // Section 4.1.
@@ -499,6 +502,25 @@ mod tests {
         assert_eq!(validate(ID, b"[]"), Err(DocRefusal::NotObject));
         assert_eq!(validate(ID, br#""x""#), Err(DocRefusal::NotObject));
         assert!(ok(json!({})).is_ok(), "control");
+    }
+
+    #[test]
+    fn a_name_that_cleans_to_nothing_is_refused() {
+        // The consent page would read "The client calls itself ." (D67).
+        for name in [
+            "\u{202E}",
+            "\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}",
+            "\u{2066}\u{0007}\u{2028}\u{2029}\u{200E}",
+        ] {
+            assert_eq!(
+                ok(json!({ "client_name": name })),
+                Err(DocRefusal::ClientName),
+                "{name:?}"
+            );
+        }
+        // Controls: one visible character is a name, kept as written.
+        let d = ok(json!({ "client_name": "\u{202E}x\u{200B}" })).unwrap();
+        assert_eq!(d.client_name, "\u{202E}x\u{200B}");
     }
 
     #[test]
