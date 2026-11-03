@@ -52,6 +52,10 @@ p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 # Already in the tree through ed25519-dalek, at this version: it builds the
 # small-order points and the scalars of the `verify_strict` tests (D32).
 curve25519-dalek = { version = "4.1", default-features = false }
+# Already in the tree through cedar-policy, at this version: its Unicode
+# property classes are the oracle the consent page's strip table is swept
+# against (D67).
+regex = { version = "1.13", default-features = false, features = ["std", "unicode-gencat", "unicode-bool"] }
 # The independent oracle for issued access tokens verifies their EdDSA
 # signatures with `ring`'s Ed25519, not the ed25519-dalek code janiform
 # signs with. Pinned to the version already in the tree through rustls, so

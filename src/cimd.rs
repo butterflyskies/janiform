@@ -323,7 +323,9 @@ mod tests {
     use openidconnect::url::Url;
 
     use super::transport::{Bounds, FetchError};
-    use super::{loggable, shown_name, ClientMetadataDocuments, Setup, DEFAULT_MAX_DOCUMENT_BYTES};
+    use super::{
+        invisible, loggable, shown_name, ClientMetadataDocuments, Setup, DEFAULT_MAX_DOCUMENT_BYTES,
+    };
 
     /// D67: every bidirectional formatting character of UAX #9, table 1,
     /// each at both ends of its range, is removed from a shown name; the
@@ -342,6 +344,26 @@ mod tests {
             let name = format!("a{c}b");
             assert_eq!(shown_name(&name), name, "U+{:04X}", c as u32);
         }
+    }
+
+    /// D67: the strip table is exactly Cf, Default_Ignorable_Code_Point,
+    /// Zl and Zp, over every code point, against `regex`'s own Unicode
+    /// tables (regex-syntax 0.8.11, Unicode 16.0.0), written apart from
+    /// the hand-merged ranges. It fails when either moves: a range's inside
+    /// dropped, or a Unicode update the table has not followed.
+    #[test]
+    fn the_strip_table_is_cf_default_ignorable_and_the_separators() {
+        let class =
+            regex::Regex::new(r"^[\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]$").unwrap();
+        let mut buf = [0u8; 4];
+        let mut stripped = 0;
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            let want = class.is_match(c.encode_utf8(&mut buf));
+            assert_eq!(invisible(c), want, "U+{:04X}", u32::from(c));
+            stripped += usize::from(want);
+        }
+        // 4,206 of Cf and Default_Ignorable, and the two separators.
+        assert_eq!(stripped, 4_208);
     }
 
     /// D67: every format (Cf) and default-ignorable character goes, each
