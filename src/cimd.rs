@@ -251,6 +251,19 @@ pub(crate) fn shown_name(name: &str) -> String {
     cut.trim_end().to_string()
 }
 
+/// Whether a shown name would read as no name (D67): nothing in it but
+/// white space, the Braille pattern blank U+2800, which draws no dot, and
+/// marks (General_Category M), which only combine with a base the name
+/// lacks. The document check refuses such a name; nothing is removed for
+/// it, so a mark on a letter is shown as written.
+pub(crate) fn blank(shown: &str) -> bool {
+    use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+    let category = icu_properties::CodePointMapData::<GeneralCategory>::new();
+    shown.chars().all(|c| {
+        c.is_whitespace() || c == '\u{2800}' || GeneralCategoryGroup::Mark.contains(category.get(c))
+    })
+}
+
 /// The characters a name may hold that show nothing, or change how what
 /// is around them looks, without being controls: General_Category Cf
 /// (UnicodeData.txt) and Default_Ignorable_Code_Point

@@ -30,8 +30,9 @@ pub(crate) enum DocRefusal {
     ClientId,
     /// `redirect_uris` missing, empty, too many, or one not valid (D65).
     RedirectUris,
-    /// `client_name` missing, not a string, or empty once the characters
-    /// a consent page removes are removed and white space trimmed (D67).
+    /// `client_name` missing, not a string, or blank once the characters
+    /// a consent page removes are removed and white space trimmed: empty,
+    /// or only marks and U+2800 (D67).
     ClientName,
     /// `client_secret` or `client_secret_expires_at` present.
     ClientSecret,
@@ -101,10 +102,10 @@ pub(crate) fn validate(id: &str, body: &[u8]) -> Result<Document, DocRefusal> {
         return Err(DocRefusal::ClientId);
     }
     let redirect_uris = redirect_uris(m.get("redirect_uris")).ok_or(DocRefusal::RedirectUris)?;
-    // Required (MCP), and empty once cleaned and trimmed for the consent
+    // Required (MCP), and blank once cleaned and trimmed for the consent
     // page counts as missing: the page would show an empty claim (D67).
     let client_name = match m.get("client_name").and_then(Value::as_str) {
-        Some(name) if !super::shown_name(name).is_empty() => name.to_string(),
+        Some(name) if !super::blank(&super::shown_name(name)) => name.to_string(),
         _ => return Err(DocRefusal::ClientName),
     };
     // Section 4.1.
@@ -527,6 +528,27 @@ mod tests {
         // Controls: one visible character is a name, kept as written.
         let d = ok(json!({ "client_name": "\u{202E}x\u{200B}" })).unwrap();
         assert_eq!(d.client_name, "\u{202E}x\u{200B}");
+        // Blank though not empty: the Braille blank and marks with no base
+        // (nonspacing, enclosing, spacing), alone or together.
+        for name in [
+            "\u{2800}",
+            "\u{2800}\u{2800} \u{2800}",
+            "\u{0301}",
+            "\u{20DD}",
+            "\u{0903}",
+            " \u{2800}\u{0301} ",
+        ] {
+            assert_eq!(
+                ok(json!({ "client_name": name })),
+                Err(DocRefusal::ClientName),
+                "{name:?}"
+            );
+        }
+        // Controls: a mark on a letter, a Braille pattern with a dot, a
+        // letter beside the blank, an emoji.
+        for name in ["e\u{0301}", "\u{2801}", "\u{2800}x", "\u{1F680}"] {
+            assert!(ok(json!({ "client_name": name })).is_ok(), "{name:?}");
+        }
         let d = ok(json!({ "client_name": " Notes App " })).unwrap();
         assert_eq!(
             d.client_name, " Notes App ",

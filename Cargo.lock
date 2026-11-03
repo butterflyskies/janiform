@@ -1136,6 +1136,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
  "http",
+ "icu_properties",
  "openidconnect",
  "p256",
  "proptest",
