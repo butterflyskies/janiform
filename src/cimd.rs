@@ -243,7 +243,7 @@ impl Cimd {
 pub(crate) fn shown_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .filter(|c| !c.is_control() && !bidi_format(*c) && !invisible(*c))
+        .filter(|c| !c.is_control() && !invisible(*c))
         .collect();
     // White space at either end shows nothing, so it is trimmed before
     // the cut, and after it in case the cut ends on a space.
@@ -257,7 +257,10 @@ pub(crate) fn shown_name(name: &str) -> String {
 /// (DerivedCoreProperties.txt), Unicode 16.0.0, the two merged into
 /// ranges (read from the tables `ucd-generate` 0.3.1 made from UCD 16.0.0
 /// for regex-syntax 0.8.11: `FORMAT` and `DEFAULT_IGNORABLE_CODE_POINT`).
-/// Among them: the soft hyphen, the zero-width characters, the Arabic
+/// Among them: every bidirectional formatting character of Unicode
+/// Standard Annex #9, table 1 (the marks U+061C, U+200E and U+200F, the
+/// embeddings and overrides U+202A to U+202E, the isolates U+2066 to
+/// U+2069), the soft hyphen, the zero-width characters, the Arabic
 /// number marks, the Mongolian vowel separator and variation selectors,
 /// the invisible operators, the Hangul fillers, the interlinear
 /// annotation marks, the variation selectors and the tag block. Beside
@@ -297,15 +300,6 @@ fn invisible(c: char) -> bool {
 
 /// The most characters of a client's name a consent page shows (D67).
 const MAX_SHOWN_NAME_CHARS: usize = 64;
-
-/// The bidirectional formatting characters (Unicode Standard Annex #9,
-/// table 1): marks, embeddings, overrides and isolates.
-fn bidi_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
 
 #[cfg(test)]
 mod tests {
