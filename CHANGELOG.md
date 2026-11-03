@@ -65,8 +65,11 @@ release has to change.
     so a client with an uncacheable document is fetched at each
     sign-in, up to 50 fetches of one id's document in 10 s,
     revalidations included, past which the answer is 503 (D72);
-    concurrent requests share one fetch; at most 16 fetches in flight
-    and 1,000 attempts remembered per instance (D60).
+    concurrent requests share one fetch; at most 16 fetches in flight,
+    16 name lookup threads alive, and 1,000 attempts remembered per
+    instance (D60). A lookup thread whose fetch timed out or was
+    abandoned keeps its place until the system resolver answers, and a
+    fetch that finds every place held answers 503.
   - A failure answers janiform's error page, 400, or 503 for a
     transient failure, a throttled id or an instance at its in-flight
     cap, never a redirect (invariant 36).
