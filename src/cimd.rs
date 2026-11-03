@@ -474,6 +474,31 @@ mod tests {
         assert_eq!(loggable("https://c.example/app"), "https://c.example/app");
         // Already loggable: borrowed, not copied; a quote alone is not.
         assert!(matches!(loggable(&id(128)), std::borrow::Cow::Borrowed(_)));
+        // Borrowed exactly when nothing would change: each character class
+        // at the edge of the fast path, alone, so no other character takes
+        // the slow path for it.
+        for (input, borrowed, logged) in [
+            ("a", true, "a"),
+            (" ~", true, " ~"),
+            ("\u{0}", false, "\\u{0}"),
+            ("\u{7}", false, "\\u{7}"),
+            ("\u{1f}", false, "\\u{1f}"),
+            ("\t", false, "\\t"),
+            ("\n", false, "\\n"),
+            ("\u{7f}", false, "\\u{7f}"),
+            ("'", false, "\\'"),
+            ("\"", false, "\\\""),
+            ("\\", false, "\\\\"),
+            ("\u{e9}", false, "\\u{e9}"),
+        ] {
+            let got = loggable(input);
+            assert_eq!(got, logged, "{input:?}");
+            assert_eq!(
+                matches!(got, std::borrow::Cow::Borrowed(_)),
+                borrowed,
+                "{input:?}"
+            );
+        }
         assert_eq!(
             loggable("https://c.example/it's"),
             "https://c.example/it\\'s"
