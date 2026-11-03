@@ -15,7 +15,12 @@ release has to change.
   provisional, D58); `compose` fails with `ConfigError::ClientScope` or
   `ConfigError::ClientResource`, naming the client `client metadata
   documents`, for a ceiling scope the server it holds does not declare
-  or a resource it is not configured with. `ClientMetadataDocuments` holds
+  or a resource it is not configured with. These errors, and
+  `ConfigError::NoAuthorizationServer` when no server was given, come
+  from `compose`, not from `with_client_metadata_documents`, which fails
+  only with `ConfigError::ZeroSizeCap`: a host sees them at a different
+  call from the one that gave the ceiling, and checks `compose`'s result
+  for them. `ClientMetadataDocuments` holds
   the ceiling of scopes and resources every CIMD client may have, with
   no default, whatever its document claims (D55), and the document size
   cap, `DEFAULT_MAX_DOCUMENT_BYTES`, 5,120 bytes (D60); a cap of zero
