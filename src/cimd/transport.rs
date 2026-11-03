@@ -130,3 +130,556 @@ impl Transport for HttpTransport {
         })
     }
 }
+
+/// Invariants 32 and 33, the transport half (tier 1), against real
+/// loopback sockets through [`HttpTransport::allowing_loopback`] (D70).
+/// The server below speaks just enough HTTP/1.1 to script each case; the
+/// resolver answers what each test tells it, and counts its calls.
+///
+/// Time: these bounds are real time, since the fetch's timeouts are, so
+/// each is short (a second) and every timing assertion has a wide margin.
+///
+/// Mutants to record once the transport is built: the cap checked only
+/// on `Content-Length` (`chunked_over_the_cap_is_refused`); the name
+/// resolved again for the connection (`rebinding_resolver_is_pinned_to_the_first_answer`);
+/// redirects followed (`a_302_is_an_error_and_no_second_request_is_made`);
+/// the environment's proxy honoured (`env_proxy_is_ignored`).
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::net::{IpAddr, SocketAddr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use openidconnect::url::Url;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{Bounds, FetchError, HttpTransport, Resolve, Transport};
+    use crate::BoxFut;
+
+    const CAP: usize = 64;
+
+    fn bounds() -> Bounds {
+        Bounds {
+            max_bytes: CAP,
+            connect: Duration::from_secs(1),
+            total: Duration::from_secs(1),
+        }
+    }
+
+    /// What the server does on each connection, after reading the
+    /// request's head.
+    #[derive(Clone)]
+    enum Script {
+        /// Writes these bytes and closes.
+        Respond(Vec<u8>),
+        /// Writes these bytes and keeps the connection open, silent.
+        ThenHang(Vec<u8>),
+        /// Writes nothing and keeps the connection open.
+        Hang,
+        /// Writes the head, then the body one byte at a time, with a pause
+        /// before each.
+        Drip(Vec<u8>, Vec<u8>, Duration),
+    }
+
+    struct Server {
+        addr: SocketAddr,
+        heads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Server {
+        async fn start(script: Script) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let heads = Arc::new(Mutex::new(Vec::new()));
+            let seen = heads.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let script = script.clone();
+                    let seen = seen.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match sock.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        seen.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&buf).into_owned());
+                        match script {
+                            Script::Respond(bytes) => {
+                                let _ = sock.write_all(&bytes).await;
+                            }
+                            Script::ThenHang(bytes) => {
+                                let _ = sock.write_all(&bytes).await;
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                            }
+                            Script::Hang => tokio::time::sleep(Duration::from_secs(30)).await,
+                            Script::Drip(head, body, pause) => {
+                                let _ = sock.write_all(&head).await;
+                                for b in body {
+                                    tokio::time::sleep(pause).await;
+                                    if sock.write_all(&[b]).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            Self { addr, heads }
+        }
+
+        fn requests(&self) -> usize {
+            self.heads.lock().unwrap().len()
+        }
+
+        fn head(&self, i: usize) -> String {
+            self.heads.lock().unwrap()[i].clone()
+        }
+
+        /// The document's URL on this server, under a name the resolver
+        /// answers.
+        fn url(&self, path: &str) -> Url {
+            Url::parse(&format!("http://doc.test:{}{path}", self.addr.port())).unwrap()
+        }
+    }
+
+    /// Answers each call with the next of its answers, then the last one
+    /// again.
+    struct Scripted {
+        answers: Mutex<VecDeque<Vec<IpAddr>>>,
+        calls: AtomicUsize,
+    }
+
+    impl Scripted {
+        fn new(answers: &[&[&str]]) -> Arc<Self> {
+            Arc::new(Self {
+                answers: Mutex::new(
+                    answers
+                        .iter()
+                        .map(|a| a.iter().map(|s| s.parse().unwrap()).collect())
+                        .collect(),
+                ),
+                calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn loopback() -> Arc<Self> {
+            Self::new(&[&["127.0.0.1"]])
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Resolve for Scripted {
+        fn resolve<'a>(&'a self, _host: &'a str) -> BoxFut<'a, std::io::Result<Vec<IpAddr>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut q = self.answers.lock().unwrap();
+            let answer = if q.len() > 1 {
+                q.pop_front().unwrap()
+            } else {
+                q[0].clone()
+            };
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    fn transport(resolver: Arc<Scripted>) -> HttpTransport {
+        HttpTransport::allowing_loopback(bounds(), resolver)
+    }
+
+    fn response(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
+        let mut r = format!("HTTP/1.1 {status}\r\n");
+        for h in headers {
+            r.push_str(h);
+            r.push_str("\r\n");
+        }
+        r.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ));
+        let mut r = r.into_bytes();
+        r.extend_from_slice(body);
+        r
+    }
+
+    /// A JSON body of exactly `n` bytes.
+    fn json_of(n: usize) -> Vec<u8> {
+        let pad = n - r#"{"p":""}"#.len();
+        format!(r#"{{"p":"{}"}}"#, "x".repeat(pad)).into_bytes()
+    }
+
+    const JSON: &str = "Content-Type: application/json";
+
+    #[tokio::test]
+    async fn a_302_is_an_error_and_no_second_request_is_made() {
+        let s = Server::start(Script::Respond(response(
+            "302 Found",
+            &["Location: /elsewhere", JSON],
+            b"",
+        )))
+        .await;
+        let got = transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await;
+        assert_eq!(got, Err(FetchError::Redirect));
+        assert_eq!(s.requests(), 1, "the redirect was not followed");
+    }
+
+    #[tokio::test]
+    async fn every_status_but_200_is_an_error() {
+        for (status, code) in [
+            ("201 Created", 201),
+            ("204 No Content", 204),
+            ("404 Not Found", 404),
+            ("500 Internal Server Error", 500),
+            ("503 Service Unavailable", 503),
+        ] {
+            let s = Server::start(Script::Respond(response(status, &[JSON], b"{}"))).await;
+            let got = transport(Scripted::loopback())
+                .fetch(&s.url("/client"))
+                .await;
+            assert_eq!(got, Err(FetchError::Status(code)), "{status}");
+        }
+        for status in [
+            "301 Moved Permanently",
+            "303 See Other",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let s = Server::start(Script::Respond(response(
+                status,
+                &["Location: /x", JSON],
+                b"",
+            )))
+            .await;
+            let got = transport(Scripted::loopback())
+                .fetch(&s.url("/client"))
+                .await;
+            assert_eq!(got, Err(FetchError::Redirect), "{status}");
+            assert_eq!(s.requests(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn body_at_the_cap_passes_and_one_more_byte_fails() {
+        let s = Server::start(Script::Respond(response(
+            "200 OK",
+            &[JSON, "Cache-Control: max-age=120"],
+            &json_of(CAP),
+        )))
+        .await;
+        let got = transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await
+            .unwrap();
+        assert_eq!(got.body, json_of(CAP));
+        assert_eq!(got.cache_control.as_deref(), Some("max-age=120"));
+        let s = Server::start(Script::Respond(response(
+            "200 OK",
+            &[JSON],
+            &json_of(CAP + 1),
+        )))
+        .await;
+        let got = transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await;
+        assert_eq!(got, Err(FetchError::TooLarge));
+    }
+
+    #[tokio::test]
+    async fn content_length_over_the_cap_is_refused_unread() {
+        // The head promises more than the cap and the body never comes:
+        // only a transport that trusts the head's length answers before
+        // its timeout.
+        let head = format!("HTTP/1.1 200 OK\r\n{JSON}\r\nContent-Length: 100000\r\n\r\n");
+        let s = Server::start(Script::ThenHang(head.into_bytes())).await;
+        let started = Instant::now();
+        let got = transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await;
+        assert_eq!(got, Err(FetchError::TooLarge));
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    fn chunked(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut r = format!(
+            "HTTP/1.1 200 OK\r\n{JSON}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        for c in chunks {
+            r.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+            r.extend_from_slice(c);
+            r.extend_from_slice(b"\r\n");
+        }
+        r.extend_from_slice(b"0\r\n\r\n");
+        r
+    }
+
+    #[tokio::test]
+    async fn chunked_over_the_cap_is_refused() {
+        let body = json_of(CAP + 1);
+        let (a, b) = body.split_at(40);
+        let s = Server::start(Script::Respond(chunked(&[a.to_vec(), b.to_vec()]))).await;
+        let got = transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await;
+        assert_eq!(got, Err(FetchError::TooLarge));
+        // Control: at the cap, chunked, it passes.
+        let body = json_of(CAP);
+        let (a, b) = body.split_at(40);
+        let s = Server::start(Script::Respond(chunked(&[a.to_vec(), b.to_vec()]))).await;
+        let got = transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await
+            .unwrap();
+        assert_eq!(got.body, body);
+    }
+
+    #[tokio::test]
+    async fn slow_body_hits_the_total_timeout() {
+        // 40 bytes, one each 100 ms: four seconds, against a total of one.
+        let body = json_of(40);
+        let head = format!("HTTP/1.1 200 OK\r\n{JSON}\r\nContent-Length: 40\r\n\r\n");
+        let s = Server::start(Script::Drip(
+            head.into_bytes(),
+            body,
+            Duration::from_millis(100),
+        ))
+        .await;
+        let started = Instant::now();
+        let got = transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await;
+        assert_eq!(got, Err(FetchError::Timeout));
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn hung_before_headers_hits_the_timeout() {
+        let s = Server::start(Script::Hang).await;
+        let started = Instant::now();
+        let got = transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await;
+        assert_eq!(got, Err(FetchError::Timeout));
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(s.requests(), 1);
+    }
+
+    fn has_header(head: &str, name: &str) -> bool {
+        head.lines().any(|l| {
+            l.split_once(':')
+                .is_some_and(|(n, _)| n.trim().eq_ignore_ascii_case(name))
+        })
+    }
+
+    #[tokio::test]
+    async fn no_cookie_authorization_or_referer_is_sent() {
+        let s = Server::start(Script::Respond(response("200 OK", &[JSON], b"{}"))).await;
+        transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await
+            .unwrap();
+        let head = s.head(0);
+        for name in [
+            "cookie",
+            "authorization",
+            "proxy-authorization",
+            "referer",
+            "origin",
+        ] {
+            assert!(!has_header(&head, name), "{name} in {head}");
+        }
+        // No decompression (D60): nothing compressed is asked for.
+        assert!(
+            head.lines()
+                .all(|l| !l.to_ascii_lowercase().starts_with("accept-encoding")
+                    || !["gzip", "br", "deflate", "zstd"]
+                        .iter()
+                        .any(|e| l.to_ascii_lowercase().contains(e))),
+            "{head}"
+        );
+        assert!(head.starts_with("GET /client HTTP/1.1\r\n"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn accept_is_application_json() {
+        let s = Server::start(Script::Respond(response("200 OK", &[JSON], b"{}"))).await;
+        transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await
+            .unwrap();
+        let head = s.head(0);
+        let accept: Vec<&str> = head
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(n, _)| n.trim().eq_ignore_ascii_case("accept"))
+            .map(|(_, v)| v.trim())
+            .collect();
+        assert_eq!(accept, ["application/json"], "{head}");
+    }
+
+    #[tokio::test]
+    async fn rebinding_resolver_is_pinned_to_the_first_answer() {
+        // The first answer passes the check (loopback, allowed here only);
+        // a second lookup would get a refused address. The fetch must
+        // connect to what it checked, resolving once.
+        let s = Server::start(Script::Respond(response("200 OK", &[JSON], b"{}"))).await;
+        let resolver = Scripted::new(&[&["127.0.0.1"], &["10.0.0.1"]]);
+        let got = transport(resolver.clone()).fetch(&s.url("/client")).await;
+        assert!(got.is_ok(), "{got:?}");
+        assert_eq!(resolver.calls(), 1);
+        assert_eq!(s.requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn special_addresses_are_refused_without_connecting() {
+        let s = Server::start(Script::Respond(response("200 OK", &[JSON], b"{}"))).await;
+        // A name whose only address is refused.
+        let got = transport(Scripted::new(&[&["10.0.0.1"]]))
+            .fetch(&s.url("/client"))
+            .await;
+        assert_eq!(got, Err(FetchError::Address));
+        // A name with one refused address among allowed ones is refused
+        // whole (invariant 32: every address of a name).
+        let got = transport(Scripted::new(&[&["127.0.0.1", "169.254.169.254"]]))
+            .fetch(&s.url("/client"))
+            .await;
+        assert_eq!(got, Err(FetchError::Address));
+        assert_eq!(s.requests(), 0, "nothing connected");
+        // IP literals skip the resolver and are checked all the same.
+        let port = s.addr.port();
+        for host in [
+            "10.0.0.1",
+            "[::ffff:10.0.0.1]",
+            "[fd00::1]",
+            "169.254.169.254",
+        ] {
+            let resolver = Scripted::loopback();
+            let url = Url::parse(&format!("http://{host}:{port}/client")).unwrap();
+            let got = transport(resolver.clone()).fetch(&url).await;
+            assert_eq!(got, Err(FetchError::Address), "{host}");
+            assert_eq!(resolver.calls(), 0, "{host}");
+        }
+        // Control: the same server through an allowed address.
+        let got = transport(Scripted::loopback())
+            .fetch(&s.url("/client"))
+            .await;
+        assert!(got.is_ok(), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn non_json_content_type_is_refused() {
+        for (ct, ok) in [
+            (Some("application/json"), true),
+            (Some("application/json; charset=utf-8"), true),
+            (Some("Application/JSON"), true),
+            (Some("application/oauth-client+json"), true),
+            (Some("text/html"), false),
+            (Some("text/json"), false),
+            (Some("application/jsonx"), false),
+            (Some("text/plain; x=application/json"), false),
+            (None, false),
+        ] {
+            let header = ct.map(|c| format!("Content-Type: {c}"));
+            let headers: Vec<&str> = header.iter().map(String::as_str).collect();
+            let s = Server::start(Script::Respond(response("200 OK", &headers, b"{}"))).await;
+            let got = transport(Scripted::loopback())
+                .fetch(&s.url("/client"))
+                .await;
+            if ok {
+                assert!(got.is_ok(), "{ct:?}: {got:?}");
+            } else {
+                assert_eq!(got, Err(FetchError::ContentType), "{ct:?}");
+            }
+        }
+    }
+
+    /// Sets the proxy variables for its life, and puts back what was
+    /// there. The environment is the process's: `NO_PROXY` keeps every
+    /// loopback name and address off the proxy, so another test that
+    /// builds a client meanwhile, against Dex or the controlled provider
+    /// on 127.0.0.1, is not routed through it.
+    struct ProxyEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl ProxyEnv {
+        fn set(proxy: &str) -> Self {
+            let vars = [
+                ("HTTP_PROXY", proxy),
+                ("http_proxy", proxy),
+                ("HTTPS_PROXY", proxy),
+                ("https_proxy", proxy),
+                ("ALL_PROXY", proxy),
+                ("all_proxy", proxy),
+                ("NO_PROXY", "127.0.0.1,localhost,::1"),
+                ("no_proxy", "127.0.0.1,localhost,::1"),
+            ];
+            let saved = vars
+                .iter()
+                .map(|(k, _)| (*k, std::env::var_os(k)))
+                .collect();
+            for (k, v) in vars {
+                std::env::set_var(k, v);
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for ProxyEnv {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn env_proxy_is_ignored() {
+        let origin = Server::start(Script::Respond(response("200 OK", &[JSON], b"{}"))).await;
+        let proxy = Server::start(Script::Respond(response("502 Bad Gateway", &[], b""))).await;
+        let _env = ProxyEnv::set(&format!("http://{}", proxy.addr));
+        // Control: a default client built now does go to the proxy, so the
+        // variables are in effect and the assertion below can fail.
+        let _ = reqwest::Client::builder()
+            .build()
+            .unwrap()
+            .get(origin.url("/client"))
+            .send()
+            .await;
+        assert_eq!(proxy.requests(), 1, "the control client used the proxy");
+        let got = transport(Scripted::loopback())
+            .fetch(&origin.url("/client"))
+            .await;
+        assert!(got.is_ok(), "{got:?}");
+        assert_eq!(proxy.requests(), 1, "the transport did not");
+        assert_eq!(origin.requests(), 1);
+    }
+}
