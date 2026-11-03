@@ -2,7 +2,7 @@
 //! cache, the attempt interval, shared fetches and the in-flight cap
 //! (invariants 33 and 35; D60, D61).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -21,6 +21,8 @@ pub(crate) struct Settings {
     pub(crate) floor: Duration,
     pub(crate) ceiling: Duration,
     pub(crate) capacity: usize,
+    /// The most attempts remembered; the oldest is forgotten first.
+    pub(crate) attempt_capacity: usize,
     pub(crate) max_in_flight: usize,
 }
 
@@ -32,6 +34,7 @@ impl Default for Settings {
             floor: super::CACHE_FLOOR,
             ceiling: super::CACHE_CEILING,
             capacity: super::CACHE_CAPACITY,
+            attempt_capacity: super::ATTEMPT_CAPACITY,
             max_in_flight: super::MAX_IN_FLIGHT,
         }
     }
@@ -125,11 +128,71 @@ struct Entry {
 /// `None` until it does.
 type Outcome = Option<Result<Arc<Document>, ResolveError>>;
 
+/// An attempt: when, on the monotonic reading, and its place in
+/// [`Attempts::order`].
+#[derive(Clone, Copy)]
+struct Stamp {
+    at: Duration,
+    seq: u64,
+}
+
+/// The attempts the interval is decided from, at most `attempt_capacity`
+/// of them (D60). Stamps are made in time order,
+/// under the lock, so the oldest is at the front of `order`: expired ones
+/// are popped from there, and past the cap the oldest is forgotten. Each
+/// stamp is pushed once and popped once, so a request's work is O(1)
+/// amortised, whatever the map holds.
+#[derive(Default)]
+struct Attempts {
+    /// The last attempt for each id.
+    last: HashMap<Arc<str>, Stamp>,
+    /// Every stamp still counted against the cap, oldest first. An entry
+    /// whose `seq` is no longer the id's in `last` is stale: dropped when
+    /// it reaches the front.
+    order: VecDeque<(u64, Arc<str>)>,
+    next: u64,
+}
+
+impl Attempts {
+    /// Whether `id` was attempted within `interval` of `now`.
+    fn recent(&self, id: &str, now: Duration, interval: Duration) -> bool {
+        self.last.get(id).is_some_and(|s| now < s.at + interval)
+    }
+
+    /// Stamps `id` at `now`, first dropping expired stamps from the front
+    /// and then, at the cap, the oldest; answers the stamp's `seq`.
+    fn stamp(&mut self, id: &str, now: Duration, interval: Duration, cap: usize) -> u64 {
+        while let Some((seq, oldest)) = self.order.front() {
+            match self.last.get(oldest) {
+                Some(s) if s.seq == *seq && now < s.at + interval => break,
+                _ => self.pop_front(),
+            }
+        }
+        while self.order.len() >= cap.max(1) {
+            self.pop_front();
+        }
+        let seq = self.next;
+        self.next += 1;
+        let id: Arc<str> = Arc::from(id);
+        self.order.push_back((seq, id.clone()));
+        self.last.insert(id, Stamp { at: now, seq });
+        seq
+    }
+
+    /// Drops the oldest entry of `order`, and its stamp if still current.
+    fn pop_front(&mut self) {
+        if let Some((seq, id)) = self.order.pop_front() {
+            if self.last.get(&id).is_some_and(|s| s.seq == seq) {
+                self.last.remove(&id);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     entries: HashMap<String, Entry>,
-    /// The last attempt for each id, on the monotonic reading.
-    attempts: HashMap<String, Duration>,
+    attempts: Attempts,
     /// The fetch in flight for each id.
     in_flight: HashMap<String, watch::Receiver<Outcome>>,
 }
@@ -245,8 +308,9 @@ impl Resolver {
     /// Decides what a request for `id` does, and for a fetch stamps the
     /// attempt and marks it in flight, all under one lock.
     fn step(&self, id: &str) -> Step {
-        let now = self.clock.monotonic();
         let mut s = self.lock();
+        // Read under the lock, so stamps are made in time order.
+        let now = self.clock.monotonic();
         if let Some(e) = s.entries.get(id) {
             if now < e.until {
                 return Step::Answer(Ok(e.document.clone()));
@@ -255,10 +319,8 @@ impl Resolver {
         if let Some(rx) = s.in_flight.get(id) {
             return Step::Wait(rx.clone());
         }
-        if s.attempts
-            .get(id)
-            .is_some_and(|t| now < *t + self.settings.attempt_interval)
-        {
+        let interval = self.settings.attempt_interval;
+        if s.attempts.recent(id, now, interval) {
             return Step::Answer(Err(ResolveError::Throttled));
         }
         if s.in_flight.len() >= self.settings.max_in_flight {
@@ -266,13 +328,8 @@ impl Resolver {
         }
         // An expired entry is never used, whatever the fetch answers.
         s.entries.remove(id);
-        // Stamps older than the interval decide nothing: dropped once the
-        // map outgrows the cache, so free ids cannot grow it without bound.
-        if s.attempts.len() >= self.settings.capacity {
-            let interval = self.settings.attempt_interval;
-            s.attempts.retain(|_, t| now < *t + interval);
-        }
-        s.attempts.insert(id.to_string(), now);
+        s.attempts
+            .stamp(id, now, interval, self.settings.attempt_capacity);
         let (tx, rx) = watch::channel(None);
         s.in_flight.insert(id.to_string(), rx);
         Step::Fetch(tx, now)
@@ -306,6 +363,14 @@ impl Resolver {
     #[cfg(test)]
     pub(crate) fn cached(&self) -> usize {
         self.lock().entries.len()
+    }
+
+    /// How many attempts are remembered, and how many entries hold the
+    /// attempt order (stale ones included).
+    #[cfg(test)]
+    pub(crate) fn stamps(&self) -> (usize, usize) {
+        let s = self.lock();
+        (s.attempts.last.len(), s.attempts.order.len())
     }
 }
 
@@ -583,6 +648,36 @@ mod tests {
             );
         }
         assert_eq!(r.resolver.cached(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_attempt_map_holds_its_cap_under_many_distinct_ids() {
+        // Distinct failing ids at one instant, so none expires: the worst
+        // case for the map. It never holds more than the cap, and the
+        // newest stamp still throttles.
+        let cap = super::super::ATTEMPT_CAPACITY;
+        let r = rig(Settings::default());
+        let id = |i: usize| format!("https://client.example/app{i}");
+        for i in 0..cap * 5 {
+            assert!(matches!(
+                r.resolver.resolve(&id(i)).await,
+                Err(ResolveError::Fetch(_))
+            ));
+            let (last, order) = r.resolver.stamps();
+            assert!(last <= cap && order <= cap, "after {i}: {last}, {order}");
+        }
+        assert_eq!(r.resolver.stamps(), (cap, cap));
+        let newest = id(cap * 5 - 1);
+        assert_eq!(
+            r.resolver.resolve(&newest).await,
+            Err(ResolveError::Throttled)
+        );
+        // The oldest was forgotten: fetched again, inside the interval.
+        assert!(matches!(
+            r.resolver.resolve(&id(0)).await,
+            Err(ResolveError::Fetch(_))
+        ));
+        assert_eq!(r.fake.calls(&id(0)), 2);
     }
 
     #[tokio::test]

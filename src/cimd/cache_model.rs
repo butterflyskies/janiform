@@ -204,11 +204,96 @@ fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
     })
 }
 
+/// The attempt cap (D60), apart from the cache: more failing ids than the
+/// cap, and short clock steps. The model is the attempts in the order
+/// made: an attempt older than 10 s is dropped, and at the cap the oldest
+/// is forgotten before the new one is kept. The map never holds more than
+/// the cap.
+const CAP: usize = 3;
+
+#[derive(Debug, Clone)]
+enum CapOp {
+    Advance(u64),
+    Resolve(usize),
+}
+
+fn cap_op() -> impl Strategy<Value = CapOp> {
+    prop_oneof![
+        1 => (0u64..=12).prop_map(CapOp::Advance),
+        4 => (0usize..8).prop_map(CapOp::Resolve),
+    ]
+}
+
+fn run_cap(ops: Vec<CapOp>) -> Result<(), TestCaseError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let fake = FakeTransport::new();
+        let clock = Arc::new(ManualClock::new(t0));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let settings = Settings {
+            attempt_capacity: CAP,
+            ..Settings::default()
+        };
+        let resolver = Resolver::new(fake.clone(), dyn_clock, settings);
+        // (id, seconds from t0), oldest first.
+        let mut model: std::collections::VecDeque<(usize, u64)> = Default::default();
+        let mut now = 0u64;
+        let mut fetches = 0usize;
+        for (step, op) in ops.into_iter().enumerate() {
+            match op {
+                CapOp::Advance(s) => {
+                    clock.advance(Duration::from_secs(s));
+                    now += s;
+                }
+                CapOp::Resolve(i) => {
+                    let id = format!("https://cap.example/app{i}");
+                    let want = if model.iter().any(|&(j, t)| j == i && now < t + 10) {
+                        Seen::Throttled
+                    } else {
+                        while model.front().is_some_and(|&(_, t)| now >= t + 10) {
+                            model.pop_front();
+                        }
+                        while model.len() >= CAP {
+                            model.pop_front();
+                        }
+                        model.push_back((i, now));
+                        fetches += 1;
+                        // Nothing served: the fake's 404.
+                        Seen::FetchFailed
+                    };
+                    let got = seen(resolver.resolve(&id).await);
+                    prop_assert_eq!(&got, &want, "step {} at {}s, {}", step, now, id);
+                    prop_assert_eq!(fake.all_calls(), fetches, "fetches after step {}", step);
+                    let (last, order) = resolver.stamps();
+                    prop_assert!(
+                        last <= CAP && order <= CAP,
+                        "step {}: {}, {}",
+                        step,
+                        last,
+                        order
+                    );
+                    prop_assert_eq!(last, model.len(), "stamps after step {}", step);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
 
     #[test]
     fn the_resolver_matches_the_model(ops in proptest::collection::vec(op(), 1..60)) {
         run(ops)?;
+    }
+
+    #[test]
+    fn the_attempt_map_never_exceeds_its_cap(ops in proptest::collection::vec(cap_op(), 1..80)) {
+        run_cap(ops)?;
     }
 }

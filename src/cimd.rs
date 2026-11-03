@@ -75,6 +75,11 @@ pub(crate) const MAX_IN_FLIGHT: usize = 16;
 /// (D60).
 pub(crate) const ATTEMPT_INTERVAL: Duration = Duration::from_secs(10);
 
+/// The most attempts one instance remembers for the attempt interval
+/// (D60): past it the oldest is forgotten, so the memory and the work per
+/// request stay bounded whatever ids arrive.
+pub(crate) const ATTEMPT_CAPACITY: usize = 1_000;
+
 /// A document's cache lifetime when its response names none (D61).
 pub(crate) const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
 
