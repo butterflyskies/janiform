@@ -160,8 +160,8 @@ impl Attempts {
     }
 
     /// Stamps `id` at `now`, first dropping expired stamps from the front
-    /// and then, at the cap, the oldest; answers the stamp's `seq`.
-    fn stamp(&mut self, id: &str, now: Duration, interval: Duration, cap: usize) -> u64 {
+    /// and then, at the cap, the oldest.
+    fn stamp(&mut self, id: &str, now: Duration, interval: Duration, cap: usize) {
         while let Some((seq, oldest)) = self.order.front() {
             match self.last.get(oldest) {
                 Some(s) if s.seq == *seq && now < s.at + interval => break,
@@ -176,7 +176,6 @@ impl Attempts {
         let id: Arc<str> = Arc::from(id);
         self.order.push_back((seq, id.clone()));
         self.last.insert(id, Stamp { at: now, seq });
-        seq
     }
 
     /// Drops the oldest entry of `order`, and its stamp if still current.
@@ -212,8 +211,8 @@ pub(crate) struct Resolver {
 enum Step {
     Answer(Result<Arc<Document>, ResolveError>),
     Wait(watch::Receiver<Outcome>),
-    /// Fetch, with the monotonic reading and the attempt's `seq`.
-    Fetch(watch::Sender<Outcome>, Duration, u64),
+    /// Fetch, with the monotonic reading.
+    Fetch(watch::Sender<Outcome>, Duration),
 }
 
 /// Ends a fetch however its caller leaves: the id is no longer in flight,
@@ -264,7 +263,7 @@ impl Resolver {
             return Err(ResolveError::Fetch(FetchError::Address));
         };
         let step = self.step(client_id);
-        let (tx, at, seq) = match step {
+        let (tx, at) = match step {
             Step::Answer(answer) => return answer,
             Step::Wait(mut rx) => {
                 return match rx.wait_for(Option::is_some).await {
@@ -273,7 +272,7 @@ impl Resolver {
                     Err(_) => Err(ResolveError::Throttled),
                 };
             }
-            Step::Fetch(tx, at, seq) => (tx, at, seq),
+            Step::Fetch(tx, at) => (tx, at),
         };
         let _in_flight = InFlight {
             resolver: self,
@@ -293,7 +292,7 @@ impl Resolver {
                     // client's users out (D60). The stamp is cleared only
                     // here, after the fetch, so a fetch whose caller went
                     // away keeps it.
-                    self.unstamp(client_id, seq);
+                    self.unstamp(client_id);
                     Ok(document)
                 }
             },
@@ -336,20 +335,22 @@ impl Resolver {
         }
         // An expired entry is never used, whatever the fetch answers.
         s.entries.remove(id);
-        let seq = s
-            .attempts
+        s.attempts
             .stamp(id, now, interval, self.settings.attempt_capacity);
         let (tx, rx) = watch::channel(None);
         s.in_flight.insert(id.to_string(), rx);
-        Step::Fetch(tx, now, seq)
+        Step::Fetch(tx, now)
     }
 
-    /// Forgets the attempt `seq` for `id`, unless a later one replaced it.
-    fn unstamp(&self, id: &str, seq: u64) {
-        let mut s = self.lock();
-        if s.attempts.last.get(id).is_some_and(|st| st.seq == seq) {
-            s.attempts.last.remove(id);
-        }
+    /// Forgets the attempt for `id` that this fetch stamped. No other can
+    /// have replaced it: from the stamp in [`Resolver::step`] to here the
+    /// id is in flight (its [`InFlight`] guard is dropped only after
+    /// this), so every other request for it waits on this fetch instead of
+    /// stamping. The id's stamp is this fetch's, or already forgotten at
+    /// the cap. Its entry in the order is left stale, and dropped when it
+    /// reaches the front.
+    fn unstamp(&self, id: &str) {
+        self.lock().attempts.last.remove(id);
     }
 
     /// Caches `document` for `id` until `until`, making room when the cache
