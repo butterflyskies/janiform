@@ -236,7 +236,12 @@ impl Janiform {
     /// [`ProviderConfig::redirect_url`] or of a resource on the issuer's
     /// origin, or a prefix of it, so the app could not answer there: with
     /// sign-in nested at `/auth` (redirect URL `…/auth/callback`), an
-    /// issuer `…/auth` is refused, and `…/oauth` or `…/authx` is not.
+    /// issuer `…/auth` is refused, and `…/oauth` or `…/authx` is not. With
+    /// [`Janiform::with_client_metadata_documents`],
+    /// [`ConfigError::ClientScope`] for a ceiling scope the server's
+    /// declaration lacks, and [`ConfigError::ClientResource`] for a
+    /// ceiling resource it does not issue for, each naming the client
+    /// `client metadata documents`.
     pub fn compose(&self, app: axum::Router) -> Result<axum::Router, ConfigError> {
         let server = self
             .authorization_server
@@ -277,6 +282,11 @@ impl Janiform {
                     path: url.path().to_string(),
                 });
             }
+        }
+        // Here, not when either was given, so a server given again after
+        // the ceiling is checked too.
+        if let Some(setup) = &self.client_metadata_documents {
+            Self::check_ceiling(server, &setup.policy)?;
         }
         let endpoint = Arc::new(token::Endpoint {
             server: server.clone(),
@@ -320,20 +330,16 @@ impl Janiform {
     /// increment 4; D58, name provisional): a `client_id` that is an
     /// `https` URL and names no pre-registered client is resolved by
     /// fetching its document, under `policy`'s ceiling of scopes and
-    /// resources (D55). Without it nothing is ever fetched. Give it after
-    /// [`Janiform::with_authorization_server`] and before
-    /// [`Janiform::compose`].
+    /// resources (D55). Without it nothing is ever fetched. Give it before
+    /// [`Janiform::compose`], before or after
+    /// [`Janiform::with_authorization_server`]: `compose` checks the
+    /// ceiling against the server it is given last.
     ///
     /// # Errors
     ///
     /// [`ConfigError::ZeroSizeCap`] for a
-    /// [`ClientMetadataDocuments::max_document_bytes`] of zero;
-    /// [`ConfigError::NoAuthorizationServer`] without
-    /// [`Janiform::with_authorization_server`];
-    /// [`ConfigError::ClientScope`] for a ceiling scope the declaration
-    /// lacks, and [`ConfigError::ClientResource`] for a ceiling resource
-    /// the authorization server does not issue for, each naming the client
-    /// `client metadata documents`.
+    /// [`ClientMetadataDocuments::max_document_bytes`] of zero. The
+    /// ceiling's errors are [`Janiform::compose`]'s.
     pub fn with_client_metadata_documents(
         self,
         policy: ClientMetadataDocuments,
@@ -354,21 +360,28 @@ impl Janiform {
         self.with_setup(cimd::Setup { policy, transport })
     }
 
-    /// Checks the ceiling against the authorization server, as
-    /// [`issuer::AuthorizationServer::with_clients`] checks a client's
-    /// (invariant 39), and keeps `setup`.
+    /// Checks what `setup` holds alone, and keeps it; the ceiling is
+    /// checked against the authorization server in
+    /// [`Janiform::compose`], so the order of the builders does not
+    /// matter.
     fn with_setup(mut self, setup: cimd::Setup) -> Result<Self, ConfigError> {
-        const CLIENT: &str = "client metadata documents";
         if setup.policy.max_document_bytes == 0 {
             return Err(ConfigError::ZeroSizeCap {
                 setting: "max_document_bytes",
             });
         }
-        let server = self
-            .authorization_server
-            .as_ref()
-            .ok_or(ConfigError::NoAuthorizationServer)?;
-        let policy = &setup.policy;
+        self.client_metadata_documents = Some(setup);
+        Ok(self)
+    }
+
+    /// The CIMD ceiling checked against `server`, as
+    /// [`issuer::AuthorizationServer::with_clients`] checks a client's
+    /// (invariant 39): each scope declared, each resource configured.
+    fn check_ceiling(
+        server: &issuer::AuthorizationServer,
+        policy: &ClientMetadataDocuments,
+    ) -> Result<(), ConfigError> {
+        const CLIENT: &str = "client metadata documents";
         if let Some(scope) = policy.scopes.iter().find(|s| !server.scopes.is_declared(s)) {
             return Err(ConfigError::ClientScope {
                 client: CLIENT.to_string(),
@@ -385,8 +398,7 @@ impl Janiform {
                 resource: resource.clone(),
             });
         }
-        self.client_metadata_documents = Some(setup);
-        Ok(self)
+        Ok(())
     }
 
     /// Rotates the authorization server's signing key at once, for every

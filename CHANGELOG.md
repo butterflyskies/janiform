@@ -10,11 +10,12 @@ release has to change.
 - Client registration by Client ID Metadata Documents (#25 increment 4;
   invariants 32 to 42, D55 to D71, proposed; the draft is
   draft-ietf-oauth-client-id-metadata-document-03). Off unless the host
-  calls `Janiform::with_client_metadata_documents(policy)` after
-  `with_authorization_server` (names provisional, D58); it fails with
-  `ConfigError::ClientScope` or `ConfigError::ClientResource`, naming
-  the client `client metadata documents`, for a ceiling scope not
-  declared or a resource not configured. `ClientMetadataDocuments` holds
+  calls `Janiform::with_client_metadata_documents(policy)` before
+  `compose`, in either order with `with_authorization_server` (names
+  provisional, D58); `compose` fails with `ConfigError::ClientScope` or
+  `ConfigError::ClientResource`, naming the client `client metadata
+  documents`, for a ceiling scope the server it holds does not declare
+  or a resource it is not configured with. `ClientMetadataDocuments` holds
   the ceiling of scopes and resources every CIMD client may have, with
   no default, whatever its document claims (D55), and the document size
   cap, `DEFAULT_MAX_DOCUMENT_BYTES`, 5,120 bytes (D60); a cap of zero

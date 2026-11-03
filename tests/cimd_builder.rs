@@ -46,8 +46,9 @@ fn bare() -> Janiform {
 }
 
 /// `jf` with an authorization server for `resources`, declaring
-/// `notes:read` only.
+/// `notes:read` only, its client `web` allowed the first resource.
 fn with_server<const N: usize>(jf: Janiform, resources: [&str; N]) -> Janiform {
+    let first = resources[0];
     jf.with_authorization_server(
         AuthorizationServerConfig::new(ISSUER, resources),
         Scopes::new(
@@ -57,7 +58,7 @@ fn with_server<const N: usize>(jf: Janiform, resources: [&str; N]) -> Janiform {
         .unwrap(),
         Clients::new([Client::public("web", ["https://web.example/cb"])
             .scopes(["notes:read"])
-            .resources([MCP])])
+            .resources([first])])
         .unwrap(),
         Arc::new(MemoryGrantStore::default()),
         Arc::new(MemorySigningKeyStore::default()),
@@ -208,6 +209,48 @@ async fn the_public_builder_turns_cimd_on_and_refuses_a_loopback_literal_unfetch
         token_error(&off, "https://meta.example/app").await,
         "invalid_client"
     );
+}
+
+#[test]
+fn the_ceiling_is_checked_against_the_server_compose_is_given() {
+    let files = "https://app.test/files";
+    let resource_of = |err: Option<ConfigError>| match err {
+        Some(ConfigError::ClientResource { client, resource }) => (client, resource),
+        other => panic!("{other:?}"),
+    };
+    // CIMD first, then a server that does not issue for the ceiling's
+    // resource: refused at compose.
+    let jf = with_server(
+        bare().with_client_metadata_documents(ceiling()).unwrap(),
+        [files],
+    );
+    assert_eq!(
+        resource_of(jf.compose(Router::new()).err()),
+        ("client metadata documents".to_string(), MCP.to_string())
+    );
+    // A server, CIMD, then the server given again without the resource:
+    // the second server is the one checked.
+    let jf = with_server(
+        with_server(bare(), [MCP])
+            .with_client_metadata_documents(ceiling())
+            .unwrap(),
+        [files],
+    );
+    assert_eq!(
+        resource_of(jf.compose(Router::new()).err()),
+        ("client metadata documents".to_string(), MCP.to_string())
+    );
+    // Controls: CIMD first, then a server that does issue for it; and the
+    // usual order.
+    let jf = with_server(
+        bare().with_client_metadata_documents(ceiling()).unwrap(),
+        [MCP],
+    );
+    assert!(jf.compose(Router::new()).is_ok());
+    let jf = with_server(bare(), [MCP])
+        .with_client_metadata_documents(ceiling())
+        .unwrap();
+    assert!(jf.compose(Router::new()).is_ok());
 }
 
 #[test]

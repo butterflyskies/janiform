@@ -931,43 +931,43 @@ fn the_ceiling_must_be_declared_and_configured() {
             Arc::default(),
         )
     };
-    let err = base()
-        .with_client_metadata_documents_over(
-            ClientMetadataDocuments::new()
-                .scopes(["admin"])
-                .resources([MCP]),
-            fake.clone(),
-        )
-        .err();
+    // Each is refused at `compose`, which checks the ceiling against the
+    // server it holds then (P3-4).
+    let composed = |policy: ClientMetadataDocuments| {
+        base()
+            .with_client_metadata_documents_over(policy, fake.clone())
+            .unwrap()
+            .compose(Router::new())
+            .err()
+    };
+    let err = composed(
+        ClientMetadataDocuments::new()
+            .scopes(["admin"])
+            .resources([MCP]),
+    );
     assert!(
         matches!(err, Some(ConfigError::ClientScope { ref scope, .. }) if scope == "admin"),
         "{err:?}"
     );
-    let err = base()
-        .with_client_metadata_documents_over(
-            ClientMetadataDocuments::new()
-                .scopes(["notes:read"])
-                .resources(["https://app.test/other"]),
-            fake.clone(),
-        )
-        .err();
+    let err = composed(
+        ClientMetadataDocuments::new()
+            .scopes(["notes:read"])
+            .resources(["https://app.test/other"]),
+    );
     assert!(
         matches!(err, Some(ConfigError::ClientResource { .. })),
         "{err:?}"
     );
     let err = handle(Arc::default(), Arc::new(ManualClock::new(t0())))
         .with_client_metadata_documents_over(policy(), fake.clone())
+        .unwrap()
+        .compose(Router::new())
         .err();
     assert!(
         matches!(err, Some(ConfigError::NoAuthorizationServer)),
         "{err:?}"
     );
-    assert!(
-        base()
-            .with_client_metadata_documents_over(policy(), fake)
-            .is_ok(),
-        "control"
-    );
+    assert!(composed(policy()).is_none(), "control");
 }
 
 #[tokio::test]
