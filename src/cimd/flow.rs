@@ -120,6 +120,14 @@ struct Flow {
 }
 
 fn handle(sessions: Arc<MemorySessionStore>, clock: Arc<ManualClock>) -> Janiform {
+    handle_audited(sessions, clock, AuditMode::DiagnosticOnly)
+}
+
+fn handle_audited(
+    sessions: Arc<MemorySessionStore>,
+    clock: Arc<ManualClock>,
+    audit: AuditMode,
+) -> Janiform {
     let provider = ProviderConfig::new(UPSTREAM, "app", "https://app.test/auth/callback");
     let clock: Arc<dyn Clock> = clock;
     Janiform::new(
@@ -128,7 +136,7 @@ fn handle(sessions: Arc<MemorySessionStore>, clock: Arc<ManualClock>) -> Janifor
             session_ttl: Duration::from_secs(3600),
         },
         sessions,
-        AuditMode::DiagnosticOnly,
+        audit,
     )
     .unwrap()
     .with_clock(clock)
@@ -1256,4 +1264,78 @@ async fn a_long_fetched_id_is_logged_cut_on_every_route() {
         &message("issuance limit reached"),
         "client",
     );
+}
+
+/// An audit sink that keeps every record and never fails.
+#[derive(Default)]
+struct Records(Mutex<Vec<crate::AuditRecord>>);
+
+impl crate::AuditSink for Records {
+    fn write(&self, rec: crate::AuditRecord) -> crate::BoxFut<'_, Result<(), crate::AuditError>> {
+        self.0.lock().unwrap().push(rec);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct Proceed;
+
+impl crate::OnAuditFailure for Proceed {
+    fn decide(&self, _: crate::AuditPoint, _: &crate::AuditError) -> crate::OnFail {
+        crate::OnFail::Proceed
+    }
+}
+
+/// D69: a log line cuts the id, an audit record keeps it whole. The long
+/// id's flow under `AuditMode::Required`: the consent answer's record and
+/// both of `/token`'s, refused and issued, carry the 300 characters.
+#[tokio::test]
+async fn a_long_fetched_id_is_audited_whole() {
+    let sink = Arc::new(Records::default());
+    let fake = FakeTransport::new();
+    let sessions = Arc::new(MemorySessionStore::default());
+    let grants = Arc::new(MemoryGrantStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let audit = AuditMode::Required {
+        sink: sink.clone(),
+        on_fail: Arc::new(Proceed),
+    };
+    let router = with_server(
+        handle_audited(sessions.clone(), clock.clone(), audit),
+        clients(),
+        grants.clone(),
+    )
+    .with_client_metadata_documents_over(policy(), fake.clone())
+    .unwrap()
+    .compose(Router::new())
+    .unwrap();
+    let f = Flow {
+        router,
+        fake,
+        sessions,
+        grants,
+        clock,
+    };
+    let id = format!("https://meta.example/{}", "a".repeat(300 - 21));
+    serve(&f, &id, "Notes", &[CB]);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut b, &id, CB).await;
+    let junk = redeem(&f, &redeem_form(&id, "no-such-code", CB), &[]).await;
+    assert_eq!(junk.status, StatusCode::BAD_REQUEST, "{}", junk.body);
+    let ok = redeem(&f, &redeem_form(&id, &code, CB), &[]).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+
+    use crate::{AuditOutcome, AuditPoint};
+    let records = sink.0.lock().unwrap().clone();
+    let whole = Some(ClientId::new(id.as_str()));
+    for (point, outcome) in [
+        (AuditPoint::Authorize, AuditOutcome::Ok),
+        (AuditPoint::Token, AuditOutcome::Rejected),
+        (AuditPoint::Token, AuditOutcome::Ok),
+    ] {
+        let rec = records
+            .iter()
+            .find(|r| r.point == point && r.outcome == outcome)
+            .unwrap_or_else(|| panic!("no {point:?} {outcome:?} record of {}", records.len()));
+        assert_eq!(rec.client_id, whole, "{point:?} {outcome:?}");
+    }
 }
