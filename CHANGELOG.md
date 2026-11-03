@@ -15,7 +15,8 @@ release has to change.
   `charge_issuance` contract allows, so it holds only the shares charged
   within one share window.
 - Client registration by Client ID Metadata Documents (#25 increment 4;
-  invariants 32 to 42, D55 to D73, proposed but D57, D72 and D73, decided; the draft is
+  invariants 32 to 42 and D55 to D73, all proposed except D57, D72
+  and D73, which are decided; the draft is
   draft-ietf-oauth-client-id-metadata-document-03). Off unless the host
   calls `Janiform::with_client_metadata_documents(policy)` before
   `compose`, in either order with `with_authorization_server` (names
