@@ -225,15 +225,27 @@ impl Cimd {
     }
 }
 
-/// The client name a consent page shows (D67): control and bidirectional
-/// formatting characters removed, then cut to [`MAX_SHOWN_NAME_CHARS`]
-/// characters. It is still the client's own claim, and still escaped
-/// wherever it is placed.
+/// The client name a consent page shows (D67): control, bidirectional
+/// formatting and zero-width characters and the line and paragraph
+/// separators removed, then cut to [`MAX_SHOWN_NAME_CHARS`] characters.
+/// It is still the client's own claim, and still escaped wherever it is
+/// placed.
 pub(crate) fn shown_name(name: &str) -> String {
     name.chars()
-        .filter(|c| !c.is_control() && !bidi_format(*c))
+        .filter(|c| !c.is_control() && !bidi_format(*c) && !invisible(*c))
         .take(MAX_SHOWN_NAME_CHARS)
         .collect()
+}
+
+/// The zero-width characters (U+200B space, U+200C non-joiner, U+200D
+/// joiner, U+2060 word joiner, U+FEFF no-break space) and the line and
+/// paragraph separators (U+2028, U+2029): none of them is a control, and
+/// each can hide or break a name's look.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 /// The most characters of a client's name a consent page shows (D67).

@@ -621,7 +621,11 @@ async fn consent_page_shows_claimed_name_hosts_and_warning() {
         ..Opts::default()
     })
     .await;
-    let long = format!("Ac\u{202E}me\u{0007} {}", "x".repeat(100));
+    // Control, bidi, zero-width and separator characters, all removed.
+    let long = format!(
+        "A\u{200B}c\u{202E}m\u{200C}e\u{200D}\u{0007}\u{2060}\u{FEFF}\u{2028}\u{2029} {}",
+        "x".repeat(100)
+    );
     serve(&f, CIMD, &long, &[CB]);
     serve(&f, cli, "Tool", &["http://127.0.0.1/callback"]);
     let mut b = Browser::signed_in(&f, ALICE).await;

@@ -141,8 +141,9 @@ pub struct ConsentView {
     /// `client metadata document` (#25 increment 4).
     pub registration: &'static str,
     /// For a client registered by metadata document, the name its document
-    /// gives itself (D67), with control and bidirectional formatting
-    /// characters removed and cut to 64 characters. Untrusted all the
+    /// gives itself (D67), with control, bidirectional formatting and
+    /// zero-width characters and the line and paragraph separators
+    /// removed, and cut to 64 characters. Untrusted all the
     /// same: the client wrote it, and anyone can publish a document, so a
     /// renderer must present it as the client's own claim, beside
     /// [`ConsentView::client_id_host`], and HTML-escape it. `None` for a
