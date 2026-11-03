@@ -820,6 +820,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_attempt_cap_of_one_remembers_one_attempt() {
+        // The cap is held exactly at its smallest: a second failing id
+        // forgets the first, which is fetched again inside its interval.
+        let r = rig(Settings {
+            attempt_capacity: 1,
+            ..Settings::default()
+        });
+        let (a, b) = ("https://client.example/a", "https://client.example/b");
+        for id in [a, b] {
+            assert!(matches!(
+                r.resolver.resolve(id).await,
+                Err(ResolveError::Fetch(_))
+            ));
+            assert_eq!(r.resolver.stamps(), (1, 1), "after {id}");
+        }
+        assert_eq!(r.resolver.resolve(b).await, Err(ResolveError::Throttled));
+        assert!(matches!(
+            r.resolver.resolve(a).await,
+            Err(ResolveError::Fetch(_))
+        ));
+        assert_eq!((r.fake.calls(a), r.fake.calls(b)), (2, 1));
+    }
+
+    #[tokio::test]
     async fn a_stale_attempt_never_clears_a_newer_one() {
         // `x` succeeds (its stamp cleared, its queue entry left stale),
         // then fails (a newer stamp). When the stale entry reaches the
