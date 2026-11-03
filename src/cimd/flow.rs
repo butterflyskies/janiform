@@ -1053,3 +1053,115 @@ async fn no_body_in_logs() {
         }
     }
 }
+
+/// Invariant 42 for an id short enough to be fetched and long enough to be
+/// cut: 300 characters, logged as its first 128 and `...` by every line
+/// that names it, the fetch's, `/authorize`'s state warning, the consent
+/// answer's audit event, and `/token`'s audit events and its issuance
+/// line. Each of those lines is shown present, cut, so the absence of the
+/// whole id cannot pass because nothing was logged. (`no_body_in_logs`
+/// uses an id over 2,048 bytes, which is refused before it is logged.)
+#[tokio::test]
+async fn a_long_fetched_id_is_logged_cut_on_every_route() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let all = trace::CollectAll::default();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(all.clone()));
+
+    // One token request in the bucket, so a second code meets the limit.
+    let fake = FakeTransport::new();
+    let sessions = Arc::new(MemorySessionStore::default());
+    let grants = Arc::new(MemoryGrantStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let router = handle(sessions.clone(), clock.clone())
+        .with_authorization_server(
+            AuthorizationServerConfig::new(ISSUER, [MCP, FILES])
+                .with_issuance_rate(1)
+                .with_issuance_capacity(1)
+                .with_client_share(1, 1),
+            scopes(),
+            clients(),
+            grants.clone(),
+            Arc::new(MemorySigningKeyStore::default()),
+        )
+        .unwrap()
+        .with_client_metadata_documents_over(policy(), fake.clone())
+        .unwrap()
+        .compose(Router::new())
+        .unwrap();
+    let f = Flow {
+        router,
+        fake,
+        sessions,
+        grants,
+        clock,
+    };
+    let id = format!("https://meta.example/{}", "a".repeat(300 - 21));
+    assert_eq!(id.chars().count(), 300);
+    serve(&f, &id, "Notes", &[CB]);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let first = code(&f, &mut b, &id, CB).await;
+    let second = code(&f, &mut b, &id, CB).await;
+    let state = "s".repeat(crate::consent::MAX_STATE_BYTES + 1);
+    let over = format!(
+        "/oauth/authorize?{}",
+        encode(&[("client_id", &id), ("redirect_uri", CB), ("state", &state)])
+    );
+    assert_eq!(
+        b.get(&f.router, &over).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let junk = redeem(&f, &redeem_form(&id, "no-such-code", CB), &[]).await;
+    assert_eq!(junk.status, StatusCode::BAD_REQUEST, "{}", junk.body);
+    let ok = redeem(&f, &redeem_form(&id, &first, CB), &[]).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    let limited = redeem(&f, &redeem_form(&id, &second, CB), &[]).await;
+    assert_eq!(
+        limited.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        limited.body
+    );
+    assert_eq!(f.fake.calls(&id), 1);
+
+    let cut = format!("{}...", &id[..128]);
+    let events = all.0.lock().unwrap().clone();
+    for e in &events {
+        for v in e.values() {
+            assert!(!v.contains(&id), "the id logged whole: {e:?}");
+        }
+    }
+    let field = |e: &trace::Event, k: &str| e.get(k).cloned().unwrap_or_default();
+    let named = |what: &str, pick: &dyn Fn(&trace::Event) -> bool, key: &str| {
+        let n = events
+            .iter()
+            .filter(|e| pick(e) && field(e, key) == cut)
+            .count();
+        assert!(n > 0, "{what}: no line with the id cut; {events:#?}");
+    };
+    let message = |m: &'static str| move |e: &trace::Event| field(e, "message") == m;
+    let audit = |point: &'static str, outcome: &'static str| {
+        move |e: &trace::Event| {
+            field(e, "target") == "janiform::audit"
+                && field(e, "point") == point
+                && field(e, "outcome") == outcome
+        }
+    };
+    named(
+        "the fetch",
+        &message("client metadata document fetched"),
+        "client_id",
+    );
+    named(
+        "the state warning",
+        &message("authorize: state over MAX_STATE_BYTES"),
+        "client_id",
+    );
+    named("the consent answer", &audit("authorize", "ok"), "client");
+    named("/token, refused", &audit("token", "rejected"), "client");
+    named("/token, issued", &audit("token", "ok"), "client");
+    named(
+        "/token, over the limit",
+        &message("issuance limit reached"),
+        "client",
+    );
+}

@@ -1143,7 +1143,10 @@ async fn charge(e: &Endpoint, client: &ClientId, now: SystemTime) -> Result<(), 
     {
         Ok(IssuanceCharge::Charged) => Ok(()),
         Ok(IssuanceCharge::Exhausted { retry_after }) => {
-            tracing::debug!(client = client.as_str(), "issuance limit reached");
+            tracing::debug!(
+                client = %crate::cimd::loggable(client.as_str()),
+                "issuance limit reached"
+            );
             Err(Failure::Limited(retry_after))
         }
         Ok(IssuanceCharge::ClockDisputed {
@@ -1220,9 +1223,13 @@ impl Endpoint {
     }
 }
 
-/// The `janiform::audit` event for one token request.
+/// The `janiform::audit` event for one token request. The client id is
+/// set before the code is checked, so a CIMD id of up to 2,048 bytes may
+/// reach here with a junk code: it is logged cut and escaped (invariant
+/// 42). The audit record keeps it whole.
 fn trace(outcome: Outcome, facts: &Seen) {
-    let client = facts.client.as_deref();
+    let client = facts.client.as_deref().map(crate::cimd::loggable);
+    let client = client.as_deref();
     match outcome {
         Outcome::Ok => tracing::info!(
             target: "janiform::audit",

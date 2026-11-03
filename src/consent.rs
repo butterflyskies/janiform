@@ -791,7 +791,7 @@ pub(crate) async fn authorize(
         // client and the length tell an operator which client to fix. The
         // state itself is the client's, and is not logged.
         tracing::warn!(
-            client_id,
+            client_id = %crate::cimd::loggable(client_id),
             state_len = state.map_or(0, str::len),
             max = MAX_STATE_BYTES,
             "authorize: state over MAX_STATE_BYTES"
@@ -1110,11 +1110,13 @@ impl Endpoint {
     }
 }
 
-/// The `janiform::audit` event for one consent answer.
+/// The `janiform::audit` event for one consent answer, the client id cut
+/// and escaped (invariant 42); the audit record keeps it whole.
 fn authorize_trace(outcome: Outcome, facts: &Facts) {
     let subject = facts.who.as_ref().map(|w| w.subject.as_str());
     let issuer = facts.who.as_ref().map(|w| w.issuer.as_str());
-    let client = facts.client.as_deref();
+    let client = facts.client.as_deref().map(crate::cimd::loggable);
+    let client = client.as_deref();
     match outcome {
         Outcome::Ok => tracing::info!(
             target: "janiform::audit",

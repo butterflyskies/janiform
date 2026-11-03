@@ -57,7 +57,9 @@ release has to change.
     `client_id_metadata_document_supported: true`.
   - Each fetch logs a `tracing` info event with an outcome tag and the id
     cut to 128 characters and escaped, never the body; no new audit
-    point (D69).
+    point (D69). Every log line that names a client, the `janiform::audit`
+    events of `/token` and the consent answer included, names it cut and
+    escaped the same way; an audit record keeps the id whole.
 - The maintainer's answers to D46 to D54 (#25 increment 3,
   `docs/authorization-server.md`, Decisions). A grant stops counting
   toward the cap of live grants at its `live_until` once `Active`, and at
