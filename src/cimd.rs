@@ -259,3 +259,68 @@ fn bidi_format(c: char) -> bool {
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use openidconnect::url::Url;
+
+    use super::transport::{Bounds, FetchError};
+    use super::{ClientMetadataDocuments, Setup, DEFAULT_MAX_DOCUMENT_BYTES};
+
+    /// The product's transport as the public builder makes it
+    /// (`Setup::new`, `HttpTransport::new`): the host's size cap and D60's
+    /// timeouts read back, and plain `http`, a name on loopback and a
+    /// loopback literal each refused with no connection made. The
+    /// connector's own timeout and pool are shown in the transport's tests,
+    /// through the same `client` function; they are not observable from
+    /// here without a network.
+    #[tokio::test]
+    async fn setup_new_builds_the_bounded_https_only_transport() {
+        let setup = Setup::new(ClientMetadataDocuments::new().max_document_bytes(777));
+        assert_eq!(
+            setup.transport.bounds(),
+            Some(Bounds {
+                max_bytes: 777,
+                connect: Duration::from_secs(3),
+                total: Duration::from_secs(5),
+            })
+        );
+        assert_eq!(
+            Setup::new(ClientMetadataDocuments::new())
+                .transport
+                .bounds()
+                .map(|b| b.max_bytes),
+            Some(DEFAULT_MAX_DOCUMENT_BYTES)
+        );
+        // A listener on loopback, to show that nothing connects to it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        for url in [
+            // Refused before any lookup: not https.
+            format!("http://localhost:{port}/app"),
+            // Resolved by the system to loopback, refused at the resolver.
+            format!("https://localhost:{port}/app"),
+            // A literal, refused before the connector.
+            format!("https://127.0.0.1:{port}/app"),
+            format!("https://[::1]:{port}/app"),
+        ] {
+            let got = setup.transport.fetch(&Url::parse(&url).unwrap()).await;
+            assert_eq!(got, Err(FetchError::Address), "{url}");
+        }
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "nothing connected");
+    }
+}

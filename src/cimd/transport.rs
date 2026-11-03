@@ -72,6 +72,13 @@ impl FetchError {
 pub(crate) trait Transport: Send + Sync + 'static {
     /// One `GET` of `url`, with no retry.
     fn fetch<'a>(&'a self, url: &'a Url) -> BoxFut<'a, Result<Fetched, FetchError>>;
+
+    /// The bounds the transport was built with, for the tests that read
+    /// back what [`super::Setup::new`] gave it; `None` for a fake.
+    #[cfg(test)]
+    fn bounds(&self) -> Option<Bounds> {
+        None
+    }
 }
 
 /// A fetch's limits (D60).
@@ -351,6 +358,11 @@ impl Transport for HttpTransport {
                 body,
             })
         })
+    }
+
+    #[cfg(test)]
+    fn bounds(&self) -> Option<Bounds> {
+        Some(self.bounds)
     }
 }
 
@@ -904,5 +916,104 @@ mod tests {
         assert!(got.is_ok(), "{got:?}");
         assert_eq!(proxy.requests(), 1, "the transport did not");
         assert_eq!(origin.requests(), 1);
+    }
+
+    /// A resolver that never answers within any test.
+    struct Silent;
+
+    impl Resolve for Silent {
+        fn resolve<'a>(&'a self, _host: &'a str) -> BoxFut<'a, std::io::Result<Vec<IpAddr>>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_connect_timeout_ends_a_fetch_that_never_connects() {
+        // The connect timeout, the lookup included, and not the total one,
+        // ends a fetch that gets no connection: 300 ms against a total of
+        // ten seconds.
+        let bounds = Bounds {
+            max_bytes: CAP,
+            connect: Duration::from_millis(300),
+            total: Duration::from_secs(10),
+        };
+        let started = Instant::now();
+        let got = HttpTransport::allowing_loopback(bounds, Arc::new(Silent))
+            .fetch(&Url::parse("http://doc.test:9/client").unwrap())
+            .await;
+        assert_eq!(got, Err(FetchError::Timeout));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A server that answers every request a connection carries and keeps
+    /// it open, and counts the connections it accepts.
+    async fn keep_alive_server() -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            buf.drain(..end + 4);
+                            let r = format!(
+                                "HTTP/1.1 200 OK\r\n{JSON}\r\nContent-Length: 2\r\n\r\n{{}}"
+                            );
+                            if sock.write_all(r.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                });
+            }
+        });
+        (addr, accepted)
+    }
+
+    #[tokio::test]
+    async fn no_connection_is_kept_between_fetches() {
+        // Control: a pooling client reuses one connection to this server,
+        // so the count below can show a kept one.
+        let (addr, accepted) = keep_alive_server().await;
+        let pooled = reqwest::Client::builder().no_proxy().build().unwrap();
+        for _ in 0..2 {
+            let r = pooled
+                .get(format!("http://{addr}/client"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.bytes().await.unwrap().as_ref(), b"{}");
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "the control reused it");
+        // The transport keeps none: each fetch resolves, checks and
+        // connects again (invariant 32).
+        let (addr, accepted) = keep_alive_server().await;
+        let resolver = Scripted::loopback();
+        let t = transport(resolver.clone());
+        let url = Url::parse(&format!("http://doc.test:{}/client", addr.port())).unwrap();
+        for _ in 0..2 {
+            assert!(t.fetch(&url).await.is_ok());
+        }
+        assert_eq!(resolver.calls(), 2, "resolved and checked each time");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2, "a connection each");
     }
 }
