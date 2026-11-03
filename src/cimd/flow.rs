@@ -1156,9 +1156,11 @@ async fn no_body_in_logs() {
 /// cut: 300 characters, logged as its first 128 and `...` by every line
 /// that names it, the fetch's, `/authorize`'s state warning, the consent
 /// answer's audit event, and `/token`'s audit events and its issuance
-/// line. Each of those lines is shown present, cut, so the absence of the
-/// whole id cannot pass because nothing was logged. (`no_body_in_logs`
-/// uses an id over 2,048 bytes, which is refused before it is logged.)
+/// line; and, for a second such id that the fake does not serve, the
+/// fetch's failure line and `/authorize`'s "not resolved" line. Each of
+/// those lines is shown present, cut, so the absence of the whole id
+/// cannot pass because nothing was logged. (`no_body_in_logs` uses an id
+/// over 2,048 bytes, which is refused before it is logged.)
 #[tokio::test]
 async fn a_long_fetched_id_is_logged_cut_on_every_route() {
     let all = trace::CollectAll::default();
@@ -1219,16 +1221,23 @@ async fn a_long_fetched_id_is_logged_cut_on_every_route() {
         limited.body
     );
     assert_eq!(f.fake.calls(&id), 1);
+    // Not served: the fake answers 404, a refusal, so 400.
+    let missing = format!("https://meta.example/{}", "b".repeat(300 - 21));
+    let a = b.get(&f.router, &authorize(&missing, CB, MCP, None)).await;
+    assert_eq!((a.status, a.location()), (StatusCode::BAD_REQUEST, None));
+    assert_eq!(f.fake.calls(&missing), 1);
 
-    let cut = format!("{}...", &id[..128]);
     let events = all.0.lock().unwrap().clone();
     for e in &events {
         for v in e.values() {
-            assert!(!v.contains(&id), "the id logged whole: {e:?}");
+            for whole in [&id, &missing] {
+                assert!(!v.contains(whole.as_str()), "an id logged whole: {e:?}");
+            }
         }
     }
     let field = |e: &trace::Event, k: &str| e.get(k).cloned().unwrap_or_default();
-    let named = |what: &str, pick: &dyn Fn(&trace::Event) -> bool, key: &str| {
+    let named = |what: &str, pick: &dyn Fn(&trace::Event) -> bool, key: &str, of: &str| {
+        let cut = format!("{}...", &of[..128]);
         let route: Vec<&trace::Event> = events.iter().filter(|e| pick(e)).collect();
         assert!(
             route.iter().any(|e| field(e, key) == cut),
@@ -1246,23 +1255,49 @@ async fn a_long_fetched_id_is_logged_cut_on_every_route() {
                 && field(e, "outcome") == outcome
         }
     };
-    named(
-        "the fetch",
-        &message("client metadata document fetched"),
-        "client_id",
-    );
+    let fetched = |outcome: &'static str| {
+        move |e: &trace::Event| {
+            field(e, "message") == "client metadata document fetched"
+                && field(e, "outcome") == outcome
+        }
+    };
+    named("the fetch, ok", &fetched("ok"), "client_id", &id);
     named(
         "the state warning",
         &message("authorize: state over MAX_STATE_BYTES"),
         "client_id",
+        &id,
     );
-    named("the consent answer", &audit("authorize", "ok"), "client");
-    named("/token, refused", &audit("token", "rejected"), "client");
-    named("/token, issued", &audit("token", "ok"), "client");
+    named(
+        "the consent answer",
+        &audit("authorize", "ok"),
+        "client",
+        &id,
+    );
+    named(
+        "/token, refused",
+        &audit("token", "rejected"),
+        "client",
+        &id,
+    );
+    named("/token, issued", &audit("token", "ok"), "client", &id);
     named(
         "/token, over the limit",
         &message("issuance limit reached"),
         "client",
+        &id,
+    );
+    named(
+        "the fetch, failed",
+        &fetched("fetch_status"),
+        "client_id",
+        &missing,
+    );
+    named(
+        "/authorize, not resolved",
+        &message("authorize: client metadata document not resolved"),
+        "client_id",
+        &missing,
     );
 }
 
