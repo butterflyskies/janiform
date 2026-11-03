@@ -15,7 +15,7 @@ release has to change.
   `charge_issuance` contract allows, so it holds only the shares charged
   within one share window.
 - Client registration by Client ID Metadata Documents (#25 increment 4;
-  invariants 32 to 42, D55 to D71, proposed; the draft is
+  invariants 32 to 42, D55 to D71, proposed but D57, decided; the draft is
   draft-ietf-oauth-client-id-metadata-document-03). Off unless the host
   calls `Janiform::with_client_metadata_documents(policy)` before
   `compose`, in either order with `with_authorization_server` (names
@@ -68,7 +68,10 @@ release has to change.
     client's name as its own claim, cleaned and cut to 64 characters,
     with the host of its `client_id` (D67).
   - `/token` takes such an id as method `none` and fetches nothing
-    (D63).
+    (D63). Its redemption is charged to the issuance share of the
+    principal its code was issued to, `IssuanceShare::Principal`, not
+    to a share of its id, so one person's ids hold one share between
+    them (D57). A pre-registered client keeps its own share.
   - The authorization server metadata carries
     `client_id_metadata_document_supported: true`.
   - Each fetch logs a `tracing` info event with an outcome tag and the id

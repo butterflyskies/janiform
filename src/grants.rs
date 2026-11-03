@@ -930,6 +930,12 @@ impl MemoryGrantStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The shares whose buckets the store holds, for the crate's tests.
+    #[cfg(test)]
+    pub(crate) fn shares_held(&self) -> Vec<IssuanceShare> {
+        self.buckets().shares.keys().cloned().collect()
+    }
+
     fn assertions(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), SystemTime>> {
         // A panic while holding the lock cannot leave the map half-written:
         // every critical section is one call of `use_assertion`, whose

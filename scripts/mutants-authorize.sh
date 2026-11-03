@@ -531,6 +531,18 @@ mutant d49-spent-retry-after token.rs \
     's#Failure::Limited(_) => Failure::Spent("issuance_limit_code_spent"),#Failure::Limited(r) => Failure::Limited(r),#' \
     code_flow_limits
 
+# D57, a CIMD redemption charged to a share of its id (review 2877,
+# P2-1): ten ids of one person hold ten shares.
+mutant d57-cimd-id-share token.rs \
+    's#^        let share = if cimd {$#        let share = if false {#' \
+    lib:ten_cimd_ids_of_one_principal_hold_one_share
+
+# D57, every public client charged to its principal: a pre-registered
+# client's users share their principals' shares, not the client's.
+mutant d57-registered-principal token.rs \
+    's#^        let share = if cimd {$#        let share = if true {#' \
+    lib:ten_cimd_ids_of_one_principal_hold_one_share
+
 # D49, a public client disputed after the take told to retry.
 mutant d49-spent-clock-retry-after token.rs \
     's#Failure::ClockDisputed(_) => Failure::Spent("issuance_clock_code_spent"),#Failure::ClockDisputed(r) => Failure::ClockDisputed(r),#' \

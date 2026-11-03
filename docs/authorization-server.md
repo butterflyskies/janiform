@@ -1138,7 +1138,13 @@ client** (**Decided (D49)**): it authenticates by `client_id` alone, so
 its code redemption is charged nothing before `take_code`, and to the
 deployment's bucket and its own share together once the take is `Fresh`
 and steps 3 to 7 have passed (above, "Why a public client's charge waits
-for the code").
+for the code"). **A CIMD client** (**Decided (D57)**) is a public
+client whose id costs nothing to mint, so its redemption is charged to
+the share of the principal its code was issued to, not to a share of
+its id. One person's ten ids hold one share, not ten, and the store
+keys no bucket by an id. A pre-registered client keeps its own share:
+the host fixes how many there are. The principal's share is the same
+size as a client's, and is used only by that principal's CIMD clients.
 
 - Charged before client authentication, any sender, with no key at
   all, drains the deployment's issuance, and the per-client share is
@@ -1200,7 +1206,7 @@ need not know it exists; janiform#43). Each is an optional
 |---|---|---|
 | `I`, `with_issuance_rate` | 100 requests a second | a token lives 5 minutes (D6), so 100 a second serves 30,000 clients or sessions renewing once per lifetime, more than one host of an embedded library is sized for |
 | `B`, `with_issuance_capacity` | 1,000 requests | ten seconds of `I`: a restart of many workers that each ask for a token at once is not refused |
-| client share, `with_client_share` | 1/10: 100 at once and 10 a second per client | a service account asks once per lifetime per worker, so 100 at once covers a fleet's restart; one client, or one replayed assertion, cannot spend more than a tenth of the deployment's issuance |
+| client share, `with_client_share` | 1/10: 100 at once and 10 a second per pre-registered client, and per principal for its CIMD clients (D57) | a service account asks once per lifetime per worker, so 100 at once covers a fleet's restart; one client, one replayed assertion, or one person with any number of CIMD ids, cannot spend more than a tenth of the deployment's issuance |
 
 `with_authorization_server` refuses a zero rate or capacity, a share
 outside (0, 1], and a share of under one request of `B`.
@@ -1582,19 +1588,24 @@ rule ends it.
     and `nbf` checks and before `use_assertion`, and no request is
     charged before them; a public client's code redemption is charged
     once, to both buckets, only after a fresh take and steps 3 to 7, and
-    nothing before (D49). Across every instance sharing the store, no
-    client is charged more than its share holds and no more are charged
-    than the deployment's bucket holds; a request over either is
+    nothing before (D49). A CIMD client's redemption is charged to the
+    share of the principal its code was issued to, not to a share of its
+    id (D57). Across every instance sharing the store, no share, a
+    pre-registered client's or a principal's, is charged more than it
+    holds and no more are charged than the deployment's bucket holds; a request over either is
     refused with 503, takes nothing from either bucket, and records no
     `jti`; the 503 carries `Retry-After`, but for a public client's
     redemption, whose code the take has spent. A caller whose clock is more than 60 s
     behind the store's moves no bucket while correctly clocked callers
     charge (D12a, D35; `tests/token_issuance.rs`,
-    `tests/token_issuance_clock.rs`, `tests/grant_store.rs`).
+    `tests/token_issuance_clock.rs`, `tests/grant_store.rs`; D57:
+    `ten_cimd_ids_of_one_principal_hold_one_share` in
+    `src/cimd/flow.rs`).
 
 **Client ID Metadata Documents (increment 4)**
 
-Proposed with increment 4, for review with D55 to D71. "The draft" is
+Proposed with increment 4, for review with D55 to D71 (D57 is decided;
+invariant 43 rests on it). "The draft" is
 draft-ietf-oauth-client-id-metadata-document-03. Tier 1 (ADR-0003) is
 marked; each tier-1 invariant records its mutant in its model test's
 module doc.
@@ -2079,7 +2090,7 @@ cache), the client's name and logo on the consent page, and the CIMD
 client always seeing the page (D13). From here real MCP clients connect
 without pre-registration. DCR as its own PR only if a named client
 needs it.
-Proposed with it: invariants 32 to 43 and D55 to D71; the logo would
+Proposed with it: invariants 32 to 43 and D55 to D71, D57 decided; the logo would
 move to its own PR (D56, a question for the maintainer). Tests prove:
 the address table at both edges of every block and the embedded IPv4 of
 mapped and NAT64 forms, by a property against a bit-pattern oracle
@@ -2201,7 +2212,7 @@ reasoning.
 | D54 | What the per-person code cap counts | **Decided:** a person's live codes per (person, client), not across all clients; a second, larger cap across all clients is D57's | The stores |
 | D55 | What a CIMD client may have | Proposed (increment 4), question for the maintainer: under D37 a CIMD client would have no scope and no resource, so D43 would refuse every request. The host states one ceiling for every CIMD client on the policy, `scopes([...])` and `resources([...])`, with no default, so enabling CIMD is a deliberate choice, as D9 made the default scope; the document's `scope` is ignored, and the request's is bounded by the ceiling (invariant 39) | Security invariants; ADR-0016 |
 | D56 | The client's logo | Proposed (increment 4), question for the maintainer: the name only in increment 4, narrowing the plan's "name and logo". The draft (section 10.9) now requires a server that shows `logo_uri` to prefetch it, serve it itself and check it is an image. The logo is its own PR: fetched under the same bounds, size-capped, PNG, JPEG, WebP or GIF by signature (SVG refused), embedded as a `data:` URI under `img-src data:`, never hotlinked, which would leak the person's address and the page to the client | Increment plan, 4 |
-| D57 | Store flooding with free client ids | Proposed (increment 4), question for the maintainer: D54 caps live codes per (person, client), and a CIMD id costs nothing to mint, so one person could hold the cap at each of unboundedly many ids. A second, larger cap per principal across all clients in `put_code`, which changes the `GrantStore` contract and D54's premise (invariant 43) | The stores |
+| D57 | Store flooding with free client ids | **Decided:** charge the principal, not the free id. A second, larger cap of live codes per principal across all clients in `put_code`, pre-registered clients included (100 in `MemoryGrantStore`; invariant 43). A CIMD client's redemption is charged to its principal's issuance share, `IssuanceShare::Principal`, not to a share of its id; a pre-registered client keeps its own. Both change the `GrantStore` contract. A principal is an issuer and subject, so a workload identity fits the same keys later | The stores |
 | D58 | Turning CIMD on | Proposed (increment 4): off unless the host calls `Janiform::with_client_metadata_documents(policy)` (name provisional) before `compose`, in either order with `with_authorization_server`, `compose` checking the ceiling against the server it holds; without it nothing is ever fetched and the metadata has no `client_id_metadata_document_supported` | Host-facing surface |
 | D59 | Which addresses a fetch may reach | Proposed (increment 4): global unicast only. Refused, IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4` (multicast), `240.0.0.0/4`, `255.255.255.255/32`. IPv6: everything outside `2000::/3` (so `::`, `::1`, `100::/64`, `fc00::/7`, `fe80::/10`, `ff00::/8`, `5f00::/16`, `64:ff9b:1::/48` and the rest), and inside it `2001::/23`, `2001:db8::/32`, `2002::/16`, `3fff::/20`; `::ffff:0:0/96` and `64:ff9b::/96` are judged by the IPv4 address they embed. Checked against IANA's special-purpose registries (both updated 2025-10-09); the few globally reachable assignments inside `192.0.0.0/24` and `2001::/23` (anycast, AMT, AS112, ORCHIDv2, DETs) are refused with their blocks, as no client document is served from them. Applied to every resolved address and to IP-literal hosts; any port (the draft allows one). No loopback relaxation in the product; the tests use a `cfg(test)` constructor (D70) | Security invariants |
 | D60 | Fetch bounds | Proposed (increment 4): 5,120 bytes by default (the draft's number, section 10.11), with a host-settable maximum, a document of exactly the cap read and a longer one refused; connect 3 s and total 5 s, the body included, since a browser waits (ADR-0005's provider timeouts are too slow here); at most 16 fetches in flight per instance, a request over it 503; after a failed attempt (a fetch error or a refused document), none other for that `client_id` within 10 s on the host clock, stamped before the await and cleared when the fetch answers a valid document, so a fetch whose caller went away still counts, and an uncacheable document (D61) can be fetched again at the next sign-in rather than letting anyone who hits `/authorize` every 10 s lock its client's users out. The in-flight cap and the shared fetch bound how many such fetches run at once, not how often: a valid document that is not kept is fetched again at every `/authorize` request that does not join one already in flight, with no interval between them (whether a success should hold a short interval of its own is open with the maintainer); at most 1,000 attempts remembered per instance, the oldest forgotten first, with no request's work depending on how many are held (a forgotten id may be fetched again inside its interval, still under the in-flight cap); concurrent requests for one id share one fetch; no decompression. Trade-off, the 16 slots: about 3 requests a second of distinct ids at hosts that drip their answer for the full 5 s fill them, so every client whose document is not cached gets 503 meanwhile; cached clients and pre-registered ones are unaffected. Trade-off, name lookups: each runs on its own OS thread, which outlives the timeout, so a nameserver that never answers can keep on the order of 100 lookup threads alive at once, bounded by the 16 slots and the system resolver's own retries, not small | Security invariants |
@@ -2210,7 +2221,7 @@ reasoning.
 | D63 | `/token` for a CIMD client | Proposed (increment 4): no fetch at `/token`, an unauthenticated endpoint that should cause no outbound request. A `client_id` that passes D64 with CIMD on, and names no pre-registered client, is taken as method `none`; step 3 (the code was issued to this id) and PKCE do the rest. Revisited in increment 5, where the draft's section 6.1 bears on refresh tokens and a changed document | Request flows |
 | D64 | `client_id` syntax | Proposed (increment 4): the draft's section 3 (`https`, no userinfo, a path other than `/`, no dot segments, no fragment), and further: no query; the string must equal its own parse (`Url::as_str`), so an uppercase host, `:443`, `/a/../b` or a trailing space is refused, without janiform normalizing (the draft: "MUST NOT normalize"); at most 2,048 bytes; not the issuer, not on the issuer's origin, not the upstream issuer (section 10.1); a host given as an IP literal in D59's refused table is refused here, so such an id is never recorded against the attempt interval or fetched (the fetch checks it again). A pre-registered id of that shape stays pre-registered | Security invariants |
 | D65 | Document fields | Proposed (increment 4): `client_id`, `redirect_uris` and a `client_name` required (the MCP specification's MUST), the name not empty once D67's cleaning has removed what a consent page would not show. Each redirect URI `https`, or `http` on a loopback host (`localhost`, `127.0.0.1`, `[::1]`), written as it parses, with no fragment or userinfo; custom schemes refused; 1 to 16 of them, each at most 2,048 bytes (janiform's choice). `grant_types` filtered to `authorization_code` (`refresh_token` waits for increment 5), `response_types` to `code`, each defaulting as RFC 7591 says when absent; nothing left is `invalid_client`. Unknown members ignored; `client_uri`, `policy_uri` and `tos_uri` not shown; `software_statement` not read | Security invariants |
-| D66 | `private_key_jwt` for a CIMD client | Proposed (increment 4): not in increment 4 (D15, "public only at first"). A document declaring only methods janiform does not support for CIMD is `invalid_client` (the draft, section 5); keys in a document that also declares `none` are not used. To confirm with the maintainer beside D55 to D57 | ADR-0016 |
+| D66 | `private_key_jwt` for a CIMD client | Proposed (increment 4): not in increment 4 (D15, "public only at first"). A document declaring only methods janiform does not support for CIMD is `invalid_client` (the draft, section 5); keys in a document that also declares `none` are not used. To confirm with the maintainer beside D55 and D56 | ADR-0016 |
 | D67 | What the consent page shows of a CIMD client | Proposed (increment 4): the name on a line labelled as the client's own claim, cut to 64 characters with controls (Cc), every character of General_Category Cf or Default_Ignorable_Code_Point (Unicode 16.0.0, written out as ranges in `cimd::invisible`; the bidirectional formatting, zero-width and soft-hyphen characters, the invisible operators, the Hangul fillers, the variation selectors and the tags among them) and the line and paragraph separators (U+2028, U+2029) removed and white space trimmed from its ends, a name left blank, white space alone, marks alone (General_Category M) or the Braille blank U+2800 included, refusing its document; the `client_id`'s host; the redirect URI's host; the localhost warning from the document's redirect URIs | Request flows |
 | D68 | `ConsentView` grows | Proposed (increment 4): `registration` becomes a sum type, `ClientRegistration`, `PreRegistered` or `MetadataDocument { name, id_host }`, one sum type so a view cannot hold a name without a host, a listed break in `CHANGELOG.md` as D27's were, and no `#[non_exhaustive]` (AGENTS.md, Public seams); the rustdoc says the name is untrusted and the renderer escapes it | Request flows |
 | D69 | Auditing CIMD | Proposed (increment 4): no new audit point. A fetch's outcome is a `tracing` event with a tag, as ADR-0008's refetch is; the `Authorize` record already carries the client id. No body is ever logged, and the id is length-capped and escaped wherever it is | Audit |

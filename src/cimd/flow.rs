@@ -1192,6 +1192,86 @@ async fn no_body_in_logs() {
     }
 }
 
+/// A host whose issuance limit is `capacity` requests, regaining one a
+/// second, with a share of a tenth: `capacity / 10` each.
+fn limited_host(capacity: u32) -> Flow {
+    let fake = FakeTransport::new();
+    let sessions = Arc::new(MemorySessionStore::default());
+    let grants = Arc::new(MemoryGrantStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let router = handle(sessions.clone(), clock.clone())
+        .with_authorization_server(
+            AuthorizationServerConfig::new(ISSUER, [MCP, FILES])
+                .with_issuance_rate(1)
+                .with_issuance_capacity(capacity)
+                .with_client_share(1, 10),
+            scopes(),
+            clients(),
+            grants.clone(),
+            Arc::new(MemorySigningKeyStore::default()),
+        )
+        .unwrap()
+        .with_client_metadata_documents_over(policy(), fake.clone())
+        .unwrap()
+        .compose(Router::new())
+        .unwrap();
+    Flow {
+        router,
+        fake,
+        sessions,
+        grants,
+        clock,
+    }
+}
+
+/// D57 at `/token` (review 2877 of #67, P2-1): a CIMD client's redemption
+/// is charged to the share of the principal its code was issued to, not
+/// to a share of its id, which costs nothing to mint. With a deployment
+/// of 20 and shares of 2, and the clock still, alice's ten CIMD ids give
+/// her two tokens, the first and second (cap − 1 and cap), and the third
+/// is refused (cap + 1), with 16 still in the deployment. Keyed by id,
+/// the ten would have taken all 20. The store then holds one share for
+/// the ten ids, alice's. A pre-registered public client still has its own
+/// share, 2 more for alice, and bob's CIMD id draws on bob's share.
+#[tokio::test]
+async fn ten_cimd_ids_of_one_principal_hold_one_share() {
+    let f = limited_host(20);
+    let ids: Vec<String> = (0..10)
+        .map(|i| format!("https://meta{i}.example/app"))
+        .collect();
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let mut got = Vec::new();
+    for id in &ids {
+        serve(&f, id, "Notes", &[CB]);
+        let code = code(&f, &mut alice, id, CB).await;
+        got.push(redeem(&f, &redeem_form(id, &code, CB), &[]).await.status);
+    }
+    let mut want = vec![StatusCode::OK; 2];
+    want.extend([StatusCode::SERVICE_UNAVAILABLE; 8]);
+    assert_eq!(got, want, "one share of 2 for all ten ids");
+    let alices = crate::grants::IssuanceShare::Principal {
+        issuer: IssuerId::new(UPSTREAM),
+        subject: SubjectId::new(ALICE),
+    };
+    assert_eq!(
+        f.grants.shares_held(),
+        vec![alices.clone()],
+        "one bucket, alice's, for ten ids"
+    );
+    // A pre-registered public client keeps its own share.
+    for n in 0..2 {
+        let code = code(&f, &mut alice, WEB, WEB_CB).await;
+        let a = redeem(&f, &redeem_form(WEB, &code, WEB_CB), &[]).await;
+        assert_eq!(a.status, StatusCode::OK, "web {n}: {}", a.body);
+    }
+    // Another principal does not share alice's.
+    let mut bob = Browser::signed_in(&f, "bob").await;
+    let code = code(&f, &mut bob, &ids[0], CB).await;
+    let a = redeem(&f, &redeem_form(&ids[0], &code, CB), &[]).await;
+    assert_eq!(a.status, StatusCode::OK, "bob: {}", a.body);
+    assert_eq!(f.grants.shares_held().len(), 3, "alice's, web's and bob's");
+}
+
 /// Invariant 42 for an id short enough to be fetched and long enough to be
 /// cut: 300 characters, logged as its first 128 and `...` by every line
 /// that names it, the fetch's, `/authorize`'s state warning, the consent

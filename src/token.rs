@@ -670,7 +670,8 @@ async fn check(
 /// 7. `resource`, if given, is the code's alone (`invalid_target`).
 ///
 /// A public client is charged, to the deployment's bucket and its own
-/// share together (D49), only once checks 3 to 7 have passed; over the
+/// share together (D49), or for a CIMD client its principal's share
+/// (D57), only once checks 3 to 7 have passed; over the
 /// limit, or with its clock disputed, it answers 503 with no
 /// `Retry-After`, the code spent and its grant revoked, audited
 /// `issuance_limit_code_spent` or `issuance_clock_code_spent`.
@@ -685,10 +686,10 @@ async fn authorization_code(
 ) -> Result<Granted, Failure> {
     // 1.
     let public = p.get("client_assertion").is_none() && p.get("client_assertion_type").is_none();
-    let id = if public {
+    let (id, cimd) = if public {
         public_client(e, headers, p)?
     } else {
-        authenticate(e, headers, p).await?.0
+        (authenticate(e, headers, p).await?.0, false)
     };
     facts.client = Some(id.clone());
     let Some(code) = p.get("code") else {
@@ -726,10 +727,20 @@ async fn authorization_code(
     // passed steps 3 to 7 (D49): a request with no such code spends no
     // bucket. Refused here, the code is spent and its grant revoked (D48),
     // so the 503 carries no `Retry-After`: a retry would meet the spent
-    // code.
+    // code. A pre-registered client is charged its own share. A CIMD id
+    // costs nothing to mint, so its redemption is charged the share of
+    // the principal the code was issued to (D57): one principal holds one
+    // share however many ids it names, and no bucket is keyed by an id.
     if public {
         let client = ClientId::new(id.as_str());
-        let share = IssuanceShare::Client(client.clone());
+        let share = if cimd {
+            IssuanceShare::Principal {
+                issuer: rec.issuer.clone(),
+                subject: rec.subject.clone(),
+            }
+        } else {
+            IssuanceShare::Client(client.clone())
+        };
         if let Err(failure) = charge(e, &client, &share, now).await {
             abandon(e, &grant).await;
             return Err(match failure {
@@ -823,7 +834,10 @@ async fn abandon(e: &Endpoint, grant: &GrantId) {
 /// passes the syntax check is a public client too, and nothing is fetched
 /// for it (D63, invariant 38): the code was issued to that id after its
 /// document was validated at `/authorize`, which step 3 and PKCE prove.
-fn public_client(e: &Endpoint, headers: &HeaderMap, p: &Params) -> Result<String, Failure> {
+///
+/// Answers the id, and whether it was taken by that path, a CIMD client,
+/// rather than as a pre-registered one (D71: a pre-registered id wins).
+fn public_client(e: &Endpoint, headers: &HeaderMap, p: &Params) -> Result<(String, bool), Failure> {
     let bad = |why: &'static str| {
         tracing::debug!(why, "client authentication failed");
         Failure::Refused(Refused::InvalidClient(None))
@@ -835,15 +849,18 @@ fn public_client(e: &Endpoint, headers: &HeaderMap, p: &Params) -> Result<String
         return Err(bad("a client secret"));
     }
     let id = p.get("client_id").ok_or_else(|| bad("no client_id"))?;
-    match e.server.clients.get(id) {
-        Some(client) if client.public => {}
+    let cimd = match e.server.clients.get(id) {
+        Some(client) if client.public => false,
         // A confidential client uses only its registered method (D21).
         Some(_) => return Err(bad("a confidential client without its assertion")),
         None if e.cimd.is_some()
-            && crate::cimd::id::check(id, &crate::cimd::Cimd::context(&e.server)).is_ok() => {}
+            && crate::cimd::id::check(id, &crate::cimd::Cimd::context(&e.server)).is_ok() =>
+        {
+            true
+        }
         None => return Err(bad("an unknown client")),
-    }
-    Ok(id.to_string())
+    };
+    Ok((id.to_string(), cimd))
 }
 
 /// The client credentials grant: steps 1 to 4 of the module's list.
