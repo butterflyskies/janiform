@@ -2,7 +2,9 @@
 //! Janiform never normalizes an id: one that does not read back as its
 //! own parse is refused, not rewritten.
 
-use openidconnect::url::Url;
+use std::net::IpAddr;
+
+use openidconnect::url::{Host, Url};
 
 /// What an id is compared with: the authorization server's issuer and
 /// the configured upstream issuer.
@@ -34,6 +36,9 @@ pub(crate) enum IdRefusal {
     /// The id differs from its own parse, such as an uppercase host or
     /// `:443`.
     NotAsParsed,
+    /// A host given as an IP literal in D59's refused table, refused
+    /// here so it is never stamped or fetched.
+    Address,
     /// The issuer itself.
     OwnIssuer,
     /// On the issuer's origin.
@@ -55,6 +60,7 @@ impl IdRefusal {
             Self::NoPath => "client_id_no_path",
             Self::DotSegment => "client_id_dot_segment",
             Self::NotAsParsed => "client_id_not_as_parsed",
+            Self::Address => "client_id_address",
             Self::OwnIssuer => "client_id_own_issuer",
             Self::IssuerOrigin => "client_id_issuer_origin",
             Self::Upstream => "client_id_upstream",
@@ -92,6 +98,17 @@ pub(crate) fn check(id: &str, cx: &IdContext<'_>) -> Result<Url, IdRefusal> {
     }
     if url.as_str() != id {
         return Err(IdRefusal::NotAsParsed);
+    }
+    // D59 for an IP literal, before anything is recorded or fetched: such
+    // an id costs no DNS, so the fetch's own check would refuse it only
+    // after the resolver had stamped it (the transport keeps that check).
+    let literal = match url.host() {
+        Some(Host::Ipv4(a)) => Some(IpAddr::V4(a)),
+        Some(Host::Ipv6(a)) => Some(IpAddr::V6(a)),
+        _ => None,
+    };
+    if literal.is_some_and(super::address::refused) {
+        return Err(IdRefusal::Address);
     }
     if id == cx.issuer {
         return Err(IdRefusal::OwnIssuer);
@@ -175,6 +192,14 @@ mod tests {
             ("https://client.example:443/app", Some(NotAsParsed)),
             ("https://client.example/app ", Some(NotAsParsed)),
             ("https://client.example/a b", Some(NotAsParsed)),
+            // D59: an IP literal in the refused table, beside global ones.
+            ("https://8.8.8.8/app", None),
+            ("https://[2606:4700::1]/app", None),
+            ("https://10.0.0.1/app", Some(Address)),
+            ("https://127.0.0.1/app", Some(Address)),
+            ("https://169.254.169.254/latest", Some(Address)),
+            ("https://[::1]/app", Some(Address)),
+            ("https://[fc00::1]/app", Some(Address)),
             // D64: the length cap, checked first.
             (&long_bad, Some(TooLong)),
             // Not a URL at all.

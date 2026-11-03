@@ -21,8 +21,9 @@ release has to change.
   - At `/authorize`, a `client_id` that names no pre-registered client
     (a pre-registered one always wins, D71) and is an `https` URL with a
     path, no userinfo, query, fragment or dot segment, written as it
-    parses, at most 2,048 bytes, and not the issuer, on its origin or
-    the upstream issuer (D64), is resolved by fetching its document.
+    parses, at most 2,048 bytes, not an IP literal outside global
+    unicast, and not the issuer, on its origin or the upstream issuer
+    (D64), is resolved by fetching its document.
     The fetch reaches only global unicast addresses, every resolved
     address and IP literals checked and the connection made to the
     address checked (D59); follows no redirect (D62); uses no proxy

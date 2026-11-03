@@ -475,11 +475,16 @@ async fn each_fetch_failure_is_an_error_page_not_a_redirect() {
         (StatusCode::SERVICE_UNAVAILABLE, None)
     );
     assert_eq!(f.fake.calls("https://meta.example/fail0"), 1);
-    // An id that fails the syntax check is never fetched.
+    // An id that fails the syntax check is never fetched. That includes an
+    // IP literal in D59's refused table: the fake would answer it, and a fresh id under the in-flight cap is
+    // fetched as soon as it reaches the resolver, so no fetch means it
+    // never reached the resolver and no attempt was recorded.
     for id in [
         "https://meta.example/",
         "http://meta.example/app",
         "https://meta.example/app?x=1",
+        "https://10.0.0.1/app",
+        "https://[::1]/app",
     ] {
         f.fake.serve(id, document(id, "Notes", &[CB]), None);
         let a = b.get(&f.router, &authorize(id, CB, MCP, None)).await;
