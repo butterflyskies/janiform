@@ -60,9 +60,7 @@ release has to change.
     `client_id_metadata_document_supported: true`.
   - Each fetch logs a `tracing` info event with an outcome tag and the id
     cut to 128 characters and escaped, never the body; no new audit
-    point (D69). Every log line that names a client, the `janiform::audit`
-    events of `/token` and the consent answer included, names it cut and
-    escaped the same way; an audit record keeps the id whole.
+    point (D69).
 - The maintainer's answers to D46 to D54 (#25 increment 3,
   `docs/authorization-server.md`, Decisions). A grant stops counting
   toward the cap of live grants at its `live_until` once `Active`, and at
@@ -434,6 +432,16 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- Every log line that names a client, pre-registered or not, names it
+  cut to 128 characters and escaped (invariant 42, D69), CIMD on or off:
+  the `client` field of the `janiform::audit` events of `/token` and of
+  the consent answer, `/token`'s "issuance limit reached" line and
+  `/authorize`'s state-over-the-cap warning. Characters outside
+  printable ASCII, and `"`, `'` and `\`, are escaped as Rust's
+  `escape_default` does, so a client `café` is logged as `caf\u{e9}`.
+  A host whose trail is those events (`AuditMode::DiagnosticOnly`) and
+  that matches client ids in it sees the new form; an `AuditRecord`
+  under `AuditMode::Required` keeps the id whole.
 - `ConfigError` gains `ZeroSizeCap { setting }`, returned by
   `with_client_metadata_documents` for a `max_document_bytes` of zero
   (#25 increment 4).
