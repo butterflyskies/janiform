@@ -7,13 +7,53 @@ release has to change.
 ## Unreleased
 
 ### Added
-- Client registration by Client ID Metadata Documents, in progress (#25
-  increment 4; D55 to D71, proposed): `ClientMetadataDocuments` (the
-  ceiling of scopes and resources for every CIMD client, D55, and the
-  document size cap, `DEFAULT_MAX_DOCUMENT_BYTES`, 5,120 bytes, D60) and
-  `Janiform::with_client_metadata_documents` (names provisional, D58).
-  Not yet working: the builder is a stub until the increment's
-  implementation lands.
+- Client registration by Client ID Metadata Documents (#25 increment 4;
+  invariants 32 to 42, D55 to D71, proposed; the draft is
+  draft-ietf-oauth-client-id-metadata-document-03). Off unless the host
+  calls `Janiform::with_client_metadata_documents(policy)` after
+  `with_authorization_server` (names provisional, D58); it fails with
+  `ConfigError::ClientScope` or `ConfigError::ClientResource`, naming
+  the client `client metadata documents`, for a ceiling scope not
+  declared or a resource not configured. `ClientMetadataDocuments` holds
+  the ceiling of scopes and resources every CIMD client may have, with
+  no default, whatever its document claims (D55), and the document size
+  cap, `DEFAULT_MAX_DOCUMENT_BYTES`, 5,120 bytes (D60). With it on:
+  - At `/authorize`, a `client_id` that names no pre-registered client
+    (a pre-registered one always wins, D71) and is an `https` URL with a
+    path, no userinfo, query, fragment or dot segment, written as it
+    parses, at most 2,048 bytes, and not the issuer, on its origin or
+    the upstream issuer (D64), is resolved by fetching its document.
+    The fetch reaches only global unicast addresses, every resolved
+    address and IP literals checked and the connection made to the
+    address checked (D59); follows no redirect (D62); uses no proxy
+    whatever the environment says; sends no cookie, `Authorization`,
+    `Referer` or `Accept-Encoding`, and `Accept: application/json`;
+    and stops at the size cap, 3 s to connect and 5 s in all (D60).
+  - A document is accepted only as invariant 34 says (D65, D66): a JSON
+    object with no member twice, `client_id` equal to the id, 1 to 16
+    redirect URIs, each `https` or `http` on a loopback host, a
+    non-empty `client_name`, no client secret or private key, method
+    `none`, and `authorization_code` and `code` among its types.
+  - Documents are cached per instance by `s-maxage`, then `max-age`,
+    else 5 minutes, held between 60 s and an hour, never when marked
+    `no-store`, `private` or `no-cache`, at most 1,000 (D61). One
+    attempt per id per 10 s, failed or not; concurrent requests share one
+    fetch; at most 16 fetches in flight per instance (D60).
+  - A failure answers janiform's error page, 400, or 503 for a
+    transient failure, a throttled id or an instance at its in-flight
+    cap, never a redirect (invariant 36).
+  - A CIMD client is public: the consent page is shown at every
+    authorization and no consent is remembered (D13, D50). The page
+    names the registration `client metadata document`, shows the
+    client's name as its own claim, cleaned and cut to 64 characters,
+    with the host of its `client_id` (D67).
+  - `/token` takes such an id as method `none` and fetches nothing
+    (D63).
+  - The authorization server metadata carries
+    `client_id_metadata_document_supported: true`.
+  - Each fetch logs a `tracing` info event with an outcome tag and the id
+    cut to 128 characters and escaped, never the body; no new audit
+    point (D69).
 - The maintainer's answers to D46 to D54 (#25 increment 3,
   `docs/authorization-server.md`, Decisions). A grant stops counting
   toward the cap of live grants at its `live_until` once `Active`, and at
@@ -388,7 +428,11 @@ release has to change.
 - `ConsentView` gains `client_name` and `client_id_host` (D68), both
   `None` for a pre-registered client. A host that builds a
   `ConsentView` in its own tests adds them; a renderer that shows
-  `client_name` presents it as the client's own claim and escapes it.
+  `client_name` presents it as the client's own claim and escapes it:
+  janiform removes control and bidirectional formatting characters and
+  cuts it to 64 characters, but the client wrote it. `registration` is
+  `client metadata document` for such a client, so a renderer that
+  matched on `pre-registered` alone sees a second value.
 - A public client's redemption refused by the issuance limit, or by a
   clock dispute, after its code is taken answers 503 with no
   `Retry-After` and is audited `issuance_limit_code_spent` or
