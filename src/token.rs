@@ -686,10 +686,10 @@ async fn authorization_code(
 ) -> Result<Granted, Failure> {
     // 1.
     let public = p.get("client_assertion").is_none() && p.get("client_assertion_type").is_none();
-    let (id, cimd) = if public {
+    let (id, taken) = if public {
         public_client(e, headers, p)?
     } else {
-        (authenticate(e, headers, p).await?.0, false)
+        (authenticate(e, headers, p).await?.0, TakenAs::PreRegistered)
     };
     facts.client = Some(id.clone());
     let Some(code) = p.get("code") else {
@@ -733,13 +733,12 @@ async fn authorization_code(
     // share however many ids it names, and no bucket is keyed by an id.
     if public {
         let client = ClientId::new(id.as_str());
-        let share = if cimd {
-            IssuanceShare::Principal {
+        let share = match taken {
+            TakenAs::MetadataDocument => IssuanceShare::Principal {
                 issuer: rec.issuer.clone(),
                 subject: rec.subject.clone(),
-            }
-        } else {
-            IssuanceShare::Client(client.clone())
+            },
+            TakenAs::PreRegistered => IssuanceShare::Client(client.clone()),
         };
         if let Err(failure) = charge(e, &client, &share, now).await {
             abandon(e, &grant).await;
@@ -835,9 +834,13 @@ async fn abandon(e: &Endpoint, grant: &GrantId) {
 /// for it (D63, invariant 38): the code was issued to that id after its
 /// document was validated at `/authorize`, which step 3 and PKCE prove.
 ///
-/// Answers the id, and whether it was taken by that path, a CIMD client,
-/// rather than as a pre-registered one (D71: a pre-registered id wins).
-fn public_client(e: &Endpoint, headers: &HeaderMap, p: &Params) -> Result<(String, bool), Failure> {
+/// Answers the id, and how it was taken: as a pre-registered client, or
+/// by that path, a CIMD client (D71: a pre-registered id wins).
+fn public_client(
+    e: &Endpoint,
+    headers: &HeaderMap,
+    p: &Params,
+) -> Result<(String, TakenAs), Failure> {
     let bad = |why: &'static str| {
         tracing::debug!(why, "client authentication failed");
         Failure::Refused(Refused::InvalidClient(None))
@@ -849,18 +852,28 @@ fn public_client(e: &Endpoint, headers: &HeaderMap, p: &Params) -> Result<(Strin
         return Err(bad("a client secret"));
     }
     let id = p.get("client_id").ok_or_else(|| bad("no client_id"))?;
-    let cimd = match e.server.clients.get(id) {
-        Some(client) if client.public => false,
+    let taken = match e.server.clients.get(id) {
+        Some(client) if client.public => TakenAs::PreRegistered,
         // A confidential client uses only its registered method (D21).
         Some(_) => return Err(bad("a confidential client without its assertion")),
         None if e.cimd.is_some()
             && crate::cimd::id::check(id, &crate::cimd::Cimd::context(&e.server)).is_ok() =>
         {
-            true
+            TakenAs::MetadataDocument
         }
         None => return Err(bad("an unknown client")),
     };
-    Ok((id.to_string(), cimd))
+    Ok((id.to_string(), taken))
+}
+
+/// How `/token` took a client's id, which picks the issuance share its
+/// redemption is charged to (D57).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TakenAs {
+    /// A registered client, public or confidential: charged its own share.
+    PreRegistered,
+    /// A CIMD client's id: charged its principal's share.
+    MetadataDocument,
 }
 
 /// The client credentials grant: steps 1 to 4 of the module's list.
