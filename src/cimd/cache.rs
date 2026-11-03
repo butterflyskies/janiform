@@ -1,6 +1,7 @@
 //! The resolver: a `client_id` to a validated document, through the
-//! cache, the attempt interval, shared fetches and the in-flight cap
-//! (invariants 33 and 35; D60, D61).
+//! cache and its revalidation, the attempt interval, the per-client fetch
+//! cap, shared fetches and the in-flight cap (invariants 33 and 35; D60,
+//! D61, D72).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,6 +25,9 @@ pub(crate) struct Settings {
     /// The most attempts remembered; the oldest is forgotten first.
     pub(crate) attempt_capacity: usize,
     pub(crate) max_in_flight: usize,
+    /// The most fetches of one id's document per window, one attempt
+    /// interval long; zero is read as one.
+    pub(crate) fetch_cap: usize,
 }
 
 impl Default for Settings {
@@ -36,6 +40,7 @@ impl Default for Settings {
             capacity: super::CACHE_CAPACITY,
             attempt_capacity: super::ATTEMPT_CAPACITY,
             max_in_flight: super::MAX_IN_FLIGHT,
+            fetch_cap: super::FETCH_CAP,
         }
     }
 }
@@ -47,8 +52,9 @@ pub(crate) enum ResolveError {
     Fetch(FetchError),
     /// The document was refused.
     Document(DocRefusal),
-    /// Nothing reusable, and an attempt for this id was made within the
-    /// attempt interval.
+    /// Nothing reusable, and a failed attempt for this id was made within
+    /// the attempt interval, or its fetch cap is spent in its window
+    /// (D72).
     Throttled,
     /// The instance already runs its most fetches at once.
     Overloaded,
@@ -157,19 +163,30 @@ struct Entry {
 type Outcome = Option<Result<Arc<Document>, ResolveError>>;
 
 /// An attempt: when, on the monotonic reading, and its place in
-/// [`Attempts::order`].
+/// [`Attempts::order`], with what the id's fetches in the interval hold
+/// it to.
 #[derive(Clone, Copy)]
 struct Stamp {
+    /// The last attempt's start. The stamp lives until `at` plus the
+    /// interval, which is never before `window` plus the interval.
     at: Duration,
     seq: u64,
+    /// Whether the last attempt holds the id for the interval: from its
+    /// stamp until it answers a valid document (D60).
+    held: bool,
+    /// When the id's fetch window began, one interval long, and how many
+    /// fetches started in it, revalidations included (D72).
+    window: Duration,
+    fetches: usize,
 }
 
-/// The attempts the interval is decided from, at most `attempt_capacity`
-/// of them (D60). Stamps are made in time order,
+/// The attempts the interval and the fetch cap are decided from, at most
+/// `attempt_capacity` of them (D60, D72). Stamps are made in time order,
 /// under the lock, so the oldest is at the front of `order`: expired ones
 /// are popped from there, and past the cap the oldest is forgotten. Each
 /// stamp is pushed once and popped once, so a request's work is O(1)
-/// amortised, whatever the map holds.
+/// amortised, whatever the map holds. The fetch cap lives in the same
+/// stamps, so it is held to the same bound and adds no map.
 #[derive(Default)]
 struct Attempts {
     /// The last attempt for each id.
@@ -182,14 +199,26 @@ struct Attempts {
 }
 
 impl Attempts {
-    /// Whether `id` was attempted within `interval` of `now`.
-    fn recent(&self, id: &str, now: Duration, interval: Duration) -> bool {
-        self.last.get(id).is_some_and(|s| now < s.at + interval)
+    /// Whether `id` may not be fetched at `now`: a failed attempt (or one
+    /// not yet answered) within `interval`, or `fetch_cap` fetches started
+    /// in its window, which is `interval` long.
+    fn throttled(&self, id: &str, now: Duration, interval: Duration, fetch_cap: usize) -> bool {
+        self.last.get(id).is_some_and(|s| {
+            (s.held && now < s.at + interval)
+                || (now < s.window + interval && s.fetches >= fetch_cap.max(1))
+        })
     }
 
-    /// Stamps `id` at `now`, first dropping expired stamps from the front
-    /// and then, at the cap, the oldest.
+    /// Stamps `id` at `now`, held, and counts the fetch in its window, or
+    /// opens a new window if the last one has passed. First it drops
+    /// expired stamps from the front and then, at the cap, the oldest.
     fn stamp(&mut self, id: &str, now: Duration, interval: Duration, cap: usize) {
+        // Read first, so the id's own count survives its stamp being the
+        // oldest at the cap.
+        let (window, fetches) = match self.last.get(id) {
+            Some(s) if now < s.window + interval => (s.window, s.fetches + 1),
+            _ => (now, 1),
+        };
         while let Some((seq, oldest)) = self.order.front() {
             match self.last.get(oldest) {
                 Some(s) if s.seq == *seq && now < s.at + interval => break,
@@ -203,7 +232,16 @@ impl Attempts {
         self.next += 1;
         let id: Arc<str> = Arc::from(id);
         self.order.push_back((seq, id.clone()));
-        self.last.insert(id, Stamp { at: now, seq });
+        self.last.insert(
+            id,
+            Stamp {
+                at: now,
+                seq,
+                held: true,
+                window,
+                fetches,
+            },
+        );
     }
 
     /// Drops the oldest entry of `order`, and its stamp if still current.
@@ -283,10 +321,12 @@ impl Resolver {
     ///
     /// In order: a cached document still within its lifetime; else the
     /// fetch already in flight for the id, whose answer is shared; else,
-    /// within the attempt interval of the last attempt, `Throttled`; else,
-    /// with the in-flight cap reached, `Overloaded`, with no attempt
-    /// stamped; else a fetch, stamped before it is awaited, the stamp
-    /// cleared again if the fetch answers a valid document (D60, D61).
+    /// within the attempt interval of a failed attempt, or with the id's
+    /// fetch cap spent in its window, `Throttled`, never a stored document
+    /// its headers forbid reusing; else, with the in-flight cap reached,
+    /// `Overloaded`, with no attempt stamped; else a fetch, stamped and
+    /// counted before it is awaited, the hold cleared again if the fetch
+    /// answers a valid document (D60, D61, D72).
     /// The fetch is conditional when an expired entry has a validator: a
     /// 304 renews that entry, and a 200 replaces it (D72).
     pub(crate) async fn resolve(&self, client_id: &str) -> Result<Arc<Document>, ResolveError> {
@@ -356,7 +396,11 @@ impl Resolver {
             return Step::Wait(rx.clone());
         }
         let interval = self.settings.attempt_interval;
-        if s.attempts.recent(id, now, interval) {
+        // Over the fetch cap, a stored entry its headers send back to the
+        // origin is not reused: it stays unused, and the answer is 503.
+        if s.attempts
+            .throttled(id, now, interval, self.settings.fetch_cap)
+        {
             return Step::Answer(Err(ResolveError::Throttled));
         }
         if s.in_flight.len() >= self.settings.max_in_flight {
@@ -423,15 +467,16 @@ impl Resolver {
         Ok(entry.document)
     }
 
-    /// Forgets the attempt for `id` that this fetch stamped. No other can
-    /// have replaced it: from the stamp in [`Resolver::step`] to here the
-    /// id is in flight (its [`InFlight`] guard is dropped only after
-    /// this), so every other request for it waits on this fetch instead of
-    /// stamping. The id's stamp is this fetch's, or already forgotten at
-    /// the cap. Its entry in the order is left stale, and dropped when it
-    /// reaches the front.
+    /// Releases the hold of the attempt for `id` that this fetch stamped;
+    /// its count in the window stays (D72). No other stamp can have
+    /// replaced it: from the stamp in [`Resolver::step`] to here the id is
+    /// in flight (its [`InFlight`] guard is dropped only after this), so
+    /// every other request for it waits on this fetch instead of stamping.
+    /// The id's stamp is this fetch's, or already forgotten at the cap.
     fn unstamp(&self, id: &str) {
-        self.lock().attempts.last.remove(id);
+        if let Some(s) = self.lock().attempts.last.get_mut(id) {
+            s.held = false;
+        }
     }
 
     /// Caches `document` for `id`, fetched or revalidated at `at`, as
@@ -644,7 +689,7 @@ mod tests {
             r.resolver.resolve(ID).await.unwrap();
             assert_eq!(r.fake.calls(ID), 2, "{cc}: not reused, not throttled");
             assert_eq!(r.resolver.cached(), 0, "{cc}: never cached");
-            assert_eq!(r.resolver.stamps().0, 0, "{cc}: no stamp left");
+            assert_eq!(r.resolver.stamps().0, 1, "{cc}: counted, not held");
         }
     }
 
@@ -1185,6 +1230,146 @@ mod tests {
             Err(ResolveError::Fetch(_))
         ));
         assert_eq!((r.fake.calls(a), r.fake.calls(b)), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn the_fetch_cap_allows_cap_fetches_of_one_id_per_window() {
+        // The default: FETCH_CAP fetches of an uncacheable document pass,
+        // each a success, and the next is 503 with no fetch (D72).
+        let cap = super::super::FETCH_CAP;
+        let r = rig(Settings::default());
+        serve(&r, ID, "Notes", Some("no-store"));
+        for i in 0..cap {
+            assert!(r.resolver.resolve(ID).await.is_ok(), "fetch {i}");
+        }
+        assert_eq!(r.resolver.resolve(ID).await, Err(ResolveError::Throttled));
+        assert_eq!(r.fake.calls(ID), cap);
+
+        // cap - 1, cap, cap + 1, at a cap of 3.
+        let r = rig(Settings {
+            fetch_cap: 3,
+            ..Settings::default()
+        });
+        serve(&r, ID, "Notes", Some("no-store"));
+        for _ in 0..2 {
+            r.resolver.resolve(ID).await.unwrap();
+        }
+        r.clock.advance(secs(5));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.fake.calls(ID), 3);
+        let over = r.resolver.resolve(ID).await;
+        assert_eq!(over, Err(ResolveError::Throttled));
+        assert_eq!(
+            ResolveError::Throttled.status(),
+            http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(r.fake.calls(ID), 3, "no fourth fetch");
+        // Another id has its own allowance.
+        let other = "https://client.example/other";
+        serve(&r, other, "Other", Some("no-store"));
+        assert_eq!(
+            r.resolver.resolve(other).await.unwrap().client_name,
+            "Other"
+        );
+        // The window is the interval from its first fetch: just before
+        // its end, still spent; at its end, a new one.
+        r.clock.advance(secs(4));
+        assert_eq!(r.resolver.resolve(ID).await, Err(ResolveError::Throttled));
+        r.clock.advance(secs(1));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.fake.calls(ID), 4);
+    }
+
+    #[tokio::test]
+    async fn over_the_fetch_cap_a_no_cache_document_is_not_reused() {
+        // A revalidation is a fetch: it counts, and past the cap the stored
+        // document, which may not be reused without asking, is not.
+        let r = rig(Settings {
+            fetch_cap: 2,
+            ..Settings::default()
+        });
+        serve_with(&r, "Notes", "no-cache", etag("\"v1\""));
+        r.resolver.resolve(ID).await.unwrap();
+        r.fake.not_modified(ID, None);
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.resolver.resolve(ID).await, Err(ResolveError::Throttled));
+        assert_eq!(r.fake.calls(ID), 2);
+        // Kept, unused, and asked about once the window has passed.
+        assert_eq!(r.resolver.cached(), 1);
+        r.clock.advance(secs(10));
+        r.resolver.resolve(ID).await.unwrap();
+        assert_eq!(r.fake.sent(ID)[2], etag("\"v1\""));
+    }
+
+    #[tokio::test]
+    async fn requests_that_share_a_fetch_count_once_toward_the_fetch_cap() {
+        let r = rig(Settings {
+            fetch_cap: 1,
+            ..Settings::default()
+        });
+        serve(&r, ID, "Notes", Some("no-store"));
+        r.fake.hold();
+        let tasks: Vec<_> = (0..4)
+            .map(|_| {
+                let resolver = r.resolver.clone();
+                tokio::spawn(async move { resolver.resolve(ID).await })
+            })
+            .collect();
+        started(&r.fake, 1).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        r.fake.release();
+        for t in tasks {
+            assert!(t.await.unwrap().is_ok());
+        }
+        assert_eq!(r.fake.calls(ID), 1);
+        assert_eq!(r.resolver.resolve(ID).await, Err(ResolveError::Throttled));
+    }
+
+    #[tokio::test]
+    async fn the_fetch_cap_state_stays_bounded_under_many_distinct_ids() {
+        // The cap's counts live in the attempt stamps, so many distinct
+        // ids, each fetched to its cap, never hold more than the attempt
+        // capacity. The price: a forgotten id's count starts again.
+        let r = rig(Settings {
+            attempt_capacity: 3,
+            fetch_cap: 2,
+            ..Settings::default()
+        });
+        let id = |i: usize| format!("https://client.example/app{i}");
+        for i in 0..50 {
+            serve(&r, &id(i), "Notes", Some("no-store"));
+            for _ in 0..2 {
+                r.resolver.resolve(&id(i)).await.unwrap();
+            }
+            assert_eq!(
+                r.resolver.resolve(&id(i)).await,
+                Err(ResolveError::Throttled)
+            );
+            let (last, order) = r.resolver.stamps();
+            assert!(last <= 3 && order <= 3, "after {i}: {last}, {order}");
+        }
+        assert_eq!(
+            r.resolver.resolve(&id(49)).await,
+            Err(ResolveError::Throttled)
+        );
+        r.resolver.resolve(&id(0)).await.unwrap();
+        assert_eq!(r.fake.calls(&id(0)), 3, "forgotten, so fetched again");
+
+        // An id's own count survives its stamp being the oldest at the
+        // capacity: with room for one stamp, the cap still holds.
+        let r = rig(Settings {
+            attempt_capacity: 1,
+            fetch_cap: 2,
+            ..Settings::default()
+        });
+        serve(&r, ID, "Notes", Some("no-store"));
+        for _ in 0..2 {
+            r.resolver.resolve(ID).await.unwrap();
+        }
+        assert_eq!(r.resolver.resolve(ID).await, Err(ResolveError::Throttled));
+        assert_eq!(r.resolver.stamps(), (1, 1));
     }
 
     #[tokio::test]

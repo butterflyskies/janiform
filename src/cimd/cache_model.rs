@@ -15,7 +15,9 @@
 //!   (a fetch error or an invalid document) was made for the id in the
 //!   last 10 s; otherwise `Throttled` (D60, ADR-0008's
 //!   stamp-before-await); a valid document, cacheable or not, leaves no
-//!   attempt behind;
+//!   hold behind;
+//! - nor if 50 fetches of the id started in its window, which opens at
+//!   the first fetch after the last one closed and lasts 10 s (D72);
 //! - a failure and an invalid document are answered, never cached, and an
 //!   expired entry is never used (the draft, sections 6.1 and 6.2);
 //! - the document answered is the one fetched last, so a changed one is
@@ -112,9 +114,14 @@ struct IdModel {
     answer: Option<(Answer, u32)>,
     /// A cached document: its name and its expiry, in seconds from t0.
     entry: Option<(u32, u64)>,
-    /// The last attempt, in seconds from t0.
+    /// The last attempt, in seconds from t0, while it holds the id.
     attempted: Option<u64>,
+    /// The fetch window's start, in seconds from t0, and its fetches.
+    window: Option<(u64, usize)>,
 }
+
+/// The fetch cap per window (D72), written out apart from `FETCH_CAP`.
+const MODEL_FETCH_CAP: usize = 50;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Seen {
@@ -179,12 +186,15 @@ fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
                 }
                 Op::Resolve(i) => {
                     let m = &mut model[i];
+                    let open = m.window.filter(|&(w, _)| now < w + 10);
                     let want = match m.entry {
                         Some((name, until)) if now < until => Seen::Doc(format!("v{name}")),
                         _ if m.attempted.is_some_and(|t| now < t + 10) => Seen::Throttled,
+                        _ if open.is_some_and(|(_, n)| n >= MODEL_FETCH_CAP) => Seen::Throttled,
                         _ => {
                             m.entry = None;
                             m.attempted = Some(now);
+                            m.window = Some(open.map_or((now, 1), |(w, n)| (w, n + 1)));
                             fetches += 1;
                             match &m.answer {
                                 // Nothing set: the fake's 404.

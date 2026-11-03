@@ -83,10 +83,18 @@ pub(crate) const MAX_IN_FLIGHT: usize = 16;
 /// (D60).
 pub(crate) const ATTEMPT_INTERVAL: Duration = Duration::from_secs(10);
 
-/// The most attempts one instance remembers for the attempt interval
-/// (D60): past it the oldest is forgotten, so the memory and the work per
-/// request stay bounded whatever ids arrive.
+/// The most attempts one instance remembers for the attempt interval and
+/// the fetch cap (D60, D72): past it the oldest is forgotten, so the
+/// memory and the work per request stay bounded whatever ids arrive.
 pub(crate) const ATTEMPT_CAPACITY: usize = 1_000;
+
+/// The most fetches of one `client_id`'s document per attempt interval,
+/// revalidations included, whatever its headers ask (D72; the draft,
+/// section 6.2). Fifty in 10 s is five a second: more than a handful of
+/// people signing in to one client at once, whose requests also share a
+/// fetch in flight, and a flood of `/authorize` for one id reaches its
+/// host at most that often. Past it, `Throttled`.
+pub(crate) const FETCH_CAP: usize = 50;
 
 /// A document's cache lifetime when its response names none (D61).
 pub(crate) const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
