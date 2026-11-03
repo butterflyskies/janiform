@@ -1289,6 +1289,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fetch_exactly_one_interval_after_the_first_opens_a_new_window() {
+        // The window is half-open, [first, first + interval): a fetch at
+        // its end starts a new window and a new count, so the cap holds
+        // in the new window rather than being read against the old one.
+        let r = rig(Settings {
+            fetch_cap: 2,
+            ..Settings::default()
+        });
+        serve(&r, ID, "Notes", Some("no-store"));
+        for _ in 0..2 {
+            r.resolver.resolve(ID).await.unwrap();
+        }
+        r.clock.advance(secs(10));
+        for _ in 0..2 {
+            r.resolver.resolve(ID).await.unwrap();
+        }
+        assert_eq!(r.resolver.resolve(ID).await, Err(ResolveError::Throttled));
+        assert_eq!(r.fake.calls(ID), 4);
+    }
+
+    #[tokio::test]
     async fn over_the_fetch_cap_a_no_cache_document_is_not_reused() {
         // A revalidation is a fetch: it counts, and past the cap the stored
         // document, which may not be reused without asking, is not.
