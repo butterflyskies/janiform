@@ -1043,11 +1043,45 @@ async fn metadata_flag_iff_enabled() {
     }
 }
 
+/// Collects every event on this thread into `all`, for the guard's life,
+/// with a global subscriber beneath it so that no event is lost to a test
+/// running beside this one.
+///
+/// Why the global one (tracing-core 0.1.36, `callsite.rs`): a callsite's
+/// interest is cached process-wide the first time any thread reaches it.
+/// While exactly one dispatcher is live (this test's, with no other test's
+/// subscriber alive), `Dispatchers::rebuilder` takes its `JustOne` path,
+/// which asks only the registering thread's own default. Another test's
+/// thread has none, so it gets `NoSubscriber`, whose `register_callsite`
+/// is `never`, and the callsite is cached `never` for every thread: this
+/// thread's events there are then dropped before any subscriber sees them.
+/// The lib's tests reach the fetch, audit and issuance callsites from many
+/// threads, so which lines a test saw depended on scheduling.
+///
+/// A global `Registry`, registered for good (its leaked `Arc` keeps its
+/// weak registration alive), answers `always` for every callsite. With it
+/// and this thread's subscriber both live, `has_just_one` is false and
+/// every rebuild asks every live dispatcher, this thread's included; on a
+/// `JustOne` rebuild (only the global live) a thread with no default of its
+/// own gets the global one. Either way no rebuild can answer `never`, and
+/// `sometimes` is then decided per event by this thread's subscriber, which
+/// takes everything. On other threads the global one drops what it gets.
+fn collect_all(all: &trace::CollectAll) -> tracing::subscriber::DefaultGuard {
+    use tracing_subscriber::layer::SubscriberExt;
+    static GLOBAL: std::sync::Once = std::sync::Once::new();
+    GLOBAL.call_once(|| {
+        // Nothing else in the lib's tests sets a global subscriber; should
+        // one ever, it is live as well, and the argument above holds if it
+        // too answers `always`.
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+    });
+    tracing::subscriber::set_default(tracing_subscriber::registry().with(all.clone()))
+}
+
 #[tokio::test]
 async fn no_body_in_logs() {
-    use tracing_subscriber::layer::SubscriberExt;
     let all = trace::CollectAll::default();
-    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(all.clone()));
+    let _guard = collect_all(&all);
 
     let f = host(Opts::default()).await;
     let mut good: serde_json::Value =
@@ -1098,9 +1132,8 @@ async fn no_body_in_logs() {
 /// uses an id over 2,048 bytes, which is refused before it is logged.)
 #[tokio::test]
 async fn a_long_fetched_id_is_logged_cut_on_every_route() {
-    use tracing_subscriber::layer::SubscriberExt;
     let all = trace::CollectAll::default();
-    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(all.clone()));
+    let _guard = collect_all(&all);
 
     // One token request in the bucket, so a second code meets the limit.
     let fake = FakeTransport::new();
@@ -1167,11 +1200,14 @@ async fn a_long_fetched_id_is_logged_cut_on_every_route() {
     }
     let field = |e: &trace::Event, k: &str| e.get(k).cloned().unwrap_or_default();
     let named = |what: &str, pick: &dyn Fn(&trace::Event) -> bool, key: &str| {
-        let n = events
-            .iter()
-            .filter(|e| pick(e) && field(e, key) == cut)
-            .count();
-        assert!(n > 0, "{what}: no line with the id cut; {events:#?}");
+        let route: Vec<&trace::Event> = events.iter().filter(|e| pick(e)).collect();
+        assert!(
+            route.iter().any(|e| field(e, key) == cut),
+            "{what}: no line with the id cut in {key}; {} of {} events are this route's, the first: {:?}",
+            route.len(),
+            events.len(),
+            &route[..route.len().min(2)]
+        );
     };
     let message = |m: &'static str| move |e: &trace::Event| field(e, "message") == m;
     let audit = |point: &'static str, outcome: &'static str| {
