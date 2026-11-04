@@ -75,10 +75,10 @@ release has to change.
     cap, never a redirect (invariant 36).
   - Any sender can spend a client's fetch cap: about five `/authorize`
     requests a second for a client whose document may not be reused
-    keep its users on the 503 page for as long as they go on. janiform has no
-    per-sender limit (D73). A host with CIMD on must put a per-sender
-    limit on `/authorize` at its edge, reusing the ingress protection it
-    already has, before it faces the internet.
+    keep its users on the 503 page for as long as they go on. janiform
+    has no per-sender limit (D73). A host with CIMD on must put a
+    per-sender limit on `/authorize` at its edge, reusing the ingress
+    protection it already has, before it faces the internet.
   - A CIMD client is public: the consent page is shown at every
     authorization and no consent is remembered (D13, D50). The page
     names the registration `client metadata document`, shows the
