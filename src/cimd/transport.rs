@@ -195,6 +195,16 @@ struct SystemResolver {
     lookups: Lookups,
 }
 
+impl SystemResolver {
+    /// The product's resolver: at most [`super::MAX_IN_FLIGHT`] lookup
+    /// threads alive at once.
+    fn bounded() -> Self {
+        Self {
+            lookups: Lookups::new(super::MAX_IN_FLIGHT),
+        }
+    }
+}
+
 impl Resolve for SystemResolver {
     fn resolve<'a>(&'a self, host: &'a str) -> BoxFut<'a, std::io::Result<Vec<IpAddr>>> {
         let host = host.to_string();
@@ -369,9 +379,7 @@ impl HttpTransport {
     /// running fetch has its own; it bites only when cancelled fetches'
     /// lookups still run and new fetches have taken their slots.
     pub(crate) fn new(bounds: Bounds) -> Self {
-        let resolver = SystemResolver {
-            lookups: Lookups::new(super::MAX_IN_FLIGHT),
-        };
+        let resolver = SystemResolver::bounded();
         Self {
             bounds,
             client: client(bounds, Arc::new(resolver), false),
@@ -1488,6 +1496,12 @@ mod tests {
         assert_eq!(started.load(Ordering::SeqCst), BOUND);
         gate.open();
         wait_until("the threads end", || lookups.live() == 0).await;
+    }
+
+    #[test]
+    fn the_products_resolver_allows_sixteen_live_lookup_threads() {
+        assert_eq!(super::super::MAX_IN_FLIGHT, 16);
+        assert_eq!(SystemResolver::bounded().lookups.bound, 16);
     }
 
     #[tokio::test]
