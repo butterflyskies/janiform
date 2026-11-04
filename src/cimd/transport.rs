@@ -373,11 +373,16 @@ impl HttpTransport {
     /// The transport of the product: `https` only, the system resolver,
     /// every address checked against the table.
     ///
-    /// At most [`super::MAX_IN_FLIGHT`] lookup threads alive at once: a
-    /// fetch makes one connection and so one lookup (no redirect followed,
-    /// no connection kept), so the bound refuses no lookup while each
-    /// running fetch has its own; it bites only when cancelled fetches'
-    /// lookups still run and new fetches have taken their slots.
+    /// At most [`super::MAX_IN_FLIGHT`] lookup threads alive at once. The
+    /// bound is the transport's, so every composition of the
+    /// [`super::Setup`] that built it shares it, though each composition
+    /// has an in-flight cap of its own of the same number. A fetch makes
+    /// one connection and so one lookup (no redirect followed, no
+    /// connection kept), and its thread holds a permit until the thread
+    /// ends. So a lookup is refused whenever 16 threads hold one, whoever
+    /// started them: fetches of other compositions, fetches cancelled
+    /// while their lookups still run, or fetches whose lookup has sent its
+    /// answer and whose thread has not yet ended.
     pub(crate) fn new(bounds: Bounds) -> Self {
         let resolver = SystemResolver::bounded();
         Self {
