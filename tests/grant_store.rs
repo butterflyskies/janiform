@@ -1017,7 +1017,8 @@ fn principal(issuer: &str, subject: &str) -> IssuanceShare {
 /// share holds its own 2 however it is charged; another subject, the same
 /// subject at another issuer, and a client whose id is that subject each
 /// have their own, all within the deployment's 8. Pairs that one joined
-/// string would confuse, for any separator, are distinct shares too.
+/// string would confuse, for any separator, are distinct shares too (the
+/// test tries the common ones: none, `:`, `/`, `|`, NUL and a space).
 async fn share_contract(store: &dyn GrantStore) {
     let limit = IssuanceLimit {
         deployment: bucket(8, 1000),
