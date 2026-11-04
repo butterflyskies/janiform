@@ -193,6 +193,9 @@ pub(crate) trait Resolve: Send + Sync + 'static {
 /// once stay within the bound whatever callers go away (D60).
 struct SystemResolver {
     lookups: Lookups,
+    /// The lookups that reached `getaddrinfo`, for the tests only.
+    #[cfg(test)]
+    ran: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl SystemResolver {
@@ -201,6 +204,8 @@ impl SystemResolver {
     fn bounded() -> Self {
         Self {
             lookups: Lookups::new(super::MAX_IN_FLIGHT),
+            #[cfg(test)]
+            ran: Arc::default(),
         }
     }
 }
@@ -208,7 +213,11 @@ impl SystemResolver {
 impl Resolve for SystemResolver {
     fn resolve<'a>(&'a self, host: &'a str) -> BoxFut<'a, std::io::Result<Vec<IpAddr>>> {
         let host = host.to_string();
+        #[cfg(test)]
+        let ran = self.ran.clone();
         self.lookups.run(move || {
+            #[cfg(test)]
+            ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             use std::net::ToSocketAddrs as _;
             (host.as_str(), 0)
                 .to_socket_addrs()
@@ -1535,14 +1544,18 @@ mod tests {
     async fn a_lookup_with_no_permit_free_is_a_transient_fetch_error() {
         // The system resolver with no permit to give refuses the lookup
         // before `getaddrinfo` runs, and the fetch fails as no connection,
-        // answered 503, not 400 (invariant 36).
-        let resolver = SystemResolver {
+        // answered 503, not 400 (invariant 36). A name that does not
+        // resolve fails as no connection too, so the test counts the
+        // lookups that ran: none.
+        let resolver = Arc::new(SystemResolver {
             lookups: Lookups::new(0),
-        };
-        let got = HttpTransport::allowing_loopback(bounds(), Arc::new(resolver))
+            ran: Arc::default(),
+        });
+        let got = HttpTransport::allowing_loopback(bounds(), resolver.clone())
             .fetch(&Url::parse("http://doc.test:9/client").unwrap())
             .await;
         assert_eq!(got, Err(FetchError::Connect));
+        assert_eq!(resolver.ran.load(Ordering::SeqCst), 0, "no lookup ran");
         assert!(FetchError::Connect.transient());
     }
 }
