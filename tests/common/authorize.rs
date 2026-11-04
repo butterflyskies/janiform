@@ -23,10 +23,10 @@ use http::{header, Request};
 use janiform::{
     require_principal, AuditMode, AuthorizationServerConfig, BoxFut, Client, ClientId, Clients,
     Clock, CodePut, CodeRecord, CodeTake, Config, ConsentRenderer, GrantActivation, GrantId,
-    GrantStore, GrantStoreError, InstanceId, IssuanceCharge, IssuanceLimit, IssuerId, Janiform,
-    ManualClock, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore, Principal,
-    ProtectedResource, ProviderConfig, SessionId, SessionRecord, SessionStore, SigningKeyStore,
-    StoreError, SubjectId, TokenDigest, AUTHORIZE_COOKIE, SESSION_COOKIE,
+    GrantStore, GrantStoreError, InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare,
+    IssuerId, Janiform, ManualClock, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore,
+    Principal, ProtectedResource, ProviderConfig, SessionId, SessionRecord, SessionStore,
+    SigningKeyStore, StoreError, SubjectId, TokenDigest, AUTHORIZE_COOKIE, SESSION_COOKIE,
 };
 use openidconnect::url::{form_urlencoded, Url};
 
@@ -706,12 +706,12 @@ impl GrantStore for Recording {
 
     fn charge_issuance<'a>(
         &'a self,
-        client: &'a ClientId,
+        share: &'a IssuanceShare,
         limit: &'a IssuanceLimit,
         instance: &'a InstanceId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
-        self.inner.charge_issuance(client, limit, instance, now)
+        self.inner.charge_issuance(share, limit, instance, now)
     }
 
     fn put_code(

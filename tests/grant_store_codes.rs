@@ -17,6 +17,10 @@
 //!   cap (`30-codes-principal-cap`, added after that run);
 //! - D54, codes per principal counted across all clients, not at the
 //!   code's client alone (`d54-across-clients`, not yet run);
+//! - D57, invariant 43: no cap across clients (`d57-no-total`), compared
+//!   with `>` (`d57-total-gt`), counted at the code's client alone
+//!   (`d57-total-here`), or by subject without issuer
+//!   (`d57-total-no-issuer`), not yet run;
 //! - 30, expiry: a code counted as live at and after its `expires_at`;
 //! - 30, grants: `take_code` reserving a grant without counting the
 //!   principal's live grants;
@@ -43,6 +47,7 @@ use std::time::{Duration, SystemTime};
 use janiform::{
     ClientId, CodePut, CodeRecord, CodeTake, GrantActivation, GrantId, GrantStore, IssuerId,
     MemoryGrantStore, SubjectId, TokenDigest, DEFAULT_CODE_CAP, DEFAULT_PRINCIPAL_CODE_CAP,
+    DEFAULT_PRINCIPAL_TOTAL_CODE_CAP,
 };
 use proptest::prelude::*;
 
@@ -393,11 +398,95 @@ async fn a_persons_code_cap_at_one_client_does_not_refuse_a_code_at_another() {
     );
 }
 
+/// A code of `subject` at `issuer` for `client`, named `name`.
+fn code_of(name: &str, issuer: &str, subject: &str, client: &str) -> CodeRecord {
+    CodeRecord {
+        issuer: IssuerId::new(issuer),
+        ..code(name, subject, client, at(120))
+    }
+}
+
+/// A principal's live codes are capped across all clients (D57,
+/// invariant 43), at the default of 100: one code at each of 100 clients,
+/// as one person could hold with client ids minted for free, is stored
+/// (99 is under the cap, the 100th reaches it), and the 101st, at a client
+/// she holds no code at, is refused, through a second handle on the store
+/// (another instance). Neither another person nor the same subject at
+/// another issuer is refused, and once her codes expire she is given one
+/// again.
+#[tokio::test]
+async fn a_principals_codes_across_all_clients_are_capped() {
+    let store = Arc::new(MemoryGrantStore::default());
+    let other = store.clone();
+    assert_eq!(DEFAULT_PRINCIPAL_TOTAL_CODE_CAP, 100);
+    for i in 0..DEFAULT_PRINCIPAL_TOTAL_CODE_CAP {
+        let c = code_of(
+            &format!("a-{i}"),
+            UPSTREAM,
+            "alice",
+            &format!("https://c{i}.example/app"),
+        );
+        assert_eq!(
+            store.put_code(c, at(0)).await.unwrap(),
+            CodePut::Stored,
+            "code {} of the cap",
+            i + 1
+        );
+    }
+    let over = code_of("a-over", UPSTREAM, "alice", "https://fresh.example/app");
+    assert_eq!(
+        other.put_code(over, at(1)).await.unwrap(),
+        CodePut::AtCapacity,
+        "one more, at a new client, from another instance"
+    );
+    let bob = code_of("b-0", UPSTREAM, "bob", "https://fresh.example/app");
+    assert_eq!(
+        other.put_code(bob, at(1)).await.unwrap(),
+        CodePut::Stored,
+        "another person does not share her cap"
+    );
+    let elsewhere = code_of(
+        "a-elsewhere",
+        "https://other-idp.test",
+        "alice",
+        "https://fresh.example/app",
+    );
+    assert_eq!(
+        other.put_code(elsewhere, at(1)).await.unwrap(),
+        CodePut::Stored,
+        "the same subject at another issuer is another principal"
+    );
+    let later = code_of("a-later", UPSTREAM, "alice", "https://fresh.example/app");
+    assert_eq!(
+        store.put_code(later, at(120)).await.unwrap(),
+        CodePut::Stored,
+        "her codes are dead at their expiry, and count no longer"
+    );
+}
+
+/// The cap across clients counts pre-registered clients' codes as well as
+/// any other's (D57): with a cap of 3 across clients and 20 at one client,
+/// three codes at `web` leave her none at `desktop`.
+#[tokio::test]
+async fn the_cap_across_clients_counts_every_clients_codes() {
+    let store = MemoryGrantStore::default().with_principal_total_code_cap(3);
+    for i in 0..3 {
+        let c = code(&format!("w-{i}"), "alice", "web", at(120));
+        assert_eq!(store.put_code(c, at(0)).await.unwrap(), CodePut::Stored);
+    }
+    let d = code("d-0", "alice", "desktop", at(120));
+    assert_eq!(store.put_code(d, at(0)).await.unwrap(), CodePut::AtCapacity);
+}
+
 /// The cap the models use, for codes per principal and for grants.
 const CAP: usize = 2;
 /// The models' cap of codes per client, apart from the principal's, so a
 /// check against the wrong one is seen.
 const CLIENT_CODE_CAP: usize = 3;
+/// The models' cap of codes per principal across all clients (D57): above
+/// `CAP`, below `CAP` at each of the three clients, so it binds apart from
+/// both.
+const TOTAL_CODE_CAP: usize = 4;
 const SUBJECTS: [&str; 3] = ["alice", "bob", "carol"];
 const CLIENTS: [&str; 3] = ["web", "desktop", "cli"];
 
@@ -419,7 +508,8 @@ proptest! {
 
     /// A code is stored exactly when, at that instant, its principal holds
     /// fewer than the cap per principal of live codes at its client (D54)
-    /// and its client fewer than the cap per client; a code is
+    /// and fewer than its cap across all clients (D57), and its client
+    /// fewer than the cap per client; a code is
     /// live until its `expires_at`, dead at it (the design's rule for code
     /// expiry, applied to the count; "Admission limits").
     #[test]
@@ -429,7 +519,8 @@ proptest! {
         rt().block_on(async {
             let store = MemoryGrantStore::default()
                 .with_caps(CLIENT_CODE_CAP, 100)
-                .with_principal_code_cap(CAP);
+                .with_principal_code_cap(CAP)
+                .with_principal_total_code_cap(TOTAL_CODE_CAP);
             let mut now = 0u64;
             // (subject, client, expires) of each stored code.
             let mut live: Vec<(usize, usize, u64)> = Vec::new();
@@ -444,8 +535,11 @@ proptest! {
                             .iter()
                             .filter(|c| c.0 == subject && c.1 == client)
                             .count();
+                        let everywhere = live.iter().filter(|c| c.0 == subject).count();
                         let by_client = live.iter().filter(|c| c.1 == client).count();
-                        let fits = by_subject < CAP && by_client < CLIENT_CODE_CAP;
+                        let fits = by_subject < CAP
+                            && everywhere < TOTAL_CODE_CAP
+                            && by_client < CLIENT_CODE_CAP;
                         let c = code(
                             &format!("c{i}"),
                             SUBJECTS[subject],

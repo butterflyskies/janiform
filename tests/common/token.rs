@@ -22,9 +22,10 @@ use http::{header, HeaderMap, Request, StatusCode};
 use janiform::{
     require_principal, AssertionUse, AuditMode, AuthorizationServerConfig, BoxFut, Client,
     ClientId, Clients, CompareAndSet, Config, DefaultScopes, GrantStore, GrantStoreError,
-    InstanceId, IssuanceCharge, IssuanceLimit, Janiform, KeyRing, KeyStoreError, ManualClock,
-    MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore, Principal, ProtectedResource,
-    ProviderConfig, Scope, Scopes, SessionStore, SigningKeyStore, DEFAULT_KEY_PUBLISH_LEAD,
+    InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare, Janiform, KeyRing, KeyStoreError,
+    ManualClock, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore, Principal,
+    ProtectedResource, ProviderConfig, Scope, Scopes, SessionStore, SigningKeyStore,
+    DEFAULT_KEY_PUBLISH_LEAD,
 };
 use openidconnect::url::form_urlencoded;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -652,7 +653,7 @@ impl GrantStore for FailingGrantStore {
 
     fn charge_issuance<'a>(
         &'a self,
-        client: &'a ClientId,
+        share: &'a IssuanceShare,
         limit: &'a IssuanceLimit,
         instance: &'a InstanceId,
         now: SystemTime,
@@ -660,7 +661,7 @@ impl GrantStore for FailingGrantStore {
         if self.charge_fails {
             Box::pin(async { Err(GrantStoreError::Backend(Box::new(Down))) })
         } else {
-            self.inner.charge_issuance(client, limit, instance, now)
+            self.inner.charge_issuance(share, limit, instance, now)
         }
     }
 
@@ -698,6 +699,17 @@ impl CountingGrantStore {
     }
 }
 
+/// A share as `CountingGrantStore` records it: a client's by its id, as
+/// before D57, and a principal's as `principal ISSUER SUBJECT`.
+pub fn share_label(share: &IssuanceShare) -> String {
+    match share {
+        IssuanceShare::Client(client) => client.as_str().to_string(),
+        IssuanceShare::Principal { issuer, subject } => {
+            format!("principal {} {}", issuer.as_str(), subject.as_str())
+        }
+    }
+}
+
 impl GrantStore for CountingGrantStore {
     fn use_assertion<'a>(
         &'a self,
@@ -713,7 +725,7 @@ impl GrantStore for CountingGrantStore {
 
     fn charge_issuance<'a>(
         &'a self,
-        client: &'a ClientId,
+        share: &'a IssuanceShare,
         limit: &'a IssuanceLimit,
         instance: &'a InstanceId,
         now: SystemTime,
@@ -721,16 +733,13 @@ impl GrantStore for CountingGrantStore {
         self.calls
             .lock()
             .unwrap()
-            .push(format!("charge {}", client.as_str()));
+            .push(format!("charge {}", share_label(share)));
         Box::pin(async move {
             let got = self
                 .inner
-                .charge_issuance(client, limit, instance, now)
+                .charge_issuance(share, limit, instance, now)
                 .await?;
-            self.charged
-                .lock()
-                .unwrap()
-                .push((client.as_str().to_string(), got));
+            self.charged.lock().unwrap().push((share_label(share), got));
             Ok(got)
         })
     }

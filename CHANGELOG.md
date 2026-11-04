@@ -7,6 +7,93 @@ release has to change.
 ## Unreleased
 
 ### Added
+- A cap of live codes per principal across all clients (D57, invariant
+  43; #25 increment 4): `DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`, 100, set
+  with `MemoryGrantStore::with_principal_total_code_cap` (under Breaks).
+- `MemoryGrantStore` forgets a share's issuance bucket at the first
+  charge that finds it full at the store's clock (D57), as the
+  `charge_issuance` contract allows, so it holds only the shares charged
+  within one share window.
+- Client registration by Client ID Metadata Documents (#25 increment 4;
+  invariants 32 to 42 and D55 to D73, all proposed except D57, D72
+  and D73, which are decided; the draft is
+  draft-ietf-oauth-client-id-metadata-document-03). Off unless the host
+  calls `Janiform::with_client_metadata_documents(policy)` before
+  `compose`, in either order with `with_authorization_server` (names
+  provisional, D58); `compose` fails with `ConfigError::ClientScope` or
+  `ConfigError::ClientResource`, naming the client `client metadata
+  documents`, for a ceiling scope the server it holds does not declare
+  or a resource it is not configured with. These errors, and
+  `ConfigError::NoAuthorizationServer` when no server was given, come
+  from `compose`, not from `with_client_metadata_documents`, which fails
+  only with `ConfigError::ZeroSizeCap`: a host sees them at a different
+  call from the one that gave the ceiling, and checks `compose`'s result
+  for them. `ClientMetadataDocuments` holds
+  the ceiling of scopes and resources every CIMD client may have, with
+  no default, whatever its document claims (D55), and the document size
+  cap, `DEFAULT_MAX_DOCUMENT_BYTES`, 5,120 bytes (D60); a cap of zero
+  is refused with `ConfigError::ZeroSizeCap`. With it on:
+  - At `/authorize`, a `client_id` that names no pre-registered client
+    (a pre-registered one always wins, D71) and is an `https` URL with a
+    path, no userinfo, query, fragment or dot segment, written as it
+    parses, at most 2,048 bytes, not an IP literal outside global
+    unicast, and not the issuer, on its origin or the upstream issuer
+    (D64), is resolved by fetching its document.
+    The fetch reaches only global unicast addresses, every resolved
+    address and IP literals checked and the connection made to the
+    address checked (D59); follows no redirect (D62); uses no proxy
+    whatever the environment says; sends no cookie, `Authorization`,
+    `Referer` or `Accept-Encoding`, and `Accept: application/json`;
+    and stops at the size cap, 3 s to connect and 5 s in all (D60).
+  - A document is accepted only as invariant 34 says (D65, D66): a JSON
+    object with no member twice, `client_id` equal to the id, 1 to 16
+    redirect URIs, each `https` or `http` on a loopback host, a
+    `client_name` not blank once cleaned and trimmed as the page shows
+    it (not empty, nor only marks and the Braille blank U+2800), no
+    client secret or private key, method `none`, and
+    `authorization_code` and `code` among its types.
+  - Documents are cached per instance by `s-maxage`, then `max-age`,
+    else 5 minutes, held between 60 s and an hour, never when marked
+    `no-store` or `private`, at most 1,000 (D61, D72). One marked
+    `no-cache` is kept with its `ETag` or `Last-Modified` and
+    revalidated by a conditional `GET` before each reuse, a 304 reusing
+    it and a 200 replacing it; with no validator it is fetched whole
+    each time. An expired entry with a validator is revalidated the same
+    way (D72). After a failed fetch or a refused document, no other
+    attempt for that id for 10 s; a valid document, even one never
+    reused, releases that hold but still counts toward the fetch cap,
+    so a client with an uncacheable document is fetched at each
+    sign-in, up to 50 fetches of one id's document in 10 s,
+    revalidations included, past which the answer is 503 (D72);
+    concurrent requests share one fetch; at most 16 fetches in flight,
+    16 name lookup threads alive, and 1,000 attempts remembered per
+    instance (D60). A lookup thread whose fetch timed out or was
+    abandoned keeps its place until the system resolver answers, and a
+    fetch that finds every place held answers 503.
+  - A failure answers janiform's error page, 400, or 503 for a
+    transient failure, a throttled id or an instance at its in-flight
+    cap, never a redirect (invariant 36).
+  - Any sender can spend a client's fetch cap: about five `/authorize`
+    requests a second for a client whose document may not be reused
+    keep its users on the 503 page for as long as they go on. janiform has no
+    per-sender limit (D73). A host with CIMD on must put a per-sender
+    limit on `/authorize` at its edge, reusing the ingress protection it
+    already has, before it faces the internet.
+  - A CIMD client is public: the consent page is shown at every
+    authorization and no consent is remembered (D13, D50). The page
+    names the registration `client metadata document`, shows the
+    client's name as its own claim, cleaned and cut to 64 characters,
+    with the host of its `client_id` (D67).
+  - `/token` takes such an id as method `none` and fetches nothing
+    (D63). Its redemption is charged to the issuance share of the
+    principal its code was issued to, `IssuanceShare::Principal`, not
+    to a share of its id, so one person's ids hold one share between
+    them (D57). A pre-registered client keeps its own share.
+  - The authorization server metadata carries
+    `client_id_metadata_document_supported: true`.
+  - Each fetch logs a `tracing` info event with an outcome tag and the id
+    cut to 128 characters and escaped, never the body; no new audit
+    point (D69).
 - The maintainer's answers to D46 to D54 (#25 increment 3,
   `docs/authorization-server.md`, Decisions). A grant stops counting
   toward the cap of live grants at its `live_until` once `Active`, and at
@@ -378,6 +465,53 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `GrantStore::put_code`'s contract adds a cap (D57, invariant 43): a
+  code is refused as `AtCapacity` when its principal already holds the
+  store's cap of live codes across all clients, pre-registered or not,
+  as well as at the code's client (D54). A client metadata document's id
+  costs nothing to mint, so the cap at one client no longer bounds one
+  person's codes. A host's store counts a principal's live codes at
+  every client and refuses past its cap, across every instance; a store
+  that counted them at the code's client alone met the old contract and
+  does not meet this one. `MemoryGrantStore` caps them at 100.
+- `GrantStore::charge_issuance` takes `share: &IssuanceShare` in place
+  of `client: &ClientId` (D57): `IssuanceShare::Client(id)` for a
+  pre-registered client, as before, or `IssuanceShare::Principal {
+  issuer, subject }`. A host's store keys a share's bucket by the whole
+  value, so a client's and a principal's are never one bucket; it no
+  longer holds only one bucket per client the host registered.
+  `IssuanceLimit::client` is now the bucket of every share, and keeps
+  its name.
+- Every log line that names a client, pre-registered or not, names it
+  cut to 128 characters and escaped (invariant 42, D69), CIMD on or off:
+  the `client` field of the `janiform::audit` events of `/token` and of
+  the consent answer, `/token`'s "issuance limit reached" line and
+  `/authorize`'s state-over-the-cap warning. Characters outside
+  printable ASCII, and `"`, `'` and `\`, are escaped as Rust's
+  `escape_default` does, so a client `café` is logged as `caf\u{e9}`.
+  A host whose trail is those events (`AuditMode::DiagnosticOnly`) and
+  that matches client ids in it sees the new form; an `AuditRecord`
+  under `AuditMode::Required` keeps the id whole.
+- `ConfigError` gains `ZeroSizeCap { setting }`, returned by
+  `with_client_metadata_documents` for a `max_document_bytes` of zero
+  (#25 increment 4).
+- `ConsentView`'s `registration: &'static str` becomes
+  `registration: ClientRegistration` (D68):
+  `ClientRegistration::PreRegistered`, or
+  `ClientRegistration::MetadataDocument { name, id_host }` for a client
+  registered by its metadata document, so a view cannot carry a name
+  without a host, or a pre-registered client with either.
+  `ClientRegistration::label` gives the old strings, `pre-registered`
+  and `client metadata document`. A host that builds a `ConsentView` in
+  its own tests sets it to a variant; a renderer that matched on the
+  string matches on the variant, or on `label()`. A renderer that shows
+  `name` presents it as the client's own claim, beside `id_host`, and
+  escapes it: janiform removes controls, every format and default-ignorable character (Unicode
+  16.0.0: the bidirectional, zero-width and soft-hyphen characters, the
+  variation selectors and the tags among them) and the line and
+  paragraph separators, trims white space from its ends, cuts it to 64
+  characters and refuses a document whose name is left blank, but the
+  client wrote it (D67).
 - A public client's redemption refused by the issuance limit, or by a
   clock dispute, after its code is taken answers 503 with no
   `Retry-After` and is audited `issuance_limit_code_spent` or

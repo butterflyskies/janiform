@@ -86,15 +86,36 @@ pub struct IssuanceBucket {
 
 /// The issuance limit a token request is charged to (D12a, D35): the
 /// deployment's bucket, shared by every client, and the bucket each
-/// client has as its share. Janiform builds it from
-/// [`crate::AuthorizationServerConfig`]; every client's share is the same
-/// fixed fraction of the deployment's capacity and rate.
+/// share has, an [`IssuanceShare`]. Janiform builds it from
+/// [`crate::AuthorizationServerConfig`]; every share is the same fixed
+/// fraction of the deployment's capacity and rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IssuanceLimit {
     /// The bucket every client's charges are taken from.
     pub deployment: IssuanceBucket,
-    /// The bucket each client has of its own.
+    /// The bucket each share has of its own: a pre-registered client's,
+    /// or a principal's (D57). The name is from when every share was a
+    /// client's.
     pub client: IssuanceBucket,
+}
+
+/// Whose share of the issuance limit a charge takes from, beside the
+/// deployment's bucket (D35, D57).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum IssuanceShare {
+    /// A pre-registered client's own share: there is one for each client
+    /// the host registered, a number the host fixes.
+    Client(ClientId),
+    /// A principal's share, taken by every client of it registered by a
+    /// client metadata document (D57). Such an id costs nothing to mint,
+    /// so the share is the principal's: one principal holds one share
+    /// however many ids it names.
+    Principal {
+        /// That principal's issuer.
+        issuer: IssuerId,
+        /// Its subject at that issuer.
+        subject: SubjectId,
+    },
 }
 
 /// The instance of the host a [`GrantStore::charge_issuance`] call comes
@@ -227,8 +248,8 @@ pub enum CodePut {
     /// The code is stored.
     Stored,
     /// The code's principal already holds the store's cap of live codes
-    /// per principal at the code's client (D54), or its client the cap per
-    /// client; nothing is stored.
+    /// per principal at the code's client (D54), or its cap across all
+    /// clients (D57), or its client the cap per client; nothing is stored.
     AtCapacity,
 }
 
@@ -317,8 +338,8 @@ pub trait GrantStore: Send + Sync + 'static {
         now: SystemTime,
     ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>>;
 
-    /// Charges one token request of `client` to the issuance limit
-    /// `limit`, at `now` on the host clock of `instance`, in one
+    /// Charges one token request to the issuance limit `limit`, against
+    /// the deployment's bucket and `share`'s, at `now` on the host clock of `instance`, in one
     /// linearizable step (compare-and-set, D12a, D35). The token endpoint
     /// calls it once per request whose client assertion has verified,
     /// before [`GrantStore::use_assertion`]; and once for a public
@@ -332,7 +353,7 @@ pub trait GrantStore: Send + Sync + 'static {
     /// (none for an instance that is not); `gave_way` for each instance the
     /// store has given way to, that instance's `now` then; and two token
     /// buckets: the
-    /// deployment's, one for every client, and `client`'s own. For each
+    /// deployment's, one for every client, and `share`'s own. For each
     /// bucket it keeps `full_at`, the instant the bucket is full again; a
     /// bucket it holds nothing for is full. With `C` and `T` a bucket's
     /// `capacity` and `interval` in `limit`, a call at `now`:
@@ -424,11 +445,16 @@ pub trait GrantStore: Send + Sync + 'static {
     /// give-way a minute; one that only steps forward gets the `A / 60 s`
     /// more above.
     ///
-    /// `client` is the id of a client the host registered, and janiform
-    /// passes a `capacity` of at least 1 and a non-zero `interval`. A
-    /// store may forget a client's bucket once its `full_at` is at or
-    /// before `clock`: it is then full, as one the store holds nothing
-    /// for. A store may forget an instance's `since` at any time, which
+    /// `share` is [`IssuanceShare::Client`] for a client the host
+    /// registered, or [`IssuanceShare::Principal`] for a principal whose
+    /// client registered by a client metadata document (D57): its id is
+    /// free to mint, so a store must not key a bucket by it. Two shares
+    /// are one bucket exactly when they are equal; a client's and a
+    /// principal's never are. A principal's issuer and subject are those
+    /// of a code this store held. Janiform passes a `capacity` of at least 1 and
+    /// a non-zero `interval`. A store may forget a share's bucket once its
+    /// `full_at` is at or before `clock`: it is then full, as one the
+    /// store holds nothing for. A store may forget an instance's `since` at any time, which
     /// only makes that dispute begin again; `MemoryGrantStore` keeps at
     /// most 64, dropping the earliest `since` to make room. Only disputed
     /// calls add one, and step 2 empties them all, so they number at most
@@ -441,21 +467,28 @@ pub trait GrantStore: Send + Sync + 'static {
     /// with more than 64 instances given way to can a cooldown end early.
     fn charge_issuance<'a>(
         &'a self,
-        client: &'a ClientId,
+        share: &'a IssuanceShare,
         limit: &'a IssuanceLimit,
         instance: &'a InstanceId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>>;
 
     /// Stores `code`, a single write, refused as [`CodePut::AtCapacity`]
-    /// when its principal (issuer and subject) already holds the store's
-    /// cap of live codes per principal at the code's client, or its client
-    /// its cap per client, at `now` (design page, "Admission limits";
-    /// invariant 30). The cap per principal is far below the client's, so
+    /// when, at `now`, its principal (issuer and subject) already holds
+    /// the store's cap of live codes per principal at the code's client,
+    /// or its cap of live codes across all clients, or its client its cap
+    /// per client (design page, "Admission limits"; invariants 30 and 43).
+    /// The cap per principal at one client is far below the client's, so
     /// that one person cannot hold all of a client's codes, and it counts
     /// a principal's codes at each client apart (D54): codes at one client
-    /// never refuse a code at another. A code is live from its `put_code`
-    /// until it is taken or its `expires_at`, dead at that instant.
+    /// never refuse a code at another until the principal's cap across
+    /// all clients is reached. That second, larger cap counts every live
+    /// code of the principal, at any client, pre-registered or not (D57):
+    /// a client metadata document's id costs nothing to mint, so without
+    /// it one principal could hold the cap at each of unboundedly many
+    /// clients. Each cap holds across every instance sharing the store. A
+    /// code is live from its `put_code` until it is taken or its
+    /// `expires_at`, dead at that instant.
     ///
     /// The design names `put_code(CodeRecord)`; `now` is added so the store
     /// can tell which codes are live.
@@ -605,14 +638,14 @@ fn fit(
 /// The issuance limit's state in [`MemoryGrantStore`]: the store's clock,
 /// the `since` of each disputing instance and the `now` of each
 /// instance's last give-way, by instance id, the deployment's `full_at`,
-/// and each client's, by client id.
+/// and each share's, by share.
 #[derive(Debug, Default)]
 struct Buckets {
     clock: Option<SystemTime>,
     disputes: HashMap<String, SystemTime>,
     gave_way: HashMap<String, SystemTime>,
     deployment: Option<SystemTime>,
-    clients: HashMap<String, SystemTime>,
+    shares: HashMap<IssuanceShare, SystemTime>,
 }
 
 /// A remembered consent's key: principal (issuer and subject), client and
@@ -655,8 +688,14 @@ fn insert_capped(map: &mut HashMap<String, SystemTime>, instance: &str, at: Syst
 pub struct MemoryGrantStore {
     /// Each used assertion, by client and `jti`, with its `exp`.
     assertions: Mutex<HashMap<(String, String), SystemTime>>,
-    /// The issuance limit's buckets. A client's is never forgotten: there
-    /// is one per registered client, a number the host fixes.
+    /// The issuance limit's buckets. A share's is forgotten at the first
+    /// charge that finds it full at the store's clock, so the map holds
+    /// only shares charged within one share window, `C × T` of the share,
+    /// before the clock. Each such charge took from the deployment too, so
+    /// with clocks in step there are at most the deployment's capacity
+    /// plus its refills in that window: 1,000 + 100 × 10 s = 2,000 at the
+    /// defaults, however many principals or clients have ever been
+    /// charged (each give-way can add one more capacity's worth).
     buckets: Mutex<Buckets>,
     /// The admission caps, codes per client and grants, when the host set
     /// them; the defaults otherwise.
@@ -664,6 +703,9 @@ pub struct MemoryGrantStore {
     /// The cap of live codes per principal, when the host set it;
     /// [`DEFAULT_PRINCIPAL_CODE_CAP`] otherwise.
     principal_codes: Option<usize>,
+    /// The cap of live codes per principal across all clients, when the
+    /// host set it; [`DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`] otherwise.
+    principal_total_codes: Option<usize>,
     /// Codes, grants and remembered consents.
     codes: Mutex<Codes>,
 }
@@ -676,8 +718,17 @@ pub const DEFAULT_CODE_CAP: usize = 1_000;
 /// The memory store's default cap of live codes per principal at one
 /// client (D54): twenty consents in two minutes for one person at one
 /// client, far below [`DEFAULT_CODE_CAP`], so that one person cannot hold
-/// all of a client's live codes. Her codes at other clients do not count.
+/// all of a client's live codes. Her codes at other clients do not count
+/// toward it, only toward [`DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`].
 pub const DEFAULT_PRINCIPAL_CODE_CAP: usize = 20;
+
+/// The memory store's default cap of live codes per principal across all
+/// clients (D57; invariant 43): a hundred consents in two minutes by one
+/// person, five clients' worth of [`DEFAULT_PRINCIPAL_CODE_CAP`], which no
+/// one signing in by hand reaches. A client metadata document's id is free
+/// to mint, so this, not the cap per client, bounds the live codes one
+/// person can hold, to a tenth of one client's [`DEFAULT_CODE_CAP`].
+pub const DEFAULT_PRINCIPAL_TOTAL_CODE_CAP: usize = 100;
 
 /// The memory store's default cap of live grants per principal and per
 /// client. A grant outlives its code, so the cap is wider; a public client
@@ -755,27 +806,34 @@ impl Codes {
         });
     }
 
-    /// The live codes at `now` of `principal` at `client`, and of
-    /// `client` for everyone (D54: a person's codes are counted per
-    /// client).
+    /// The live codes at `now` of `principal` at `client` (D54: a
+    /// person's codes are counted per client), of `principal` at every
+    /// client (D57), and of `client` for everyone.
     fn live_codes(
         &self,
         principal: &PrincipalKey,
         client: &str,
         now: SystemTime,
-    ) -> (usize, usize) {
+    ) -> (usize, usize, usize) {
         let live = self.codes.values().filter_map(|slot| match slot {
             CodeSlot::Live(rec) if now < rec.expires_at => Some(rec),
             _ => None,
         });
-        let (mut by_principal, mut by_client) = (0, 0);
-        for rec in live.filter(|rec| rec.client_id.as_str() == client) {
-            by_client += 1;
-            if rec.issuer.as_str() == principal.0 && rec.subject.as_str() == principal.1 {
+        let (mut by_principal, mut across_clients, mut by_client) = (0, 0, 0);
+        for rec in live {
+            let here = rec.client_id.as_str() == client;
+            let theirs = rec.issuer.as_str() == principal.0 && rec.subject.as_str() == principal.1;
+            if here {
+                by_client += 1;
+            }
+            if theirs {
+                across_clients += 1;
+            }
+            if here && theirs {
                 by_principal += 1;
             }
         }
-        (by_principal, by_client)
+        (by_principal, across_clients, by_client)
     }
 
     /// Forgets grants that are no longer live at `now`, revoked or past
@@ -811,7 +869,8 @@ impl MemoryGrantStore {
     /// grants per principal and per client is `grants` (design page,
     /// "Admission limits"; invariant 30), in place of [`DEFAULT_CODE_CAP`]
     /// and [`DEFAULT_GRANT_CAP`]. The cap of live codes per principal is
-    /// set apart, by [`MemoryGrantStore::with_principal_code_cap`].
+    /// set apart, by [`MemoryGrantStore::with_principal_code_cap`] and
+    /// [`MemoryGrantStore::with_principal_total_code_cap`].
     pub fn with_caps(mut self, codes: usize, grants: usize) -> Self {
         self.caps = Some((codes, grants));
         self
@@ -825,12 +884,26 @@ impl MemoryGrantStore {
         self
     }
 
+    /// A store whose cap of live codes per principal across all clients is
+    /// `codes`, in place of [`DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`]
+    /// (invariant 43, D57). A cap below the one per principal at one
+    /// client is allowed, and then binds first.
+    pub fn with_principal_total_code_cap(mut self, codes: usize) -> Self {
+        self.principal_total_codes = Some(codes);
+        self
+    }
+
     fn caps(&self) -> (usize, usize) {
         self.caps.unwrap_or((DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP))
     }
 
     fn principal_code_cap(&self) -> usize {
         self.principal_codes.unwrap_or(DEFAULT_PRINCIPAL_CODE_CAP)
+    }
+
+    fn principal_total_code_cap(&self) -> usize {
+        self.principal_total_codes
+            .unwrap_or(DEFAULT_PRINCIPAL_TOTAL_CODE_CAP)
     }
 
     fn codes(&self) -> std::sync::MutexGuard<'_, Codes> {
@@ -855,6 +928,12 @@ impl MemoryGrantStore {
         self.buckets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The shares whose buckets the store holds, for the crate's tests.
+    #[cfg(test)]
+    pub(crate) fn shares_held(&self) -> Vec<IssuanceShare> {
+        self.buckets().shares.keys().cloned().collect()
     }
 
     fn assertions(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), SystemTime>> {
@@ -908,14 +987,13 @@ impl GrantStore for MemoryGrantStore {
 
     fn charge_issuance<'a>(
         &'a self,
-        client: &'a ClientId,
+        share: &'a IssuanceShare,
         limit: &'a IssuanceLimit,
         instance: &'a InstanceId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
         let outcome = {
             let mut held = self.buckets();
-            let key = client.as_str().to_string();
             // Step 1: a caller more than the skew behind the store's clock
             // is disputed, and moves nothing until the dispute has lasted
             // the skew with no trusted call.
@@ -969,7 +1047,7 @@ impl GrantStore for MemoryGrantStore {
                 insert_capped(&mut held.gave_way, instance.as_str(), now);
                 held.clock = Some(now);
                 held.deployment = at_most_empty(held.deployment, &limit.deployment, now);
-                for full_at in held.clients.values_mut() {
+                for full_at in held.shares.values_mut() {
                     *full_at =
                         at_most_empty(Some(*full_at), &limit.client, now).unwrap_or(*full_at);
                 }
@@ -977,15 +1055,21 @@ impl GrantStore for MemoryGrantStore {
             // Step 2: a trusted call, or one the store gave way to, ends
             // every dispute, charged or refused. Give-ways' cooldowns stay.
             held.disputes.clear();
+            // A share's bucket full at the store's clock reads as one never
+            // charged, so it is forgotten (D57): the map holds only shares
+            // charged within one share window of the clock.
+            if let Some(clock) = held.clock {
+                held.shares.retain(|_, full_at| *full_at > clock);
+            }
             // Step 3.
             let t = held.clock.map_or(now, |clock| clock.max(now));
             let deployment = fit(held.deployment, &limit.deployment, t);
-            let own = fit(held.clients.get(&key).copied(), &limit.client, t);
+            let own = fit(held.shares.get(share).copied(), &limit.client, t);
             match (deployment, own) {
                 (Ok(deployment), Ok(own)) => {
                     held.clock = Some(t);
                     held.deployment = Some(deployment);
-                    held.clients.insert(key, own);
+                    held.shares.insert(share.clone(), own);
                     IssuanceCharge::Charged
                 }
                 // Neither bucket is charged: a refused charge takes
@@ -1011,6 +1095,7 @@ impl GrantStore for MemoryGrantStore {
     ) -> BoxFut<'_, Result<CodePut, GrantStoreError>> {
         let (cap, _) = self.caps();
         let principal_cap = self.principal_code_cap();
+        let total_cap = self.principal_total_code_cap();
         let outcome = {
             let mut held = self.codes();
             held.forget_dead(now);
@@ -1018,11 +1103,12 @@ impl GrantStore for MemoryGrantStore {
                 code.issuer.as_str().to_string(),
                 code.subject.as_str().to_string(),
             );
-            let (by_principal, by_client) =
+            let (by_principal, across_clients, by_client) =
                 held.live_codes(&principal, code.client_id.as_str(), now);
             // At the cap is full: each cap is the most a principal or a
             // client may hold, so a code that would be one more is refused.
             if by_principal >= principal_cap
+                || across_clients >= total_cap
                 || by_client >= cap
                 || held.codes.contains_key(&code.digest)
             {
@@ -1232,7 +1318,7 @@ mod tests {
             deployment: b,
             client: b,
         };
-        let c = ClientId::new("c");
+        let c = IssuanceShare::Client(ClientId::new("c"));
         let good = InstanceId::new("good");
         let t = 2_000_000_000;
         store
@@ -1283,7 +1369,7 @@ mod tests {
             deployment: b,
             client: b,
         };
-        let c = ClientId::new("c");
+        let c = IssuanceShare::Client(ClientId::new("c"));
         let good = InstanceId::new("good");
         let t = 2_000_000_000;
         store
@@ -1324,9 +1410,70 @@ mod tests {
         );
     }
 
+    /// A share's bucket is forgotten at the first charge that finds it full
+    /// at the store's clock, and not one nanosecond before (D57). A share
+    /// of 2 regaining one a second, charged once at `t`, is full at `t` +
+    /// 1 s; other shares' charges move the clock. The contract allows the
+    /// forgetting but no answer shows it, so this reads the map. Then a
+    /// hundred principals charged 2 s apart leave two buckets, not a
+    /// hundred: the last, and the one before it, which was not yet full
+    /// at the clock the last charge found. The map does not grow with
+    /// the shares ever charged.
+    #[tokio::test]
+    async fn a_full_share_is_forgotten_at_the_store_clock_and_not_before() {
+        let store = MemoryGrantStore::default();
+        let limit = IssuanceLimit {
+            deployment: IssuanceBucket {
+                capacity: 100,
+                interval: Duration::from_millis(1),
+            },
+            client: IssuanceBucket {
+                capacity: 2,
+                interval: Duration::from_secs(1),
+            },
+        };
+        let i = InstanceId::new("i");
+        let p = |n: u64| IssuanceShare::Principal {
+            issuer: IssuerId::new("https://idp.test"),
+            subject: SubjectId::new(format!("p{n}")),
+        };
+        let c = |n: u64| IssuanceShare::Client(ClientId::new(format!("c{n}")));
+        let t = at(2_000_000_000);
+        let full = t + Duration::from_secs(1);
+        let just_before = full - Duration::from_nanos(1);
+        let charge = |share: IssuanceShare, now: SystemTime| {
+            let store = &store;
+            let limit = &limit;
+            let i = &i;
+            async move {
+                let got = store.charge_issuance(&share, limit, i, now).await.unwrap();
+                assert_eq!(got, IssuanceCharge::Charged, "{share:?}");
+            }
+        };
+        charge(p(0), t).await;
+        charge(c(1), just_before).await;
+        charge(c(2), just_before).await;
+        assert!(
+            store.buckets().shares.contains_key(&p(0)),
+            "kept while the clock is 1 ns short of full"
+        );
+        charge(c(3), full).await;
+        charge(c(4), full).await;
+        assert!(
+            !store.buckets().shares.contains_key(&p(0)),
+            "forgotten once the clock is at full"
+        );
+        for n in 1..=100 {
+            charge(p(n), full + Duration::from_secs(2 * n)).await;
+        }
+        let held = store.buckets();
+        assert_eq!(held.shares.len(), 2, "{:?}", held.shares.keys());
+        assert!(held.shares.contains_key(&p(99)) && held.shares.contains_key(&p(100)));
+    }
+
     /// A host that sets no caps gets the documented ones: 1,000 live codes
-    /// per client, 20 per principal and 100,000 live grants (invariant
-    /// 30). Every cap test elsewhere sets its own caps, so only this reads
+    /// per client, 20 per principal at one client, 100 per principal across
+    /// all clients and 100,000 live grants (invariants 30 and 43). Every cap test elsewhere sets its own caps, so only this reads
     /// the defaults; the numbers are written out, not taken from the
     /// constants, so a wrong constant fails here too. Setting one cap
     /// leaves the others at their defaults.
@@ -1335,11 +1482,18 @@ mod tests {
         let store = MemoryGrantStore::default();
         assert_eq!(store.caps(), (1_000, 100_000), "codes per client, grants");
         assert_eq!(store.principal_code_cap(), 20, "codes per principal");
+        assert_eq!(store.principal_total_code_cap(), 100, "across clients");
         let caps = MemoryGrantStore::default().with_caps(3, 4);
         assert_eq!(caps.caps(), (3, 4));
         assert_eq!(caps.principal_code_cap(), 20);
+        assert_eq!(caps.principal_total_code_cap(), 100);
         let principal = MemoryGrantStore::default().with_principal_code_cap(2);
         assert_eq!(principal.caps(), (1_000, 100_000));
         assert_eq!(principal.principal_code_cap(), 2);
+        assert_eq!(principal.principal_total_code_cap(), 100);
+        let total = MemoryGrantStore::default().with_principal_total_code_cap(5);
+        assert_eq!(total.caps(), (1_000, 100_000));
+        assert_eq!(total.principal_code_cap(), 20);
+        assert_eq!(total.principal_total_code_cap(), 5);
     }
 }

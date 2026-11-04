@@ -18,6 +18,7 @@ use std::sync::Arc;
 mod audit;
 mod bearer;
 mod check;
+mod cimd;
 mod clients;
 mod clock;
 mod config;
@@ -42,6 +43,7 @@ pub use audit::{
     AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
 };
 pub use check::{Action, CheckError, Checked, Decision, EntityRef, FactValue, Facts, Resource};
+pub use cimd::{ClientMetadataDocuments, DEFAULT_MAX_DOCUMENT_BYTES};
 pub use clients::{Client, ClientError, Clients};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
@@ -51,14 +53,15 @@ pub use config::{
     DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD, DEFAULT_REQUEST_TIMEOUT,
 };
 pub use consent::{
-    ConsentRenderer, ConsentScope, ConsentView, AUTHORIZE_COOKIE, MAX_PENDING_AUTHORIZATIONS,
-    MAX_STATE_BYTES,
+    ClientRegistration, ConsentRenderer, ConsentScope, ConsentView, AUTHORIZE_COOKIE,
+    MAX_PENDING_AUTHORIZATIONS, MAX_STATE_BYTES,
 };
 pub use grants::{
     AssertionUse, CodePut, CodeRecord, CodeTake, GrantActivation, GrantId, GrantStore,
-    GrantStoreError, InstanceId, IssuanceBucket, IssuanceCharge, IssuanceLimit, MemoryGrantStore,
-    TokenDigest, ASSERTION_KEPT_AFTER_EXP, DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP,
-    DEFAULT_PRINCIPAL_CODE_CAP, DISPUTE_WINDOW, MAX_CLOCK_SKEW, MAX_JTI_BYTES,
+    GrantStoreError, InstanceId, IssuanceBucket, IssuanceCharge, IssuanceLimit, IssuanceShare,
+    MemoryGrantStore, TokenDigest, ASSERTION_KEPT_AFTER_EXP, DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP,
+    DEFAULT_PRINCIPAL_CODE_CAP, DEFAULT_PRINCIPAL_TOTAL_CODE_CAP, DISPUTE_WINDOW, MAX_CLOCK_SKEW,
+    MAX_JTI_BYTES,
 };
 pub use issuer::SigningKeyError;
 pub use keys::{
@@ -91,6 +94,9 @@ pub struct Janiform {
     policies: Option<Arc<dyn PolicyStore>>,
     authorization_server: Option<Arc<issuer::AuthorizationServer>>,
     consent_renderer: Option<Arc<dyn ConsentRenderer>>,
+    /// Client registration by metadata document, when the host turned it
+    /// on (D58): each composed instance builds its own resolver from it.
+    client_metadata_documents: Option<cimd::Setup>,
     /// The handle's one OpenID Connect client, discovered at first use and
     /// shared by [`Janiform::routes`] and the authorization server's routes
     /// (#25 increment 3).
@@ -119,6 +125,7 @@ impl Janiform {
             policies: None,
             authorization_server: None,
             consent_renderer: None,
+            client_metadata_documents: None,
             oidc: Arc::default(),
         })
     }
@@ -230,7 +237,12 @@ impl Janiform {
     /// [`ProviderConfig::redirect_url`] or of a resource on the issuer's
     /// origin, or a prefix of it, so the app could not answer there: with
     /// sign-in nested at `/auth` (redirect URL `…/auth/callback`), an
-    /// issuer `…/auth` is refused, and `…/oauth` or `…/authx` is not.
+    /// issuer `…/auth` is refused, and `…/oauth` or `…/authx` is not. With
+    /// [`Janiform::with_client_metadata_documents`],
+    /// [`ConfigError::ClientScope`] for a ceiling scope the server's
+    /// declaration lacks, and [`ConfigError::ClientResource`] for a
+    /// ceiling resource it does not issue for, each naming the client
+    /// `client metadata documents`.
     pub fn compose(&self, app: axum::Router) -> Result<axum::Router, ConfigError> {
         let server = self
             .authorization_server
@@ -272,6 +284,11 @@ impl Janiform {
                 });
             }
         }
+        // Here, not when either was given, so a server given again after
+        // the ceiling is checked too.
+        if let Some(setup) = &self.client_metadata_documents {
+            Self::check_ceiling(server, &setup.policy)?;
+        }
         let endpoint = Arc::new(token::Endpoint {
             server: server.clone(),
             clock: self.clock.clone(),
@@ -282,6 +299,10 @@ impl Janiform {
             oidc: self.shared_oidc(),
             authorizations: Arc::default(),
             renderer: self.consent_renderer.clone(),
+            cimd: self
+                .client_metadata_documents
+                .as_ref()
+                .map(|setup| Arc::new(cimd::Cimd::new(setup, self.clock.clone()))),
         });
         let metadata_path = format!("{}{path}", token::AUTHORIZATION_SERVER_METADATA_PATH);
         Ok(axum::Router::new()
@@ -304,6 +325,81 @@ impl Janiform {
     pub fn with_consent_renderer(mut self, renderer: Arc<dyn ConsentRenderer>) -> Self {
         self.consent_renderer = Some(renderer);
         self
+    }
+
+    /// Turns on client registration by Client ID Metadata Documents (#25
+    /// increment 4; D58, name provisional): a `client_id` that is an
+    /// `https` URL and names no pre-registered client is resolved by
+    /// fetching its document, under `policy`'s ceiling of scopes and
+    /// resources (D55). Without it nothing is ever fetched. Give it before
+    /// [`Janiform::compose`], before or after
+    /// [`Janiform::with_authorization_server`]: `compose` checks the
+    /// ceiling against the server it is given last.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::ZeroSizeCap`] for a
+    /// [`ClientMetadataDocuments::max_document_bytes`] of zero. The
+    /// ceiling's errors are [`Janiform::compose`]'s.
+    pub fn with_client_metadata_documents(
+        self,
+        policy: ClientMetadataDocuments,
+    ) -> Result<Self, ConfigError> {
+        self.with_setup(cimd::Setup::new(policy))
+    }
+
+    /// [`Janiform::with_client_metadata_documents`] over `transport`: the
+    /// seam the whole-flow tests give a fake (D70). Crate-internal, and
+    /// only in a test build: no release build has a way to put another
+    /// transport, or one without the address policy, under the resolver.
+    #[cfg(test)]
+    pub(crate) fn with_client_metadata_documents_over(
+        self,
+        policy: ClientMetadataDocuments,
+        transport: Arc<dyn cimd::transport::Transport>,
+    ) -> Result<Self, ConfigError> {
+        self.with_setup(cimd::Setup { policy, transport })
+    }
+
+    /// Checks what `setup` holds alone, and keeps it; the ceiling is
+    /// checked against the authorization server in
+    /// [`Janiform::compose`], so the order of the builders does not
+    /// matter.
+    fn with_setup(mut self, setup: cimd::Setup) -> Result<Self, ConfigError> {
+        if setup.policy.max_document_bytes == 0 {
+            return Err(ConfigError::ZeroSizeCap {
+                setting: "max_document_bytes",
+            });
+        }
+        self.client_metadata_documents = Some(setup);
+        Ok(self)
+    }
+
+    /// The CIMD ceiling checked against `server`, as
+    /// [`issuer::AuthorizationServer::with_clients`] checks a client's
+    /// (invariant 39): each scope declared, each resource configured.
+    fn check_ceiling(
+        server: &issuer::AuthorizationServer,
+        policy: &ClientMetadataDocuments,
+    ) -> Result<(), ConfigError> {
+        const CLIENT: &str = "client metadata documents";
+        if let Some(scope) = policy.scopes.iter().find(|s| !server.scopes.is_declared(s)) {
+            return Err(ConfigError::ClientScope {
+                client: CLIENT.to_string(),
+                scope: scope.clone(),
+            });
+        }
+        if let Some(resource) = policy
+            .resources
+            .iter()
+            .find(|r| !server.config.resources().contains(r))
+        {
+            return Err(ConfigError::ClientResource {
+                client: CLIENT.to_string(),
+                resource: resource.clone(),
+            });
+        }
+        Ok(())
     }
 
     /// Rotates the authorization server's signing key at once, for every

@@ -362,7 +362,29 @@ mutant d47-boundary grants.rs \
 # D54, a person's live codes counted across every client, not at the
 # code's client alone.
 mutant d54-across-clients grants.rs \
-    's#for rec in live\.filter(|rec| rec\.client_id\.as_str() == client) {#for rec in live.filter(|rec| rec.client_id.as_str() == client || rec.subject.as_str() == principal.1) {#' \
+    's#^            if here && theirs {$#            if theirs {#' \
+    grant_store_codes
+
+# D57, no cap across clients: one person holds the cap at each of
+# unboundedly many client ids.
+mutant d57-no-total grants.rs \
+    's#^\( *\)|| across_clients >= total_cap$#\1|| false#' \
+    grant_store_codes
+
+# D57, the cap across clients one too high: the cap is reached and passed.
+mutant d57-total-gt grants.rs \
+    's#^\( *\)|| across_clients >= total_cap$#\1|| across_clients > total_cap#' \
+    grant_store_codes
+
+# D57, the cap across clients counted at the code's client alone, as D54's.
+mutant d57-total-here grants.rs \
+    's#^            if theirs {$#            if here \&\& theirs {#' \
+    grant_store_codes
+
+# D57, a principal counted by subject alone: the same subject at two
+# issuers shares one cap.
+mutant d57-total-no-issuer grants.rs \
+    's#let theirs = rec\.issuer\.as_str() == principal\.0 && rec\.subject\.as_str() == principal\.1;#let theirs = rec.subject.as_str() == principal.1;#' \
     grant_store_codes
 
 # 30, expiry: a code counted as live at and after its expires_at.
@@ -485,14 +507,14 @@ mutant pub-auth-header token.rs \
 
 # A public client's redemption not charged to the issuance limit (D35).
 mutant pub-charge token.rs \
-    's#if let Err(failure) = charge(e, &ClientId::new(id\.as_str()), now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#' \
+    's#if let Err(failure) = charge(e, &client, &share, now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#' \
     code_flow_limits
 
 # D49, a public client's charge made before the take, as janiform charged
 # its deployment's bucket before the maintainer's answer to Decision 3,
 # and none after. A stranger's junk codes then spend the buckets.
 mutant d49-charge-early token.rs \
-    '/^async fn authorization_code/,/^}$/s#^    facts\.client = Some(id\.clone());$#&\n    if public {\n        charge(e, \&ClientId::new(id.as_str()), e.clock.now()).await?;\n    }#; s#if let Err(failure) = charge(e, &ClientId::new(id\.as_str()), now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#' \
+    '/^async fn authorization_code/,/^}$/s#^    facts\.client = Some(id\.clone());$#&\n    if public {\n        let early = ClientId::new(id.as_str());\n        charge(e, \&early, \&IssuanceShare::Client(early.clone()), e.clock.now()).await?;\n    }#; s#if let Err(failure) = charge(e, &client, &share, now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#' \
     code_flow_limits
 
 # D49, a public client's charge made once check 3 has passed, before
@@ -500,7 +522,7 @@ mutant d49-charge-early token.rs \
 # without its verifier spends the buckets. The charge after after_take is
 # dropped and the same charge put before after_take, behind check 3's test.
 mutant d49-share-after-check-3 token.rs \
-    's#if let Err(failure) = charge(e, &ClientId::new(id\.as_str()), now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#; s#^    if let Err(refused) = after_take(p, &id, &rec, now) {$#    if public \&\& rec.client_id.as_str() == id {\n        if let Err(over) = charge(e, \&ClientId::new(id.as_str()), now).await {\n            abandon(e, \&grant).await;\n            return Err(over);\n        }\n    }\n&#' \
+    's#if let Err(failure) = charge(e, &client, &share, now)\.await {#if let Err(failure) = Ok::<(), Failure>(()) {#; s#^    if let Err(refused) = after_take(p, &id, &rec, now) {$#    if public \&\& rec.client_id.as_str() == id {\n        let early = ClientId::new(id.as_str());\n        if let Err(over) = charge(e, \&early, \&IssuanceShare::Client(early.clone()), now).await {\n            abandon(e, \&grant).await;\n            return Err(over);\n        }\n    }\n&#' \
     code_flow_limits
 
 # D49, a public client over the limit after the take told to retry,
@@ -508,6 +530,18 @@ mutant d49-share-after-check-3 token.rs \
 mutant d49-spent-retry-after token.rs \
     's#Failure::Limited(_) => Failure::Spent("issuance_limit_code_spent"),#Failure::Limited(r) => Failure::Limited(r),#' \
     code_flow_limits
+
+# D57, a CIMD redemption charged to a share of its id (review 2877,
+# P2-1): ten ids of one person hold ten shares.
+mutant d57-cimd-id-share token.rs \
+    's#^        let share = match taken {$#        let share = match TakenAs::PreRegistered {#' \
+    lib:ten_cimd_ids_of_one_principal_hold_one_share
+
+# D57, every public client charged to its principal: a pre-registered
+# client's users share their principals' shares, not the client's.
+mutant d57-registered-principal token.rs \
+    's#^        let share = match taken {$#        let share = match TakenAs::MetadataDocument {#' \
+    lib:ten_cimd_ids_of_one_principal_hold_one_share
 
 # D49, a public client disputed after the take told to retry.
 mutant d49-spent-clock-retry-after token.rs \
