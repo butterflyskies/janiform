@@ -69,7 +69,8 @@ use base64::Engine as _;
 use openidconnect::url::{form_urlencoded, Url};
 
 use crate::audit::{AuditMode, AuditOutcome, AuditPoint, AuditRecord, OnFail};
-use crate::cimd::document::Document;
+use crate::cimd::cache::ResolveError;
+use crate::cimd::document::{DocRefusal, Document};
 use crate::cimd::Cimd;
 use crate::clients::Registered;
 use crate::cookie::single_cookie;
@@ -767,7 +768,45 @@ async fn resolve_client<'e>(
                 client_id = %crate::cimd::loggable(client_id),
                 "authorize: client metadata document not resolved"
             );
+            // D74 (proposed): a document that no longer names the id it
+            // was fetched from ends every grant of that id, before the
+            // error page is answered (invariant 49).
+            if err == ResolveError::Document(DocRefusal::ClientId) {
+                revoke_changed_client(e, client_id).await?;
+            }
             Err(Box::new(error_page(err.status())))
+        }
+    }
+}
+
+/// Revokes every grant of the CIMD client `client_id`, through
+/// `revoke_client`, and holds the entries written at once (D74, proposed;
+/// invariants 47 and 49). A store failure is the error page's 500: the
+/// grants may still be live, and a later sign-in tries again.
+async fn revoke_changed_client(e: &Endpoint, client_id: &str) -> Result<(), Box<Response>> {
+    let now = e.clock.now();
+    match e
+        .server
+        .grants
+        .revoke_client(&ClientId::new(client_id), now)
+        .await
+    {
+        Ok(entries) => {
+            tracing::info!(
+                client_id = %crate::cimd::loggable(client_id),
+                grants = entries.len(),
+                "a client metadata document names another client_id: every grant of its id is revoked (D74)"
+            );
+            e.server.revocations.add_all(entries);
+            Ok(())
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %crate::oidc::error_chain(&err),
+                client_id = %crate::cimd::loggable(client_id),
+                "grant store failed revoking the grants of a client whose document changed"
+            );
+            Err(Box::new(error_page(StatusCode::INTERNAL_SERVER_ERROR)))
         }
     }
 }
