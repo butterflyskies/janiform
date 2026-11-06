@@ -485,7 +485,7 @@ async fn token(
             Err(Refused::Body(rejection.status()).into())
         }
     };
-    let Granted { req, then } = match checked {
+    let Granted { mut req, then } = match checked {
         Ok(ok) => ok,
         Err(Failure::Refused(r)) => {
             tracing::debug!(reason = r.tag(), "token request refused");
@@ -539,7 +539,28 @@ async fn token(
     // The refresh token this answer hands out, if any, and the grant an
     // issuance that fails now revokes.
     let (refresh, issued_for) = match &then {
-        Then::Sign => (None, None),
+        // A service account's token has no grant: its generation is read,
+        // and its subject's `live_until` raised, in one store step, which
+        // orders the issuance against `revoke_subject` ("Two boundaries";
+        // D12, D12a). Its subject is the client id at janiform's own
+        // issuer (ADR-0017).
+        Then::Sign => {
+            let issuer = IssuerId::new(e.server.config.issuer());
+            let subject = SubjectId::new(req.client_id.as_str());
+            match e
+                .server
+                .grants
+                .issue_service(&issuer, &subject, live_until)
+                .await
+            {
+                Ok(generation) => req.generation = generation,
+                Err(err) => {
+                    tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+                    return store_failed(e.clone(), facts).await;
+                }
+            }
+            (None, None)
+        }
         // The authorization code grant: `Pending → Active` before anything
         // is signed, storing the first refresh token in the same step
         // (design page, check 8). A replay that revoked the grant since
@@ -1208,9 +1229,8 @@ async fn client_credentials(
         client_id: id,
         resource: resource.clone(),
         scope,
-        // Increment 5 reads it with `GrantStore::issue_service`, in the
-        // step that raises the subject's `live_until` (D12a); until that
-        // is built, every service token carries generation 0.
+        // Read by `GrantStore::issue_service` after the audit write, in
+        // the step that raises the subject's `live_until` (D12a).
         generation: 0,
     })
 }
