@@ -5,9 +5,10 @@
 //!
 //! - `grant_store_contract` passes for the memory store, and fails for a
 //!   store that breaks the single use of a refresh token (20) or a cap
-//!   (30), or skips the revoke on a reuse racing the rotation (20), so a
-//!   host's run of it can fail, and passes for a store that forgets a
-//!   revoked grant at once, as D47 allows;
+//!   (30), or skips the revoke on a reuse, racing the rotation or first
+//!   after it (20), or answers no entry to the racing reuse that revoked
+//!   (47), so a host's run of it can fail, and passes for a store that
+//!   forgets a revoked grant at once, as D47 allows;
 //! - `rotate_refresh` is single-use under concurrency, and a used token
 //!   revokes its grant even once it has expired (20); a revoked grant
 //!   never rotates (21); the grant's end is the one given at activation,
@@ -91,6 +92,27 @@ struct SkipsARacingRevoke(
     Mutex<Vec<(TokenDigest, SystemTime)>>,
     Mutex<bool>,
 );
+
+/// A store that answers `Unknown` to one reuse of a used token of a live
+/// grant, as its kind says, so the reuse's entry is never answered. It
+/// holds the tokens it rotated, each with its rotation's `now`, and
+/// whether it has answered so.
+struct UnansweredReuse(
+    MemoryGrantStore,
+    Unanswered,
+    Mutex<Vec<(TokenDigest, SystemTime)>>,
+    Mutex<bool>,
+);
+
+/// Which reuse an [`UnansweredReuse`] answers `Unknown`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unanswered {
+    /// The first reuse it meets, at any `now`: the revoke is skipped.
+    FirstSkipped,
+    /// The first reuse it meets at the token's rotation `now`: the grant
+    /// is revoked, and then forgotten at once, as `ForgetsRevoked` does.
+    RacingForgotten,
+}
 
 macro_rules! wrapper {
     ($ty:ident) => {
@@ -358,6 +380,63 @@ impl SkipsARacingRevoke {
     }
 }
 
+impl UnansweredReuse {
+    fn put_code_here(
+        &self,
+        code: CodeRecord,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<CodePut, GrantStoreError>> {
+        self.0.put_code(code, now)
+    }
+
+    fn refresh_here<'a>(
+        &'a self,
+        digest: &'a TokenDigest,
+    ) -> BoxFut<'a, Result<Option<janiform::RefreshView>, GrantStoreError>> {
+        Box::pin(async move {
+            let view = self.0.refresh(digest).await?;
+            Ok(match self.1 {
+                Unanswered::FirstSkipped => view,
+                Unanswered::RacingForgotten => view.filter(|v| !v.revoked),
+            })
+        })
+    }
+
+    fn rotate_here<'a>(
+        &'a self,
+        presented: &'a TokenDigest,
+        next: RefreshIssue,
+        now: SystemTime,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<RefreshRotation, GrantStoreError>> {
+        Box::pin(async move {
+            let Some(view) = self.refresh_here(presented).await? else {
+                return Ok(RefreshRotation::Unknown);
+            };
+            let racing = self.2.lock().unwrap().contains(&(*presented, now));
+            let this_one = view.used
+                && !view.revoked
+                && (self.1 == Unanswered::FirstSkipped || racing)
+                && !std::mem::replace(&mut *self.3.lock().unwrap(), true);
+            if this_one && self.1 == Unanswered::FirstSkipped {
+                return Ok(RefreshRotation::Unknown);
+            }
+            let got = self
+                .0
+                .rotate_refresh(presented, next, now, live_until)
+                .await?;
+            if matches!(got, RefreshRotation::Rotated(_)) {
+                self.2.lock().unwrap().push((*presented, now));
+            }
+            Ok(if this_one {
+                RefreshRotation::Unknown
+            } else {
+                got
+            })
+        })
+    }
+}
+
 impl NoCodeCap {
     /// Over a cap, the code is dropped and `Stored` answered: a store
     /// that does not refuse at its cap.
@@ -394,6 +473,17 @@ wrapper!(LaxRotation);
 wrapper!(NoCodeCap);
 wrapper!(ForgetsRevoked);
 wrapper!(SkipsARacingRevoke);
+wrapper!(UnansweredReuse);
+
+fn unanswered(kind: Unanswered) -> [Arc<dyn GrantStore>; 2] {
+    let s: Arc<dyn GrantStore> = Arc::new(UnansweredReuse(
+        memory(),
+        kind,
+        Mutex::default(),
+        Mutex::default(),
+    ));
+    [s.clone(), s]
+}
 
 /// A store that forgets a revoked grant at once, as D47 lets it, passes
 /// the contract: a reuse met after the revocation may answer `Unknown`,
@@ -441,6 +531,36 @@ async fn the_contract_fails_a_store_that_skips_a_racing_revoke() {
     let failures = grant_store_contract(open, CAPS).await.unwrap_err();
     assert!(
         failures.iter().any(|f| f.case == "refresh_single_use"),
+        "{failures:?}"
+    );
+}
+
+/// A store that revokes on a reuse racing the rotation, forgets the
+/// grant at once and answers `Unknown`, so no racing call answers the
+/// entry, fails the contract in the race case.
+#[tokio::test]
+async fn the_contract_fails_a_store_that_answers_no_racing_entry() {
+    // Invariant 47 under D47, the harness's own check (review 2939).
+    let open = || unanswered(Unanswered::RacingForgotten);
+    let failures = grant_store_contract(open, CAPS).await.unwrap_err();
+    assert!(
+        failures.iter().any(|f| f.case == "refresh_single_use"),
+        "{failures:?}"
+    );
+}
+
+/// A store that skips the revoke on the first reuse of a used token, at
+/// any time, fails the contract in the case of a sequential reuse: that
+/// first reuse may not answer `Unknown`.
+#[tokio::test]
+async fn the_contract_fails_a_store_that_skips_a_first_reuse() {
+    // Invariants 20 and 47, the harness's own check (review 2939).
+    let open = || unanswered(Unanswered::FirstSkipped);
+    let failures = grant_store_contract(open, CAPS).await.unwrap_err();
+    assert!(
+        failures
+            .iter()
+            .any(|f| f.case == "refresh_reuse_answers_the_grants_entry"),
         "{failures:?}"
     );
 }
