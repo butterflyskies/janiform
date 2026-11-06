@@ -1753,3 +1753,69 @@ async fn a_changed_client_id_has_revoked_its_grants_when_the_error_page_is_answe
         "its grant entry is written: {entries:?}"
     );
 }
+
+/// D74's revocation is audited as `revoke_subject`'s is (D27): under
+/// `AuditMode::Required`, the page that revokes an id's grants writes one
+/// `Revoke` record, `Ok`, naming the client by its whole id. None is
+/// written before the document changes.
+#[tokio::test]
+async fn a_changed_client_id_writes_a_revoke_record() {
+    // Invariant 49 (D74); D27.
+    use crate::{AuditOutcome, AuditPoint};
+    let sink = Arc::new(Records::default());
+    let fake = FakeTransport::new();
+    let sessions = Arc::new(MemorySessionStore::default());
+    let grants = Arc::new(MemoryGrantStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let audit = AuditMode::Required {
+        sink: sink.clone(),
+        on_fail: Arc::new(Proceed),
+    };
+    let router = with_server(
+        handle_audited(sessions.clone(), clock.clone(), audit),
+        clients(),
+        grants.clone(),
+    )
+    .with_client_metadata_documents_over(policy(), fake.clone())
+    .unwrap()
+    .compose(Router::new())
+    .unwrap();
+    let f = Flow {
+        router,
+        fake,
+        sessions,
+        grants,
+        clock,
+    };
+    let revokes = || -> Vec<crate::AuditRecord> {
+        sink.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.point == AuditPoint::Revoke)
+            .cloned()
+            .collect()
+    };
+    f.fake.serve(
+        CIMD,
+        refresh_document(CIMD, "Notes", &[CB]),
+        Some("max-age=60"),
+    );
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut alice, CIMD, CB).await;
+    refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await);
+    // The control: nothing revoked, nothing recorded.
+    assert_eq!(revokes(), []);
+    f.clock.advance(Duration::from_secs(61));
+    f.fake.serve(
+        CIMD,
+        refresh_document("https://meta.example/other", "Notes", &[CB]),
+        None,
+    );
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    let got = revokes();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].outcome, AuditOutcome::Ok);
+    assert_eq!(got[0].client_id, Some(ClientId::new(CIMD)));
+}

@@ -56,9 +56,11 @@ pub enum AuditPoint {
     /// The authorization endpoint's consent answer, `POST
     /// {issuer}/consent`, for any outcome (D27).
     Authorize,
-    /// A revocation (D27; #25 increment 5): `POST {issuer}/revoke`, and
-    /// the host's own [`crate::Janiform::revoke_subject`]. It is written
-    /// after the revocation, so a failing sink cannot keep a grant alive.
+    /// A revocation (D27; #25 increment 5): `POST {issuer}/revoke`, the
+    /// host's own [`crate::Janiform::revoke_subject`], and `GET
+    /// {issuer}/authorize` revoking every grant of a client whose metadata
+    /// document names another `client_id` (D74). It is written after the
+    /// revocation, so a failing sink cannot keep a grant alive.
     Revoke,
 }
 
@@ -115,6 +117,8 @@ pub struct AuditRecord {
     /// request's claimed id is not recorded as a client (D27). At the
     /// consent answer (`Authorize`), the client the pending authorization
     /// was started for, once the answer's pending authorization is found.
+    /// At `/authorize`'s `Revoke` (D74), the client whose grants were
+    /// revoked.
     ///
     /// For a public client (ADR-0016) this is a claim, not proof: it
     /// authenticates by its `client_id` alone, so anyone can present that

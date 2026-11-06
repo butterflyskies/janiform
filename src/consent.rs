@@ -783,30 +783,69 @@ async fn resolve_client<'e>(
 /// `revoke_client`, and holds the entries written at once (D74, proposed;
 /// invariants 47 and 49). A store failure is the error page's 500: the
 /// grants may still be live, and a later sign-in tries again.
+///
+/// A `Revoke` record follows the revocation, as
+/// [`crate::Janiform::revoke_subject`]'s does (D27): the `janiform::audit`
+/// event, and under [`AuditMode::Required`] a record naming the client,
+/// its id whole (invariant 42). A failed write undoes nothing; the host's
+/// [`crate::OnAuditFailure`] decides the answer, its `Reject` status in
+/// place of the error page. A store failure is audited as an error event
+/// alone, as `revoke_subject`'s is.
 async fn revoke_changed_client(e: &Endpoint, client_id: &str) -> Result<(), Box<Response>> {
     let now = e.clock.now();
-    match e
+    let client = crate::cimd::loggable(client_id);
+    let entries = match e
         .server
         .grants
         .revoke_client(&ClientId::new(client_id), now)
         .await
     {
-        Ok(entries) => {
-            tracing::info!(
-                client_id = %crate::cimd::loggable(client_id),
-                grants = entries.len(),
-                "a client metadata document names another client_id: every grant of its id is revoked (D74)"
-            );
-            e.server.revocations.add_all(entries);
-            Ok(())
-        }
+        Ok(entries) => entries,
         Err(err) => {
             tracing::warn!(
                 error = %crate::oidc::error_chain(&err),
-                client_id = %crate::cimd::loggable(client_id),
+                client_id = %client,
                 "grant store failed revoking the grants of a client whose document changed"
             );
-            Err(Box::new(error_page(StatusCode::INTERNAL_SERVER_ERROR)))
+            tracing::error!(
+                target: "janiform::audit",
+                point = "revoke",
+                outcome = "error",
+                reason = "grant_store",
+                client = &*client,
+            );
+            return Err(Box::new(error_page(StatusCode::INTERNAL_SERVER_ERROR)));
+        }
+    };
+    tracing::info!(
+        client_id = %client,
+        grants = entries.len(),
+        "a client metadata document names another client_id: every grant of its id is revoked (D74)"
+    );
+    // This handle's validators refuse what was written from the next
+    // request on (invariant 47).
+    e.server.revocations.add_all(entries);
+    // Revoke, then write: the record follows the revocation and a failed
+    // write never undoes it (D27).
+    tracing::info!(
+        target: "janiform::audit",
+        point = "revoke",
+        outcome = "ok",
+        client = &*client,
+    );
+    let AuditMode::Required { sink, on_fail } = &e.audit else {
+        return Ok(());
+    };
+    let mut rec = AuditRecord::new(AuditPoint::Revoke, AuditOutcome::Ok, now);
+    rec.client_id = Some(ClientId::new(client_id));
+    match sink.write(rec).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            tracing::warn!(error = %err, point = ?AuditPoint::Revoke, "audit write failed");
+            match on_fail.decide(AuditPoint::Revoke, &err) {
+                OnFail::Proceed => Ok(()),
+                OnFail::Reject(status) => Err(Box::new(status.into_response())),
+            }
         }
     }
 }
