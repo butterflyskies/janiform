@@ -430,6 +430,36 @@ pub async fn router_with_limit(
     .1
 }
 
+/// A host at [`t0`] on fresh stores, whose access tokens live `ttl`
+/// seconds and whose issuance limit is `limit`: the handle, its router,
+/// its clock and its grant store.
+pub async fn host_with_limit(known: &[Known], ttl: u64, limit: Limit) -> Host {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let keys = Arc::new(MemorySigningKeyStore::default());
+    let grants: Arc<dyn GrantStore> = Arc::new(MemoryGrantStore::default());
+    let sessions = Arc::new(MemorySessionStore::default());
+    let mut lifetimes = Lifetimes::new(ttl, DEFAULT_KEY_PUBLISH_LEAD);
+    lifetimes.limit = Some(limit);
+    let (jf, router) = compose_on(
+        known,
+        AuditMode::DiagnosticOnly,
+        clock.clone(),
+        keys.clone() as Arc<dyn SigningKeyStore>,
+        grants.clone(),
+        sessions.clone(),
+        lifetimes,
+    )
+    .await;
+    Host {
+        jf: Arc::new(jf),
+        router,
+        clock,
+        keys,
+        grants,
+        sessions,
+    }
+}
+
 /// The access token lifetime, in seconds, and the key publish lead a
 /// host is built with, and its issuance limit, the default when `None`.
 struct Lifetimes {
