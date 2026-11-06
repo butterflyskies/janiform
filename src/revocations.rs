@@ -507,6 +507,7 @@ mod tests {
             scope: vec!["notes:read".into()],
             resource: "https://app.test/mcp".into(),
             expires_at: now + Duration::from_secs(120),
+            refresh_token: true,
         };
         assert_eq!(store.put_code(code, now).await.unwrap(), CodePut::Stored);
         let grant = GrantId::new(format!("grant-{n}"));

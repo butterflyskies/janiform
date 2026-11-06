@@ -245,6 +245,13 @@ pub struct CodeRecord {
     pub resource: String,
     /// The code is dead at and after this instant on the host clock.
     pub expires_at: SystemTime,
+    /// Whether its redemption may answer a refresh token: the client was
+    /// registered for the refresh token grant when the code was made, or,
+    /// for a client registered by metadata document, the document
+    /// validated at its `/authorize` listed `refresh_token` in
+    /// `grant_types` (D11, D74). The token endpoint fetches no document
+    /// (D63), so the code carries what `/authorize` saw.
+    pub refresh_token: bool,
 }
 
 /// The outcome of [`GrantStore::put_code`].
@@ -259,6 +266,9 @@ pub enum CodePut {
 }
 
 /// The outcome of [`GrantStore::take_code`].
+// One answer per redemption, moved once: boxing the record would only
+// change the public variant again for a few bytes.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodeTake {
     /// The caller is the one redeemer: the code is now the tombstone

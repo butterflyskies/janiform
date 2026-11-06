@@ -239,9 +239,8 @@ impl Cimd {
             client_credentials: false,
             redirect_uris: document.redirect_uris.clone(),
             public: true,
-            // Increment 5's stub: D74 would set it from the document's
-            // `grant_types`.
-            refresh_token: false,
+            // D74: from the document's `grant_types`.
+            refresh_token: document.refresh_token,
         }
     }
 }

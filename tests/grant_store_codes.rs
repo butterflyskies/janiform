@@ -79,6 +79,7 @@ fn code(name: &str, subject: &str, client: &str, expires_at: SystemTime) -> Code
         scope: vec!["notes:read".into()],
         resource: "https://app.test/mcp".into(),
         expires_at,
+        refresh_token: false,
     }
 }
 

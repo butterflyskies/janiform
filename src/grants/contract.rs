@@ -224,6 +224,7 @@ fn code(name: &str, client: &str, subject: &str) -> CodeRecord {
         scope: vec!["read".into()],
         resource: RESOURCE.into(),
         expires_at: at(T0 + 120),
+        refresh_token: true,
     }
 }
 

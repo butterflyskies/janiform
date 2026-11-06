@@ -243,9 +243,9 @@ pub(crate) struct Registered {
     /// A public client: it authenticates by its `client_id` alone, and
     /// only for the authorization code grant.
     pub(crate) public: bool,
-    /// Registered for the refresh token grant (#25 increment 5; not yet
-    /// read).
-    #[allow(dead_code)] // increment 5's stub: read once the grant is built
+    /// Registered for the refresh token grant (#25 increment 5): a code
+    /// it redeems answers a refresh token (D11), or for a CIMD client,
+    /// its document listed the grant (D74).
     pub(crate) refresh_token: bool,
 }
 

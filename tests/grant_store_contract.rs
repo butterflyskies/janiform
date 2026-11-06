@@ -328,6 +328,7 @@ fn code(n: u64, client: &str, subject: &str) -> CodeRecord {
         scope: vec!["notes:read".into()],
         resource: MCP.into(),
         expires_at: at(T0 + 120),
+        refresh_token: true,
     }
 }
 

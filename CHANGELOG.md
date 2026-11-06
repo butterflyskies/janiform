@@ -479,6 +479,12 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `CodeRecord` gains `refresh_token: bool` (#25 increment 5; D11, D74):
+  whether the code's redemption may answer a refresh token, read at
+  `/authorize` from the client's registration or, for a CIMD client,
+  from the document it validated, since `/token` fetches nothing (D63).
+  A host's store keeps it with the code and answers it from
+  `take_code`; a struct literal adds the field.
 - `AuditPoint` gains `Revoke` (D27; #25 increment 5): a host's `match`
   on it adds the arm.
 - `GrantStore` gains `refresh`, `rotate_refresh`, `revoke_subject`,

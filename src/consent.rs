@@ -1307,6 +1307,16 @@ pub(crate) async fn consent_answer(
         scope: p.scope.clone(),
         resource: p.resource.clone(),
         expires_at: now + CODE_TTL,
+        // The document `/authorize` validated, for a CIMD client (D74);
+        // the registration now, for a pre-registered one.
+        refresh_token: match &p.document {
+            Some(document) => document.refresh_token,
+            None => e
+                .server
+                .clients
+                .get(&p.client_id)
+                .is_some_and(|c| c.refresh_token),
+        },
     };
     match e.server.grants.put_code(record, now).await {
         Ok(CodePut::Stored) => {}
