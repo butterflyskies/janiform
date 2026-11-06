@@ -1,10 +1,11 @@
 //! A refresh after the host narrows a client's allowance or the scope
 //! declaration (#25 increment 5; D76, proposed; invariant 50): refresh
 //! step 5 checks invariant 6 against the configuration of the instance
-//! that answers, so the scope narrows silently, a resource the client may
-//! no longer have, or the server no longer issues for, is
-//! `invalid_target`, a client no longer registered is
-//! `invalid_client`, and a wider configuration never widens a grant.
+//! that answers, so the scope narrows silently, to nothing if nothing is
+//! left, a resource the client may no longer have, or the server no
+//! longer issues for, is `invalid_target`, a client no longer registered
+//! is `invalid_client`, one no longer registered for the refresh grant is
+//! `unauthorized_client`, and a wider configuration never widens a grant.
 //!
 //! Each case is two instances over one grant store and one key store: the
 //! first, configured as before, makes the grant; the second, configured
@@ -21,8 +22,8 @@ use common::refresh::{
 };
 use common::token::{post_token, FILES, MCP};
 use janiform::{
-    Clients, DefaultScopes, GrantStore, MemoryGrantStore, MemorySigningKeyStore, Scope, Scopes,
-    SigningKeyStore,
+    Client, Clients, DefaultScopes, GrantStore, MemoryGrantStore, MemorySigningKeyStore, Scope,
+    Scopes, SigningKeyStore,
 };
 
 /// The first instance, and a grant of `web` for `notes:read
@@ -196,6 +197,50 @@ async fn a_client_no_longer_registered_gets_invalid_client() {
         401,
         "invalid_client",
     );
+}
+
+/// A pre-registered client still registered, but no longer for the
+/// refresh grant, gets `unauthorized_client` at step 1 (RFC 6749,
+/// section 5.2), and the token is not spent: the first instance still
+/// refreshes it.
+#[tokio::test]
+async fn a_client_no_longer_registered_for_the_refresh_grant_gets_unauthorized_client() {
+    // Invariant 50 (D76).
+    let (s, grants, keys, t) = first().await;
+    let mut registered = clients_with(&[], &[], false);
+    registered.push(
+        Client::public(WEB, [WEB_CB])
+            .scopes(["notes:read", "calendar:read"])
+            .resources([MCP]),
+    );
+    let now = second(&s, &grants, &keys, Clients::new(registered).unwrap(), None).await;
+    refused(
+        &refresh(&now.router, WEB, &t.refresh).await,
+        400,
+        "unauthorized_client",
+    );
+    tokens(&refresh(&s.h.router, WEB, &t.refresh).await);
+}
+
+/// A client allowed none of its grant's scope now refreshes to an empty
+/// scope: D76 narrows with no error, so the refresh is issued, with
+/// `scope` empty and a new refresh token. This pins what is built; D76
+/// does not say whether a scope narrowed to nothing should be refused.
+#[tokio::test]
+async fn a_refresh_whose_scope_narrows_to_nothing_is_issued_with_an_empty_scope() {
+    // Invariant 50 (D76); invariant 6.
+    let (s, grants, keys, t) = first().await;
+    let now = second(
+        &s,
+        &grants,
+        &keys,
+        Clients::new(clients_with(&[], &[MCP], true)).unwrap(),
+        None,
+    )
+    .await;
+    let got = tokens(&refresh(&now.router, WEB, &t.refresh).await);
+    assert_eq!(got.scope, "");
+    assert_ne!(got.refresh, t.refresh);
 }
 
 /// A wider configuration never widens a grant: allowed `admin` now, the
