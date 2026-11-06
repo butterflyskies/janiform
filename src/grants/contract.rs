@@ -480,7 +480,8 @@ async fn grant_cap([a, b]: [Arc<dyn GrantStore>; 2], caps: ContractCaps) -> Outc
 /// that answers the grant's live entry. A store that has forgotten the
 /// revoked grant (D47) may answer `Unknown` to the calls ordered after
 /// the revocation, but one call still met the reuse that revoked it and
-/// answered its entry. No call but the one rotates.
+/// answered its entry, and the list holds every entry answered. No call
+/// but the one rotates.
 ///
 /// A store that both forgets the revoked grant and answers `Unknown`,
 /// without revoking, to a reuse racing the rotation stays undetectable
@@ -510,7 +511,7 @@ async fn refresh_single_use([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
         answers.push((i, ok("rotate_refresh", got)?));
     }
     let held = ok("refresh", a.refresh(&TokenDigest::of("contract-r0")).await)?.is_some();
-    let (mut rotated, mut reused) = (Vec::new(), 0);
+    let (mut rotated, mut answered) = (Vec::new(), Vec::new());
     for (i, got) in answers {
         match got {
             RefreshRotation::Rotated(g) if g == grant => rotated.push(i),
@@ -523,7 +524,7 @@ async fn refresh_single_use([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
                     ),
                     "a racing reuse answered no live entry for its grant: {entry:?}"
                 );
-                reused += 1;
+                answered.extend(entry);
             }
             // Ordered after the revocation, of a grant the store forgot.
             RefreshRotation::Unknown if !held => {}
@@ -541,7 +542,7 @@ async fn refresh_single_use([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
     // Implied while the grant is held (every other call is a reuse); of
     // a forgotten grant, the one call that met the revoking reuse.
     ensure!(
-        reused >= 1,
+        !answered.is_empty(),
         "no racing call met the reuse that revokes the grant"
     );
     let winner = TokenDigest::of(&format!("contract-r1-{}", rotated[0]));
@@ -563,6 +564,15 @@ async fn refresh_single_use([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
     ensure!(
         again == RefreshRotation::Unknown,
         "the winner's token of a revoked grant rotated: {again:?}"
+    );
+    let page = ok(
+        "revocations_since",
+        b.revocations_since(None, at(T0 + 1)).await,
+    )?;
+    ensure!(
+        answered.iter().all(|entry| page.entries.contains(entry)),
+        "an answered entry is not on the list: {answered:?}, {:?}",
+        page.entries
     );
     Ok(())
 }
