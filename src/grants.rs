@@ -263,7 +263,16 @@ pub enum CodePut {
 pub enum CodeTake {
     /// The caller is the one redeemer: the code is now the tombstone
     /// `Redeemed { grant }` and the grant is `Pending`.
-    Fresh(CodeRecord),
+    Fresh {
+        /// The code as it was stored.
+        code: CodeRecord,
+        /// The generation of the code's subject, read in the take's own
+        /// step and recorded with the grant (D12): the first access
+        /// token's `jf_gen`. A take ordered after
+        /// [`GrantStore::revoke_subject`] of that subject is at the new
+        /// generation.
+        generation: u64,
+    },
     /// The code was redeemed before, reserving `grant`.
     Redeemed {
         /// The grant the first redemption reserved.
@@ -1395,7 +1404,12 @@ impl GrantStore for MemoryGrantStore {
                                 until: rec.expires_at.checked_add(ASSERTION_KEPT_AFTER_EXP),
                             },
                         );
-                        CodeTake::Fresh(rec)
+                        // Increment 5's stub: no generation record is kept
+                        // yet, and every subject's first generation is 0.
+                        CodeTake::Fresh {
+                            code: rec,
+                            generation: 0,
+                        }
                     }
                 }
             }

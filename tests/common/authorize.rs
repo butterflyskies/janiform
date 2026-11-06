@@ -738,7 +738,7 @@ impl GrantStore for Recording {
         Box::pin(async move {
             let got = self.inner.take_code(digest, grant, now).await?;
             self.push(Call::TakeCode(*digest, grant.clone(), got.clone()));
-            if matches!(got, CodeTake::Fresh(_)) {
+            if matches!(got, CodeTake::Fresh { .. }) {
                 let gate = self.hold.lock().unwrap().take();
                 if let Some(gate) = gate {
                     gate.enter_and_wait().await;

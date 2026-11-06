@@ -476,7 +476,7 @@ async fn a_refused_redemption_leaves_its_grant_pending_and_unactivated() {
         .store
         .calls()
         .iter()
-        .filter(|c| matches!(c, Call::TakeCode(_, _, CodeTake::Fresh(_))))
+        .filter(|c| matches!(c, Call::TakeCode(_, _, CodeTake::Fresh { .. })))
         .count();
     assert_eq!(fresh, 1, "the code was taken");
     assert_eq!(activated(&s.store), 0, "and its grant never activated");

@@ -592,7 +592,9 @@ async fn no_scope_gives_the_defaults_names_the_client_is_allowed() {
         .await
         .unwrap()
     {
-        janiform::CodeTake::Fresh(rec) => assert_eq!(rec.scope, vec!["notes:read".to_string()]),
+        janiform::CodeTake::Fresh { code: rec, .. } => {
+            assert_eq!(rec.scope, vec!["notes:read".to_string()])
+        }
         other => panic!("{other:?}"),
     }
 }

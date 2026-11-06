@@ -357,7 +357,7 @@ mod tests {
         let grant = GrantId::new(format!("grant-{n}"));
         assert!(matches!(
             store.take_code(&digest, &grant, now).await.unwrap(),
-            CodeTake::Fresh(_)
+            CodeTake::Fresh { .. }
         ));
         let refresh = RefreshIssue {
             digest: TokenDigest::of(&format!("refresh-{n}")),

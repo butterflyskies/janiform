@@ -756,8 +756,8 @@ async fn authorization_code(
         tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
         Failure::Store
     };
-    let rec = match grants.take_code(&TokenDigest::of(code), &grant, now).await {
-        Ok(CodeTake::Fresh(rec)) => rec,
+    let (rec, generation) = match grants.take_code(&TokenDigest::of(code), &grant, now).await {
+        Ok(CodeTake::Fresh { code, generation }) => (code, generation),
         Ok(CodeTake::Unknown) => return Err(Refused::InvalidGrant("invalid_grant").into()),
         Ok(CodeTake::AtCapacity) => return Err(Refused::InvalidGrant("grant_capacity").into()),
         Ok(CodeTake::Redeemed { grant: first }) => {
@@ -814,8 +814,8 @@ async fn authorization_code(
             client_id: id,
             resource: rec.resource,
             scope: rec.scope,
-            // No subject generation exists before increment 5 (D12).
-            generation: 0,
+            // The generation the take read in its own step (D12).
+            generation,
         },
         grant: Some(grant),
     })

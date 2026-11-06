@@ -497,6 +497,13 @@ release has to change.
   `live_until` is ahead, which needs an instant from the host clock, and
   the revoking instance holds what was written at once. A host's store
   passes `now` through and answers what it wrote.
+- `CodeTake::Fresh` is a struct variant, `Fresh { code, generation }`,
+  in place of `Fresh(CodeRecord)` (#25 increment 5; D12, invariant 45):
+  the take reads the subject's generation in its own step, and the first
+  access token's `jf_gen` is that generation, which nothing else could
+  answer for a grant with no refresh token. A host's store answers the
+  generation it recorded with the grant; a `match` on `Fresh(rec)`
+  becomes `Fresh { code: rec, .. }`.
 - `GrantStore::put_code`'s contract adds a cap (D57, invariant 43): a
   code is refused as `AtCapacity` when its principal already holds the
   store's cap of live codes across all clients, pre-registered or not,

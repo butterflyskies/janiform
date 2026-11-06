@@ -102,7 +102,10 @@ async fn a_code_is_taken_once_and_its_tombstone_names_the_first_grant() {
     let (g1, g2) = (GrantId::new("g1"), GrantId::new("g2"));
     assert_eq!(
         store.take_code(&c.digest, &g1, at(1)).await.unwrap(),
-        CodeTake::Fresh(c.clone())
+        CodeTake::Fresh {
+            code: c.clone(),
+            generation: 0
+        }
     );
     assert_eq!(
         store.take_code(&c.digest, &g2, at(2)).await.unwrap(),
@@ -149,7 +152,7 @@ async fn concurrent_takes_of_one_code_give_exactly_one_fresh() {
     let mut redeemed = Vec::new();
     for t in tasks {
         match t.await.unwrap() {
-            (g, CodeTake::Fresh(_)) => fresh.push(g),
+            (g, CodeTake::Fresh { .. }) => fresh.push(g),
             (_, CodeTake::Redeemed { grant }) => redeemed.push(grant),
             (_, other) => panic!("a concurrent take answered {other:?}"),
         }
@@ -200,7 +203,10 @@ async fn a_revoked_active_grant_is_no_longer_live() {
     let g = GrantId::new("g-active");
     assert_eq!(
         store.take_code(&first.digest, &g, at(1)).await.unwrap(),
-        CodeTake::Fresh(first.clone())
+        CodeTake::Fresh {
+            code: first.clone(),
+            generation: 0
+        }
     );
     assert_eq!(
         store.activate_grant(&g, None, at(3600)).await.unwrap(),
@@ -224,7 +230,10 @@ async fn a_revoked_active_grant_is_no_longer_live() {
             .take_code(&freed.digest, &GrantId::new("g-freed"), at(5))
             .await
             .unwrap(),
-        CodeTake::Fresh(freed.clone()),
+        CodeTake::Fresh {
+            code: freed.clone(),
+            generation: 0
+        },
         "a revoked active grant frees its place"
     );
 }
@@ -241,7 +250,10 @@ async fn an_active_grant_stops_counting_toward_the_cap_at_its_live_until() {
     let g = GrantId::new("g-until");
     assert_eq!(
         store.take_code(&first.digest, &g, at(1)).await.unwrap(),
-        CodeTake::Fresh(first)
+        CodeTake::Fresh {
+            code: first,
+            generation: 0
+        }
     );
     assert_eq!(
         store.activate_grant(&g, None, at(400)).await.unwrap(),
@@ -264,7 +276,10 @@ async fn an_active_grant_stops_counting_toward_the_cap_at_its_live_until() {
             .take_code(&freed.digest, &GrantId::new("g-freed"), at(400))
             .await
             .unwrap(),
-        CodeTake::Fresh(freed),
+        CodeTake::Fresh {
+            code: freed,
+            generation: 0
+        },
         "dead at its live_until"
     );
 }
@@ -283,7 +298,10 @@ async fn a_pending_grant_stops_counting_toward_the_cap_at_its_codes_expiry_plus_
             .take_code(&first.digest, &GrantId::new("g-pending"), at(1))
             .await
             .unwrap(),
-        CodeTake::Fresh(first)
+        CodeTake::Fresh {
+            code: first,
+            generation: 0
+        }
     );
     let held = code("pending-2", "alice", "web", at(1000));
     store.put_code(held.clone(), at(2)).await.unwrap();
@@ -302,7 +320,10 @@ async fn a_pending_grant_stops_counting_toward_the_cap_at_its_codes_expiry_plus_
             .take_code(&freed.digest, &GrantId::new("g-freed"), at(180))
             .await
             .unwrap(),
-        CodeTake::Fresh(freed),
+        CodeTake::Fresh {
+            code: freed,
+            generation: 0
+        },
         "dead at its code's expiry plus 60 s"
     );
 }
@@ -610,7 +631,10 @@ proptest! {
                         let g = GrantId::new(format!("g{i}"));
                         let got = store.take_code(&c.digest, &g, at(1)).await.unwrap();
                         if fits {
-                            prop_assert_eq!(got, CodeTake::Fresh(c), "step {} {:?}", i, op);
+                            prop_assert_eq!(got, CodeTake::Fresh {
+            code: c,
+            generation: 0
+        }, "step {} {:?}", i, op);
                             grants.push((g, subject, client, false));
                         } else {
                             prop_assert_eq!(got, CodeTake::AtCapacity, "step {} {:?}", i, op);
@@ -619,7 +643,7 @@ proptest! {
                                 .await
                                 .unwrap();
                             prop_assert!(
-                                !matches!(again, CodeTake::Fresh(_)),
+                                !matches!(again, CodeTake::Fresh { .. }),
                                 "a code refused at capacity is spent"
                             );
                         }

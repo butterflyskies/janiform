@@ -343,7 +343,7 @@ async fn active(
     let grant = GrantId::new(format!("grant-{n}"));
     assert!(matches!(
         store.take_code(&digest, &grant, at(T0)).await.unwrap(),
-        CodeTake::Fresh(_)
+        CodeTake::Fresh { .. }
     ));
     assert_eq!(
         store
@@ -689,7 +689,7 @@ async fn activations_grant_end_wins_over_one_a_rotation_names() {
     let grant = GrantId::new("grant-1");
     assert!(matches!(
         store.take_code(&digest, &grant, at(T0)).await.unwrap(),
-        CodeTake::Fresh(_)
+        CodeTake::Fresh { .. }
     ));
     let end = T0 + 10 * 86_400;
     let first = RefreshIssue {
