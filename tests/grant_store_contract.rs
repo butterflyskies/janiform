@@ -8,7 +8,8 @@
 //!   (30), so a host's run of it can fail;
 //! - `rotate_refresh` is single-use under concurrency, and a used token
 //!   revokes its grant even once it has expired (20); a revoked grant
-//!   never rotates (21);
+//!   never rotates (21); the grant's end is the one given at activation,
+//!   and a rotation's `next` cannot move it (20, D6);
 //! - `revoke_subject` advances the generation, and a take after it is at
 //!   the new one (45);
 //! - the revocation list's entries live until their `until`, a subject
@@ -651,5 +652,84 @@ async fn revoke_client_revokes_every_grant_of_that_client_and_no_other() {
             .unwrap()
             .unwrap()
             .revoked
+    );
+}
+
+/// The grant's absolute end is the one given at activation: a rotation
+/// whose `next` names a later end moves nothing, and `next` is dead at
+/// activation's end even though its own `expires_at` is later (the
+/// stores table; D6).
+#[tokio::test]
+async fn activations_grant_end_wins_over_one_a_rotation_names() {
+    // Invariants 20 and 44, at the store.
+    let store = memory();
+    let c = code(1, "web", "alice");
+    let digest = c.digest;
+    assert_eq!(store.put_code(c, at(T0)).await.unwrap(), CodePut::Stored);
+    let grant = GrantId::new("grant-1");
+    assert!(matches!(
+        store.take_code(&digest, &grant, at(T0)).await.unwrap(),
+        CodeTake::Fresh(_)
+    ));
+    let end = T0 + 10 * 86_400;
+    let first = RefreshIssue {
+        digest: TokenDigest::of("r0"),
+        expires_at: at(T0 + 7 * 86_400),
+        grant_ends_at: at(end),
+    };
+    assert_eq!(
+        store
+            .activate_grant(&grant, Some(first), at(T0 + 400))
+            .await
+            .unwrap(),
+        GrantActivation::Activated
+    );
+    // `next` names an end 50 days later, and outlives activation's.
+    let next = RefreshIssue {
+        digest: TokenDigest::of("r1"),
+        expires_at: at(end + 5 * 86_400),
+        grant_ends_at: at(end + 50 * 86_400),
+    };
+    let then = T0 + 6 * 86_400;
+    assert_eq!(
+        store
+            .rotate_refresh(&TokenDigest::of("r0"), next, at(then), at(then + 400))
+            .await
+            .unwrap(),
+        RefreshRotation::Rotated(grant.clone())
+    );
+    // Before activation's end, `next` rotates.
+    let before = end - 1;
+    let after_end = RefreshIssue {
+        digest: TokenDigest::of("r2"),
+        expires_at: at(end + 6 * 86_400),
+        grant_ends_at: at(end + 50 * 86_400),
+    };
+    assert_eq!(
+        store
+            .rotate_refresh(
+                &TokenDigest::of("r1"),
+                after_end,
+                at(before),
+                at(before + 400)
+            )
+            .await
+            .unwrap(),
+        RefreshRotation::Rotated(grant.clone()),
+        "r1 is live before the grant's end"
+    );
+    // At activation's end, `r2` is dead whatever its own expiry says.
+    assert_eq!(
+        store
+            .rotate_refresh(
+                &TokenDigest::of("r2"),
+                issue("r3", end + 7 * 86_400),
+                at(end),
+                at(end + 400)
+            )
+            .await
+            .unwrap(),
+        RefreshRotation::Unknown,
+        "dead at the end given at activation"
     );
 }

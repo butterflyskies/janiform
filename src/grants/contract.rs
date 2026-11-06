@@ -7,7 +7,9 @@
 //! The cases: a client assertion's `jti` is single-use (invariant 23); a
 //! code is taken at most once (11); the admission caps on live codes and
 //! grants (30, 43); a refresh token rotates at most once, and a used one
-//! revokes its grant even when expired (20); a revoked grant never rotates
+//! revokes its grant even when expired (20); the grant's end is the one
+//! given at activation, whatever a rotation's `next` names (20, D6); a
+//! revoked grant never rotates
 //! again (21); `revoke_subject` advances the generation, and a take after
 //! it is at the new one (45); the revocation list's entries and their
 //! expiry (46). The races run through two handles onto one store.
