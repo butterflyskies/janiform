@@ -17,8 +17,16 @@ use common::refresh::{
     post_revoke, refresh, refused, revoke, revoke_form, revoked_answer, setup, tokens, web_grant,
     DESKTOP, WEB,
 };
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use base64::Engine as _;
+use ed25519_dalek::Signer as _;
 use http::StatusCode;
-use janiform::{AuditOutcome, AuditPoint, OnFail};
+use janiform::{
+    AuditOutcome, AuditPoint, Clock, MemorySigningKeyStore, OnFail, Revocation, SigningKeyStore,
+};
+use serde_json::{json, Value};
 
 // ----- Alike for every token (invariant 22) -----
 
@@ -138,6 +146,131 @@ async fn revoke_changes_only_grants_of_the_authenticated_client() {
     revoked_answer(&revoke(&s.h.router, DESKTOP, &web.access).await);
     assert!(whoami_with(&s.h, &web.access).await.is_ok());
     tokens(&refresh(&s.h.router, WEB, &web.refresh).await);
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn unb64(text: &str) -> Vec<u8> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(text)
+        .unwrap()
+}
+
+/// The header and claims set of a compact JWS, as JSON.
+fn parts(token: &str) -> (Value, Value) {
+    let mut it = token.split('.');
+    let mut next = || serde_json::from_slice(&unb64(it.next().unwrap())).unwrap();
+    (next(), next())
+}
+
+/// `header` and `claims` signed with the Ed25519 key of `seed`.
+fn sign(header: &Value, claims: &Value, seed: &[u8; 32]) -> String {
+    let input = format!(
+        "{}.{}",
+        b64(header.to_string().as_bytes()),
+        b64(claims.to_string().as_bytes())
+    );
+    let sig = ed25519_dalek::SigningKey::from_bytes(seed).sign(input.as_bytes());
+    format!("{input}.{}", b64(&sig.to_bytes()))
+}
+
+/// `token` with the first byte of its signature flipped.
+fn flipped(token: &str) -> String {
+    let (input, sig) = token.rsplit_once('.').unwrap();
+    let mut sig = unb64(sig);
+    sig[0] ^= 1;
+    format!("{input}.{}", b64(&sig))
+}
+
+/// The seed of the key `kid` in `keys`, read from its stored form.
+async fn seed_of(keys: &MemorySigningKeyStore, kid: &str) -> [u8; 32] {
+    let ring = keys.load().await.unwrap();
+    let key = ring
+        .keys()
+        .iter()
+        .find(|k| k.kid() == kid)
+        .expect("the token's key is in the ring");
+    let stored = serde_json::to_value(key).unwrap();
+    unb64(stored["seed"].as_str().unwrap()).try_into().unwrap()
+}
+
+/// `claims` with `name` set to `value`.
+fn with(claims: &Value, name: &str, value: Value) -> Value {
+    let mut c = claims.clone();
+    c[name] = value;
+    c
+}
+
+/// `/revoke` lists a `jti` only from a token that passes every check of
+/// janiform's own: its signature under the published key, its issuer and
+/// its expiry. A live token's `jti` carried by a token with a flipped
+/// signature byte, signed by a key janiform never held (under the real
+/// `kid`), naming another issuer, or expired, each answers 200 and lists
+/// nothing: the live token still opens the resource. Otherwise a client
+/// could sign its own token naming another's `jti` and have it refused.
+/// The control: the same claims signed with janiform's key revoke it.
+#[tokio::test]
+async fn revoke_lists_no_jti_from_a_token_that_fails_a_check() {
+    // Invariant 22; D12, D32.
+    let keys = Arc::new(MemorySigningKeyStore::default());
+    let mut s = setup(Opts {
+        keys: Some(keys.clone()),
+        ..Opts::default()
+    })
+    .await;
+    let live = web_grant(&mut s, 1).await;
+    let (header, claims) = parts(&live.access);
+    let seed = seed_of(&keys, header["kid"].as_str().unwrap()).await;
+    let now =
+        s.h.clock
+            .now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+    let cases = [
+        ("a flipped signature byte", flipped(&live.access)),
+        ("a foreign key", sign(&header, &claims, &[7; 32])),
+        (
+            "a foreign issuer",
+            sign(
+                &header,
+                &with(&claims, "iss", json!("https://other.test/oauth")),
+                &seed,
+            ),
+        ),
+        (
+            "an expired token",
+            sign(&header, &with(&claims, "exp", json!(now - 1)), &seed),
+        ),
+    ];
+    for (what, token) in &cases {
+        revoked_answer(&revoke(&s.h.router, WEB, token).await);
+        assert!(
+            whoami_with(&s.h, &live.access).await.is_ok(),
+            "{what}: the live token still opens the resource"
+        );
+        let entries =
+            s.h.grants
+                .revocations_since(None, s.h.clock.now())
+                .await
+                .unwrap()
+                .entries;
+        assert!(
+            !entries
+                .iter()
+                .any(|e| matches!(e, Revocation::Token { .. })),
+            "{what}: no token entry written: {entries:?}"
+        );
+    }
+    let resigned = sign(&header, &claims, &seed);
+    revoked_answer(&revoke(&s.h.router, WEB, &resigned).await);
+    assert_eq!(
+        whoami_with(&s.h, &live.access).await,
+        Err(401),
+        "control: janiform's own signature over the same claims revokes"
+    );
 }
 
 /// A confidential client that does not authenticate gets `invalid_client`
