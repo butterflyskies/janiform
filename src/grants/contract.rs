@@ -475,11 +475,17 @@ async fn grant_cap([a, b]: [Arc<dyn GrantStore>; 2], caps: ContractCaps) -> Outc
 }
 
 /// Of concurrent rotations of one refresh token through two handles,
-/// exactly one rotates, the first after it is a reuse that answers the
-/// grant's live entry, and the grant is then revoked (invariant 20). A
-/// call ordered after that revocation may be a reuse too, or `Unknown`
-/// from a store that has forgotten the revoked grant (D47); neither
-/// rotates.
+/// exactly one rotates, and the grant is then revoked (invariant 20).
+/// While the store still holds the grant, every other call is a reuse
+/// that answers the grant's live entry. A store that has forgotten the
+/// revoked grant (D47) may answer `Unknown` to the calls ordered after
+/// the revocation, but one call still met the reuse that revoked it and
+/// answered its entry. No call but the one rotates.
+///
+/// A store that both forgets the revoked grant and answers `Unknown`,
+/// without revoking, to a reuse racing the rotation stays undetectable
+/// here: a later racer's reuse revokes the grant, and the store then
+/// reads as one that forgot it.
 async fn refresh_single_use([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
     let grant = active(&*a, "r", "contract-client", "alice", "contract-r0").await?;
     let racing: Vec<BoxFut<'static, _>> = (0..8)
@@ -499,9 +505,14 @@ async fn refresh_single_use([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
             }) as BoxFut<'static, _>
         })
         .collect();
-    let (mut rotated, mut reused) = (Vec::new(), 0);
+    let mut answers = Vec::new();
     for (i, got) in join_all(racing).await {
-        match ok("rotate_refresh", got)? {
+        answers.push((i, ok("rotate_refresh", got)?));
+    }
+    let held = ok("refresh", a.refresh(&TokenDigest::of("contract-r0")).await)?.is_some();
+    let (mut rotated, mut reused) = (Vec::new(), 0);
+    for (i, got) in answers {
+        match got {
             RefreshRotation::Rotated(g) if g == grant => rotated.push(i),
             RefreshRotation::Reused { grant: g, entry } if g == grant => {
                 ensure!(
@@ -514,11 +525,21 @@ async fn refresh_single_use([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
                 );
                 reused += 1;
             }
-            RefreshRotation::Unknown => {}
+            // Ordered after the revocation, of a grant the store forgot.
+            RefreshRotation::Unknown if !held => {}
+            RefreshRotation::Unknown => {
+                return Err(
+                    "a racing reuse answered Unknown, its grant still held: the reuse may not \
+                     have revoked it"
+                        .into(),
+                )
+            }
             other => return Err(format!("a racing rotation answered {other:?}")),
         }
     }
     ensure!(rotated.len() == 1, "{} rotations rotated", rotated.len());
+    // Implied while the grant is held (every other call is a reuse); of
+    // a forgotten grant, the one call that met the revoking reuse.
     ensure!(
         reused >= 1,
         "no racing call met the reuse that revokes the grant"

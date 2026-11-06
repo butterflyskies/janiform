@@ -5,8 +5,9 @@
 //!
 //! - `grant_store_contract` passes for the memory store, and fails for a
 //!   store that breaks the single use of a refresh token (20) or a cap
-//!   (30), so a host's run of it can fail, and passes for a store that
-//!   forgets a revoked grant at once, as D47 allows;
+//!   (30), or skips the revoke on a reuse racing the rotation (20), so a
+//!   host's run of it can fail, and passes for a store that forgets a
+//!   revoked grant at once, as D47 allows;
 //! - `rotate_refresh` is single-use under concurrency, and a used token
 //!   revokes its grant even once it has expired (20); a revoked grant
 //!   never rotates (21); the grant's end is the one given at activation,
@@ -22,7 +23,7 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use janiform::{
@@ -79,6 +80,17 @@ struct NoCodeCap(MemoryGrantStore);
 /// A store that forgets a grant the moment it is revoked, as D47 allows:
 /// its tokens then read as `None`, and a used one rotates as `Unknown`.
 struct ForgetsRevoked(MemoryGrantStore);
+
+/// A store that answers `Unknown`, and skips the revoke, to the first
+/// reuse it meets of a used token of a live grant at that token's
+/// rotation `now`: a reuse racing the rotation (review 2939, P2-D). It
+/// holds the tokens it rotated, each with its rotation's `now`, and
+/// whether it has skipped.
+struct SkipsARacingRevoke(
+    MemoryGrantStore,
+    Mutex<Vec<(TokenDigest, SystemTime)>>,
+    Mutex<bool>,
+);
 
 macro_rules! wrapper {
     ($ty:ident) => {
@@ -304,6 +316,48 @@ impl ForgetsRevoked {
     }
 }
 
+impl SkipsARacingRevoke {
+    fn put_code_here(
+        &self,
+        code: CodeRecord,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<CodePut, GrantStoreError>> {
+        self.0.put_code(code, now)
+    }
+
+    fn refresh_here<'a>(
+        &'a self,
+        digest: &'a TokenDigest,
+    ) -> BoxFut<'a, Result<Option<janiform::RefreshView>, GrantStoreError>> {
+        self.0.refresh(digest)
+    }
+
+    fn rotate_here<'a>(
+        &'a self,
+        presented: &'a TokenDigest,
+        next: RefreshIssue,
+        now: SystemTime,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<RefreshRotation, GrantStoreError>> {
+        Box::pin(async move {
+            let view = self.0.refresh(presented).await?;
+            let racing = view.is_some_and(|v| v.used && !v.revoked)
+                && self.1.lock().unwrap().contains(&(*presented, now));
+            if racing && !std::mem::replace(&mut *self.2.lock().unwrap(), true) {
+                return Ok(RefreshRotation::Unknown);
+            }
+            let got = self
+                .0
+                .rotate_refresh(presented, next, now, live_until)
+                .await?;
+            if matches!(got, RefreshRotation::Rotated(_)) {
+                self.1.lock().unwrap().push((*presented, now));
+            }
+            Ok(got)
+        })
+    }
+}
+
 impl NoCodeCap {
     /// Over a cap, the code is dropped and `Stored` answered: a store
     /// that does not refuse at its cap.
@@ -339,6 +393,7 @@ impl NoCodeCap {
 wrapper!(LaxRotation);
 wrapper!(NoCodeCap);
 wrapper!(ForgetsRevoked);
+wrapper!(SkipsARacingRevoke);
 
 /// A store that forgets a revoked grant at once, as D47 lets it, passes
 /// the contract: a reuse met after the revocation may answer `Unknown`,
@@ -365,6 +420,27 @@ async fn the_contract_fails_a_store_whose_rotation_is_not_single_use() {
     let failures = grant_store_contract(open, CAPS).await.unwrap_err();
     assert!(
         failures.iter().any(|f| f.case.contains("refresh")),
+        "{failures:?}"
+    );
+}
+
+/// A store that skips the revoke on a reuse racing the rotation fails
+/// the contract, in the race case: the reuse it answers `Unknown` meets a
+/// grant the store still holds.
+#[tokio::test]
+async fn the_contract_fails_a_store_that_skips_a_racing_revoke() {
+    // Invariant 20 under D47, the harness's own check (review 2939).
+    let open = || -> [Arc<dyn GrantStore>; 2] {
+        let s: Arc<dyn GrantStore> = Arc::new(SkipsARacingRevoke(
+            memory(),
+            Mutex::default(),
+            Mutex::default(),
+        ));
+        [s.clone(), s]
+    };
+    let failures = grant_store_contract(open, CAPS).await.unwrap_err();
+    assert!(
+        failures.iter().any(|f| f.case == "refresh_single_use"),
         "{failures:?}"
     );
 }
