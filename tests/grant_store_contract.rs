@@ -878,3 +878,34 @@ fn issuances_racing_revoke_subject_are_each_covered_or_after_it() {
         }
     }
 }
+
+/// A take answers the generation it recorded with its grant: 0 before
+/// any revocation, and the new one for a take after `revoke_subject`, so
+/// the first access token of a grant with no refresh token carries it.
+#[tokio::test]
+async fn a_fresh_take_answers_the_generation_it_recorded() {
+    // Invariant 45, at the store.
+    let store = memory();
+    let take = |n: u64| {
+        let store = &store;
+        async move {
+            let c = code(n, "web", "alice");
+            let digest = c.digest;
+            assert_eq!(store.put_code(c, at(T0)).await.unwrap(), CodePut::Stored);
+            match store
+                .take_code(&digest, &GrantId::new(format!("grant-{n}")), at(T0))
+                .await
+                .unwrap()
+            {
+                CodeTake::Fresh { generation, .. } => generation,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    assert_eq!(take(1).await, 0);
+    let revoked = store
+        .revoke_subject(&IssuerId::new(UPSTREAM), &SubjectId::new("alice"), at(T0))
+        .await
+        .unwrap();
+    assert_eq!(take(2).await, revoked.generation);
+}
