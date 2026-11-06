@@ -10,8 +10,10 @@
 //! revokes its grant even when expired (20), answering the grant's live
 //! entry to whichever handle meets the reuse (47); the grant's end is the one
 //! given at activation, whatever a rotation's `next` names (20, D6); a
+//! rotation raises the grant's `live_until`, never lowers it (46); a
 //! revoked grant never rotates again (21); `revoke_subject` advances the
-//! generation, and a take after it is at the new one (45);
+//! generation, revokes a `Pending` grant too, and a take after it is at
+//! the new one (45);
 //! `issue_service` raises a service account's `live_until`, so a
 //! revocation after it writes the subject's entry, and an issuance after
 //! the revocation answers the new generation (45, 46); the revocation
@@ -129,8 +131,14 @@ fn cases() -> Vec<(&'static str, Case)> {
         ("revoked_grant_never_rotates_or_activates", |s, _| {
             Box::pin(revoked_grant_never_rotates_or_activates(s))
         }),
+        ("refresh_rotation_raises_live_until", |s, _| {
+            Box::pin(refresh_rotation_raises_live_until(s))
+        }),
         ("revoke_subject_advances_the_generation", |s, _| {
             Box::pin(revoke_subject_advances_the_generation(s))
+        }),
+        ("revoke_subject_revokes_a_pending_grant", |s, _| {
+            Box::pin(revoke_subject_revokes_a_pending_grant(s))
         }),
         ("issue_service_raises_live_until", |s, _| {
             Box::pin(issue_service_raises_live_until(s))
@@ -851,6 +859,95 @@ async fn revoke_subject_advances_the_generation([a, b]: [Arc<dyn GrantStore>; 2]
             revoked.generation
         )),
     }
+}
+
+/// A rotation raises the grant's `live_until` to the later of its old
+/// value and the one given, never lowers it (D12a): a revocation after
+/// activation's `live_until` but before the rotation's writes the grant's
+/// entry, until the rotation's. A store that kept activation's value, or
+/// took the last rotation's, would write none, and the grant's access
+/// tokens from the rotation would stay open everywhere but the store.
+async fn refresh_rotation_raises_live_until([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
+    let grant = active(&*a, "l", "contract-client", "alice", "contract-l0").await?;
+    for (from, to, now, live_until) in [
+        ("contract-l0", "contract-l1", T0 + 300, T0 + 700),
+        ("contract-l1", "contract-l2", T0 + 301, T0 + 450),
+    ] {
+        let got = ok(
+            "rotate_refresh",
+            b.rotate_refresh(
+                &TokenDigest::of(from),
+                issue(to, T0 + 8 * DAY),
+                at(now),
+                at(live_until),
+            )
+            .await,
+        )?;
+        ensure!(
+            got == RefreshRotation::Rotated(grant.clone()),
+            "a current token's rotation at {now}: {got:?}"
+        );
+    }
+    let want = Revocation::Grant {
+        grant: grant.clone(),
+        until: at(T0 + 700),
+    };
+    let entry = ok("revoke_grant", a.revoke_grant(&grant, at(T0 + 500)).await)?;
+    ensure!(
+        entry.as_ref() == Some(&want),
+        "revoked at T0 + 500, past activation's live_until (T0 + 400) and \
+         short of the first rotation's (T0 + 700): {entry:?}"
+    );
+    let page = ok(
+        "revocations_since",
+        b.revocations_since(None, at(T0 + 500)).await,
+    )?;
+    ensure!(
+        page.entries.contains(&want),
+        "the entry is on the list: {:?}",
+        page.entries
+    );
+    Ok(())
+}
+
+/// `revoke_subject` revokes a `Pending` grant of the principal too: a
+/// take ordered before it made the grant at the old generation, so its
+/// activation after the revocation fails (invariant 45). A store that
+/// revoked only active grants would let that sign-in activate at the old
+/// generation.
+async fn revoke_subject_revokes_a_pending_grant([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
+    let c = code("p", "contract-client", "alice");
+    let digest = c.digest;
+    ok("put_code", a.put_code(c, at(T0)).await)?;
+    let grant = GrantId::new("contract-grant-p");
+    let took = ok("take_code", a.take_code(&digest, &grant, at(T0)).await)?;
+    ensure!(
+        matches!(took, CodeTake::Fresh { .. }),
+        "take_code of p: {took:?}"
+    );
+    ok(
+        "revoke_subject",
+        b.revoke_subject(
+            &IssuerId::new(UPSTREAM),
+            &SubjectId::new("alice"),
+            at(T0 + 1),
+        )
+        .await,
+    )?;
+    let activated = ok(
+        "activate_grant",
+        a.activate_grant(
+            &grant,
+            Some(issue("contract-p0", T0 + 7 * DAY)),
+            at(T0 + 400),
+        )
+        .await,
+    )?;
+    ensure!(
+        activated == GrantActivation::Revoked,
+        "a Pending grant activated after revoke_subject: {activated:?}"
+    );
+    Ok(())
 }
 
 /// `issue_service` answers the subject's generation and raises its
