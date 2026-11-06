@@ -5,16 +5,23 @@
 //! arrives at this one's next poll.
 //!
 //! What drives the poll in a host is not decided here: the design says
-//! "a poll every few seconds" and janiform has no runtime of its own. The
-//! tests call [`RevocationList::poll`] themselves.
+//! "a poll every few seconds" and janiform has no runtime of its own, so
+//! [`RevocationList::poll`] is a function its caller invokes, and nothing
+//! in janiform calls it yet. The tests call it themselves.
 //!
-//! Increment 5's stub: every method that would decide something is
-//! `todo!()`.
+//! Each snapshot is replaced whole, never changed in place, and a guard
+//! from `load()` lives only for the synchronous check in
+//! [`RevocationList::verdict`] or [`RevocationList::len_at`], never across
+//! an `await` (design page, "The bound follows").
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use arc_swap::ArcSwap;
+
 use crate::config::StaleRevocations;
-use crate::grants::{GrantStore, GrantStoreError, Revocation};
+use crate::grants::{GrantStore, GrantStoreError, Revocation, RevocationCursor};
 
 /// What the validator knows of a janiform token, for the list to judge:
 /// its issuer and `jti`, its grant (`jf_grant`, a user's token), the
@@ -60,6 +67,84 @@ pub(crate) struct RevocationList {
     /// D12a's bound on live entries, 3 × (`I` × `T` + `B`): a count above
     /// it means a limit failed, and is logged at `error` (invariant 46).
     bound: usize,
+    /// The current snapshot.
+    held: ArcSwap<Held>,
+}
+
+/// One snapshot of the list: each kind of entry by what it matches, with
+/// its `until`, and where the last successful poll left off.
+#[derive(Clone, Default)]
+struct Held {
+    /// `(iss, jti)` entries of janiform's own issuer, by `jti`.
+    tokens: HashMap<String, SystemTime>,
+    /// Grant entries, by grant id.
+    grants: HashMap<String, SystemTime>,
+    /// Subject entries, by issuer and subject: the cutoff and its `until`.
+    /// A subject holds one, its newest cutoff (D12a).
+    subjects: HashMap<(String, String), (u64, SystemTime)>,
+    /// The cursor the next poll asks with; `None` before the first.
+    cursor: Option<RevocationCursor>,
+    /// The monotonic reading of the last successful poll; `None` before
+    /// the first, when the list is stale.
+    polled: Option<Duration>,
+}
+
+impl Held {
+    /// Takes `entry` in. A token entry of another issuer is not held. A
+    /// subject's higher cutoff replaces its lower one, and is never
+    /// replaced by it.
+    fn take(&mut self, issuer: &str, entry: Revocation) {
+        match entry {
+            Revocation::Token {
+                issuer: iss,
+                jti,
+                until,
+            } => {
+                if iss.as_str() == issuer {
+                    let held = self.tokens.entry(jti).or_insert(until);
+                    *held = (*held).max(until);
+                }
+            }
+            Revocation::Grant { grant, until } => {
+                let held = self
+                    .grants
+                    .entry(grant.as_str().to_string())
+                    .or_insert(until);
+                *held = (*held).max(until);
+            }
+            Revocation::Subject {
+                issuer,
+                subject,
+                below,
+                until,
+            } => {
+                let key = (issuer.as_str().to_string(), subject.as_str().to_string());
+                let held = self.subjects.entry(key).or_insert((below, until));
+                if below > held.0 || (below == held.0 && until > held.1) {
+                    *held = (below, until);
+                }
+            }
+        }
+    }
+
+    /// Forgets every entry dead at `now`.
+    fn forget_dead(&mut self, now: SystemTime) {
+        self.tokens.retain(|_, until| now < *until);
+        self.grants.retain(|_, until| now < *until);
+        self.subjects.retain(|_, (_, until)| now < *until);
+    }
+
+    /// The entries live at `now`.
+    fn live_at(&self, now: SystemTime) -> usize {
+        self.tokens.values().filter(|u| now < **u).count()
+            + self.grants.values().filter(|u| now < **u).count()
+            + self.subjects.values().filter(|(_, u)| now < *u).count()
+    }
+
+    /// Every entry, live or not.
+    fn len(&self) -> usize {
+        self.tokens.len() + self.grants.len() + self.subjects.len()
+    }
 }
 
 impl RevocationList {
@@ -75,6 +160,7 @@ impl RevocationList {
             max_age,
             stale,
             bound,
+            held: ArcSwap::from_pointee(Held::default()),
         }
     }
 
@@ -92,22 +178,48 @@ impl RevocationList {
         now: SystemTime,
         monotonic: Duration,
     ) -> Result<(), GrantStoreError> {
-        let _ = (
-            store,
-            now,
-            monotonic,
-            &self.issuer,
-            self.max_age,
-            self.bound,
-        );
-        todo!("increment 5: the revocation list's poll")
+        let cursor = self.held.load().cursor;
+        let page = store.revocations_since(cursor, now).await?;
+        let issuer = self.issuer.as_str();
+        let next = self.held.rcu(|old| {
+            let mut new = Held::clone(old);
+            for entry in &page.entries {
+                new.take(issuer, entry.clone());
+            }
+            new.forget_dead(now);
+            // A slower poll that read an older page never moves the
+            // cursor back, nor the age.
+            new.cursor = Some(new.cursor.map_or(page.cursor, |c| c.max(page.cursor)));
+            new.polled = Some(new.polled.map_or(monotonic, |p| p.max(monotonic)));
+            Arc::new(new)
+        });
+        drop(next);
+        self.check_bound(self.held.load().live_at(now));
+        Ok(())
     }
 
     /// Adds an entry this instance wrote to the store, at once (invariant
     /// 47).
     pub(crate) fn add(&self, entry: Revocation) {
-        let _ = entry;
-        todo!("increment 5: adding a revocation made on this instance")
+        let issuer = self.issuer.as_str();
+        self.held.rcu(|old| {
+            let mut new = Held::clone(old);
+            new.take(issuer, entry.clone());
+            Arc::new(new)
+        });
+        self.check_bound(self.held.load().len());
+    }
+
+    /// Logs at `error` a count above the bound: a limit failed, which is
+    /// a bug (D12a). The list carries no cap of its own.
+    fn check_bound(&self, count: usize) {
+        if count > self.bound {
+            tracing::error!(
+                entries = count,
+                bound = self.bound,
+                "the revocation list holds more entries than its bound: an issuance limit failed (D12a)"
+            );
+        }
     }
 
     /// Judges `token` at `now` on the host clock and `monotonic` on its
@@ -118,14 +230,32 @@ impl RevocationList {
         now: SystemTime,
         monotonic: Duration,
     ) -> Verdict {
-        let _ = (token, now, monotonic, self.stale);
-        todo!("increment 5: the revocation list's verdict")
+        let held = self.held.load();
+        let live = |until: Option<&SystemTime>| until.is_some_and(|u| now < *u);
+        let by_jti = token.iss == self.issuer && live(held.tokens.get(token.jti));
+        let by_grant = token.grant.is_some_and(|g| live(held.grants.get(g)));
+        let by_subject = held
+            .subjects
+            .get(&(
+                token.principal_issuer.to_string(),
+                token.subject.to_string(),
+            ))
+            .is_some_and(|(below, until)| token.generation < *below && now < *until);
+        if by_jti || by_grant || by_subject {
+            return Verdict::Revoked;
+        }
+        let fresh = held
+            .polled
+            .is_some_and(|at| monotonic.saturating_sub(at) < self.max_age);
+        match (fresh, self.stale) {
+            (true, _) | (false, StaleRevocations::FallBackToExp) => Verdict::Accept,
+            (false, StaleRevocations::FailClosed) => Verdict::Stale,
+        }
     }
 
     /// The live entries held at `now`.
     pub(crate) fn len_at(&self, now: SystemTime) -> usize {
-        let _ = now;
-        todo!("increment 5: the revocation list's count")
+        self.held.load().live_at(now)
     }
 }
 
