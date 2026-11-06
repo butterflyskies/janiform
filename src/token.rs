@@ -608,19 +608,13 @@ async fn token(
                 .await
             {
                 Ok(RefreshRotation::Rotated(_)) => {}
-                Ok(RefreshRotation::Reused { grant: reused }) => {
+                Ok(RefreshRotation::Reused { entry, .. }) => {
                     // Another request rotated between the read and here:
-                    // the store revoked the grant in the same step. Its
-                    // entry is read back for this instance's list, and a
-                    // second record follows (ADR-0006).
+                    // the store revoked the grant in the same step, and
+                    // answers its entry for this instance's list
+                    // (invariant 47). A second record follows (ADR-0006).
                     tracing::debug!("a refresh token was reused across a rotation");
-                    match e.server.grants.revoke_grant(&reused, now).await {
-                        Ok(entry) => e.server.revocations.add_all(entry, now),
-                        Err(err) => tracing::warn!(
-                            error = %crate::oidc::error_chain(&err),
-                            "grant store failed reading back a reused grant's entry"
-                        ),
-                    }
+                    e.server.revocations.add_all(entry, now);
                     let refused = Refused::InvalidGrant("refresh_reused");
                     let decision = e.audit(Outcome::Rejected(refused.tag()), &facts).await;
                     return finish(overrule(decision, refused.response()));

@@ -7,7 +7,8 @@
 //! The cases: a client assertion's `jti` is single-use (invariant 23); a
 //! code is taken at most once (11); the admission caps on live codes and
 //! grants (30, 43); a refresh token rotates at most once, and a used one
-//! revokes its grant even when expired (20); the grant's end is the one
+//! revokes its grant even when expired (20), answering the grant's live
+//! entry to whichever handle meets the reuse (47); the grant's end is the one
 //! given at activation, whatever a rotation's `next` names (20, D6); a
 //! revoked grant never rotates again (21); `revoke_subject` advances the
 //! generation, and a take after it is at the new one (45);
@@ -115,6 +116,9 @@ fn cases() -> Vec<(&'static str, Case)> {
         ("refresh_single_use", |s, _| Box::pin(refresh_single_use(s))),
         ("refresh_reuse_revokes_even_expired", |s, _| {
             Box::pin(refresh_reuse_revokes_even_expired(s))
+        }),
+        ("refresh_reuse_answers_the_grants_entry", |s, _| {
+            Box::pin(refresh_reuse_answers_the_grants_entry(s))
         }),
         ("refresh_dead_at_its_expiry", |s, _| {
             Box::pin(refresh_dead_at_its_expiry(s))
@@ -486,7 +490,14 @@ async fn refresh_single_use([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
     for (i, got) in join_all(racing).await {
         match ok("rotate_refresh", got)? {
             RefreshRotation::Rotated(g) if g == grant => rotated.push(i),
-            RefreshRotation::Reused { grant: g } if g == grant => {}
+            RefreshRotation::Reused { grant: g, entry } if g == grant => ensure!(
+                matches!(
+                    &entry,
+                    Some(Revocation::Grant { grant: g, until })
+                        if *g == grant && at(T0 + 1) < *until
+                ),
+                "a racing reuse answered no live entry for its grant: {entry:?}"
+            ),
             other => return Err(format!("a racing rotation answered {other:?}")),
         }
     }
@@ -552,9 +563,10 @@ async fn refresh_reuse_revokes_even_expired([a, b]: [Arc<dyn GrantStore>; 2]) ->
     ensure!(
         reused
             == RefreshRotation::Reused {
-                grant: grant.clone()
+                grant: grant.clone(),
+                entry: None,
             },
-        "an expired used token presented again: {reused:?}"
+        "an expired used token presented again, past every live_until: {reused:?}"
     );
     let current = ok(
         "rotate_refresh",
@@ -569,6 +581,76 @@ async fn refresh_reuse_revokes_even_expired([a, b]: [Arc<dyn GrantStore>; 2]) ->
     ensure!(
         current == RefreshRotation::Unknown,
         "the current token of a grant a reuse revoked: {current:?}"
+    );
+    Ok(())
+}
+
+/// A reuse answers the grant's live entry, from whichever handle meets
+/// it: the first, which revokes the grant, and a later one, which finds
+/// it revoked and writes nothing again, answer the same entry, and the
+/// list holds it. The instance that meets a reuse holds that entry at once
+/// (invariant 47), and has no other call to read it from.
+async fn refresh_reuse_answers_the_grants_entry([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
+    let grant = active(&*a, "u", "contract-client", "alice", "contract-u0").await?;
+    let presented = TokenDigest::of("contract-u0");
+    let first = ok(
+        "rotate_refresh",
+        a.rotate_refresh(
+            &presented,
+            issue("contract-u1", T0 + 8 * DAY),
+            at(T0 + 1),
+            at(T0 + 401),
+        )
+        .await,
+    )?;
+    ensure!(
+        first == RefreshRotation::Rotated(grant.clone()),
+        "a current token's rotation: {first:?}"
+    );
+    let mut answered = Vec::new();
+    for (i, s) in [&b, &a].into_iter().enumerate() {
+        let now = T0 + 2 + i as u64;
+        let got = ok(
+            "rotate_refresh",
+            s.rotate_refresh(
+                &presented,
+                issue(&format!("contract-u2-{i}"), T0 + 8 * DAY),
+                at(now),
+                at(now + 400),
+            )
+            .await,
+        )?;
+        match got {
+            RefreshRotation::Reused {
+                grant: g,
+                entry:
+                    Some(
+                        ref entry @ Revocation::Grant {
+                            grant: ref e,
+                            until,
+                        },
+                    ),
+            } if g == grant && *e == grant && at(now) < until => answered.push(entry.clone()),
+            other => {
+                return Err(format!(
+                    "reuse {} of a used token, its grant live until T0 + 401: {other:?}",
+                    i + 1
+                ))
+            }
+        }
+    }
+    ensure!(
+        answered[0] == answered[1],
+        "a second reuse answered another entry: {answered:?}"
+    );
+    let page = ok(
+        "revocations_since",
+        b.revocations_since(None, at(T0 + 3)).await,
+    )?;
+    ensure!(
+        page.entries.contains(&answered[0]),
+        "the answered entry is not on the list: {:?}",
+        page.entries
     );
     Ok(())
 }

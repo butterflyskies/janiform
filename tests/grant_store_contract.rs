@@ -249,7 +249,7 @@ impl LaxRotation {
                 .rotate_refresh(presented, next, now, live_until)
                 .await?
             {
-                RefreshRotation::Reused { grant } => Ok(RefreshRotation::Rotated(grant)),
+                RefreshRotation::Reused { grant, .. } => Ok(RefreshRotation::Rotated(grant)),
                 other => Ok(other),
             }
         })
@@ -427,7 +427,7 @@ fn of_concurrent_rotations_of_one_token_exactly_one_rotates() {
         assert_eq!(rotated.len(), 1, "round {round}: {got:?}");
         for g in &got {
             match g {
-                RefreshRotation::Rotated(id) | RefreshRotation::Reused { grant: id } => {
+                RefreshRotation::Rotated(id) | RefreshRotation::Reused { grant: id, .. } => {
                     assert_eq!(*id, grant)
                 }
                 RefreshRotation::Unknown => panic!("round {round}: {got:?}"),
@@ -475,7 +475,8 @@ async fn a_used_token_revokes_its_grant_even_after_it_expires() {
             .await
             .unwrap(),
         RefreshRotation::Reused {
-            grant: grant.clone()
+            grant: grant.clone(),
+            entry: None,
         }
     );
     assert_eq!(

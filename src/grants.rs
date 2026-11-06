@@ -366,6 +366,13 @@ pub enum RefreshRotation {
     Reused {
         /// The grant the store revoked.
         grant: GrantId,
+        /// The grant's entry in the revocation list, live at the call's
+        /// `now`: the one this step wrote, or, for a grant an earlier
+        /// revocation ended, the one that wrote while it is live. `None`
+        /// when the grant's `live_until` is not ahead of `now`, so it has
+        /// no live entry. The caller holds it at once (invariant 47), and
+        /// needs no second call to read it back.
+        entry: Option<Revocation>,
     },
     /// No such token, or it is expired, or its grant is not live.
     Unknown,
@@ -722,7 +729,12 @@ pub trait GrantStore: Send + Sync + 'static {
     /// activates, and no rotation of it succeeds. When its `live_until`
     /// is ahead of `now`, a grant entry is written to the revocation list
     /// in the same step (D12a), and answered, so the revoking instance can
-    /// hold it at once (invariant 47); `None` when none was written.
+    /// hold it at once (invariant 47); `None` when this call wrote none.
+    /// A grant revoked before writes nothing again; a store may answer for
+    /// it the live entry the earlier revocation wrote, as
+    /// [`MemoryGrantStore`] does, or `None`. Janiform reads a reuse's
+    /// entry from [`RefreshRotation::Reused`], never from a second call
+    /// here.
     fn revoke_grant<'a>(
         &'a self,
         grant: &'a GrantId,
@@ -744,7 +756,10 @@ pub trait GrantStore: Send + Sync + 'static {
     /// and `live_until` (D12a), answered [`RefreshRotation::Rotated`]. If
     /// `presented` is a used token of a live grant, the grant is revoked in
     /// the same step, whether or not the used token has expired, answered
-    /// [`RefreshRotation::Reused`]. Of any number of concurrent calls with
+    /// [`RefreshRotation::Reused`] with the grant's live entry, if it has
+    /// one: the one written in this step, or, for a grant already revoked,
+    /// the earlier one, so every caller that met the reuse can hold it at
+    /// once (invariant 47). Of any number of concurrent calls with
     /// one `presented`, from any instance sharing the store, at most one is
     /// `Rotated`.
     ///
@@ -1735,8 +1750,8 @@ impl GrantStore for MemoryGrantStore {
                 // left to revoke: `Unknown`, below.
                 Some((id, _, ends, slot)) if slot.used && ends.is_some_and(|e| now < e) => {
                     held.forget_dead_entries(now);
-                    held.revoke(&id, now);
-                    RefreshRotation::Reused { grant: id }
+                    let entry = held.revoke(&id, now);
+                    RefreshRotation::Reused { grant: id, entry }
                 }
                 Some((id, GrantState::Active, Some(ends), slot))
                     if now < slot.expires_at.min(ends) && !clash =>
