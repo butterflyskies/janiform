@@ -142,7 +142,10 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     `Ok`, no `rotate_refresh` on that grant succeeds, and a `Pending`
     grant never activates. Revocation is sticky. In the same step it
     writes a grant entry to the revocation list while the grant's
-    `live_until` is ahead of `now`, and answers it.
+    `live_until` is ahead of `now`, and answers it. A grant already
+    revoked writes nothing again, and answers as `rotate_refresh` does
+    for a reuse of one: the earlier revocation's live entry, or `None`
+    from a store that has forgotten the grant (D47).
   - `revoke_subject(issuer, subject, now) -> SubjectRevocation` revokes
     every grant of that principal and advances the subject's generation
     in one step; a grant reserved by `take_code` records the generation

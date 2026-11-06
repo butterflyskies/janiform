@@ -741,11 +741,20 @@ pub trait GrantStore: Send + Sync + 'static {
     /// is ahead of `now`, a grant entry is written to the revocation list
     /// in the same step (D12a), and answered, so the revoking instance can
     /// hold it at once (invariant 47); `None` when this call wrote none.
-    /// A grant revoked before writes nothing again; a store may answer for
-    /// it the live entry the earlier revocation wrote, as
-    /// [`MemoryGrantStore`] does, or `None`. Janiform reads a reuse's
-    /// entry from [`RefreshRotation::Reused`], never from a second call
-    /// here.
+    ///
+    /// A grant revoked before writes nothing again, and the rule is the
+    /// one [`GrantStore::rotate_refresh`] follows for a reuse of such a
+    /// grant: a store may answer the live entry the earlier revocation
+    /// wrote, or `None` once it has forgotten the grant, as D47 allows
+    /// from the revocation on. [`MemoryGrantStore`] answers the entry from
+    /// its list while the entry is live, whether or not it still holds
+    /// the grant. Janiform holds whatever this
+    /// answers, at `/revoke`, at a code used twice, at a redemption
+    /// refused after its take, and at refresh step 3, which calls it on a
+    /// used token whose grant the read found unrevoked. `None` for a
+    /// grant already revoked means another call revoked it first, and the
+    /// instance that made that call already holds its entry (invariant
+    /// 47); every other reads it from the list.
     fn revoke_grant<'a>(
         &'a self,
         grant: &'a GrantId,
