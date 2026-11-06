@@ -7,8 +7,8 @@
 //! at the same instant, and a host clock set back across it. A service
 //! account's token is ordered the same way, by the store's
 //! `issue_service` step, with an issuance caught on either side of it.
-//! Each call leaves a `Revoke`
-//! record, written after the revocation (D27; invariant 28).
+//! Each call leaves a `Revoke` record, written after the revocation (D27;
+//! invariant 28).
 //!
 //! Mutants to record once it is built (ADR-0003, tier 1, invariant 45): the
 //! generation compared with `<=` instead of `<`, so a sign-in after the
@@ -19,6 +19,17 @@
 //! token's generation read in a step apart from the one that raises the
 //! subject's `live_until`
 //! (`a_service_issuance_racing_revoke_subject_is_ordered_by_the_store`).
+//!
+//! The model test drives two people's grants through random sign-ins,
+//! refreshes, uses, revocations and clock steps, against a model of the
+//! generation written from "Revocation" and D12, and checks the store's
+//! revocation list after every step (invariants 45 and 46; 47 on one
+//! instance, since what drives another instance's poll is open). Mutants
+//! for it: a subject entry added beside the older one rather than
+//! replacing it (46, one entry per subject); an entry kept past its
+//! `until` (46, the bound); a revocation held only in the store and not
+//! in this instance's list (47); each in
+//! `grants_of_two_people_across_revoke_subject_match_the_model`.
 
 mod common;
 
@@ -491,4 +502,179 @@ async fn revoke_subject_without_an_authorization_server_is_not_configured() {
         .revoke_subject(&IssuerId::new("https://idp.test"), &SubjectId::new(ALICE))
         .await;
     assert!(matches!(got, Err(RevokeError::NotConfigured)), "{got:?}");
+}
+
+// ----- The subjects model (invariants 45, 46, and 47 on one instance) -----
+
+/// One step of two people, their grants and their host.
+#[derive(Debug, Clone)]
+enum Op {
+    /// A new sign-in, and a grant of `web`, for Alice (0) or Bob (1).
+    SignIn(usize),
+    /// Refresh the current token of the grant at this index, modulo the
+    /// number made.
+    Refresh(usize),
+    /// Present the latest access token of the grant at this index.
+    Use(usize),
+    /// The host revokes Alice (0) or Bob (1).
+    RevokeSubject(usize),
+    /// Move the host clock forward this many seconds.
+    Advance(u64),
+}
+
+fn op() -> impl proptest::strategy::Strategy<Value = Op> {
+    use proptest::prelude::*;
+    prop_oneof![
+        2 => (0usize..2).prop_map(Op::SignIn),
+        3 => (0usize..8).prop_map(Op::Refresh),
+        3 => (0usize..8).prop_map(Op::Use),
+        1 => (0usize..2).prop_map(Op::RevokeSubject),
+        2 => proptest::sample::select(vec![1, 299, 300, 3_600]).prop_map(Op::Advance),
+    ]
+}
+
+const PEOPLE: [&str; 2] = [ALICE, BOB];
+const ACCESS_TTL: u64 = common::token::TTL;
+
+/// One grant as the model sees it, written from "Revocation" and D12, not
+/// from the code.
+struct ModelGrant {
+    who: usize,
+    /// The subject's generation when the grant was made.
+    generation: u64,
+    /// The current refresh token's expiry.
+    refresh_expires: u64,
+    /// The latest access token's expiry.
+    access_expires: u64,
+}
+
+/// The model: each subject's generation, each grant, and when each access
+/// token was issued.
+struct Model {
+    now: u64,
+    generation: [u64; 2],
+    grants: Vec<ModelGrant>,
+    issued: Vec<u64>,
+}
+
+impl Model {
+    /// A grant is revoked exactly when its subject was revoked after it
+    /// was made: ordered by the generation, never by a time.
+    fn revoked(&self, g: &ModelGrant) -> bool {
+        g.generation < self.generation[g.who]
+    }
+
+    fn issue(&mut self) -> u64 {
+        self.issued.push(self.now);
+        self.now + ACCESS_TTL
+    }
+
+    /// Invariant 46's bound, as the design page derives it: live entries
+    /// ≤ 3 × the access tokens issued in the last `T`, the access token
+    /// lifetime + 60 s.
+    fn bound(&self) -> usize {
+        let t = ACCESS_TTL + 60;
+        3 * self.issued.iter().filter(|at| self.now < *at + t).count()
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig {
+        cases: 12,
+        ..proptest::prelude::ProptestConfig::default()
+    })]
+
+    /// Every answer of a random sequence of sign-ins, refreshes, uses and
+    /// revocations of two people matches the model; the store's
+    /// revocation list holds at most one entry per subject and never more
+    /// than the bound.
+    #[test]
+    fn grants_of_two_people_across_revoke_subject_match_the_model(
+        ops in proptest::collection::vec(op(), 1..24)
+    ) {
+        // Invariants 45 and 46 (tier 1), and 47 on one instance.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut s = setup(Opts::default()).await;
+            let mut m = Model { now: 0, generation: [0, 0], grants: Vec::new(), issued: Vec::new() };
+            // The tokens of each grant, beside the model's.
+            let mut held: Vec<Tokens> = Vec::new();
+            let mut seed = 0u64;
+            for (n, op) in ops.iter().enumerate() {
+                match *op {
+                    Op::SignIn(who) => {
+                        seed += 1;
+                        s.b = Browser::with_session(&session(&s.h, PEOPLE[who], None).await);
+                        held.push(web_grant(&mut s, seed).await);
+                        let access_expires = m.issue();
+                        m.grants.push(ModelGrant {
+                            who,
+                            generation: m.generation[who],
+                            refresh_expires: m.now + common::refresh::REFRESH_TTL,
+                            access_expires,
+                        });
+                    }
+                    Op::Refresh(i) if !held.is_empty() => {
+                        let i = i % held.len();
+                        let a = refresh(&s.h.router, WEB, &held[i].refresh).await;
+                        let g = &m.grants[i];
+                        if !m.revoked(g) && m.now < g.refresh_expires {
+                            held[i] = tokens(&a);
+                            let access_expires = m.issue();
+                            let g = &mut m.grants[i];
+                            g.access_expires = access_expires;
+                            g.refresh_expires = m.now + common::refresh::REFRESH_TTL;
+                        } else {
+                            refused(&a, 400, "invalid_grant");
+                        }
+                    }
+                    Op::Use(i) if !held.is_empty() => {
+                        let i = i % held.len();
+                        let g = &m.grants[i];
+                        let expect = !m.revoked(g) && m.now < g.access_expires;
+                        let got = whoami_with(&s.h, &held[i].access).await;
+                        assert_eq!(got.is_ok(), expect, "step {n}: {op:?}: {got:?}");
+                        if let Ok((sub, _)) = got {
+                            assert_eq!(sub, PEOPLE[g.who], "step {n}");
+                        }
+                    }
+                    Op::RevokeSubject(who) => {
+                        s.h.jf
+                            .revoke_subject(&IssuerId::new(&s.h.upstream), &SubjectId::new(PEOPLE[who]))
+                            .await
+                            .unwrap();
+                        m.generation[who] += 1;
+                    }
+                    Op::Advance(secs) => {
+                        s.h.clock.advance(Duration::from_secs(secs));
+                        m.now += secs;
+                    }
+                    Op::Refresh(_) | Op::Use(_) => {}
+                }
+                let entries = s
+                    .h
+                    .grants
+                    .revocations_since(None, s.h.clock.now())
+                    .await
+                    .unwrap()
+                    .entries;
+                for who in PEOPLE {
+                    let of = entries
+                        .iter()
+                        .filter(|e| matches!(e, janiform::Revocation::Subject { subject, .. } if subject.as_str() == who))
+                        .count();
+                    assert!(of <= 1, "step {n}: {who} has {of} subject entries: {entries:?}");
+                }
+                assert!(
+                    entries.len() <= m.bound(),
+                    "step {n}: {} entries over the bound {}: {entries:?}",
+                    entries.len(),
+                    m.bound()
+                );
+            }
+        });
+    }
 }
