@@ -29,7 +29,7 @@ use common::refresh::{
     GRANT_TTL, REFRESH_TTL, WEB,
 };
 use common::token::{post_token, FILES, MCP};
-use janiform::{AuditOutcome, AuditPoint, OnFail};
+use janiform::{AuditOutcome, AuditPoint, OnFail, TokenDigest};
 use proptest::prelude::*;
 
 /// A host whose audit records go to an acking sink, so a test can read
@@ -164,6 +164,56 @@ async fn a_grant_ends_at_its_absolute_lifetime_however_often_it_is_refreshed() {
         &refresh(&s.h.router, WEB, &current.refresh).await,
         400,
         "invalid_grant",
+    );
+}
+
+/// Past the grant's absolute end a used token is merely dead: it is
+/// `invalid_grant` with the plain tag, not a reuse, and revokes nothing,
+/// since every token of the grant is dead (D6; design page, step 3). The
+/// control, one second before the end: a used token of another grant
+/// made at the same time is answered as a reuse and revokes its grant.
+#[tokio::test]
+async fn a_used_token_past_its_grants_end_is_not_a_reuse() {
+    // Invariants 20 and 44 (D6).
+    let (mut s, sink) = audited().await;
+    let control = web_grant(&mut s, 1).await;
+    let ended = web_grant(&mut s, 2).await;
+    tokens(&refresh(&s.h.router, WEB, &control.refresh).await);
+    tokens(&refresh(&s.h.router, WEB, &ended.refresh).await);
+    advance(&s.h, GRANT_TTL - 1);
+    refused(
+        &refresh(&s.h.router, WEB, &control.refresh).await,
+        400,
+        "invalid_grant",
+    );
+    advance(&s.h, 1);
+    refused(
+        &refresh(&s.h.router, WEB, &ended.refresh).await,
+        400,
+        "invalid_grant",
+    );
+    assert_eq!(
+        rejected_tags(&sink),
+        ["refresh_reused", "invalid_grant"],
+        "a second before the end a reuse; at the end merely dead"
+    );
+    let control_view =
+        s.h.grants
+            .refresh(&TokenDigest::of(&control.refresh))
+            .await
+            .unwrap();
+    assert!(
+        control_view.as_ref().is_none_or(|v| v.revoked),
+        "control: the reuse revoked its grant: {control_view:?}"
+    );
+    let ended_view =
+        s.h.grants
+            .refresh(&TokenDigest::of(&ended.refresh))
+            .await
+            .unwrap();
+    assert!(
+        ended_view.as_ref().is_none_or(|v| !v.revoked),
+        "past its end nothing was revoked: {ended_view:?}"
     );
 }
 
