@@ -142,6 +142,9 @@ fn cases() -> Vec<(&'static str, Case)> {
         ("revoke_subject_revokes_a_pending_grant", |s, _| {
             Box::pin(revoke_subject_revokes_a_pending_grant(s))
         }),
+        ("revoke_subject_forgets_a_code_not_yet_taken", |s, _| {
+            Box::pin(revoke_subject_forgets_a_code_not_yet_taken(s))
+        }),
         ("issue_service_raises_live_until", |s, _| {
             Box::pin(issue_service_raises_live_until(s))
         }),
@@ -153,6 +156,9 @@ fn cases() -> Vec<(&'static str, Case)> {
         }),
         ("revocation_cursor", |s, _| Box::pin(revocation_cursor(s))),
         ("revoke_client", |s, _| Box::pin(revoke_client(s))),
+        ("revoke_client_forgets_a_code_not_yet_taken", |s, _| {
+            Box::pin(revoke_client_forgets_a_code_not_yet_taken(s))
+        }),
     ]
 }
 
@@ -1009,6 +1015,104 @@ async fn revoke_subject_revokes_a_pending_grant([a, b]: [Arc<dyn GrantStore>; 2]
     ensure!(
         activated == GrantActivation::Revoked,
         "a Pending grant activated after revoke_subject: {activated:?}"
+    );
+    Ok(())
+}
+
+/// A code put before `revoke_subject` and taken after it is not
+/// redeemed: its take would read the new generation and make a grant
+/// with a refresh token for the person just revoked (invariant 45;
+/// review 2941, P1-1). Another subject's code, put before it at the same
+/// client, still takes `Fresh`, so the store forgets only the
+/// principal's codes.
+async fn revoke_subject_forgets_a_code_not_yet_taken([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
+    let mine = code("rs-alice", "contract-client", "alice");
+    let theirs = code("rs-bob", "contract-client", "bob");
+    let (mine_digest, theirs_digest) = (mine.digest, theirs.digest);
+    for (name, c) in [("rs-alice", mine), ("rs-bob", theirs)] {
+        let put = ok("put_code", a.put_code(c, at(T0)).await)?;
+        ensure!(put == CodePut::Stored, "put_code of {name}: {put:?}");
+    }
+    ok(
+        "revoke_subject",
+        b.revoke_subject(
+            &IssuerId::new(UPSTREAM),
+            &SubjectId::new("alice"),
+            at(T0 + 1),
+        )
+        .await,
+    )?;
+    let took = ok(
+        "take_code",
+        a.take_code(
+            &mine_digest,
+            &GrantId::new("contract-grant-rs-alice"),
+            at(T0 + 2),
+        )
+        .await,
+    )?;
+    ensure!(
+        !matches!(took, CodeTake::Fresh { .. }),
+        "a code put before revoke_subject was redeemed after it: {took:?}"
+    );
+    let took = ok(
+        "take_code",
+        a.take_code(
+            &theirs_digest,
+            &GrantId::new("contract-grant-rs-bob"),
+            at(T0 + 2),
+        )
+        .await,
+    )?;
+    ensure!(
+        matches!(took, CodeTake::Fresh { .. }),
+        "another subject's code, put before revoke_subject: {took:?}"
+    );
+    Ok(())
+}
+
+/// A code put before `revoke_client` and taken after it is not
+/// redeemed (invariant 49; review 2941, P1-1). Another client's code for
+/// the same person, put before it, still takes `Fresh`, so the store
+/// forgets only that client's codes.
+async fn revoke_client_forgets_a_code_not_yet_taken([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
+    let doc = "https://meta.contract.test/app";
+    let mine = code("rc-doc", doc, "alice");
+    let theirs = code("rc-other", "contract-client", "alice");
+    let (mine_digest, theirs_digest) = (mine.digest, theirs.digest);
+    for (name, c) in [("rc-doc", mine), ("rc-other", theirs)] {
+        let put = ok("put_code", a.put_code(c, at(T0)).await)?;
+        ensure!(put == CodePut::Stored, "put_code of {name}: {put:?}");
+    }
+    ok(
+        "revoke_client",
+        b.revoke_client(&ClientId::new(doc), at(T0 + 1)).await,
+    )?;
+    let took = ok(
+        "take_code",
+        a.take_code(
+            &mine_digest,
+            &GrantId::new("contract-grant-rc-doc"),
+            at(T0 + 2),
+        )
+        .await,
+    )?;
+    ensure!(
+        !matches!(took, CodeTake::Fresh { .. }),
+        "a code put before revoke_client was redeemed after it: {took:?}"
+    );
+    let took = ok(
+        "take_code",
+        a.take_code(
+            &theirs_digest,
+            &GrantId::new("contract-grant-rc-other"),
+            at(T0 + 2),
+        )
+        .await,
+    )?;
+    ensure!(
+        matches!(took, CodeTake::Fresh { .. }),
+        "another client's code, put before revoke_client: {took:?}"
     );
     Ok(())
 }
