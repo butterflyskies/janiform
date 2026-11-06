@@ -455,8 +455,47 @@ impl Janiform {
         issuer: &IssuerId,
         subject: &SubjectId,
     ) -> Result<(), RevokeError> {
-        let _ = (issuer, subject);
-        todo!("increment 5: revoke_subject")
+        let server = self
+            .authorization_server
+            .as_ref()
+            .ok_or(RevokeError::NotConfigured)?;
+        let now = self.clock.now();
+        let revoked = match server.grants.revoke_subject(issuer, subject, now).await {
+            Ok(revoked) => revoked,
+            Err(err) => {
+                tracing::error!(
+                    target: "janiform::audit",
+                    point = "revoke",
+                    outcome = "error",
+                    reason = "grant_store",
+                    subject = subject.as_str(),
+                    issuer = issuer.as_str(),
+                );
+                return Err(RevokeError::Store(err));
+            }
+        };
+        // This handle's validators refuse what was written from the next
+        // request on (invariant 47).
+        server.revocations.add_all(revoked.entries);
+        // Revoke, then write: the record follows the revocation and a
+        // failed write never undoes it (D27). Not an HTTP route, so no
+        // `OnAuditFailure` is asked: the failure is the host's to see.
+        tracing::info!(
+            target: "janiform::audit",
+            point = "revoke",
+            outcome = "ok",
+            subject = subject.as_str(),
+            issuer = issuer.as_str(),
+        );
+        if let AuditMode::Required { sink, .. } = &self.audit {
+            let mut rec = AuditRecord::new(AuditPoint::Revoke, AuditOutcome::Ok, now);
+            rec.subject = Some(subject.clone());
+            rec.issuer = Some(issuer.clone());
+            sink.write(rec)
+                .await
+                .map_err(RevokeError::AuditUnacknowledged)?;
+        }
+        Ok(())
     }
 
     /// The layer that attaches a [`Principal`] to requests carrying a valid
