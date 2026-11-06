@@ -1896,3 +1896,99 @@ async fn a_changed_client_id_writes_a_revoke_record() {
     assert_eq!(got[0].outcome, AuditOutcome::Ok);
     assert_eq!(got[0].client_id, Some(ClientId::new(CIMD)));
 }
+
+/// A sink that keeps every record and refuses each `Revoke` one.
+#[derive(Default)]
+struct RefusesRevoke(Mutex<Vec<crate::AuditRecord>>);
+
+impl crate::AuditSink for RefusesRevoke {
+    fn write(&self, rec: crate::AuditRecord) -> crate::BoxFut<'_, Result<(), crate::AuditError>> {
+        let refused = rec.point == crate::AuditPoint::Revoke;
+        self.0.lock().unwrap().push(rec);
+        Box::pin(async move {
+            if refused {
+                Err(crate::AuditError::Sink("the test sink refused it".into()))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+/// A host's `Reject` with a status no other answer here gives.
+struct RejectTeapot;
+
+impl crate::OnAuditFailure for RejectTeapot {
+    fn decide(&self, _: crate::AuditPoint, _: &crate::AuditError) -> crate::OnFail {
+        crate::OnFail::Reject(StatusCode::IM_A_TEAPOT)
+    }
+}
+
+/// D74's record refused under `OnFail::Reject`: the page that revokes an
+/// id's grants answers the host's `Reject` status in place of its error
+/// page, and the revocation stands, since a failed write undoes nothing
+/// (D27). A handler that dropped the host's answer would show the 400.
+#[tokio::test]
+async fn a_changed_client_ids_refused_revoke_record_answers_the_hosts_reject() {
+    // Invariant 49 (D74); D27.
+    let sink = Arc::new(RefusesRevoke::default());
+    let fake = FakeTransport::new();
+    let sessions = Arc::new(MemorySessionStore::default());
+    let grants = Arc::new(MemoryGrantStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let audit = AuditMode::Required {
+        sink: sink.clone(),
+        on_fail: Arc::new(RejectTeapot),
+    };
+    let router = with_server(
+        handle_audited(sessions.clone(), clock.clone(), audit),
+        clients(),
+        grants.clone(),
+    )
+    .with_client_metadata_documents_over(policy(), fake.clone())
+    .unwrap()
+    .compose(Router::new())
+    .unwrap();
+    let f = Flow {
+        router,
+        fake,
+        sessions,
+        grants,
+        clock,
+    };
+    f.fake.serve(
+        CIMD,
+        refresh_document(CIMD, "Notes", &[CB]),
+        Some("max-age=60"),
+    );
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut alice, CIMD, CB).await;
+    let refresh = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await);
+    let digest = crate::grants::TokenDigest::of(&refresh);
+    // The control: the grant is live, and no Revoke record was asked for.
+    let before = f.grants.refresh(&digest).await.unwrap().unwrap();
+    assert!(!before.revoked);
+    let revokes = || {
+        sink.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.point == crate::AuditPoint::Revoke)
+            .count()
+    };
+    assert_eq!(revokes(), 0);
+    f.clock.advance(Duration::from_secs(61));
+    f.fake.serve(
+        CIMD,
+        refresh_document("https://meta.example/other", "Notes", &[CB]),
+        None,
+    );
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::IM_A_TEAPOT, "{}", a.body);
+    assert_eq!(revokes(), 1, "the Revoke record was written and refused");
+    let after = f.grants.refresh(&digest).await.unwrap();
+    assert!(
+        after.as_ref().is_none_or(|v| v.revoked),
+        "a refused record undoes no revocation: {after:?}"
+    );
+}
