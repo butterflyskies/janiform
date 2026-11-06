@@ -958,8 +958,9 @@ async fn client_credentials(
         client_id: id,
         resource: resource.clone(),
         scope,
-        // No subject generation exists before increment 5 (D12); every
-        // service token carries generation 0 until then.
+        // Increment 5 reads it with `GrantStore::issue_service`, in the
+        // step that raises the subject's `live_until` (D12a); until that
+        // is built, every service token carries generation 0.
         generation: 0,
     })
 }

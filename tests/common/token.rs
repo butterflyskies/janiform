@@ -627,6 +627,15 @@ macro_rules! delegate_refresh_ops {
             self.$inner.rotate_refresh(presented, next, now, live_until)
         }
 
+        fn issue_service<'a>(
+            &'a self,
+            issuer: &'a janiform::IssuerId,
+            subject: &'a janiform::SubjectId,
+            live_until: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<u64, janiform::GrantStoreError>> {
+            self.$inner.issue_service(issuer, subject, live_until)
+        }
+
         fn revoke_subject<'a>(
             &'a self,
             issuer: &'a janiform::IssuerId,

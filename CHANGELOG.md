@@ -497,6 +497,11 @@ release has to change.
   `live_until` is ahead, which needs an instant from the host clock, and
   the revoking instance holds what was written at once. A host's store
   passes `now` through and answers what it wrote.
+- `GrantStore` gains `issue_service(issuer, subject, live_until)` (#25
+  increment 5; D12, D12a, invariant 45): a service account's token has
+  no grant, so its issuance raises the subject record's `live_until` and
+  reads its generation in one step, ordered against `revoke_subject` as
+  a code's take is. A host's store implements it.
 - `CodeTake::Fresh` is a struct variant, `Fresh { code, generation }`,
   in place of `Fresh(CodeRecord)` (#25 increment 5; D12, invariant 45):
   the take reads the subject's generation in its own step, and the first

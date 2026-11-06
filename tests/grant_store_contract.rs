@@ -147,6 +147,15 @@ macro_rules! wrapper {
                 self.rotate_here(presented, next, now, live_until)
             }
 
+            fn issue_service<'a>(
+                &'a self,
+                issuer: &'a IssuerId,
+                subject: &'a SubjectId,
+                live_until: SystemTime,
+            ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+                self.0.issue_service(issuer, subject, live_until)
+            }
+
             fn revoke_subject<'a>(
                 &'a self,
                 issuer: &'a IssuerId,

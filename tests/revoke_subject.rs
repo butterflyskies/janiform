@@ -171,6 +171,15 @@ impl GrantStore for HeldRotation {
         })
     }
 
+    fn issue_service<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+        self.inner.issue_service(issuer, subject, live_until)
+    }
+
     fn revoke_subject<'a>(
         &'a self,
         issuer: &'a IssuerId,

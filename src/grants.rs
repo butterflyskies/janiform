@@ -746,6 +746,32 @@ pub trait GrantStore: Send + Sync + 'static {
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<RefreshRotation, GrantStoreError>>;
 
+    /// Records an access token issued to a service account (#25 increment
+    /// 5; design page, "Two boundaries"; D12, D12a), in one linearizable
+    /// step on the generation record of the subject `issuer` and
+    /// `subject` (the client's id, at janiform's own issuer): it raises
+    /// the record's `live_until` to the later of its old value and
+    /// `live_until`, and answers the subject's generation, which the token
+    /// carries as `jf_gen`. A subject the store holds no record for is at
+    /// generation 0.
+    ///
+    /// A service token has no grant, so this step orders its issuance
+    /// against [`GrantStore::revoke_subject`] as [`GrantStore::take_code`]
+    /// orders a grant's creation. An issuance ordered after the
+    /// revocation answers the new generation. One ordered before it has
+    /// raised `live_until` in time for the revocation to read it, so the
+    /// subject's entry is written and every instance refuses the token.
+    /// Of concurrent calls from any instance sharing the store, each is
+    /// ordered wholly before or wholly after a revocation.
+    ///
+    /// The name is provisional.
+    fn issue_service<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<u64, GrantStoreError>>;
+
     /// Revokes every grant of the principal `issuer` and `subject`, as
     /// [`GrantStore::revoke_grant`] does each, and advances the subject's
     /// generation, in one step (D12; invariant 45). A grant reserved by
@@ -1475,6 +1501,16 @@ impl GrantStore for MemoryGrantStore {
     ) -> BoxFut<'a, Result<RefreshRotation, GrantStoreError>> {
         let _ = (presented, next, now, live_until);
         todo!("increment 5: the memory store's rotation")
+    }
+
+    fn issue_service<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+        let _ = (issuer, subject, live_until);
+        todo!("increment 5: the memory store's service issuance")
     }
 
     fn revoke_subject<'a>(
