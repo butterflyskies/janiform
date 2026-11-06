@@ -39,7 +39,7 @@ are `tests/grant_store_codes.rs` (the caps as models), and
 `tests/code_replay.rs` (the race below). Increment 5 built refresh and
 revocation: `refresh(digest) -> Option<RefreshView>`,
 `rotate_refresh(presented, next, now, live_until) -> Rotated(grant) |
-Reused { grant } | Unknown`, `issue_service(issuer, subject,
+Reused { grant, entry } | Unknown`, `issue_service(issuer, subject,
 live_until) -> generation`, `revoke_subject(issuer, subject, now) ->
 SubjectRevocation`, `revoke_client(client, now) -> Vec<Revocation>`
 (D74, proposed), `revoke_token(issuer, jti, until, now)` and
@@ -123,8 +123,11 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     used, makes `next` current and raises the grant's `live_until` to
     the later of its old value and `live_until` (D12a), in one step. When
     `presented` is a used token of a live grant, the same step revokes
-    the grant and returns `Reused { grant }`, whether or not the used
-    token has expired since. Used refresh-token digests are kept until
+    the grant and returns `Reused { grant, entry }`, whether or not the
+    used token has expired since, with the grant's entry live at `now`:
+    the one this step wrote, or for a grant already revoked the earlier
+    one, so the instance that met the reuse holds it at once
+    (invariant 47) without reading it back through `revoke_grant`. Used refresh-token digests are kept until
     the grant's absolute end, the `grant_ends_at` stored at activation,
     which a rotation's `next` cannot move (D11). That is a sizing bound
     a host's store must meet, not a cap: one used digest per rotation

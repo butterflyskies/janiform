@@ -529,7 +529,8 @@ release has to change.
     early checks;
   - `rotate_refresh(presented, next, now, live_until) ->
     RefreshRotation`, one linearizable step, revoking the grant on a
-    reuse; used digests are kept until the grant's absolute end, one
+    reuse and answering its live revocation entry in
+    `RefreshRotation::Reused { grant, entry }`; used digests are kept until the grant's absolute end, one
     per rotation per live grant, a bound to size the store for;
   - `issue_service(issuer, subject, live_until) -> u64`: a service
     account's token has no grant, so its issuance raises the subject
