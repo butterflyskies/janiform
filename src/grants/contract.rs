@@ -9,12 +9,13 @@
 //! grants (30, 43); a refresh token rotates at most once, and a used one
 //! revokes its grant even when expired (20); the grant's end is the one
 //! given at activation, whatever a rotation's `next` names (20, D6); a
-//! revoked grant never rotates
-//! again (21); `revoke_subject` advances the generation, and a take after
-//! it is at the new one (45); `issue_service` raises a service account's
-//! `live_until`, so a revocation after it writes the subject's entry, and
-//! one before it answers the new generation (45, 46); the revocation list's entries and their
-//! expiry (46). The races run through two handles onto one store.
+//! revoked grant never rotates again (21); `revoke_subject` advances the
+//! generation, and a take after it is at the new one (45);
+//! `issue_service` raises a service account's `live_until`, so a
+//! revocation after it writes the subject's entry, and an issuance after
+//! the revocation answers the new generation (45, 46); the revocation
+//! list's entries and their expiry (46). The races run through two
+//! handles onto one store.
 //!
 //! Names and shape are provisional (increment 5).
 
