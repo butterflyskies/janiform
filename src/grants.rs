@@ -368,13 +368,15 @@ pub enum RefreshRotation {
         grant: GrantId,
         /// The grant's entry in the revocation list, live at the call's
         /// `now`: the one this step wrote, or, for a grant an earlier
-        /// revocation ended, the one that wrote while it is live. `None`
-        /// when the grant's `live_until` is not ahead of `now`, so it has
-        /// no live entry. The caller holds it at once (invariant 47), and
-        /// needs no second call to read it back.
+        /// revocation ended and the store still holds, the one that wrote
+        /// while it is live. `None` when the grant's `live_until` is not
+        /// ahead of `now`, so it has no live entry. The caller holds it at
+        /// once (invariant 47), and needs no second call to read it back.
         entry: Option<Revocation>,
     },
-    /// No such token, or it is expired, or its grant is not live.
+    /// No such token, or it is expired, or its grant is not live. A used
+    /// token of a grant already revoked is answered so by a store that has
+    /// forgotten the grant, as D47 lets it from the revocation on.
     Unknown,
 }
 
@@ -752,7 +754,9 @@ pub trait GrantStore: Send + Sync + 'static {
 
     /// Reads the refresh token whose digest is `digest`, for the early
     /// checks of a refresh (#25 increment 5): `None` for a digest the store
-    /// does not hold. A used digest is held until its grant's absolute end.
+    /// does not hold. A used digest of an unrevoked grant is held until its
+    /// grant's absolute end; one of a revoked grant may be forgotten with
+    /// the grant (D47).
     fn refresh<'a>(
         &'a self,
         digest: &'a TokenDigest,
@@ -766,20 +770,33 @@ pub trait GrantStore: Send + Sync + 'static {
     /// `presented` is a used token of a live grant, the grant is revoked in
     /// the same step, whether or not the used token has expired, answered
     /// [`RefreshRotation::Reused`] with the grant's live entry, if it has
-    /// one: the one written in this step, or, for a grant already revoked,
-    /// the earlier one, so every caller that met the reuse can hold it at
+    /// one, written in this step, so the instance that revoked holds it at
     /// once (invariant 47). Of any number of concurrent calls with
     /// one `presented`, from any instance sharing the store, at most one is
     /// `Rotated`.
+    ///
+    /// A used token of a grant already revoked is answered either way,
+    /// and the store chooses: [`RefreshRotation::Reused`] with the entry the
+    /// earlier revocation wrote, while it is live, by a store that still
+    /// holds the grant, or [`RefreshRotation::Unknown`] by one that has
+    /// forgotten it, as D47 lets a store forget a revoked grant at once.
+    /// [`MemoryGrantStore`] answers `Reused` until a later
+    /// [`GrantStore::take_code`] forgets its dead grants, then `Unknown`. Nothing rotates, and janiform answers
+    /// the request `invalid_grant` on both. The instance that met the
+    /// later reuse holds no entry from `Unknown`; the one that revoked
+    /// already holds it (invariant 47), and every other reads it from the
+    /// list.
     ///
     /// The grant's absolute end stays the `grant_ends_at` given to
     /// [`GrantStore::activate_grant`]: a `next` naming another changes
     /// nothing, and `next` is dead at that end even when its own
     /// `expires_at` is later.
     ///
-    /// Sizing: a used digest is kept until its grant's absolute end, so a
-    /// reuse is found for as long as the grant could live (D11). The
-    /// store holds one per rotation per live grant; every rotation is
+    /// Sizing: a used digest of an unrevoked grant is kept until its
+    /// grant's absolute end, so a reuse is found for as long as the grant
+    /// could live (D11); once a reuse or a revocation has ended the grant,
+    /// the digest may go with it (D47). The store holds one per rotation
+    /// per live grant; every rotation is
     /// charged to the issuance limit, so across the deployment that is at
     /// most `I` × the grant lifetime + `B` digests (design page, "Refresh
     /// with rotation"). It is a bound to size for, not a cap to enforce.

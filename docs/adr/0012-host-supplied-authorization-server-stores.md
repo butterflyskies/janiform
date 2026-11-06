@@ -124,10 +124,14 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     the later of its old value and `live_until` (D12a), in one step. When
     `presented` is a used token of a live grant, the same step revokes
     the grant and returns `Reused { grant, entry }`, whether or not the
-    used token has expired since, with the grant's entry live at `now`:
-    the one this step wrote, or for a grant already revoked the earlier
-    one, so the instance that met the reuse holds it at once
-    (invariant 47) without reading it back through `revoke_grant`. Used refresh-token digests are kept until
+    used token has expired since, with the grant's entry live at `now`,
+    the one this step wrote, so the instance that revoked holds it at
+    once (invariant 47) without reading it back through `revoke_grant`.
+    For a grant already revoked, the store answers `Reused` with the
+    earlier revocation's live entry if it still holds the grant, or
+    `Unknown` if it has forgotten it, as D47 allows; either way nothing
+    rotates and the request is `invalid_grant`. Used refresh-token
+    digests of an unrevoked grant are kept until
     the grant's absolute end, the `grant_ends_at` stored at activation,
     which a rotation's `next` cannot move (D11). That is a sizing bound
     a host's store must meet, not a cap: one used digest per rotation

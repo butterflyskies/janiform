@@ -5,7 +5,8 @@
 //!
 //! - `grant_store_contract` passes for the memory store, and fails for a
 //!   store that breaks the single use of a refresh token (20) or a cap
-//!   (30), so a host's run of it can fail;
+//!   (30), so a host's run of it can fail, and passes for a store that
+//!   forgets a revoked grant at once, as D47 allows;
 //! - `rotate_refresh` is single-use under concurrency, and a used token
 //!   revokes its grant even once it has expired (20); a revoked grant
 //!   never rotates (21); the grant's end is the one given at activation,
@@ -75,6 +76,10 @@ struct LaxRotation(MemoryGrantStore);
 /// A store that stores a code over its caps and answers `Stored`.
 struct NoCodeCap(MemoryGrantStore);
 
+/// A store that forgets a grant the moment it is revoked, as D47 allows:
+/// its tokens then read as `None`, and a used one rotates as `Unknown`.
+struct ForgetsRevoked(MemoryGrantStore);
+
 macro_rules! wrapper {
     ($ty:ident) => {
         impl GrantStore for $ty {
@@ -136,7 +141,7 @@ macro_rules! wrapper {
                 &'a self,
                 digest: &'a TokenDigest,
             ) -> BoxFut<'a, Result<Option<janiform::RefreshView>, GrantStoreError>> {
-                self.0.refresh(digest)
+                self.refresh_here(digest)
             }
 
             fn rotate_refresh<'a>(
@@ -254,6 +259,49 @@ impl LaxRotation {
             }
         })
     }
+
+    fn refresh_here<'a>(
+        &'a self,
+        digest: &'a TokenDigest,
+    ) -> BoxFut<'a, Result<Option<janiform::RefreshView>, GrantStoreError>> {
+        self.0.refresh(digest)
+    }
+}
+
+impl ForgetsRevoked {
+    fn put_code_here(
+        &self,
+        code: CodeRecord,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<CodePut, GrantStoreError>> {
+        self.0.put_code(code, now)
+    }
+
+    /// A token of a revoked grant is one the store no longer holds.
+    fn refresh_here<'a>(
+        &'a self,
+        digest: &'a TokenDigest,
+    ) -> BoxFut<'a, Result<Option<janiform::RefreshView>, GrantStoreError>> {
+        Box::pin(async move { Ok(self.0.refresh(digest).await?.filter(|view| !view.revoked)) })
+    }
+
+    /// A used token of a revoked grant is not found: `Unknown`.
+    fn rotate_here<'a>(
+        &'a self,
+        presented: &'a TokenDigest,
+        next: RefreshIssue,
+        now: SystemTime,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<RefreshRotation, GrantStoreError>> {
+        Box::pin(async move {
+            if self.refresh_here(presented).await?.is_none() {
+                return Ok(RefreshRotation::Unknown);
+            }
+            self.0
+                .rotate_refresh(presented, next, now, live_until)
+                .await
+        })
+    }
 }
 
 impl NoCodeCap {
@@ -279,10 +327,31 @@ impl NoCodeCap {
     ) -> BoxFut<'a, Result<RefreshRotation, GrantStoreError>> {
         self.0.rotate_refresh(presented, next, now, live_until)
     }
+
+    fn refresh_here<'a>(
+        &'a self,
+        digest: &'a TokenDigest,
+    ) -> BoxFut<'a, Result<Option<janiform::RefreshView>, GrantStoreError>> {
+        self.0.refresh(digest)
+    }
 }
 
 wrapper!(LaxRotation);
 wrapper!(NoCodeCap);
+wrapper!(ForgetsRevoked);
+
+/// A store that forgets a revoked grant at once, as D47 lets it, passes
+/// the contract: a reuse met after the revocation may answer `Unknown`,
+/// and no token comes of it either way.
+#[tokio::test]
+async fn the_contract_accepts_a_store_that_forgets_a_revoked_grant() {
+    // D47 against invariants 20 and 47, the harness's own check.
+    let open = || -> [Arc<dyn GrantStore>; 2] {
+        let s: Arc<dyn GrantStore> = Arc::new(ForgetsRevoked(memory()));
+        [s.clone(), s]
+    };
+    assert_eq!(grant_store_contract(open, CAPS).await, Ok(()));
+}
 
 /// A store whose rotation is not single-use fails the contract, in a
 /// case about refresh: the harness can fail a host's store.

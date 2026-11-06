@@ -8,7 +8,9 @@
 //! code is taken at most once (11); the admission caps on live codes and
 //! grants (30, 43); a refresh token rotates at most once, and a used one
 //! revokes its grant even when expired (20), answering the grant's live
-//! entry to whichever handle meets the reuse (47); the grant's end is the one
+//! entry to the handle whose reuse revoked it (47), while a later reuse
+//! may answer that entry again or, from a store that has forgotten the
+//! revoked grant, `Unknown` (D47); the grant's end is the one
 //! given at activation, whatever a rotation's `next` names (20, D6); a
 //! rotation raises the grant's `live_until`, never lowers it (46); a
 //! revoked grant never rotates again (21); `revoke_subject` advances the
@@ -473,8 +475,11 @@ async fn grant_cap([a, b]: [Arc<dyn GrantStore>; 2], caps: ContractCaps) -> Outc
 }
 
 /// Of concurrent rotations of one refresh token through two handles,
-/// exactly one rotates, every other is a reuse, and the grant is then
-/// revoked (invariant 20).
+/// exactly one rotates, the first after it is a reuse that answers the
+/// grant's live entry, and the grant is then revoked (invariant 20). A
+/// call ordered after that revocation may be a reuse too, or `Unknown`
+/// from a store that has forgotten the revoked grant (D47); neither
+/// rotates.
 async fn refresh_single_use([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
     let grant = active(&*a, "r", "contract-client", "alice", "contract-r0").await?;
     let racing: Vec<BoxFut<'static, _>> = (0..8)
@@ -494,22 +499,30 @@ async fn refresh_single_use([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
             }) as BoxFut<'static, _>
         })
         .collect();
-    let mut rotated = Vec::new();
+    let (mut rotated, mut reused) = (Vec::new(), 0);
     for (i, got) in join_all(racing).await {
         match ok("rotate_refresh", got)? {
             RefreshRotation::Rotated(g) if g == grant => rotated.push(i),
-            RefreshRotation::Reused { grant: g, entry } if g == grant => ensure!(
-                matches!(
-                    &entry,
-                    Some(Revocation::Grant { grant: g, until })
-                        if *g == grant && at(T0 + 1) < *until
-                ),
-                "a racing reuse answered no live entry for its grant: {entry:?}"
-            ),
+            RefreshRotation::Reused { grant: g, entry } if g == grant => {
+                ensure!(
+                    matches!(
+                        &entry,
+                        Some(Revocation::Grant { grant: g, until })
+                            if *g == grant && at(T0 + 1) < *until
+                    ),
+                    "a racing reuse answered no live entry for its grant: {entry:?}"
+                );
+                reused += 1;
+            }
+            RefreshRotation::Unknown => {}
             other => return Err(format!("a racing rotation answered {other:?}")),
         }
     }
     ensure!(rotated.len() == 1, "{} rotations rotated", rotated.len());
+    ensure!(
+        reused >= 1,
+        "no racing call met the reuse that revokes the grant"
+    );
     let winner = TokenDigest::of(&format!("contract-r1-{}", rotated[0]));
     let view = ok("refresh", a.refresh(&winner).await)?;
     ensure!(
@@ -593,11 +606,14 @@ async fn refresh_reuse_revokes_even_expired([a, b]: [Arc<dyn GrantStore>; 2]) ->
     Ok(())
 }
 
-/// A reuse answers the grant's live entry, from whichever handle meets
-/// it: the first, which revokes the grant, and a later one, which finds
-/// it revoked and writes nothing again, answer the same entry, and the
-/// list holds it. The instance that meets a reuse holds that entry at once
-/// (invariant 47), and has no other call to read it from.
+/// The reuse that revokes a grant answers its live entry, and the list
+/// holds it: the instance that revoked holds that entry at once
+/// (invariant 47), and has no other call to read it from. A later reuse
+/// finds the grant revoked and writes nothing again. A store that keeps
+/// the revoked grant answers it as a reuse with the same entry; one that
+/// has forgotten it, as D47 allows from the revocation on, answers
+/// `Unknown`. Either way the later call rotates nothing, so the token it
+/// offered as `next` never refreshes.
 async fn refresh_reuse_answers_the_grants_entry([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
     let grant = active(&*a, "u", "contract-client", "alice", "contract-u0").await?;
     let presented = TokenDigest::of("contract-u0");
@@ -639,6 +655,8 @@ async fn refresh_reuse_answers_the_grants_entry([a, b]: [Arc<dyn GrantStore>; 2]
                         },
                     ),
             } if g == grant && *e == grant && at(now) < until => answered.push(entry.clone()),
+            // The grant this loop's first reuse revoked, forgotten (D47).
+            RefreshRotation::Unknown if i == 1 => {}
             other => {
                 return Err(format!(
                     "reuse {} of a used token, its grant live until T0 + 401: {other:?}",
@@ -648,12 +666,26 @@ async fn refresh_reuse_answers_the_grants_entry([a, b]: [Arc<dyn GrantStore>; 2]
         }
     }
     ensure!(
-        answered[0] == answered[1],
+        answered.iter().all(|entry| *entry == answered[0]),
         "a second reuse answered another entry: {answered:?}"
+    );
+    let later = ok(
+        "rotate_refresh",
+        b.rotate_refresh(
+            &TokenDigest::of("contract-u2-1"),
+            issue("contract-u3", T0 + 8 * DAY),
+            at(T0 + 4),
+            at(T0 + 404),
+        )
+        .await,
+    )?;
+    ensure!(
+        later == RefreshRotation::Unknown,
+        "the next token a later reuse offered rotated: {later:?}"
     );
     let page = ok(
         "revocations_since",
-        b.revocations_since(None, at(T0 + 3)).await,
+        b.revocations_since(None, at(T0 + 4)).await,
     )?;
     ensure!(
         page.entries.contains(&answered[0]),
