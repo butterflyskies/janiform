@@ -1754,6 +1754,82 @@ async fn a_changed_client_id_has_revoked_its_grants_when_the_error_page_is_answe
     );
 }
 
+/// Only a document naming another `client_id` ends an id's grants (D74):
+/// a fetch that fails, a fetch held off by the attempt interval, and a
+/// document refused for another reason each answer their error page and
+/// leave the grant live, with no entry written. The control at the end:
+/// the document naming another id revokes it.
+#[tokio::test]
+async fn only_a_changed_client_id_revokes_an_ids_grants() {
+    // Invariant 49 (D74).
+    let f = host(Opts::default()).await;
+    f.fake.serve(
+        CIMD,
+        refresh_document(CIMD, "Notes", &[CB]),
+        Some("max-age=60"),
+    );
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut alice, CIMD, CB).await;
+    let refresh = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await);
+    let digest = crate::grants::TokenDigest::of(&refresh);
+    let live = |why: &'static str| {
+        let f = &f;
+        async move {
+            let view = f.grants.refresh(&digest).await.unwrap();
+            assert!(
+                view.as_ref().is_some_and(|v| !v.revoked),
+                "{why}: the grant is live: {view:?}"
+            );
+            let entries = f
+                .grants
+                .revocations_since(None, f.clock.now())
+                .await
+                .unwrap()
+                .entries;
+            assert!(entries.is_empty(), "{why}: nothing written: {entries:?}");
+        }
+    };
+    // The cached document expires; the next fetch fails with a 500.
+    f.clock.advance(Duration::from_secs(61));
+    f.fake.fail(CIMD, FetchError::Status(500));
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE, "{}", a.body);
+    live("a fetch that failed").await;
+    // Within the attempt interval: no fetch, `Throttled`.
+    let calls = f.fake.calls(CIMD);
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE, "{}", a.body);
+    assert_eq!(
+        f.fake.calls(CIMD),
+        calls,
+        "held off by the attempt interval"
+    );
+    live("a throttled fetch").await;
+    // Past it: a document that is not JSON.
+    f.clock
+        .advance(super::ATTEMPT_INTERVAL + Duration::from_secs(1));
+    f.fake.serve(CIMD, "not a document", None);
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert_eq!(f.fake.calls(CIMD), calls + 1, "the document was fetched");
+    live("a document refused as not JSON").await;
+    // The control: a document naming another id revokes the grant.
+    f.clock
+        .advance(super::ATTEMPT_INTERVAL + Duration::from_secs(1));
+    f.fake.serve(
+        CIMD,
+        refresh_document("https://meta.example/other", "Notes", &[CB]),
+        None,
+    );
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    let after = f.grants.refresh(&digest).await.unwrap();
+    assert!(
+        after.as_ref().is_none_or(|v| v.revoked),
+        "the control revoked: {after:?}"
+    );
+}
+
 /// D74's revocation is audited as `revoke_subject`'s is (D27): under
 /// `AuditMode::Required`, the page that revokes an id's grants writes one
 /// `Revoke` record, `Ok`, naming the client by its whole id. None is
