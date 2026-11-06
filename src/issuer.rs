@@ -11,7 +11,7 @@ use openidconnect::url::Url;
 
 use crate::clients::Clients;
 use crate::clock::Clock;
-use crate::config::{AuthorizationServerConfig, ConfigError, ProviderConfig};
+use crate::config::{AuthorizationServerConfig, ConfigError, ProviderConfig, StaleRevocations};
 use crate::grants::{GrantStore, IssuanceBucket, IssuanceLimit, MemoryGrantStore};
 use crate::keys::{
     drop_compromised, fresh_seed, plan, rotate_away, CompareAndSet, KeyRing, KeyState,
@@ -123,6 +123,11 @@ impl AuthorizationServer {
             if d.is_zero() {
                 return Err(ConfigError::ZeroDuration { setting });
             }
+        }
+        // Nothing polls the list yet, so it is stale from start-up: with
+        // fail-closed every bearer request would be 503 (#71, Decision 1).
+        if config.stale_revocations() == StaleRevocations::FailClosed {
+            return Err(ConfigError::FailClosedWithoutPollDriver);
         }
         if config.access_token_ttl().subsec_nanos() != 0 {
             return Err(ConfigError::FractionalAccessTokenTtl);

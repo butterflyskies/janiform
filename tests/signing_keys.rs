@@ -9,7 +9,7 @@ use std::time::Duration;
 use janiform::{
     AuditMode, AuthorizationServerConfig, CompareAndSet, Config, ConfigError, DefaultScopes,
     Janiform, KeyRing, KeyState, MemorySessionStore, MemorySigningKeyStore, ProviderConfig, Scopes,
-    SigningKeyError, SigningKeyStore,
+    SigningKeyError, SigningKeyStore, StaleRevocations,
 };
 
 /// A stored ring written out by hand: generation 4, one Current key with
@@ -135,6 +135,29 @@ fn with_authorization_server_refuses_a_zero_key_ring_deadline() {
             setting: "key_ring_deadline"
         })
     );
+}
+
+/// Fail-closed is refused while nothing polls the revocation list: a list
+/// never polled is stale from start-up, so every bearer request would be
+/// 503 (#71, Decision 1). The default, falling back to `exp`, is accepted
+/// with the same settings otherwise.
+#[test]
+fn with_authorization_server_refuses_fail_closed_while_nothing_polls() {
+    let server = |stale| {
+        janiform().with_authorization_server(
+            AuthorizationServerConfig::new("https://app.test/oauth", ["https://app.test/mcp"])
+                .with_stale_revocations(stale),
+            Scopes::new([], DefaultScopes::None).unwrap(),
+            janiform::Clients::new([]).unwrap(),
+            Arc::new(janiform::MemoryGrantStore::default()),
+            Arc::new(MemorySigningKeyStore::default()),
+        )
+    };
+    assert_eq!(
+        server(StaleRevocations::FailClosed).err(),
+        Some(ConfigError::FailClosedWithoutPollDriver)
+    );
+    assert!(server(StaleRevocations::FallBackToExp).is_ok());
 }
 
 #[tokio::test]
