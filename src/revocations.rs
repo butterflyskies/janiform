@@ -295,8 +295,8 @@ mod tests {
     //! Mutants to record once the list is built (ADR-0003, tier 1): the
     //! age read from the last poll attempt, not the last success
     //! (`a_failed_poll_keeps_the_list_and_its_age`, 47); an entry kept
-    //! past its `until` (`the_list_never_holds_more_than_the_bound`, 46);
-    //! an add that does not forget the entries dead at its `now`
+    //! past its `until`, by as little as half of `T`
+    //! (`the_list_never_holds_more_than_the_bound`, 46); an add that does not forget the entries dead at its `now`
     //! (`an_add_forgets_the_entries_dead_at_its_now` and
     //! `the_list_never_holds_more_than_the_bound`, 46);
     //! the subject cutoff compared with `<=`
@@ -718,6 +718,9 @@ mod tests {
     /// its rate. Two lists: one fed by its polls, and the revoking
     /// instance's own, fed only by what it adds and never polled, so a
     /// dead entry it keeps is counted and not hidden by a poll's forgetting.
+    /// Each issuance writes all three entries, so the lists run close to
+    /// the bound, and an entry kept half as long again as its `until`
+    /// would pass it.
     #[tokio::test]
     async fn the_list_never_holds_more_than_the_bound() {
         // Invariant 46 (tier 1).
@@ -757,6 +760,17 @@ mod tests {
                 let subject = format!("s{n}");
                 let live_until = now + Duration::from_secs(T);
                 let grant = active(&store, n, &format!("c{n}"), &subject, now, live_until).await;
+                // The subject's `live_until` is raised too, so the
+                // revocation below writes its entry: one each of grant,
+                // token and subject per issuance.
+                store
+                    .issue_service(
+                        &IssuerId::new(UPSTREAM),
+                        &SubjectId::new(&subject),
+                        live_until,
+                    )
+                    .await
+                    .unwrap();
                 here.add_all(store.revoke_grant(&grant, now).await.unwrap(), now);
                 let jti = format!("j{n}");
                 store
@@ -775,6 +789,14 @@ mod tests {
                     .revoke_subject(&IssuerId::new(UPSTREAM), &SubjectId::new(&subject), now)
                     .await
                     .unwrap();
+                assert!(
+                    revoked
+                        .entries
+                        .iter()
+                        .any(|e| matches!(e, Revocation::Subject { .. })),
+                    "issuance {n}: the subject's entry is written: {:?}",
+                    revoked.entries
+                );
                 here.add_all(revoked.entries, now);
                 n += 1;
             }
@@ -789,9 +811,11 @@ mod tests {
             }
         }
         assert!(n > 1_000, "the bucket was exercised: {n} tokens");
+        // Over two thirds of the bound: an entry kept 1.5 × `T` would put
+        // a list over it.
         assert!(
-            most > BOUND / 3,
-            "entries were written: at most {most} held"
+            most > 2 * BOUND / 3,
+            "the lists ran close to the bound: at most {most} held"
         );
     }
 
