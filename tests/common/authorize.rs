@@ -748,7 +748,7 @@ impl GrantStore for Recording {
     fn activate_grant<'a>(
         &'a self,
         grant: &'a GrantId,
-        refresh: Option<TokenDigest>,
+        refresh: Option<janiform::RefreshIssue>,
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<GrantActivation, GrantStoreError>> {
         Box::pin(async move {
@@ -810,6 +810,8 @@ impl GrantStore for Recording {
     ) -> BoxFut<'a, Result<(), GrantStoreError>> {
         self.inner.revoke_consent(issuer, subject, client, resource)
     }
+
+    crate::delegate_refresh_ops!(inner);
 }
 
 /// The `Bearer` answer of the MCP resource for `token`: its subject and

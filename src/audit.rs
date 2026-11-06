@@ -56,6 +56,10 @@ pub enum AuditPoint {
     /// The authorization endpoint's consent answer, `POST
     /// {issuer}/consent`, for any outcome (D27).
     Authorize,
+    /// A revocation (D27; #25 increment 5): `POST {issuer}/revoke`, and
+    /// the host's own [`crate::Janiform::revoke_subject`]. It is written
+    /// after the revocation, so a failing sink cannot keep a grant alive.
+    Revoke,
 }
 
 /// How the request at an audit point ended.

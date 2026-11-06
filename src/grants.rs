@@ -8,8 +8,11 @@
 //! code grant: codes ([`GrantStore::put_code`], [`GrantStore::take_code`]),
 //! grants ([`GrantStore::activate_grant`], [`GrantStore::revoke_grant`]),
 //! under the admission caps on live codes and live grants (design
-//! invariant 30), and remembered consent (D13). Refresh tokens arrive with
-//! increment 5 (D31).
+//! invariant 30), and remembered consent (D13). Increment 5 adds refresh
+//! tokens ([`GrantStore::refresh`], [`GrantStore::rotate_refresh`]),
+//! revocation by subject and by client, and the revocation list
+//! ([`GrantStore::revoke_token`], [`GrantStore::revocations_since`]), and
+//! the contract a host runs against its own store (`grants/contract.rs`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -17,6 +20,8 @@ use std::time::{Duration, SystemTime};
 
 use crate::principal::{ClientId, IssuerId, SubjectId};
 use crate::BoxFut;
+
+pub(crate) mod contract;
 
 /// How long past its `exp` a store keeps an assertion's use: 60 s, the
 /// most the clocks of instances sharing a store may differ (the
@@ -280,12 +285,140 @@ pub enum GrantActivation {
     Revoked,
 }
 
+/// A refresh token as the store is given it (#25 increment 5): its digest,
+/// never the token, with its own expiry and the grant's absolute end.
+/// Every refresh token of one grant carries the same `grant_ends_at`; the
+/// store keeps a used digest until then, so a reuse is found for as long
+/// as the grant could live (design page, "Refresh with rotation").
+///
+/// Name and shape are provisional: the design names `activate_grant(grant,
+/// refresh, live_until)` and `rotate_refresh(presented, next, ...)`
+/// without saying where the expiry lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshIssue {
+    /// The SHA-256 digest of the refresh token.
+    pub digest: TokenDigest,
+    /// The token is dead at and after this instant on the host clock: the
+    /// earlier of its own lifetime and `grant_ends_at` (D6).
+    pub expires_at: SystemTime,
+    /// The grant's absolute end (D6).
+    pub grant_ends_at: SystemTime,
+}
+
+/// What [`GrantStore::refresh`] reads of a refresh token, for the early
+/// checks of a refresh (design page, steps 2 to 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshView {
+    /// The grant the token belongs to.
+    pub grant: GrantId,
+    /// The client the grant was made for.
+    pub client_id: ClientId,
+    /// The subject of the grant's principal.
+    pub subject: SubjectId,
+    /// That principal's issuer, the upstream provider.
+    pub issuer: IssuerId,
+    /// The grant's scope names, unexpanded (D8).
+    pub scope: Vec<String>,
+    /// The grant's one resource (D7).
+    pub resource: String,
+    /// The subject's generation when the grant was made (D12).
+    pub generation: u64,
+    /// The token's own expiry.
+    pub expires_at: SystemTime,
+    /// Whether the token was used: a later token of its grant is current.
+    pub used: bool,
+    /// Whether the grant is revoked.
+    pub revoked: bool,
+}
+
+/// The outcome of [`GrantStore::rotate_refresh`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshRotation {
+    /// The presented token was current: it is used now, and `next` is
+    /// current.
+    Rotated(GrantId),
+    /// The presented token was used before: the grant is revoked, in the
+    /// same step.
+    Reused {
+        /// The grant the store revoked.
+        grant: GrantId,
+    },
+    /// No such token, or it is expired, or its grant is not live.
+    Unknown,
+}
+
+/// One entry of the revocation list (D12), as the store holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Revocation {
+    /// One access token, by issuer and `jti`, written by `/revoke`.
+    Token {
+        /// Janiform's own issuer; no other is written.
+        issuer: IssuerId,
+        /// The token's `jti`.
+        jti: String,
+        /// The token's `exp` + 60 s.
+        until: SystemTime,
+    },
+    /// Every token of a grant.
+    Grant {
+        /// The grant revoked.
+        grant: GrantId,
+        /// The grant record's `live_until` (D12a).
+        until: SystemTime,
+    },
+    /// Every token of a subject whose generation is below `below`.
+    Subject {
+        /// The subject's issuer.
+        issuer: IssuerId,
+        /// The subject.
+        subject: SubjectId,
+        /// The cutoff: the generation `revoke_subject` advanced to.
+        below: u64,
+        /// The subject record's `live_until` (D12a).
+        until: SystemTime,
+    },
+}
+
+/// Where a poll of the revocation list stopped: the next
+/// [`GrantStore::revocations_since`] returns what was written after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct RevocationCursor(pub u64);
+
+/// One read of the revocation list: the live entries written after the
+/// cursor asked for, and the cursor to ask with next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationPage {
+    /// The entries, oldest first.
+    pub entries: Vec<Revocation>,
+    /// The cursor after the last of them.
+    pub cursor: RevocationCursor,
+}
+
 /// A grant store backend failed.
 #[derive(Debug, thiserror::Error)]
 pub enum GrantStoreError {
     /// The backend reported an error.
     #[error("grant store backend error: {0}")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// A host's revocation through [`crate::Janiform::revoke_subject`] failed
+/// (#25 increment 5).
+#[derive(Debug, thiserror::Error)]
+pub enum RevokeError {
+    /// The handle has no authorization server
+    /// ([`crate::Janiform::with_authorization_server`]).
+    #[error("no authorization server is configured")]
+    NotConfigured,
+    /// The grant store failed: whether the revocation happened is unknown,
+    /// and the host should call again.
+    #[error("grant store failed")]
+    Store(#[source] GrantStoreError),
+    /// The revocation happened, and its `Revoke` record was not
+    /// acknowledged under [`crate::AuditMode::Required`]. The write follows
+    /// the revocation and never undoes it (D27).
+    #[error("the revocation happened, and its audit record was not acknowledged")]
+    AuditUnacknowledged(#[source] crate::audit::AuditError),
 }
 
 /// Host-supplied storage for the authorization server's grants (ADR-0012).
@@ -544,13 +677,80 @@ pub trait GrantStore: Send + Sync + 'static {
     fn activate_grant<'a>(
         &'a self,
         grant: &'a GrantId,
-        refresh: Option<TokenDigest>,
+        refresh: Option<RefreshIssue>,
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<GrantActivation, GrantStoreError>>;
 
     /// Revokes `grant`. Sticky: after `Ok`, a `Pending` grant never
-    /// activates.
+    /// activates, and no rotation of it succeeds. When its `live_until`
+    /// is ahead, a grant entry is written to the revocation list in the
+    /// same step (D12a).
     fn revoke_grant<'a>(&'a self, grant: &'a GrantId) -> BoxFut<'a, Result<(), GrantStoreError>>;
+
+    /// Reads the refresh token whose digest is `digest`, for the early
+    /// checks of a refresh (#25 increment 5): `None` for a digest the store
+    /// does not hold. A used digest is held until its grant's absolute end.
+    fn refresh<'a>(
+        &'a self,
+        digest: &'a TokenDigest,
+    ) -> BoxFut<'a, Result<Option<RefreshView>, GrantStoreError>>;
+
+    /// Rotates a refresh token in one linearizable step (#25 increment 5;
+    /// invariant 20): if `presented` is current, unused, unexpired at
+    /// `now` and its grant live, it is marked used, `next` becomes current
+    /// and the grant's `live_until` is raised to the later of its old value
+    /// and `live_until` (D12a), answered [`RefreshRotation::Rotated`]. If
+    /// `presented` is a used token of a live grant, the grant is revoked in
+    /// the same step, whether or not the used token has expired, answered
+    /// [`RefreshRotation::Reused`]. Of any number of concurrent calls with
+    /// one `presented`, from any instance sharing the store, at most one is
+    /// `Rotated`.
+    fn rotate_refresh<'a>(
+        &'a self,
+        presented: &'a TokenDigest,
+        next: RefreshIssue,
+        now: SystemTime,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<RefreshRotation, GrantStoreError>>;
+
+    /// Revokes every grant of the principal `issuer` and `subject`, as
+    /// [`GrantStore::revoke_grant`] does each, and advances the subject's
+    /// generation, in one step (D12; invariant 45). A grant reserved by
+    /// [`GrantStore::take_code`] records the generation current in the
+    /// take's own step, so a take ordered after this call is at the new
+    /// generation. A subject entry is written to the revocation list,
+    /// replacing any older one, when the subject's `live_until` is ahead of
+    /// `now` (D12a). Answers the new generation.
+    fn revoke_subject<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<u64, GrantStoreError>>;
+
+    /// Revokes every grant of `client`, as [`GrantStore::revoke_grant`]
+    /// does each (D74, proposed; invariant 49): for a client registered by
+    /// a metadata document whose document no longer names it.
+    fn revoke_client<'a>(&'a self, client: &'a ClientId)
+        -> BoxFut<'a, Result<(), GrantStoreError>>;
+
+    /// Writes a `(issuer, jti)` entry to the revocation list, kept until
+    /// `until`, the token's `exp` + 60 s (D12; invariant 46).
+    fn revoke_token<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        jti: &'a str,
+        until: SystemTime,
+    ) -> BoxFut<'a, Result<(), GrantStoreError>>;
+
+    /// The revocation list's entries written after `cursor` (every live
+    /// one, with `None`) that are still live at `now`, for an instance's
+    /// poll (D12, D24).
+    fn revocations_since<'a>(
+        &'a self,
+        cursor: Option<RevocationCursor>,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<RevocationPage, GrantStoreError>>;
 
     /// The scopes a principal approved for a client and resource, if a
     /// consent is remembered (D13).
@@ -1178,12 +1378,12 @@ impl GrantStore for MemoryGrantStore {
     fn activate_grant<'a>(
         &'a self,
         grant: &'a GrantId,
-        refresh: Option<TokenDigest>,
+        refresh: Option<RefreshIssue>,
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<GrantActivation, GrantStoreError>> {
-        // The memory store keeps no refresh token before increment 5, and
-        // no revocation list; `live_until` ends the grant's place in the cap
-        // (D47).
+        // Increment 5's stub: the refresh token is not kept yet, and there
+        // is no revocation list; `live_until` ends the grant's place in the
+        // cap (D47).
         let _ = refresh;
         let outcome = {
             let mut held = self.codes();
@@ -1207,6 +1407,62 @@ impl GrantStore for MemoryGrantStore {
             }
         }
         Box::pin(async move { Ok(()) })
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        digest: &'a TokenDigest,
+    ) -> BoxFut<'a, Result<Option<RefreshView>, GrantStoreError>> {
+        let _ = digest;
+        todo!("increment 5: the memory store's refresh read")
+    }
+
+    fn rotate_refresh<'a>(
+        &'a self,
+        presented: &'a TokenDigest,
+        next: RefreshIssue,
+        now: SystemTime,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<RefreshRotation, GrantStoreError>> {
+        let _ = (presented, next, now, live_until);
+        todo!("increment 5: the memory store's rotation")
+    }
+
+    fn revoke_subject<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+        let _ = (issuer, subject, now);
+        todo!("increment 5: the memory store's subject revocation")
+    }
+
+    fn revoke_client<'a>(
+        &'a self,
+        client: &'a ClientId,
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        let _ = client;
+        todo!("increment 5: the memory store's client revocation (D74)")
+    }
+
+    fn revoke_token<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        jti: &'a str,
+        until: SystemTime,
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        let _ = (issuer, jti, until);
+        todo!("increment 5: the memory store's token entry")
+    }
+
+    fn revocations_since<'a>(
+        &'a self,
+        cursor: Option<RevocationCursor>,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<RevocationPage, GrantStoreError>> {
+        let _ = (cursor, now);
+        todo!("increment 5: the memory store's revocation list read")
     }
 
     fn consent<'a>(

@@ -554,7 +554,7 @@ macro_rules! delegate_code_ops {
         fn activate_grant<'a>(
             &'a self,
             grant: &'a janiform::GrantId,
-            refresh: Option<janiform::TokenDigest>,
+            refresh: Option<janiform::RefreshIssue>,
             live_until: std::time::SystemTime,
         ) -> janiform::BoxFut<'a, Result<janiform::GrantActivation, janiform::GrantStoreError>> {
             self.$inner.activate_grant(grant, refresh, live_until)
@@ -598,6 +598,65 @@ macro_rules! delegate_code_ops {
         ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
             self.$inner
                 .revoke_consent(issuer, subject, client, resource)
+        }
+    };
+}
+
+/// The refresh, revocation and revocation list operations of
+/// [`GrantStore`] (#25 increment 5), passed to the store in `self.$inner`,
+/// for the wrapping stores here, which change none of them.
+#[macro_export]
+macro_rules! delegate_refresh_ops {
+    ($inner:ident) => {
+        fn refresh<'a>(
+            &'a self,
+            digest: &'a janiform::TokenDigest,
+        ) -> janiform::BoxFut<'a, Result<Option<janiform::RefreshView>, janiform::GrantStoreError>>
+        {
+            self.$inner.refresh(digest)
+        }
+
+        fn rotate_refresh<'a>(
+            &'a self,
+            presented: &'a janiform::TokenDigest,
+            next: janiform::RefreshIssue,
+            now: std::time::SystemTime,
+            live_until: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<janiform::RefreshRotation, janiform::GrantStoreError>> {
+            self.$inner.rotate_refresh(presented, next, now, live_until)
+        }
+
+        fn revoke_subject<'a>(
+            &'a self,
+            issuer: &'a janiform::IssuerId,
+            subject: &'a janiform::SubjectId,
+            now: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<u64, janiform::GrantStoreError>> {
+            self.$inner.revoke_subject(issuer, subject, now)
+        }
+
+        fn revoke_client<'a>(
+            &'a self,
+            client: &'a janiform::ClientId,
+        ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
+            self.$inner.revoke_client(client)
+        }
+
+        fn revoke_token<'a>(
+            &'a self,
+            issuer: &'a janiform::IssuerId,
+            jti: &'a str,
+            until: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
+            self.$inner.revoke_token(issuer, jti, until)
+        }
+
+        fn revocations_since<'a>(
+            &'a self,
+            cursor: Option<janiform::RevocationCursor>,
+            now: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<janiform::RevocationPage, janiform::GrantStoreError>> {
+            self.$inner.revocations_since(cursor, now)
         }
     };
 }
@@ -666,6 +725,7 @@ impl GrantStore for FailingGrantStore {
     }
 
     crate::delegate_code_ops!(inner);
+    crate::delegate_refresh_ops!(inner);
 }
 
 /// A memory grant store that records the `jti` of every `use_assertion`
@@ -745,6 +805,7 @@ impl GrantStore for CountingGrantStore {
     }
 
     crate::delegate_code_ops!(inner);
+    crate::delegate_refresh_ops!(inner);
 }
 
 /// A memory key store whose `load` and `replace` fail once `fail` is set.

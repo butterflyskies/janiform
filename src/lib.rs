@@ -35,6 +35,10 @@ mod policy;
 mod principal;
 mod published_keys;
 mod resource;
+// Increment 5's stub: read by its own tests until the bearer layer and
+// `/revoke` are built on it.
+#[allow(dead_code)]
+mod revocations;
 mod scopes;
 mod session;
 mod token;
@@ -47,21 +51,24 @@ pub use cimd::{ClientMetadataDocuments, DEFAULT_MAX_DOCUMENT_BYTES};
 pub use clients::{Client, ClientError, Clients};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
-    AuthorizationServerConfig, Config, ConfigError, ProviderConfig, DEFAULT_ACCESS_TOKEN_TTL,
-    DEFAULT_CLIENT_SHARE, DEFAULT_CONNECT_TIMEOUT, DEFAULT_ISSUANCE_CAPACITY,
-    DEFAULT_ISSUANCE_RATE, DEFAULT_JWKS_REFETCH_INTERVAL, DEFAULT_KEY_PUBLISH_LEAD,
-    DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD, DEFAULT_REQUEST_TIMEOUT,
+    AuthorizationServerConfig, Config, ConfigError, ProviderConfig, StaleRevocations,
+    DEFAULT_ACCESS_TOKEN_TTL, DEFAULT_CLIENT_SHARE, DEFAULT_CONNECT_TIMEOUT, DEFAULT_GRANT_TTL,
+    DEFAULT_ISSUANCE_CAPACITY, DEFAULT_ISSUANCE_RATE, DEFAULT_JWKS_REFETCH_INTERVAL,
+    DEFAULT_KEY_PUBLISH_LEAD, DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD,
+    DEFAULT_REFRESH_TOKEN_TTL, DEFAULT_REQUEST_TIMEOUT, DEFAULT_REVOCATION_MAX_AGE,
 };
 pub use consent::{
     ClientRegistration, ConsentRenderer, ConsentScope, ConsentView, AUTHORIZE_COOKIE,
     MAX_PENDING_AUTHORIZATIONS, MAX_STATE_BYTES,
 };
+pub use grants::contract::{grant_store_contract, ContractCaps, ContractFailure};
 pub use grants::{
     AssertionUse, CodePut, CodeRecord, CodeTake, GrantActivation, GrantId, GrantStore,
     GrantStoreError, InstanceId, IssuanceBucket, IssuanceCharge, IssuanceLimit, IssuanceShare,
-    MemoryGrantStore, TokenDigest, ASSERTION_KEPT_AFTER_EXP, DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP,
-    DEFAULT_PRINCIPAL_CODE_CAP, DEFAULT_PRINCIPAL_TOTAL_CODE_CAP, DISPUTE_WINDOW, MAX_CLOCK_SKEW,
-    MAX_JTI_BYTES,
+    MemoryGrantStore, RefreshIssue, RefreshRotation, RefreshView, Revocation, RevocationCursor,
+    RevocationPage, RevokeError, TokenDigest, ASSERTION_KEPT_AFTER_EXP, DEFAULT_CODE_CAP,
+    DEFAULT_GRANT_CAP, DEFAULT_PRINCIPAL_CODE_CAP, DEFAULT_PRINCIPAL_TOTAL_CODE_CAP,
+    DISPUTE_WINDOW, MAX_CLOCK_SKEW, MAX_JTI_BYTES,
 };
 pub use issuer::SigningKeyError;
 pub use keys::{
@@ -428,6 +435,31 @@ impl Janiform {
             server.own_keys.take(&ring, &self.clock);
         }
         Ok(())
+    }
+
+    /// Revokes every grant of the principal `issuer` and `subject`, and
+    /// every token they issued, for every handle that shares the grant
+    /// store, for example when a person is deprovisioned (#25 increment 5;
+    /// D12; invariant 45). It advances the subject's generation in the
+    /// store in the same step: a sign-in ordered after it makes a grant at
+    /// the new generation, which passes. This handle's validators refuse
+    /// the revoked tokens from the next request on, and other instances'
+    /// from their next poll (invariant 47). A `Revoke` record follows the
+    /// revocation (D27).
+    ///
+    /// # Errors
+    ///
+    /// [`RevokeError::NotConfigured`] without
+    /// [`Janiform::with_authorization_server`]; [`RevokeError::Store`]
+    /// when the grant store fails; [`RevokeError::AuditUnacknowledged`]
+    /// when the revocation happened and its record was not acknowledged.
+    pub async fn revoke_subject(
+        &self,
+        issuer: &IssuerId,
+        subject: &SubjectId,
+    ) -> Result<(), RevokeError> {
+        let _ = (issuer, subject);
+        todo!("increment 5: revoke_subject")
     }
 
     /// The layer that attaches a [`Principal`] to requests carrying a valid

@@ -33,6 +33,7 @@ pub struct Client {
     resources: Vec<String>,
     client_credentials: bool,
     redirect_uris: Vec<String>,
+    refresh_token: bool,
 }
 
 impl Client {
@@ -59,6 +60,7 @@ impl Client {
             resources: Vec::new(),
             client_credentials: false,
             redirect_uris: redirect_uris.into_iter().map(Into::into).collect(),
+            refresh_token: false,
         }
     }
 
@@ -104,6 +106,7 @@ impl Client {
             resources: Vec::new(),
             client_credentials: false,
             redirect_uris: Vec::new(),
+            refresh_token: false,
         }
     }
 
@@ -141,6 +144,18 @@ impl Client {
         self
     }
 
+    /// Registers this client for the refresh token grant (RFC 6749,
+    /// section 6; #25 increment 5): a code it redeems answers a refresh
+    /// token beside the access token, and each refresh rotates it (D11).
+    /// Without it a client gets no refresh token (design page, check 8).
+    ///
+    /// The name is provisional: the design says "registered for the
+    /// `refresh_token` grant" and names no builder.
+    pub fn refresh_token(mut self) -> Self {
+        self.refresh_token = true;
+        self
+    }
+
     /// The client id.
     pub fn id(&self) -> &str {
         &self.id
@@ -160,6 +175,7 @@ impl std::fmt::Debug for Client {
             .field("scopes", &self.scopes)
             .field("resources", &self.resources)
             .field("client_credentials", &self.client_credentials)
+            .field("refresh_token", &self.refresh_token)
             .field("redirect_uris", &self.redirect_uris)
             .finish()
     }
@@ -227,6 +243,10 @@ pub(crate) struct Registered {
     /// A public client: it authenticates by its `client_id` alone, and
     /// only for the authorization code grant.
     pub(crate) public: bool,
+    /// Registered for the refresh token grant (#25 increment 5; not yet
+    /// read).
+    #[allow(dead_code)] // increment 5's stub: read once the grant is built
+    pub(crate) refresh_token: bool,
 }
 
 /// The host's pre-registered clients (ADR-0016), checked.
@@ -295,6 +315,7 @@ impl Clients {
                     client_credentials: client.client_credentials,
                     redirect_uris: client.redirect_uris,
                     public: matches!(client.method, Method::Public),
+                    refresh_token: client.refresh_token,
                 },
             );
         }

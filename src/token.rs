@@ -205,12 +205,14 @@ async fn no_cors(mut resp: Response) -> Response {
     resp
 }
 
-/// The router `compose` nests at the issuer's path: the token endpoint and
-/// the key set, `/authorize` and the consent routes, and a 404 for every
-/// other path under it, so the whole prefix is janiform's (D19a).
+/// The router `compose` nests at the issuer's path: the token and
+/// revocation endpoints and the key set, `/authorize` and the consent
+/// routes, and a 404 for every other path under it, so the whole prefix
+/// is janiform's (D19a).
 pub(crate) fn issuer_router(endpoint: Arc<Endpoint>) -> Router {
     Routes::new()
         .cookie_free("/token", post(token).options(preflight))
+        .cookie_free("/revoke", post(revoke).options(preflight))
         .cookie_free("/jwks", get(jwks).options(preflight))
         .reads_cookies("/authorize", get(crate::consent::authorize))
         .reads_cookies(
@@ -644,8 +646,59 @@ async fn check(
             facts.grant = Some("authorization_code");
             authorization_code(e, headers, &p, facts).await
         }
+        Some("refresh_token") => {
+            facts.grant = Some("refresh_token");
+            refresh_token(e, headers, &p, facts).await
+        }
         Some(_) => Err(Refused::UnsupportedGrantType.into()),
     }
+}
+
+/// The refresh token grant (#25 increment 5; design page, "Refresh with
+/// rotation"), steps 1 to 5 in order; step 6, the write and then
+/// `rotate_refresh`, follows in [`token`] (invariant 44):
+///
+/// 1. client authentication, as for the authorization code grant;
+/// 2. the token's digest is read: unknown, of a revoked grant, or of
+///    another client, `invalid_grant`;
+/// 3. a used token revokes its grant, `refresh_reused`, whether or not it
+///    has expired;
+/// 4. the token's own expiry, on the host clock;
+/// 5. `scope`, if given, within the grant's, and `resource`, if given, the
+///    grant's (`invalid_scope`, `invalid_target`), checked against the
+///    current configuration too (D76, proposed).
+///
+/// A public client is charged only after steps 2, 4 and 5 (D75,
+/// proposed).
+///
+/// Increment 5's stub: not built.
+async fn refresh_token(
+    e: &Endpoint,
+    headers: &HeaderMap,
+    p: &Params,
+    facts: &mut Seen,
+) -> Result<Granted, Failure> {
+    let _ = (e, headers, p, facts);
+    todo!("increment 5: the refresh token grant")
+}
+
+/// `POST {issuer}/revoke` (RFC 7009; #25 increment 5; design page,
+/// "Revocation"): the client authenticates as at the token endpoint; a
+/// refresh token of its own revokes its grant, an access token of
+/// janiform's own issuer, live and its own, is added to the revocation
+/// list, and anything else changes nothing. Every answer that
+/// authenticated is 200 with an empty body (invariant 22), carrying
+/// `Cache-Control: no-store` (invariant 26). The `Revoke` record is
+/// written after the revocation (invariant 28).
+///
+/// Increment 5's stub: not built.
+async fn revoke(
+    State(e): State<Arc<Endpoint>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let _ = (e, headers, body);
+    todo!("increment 5: the revocation endpoint")
 }
 
 /// The authorization code grant (#25 increment 3; design page, "`POST

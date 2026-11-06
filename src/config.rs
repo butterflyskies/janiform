@@ -282,6 +282,30 @@ pub const DEFAULT_ISSUANCE_CAPACITY: u32 = 1000;
 /// lifetime per worker; one client, or one captured assertion replayed,
 /// cannot spend more than a tenth of what the deployment issues.
 pub const DEFAULT_CLIENT_SHARE: (u32, u32) = (1, 10);
+/// The default [`AuthorizationServerConfig::refresh_token_ttl`]: 7 days
+/// (D6).
+pub const DEFAULT_REFRESH_TOKEN_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// The default [`AuthorizationServerConfig::grant_ttl`], a grant's
+/// absolute lifetime: 30 days (D6).
+pub const DEFAULT_GRANT_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// The default [`AuthorizationServerConfig::revocation_max_age`]: 30 s
+/// (D12, "Freshness").
+pub const DEFAULT_REVOCATION_MAX_AGE: Duration = Duration::from_secs(30);
+
+/// What an instance's validator does with a revocation it has not seen
+/// once its revocation list is older than
+/// [`AuthorizationServerConfig::revocation_max_age`] (D12; invariant 47).
+/// Either way it still refuses every entry it holds.
+///
+/// The name is provisional (#25 increment 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StaleRevocations {
+    /// Accept a token the list does not name, until its `exp`.
+    #[default]
+    FallBackToExp,
+    /// Refuse every bearer request with 503 until a poll succeeds.
+    FailClosed,
+}
 
 /// Janiform's authorization server: its issuer, the resources it issues
 /// access tokens for, and its lifetimes. Given to
@@ -299,6 +323,10 @@ pub struct AuthorizationServerConfig {
     issuance_capacity: u32,
     client_share: (u32, u32),
     max_auth_age: Option<Duration>,
+    refresh_token_ttl: Duration,
+    grant_ttl: Duration,
+    revocation_max_age: Duration,
+    stale_revocations: StaleRevocations,
 }
 
 impl AuthorizationServerConfig {
@@ -322,7 +350,66 @@ impl AuthorizationServerConfig {
             issuance_capacity: DEFAULT_ISSUANCE_CAPACITY,
             client_share: DEFAULT_CLIENT_SHARE,
             max_auth_age: None,
+            refresh_token_ttl: DEFAULT_REFRESH_TOKEN_TTL,
+            grant_ttl: DEFAULT_GRANT_TTL,
+            revocation_max_age: DEFAULT_REVOCATION_MAX_AGE,
+            stale_revocations: StaleRevocations::FallBackToExp,
         }
+    }
+
+    /// Replaces a refresh token's own lifetime
+    /// ([`DEFAULT_REFRESH_TOKEN_TTL`] by default); a token also ends at
+    /// its grant's absolute end (D6). The name is provisional (#25
+    /// increment 5).
+    pub fn with_refresh_token_ttl(mut self, ttl: Duration) -> Self {
+        self.refresh_token_ttl = ttl;
+        self
+    }
+
+    /// Replaces a grant's absolute lifetime ([`DEFAULT_GRANT_TTL`] by
+    /// default), from its activation (D6). The name is provisional (#25
+    /// increment 5).
+    pub fn with_grant_ttl(mut self, ttl: Duration) -> Self {
+        self.grant_ttl = ttl;
+        self
+    }
+
+    /// Replaces the revocation list's maximum trusted age
+    /// ([`DEFAULT_REVOCATION_MAX_AGE`] by default), measured on the
+    /// clock's monotonic reading from the last successful poll (D12;
+    /// invariant 47). The name is provisional (#25 increment 5).
+    pub fn with_revocation_max_age(mut self, max_age: Duration) -> Self {
+        self.revocation_max_age = max_age;
+        self
+    }
+
+    /// Chooses what a stale revocation list does with a revocation it has
+    /// not seen ([`StaleRevocations::FallBackToExp`] by default; D12). The
+    /// name is provisional (#25 increment 5).
+    pub fn with_stale_revocations(mut self, stale: StaleRevocations) -> Self {
+        self.stale_revocations = stale;
+        self
+    }
+
+    /// A refresh token's own lifetime.
+    pub fn refresh_token_ttl(&self) -> Duration {
+        self.refresh_token_ttl
+    }
+
+    /// A grant's absolute lifetime.
+    pub fn grant_ttl(&self) -> Duration {
+        self.grant_ttl
+    }
+
+    /// The revocation list's maximum trusted age.
+    pub fn revocation_max_age(&self) -> Duration {
+        self.revocation_max_age
+    }
+
+    /// What a stale revocation list does with a revocation it has not
+    /// seen.
+    pub fn stale_revocations(&self) -> StaleRevocations {
+        self.stale_revocations
     }
 
     /// Requires the person's upstream authentication to be at most

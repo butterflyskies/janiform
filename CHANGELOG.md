@@ -7,6 +7,20 @@ release has to change.
 ## Unreleased
 
 ### Added
+- Refresh and revocation (#25 increment 5; invariants 44 to 50 and D74
+  to D76, proposed), as stubs: the names are in place and the behaviour
+  is not built yet. `grant_type=refresh_token` at `/token`,
+  `POST {issuer}/revoke` (RFC 7009) and `Janiform::revoke_subject`, with
+  `RevokeError`; `Client::refresh_token` registers a client for the
+  grant; `AuthorizationServerConfig::with_refresh_token_ttl`
+  (`DEFAULT_REFRESH_TOKEN_TTL`, 7 days), `with_grant_ttl`
+  (`DEFAULT_GRANT_TTL`, 30 days), `with_revocation_max_age`
+  (`DEFAULT_REVOCATION_MAX_AGE`, 30 s) and `with_stale_revocations`
+  (`StaleRevocations`, `FallBackToExp` by default); the store's types
+  `RefreshIssue`, `RefreshView`, `RefreshRotation`, `Revocation`,
+  `RevocationCursor` and `RevocationPage`; and `grant_store_contract`
+  with `ContractCaps` and `ContractFailure`, the `GrantStore` contract a
+  host runs against its own store. Every name is provisional.
 - A cap of live codes per principal across all clients (D57, invariant
   43; #25 increment 4): `DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`, 100, set
   with `MemoryGrantStore::with_principal_total_code_cap` (under Breaks).
@@ -465,6 +479,15 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `AuditPoint` gains `Revoke` (D27; #25 increment 5): a host's `match`
+  on it adds the arm.
+- `GrantStore` gains `refresh`, `rotate_refresh`, `revoke_subject`,
+  `revoke_client`, `revoke_token` and `revocations_since` (#25
+  increment 5; D12, D74), and `activate_grant` takes
+  `refresh: Option<RefreshIssue>`, the digest with its expiry and the
+  grant's absolute end, in place of `Option<TokenDigest>`. A host's
+  store implements each; `revoke_grant`'s contract adds the grant entry
+  it writes to the revocation list (D12a).
 - `GrantStore::put_code`'s contract adds a cap (D57, invariant 43): a
   code is refused as `AtCapacity` when its principal already holds the
   store's cap of live codes across all clients, pre-registered or not,
