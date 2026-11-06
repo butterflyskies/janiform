@@ -944,7 +944,11 @@ async fn refresh_token(
 /// janiform's own issuer, live and its own, is added to the revocation
 /// list, and anything else changes nothing. Every answer to a request
 /// that authenticated and carries a `token` is 200 with an empty body,
-/// whatever the token is (invariant 22). A missing or empty `token` is
+/// whatever the token is (invariant 22). That includes a token issued to
+/// another client, which RFC 7009, section 2.1, has the server refuse
+/// with an error: janiform departs from it on purpose, so that the answer
+/// tells a client nothing of another client's tokens, and changes
+/// nothing. A missing or empty `token` is
 /// `invalid_request`, 400, after client authentication (RFC 7009,
 /// section 2.1, where `token` is REQUIRED; RFC 6749, section 5.2). Every
 /// answer carries `Cache-Control: no-store` (invariant 26). The `Revoke`
