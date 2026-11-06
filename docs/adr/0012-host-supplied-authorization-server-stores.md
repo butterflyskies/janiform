@@ -36,9 +36,20 @@ did not name, so the store can tell which codes are live. A `Pending`
 grant counts toward the cap of live grants (D38, proposed), and no grant
 counts past its bound (D47, below). Their tests
 are `tests/grant_store_codes.rs` (the caps as models), and
-`tests/code_replay.rs` (the race below). Refresh, `rotate_refresh`,
-`revoke_subject`, the revocation list and the contract tests a host can
-run against its own store are increment 5's.
+`tests/code_replay.rs` (the race below). Increment 5 built refresh and
+revocation: `refresh(digest) -> Option<RefreshView>`,
+`rotate_refresh(presented, next, now, live_until) -> Rotated(grant) |
+Reused { grant } | Unknown`, `issue_service(issuer, subject,
+live_until) -> generation`, `revoke_subject(issuer, subject, now) ->
+SubjectRevocation`, `revoke_client(client, now) -> Vec<Revocation>`
+(D74, proposed), `revoke_token(issuer, jti, until)` and
+`revocations_since(cursor, now) -> RevocationPage`, with `RefreshIssue`,
+`Revocation` and `RevocationCursor`; `take_code` answers `Fresh { code,
+generation }`, `revoke_grant(grant, now)` answers the entry it wrote,
+`activate_grant` takes a `RefreshIssue`, and `CodeRecord` carries
+`refresh_token`. Their tests are `tests/grant_store_contract.rs`, which
+also runs `grant_store_contract`, the cases a host runs against its own
+store.
 
 ## Context
 As an authorization server (see [the design](../authorization-server.md)),
@@ -92,11 +103,13 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
 - **The atomicity contract is part of the trait.** Each operation below is
   linearizable: concurrent calls behave as if they ran one at a time.
   - `take_code(digest, grant, now)` reserves the grant atomically. Of two
-    concurrent calls with one digest, at most one receives the code, and
-    in the same step the code becomes a tombstone `Redeemed { grant }` and
-    a grant record with that id appears as `Pending`. The tombstone lives
-    until the code's expiry, so a second redemption is told `Redeemed {
-    grant }` and not `Unknown`, and revokes that grant.
+    concurrent calls with one digest, at most one receives the code, as
+    `Fresh { code, generation }`, and in the same step the code becomes a
+    tombstone `Redeemed { grant }` and a grant record with that id appears
+    as `Pending`, at the subject's generation read in that step, which
+    `Fresh` answers. The tombstone lives until the code's expiry, so a
+    second redemption is told `Redeemed { grant }` and not `Unknown`, and
+    revokes that grant.
   - `activate_grant(grant, refresh, live_until)` is compare-and-set
     `Pending → Active`, storing the first refresh token and `live_until`
     in the same step. It fails on `Revoked`, and on a grant the store
@@ -104,23 +117,44 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     (D47). A replay that revokes a `Pending` grant therefore wins:
     the first redemption's activation fails, it answers `invalid_grant`,
     and no token is sent.
-  - `rotate_refresh(presented, next, now)` succeeds only when `presented`
-    is the grant's current refresh token, unused, unexpired at `now`, and
-    the grant is live. It then marks `presented` used and makes `next`
-    current, in one step. When `presented` is a used token of a live grant,
-    the same step revokes the grant and returns `Reused { grant }`,
-    whether or not the used token has expired since. Used refresh-token
-    digests are kept until the grant's absolute end.
-  - `revoke_grant(grant)`: once it returns `Ok`, no `rotate_refresh` on
-    that grant succeeds, and a `Pending` grant never activates.
-    Revocation is sticky.
-  - `revoke_subject(issuer, subject)` revokes every grant of that
-    principal and advances the subject's generation in one step; a grant
-    reserved by `take_code` records the generation in its own
-    linearizable step, so the two are ordered by the store (design, D12).
-  - `charge_issuance(client, limit, instance, now)` takes one charge
-    from two token buckets in one step, the deployment's and `client`'s
-    share, or from neither (D12a, D35). Every call charges both: a
+  - `rotate_refresh(presented, next, now, live_until)` succeeds only
+    when `presented` is the grant's current refresh token, unused,
+    unexpired at `now`, and the grant is live. It then marks `presented`
+    used, makes `next` current and raises the grant's `live_until` to
+    the later of its old value and `live_until` (D12a), in one step. When
+    `presented` is a used token of a live grant, the same step revokes
+    the grant and returns `Reused { grant }`, whether or not the used
+    token has expired since. Used refresh-token digests are kept until
+    the grant's absolute end, the `grant_ends_at` stored at activation,
+    which a rotation's `next` cannot move.
+  - `revoke_grant(grant, now) -> Option<Revocation>`: once it returns
+    `Ok`, no `rotate_refresh` on that grant succeeds, and a `Pending`
+    grant never activates. Revocation is sticky. In the same step it
+    writes a grant entry to the revocation list while the grant's
+    `live_until` is ahead of `now`, and answers it.
+  - `revoke_subject(issuer, subject, now) -> SubjectRevocation` revokes
+    every grant of that principal and advances the subject's generation
+    in one step; a grant reserved by `take_code` records the generation
+    in its own linearizable step, so the two are ordered by the store
+    (design, D12). It answers the new generation and every entry it
+    wrote: a grant entry for each grant whose `live_until` was ahead, and
+    a subject entry, replacing any older one, while the subject's
+    `live_until` is.
+  - `issue_service(issuer, subject, live_until) -> generation`, for a
+    service account's token, which has no grant: in one step it raises
+    the subject record's `live_until` and answers its generation, so an
+    issuance is ordered against `revoke_subject` as a take is (design,
+    "Two boundaries").
+  - `revoke_client(client, now) -> Vec<Revocation>` revokes every grant
+    of that client, as `revoke_grant` does each (D74, proposed).
+  - `revoke_token(issuer, jti, until)` writes a token entry, and
+    `revocations_since(cursor, now) -> RevocationPage` reads the entries
+    written after `cursor` that are live at `now`, with the cursor to ask
+    with next (D12).
+  - `charge_issuance(share, limit, instance, now)` takes one charge
+    from two token buckets in one step, the deployment's and `share`'s,
+    a pre-registered client's or a principal's (D57), or from neither
+    (D12a, D35). Every call charges both: a
     public client's redemption too, once its take is fresh and checks 3
     to 7 have passed, and nothing before (D49, the maintainer's answer
     to Decision 3). The store keeps a clock, the
