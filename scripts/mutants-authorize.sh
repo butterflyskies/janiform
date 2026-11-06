@@ -657,7 +657,7 @@ mutant rt-scope-any bearer.rs \
 # presented by another client is recorded naming that client, not the
 # person whose code it was.
 mutant audit-person-after-check-3 token.rs \
-    's#^    facts\.person = Some((#    facts.person = (rec.client_id.as_str() == id).then(|| (#' \
+    's#^    facts\.person = Some((rec\.subject#    facts.person = (rec.client_id.as_str() == id).then(|| (rec.subject#' \
     authorize_audit
 
 # 30, the code cap's refusal recorded with another tag: the answer is
