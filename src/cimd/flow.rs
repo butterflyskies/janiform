@@ -171,7 +171,22 @@ async fn host(opts: Opts) -> Flow {
     if let Some(r) = opts.renderer {
         jf = jf.with_consent_renderer(r);
     }
-    let router = jf.compose(Router::new()).unwrap();
+    // The MCP resource, guarded by janiform's own resource server, so a
+    // test can present an access token (`GET /mcp/whoami`).
+    let rs = jf
+        .resource_server(&crate::ProtectedResource::new(MCP))
+        .await
+        .unwrap();
+    let app = Router::new()
+        .route(
+            "/mcp/whoami",
+            axum::routing::get(
+                |who: crate::Principal| async move { who.subject.as_str().to_string() },
+            ),
+        )
+        .route_layer(crate::require_principal())
+        .layer(rs.layer());
+    let router = jf.compose(app).unwrap();
     Flow {
         router,
         fake,
@@ -1573,12 +1588,22 @@ async fn a_cimd_client_gets_a_refresh_token_only_where_its_document_lists_the_gr
 
 /// When a later `/authorize` fetches the id's document and refuses it
 /// because its `client_id` is not the id fetched, every grant of that id
-/// is revoked, Alice's and Bob's, and neither refreshes again; a
-/// pre-registered client's grant is left as it was.
+/// is revoked, Alice's and Bob's: neither refreshes again, and neither's
+/// access token opens the resource. A pre-registered client's grant of
+/// Alice's, made beside them, is left as it was: its access token opens
+/// the resource and its refresh token rotates.
 #[tokio::test]
 async fn a_later_document_naming_another_client_id_revokes_every_grant_of_that_id() {
     // Invariant 49 (D74).
-    let f = host(Opts::default()).await;
+    let f = host(Opts {
+        clients: Clients::new([Client::public(WEB, [WEB_CB])
+            .scopes(["notes:read", "calendar:read"])
+            .resources([MCP])
+            .refresh_token()])
+        .unwrap(),
+        ..Opts::default()
+    })
+    .await;
     f.fake.serve(
         CIMD,
         refresh_document(CIMD, "Notes", &[CB]),
@@ -1586,10 +1611,38 @@ async fn a_later_document_naming_another_client_id_revokes_every_grant_of_that_i
     );
     let mut alice = Browser::signed_in(&f, ALICE).await;
     let mut bob = Browser::signed_in(&f, "bob").await;
+    let grant = |a: &Answer| {
+        let access = a.json()["access_token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no access token: {}", a.body))
+            .to_string();
+        (access, refresh_token_of(a))
+    };
     let code_a = code(&f, &mut alice, CIMD, CB).await;
-    let alices = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code_a, CB), &[]).await);
+    let alices = grant(&redeem(&f, &redeem_form(CIMD, &code_a, CB), &[]).await);
     let code_b = code(&f, &mut bob, CIMD, CB).await;
-    let bobs = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code_b, CB), &[]).await);
+    let bobs = grant(&redeem(&f, &redeem_form(CIMD, &code_b, CB), &[]).await);
+    let code_w = code(&f, &mut alice, WEB, WEB_CB).await;
+    let webs = grant(&redeem(&f, &redeem_form(WEB, &code_w, WEB_CB), &[]).await);
+    let opens = |token: String| {
+        let router = f.router.clone();
+        async move {
+            Browser::default()
+                .send(
+                    &router,
+                    "GET",
+                    "/mcp/whoami",
+                    &[("authorization", &format!("Bearer {token}"))],
+                    None,
+                )
+                .await
+                .status
+        }
+    };
+    // Controls: every access token opens the resource before.
+    for (access, _) in [&alices, &bobs, &webs] {
+        assert_eq!(opens(access.clone()).await, StatusCode::OK);
+    }
     // The cached document expires, and the URL now names another id.
     f.clock.advance(Duration::from_secs(61));
     f.fake.serve(
@@ -1601,11 +1654,19 @@ async fn a_later_document_naming_another_client_id_revokes_every_grant_of_that_i
     assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
     assert!(a.location().is_none(), "an error page, never a redirect");
     assert_eq!(f.fake.calls(CIMD), 2, "the later sign-in fetched");
-    for token in [&alices, &bobs] {
-        let r = redeem(&f, &refresh_form(CIMD, token), &[]).await;
+    for (access, refresh) in [&alices, &bobs] {
+        assert_eq!(
+            opens(access.clone()).await,
+            StatusCode::UNAUTHORIZED,
+            "the revoked grant's access token is refused"
+        );
+        let r = redeem(&f, &refresh_form(CIMD, refresh), &[]).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
         assert_eq!(r.json()["error"], "invalid_grant");
     }
+    // The pre-registered client's grant is left as it was.
+    assert_eq!(opens(webs.0.clone()).await, StatusCode::OK);
+    refresh_token_of(&redeem(&f, &refresh_form(WEB, &webs.1), &[]).await);
 }
 
 /// A CIMD client's refresh is charged to the share of the principal its
