@@ -1709,6 +1709,82 @@ module doc.
     100 clients, another principal and the same subject at another
     issuer not refused, and the model with the cap across clients).
 
+**Refresh and revocation (increment 5)**
+
+Proposed with increment 5, for review with D74 to D76. Invariants 20 to
+22, the rest of 28, and 30 are this increment's too; these say what
+they leave open. 48 to 50 hold only as D75, D74 and D76 are decided.
+Tier 1 (ADR-0003) is marked; each tier-1 invariant records its mutant
+in its model test's module doc.
+
+44. (tier 1) A refresh runs its checks in the order of "Refresh with
+    rotation": client authentication; the token's digest read (unknown,
+    another client's, or of a revoked grant: `invalid_grant`); reuse (a
+    used token revokes its grant, `refresh_reused`); the token's own
+    expiry; scope and resource; then the audit write; then
+    `rotate_refresh`. Reuse is found before expiry, so a used token
+    that has expired still revokes. The write comes before the
+    rotation, so a refresh the audit rejects leaves the presented token
+    unspent and the grant as it was. Each position is tested. A refresh
+    that succeeds answers a new refresh token, and the presented one is
+    used from then on (D11). A refresh token expires at the earlier of
+    its own lifetime and the grant's absolute end (D6).
+45. (tier 1) Revocation is ordered by the subject's generation in the
+    store, never by a timestamp (D12). Once `revoke_subject` returns,
+    every grant created before it, and every token of such a grant, is
+    refused; a grant created after it is not. This holds for a sign-in
+    racing `revoke_subject`, a refresh in flight across it, two grants
+    made at the same instant on the host clock, and a host clock set
+    back across the revocation. A service account's token carries the
+    generation read when it is issued, ordered the same way. `jf_grant`
+    and `jf_gen` are read only from janiform's own tokens.
+46. (tier 1) An entry is written to the revocation list only while a
+    token it could match may still be accepted: a `(iss, jti)` entry
+    only for janiform's own issuer and a live token, kept until that
+    token's `exp` + 60 s; a grant or subject entry until its record's
+    `live_until`, and none once that has passed. A subject has one
+    entry, its newest cutoff. Live entries never exceed 3 × (`I` × `T`
+    + `B`), with `T` the access token lifetime + 60 s, whatever is
+    issued and revoked; a count above it is logged at `error` (D12a).
+47. (tier 1) A revocation made through an instance is refused by that
+    instance's validator from the next request on, and by another
+    instance once its next poll or notice has succeeded. The
+    validator reads no store on a request (D24). The list's age runs
+    from its last successful poll, on the monotonic reading; a failed
+    poll keeps the old list and its age. Past the maximum trusted age
+    (default 30 s), the instance still refuses every entry it holds
+    until that entry expires. A revocation it has not seen is then
+    accepted until the token's `exp`, by default; with fail-closed
+    chosen, every bearer request is refused with 503, never
+    `invalid_token`, until a poll succeeds.
+48. (Conditional on D75.) A confidential client's refresh is charged
+    at client authentication, as every request is (D35). A public
+    client's refresh is charged nothing until steps 2, 4 and 5 have
+    passed, then once, to the deployment's bucket and the client's
+    share together, or for a CIMD client its principal's share (D57).
+    Over either, or with its clock disputed, it answers 503 with
+    `Retry-After`, the presented token unspent and the grant as it
+    was. A reuse (step 3) is never charged. A public client's `/revoke`
+    with an access token is charged the same way, once the token is
+    found to be janiform's, live and this client's; over the limit it
+    answers 503 with `Retry-After` and has revoked nothing (D12a).
+49. (Conditional on D74.) `/token` makes no outbound request for a
+    CIMD client's refresh (D63). A CIMD client gets a refresh token
+    only when the document validated at its `/authorize` listed
+    `refresh_token` in `grant_types`. When a later `/authorize` fetches
+    that id's document and refuses it because its `client_id` is not
+    the id fetched, every grant of that id is revoked, through
+    `revoke_client`, before the error page is answered, and no later
+    refresh of any of them succeeds.
+50. (Conditional on D76.) A refresh checks invariant 6 against the
+    configuration of the instance that answers it. A refreshed token's
+    scope is the grant's, or the narrower one asked, less every name
+    the declaration no longer declares or the client may no longer
+    have, with no error for what was dropped. A resource the client may
+    no longer have, or the server no longer issues for, is
+    `invalid_target`. A client no longer registered is `invalid_client`
+    at step 1. A refresh never widens a grant.
+
 **RFC 8725, JWT best current practices**
 
 One row per practice of RFC 8725 section 3, and the section 2 threats
@@ -2138,6 +2214,20 @@ clock set back across a revocation; each ordered by the subject
 generation, never by a timestamp. Also a stale list (keeps refusing
 what it holds, falls back to `exp` or fails closed, as configured) and
 an overflowing one.
+Proposed with it: invariants 44 to 50 and D74 to D76, each of D74 to
+D76 a question for the maintainer. Out, as decided: a grace window for
+a retried refresh (D11), Postgres (6), mTLS (7), introspection and
+DPoP. Tests prove: the refresh steps' order, each position beside a
+refresh that succeeds (44); the grant-family model above (20, 21, 44);
+the ordering cases above through `revoke_subject` (45); the list's
+entries, their expiry and the bound, by charging the most the bucket
+allows and revoking each token three ways (46); a stale list on
+`ManualClock`, both host choices (47); the refresh charge and its 503
+(48); a CIMD client's refresh over the fake transport (49); a refresh
+through a second instance with a narrower configuration over the same
+stores (50); `Reject` at a refresh and at `/revoke` (28); and the
+`GrantStore` contract, run against `MemoryGrantStore` through the
+harness a host runs against its own store (20, 30, 45, 46).
 
 **6. A Postgres store** (**Decided (D30)**). A `GrantStore` and
 `SigningKeyStore` adapter for Postgres: compare-and-set as conditional
@@ -2235,7 +2325,7 @@ reasoning.
 | D60 | Fetch bounds | Proposed (increment 4): 5,120 bytes by default (the draft's number, section 10.11), with a host-settable maximum, a document of exactly the cap read and a longer one refused; connect 3 s and total 5 s, the body included, since a browser waits (ADR-0005's provider timeouts are too slow here); at most 16 fetches in flight per instance, a request over it 503; after a failed attempt (a fetch error or a refused document), none other for that `client_id` within 10 s on the host clock, stamped before the await, so a fetch whose caller went away still counts. When the fetch answers a valid document, the stamp's hold is released, and the stamp stays, with its fetch window and count (D72). So a document that may not be reused (D61) can be fetched again at the next sign-in, rather than a failure-length hold following every fetch. The release does not prevent a lockout: anyone who sends `/authorize` for such an id 50 times in 10 s spends the fetch cap below, and that client's users get 503 until the window ends, which D73 accepts. The in-flight cap and the shared fetch bound how many fetches run at once, and the fetch cap how often: at most 50 fetches of one `client_id`'s document, revalidations included, in a window of 10 s from its first, whatever its headers ask, and past it 503 (D72); at most 1,000 attempts remembered per instance, the fetch cap's counts among them, the oldest forgotten first, with no request's work depending on how many are held (a forgotten id may be fetched again inside its interval, and starts a new count, still under the in-flight cap); concurrent requests for one id share one fetch; no decompression. Trade-off, the 16 slots: about 3 requests a second of distinct ids at hosts that drip their answer for the full 5 s fill them, so every client whose document is not cached gets 503 meanwhile; cached clients and pre-registered ones are unaffected. Trade-off, name lookups: each runs on its own OS thread, which outlives the timeout of the fetch that started it. At most 16 lookup threads are alive at once per `Setup`, shared by every composition built from it, each with an in-flight cap of its own of the same number, and a fetch makes one lookup; a thread holds its place until it ends, not until its fetch is cancelled or its answer is sent, and a fetch that finds all 16 held fails at once as no connection, 503 (invariant 36), whichever composition's fetches hold them. So a nameserver that never answers keeps at most 16 threads alive, and while it does, a fetch whose slot a cancelled fetch freed gets 503 until the system resolver gives up on one of them. A thread holds its permit as long as the system resolver takes to give up, which under glibc's documented defaults (resolv.conf(5): timeout 5 s, attempts 2) is at least about 10 s for each nameserver and each name it tries, and the search list can add names (the id's host as given, and with a suffix); so ids under a domain whose nameserver drops queries, at about 16 per such wait, keep all 16 held | Security invariants |
 | D61 | Caching documents | Proposed (increment 4): `no-store` and `private` mean "do not keep", as the cache is shared between people; `no-cache` means "keep, and revalidate before each reuse" (D72); otherwise `s-maxage`, then `max-age`, on the host clock; with neither, 5 minutes; every lifetime held between a floor of 60 s and a ceiling of 1 h (so `max-age=0` is kept 60 s); at most 1,000 entries per instance; errors and invalid documents never cached; an expired entry never used, even when the refetch fails (the draft, section 6.1), except on a 304 to its conditional request (D72). Within the attempt interval of a failed attempt, or past the fetch cap, with nothing reusable, the request is answered 503 without a fetch; a valid document that may not be reused is fetched again at each request, under the fetch cap (D60, D72) | Security invariants |
 | D62 | A redirect from the document's URL | Proposed (increment 4): settled by the draft (section 6): any 3xx is an error, and no second request is made | Security invariants |
-| D63 | `/token` for a CIMD client | Proposed (increment 4): no fetch at `/token`, an unauthenticated endpoint that should cause no outbound request. A `client_id` that passes D64 with CIMD on, and names no pre-registered client, is taken as method `none`; step 3 (the code was issued to this id) and PKCE do the rest. Revisited in increment 5, where the draft's section 6.1 bears on refresh tokens and a changed document | Request flows |
+| D63 | `/token` for a CIMD client | Proposed (increment 4): no fetch at `/token`, an unauthenticated endpoint that should cause no outbound request. A `client_id` that passes D64 with CIMD on, and names no pre-registered client, is taken as method `none`; step 3 (the code was issued to this id) and PKCE do the rest. Revisited in increment 5, where the draft's section 6.1 bears on refresh tokens and a changed document (D74) | Request flows |
 | D64 | `client_id` syntax | Proposed (increment 4): the draft's section 3 (`https`, no userinfo, a path other than `/`, no dot segments, no fragment), and further: no query; the string must equal its own parse (`Url::as_str`), so an uppercase host, `:443`, `/a/../b` or a trailing space is refused, without janiform normalizing (the draft: "MUST NOT normalize"); at most 2,048 bytes; not the issuer, not on the issuer's origin, not the upstream issuer (section 10.1); a host given as an IP literal in D59's refused table is refused here, so such an id is never recorded against the attempt interval or fetched (the fetch checks it again). A pre-registered id of that shape stays pre-registered | Security invariants |
 | D65 | Document fields | Proposed (increment 4): `client_id`, `redirect_uris` and a `client_name` required (the MCP specification's MUST), the name not empty once D67's cleaning has removed what a consent page would not show. Each redirect URI `https`, or `http` on a loopback host (`localhost`, `127.0.0.1`, `[::1]`), written as it parses, with no fragment or userinfo; custom schemes refused; 1 to 16 of them, each at most 2,048 bytes (janiform's choice). `grant_types` filtered to `authorization_code` (`refresh_token` waits for increment 5), `response_types` to `code`, each defaulting as RFC 7591 says when absent; nothing left is `invalid_client`. Unknown members ignored; `client_uri`, `policy_uri` and `tos_uri` not shown; `software_statement` not read | Security invariants |
 | D66 | `private_key_jwt` for a CIMD client | Proposed (increment 4): not in increment 4 (D15, "public only at first"). A document declaring only methods janiform does not support for CIMD is `invalid_client` (the draft, section 5); keys in a document that also declares `none` are not used. To confirm with the maintainer beside D55 and D56 | ADR-0016 |
@@ -2246,6 +2336,9 @@ reasoning.
 | D71 | A CIMD id that is also pre-registered | Proposed (increment 4): the pre-registered client wins and nothing is fetched; `Clients::new` is unchanged | ADR-0016 |
 | D72 | A document that may not be reused, and how often it is fetched | **Decided:** three rules. First, `no-store` and `private` are never kept, and the document is fetched at every sign-in: janiform's cache answers every person's sign-in, so it is a shared cache, which must not reuse a `private` response (RFC 9111, sections 3, 5.2.2.5 and 5.2.2.7); either wins over every other directive. Second, `no-cache` is kept with its `ETag` and `Last-Modified`, and before each reuse janiform sends a conditional `GET`, `If-None-Match` and `If-Modified-Since`, both when both are held (section 4.3.1); a 304 reuses the stored document, under the 304's `Cache-Control`, or the stored one's when it gives none; a 200 replaces it, validated as any fetch is; with no validator, nothing is kept and the next fetch is whole. Any expired entry with a validator is revalidated the same way. A 304 to a request that sent no validator is a fetch error, 400, and so is a 304 that says `no-store` or `private`, answered 503 as transient (invariant 36), since the stored document is dropped and the next fetch is whole. A validator is kept only when given once, as visible ASCII, and at most 256 bytes. D61's floor still holds, so `max-age=0` is kept 60 s. Third, at most 50 fetches of one `client_id`'s document, revalidations included, in a window of 10 s from its first, whatever its headers ask (the draft, section 6.2): five a second, more than a handful of people signing in to one client at once, whose requests share a fetch in flight anyway. Past it, 503, never a stored document the headers forbid reusing, and never a queue. The counts live in D60's attempt stamps, under its bound of 1,000; an id forgotten at the bound starts a new count. The cap is per `client_id`, not per host: ids free to mint on one host each have their own. Any sender can spend it, and a client's users then get 503 until the window ends (D73) | Security invariants |
 | D73 | Who can spend a client's fetch cap | **Decided:** accepted for this release, as the price of bounding fetches. The fetch cap (D72) is per `client_id`, and any sender can spend it: one sender at about five `/authorize` requests a second for a client whose document may not be reused (`no-store` or `private`, or `no-cache`, whose revalidations count) keeps that client's users on the 503 page while it keeps sending. Without the cap, that sender would make janiform fetch from the client's host as fast as it sends. janiform has no per-sender limit of its own. Before a deployment faces the internet, it must put a per-sender limit on `/authorize` at the host's edge, reusing the ingress protection it already has, so that a sender is stopped before its requests spend the shared fetch budget ("Threats considered", "Denial of service, availability") | Security invariants |
+| D74 | A CIMD client's document changes after sign-in | Proposed (increment 5), a question for the maintainer: no fetch at `/token`, for a refresh as for a code (D63 stands). A refresh token only where the document validated at `/authorize` listed `refresh_token` in `grant_types`; D65's filter keeps it beside `authorization_code`, which is still required. A later `/authorize` whose fetch is refused because the document's `client_id` is not the id fetched revokes every grant of that id, through a new store operation, `revoke_client(client)`, which writes a grant entry for each grant whose `live_until` is ahead (invariant 49). Revisits D63 and D65, both still Proposed. Its spec rows are pending the janiform#60 strategy (Lina's question (b) there) | Request flows; ADR-0016 |
+| D75 | Charging a public client's refresh | Proposed (increment 5), a question for the maintainer: as D49 does for a code, nothing until steps 2, 4 and 5 pass, then the deployment's bucket and the client's share together, or a CIMD client's principal's share (D57). Over either, 503 with `Retry-After`, the token unspent: unlike D49's spent code, rotation has not run, so the same request can succeed later. A reuse is never charged. A public client's `/revoke` with an access token is charged the same way, once the token is found to be janiform's, live and this client's, and over the limit revokes nothing (D12a). A confidential client is charged at authentication (D35) (invariant 48). Its spec rows are pending the janiform#60 strategy (Lina's question (b) there) | Request flows; The stores |
+| D76 | A refresh after the host narrows a client's allowance or the declaration | Proposed (increment 5), a question for the maintainer: refresh step 5 also checks invariant 6 against the configuration of the instance that answers. The scope narrows silently to the names still declared and still allowed the client; an asked name outside the grant is still `invalid_scope`. A resource the client may no longer have, or no longer configured, is `invalid_target`. A client no longer registered is `invalid_client` at step 1 (invariant 50). Its spec rows are pending the janiform#60 strategy (Lina's question (b) there) | Request flows; ADR-0015 |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires
