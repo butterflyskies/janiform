@@ -752,6 +752,13 @@ pub trait GrantStore: Send + Sync + 'static {
     /// [`GrantStore::activate_grant`]: a `next` naming another changes
     /// nothing, and `next` is dead at that end even when its own
     /// `expires_at` is later.
+    ///
+    /// Sizing: a used digest is kept until its grant's absolute end, so a
+    /// reuse is found for as long as the grant could live (D11). The
+    /// store holds one per rotation per live grant; every rotation is
+    /// charged to the issuance limit, so across the deployment that is at
+    /// most `I` × the grant lifetime + `B` digests (design page, "Refresh
+    /// with rotation"). It is a bound to size for, not a cap to enforce.
     fn rotate_refresh<'a>(
         &'a self,
         presented: &'a TokenDigest,

@@ -42,7 +42,7 @@ revocation: `refresh(digest) -> Option<RefreshView>`,
 Reused { grant } | Unknown`, `issue_service(issuer, subject,
 live_until) -> generation`, `revoke_subject(issuer, subject, now) ->
 SubjectRevocation`, `revoke_client(client, now) -> Vec<Revocation>`
-(D74, proposed), `revoke_token(issuer, jti, until)` and
+(D74, proposed), `revoke_token(issuer, jti, until, now)` and
 `revocations_since(cursor, now) -> RevocationPage`, with `RefreshIssue`,
 `Revocation` and `RevocationCursor`; `take_code` answers `Fresh { code,
 generation }`, `revoke_grant(grant, now)` answers the entry it wrote,
@@ -126,7 +126,11 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     the grant and returns `Reused { grant }`, whether or not the used
     token has expired since. Used refresh-token digests are kept until
     the grant's absolute end, the `grant_ends_at` stored at activation,
-    which a rotation's `next` cannot move.
+    which a rotation's `next` cannot move (D11). That is a sizing bound
+    a host's store must meet, not a cap: one used digest per rotation
+    per live grant, at most `I` × grant lifetime + `B` across the
+    deployment, since every rotation is charged to the issuance limit
+    (design page, "Refresh with rotation").
   - `revoke_grant(grant, now) -> Option<Revocation>`: once it returns
     `Ok`, no `rotate_refresh` on that grant succeeds, and a `Pending`
     grant never activates. Revocation is sticky. In the same step it
@@ -147,7 +151,9 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     "Two boundaries").
   - `revoke_client(client, now) -> Vec<Revocation>` revokes every grant
     of that client, as `revoke_grant` does each (D74, proposed).
-  - `revoke_token(issuer, jti, until)` writes a token entry, and
+  - `revoke_token(issuer, jti, until, now)` writes a token entry, and
+    may forget the entries dead at `now` in the same step, as the
+    other writers may; and
     `revocations_since(cursor, now) -> RevocationPage` reads the entries
     written after `cursor` that are live at `now`, with the cursor to ask
     with next (D12).

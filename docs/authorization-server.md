@@ -601,6 +601,17 @@ lifetime (default 30 days, D6). The digests of used refresh tokens are
 kept until the grant's absolute end, so step 3 can find any of them for
 as long as the grant could live.
 
+That is a sizing bound for the store, not a cap it enforces: it holds
+one used digest per rotation of each live grant until that grant's
+end (`MemoryGrantStore` forgets a revoked grant's sooner), and a grant
+that refreshes every few minutes for 30 days holds thousands. Every rotation is charged to the issuance
+limit (D35, D75), so the used digests held across the deployment are at
+most `I` × grant lifetime + `B`: 100 × 30 days + 1,000, about 2.6 ×
+10⁸ at the defaults, each a 32-byte digest with its expiry and flag.
+That is the worst case the limit allows, not a figure to expect; a
+host's store is sized for its own refresh rate times the grant
+lifetime, and `MemoryGrantStore` holds them in process memory.
+
 ### Revocation (increment 5)
 
 `POST {issuer}/revoke` (RFC 7009) with `token` and optionally
@@ -718,10 +729,17 @@ kind (its `jti`, its grant, its subject), so live entries ≤ 3 × the JWTs
 issued in the last `T` = access token lifetime + 60 s, ≤ 3 × (`I` × `T` +
 `B`). The factor 3 is carried in the bound, not removed by
 deduplication in code.
-Entries are fixed-size: `(iss, jti)` holds janiform's own 16-byte `jti`
-(entries are written only for its own issuer), a grant id is 16 bytes,
-and a subject cutoff holds a 16-byte hash of `(iss, sub)` and a
-generation; each with an expiry. The ceiling in memory is that count
+Entries are not fixed-size as built: the list in memory keys each kind
+by string, as the store's `Revocation` carries it. A token entry is
+keyed by janiform's own `jti`, 16 random bytes as 22 base64url
+characters (entries are held only for its own issuer, so the issuer is
+not held per entry); a grant entry by its grant id, 32 random bytes as
+43 characters; a subject cutoff by the issuer and subject strings as
+given, with a generation, so its size follows the upstream's `sub` (or
+the client id, for a service account). Each has an expiry. The design
+planned fixed 16-byte keys and a hash of `(iss, sub)`; a store or a
+later list may take that shape, and the count bound below is the same
+either way. The ceiling in memory is that count
 times the measured size of one slot in the map, times the number of
 snapshots alive at once. `ArcSwap` does not limit that number to two:
 a reader holding an old snapshot keeps it alive through later swaps.
@@ -745,7 +763,20 @@ back to `exp` (default), or, if the host chose fail-closed, every bearer
 request is refused until the list is fresh again. A fail-closed host
 should know what it chooses: recovery is a complete reload, not a new
 sign-in, so the refusals are 503, never an invalid token that sends
-clients into a login loop. **Acceptance work for increment 5:** the
+clients into a login loop.
+
+As built in increment 5 nothing drives the poll: what does is open
+(#71, Decision 1). A list never polled is stale from start-up, so
+fail-closed would refuse every bearer request, and
+`with_authorization_server` refuses it
+(`ConfigError::FailClosedWithoutPollDriver`) until the poll has a
+driver. Until then a revocation reaches only the instance that made it,
+and an instance's list starts empty when it starts: after a restart it
+accepts a revoked access token until the token's `exp`, though a
+revoked grant still refreshes nowhere, since that is the store's
+record.
+
+**Acceptance work for increment 5:** the
 backing store's own capacity under churn, using the host's existing
 limits where they suffice, and a test that tries to exceed `3 × (I × T + B)`
 through issuance.
@@ -755,7 +786,11 @@ for it, `exp` is the bound.
 
 The answer is 200 with an empty body in every case above (RFC 7009
 section 2.2), so the endpoint does not reveal whether a token existed.
-An unauthenticated confidential client gets `invalid_client`.
+An unauthenticated confidential client gets `invalid_client`. A request
+with no `token`, or an empty one, is `invalid_request`, 400, after
+client authentication: RFC 7009 section 2.1 makes `token` REQUIRED,
+and errors are answered as RFC 6749 section 5.2 says. Every answer
+carries `Cache-Control: no-store` (invariant 26).
 
 A host can also revoke every grant of a principal (`revoke_subject`, new),
 for example when the company deprovisions a person; see
@@ -1119,12 +1154,12 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 | `take_code(digest, grant, now) -> Fresh { code, generation } \| Redeemed { grant } \| Unknown \| AtCapacity` | one linearizable step: at most one caller gets `Fresh`, and for it the code becomes a tombstone `Redeemed { grant }` and a grant record with that id appears as `Pending`, at the subject's generation read in the same step, which `Fresh` answers for the first access token's `jf_gen` (D12); the tombstone lives until the code's expiry. `AtCapacity` when the principal or client already holds the cap of live grants at `now`: the code is spent and no grant appears (answered `invalid_grant`, recorded `grant_capacity`). A grant is live until it is revoked, and a `Pending` one no longer than its code's expiry plus 60 s, an `Active` one no longer than its `live_until` (D47); a store may forget a grant once it is not live |
 | `activate_grant(grant, refresh, live_until) -> Activated \| Revoked` | compare-and-set `Pending → Active`, storing the first refresh token, if any, and `live_until` (D12a) in the same step; fails on `Revoked`, and on a grant the store does not hold (one it forgot included). `refresh` is a `RefreshIssue`: the token's digest, its `expires_at` (the earlier of its own lifetime and the grant's absolute end, D6) and the grant's absolute end, `grant_ends_at`, which the store keeps as the grant's. From `live_until` the grant no longer counts toward the cap (D47) |
 | `refresh(digest) -> Option<RefreshView>` | a read, used for the early checks |
-| `rotate_refresh(presented, next, now, live_until) -> Rotated(grant) \| Reused { grant } \| Unknown` | one step: if `presented` is current, unused, unexpired and the grant live, mark it used, make `next` current and raise `live_until` to the max of its old value and the new one (D12a); if it is a used token of a live grant, revoke the grant in the same step, whether or not the used token has expired. `next` is a `RefreshIssue`, as for `activate_grant`; "unexpired" is `now` before `presented`'s `expires_at`. The grant's absolute end is the `grant_ends_at` stored at activation: where `next` names another, activation's wins, so a rotation never moves the end, and a token is dead at that end whatever its own `expires_at` says (D6). Used digests are kept until the grant's absolute end |
+| `rotate_refresh(presented, next, now, live_until) -> Rotated(grant) \| Reused { grant } \| Unknown` | one step: if `presented` is current, unused, unexpired and the grant live, mark it used, make `next` current and raise `live_until` to the max of its old value and the new one (D12a); if it is a used token of a live grant, revoke the grant in the same step, whether or not the used token has expired. `next` is a `RefreshIssue`, as for `activate_grant`; "unexpired" is `now` before `presented`'s `expires_at`. The grant's absolute end is the `grant_ends_at` stored at activation: where `next` names another, activation's wins, so a rotation never moves the end, and a token is dead at that end whatever its own `expires_at` says (D6). Used digests are kept until the grant's absolute end: one per rotation per live grant, at most `I` × grant lifetime + `B` across the deployment ("Refresh with rotation") |
 | `revoke_grant(grant, now) -> Option<Revocation>` | after `Ok`, no rotation of that grant succeeds, and a `Pending` grant never activates: revocation is sticky. In the same step, a grant entry is written when the grant's `live_until` is ahead of `now` (D12a), and answered, so the revoking instance holds it at once; `None` when none was written |
 | `issue_service(issuer, subject, live_until) -> generation` | one linearizable step on a service account's subject record ("Two boundaries"; D12a): raise its `live_until` to the max of its old value and the new one, and answer its generation, the token's `jf_gen` (0 for a subject with no record). Ordered against `revoke_subject` as a take is: after it, the new generation; before it, `live_until` raised in time for the revocation to write the subject's entry |
 | `revoke_subject(issuer, subject, now) -> SubjectRevocation` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12). A subject entry is written when the subject's `live_until` is ahead of `now`, replacing any older one (D12a). Answers the new generation and every entry written |
 | `revoke_client(client, now) -> Vec<Revocation>` | every grant of that client, as `revoke_grant` at `now`, answering every entry written (D74, proposed) |
-| `revoke_token(issuer, jti, until)` / `revocations_since(cursor, now) -> RevocationPage` | the revocation list: an entry is written with its expiry; the read returns the entries written after a cursor that are still live at `now`, with the cursor to ask with next, for the poll (D12) |
+| `revoke_token(issuer, jti, until, now)` / `revocations_since(cursor, now) -> RevocationPage` | the revocation list: an entry is written with its expiry, and the store may forget, in the same step, the entries dead at `now`; the read returns the entries written after a cursor that are still live at `now`, with the cursor to ask with next, for the poll (D12) |
 | `use_assertion(client, jti, exp, now) -> Fresh \| Replayed` | compare-and-set: at most one caller gets `Fresh` for a client's `jti`, which is then refused as `Replayed` until its `exp` (D21) and kept until `exp` + 60 s, so a caller whose clock is ahead cannot drop a use another instance still sees as live. A `jti` is at most 256 bytes (`MAX_JTI_BYTES`). Entries are bounded by the assertions accepted within the maximum assertion lifetime (D34) plus 60 s; where the `/token` bucket (D12a) is charged, and so the bound under load, is D35, below |
 | `charge_issuance(share, limit, instance, now) -> Charged \| Exhausted { retry_after } \| ClockDisputed { behind, retry_after }` | one linearizable step over two token buckets, the deployment's and `share`'s, a pre-registered client's or a principal's (D12a, D35, D57), charged both or neither by every call, a public client's redemption only once its code checks out (D49): each kept as `full_at`, the instant it is full again (none: full); a caller more than 60 s (`MAX_CLOCK_SKEW`) behind the store's clock (the `t` of its last charge) is `ClockDisputed` and moves nothing, until the dispute of its `instance`, measured on that instance's clock, has lasted 60 s with no trusted call (charged or refused) and that instance's `now` is 60 s past its last give-way, if any, when the store gives way (its clock to `now`, every bucket lowered to empty there, and the give-way recorded); a dispute begins again when its instance's `now` is more than 120 s (`DISPUTE_WINDOW`) past its start; otherwise a charge is taken at `t`, the later of `now` and the store's clock; with capacity `C` and interval `T`, a charge fits from `start` = max(`full_at`, `t`) when `start + T − t ≤ C × T`; when it fits both, both become `start + T` and the clock `t`, otherwise nothing more changes and `retry_after` is the longer wait. `retry_after` is the wait on the caller's own clock. No charge lowers a `full_at`. A clock behind by up to 60 s sees the buckets as the clock ahead left them; a clock further off is handled as in D35, below. A share's bucket may be forgotten once full at the store's clock. Of concurrent charges, no more succeed than the buckets hold |
 | `consent` / `put_consent` / `revoke_consent` | remembered consent (D13): a read, and two single writes keyed by principal, client and resource; `put_consent` only for a pre-registered client that is not public (D50) |
@@ -2343,7 +2378,7 @@ reasoning.
 | D73 | Who can spend a client's fetch cap | **Decided:** accepted for this release, as the price of bounding fetches. The fetch cap (D72) is per `client_id`, and any sender can spend it: one sender at about five `/authorize` requests a second for a client whose document may not be reused (`no-store` or `private`, or `no-cache`, whose revalidations count) keeps that client's users on the 503 page while it keeps sending. Without the cap, that sender would make janiform fetch from the client's host as fast as it sends. janiform has no per-sender limit of its own. Before a deployment faces the internet, it must put a per-sender limit on `/authorize` at the host's edge, reusing the ingress protection it already has, so that a sender is stopped before its requests spend the shared fetch budget ("Threats considered", "Denial of service, availability") | Security invariants |
 | D74 | A CIMD client's document changes after sign-in | Proposed (increment 5), a question for the maintainer: no fetch at `/token`, for a refresh as for a code (D63 stands). A refresh token only where the document validated at `/authorize` listed `refresh_token` in `grant_types`; D65's filter keeps it beside `authorization_code`, which is still required. A later `/authorize` whose fetch is refused because the document's `client_id` is not the id fetched revokes every grant of that id, through a new store operation, `revoke_client(client, now) -> Vec<Revocation>`, which writes and answers a grant entry for each grant whose `live_until` is ahead (invariant 49). Revisits D63 and D65, both still Proposed. Its spec rows are pending the janiform#60 strategy (Lina's question (b) there) | Request flows; ADR-0016 |
 | D75 | Charging a public client's refresh | Proposed (increment 5), a question for the maintainer: as D49 does for a code, nothing until steps 2, 4 and 5 pass, then the deployment's bucket and the client's share together, or a CIMD client's principal's share (D57). Over either, 503 with `Retry-After`, the token unspent: unlike D49's spent code, rotation has not run, so the same request can succeed later. A reuse is never charged. A public client's `/revoke` with an access token is charged the same way, once the token is found to be janiform's, live and this client's, and over the limit revokes nothing (D12a). A confidential client is charged at authentication (D35) (invariant 48). Its spec rows are pending the janiform#60 strategy (Lina's question (b) there) | Request flows; The stores |
-| D76 | A refresh after the host narrows a client's allowance or the declaration | Proposed (increment 5), a question for the maintainer: refresh step 5 also checks invariant 6 against the configuration of the instance that answers. The scope narrows silently to the names still declared and still allowed the client; an asked name outside the grant is still `invalid_scope`. A resource the client may no longer have, or no longer configured, is `invalid_target`. A client no longer registered is `invalid_client` at step 1 (invariant 50). Its spec rows are pending the janiform#60 strategy (Lina's question (b) there) | Request flows; ADR-0015 |
+| D76 | A refresh after the host narrows a client's allowance or the declaration | Proposed (increment 5), a question for the maintainer: refresh step 5 also checks invariant 6 against the configuration of the instance that answers. The scope narrows silently to the names still declared and still allowed the client, to nothing if none is left (the refresh is then issued with an empty scope); an asked name outside the grant is still `invalid_scope`. Narrowing is not stored on the grant, which keeps the scope it was granted: an allowance the host restores widens the refreshed scope again at the next refresh, up to the grant's and never past it. A resource the client may no longer have, or no longer configured, is `invalid_target`. A client no longer registered is `invalid_client` at step 1 (invariant 50), and a pre-registered one no longer registered for the refresh grant `unauthorized_client`. Its spec rows are pending the janiform#60 strategy (Lina's question (b) there) | Request flows; ADR-0015 |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires
