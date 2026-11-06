@@ -1,7 +1,8 @@
 //! `POST {issuer}/revoke` (RFC 7009; #25 increment 5; design page,
 //! "Revocation"): it answers alike for a token that exists and one that
 //! does not, and changes only grants of the authenticated client
-//! (invariant 22); a revoked grant, or a revoked access token, never opens
+//! (invariant 22), while a missing `token` is `invalid_request` (RFC
+//! 7009, section 2.1); a revoked grant, or a revoked access token, never opens
 //! the resource again (21, D12); its answers carry `Cache-Control:
 //! no-store` (26); and under `AuditMode::Required` with `Reject`, a
 //! rejected revocation has still revoked, and a rejected refresh returns
@@ -32,13 +33,12 @@ async fn revoke_answers_alike_for_a_token_that_exists_and_one_that_does_not() {
     let a = web_grant(&mut s, 1).await;
     let b = web_grant(&mut s, 2).await;
     let unknown = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    let cases: [(&str, Option<&str>); 6] = [
+    let cases: [(&str, Option<&str>); 5] = [
         (&a.refresh, None),
         (&b.access, Some("access_token")),
         (unknown, None),
         (unknown, Some("refresh_token")),
         ("%%garbage%%", None),
-        ("", Some("access_token")),
     ];
     let mut seen = Vec::new();
     for (token, hint) in cases {
@@ -58,6 +58,37 @@ async fn revoke_answers_alike_for_a_token_that_exists_and_one_that_does_not() {
         "invalid_grant",
     );
     assert_eq!(whoami_with(&s.h, &b.access).await, Err(401));
+}
+
+/// `token` is REQUIRED (RFC 7009, section 2.1): an authenticated request
+/// with none, or with an empty one, is `invalid_request`, 400, no-store
+/// (RFC 6749, section 5.2), and revokes nothing. Client authentication
+/// comes first: an unauthenticated confidential client with no token is
+/// still `invalid_client`.
+#[tokio::test]
+async fn revoke_without_a_token_is_invalid_request_after_client_authentication() {
+    // Invariants 22 and 26.
+    let mut s = setup(Opts::default()).await;
+    let a = web_grant(&mut s, 1).await;
+    let missing: Vec<(String, String)> = vec![("client_id".into(), WEB.into())];
+    for form in [missing, revoke_form(WEB, "", Some("refresh_token"))] {
+        let got = post_revoke(&s.h.router, &form, &[]).await;
+        assert_eq!(
+            got.status,
+            StatusCode::BAD_REQUEST,
+            "{form:?}: {}",
+            got.text()
+        );
+        assert_eq!(got.error().as_deref(), Some("invalid_request"), "{form:?}");
+        assert_eq!(got.header("cache-control"), Some("no-store"), "{form:?}");
+    }
+    let unauthenticated: Vec<(String, String)> = vec![("client_id".into(), CONFIDENTIAL_ID.into())];
+    let got = post_revoke(&s.h.router, &unauthenticated, &[]).await;
+    assert_eq!(got.status, StatusCode::UNAUTHORIZED, "{}", got.text());
+    assert_eq!(got.error().as_deref(), Some("invalid_client"));
+    assert_eq!(got.header("cache-control"), Some("no-store"));
+    // Nothing was revoked.
+    tokens(&refresh(&s.h.router, WEB, &a.refresh).await);
 }
 
 /// A refresh token's revocation revokes its grant with every refresh

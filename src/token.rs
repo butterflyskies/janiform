@@ -948,10 +948,13 @@ async fn refresh_token(
 /// "Revocation"): the client authenticates as at the token endpoint; a
 /// refresh token of its own revokes its grant, an access token of
 /// janiform's own issuer, live and its own, is added to the revocation
-/// list, and anything else changes nothing. Every answer that
-/// authenticated is 200 with an empty body (invariant 22), carrying
-/// `Cache-Control: no-store` (invariant 26), a missing `token` included.
-/// The `Revoke` record is written after the revocation (invariant 28), so
+/// list, and anything else changes nothing. Every answer to a request
+/// that authenticated and carries a `token` is 200 with an empty body,
+/// whatever the token is (invariant 22). A missing or empty `token` is
+/// `invalid_request`, 400, after client authentication (RFC 7009,
+/// section 2.1, where `token` is REQUIRED; RFC 6749, section 5.2). Every
+/// answer carries `Cache-Control: no-store` (invariant 26). The `Revoke`
+/// record is written after the revocation (invariant 28), so
 /// a host's `Reject` replaces the answer and undoes nothing.
 ///
 /// A confidential client is charged at client authentication, as at
@@ -1016,7 +1019,7 @@ async fn revoke(
 
 /// The revocation's checks and its store steps: `Ok` once whatever the
 /// token names is revoked, or when it names nothing this client may
-/// revoke.
+/// revoke; `invalid_request` when there is no token.
 async fn revocation(
     e: &Endpoint,
     headers: &HeaderMap,
@@ -1034,9 +1037,12 @@ async fn revocation(
         )
     };
     facts.client = Some(id.clone());
-    // No token, or an empty one: nothing to revoke, answered alike.
+    // `token` is REQUIRED (RFC 7009, section 2.1): none, or an empty one
+    // (`params` omits a parameter sent with no value), is
+    // `invalid_request` (RFC 6749, section 5.2), after client
+    // authentication.
     let Some(token) = p.get("token") else {
-        return Ok(());
+        return Err(Refused::InvalidRequest.into());
     };
     let store = |err: crate::GrantStoreError| {
         tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
