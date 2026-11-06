@@ -242,8 +242,9 @@ impl GrantStore for Held {
         issuer: &'a IssuerId,
         jti: &'a str,
         until: SystemTime,
+        now: SystemTime,
     ) -> BoxFut<'a, Result<(), GrantStoreError>> {
-        self.inner.revoke_token(issuer, jti, until)
+        self.inner.revoke_token(issuer, jti, until, now)
     }
 
     fn revocations_since<'a>(

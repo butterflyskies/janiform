@@ -440,8 +440,9 @@ mod tests {
             issuer: &'a IssuerId,
             jti: &'a str,
             until: SystemTime,
+            now: SystemTime,
         ) -> BoxFut<'a, Result<(), GrantStoreError>> {
-            self.inner.revoke_token(issuer, jti, until)
+            self.inner.revoke_token(issuer, jti, until, now)
         }
         fn revocations_since<'a>(
             &'a self,
@@ -741,7 +742,7 @@ mod tests {
                 let grant = active(&store, n, &format!("c{n}"), &subject, now, live_until).await;
                 store.revoke_grant(&grant, now).await.unwrap();
                 store
-                    .revoke_token(&IssuerId::new(ISSUER), &format!("j{n}"), live_until)
+                    .revoke_token(&IssuerId::new(ISSUER), &format!("j{n}"), live_until, now)
                     .await
                     .unwrap();
                 store

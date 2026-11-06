@@ -893,7 +893,8 @@ async fn revocation_entries_live_until_their_until([a, b]: [Arc<dyn GrantStore>;
     let own = IssuerId::new(OWN);
     ok(
         "revoke_token",
-        a.revoke_token(&own, "contract-jti", at(T0 + 200)).await,
+        a.revoke_token(&own, "contract-jti", at(T0 + 200), at(T0 + 1))
+            .await,
     )?;
     let svc = SubjectId::new("contract-svc-twice");
     ok(
@@ -962,13 +963,15 @@ async fn revocation_cursor([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
     let own = IssuerId::new(OWN);
     ok(
         "revoke_token",
-        a.revoke_token(&own, "contract-one", at(T0 + 300)).await,
+        a.revoke_token(&own, "contract-one", at(T0 + 300), at(T0))
+            .await,
     )?;
     let first = ok("revocations_since", b.revocations_since(None, at(T0)).await)?;
     ensure!(first.entries.len() == 1, "the first read: {first:?}");
     ok(
         "revoke_token",
-        a.revoke_token(&own, "contract-two", at(T0 + 300)).await,
+        a.revoke_token(&own, "contract-two", at(T0 + 300), at(T0))
+            .await,
     )?;
     let second = ok(
         "revocations_since",

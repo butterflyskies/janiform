@@ -1101,7 +1101,7 @@ async fn revocation(
         .unwrap_or(own.exp);
     let issuer = IssuerId::new(issuer);
     grants
-        .revoke_token(&issuer, &own.jti, until)
+        .revoke_token(&issuer, &own.jti, until, now)
         .await
         .map_err(store)?;
     e.server.revocations.add_all([Revocation::Token {

@@ -688,8 +688,9 @@ macro_rules! delegate_refresh_ops {
             issuer: &'a janiform::IssuerId,
             jti: &'a str,
             until: std::time::SystemTime,
+            now: std::time::SystemTime,
         ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
-            self.$inner.revoke_token(issuer, jti, until)
+            self.$inner.revoke_token(issuer, jti, until, now)
         }
 
         fn revocations_since<'a>(

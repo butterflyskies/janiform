@@ -180,8 +180,9 @@ macro_rules! wrapper {
                 issuer: &'a IssuerId,
                 jti: &'a str,
                 until: SystemTime,
+                now: SystemTime,
             ) -> BoxFut<'a, Result<(), GrantStoreError>> {
-                self.0.revoke_token(issuer, jti, until)
+                self.0.revoke_token(issuer, jti, until, now)
             }
 
             fn revocations_since<'a>(
@@ -558,7 +559,7 @@ async fn revocation_entries_live_until_their_until_and_a_subject_holds_one() {
     );
     let issuer = IssuerId::new("https://app.test/oauth");
     store
-        .revoke_token(&issuer, "jti-1", at(T0 + 200))
+        .revoke_token(&issuer, "jti-1", at(T0 + 200), at(T0 + 1))
         .await
         .unwrap();
     let alice = SubjectId::new("alice");
@@ -623,13 +624,13 @@ async fn a_poll_after_a_cursor_reads_only_what_came_after() {
     let store = memory();
     let issuer = IssuerId::new("https://app.test/oauth");
     store
-        .revoke_token(&issuer, "one", at(T0 + 300))
+        .revoke_token(&issuer, "one", at(T0 + 300), at(T0))
         .await
         .unwrap();
     let first = store.revocations_since(None, at(T0)).await.unwrap();
     assert_eq!(first.entries.len(), 1);
     store
-        .revoke_token(&issuer, "two", at(T0 + 300))
+        .revoke_token(&issuer, "two", at(T0 + 300), at(T0))
         .await
         .unwrap();
     let second = store

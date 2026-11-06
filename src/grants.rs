@@ -812,12 +812,15 @@ pub trait GrantStore: Send + Sync + 'static {
     ) -> BoxFut<'a, Result<Vec<Revocation>, GrantStoreError>>;
 
     /// Writes a `(issuer, jti)` entry to the revocation list, kept until
-    /// `until`, the token's `exp` + 60 s (D12; invariant 46).
+    /// `until`, the token's `exp` + 60 s (D12; invariant 46). `now` is the
+    /// caller's host clock, as the other writers take it: a store may
+    /// forget, in the same step, every entry no longer live at `now`.
     fn revoke_token<'a>(
         &'a self,
         issuer: &'a IssuerId,
         jti: &'a str,
         until: SystemTime,
+        now: SystemTime,
     ) -> BoxFut<'a, Result<(), GrantStoreError>>;
 
     /// The revocation list's entries written after `cursor` (every live
@@ -1844,12 +1847,17 @@ impl GrantStore for MemoryGrantStore {
         issuer: &'a IssuerId,
         jti: &'a str,
         until: SystemTime,
+        now: SystemTime,
     ) -> BoxFut<'a, Result<(), GrantStoreError>> {
-        self.codes().write(Revocation::Token {
-            issuer: issuer.clone(),
-            jti: jti.to_string(),
-            until,
-        });
+        {
+            let mut held = self.codes();
+            held.forget_dead_entries(now);
+            held.write(Revocation::Token {
+                issuer: issuer.clone(),
+                jti: jti.to_string(),
+                until,
+            });
+        }
         Box::pin(async move { Ok(()) })
     }
 
@@ -1931,6 +1939,45 @@ mod tests {
         store
             .assertions()
             .contains_key(&(client.to_string(), jti.to_string()))
+    }
+
+    /// `revoke_token` forgets the entries dead at its `now`, as the other
+    /// writers do, so a run of access token revocations alone does not
+    /// keep dead entries until some other writer or a poll comes. An entry
+    /// is dead at its `until`, and kept until then. The contract only
+    /// allows forgetting, so no answer can show it; this reads the list.
+    #[tokio::test]
+    async fn revoke_token_forgets_the_entries_dead_at_its_now() {
+        let store = MemoryGrantStore::default();
+        let own = IssuerId::new("https://app.test/oauth");
+        let held = |store: &MemoryGrantStore| -> Vec<String> {
+            store
+                .codes()
+                .revocations
+                .iter()
+                .filter_map(|(_, e)| match e {
+                    Revocation::Token { jti, .. } => Some(jti.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        store
+            .revoke_token(&own, "first", at(1_000), at(900))
+            .await
+            .unwrap();
+        // One nanosecond before `first`'s until: kept.
+        let before = at(1_000) - Duration::from_nanos(1);
+        store
+            .revoke_token(&own, "second", at(2_000), before)
+            .await
+            .unwrap();
+        assert_eq!(held(&store), ["first", "second"]);
+        // At its until: forgotten.
+        store
+            .revoke_token(&own, "third", at(2_000), at(1_000))
+            .await
+            .unwrap();
+        assert_eq!(held(&store), ["second", "third"]);
     }
 
     /// The store's entries stay bounded: a use is forgotten once a call's
