@@ -11,20 +11,38 @@ release has to change.
   to D76, proposed). `grant_type=refresh_token` at `/token`, rotating
   on every use, a used token revoking its grant even once expired (D11);
   a redemption answers a refresh token where its code may (D11, D74).
-  `POST {issuer}/revoke` (RFC 7009) for refresh and access tokens, and
-  `Janiform::revoke_subject`, with `RevokeError`. Janiform's own
-  validator refuses what its handle's revocation list holds (D12, D24);
-  the list is filled by this handle's revocations, and its poll of the
-  store is not driven yet (D24, open), so a revocation made through
-  another instance is refused there only by the token's `exp` and the
-  grant's state. A CIMD document naming another `client_id` revokes
-  every grant of its id (D74). `Client::refresh_token` registers a
-  client for the grant; `AuthorizationServerConfig::with_refresh_token_ttl`
+  A pre-registered client no longer registered for the grant is
+  `unauthorized_client`; a refresh narrows silently to what the client
+  may still have, to an empty scope if nothing is left, and the grant
+  keeps its scope, so a restored allowance widens the next refresh again
+  (D76). `POST {issuer}/revoke` (RFC 7009) for refresh and access
+  tokens: 200 with an empty body for any token, known or not, and
+  `invalid_request` for a missing or empty `token`, after client
+  authentication. `Janiform::revoke_subject(issuer, subject)` answers
+  `Result<(), RevokeError>`. Each revocation writes an
+  `AuditPoint::Revoke` record after it is made (D27): `/revoke`,
+  `revoke_subject`, and D74's below. Janiform's own validator refuses
+  what its handle's revocation list holds (D12, D24).
+  **Until the poll driver lands (#71, Decision 1), a revocation reaches
+  only the instance that made it**: nothing polls the store's list, so
+  another instance accepts a revoked access token until its `exp`, and
+  an instance's list starts empty after a restart, so a restarted
+  instance accepts every access token revoked before it started until
+  that token's `exp`. A revoked grant refreshes nowhere, since that is
+  the store's record. A CIMD document naming another `client_id`
+  revokes every grant of its id (D74). `Client::refresh_token` registers
+  a client for the grant; `AuthorizationServerConfig::with_refresh_token_ttl`
   (`DEFAULT_REFRESH_TOKEN_TTL`, 7 days), `with_grant_ttl`
-  (`DEFAULT_GRANT_TTL`, 30 days), `with_revocation_max_age`
-  (`DEFAULT_REVOCATION_MAX_AGE`, 30 s) and `with_stale_revocations`
-  (`StaleRevocations`, `FallBackToExp` by default), each refused as
-  `ConfigError::ZeroDuration` when zero; the store's types
+  (`DEFAULT_GRANT_TTL`, 30 days) and `with_revocation_max_age`
+  (`DEFAULT_REVOCATION_MAX_AGE`, 30 s), each refused as
+  `ConfigError::ZeroDuration` when zero, and `with_stale_revocations`
+  (`StaleRevocations`, `FallBackToExp` by default; `FailClosed` is
+  refused as `ConfigError::FailClosedWithoutPollDriver` until the poll
+  has a driver, since a list never polled is stale from start-up and
+  every bearer request would be 503). Used refresh digests are kept
+  until their grant's end, one per rotation per live grant, which a
+  host's store sizes for (design page, "Refresh with rotation"). The
+  store's types
   `RefreshIssue`, `RefreshView` (with `grant_ends_at`, the end a
   rotation's next token keeps), `RefreshRotation`, `Revocation`,
   `RevocationCursor`, `RevocationPage` and `SubjectRevocation`, built in
@@ -495,29 +513,48 @@ release has to change.
   from the document it validated, since `/token` fetches nothing (D63).
   A host's store keeps it with the code and answers it from
   `take_code`; a struct literal adds the field.
-- `AuditPoint` gains `Revoke` (D27; #25 increment 5): a host's `match`
-  on it adds the arm.
-- `GrantStore` gains `refresh`, `rotate_refresh`, `revoke_subject`,
-  `revoke_client`, `revoke_token` and `revocations_since` (#25
-  increment 5; D12, D74), and `activate_grant` takes
-  `refresh: Option<RefreshIssue>`, the digest with its expiry and the
-  grant's absolute end, in place of `Option<TokenDigest>`. A host's
-  store implements each; `revoke_grant`'s contract adds the grant entry
-  it writes to the revocation list (D12a).
-- `GrantStore::revoke_grant` takes `now` and answers
-  `Option<Revocation>`, the entry it wrote, in place of `()`;
-  `revoke_client` takes `now` too and answers the entries it wrote; and
-  `revoke_subject` answers a `SubjectRevocation`, the new generation with
-  the entries it wrote, in place of the generation alone (#25 increment
-  5; D12a, invariant 47). An entry is written only while its record's
-  `live_until` is ahead, which needs an instant from the host clock, and
-  the revoking instance holds what was written at once. A host's store
-  passes `now` through and answers what it wrote.
-- `GrantStore` gains `issue_service(issuer, subject, live_until)` (#25
-  increment 5; D12, D12a, invariant 45): a service account's token has
-  no grant, so its issuance raises the subject record's `live_until` and
-  reads its generation in one step, ordered against `revoke_subject` as
-  a code's take is. A host's store implements it.
+- `AuditPoint` gains `Revoke` (D27; #25 increment 5), written by
+  `POST {issuer}/revoke`, `Janiform::revoke_subject` and `/authorize`'s
+  D74 revocation. `AuditPoint` is not `#[non_exhaustive]`, so a host's
+  exhaustive `match` on it adds the arm.
+- `ConfigError` gains `FailClosedWithoutPollDriver` (#25 increment 5),
+  returned by `with_authorization_server` for
+  `StaleRevocations::FailClosed` until the revocation list's poll has a
+  driver (#71, Decision 1). `ConfigError` is not `#[non_exhaustive]`: a
+  host's exhaustive `match` adds the arm.
+- `GrantStore` gains seven required methods, none with a default body,
+  so a host's store implements each (#25 increment 5; D11, D12, D12a,
+  D74; invariants 20 and 45 to 47):
+  - `refresh(digest) -> Option<RefreshView>`, the read for a refresh's
+    early checks;
+  - `rotate_refresh(presented, next, now, live_until) ->
+    RefreshRotation`, one linearizable step, revoking the grant on a
+    reuse; used digests are kept until the grant's absolute end, one
+    per rotation per live grant, a bound to size the store for;
+  - `issue_service(issuer, subject, live_until) -> u64`: a service
+    account's token has no grant, so its issuance raises the subject
+    record's `live_until` and reads its generation in one step, ordered
+    against `revoke_subject` as a code's take is;
+  - `revoke_subject(issuer, subject, now) -> SubjectRevocation`, every
+    grant of the principal revoked and its generation advanced in one
+    step, answering the new generation with the entries written;
+  - `revoke_client(client, now) -> Vec<Revocation>`, every grant of a
+    client, answering the entries written (D74);
+  - `revoke_token(issuer, jti, until, now)`, a token entry kept until
+    `until`, the token's `exp` + 60 s;
+  - `revocations_since(cursor, now) -> RevocationPage`, the entries
+    written after `cursor` still live at `now`, for an instance's poll.
+  An entry is written only while its record's `live_until` is ahead,
+  which needs an instant from the host clock, and the revoking instance
+  holds what was written at once (invariant 47). A host's store passes
+  `now` through and answers what it wrote.
+- `GrantStore::revoke_grant(grant)` becomes `revoke_grant(grant, now)`
+  and answers `Option<Revocation>`, the grant entry it wrote to the
+  revocation list while the grant's `live_until` is ahead (D12a), in
+  place of `()` (#25 increment 5).
+- `GrantStore::activate_grant` takes `refresh: Option<RefreshIssue>`,
+  the digest with its expiry and the grant's absolute end, in place of
+  `Option<TokenDigest>` (#25 increment 5; D6).
 - `CodeTake::Fresh` is a struct variant, `Fresh { code, generation }`,
   in place of `Fresh(CodeRecord)` (#25 increment 5; D12, invariant 45):
   the take reads the subject's generation in its own step, and the first
