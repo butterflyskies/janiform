@@ -279,6 +279,12 @@ impl RevocationList {
     pub(crate) fn len_at(&self, now: SystemTime) -> usize {
         self.held.load().live_at(now)
     }
+
+    /// Every entry held, live or dead, as the bound counts them.
+    #[cfg(test)]
+    pub(crate) fn held_len(&self) -> usize {
+        self.held.load().len()
+    }
 }
 
 #[cfg(test)]

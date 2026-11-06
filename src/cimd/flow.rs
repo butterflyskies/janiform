@@ -1992,3 +1992,74 @@ async fn a_changed_client_ids_refused_revoke_record_answers_the_hosts_reject() {
         "a refused record undoes no revocation: {after:?}"
     );
 }
+
+/// `/revoke` of an access token forgets, in the same step, the entries
+/// dead at its host clock's `now` (D12a; invariant 46): a token revoked
+/// at T0 is held, dead, past its `exp` + 60 s until the next revocation
+/// at T0 + 361 s, which leaves the list holding that one entry alone. A
+/// `/revoke` that read another time for its add would keep both.
+#[tokio::test]
+async fn revoking_an_access_token_forgets_the_entries_dead_at_its_now() {
+    // Invariant 46 (D12a), on the instance that revokes.
+    let fake = FakeTransport::new();
+    let sessions = Arc::new(MemorySessionStore::default());
+    let grants = Arc::new(MemoryGrantStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let jf = with_server(
+        handle(sessions.clone(), clock.clone()),
+        clients(),
+        grants.clone(),
+    )
+    .with_client_metadata_documents_over(policy(), fake.clone())
+    .unwrap();
+    let server = jf.authorization_server.clone().unwrap();
+    let f = Flow {
+        router: jf.compose(Router::new()).unwrap(),
+        fake,
+        sessions,
+        grants,
+        clock,
+    };
+    f.fake.serve(
+        CIMD,
+        refresh_document(CIMD, "Notes", &[CB]),
+        Some("max-age=60"),
+    );
+    let revoke = |token: String| {
+        let f = &f;
+        async move {
+            let form = [("client_id", CIMD), ("token", token.as_str())];
+            let a = Browser::default()
+                .send(&f.router, "POST", "/oauth/revoke", &[], Some(&form))
+                .await;
+            assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        }
+    };
+    let access_of = |a: &Answer| {
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        a.json()["access_token"].as_str().unwrap().to_string()
+    };
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut alice, CIMD, CB).await;
+    let first = redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await;
+    let refresh = refresh_token_of(&first);
+    assert_eq!(server.revocations.held_len(), 0);
+    // Issued at T0 with the default 300 s lifetime: its entry is kept
+    // until T0 + 360 s.
+    revoke(access_of(&first)).await;
+    assert_eq!(server.revocations.held_len(), 1, "the first token's entry");
+    f.clock.advance(Duration::from_secs(361));
+    let second = redeem(&f, &refresh_form(CIMD, &refresh), &[]).await;
+    assert_eq!(
+        server.revocations.held_len(),
+        1,
+        "the control: nothing between has forgotten the dead entry"
+    );
+    revoke(access_of(&second)).await;
+    assert_eq!(
+        server.revocations.held_len(),
+        1,
+        "the second token's entry alone: the first, dead at this now, is forgotten"
+    );
+    assert_eq!(server.revocations.len_at(f.clock.now()), 1);
+}
