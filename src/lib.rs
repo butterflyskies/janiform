@@ -440,8 +440,12 @@ impl Janiform {
     /// D12; invariant 45). It advances the subject's generation in the
     /// store in the same step: a sign-in ordered after it makes a grant at
     /// the new generation, which passes. This handle's validators refuse
-    /// the revoked tokens from the next request on, and other instances'
-    /// from their next poll (invariant 47). A `Revoke` record follows the
+    /// the revoked access tokens from the next request on (invariant 47).
+    /// Until the revocation list's poll has a driver (#71, Decision 1),
+    /// that refusal is local to this instance and lost on restart: another
+    /// instance, or this one after a restart, accepts a revoked access
+    /// token until its `exp`. No instance refreshes a revoked grant, since
+    /// that is the store's record. A `Revoke` record follows the
     /// revocation (D27).
     ///
     /// # Errors

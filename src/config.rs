@@ -308,6 +308,12 @@ pub const DEFAULT_REVOCATION_MAX_AGE: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StaleRevocations {
     /// Accept a token the list does not name, until its `exp`.
+    ///
+    /// Until the list's poll has a driver (#71, Decision 1), the list
+    /// holds only the revocations made through this instance since it
+    /// started: revocations are local to this instance and lost on
+    /// restart. A token revoked on another instance, or before this one
+    /// restarted, is accepted until its `exp`.
     #[default]
     FallBackToExp,
     /// Refuse every bearer request with 503 until a poll succeeds.
@@ -397,6 +403,10 @@ impl AuthorizationServerConfig {
     /// Chooses what a stale revocation list does with a revocation it has
     /// not seen ([`StaleRevocations::FallBackToExp`] by default; D12). The
     /// name is provisional (#25 increment 5).
+    ///
+    /// With [`StaleRevocations::FallBackToExp`], until the list's poll has
+    /// a driver, revocations are local to this instance and lost on
+    /// restart (#71, Decision 1).
     ///
     /// [`StaleRevocations::FailClosed`] is refused by
     /// [`crate::Janiform::with_authorization_server`] as
