@@ -176,15 +176,16 @@ impl GrantStore for HeldRotation {
         issuer: &'a IssuerId,
         subject: &'a SubjectId,
         now: SystemTime,
-    ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+    ) -> BoxFut<'a, Result<janiform::SubjectRevocation, GrantStoreError>> {
         self.inner.revoke_subject(issuer, subject, now)
     }
 
     fn revoke_client<'a>(
         &'a self,
         client: &'a janiform::ClientId,
-    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
-        self.inner.revoke_client(client)
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Vec<janiform::Revocation>, GrantStoreError>> {
+        self.inner.revoke_client(client, now)
     }
 
     fn revoke_token<'a>(

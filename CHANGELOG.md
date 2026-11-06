@@ -18,7 +18,7 @@ release has to change.
   (`DEFAULT_REVOCATION_MAX_AGE`, 30 s) and `with_stale_revocations`
   (`StaleRevocations`, `FallBackToExp` by default); the store's types
   `RefreshIssue`, `RefreshView`, `RefreshRotation`, `Revocation`,
-  `RevocationCursor` and `RevocationPage`; and `grant_store_contract`
+  `RevocationCursor`, `RevocationPage` and `SubjectRevocation`; and `grant_store_contract`
   with `ContractCaps` and `ContractFailure`, the `GrantStore` contract a
   host runs against its own store. Every name is provisional.
 - A cap of live codes per principal across all clients (D57, invariant
@@ -488,6 +488,15 @@ release has to change.
   grant's absolute end, in place of `Option<TokenDigest>`. A host's
   store implements each; `revoke_grant`'s contract adds the grant entry
   it writes to the revocation list (D12a).
+- `GrantStore::revoke_grant` takes `now` and answers
+  `Option<Revocation>`, the entry it wrote, in place of `()`;
+  `revoke_client` takes `now` too and answers the entries it wrote; and
+  `revoke_subject` answers a `SubjectRevocation`, the new generation with
+  the entries it wrote, in place of the generation alone (#25 increment
+  5; D12a, invariant 47). An entry is written only while its record's
+  `live_until` is ahead, which needs an instant from the host clock, and
+  the revoking instance holds what was written at once. A host's store
+  passes `now` through and answers what it wrote.
 - `GrantStore::put_code`'s contract adds a cap (D57, invariant 43): a
   code is refused as `AtCapacity` when its principal already holds the
   store's cap of live codes across all clients, pre-registered or not,

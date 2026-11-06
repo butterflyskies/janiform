@@ -563,8 +563,9 @@ macro_rules! delegate_code_ops {
         fn revoke_grant<'a>(
             &'a self,
             grant: &'a janiform::GrantId,
-        ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
-            self.$inner.revoke_grant(grant)
+            now: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<Option<janiform::Revocation>, janiform::GrantStoreError>> {
+            self.$inner.revoke_grant(grant, now)
         }
 
         fn consent<'a>(
@@ -631,15 +632,16 @@ macro_rules! delegate_refresh_ops {
             issuer: &'a janiform::IssuerId,
             subject: &'a janiform::SubjectId,
             now: std::time::SystemTime,
-        ) -> janiform::BoxFut<'a, Result<u64, janiform::GrantStoreError>> {
+        ) -> janiform::BoxFut<'a, Result<janiform::SubjectRevocation, janiform::GrantStoreError>> {
             self.$inner.revoke_subject(issuer, subject, now)
         }
 
         fn revoke_client<'a>(
             &'a self,
             client: &'a janiform::ClientId,
-        ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
-            self.$inner.revoke_client(client)
+            now: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<Vec<janiform::Revocation>, janiform::GrantStoreError>> {
+            self.$inner.revoke_client(client, now)
         }
 
         fn revoke_token<'a>(

@@ -246,8 +246,9 @@ mod tests {
         fn revoke_grant<'a>(
             &'a self,
             grant: &'a GrantId,
-        ) -> BoxFut<'a, Result<(), GrantStoreError>> {
-            self.inner.revoke_grant(grant)
+            now: SystemTime,
+        ) -> BoxFut<'a, Result<Option<Revocation>, GrantStoreError>> {
+            self.inner.revoke_grant(grant, now)
         }
         fn refresh<'a>(
             &'a self,
@@ -269,14 +270,15 @@ mod tests {
             issuer: &'a IssuerId,
             subject: &'a SubjectId,
             now: SystemTime,
-        ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+        ) -> BoxFut<'a, Result<crate::grants::SubjectRevocation, GrantStoreError>> {
             self.inner.revoke_subject(issuer, subject, now)
         }
         fn revoke_client<'a>(
             &'a self,
             client: &'a ClientId,
-        ) -> BoxFut<'a, Result<(), GrantStoreError>> {
-            self.inner.revoke_client(client)
+            now: SystemTime,
+        ) -> BoxFut<'a, Result<Vec<Revocation>, GrantStoreError>> {
+            self.inner.revoke_client(client, now)
         }
         fn revoke_token<'a>(
             &'a self,
@@ -421,7 +423,7 @@ mod tests {
         let here = list(StaleRevocations::FallBackToExp);
         here.poll(&store, now, mono(0)).await.unwrap();
         // The other instance revokes, through the store alone.
-        store.revoke_grant(&grant).await.unwrap();
+        store.revoke_grant(&grant, now).await.unwrap();
         let t = token("j1", grant.as_str(), 0);
         assert_eq!(here.verdict(&t, at(T0 + 1), mono(1)), Verdict::Accept);
         here.poll(&store, at(T0 + 2), mono(2)).await.unwrap();
@@ -441,7 +443,7 @@ mod tests {
             let store = Flaky::default();
             let now = at(T0);
             let grant = active(&store, 1, "web", "alice", now, at(T0 + 400)).await;
-            store.revoke_grant(&grant).await.unwrap();
+            store.revoke_grant(&grant, now).await.unwrap();
             let l = list(stale);
             l.poll(&store, now, mono(0)).await.unwrap();
             store.down.store(true, Ordering::SeqCst);
@@ -581,7 +583,7 @@ mod tests {
                 let subject = format!("s{n}");
                 let live_until = now + Duration::from_secs(T);
                 let grant = active(&store, n, &format!("c{n}"), &subject, now, live_until).await;
-                store.revoke_grant(&grant).await.unwrap();
+                store.revoke_grant(&grant, now).await.unwrap();
                 store
                     .revoke_token(&IssuerId::new(ISSUER), &format!("j{n}"), live_until)
                     .await

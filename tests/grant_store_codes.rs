@@ -178,7 +178,7 @@ async fn a_revoked_pending_grant_never_activates() {
     store.put_code(c.clone(), at(0)).await.unwrap();
     let g = GrantId::new("g");
     store.take_code(&c.digest, &g, at(1)).await.unwrap();
-    store.revoke_grant(&g).await.unwrap();
+    store.revoke_grant(&g, at(2)).await.unwrap();
     for _ in 0..2 {
         assert_eq!(
             store.activate_grant(&g, None, at(3600)).await.unwrap(),
@@ -216,7 +216,7 @@ async fn a_revoked_active_grant_is_no_longer_live() {
             .unwrap(),
         CodeTake::AtCapacity
     );
-    store.revoke_grant(&g).await.unwrap();
+    store.revoke_grant(&g, at(3)).await.unwrap();
     let freed = code("active-3", "alice", "web", at(60));
     store.put_code(freed.clone(), at(4)).await.unwrap();
     assert_eq!(
@@ -597,7 +597,7 @@ proptest! {
                 match *op {
                     GrantOp::Revoke(n) => {
                         if let Some(g) = grants.get_mut(n) {
-                            store.revoke_grant(&g.0).await.unwrap();
+                            store.revoke_grant(&g.0, at(1)).await.unwrap();
                             g.3 = true;
                         }
                     }

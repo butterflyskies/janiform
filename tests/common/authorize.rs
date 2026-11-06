@@ -764,11 +764,15 @@ impl GrantStore for Recording {
         })
     }
 
-    fn revoke_grant<'a>(&'a self, grant: &'a GrantId) -> BoxFut<'a, Result<(), GrantStoreError>> {
+    fn revoke_grant<'a>(
+        &'a self,
+        grant: &'a GrantId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Option<janiform::Revocation>, GrantStoreError>> {
         Box::pin(async move {
-            self.inner.revoke_grant(grant).await?;
+            let entry = self.inner.revoke_grant(grant, now).await?;
             self.push(Call::Revoke(grant.clone()));
-            Ok(())
+            Ok(entry)
         })
     }
 

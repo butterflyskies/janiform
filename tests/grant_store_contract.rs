@@ -125,8 +125,9 @@ macro_rules! wrapper {
             fn revoke_grant<'a>(
                 &'a self,
                 grant: &'a GrantId,
-            ) -> BoxFut<'a, Result<(), GrantStoreError>> {
-                self.0.revoke_grant(grant)
+                now: SystemTime,
+            ) -> BoxFut<'a, Result<Option<Revocation>, GrantStoreError>> {
+                self.0.revoke_grant(grant, now)
             }
 
             fn refresh<'a>(
@@ -151,15 +152,16 @@ macro_rules! wrapper {
                 issuer: &'a IssuerId,
                 subject: &'a SubjectId,
                 now: SystemTime,
-            ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+            ) -> BoxFut<'a, Result<janiform::SubjectRevocation, GrantStoreError>> {
                 self.0.revoke_subject(issuer, subject, now)
             }
 
             fn revoke_client<'a>(
                 &'a self,
                 client: &'a ClientId,
-            ) -> BoxFut<'a, Result<(), GrantStoreError>> {
-                self.0.revoke_client(client)
+                now: SystemTime,
+            ) -> BoxFut<'a, Result<Vec<Revocation>, GrantStoreError>> {
+                self.0.revoke_client(client, now)
             }
 
             fn revoke_token<'a>(
@@ -496,7 +498,8 @@ async fn revoke_subject_advances_the_generation_and_a_later_take_is_at_it() {
     let generation = store
         .revoke_subject(&issuer, &SubjectId::new("alice"), at(T0 + 1))
         .await
-        .unwrap();
+        .unwrap()
+        .generation;
     assert!(generation > before.generation);
     assert!(
         store
@@ -532,7 +535,15 @@ async fn revocation_entries_live_until_their_until_and_a_subject_holds_one() {
     // Invariant 46, at the store.
     let store = memory();
     let grant = active(&store, 1, "web", "alice", "a0").await;
-    store.revoke_grant(&grant).await.unwrap();
+    let written = store.revoke_grant(&grant, at(T0 + 1)).await.unwrap();
+    assert_eq!(
+        written,
+        Some(Revocation::Grant {
+            grant: grant.clone(),
+            until: at(T0 + 400)
+        }),
+        "the entry written is answered"
+    );
     let issuer = IssuerId::new("https://app.test/oauth");
     store
         .revoke_token(&issuer, "jti-1", at(T0 + 200))
@@ -546,7 +557,8 @@ async fn revocation_entries_live_until_their_until_and_a_subject_holds_one() {
     let last = store
         .revoke_subject(&IssuerId::new(UPSTREAM), &alice, at(T0 + 2))
         .await
-        .unwrap();
+        .unwrap()
+        .generation;
     let read = |now: u64| {
         let store = &store;
         async move {
@@ -633,7 +645,15 @@ async fn revoke_client_revokes_every_grant_of_that_client_and_no_other() {
     active(&store, 1, doc, "alice", "a0").await;
     active(&store, 2, doc, "bob", "b0").await;
     active(&store, 3, "web", "alice", "w0").await;
-    store.revoke_client(&ClientId::new(doc)).await.unwrap();
+    let written = store
+        .revoke_client(&ClientId::new(doc), at(T0 + 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        written.len(),
+        2,
+        "one grant entry for each grant revoked: {written:?}"
+    );
     for t in ["a0", "b0"] {
         assert!(
             store

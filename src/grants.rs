@@ -380,6 +380,18 @@ pub enum Revocation {
     },
 }
 
+/// What [`GrantStore::revoke_subject`] did: the generation it advanced
+/// to, and the entries it wrote to the revocation list, for the revoking
+/// instance to hold at once (invariant 47). The name is provisional.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubjectRevocation {
+    /// The subject's new generation: a grant taken from now on is at it.
+    pub generation: u64,
+    /// The entries written: a grant entry for each revoked grant whose
+    /// `live_until` was ahead, and a subject entry when the subject's was.
+    pub entries: Vec<Revocation>,
+}
+
 /// Where a poll of the revocation list stopped: the next
 /// [`GrantStore::revocations_since`] returns what was written after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -685,9 +697,14 @@ pub trait GrantStore: Send + Sync + 'static {
 
     /// Revokes `grant`. Sticky: after `Ok`, a `Pending` grant never
     /// activates, and no rotation of it succeeds. When its `live_until`
-    /// is ahead, a grant entry is written to the revocation list in the
-    /// same step (D12a).
-    fn revoke_grant<'a>(&'a self, grant: &'a GrantId) -> BoxFut<'a, Result<(), GrantStoreError>>;
+    /// is ahead of `now`, a grant entry is written to the revocation list
+    /// in the same step (D12a), and answered, so the revoking instance can
+    /// hold it at once (invariant 47); `None` when none was written.
+    fn revoke_grant<'a>(
+        &'a self,
+        grant: &'a GrantId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Option<Revocation>, GrantStoreError>>;
 
     /// Reads the refresh token whose digest is `digest`, for the early
     /// checks of a refresh (#25 increment 5): `None` for a digest the store
@@ -727,19 +744,23 @@ pub trait GrantStore: Send + Sync + 'static {
     /// take's own step, so a take ordered after this call is at the new
     /// generation. A subject entry is written to the revocation list,
     /// replacing any older one, when the subject's `live_until` is ahead of
-    /// `now` (D12a). Answers the new generation.
+    /// `now` (D12a). Answers the new generation and every entry written.
     fn revoke_subject<'a>(
         &'a self,
         issuer: &'a IssuerId,
         subject: &'a SubjectId,
         now: SystemTime,
-    ) -> BoxFut<'a, Result<u64, GrantStoreError>>;
+    ) -> BoxFut<'a, Result<SubjectRevocation, GrantStoreError>>;
 
     /// Revokes every grant of `client`, as [`GrantStore::revoke_grant`]
-    /// does each (D74, proposed; invariant 49): for a client registered by
-    /// a metadata document whose document no longer names it.
-    fn revoke_client<'a>(&'a self, client: &'a ClientId)
-        -> BoxFut<'a, Result<(), GrantStoreError>>;
+    /// does each at `now` (D74, proposed; invariant 49): for a client
+    /// registered by a metadata document whose document no longer names
+    /// it. Answers every entry written.
+    fn revoke_client<'a>(
+        &'a self,
+        client: &'a ClientId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Vec<Revocation>, GrantStoreError>>;
 
     /// Writes a `(issuer, jti)` entry to the revocation list, kept until
     /// `until`, the token's `exp` + 60 s (D12; invariant 46).
@@ -1406,14 +1427,21 @@ impl GrantStore for MemoryGrantStore {
         Box::pin(async move { Ok(outcome) })
     }
 
-    fn revoke_grant<'a>(&'a self, grant: &'a GrantId) -> BoxFut<'a, Result<(), GrantStoreError>> {
+    fn revoke_grant<'a>(
+        &'a self,
+        grant: &'a GrantId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Option<Revocation>, GrantStoreError>> {
+        // Increment 5's stub: no revocation list is kept yet, so no entry
+        // is written and none answered.
+        let _ = now;
         {
             let mut held = self.codes();
             if let Some(g) = held.grants.get_mut(grant) {
                 g.state = GrantState::Revoked;
             }
         }
-        Box::pin(async move { Ok(()) })
+        Box::pin(async move { Ok(None) })
     }
 
     fn refresh<'a>(
@@ -1440,7 +1468,7 @@ impl GrantStore for MemoryGrantStore {
         issuer: &'a IssuerId,
         subject: &'a SubjectId,
         now: SystemTime,
-    ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+    ) -> BoxFut<'a, Result<SubjectRevocation, GrantStoreError>> {
         let _ = (issuer, subject, now);
         todo!("increment 5: the memory store's subject revocation")
     }
@@ -1448,8 +1476,9 @@ impl GrantStore for MemoryGrantStore {
     fn revoke_client<'a>(
         &'a self,
         client: &'a ClientId,
-    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
-        let _ = client;
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Vec<Revocation>, GrantStoreError>> {
+        let _ = (client, now);
         todo!("increment 5: the memory store's client revocation (D74)")
     }
 
