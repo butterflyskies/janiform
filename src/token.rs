@@ -69,7 +69,7 @@ use crate::clients::Registered;
 use crate::clock::Clock;
 use crate::grants::{
     AssertionUse, CodeRecord, CodeTake, GrantActivation, GrantId, IssuanceCharge, IssuanceShare,
-    RefreshIssue, RefreshRotation, TokenDigest,
+    RefreshIssue, RefreshRotation, Revocation, TokenDigest,
 };
 use crate::issuer::{AuthorizationServer, Holder, TokenRequest};
 use crate::principal::{ClientId, IssuerId, SubjectId};
@@ -948,17 +948,160 @@ async fn refresh_token(
 /// janiform's own issuer, live and its own, is added to the revocation
 /// list, and anything else changes nothing. Every answer that
 /// authenticated is 200 with an empty body (invariant 22), carrying
-/// `Cache-Control: no-store` (invariant 26). The `Revoke` record is
-/// written after the revocation (invariant 28).
+/// `Cache-Control: no-store` (invariant 26), a missing `token` included.
+/// The `Revoke` record is written after the revocation (invariant 28), so
+/// a host's `Reject` replaces the answer and undoes nothing.
 ///
-/// Increment 5's stub: not built.
+/// A confidential client is charged at client authentication, as at
+/// `/token` (D35); a public client only for an access token found to be
+/// janiform's, live and its own, and over the limit it answers 503 with
+/// `Retry-After` and has revoked nothing (D75, proposed; D12a). The
+/// `token_type_hint` is not read: a refresh token is looked for first,
+/// then an access token (RFC 7009, section 2.1, lets the server search
+/// across types).
 async fn revoke(
     State(e): State<Arc<Endpoint>>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let _ = (e, headers, body);
-    todo!("increment 5: the revocation endpoint")
+    let mut facts = Seen::default();
+    let done = match &body {
+        Ok(body) => revocation(&e, &headers, body, &mut facts).await,
+        Err(rejection) => {
+            tracing::debug!(error = %rejection, "revocation request body could not be read");
+            Err(Refused::Body(rejection.status()).into())
+        }
+    };
+    let revoke = AuditPoint::Revoke;
+    let resp = match done {
+        // Revoke, then write, as logout does: a failing sink cannot keep a
+        // grant alive (D27).
+        Ok(()) => {
+            let decision = e.audit_at(revoke, Outcome::Ok, &facts).await;
+            overrule(decision, StatusCode::OK.into_response())
+        }
+        Err(Failure::Refused(r)) => {
+            tracing::debug!(reason = r.tag(), "revocation request refused");
+            let decision = e.audit_at(revoke, Outcome::Rejected(r.tag()), &facts).await;
+            overrule(decision, r.response())
+        }
+        Err(Failure::Store) => {
+            let decision = e
+                .audit_at(revoke, Outcome::Error("grant_store"), &facts)
+                .await;
+            overrule(decision, StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(Failure::Limited(retry_after)) => {
+            let decision = e
+                .audit_at(revoke, Outcome::Rejected("issuance_limit"), &facts)
+                .await;
+            overrule(decision, limited(retry_after))
+        }
+        Err(Failure::ClockDisputed(retry_after)) => {
+            let decision = e
+                .audit_at(revoke, Outcome::Rejected("issuance_clock"), &facts)
+                .await;
+            overrule(decision, limited(retry_after))
+        }
+        // Only a redemption spends a code.
+        Err(Failure::Spent(tag)) => {
+            let decision = e.audit_at(revoke, Outcome::Rejected(tag), &facts).await;
+            overrule(decision, StatusCode::SERVICE_UNAVAILABLE.into_response())
+        }
+    };
+    finish(resp)
+}
+
+/// The revocation's checks and its store steps: `Ok` once whatever the
+/// token names is revoked, or when it names nothing this client may
+/// revoke.
+async fn revocation(
+    e: &Endpoint,
+    headers: &HeaderMap,
+    body: &[u8],
+    facts: &mut Seen,
+) -> Result<(), Failure> {
+    let p = params(headers, body)?;
+    let public = p.get("client_assertion").is_none() && p.get("client_assertion_type").is_none();
+    let (id, taken) = if public {
+        public_client(e, headers, &p)?
+    } else {
+        (
+            authenticate(e, headers, &p).await?.0,
+            TakenAs::PreRegistered,
+        )
+    };
+    facts.client = Some(id.clone());
+    // No token, or an empty one: nothing to revoke, answered alike.
+    let Some(token) = p.get("token") else {
+        return Ok(());
+    };
+    let store = |err: crate::GrantStoreError| {
+        tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+        Failure::Store
+    };
+    let grants = &e.server.grants;
+    let now = e.clock.now();
+    // A refresh token: its grant is revoked, with every token in it; one
+    // of another client is left as it was.
+    if let Some(view) = grants
+        .refresh(&TokenDigest::of(token))
+        .await
+        .map_err(store)?
+    {
+        if view.client_id.as_str() == id {
+            facts.person = Some((view.subject.clone(), view.issuer.clone()));
+            let entry = grants.revoke_grant(&view.grant, now).await.map_err(store)?;
+            e.server.revocations.add_all(entry);
+        }
+        return Ok(());
+    }
+    // An access token of janiform's own issuer, live and this client's
+    // (D12, D12a); anything else changes nothing.
+    let issuer = e.server.config.issuer();
+    let Some(own) = crate::bearer::own_token_of(
+        &e.server.own_keys,
+        issuer,
+        e.server.max_remaining,
+        &id,
+        token,
+        &e.clock,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    // D75: a public client's charge, once the token is found to be
+    // janiform's, live and its own; refused, nothing is revoked.
+    if public {
+        let client = ClientId::new(id.as_str());
+        // A CIMD client's is its principal's share, never one keyed by its
+        // id (D57): the token's subject at the upstream that vouched.
+        let share = match taken {
+            TakenAs::MetadataDocument => IssuanceShare::Principal {
+                issuer: IssuerId::new(own.upstream.as_deref().unwrap_or(issuer)),
+                subject: SubjectId::new(own.subject.as_str()),
+            },
+            TakenAs::PreRegistered => IssuanceShare::Client(client.clone()),
+        };
+        charge(e, &client, &share, now).await?;
+    }
+    // Kept until the token's `exp` + 60 s (D12; invariant 46).
+    let until = own
+        .exp
+        .checked_add(crate::bearer::EXP_ALLOWANCE)
+        .unwrap_or(own.exp);
+    let issuer = IssuerId::new(issuer);
+    grants
+        .revoke_token(&issuer, &own.jti, until)
+        .await
+        .map_err(store)?;
+    e.server.revocations.add_all([Revocation::Token {
+        issuer,
+        jti: own.jti,
+        until,
+    }]);
+    Ok(())
 }
 
 /// The authorization code grant (#25 increment 3; design page, "`POST
@@ -1550,11 +1693,20 @@ enum Outcome {
 
 impl Endpoint {
     async fn audit(&self, outcome: Outcome, facts: &Seen) -> OnFail {
-        trace(outcome, facts);
-        self.write(outcome, facts).await
+        self.audit_at(AuditPoint::Token, outcome, facts).await
     }
 
     async fn write(&self, outcome: Outcome, facts: &Seen) -> OnFail {
+        self.write_at(AuditPoint::Token, outcome, facts).await
+    }
+
+    /// The event and the record at `point`, `Token` or `Revoke`.
+    async fn audit_at(&self, point: AuditPoint, outcome: Outcome, facts: &Seen) -> OnFail {
+        trace_at(point, outcome, facts);
+        self.write_at(point, outcome, facts).await
+    }
+
+    async fn write_at(&self, point: AuditPoint, outcome: Outcome, facts: &Seen) -> OnFail {
         let AuditMode::Required { sink, on_fail } = &self.audit else {
             return OnFail::Proceed;
         };
@@ -1563,7 +1715,7 @@ impl Endpoint {
             Outcome::Rejected(r) => (AuditOutcome::Rejected, Some(r)),
             Outcome::Error(r) => (AuditOutcome::Error, Some(r)),
         };
-        let mut rec = AuditRecord::new(AuditPoint::Token, kind, self.clock.now());
+        let mut rec = AuditRecord::new(point, kind, self.clock.now());
         rec.reason = reason;
         rec.client_id = facts.client.clone().map(ClientId::new);
         rec.grant_type = facts.grant;
@@ -1583,31 +1735,40 @@ impl Endpoint {
         match sink.write(rec).await {
             Ok(()) => OnFail::Proceed,
             Err(err) => {
-                tracing::warn!(error = %err, point = ?AuditPoint::Token, "audit write failed");
-                on_fail.decide(AuditPoint::Token, &err)
+                tracing::warn!(error = %err, point = ?point, "audit write failed");
+                on_fail.decide(point, &err)
             }
         }
     }
 }
 
-/// The `janiform::audit` event for one token request. The client id is
-/// set before the code is checked, so a CIMD id of up to 2,048 bytes may
-/// reach here with a junk code: it is logged cut and escaped (invariant
-/// 42). The audit record keeps it whole.
+/// The `janiform::audit` event for one token request.
 fn trace(outcome: Outcome, facts: &Seen) {
+    trace_at(AuditPoint::Token, outcome, facts);
+}
+
+/// The `janiform::audit` event for one token or revocation request. The
+/// client id is set before the code is checked, so a CIMD id of up to
+/// 2,048 bytes may reach here with a junk code: it is logged cut and
+/// escaped (invariant 42). The audit record keeps it whole.
+fn trace_at(point: AuditPoint, outcome: Outcome, facts: &Seen) {
+    let point = match point {
+        AuditPoint::Revoke => "revoke",
+        _ => "token",
+    };
     let client = facts.client.as_deref().map(crate::cimd::loggable);
     let client = client.as_deref();
     match outcome {
         Outcome::Ok => tracing::info!(
             target: "janiform::audit",
-            point = "token",
+            point,
             outcome = "ok",
             client,
             grant_type = facts.grant,
         ),
         Outcome::Rejected(reason) => tracing::warn!(
             target: "janiform::audit",
-            point = "token",
+            point,
             outcome = "rejected",
             reason,
             client,
@@ -1615,7 +1776,7 @@ fn trace(outcome: Outcome, facts: &Seen) {
         ),
         Outcome::Error(reason) => tracing::error!(
             target: "janiform::audit",
-            point = "token",
+            point,
             outcome = "error",
             reason,
             client,

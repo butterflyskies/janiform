@@ -563,6 +563,82 @@ impl Bearer {
     }
 }
 
+/// What `/revoke` reads of one of janiform's own live access tokens (RFC
+/// 7009; D12): its `jti`, and its `exp`.
+pub(crate) struct OwnToken {
+    pub(crate) jti: String,
+    pub(crate) exp: SystemTime,
+    /// The token's `sub`.
+    pub(crate) subject: String,
+    /// The token's `jf_idp`, a user's upstream; none for a client's.
+    pub(crate) upstream: Option<String>,
+}
+
+/// The claims `/revoke` reads, each checked for its type below.
+#[derive(Deserialize)]
+struct RevokedClaims {
+    iss: Option<String>,
+    sub: Option<String>,
+    exp: Option<f64>,
+    jti: Option<String>,
+    client_id: Option<String>,
+    jf_idp: Option<String>,
+}
+
+/// `token` as one of janiform's own access tokens that `/revoke` may add
+/// to the revocation list, for any resource: a compact JWS with the
+/// header the validator requires, signed under `keys` (`verify_strict`,
+/// D32; the copy refetched once on an unknown key id, as the validator
+/// does), `iss` the issuer, live at the host clock and with at most
+/// `max_remaining` of its life left (D28), a `jti`, and `client_id` equal
+/// to `client`. `None` for anything else: another client's token, an
+/// expired one, another issuer's or garbage, which `/revoke` leaves as
+/// they are (invariant 22).
+pub(crate) async fn own_token_of(
+    keys: &OwnKeys,
+    issuer: &str,
+    max_remaining: Duration,
+    client: &str,
+    token: &str,
+    clock: &Arc<dyn Clock>,
+) -> Option<OwnToken> {
+    let jws = parse(token).ok()?;
+    let held = keys.fresh(clock).await?;
+    let key = match signing_key(&held, &jws) {
+        Ok(key) => key.clone(),
+        Err(_) => {
+            let kid = jws.header.kid.as_deref()?;
+            if holds(&held, kid) || !keys.refresh(kid, clock).await {
+                return None;
+            }
+            let reloaded = keys.current()?;
+            signing_key(&reloaded, &jws).ok()?.clone()
+        }
+    };
+    verify_strict(&key, &jws).ok()?;
+    let (claims, _): (RevokedClaims, _) = object(&jws.payload)?;
+    if claims.iss.as_deref() != Some(issuer) || claims.client_id.as_deref() != Some(client) {
+        return None;
+    }
+    let now = clock.now();
+    let exp = claims.exp.and_then(instant)?;
+    if now >= exp
+        || exp
+            .duration_since(now)
+            .is_ok_and(|left| left > max_remaining)
+    {
+        return None;
+    }
+    let jti = claims.jti.filter(|j| !j.is_empty())?;
+    let subject = claims.sub.filter(|s| !s.is_empty())?;
+    Some(OwnToken {
+        jti,
+        exp,
+        subject,
+        upstream: claims.jf_idp,
+    })
+}
+
 /// What D28 allows `exp − now` beyond the access token lifetime, for
 /// janiform's own tokens: 60 s.
 pub(crate) const EXP_ALLOWANCE: Duration = Duration::from_secs(60);
