@@ -1023,13 +1023,23 @@ async fn revoke_subject_revokes_a_pending_grant([a, b]: [Arc<dyn GrantStore>; 2]
 /// redeemed: its take would read the new generation and make a grant
 /// with a refresh token for the person just revoked (invariant 45;
 /// review 2941, P1-1). Another subject's code, put before it at the same
-/// client, still takes `Fresh`, so the store forgets only the
-/// principal's codes.
+/// client, still takes `Fresh`, and so does a code of the same subject at
+/// another issuer, so the store forgets only the principal's codes: the
+/// issuer and the subject together, not the subject alone.
 async fn revoke_subject_forgets_a_code_not_yet_taken([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
     let mine = code("rs-alice", "contract-client", "alice");
     let theirs = code("rs-bob", "contract-client", "bob");
-    let (mine_digest, theirs_digest) = (mine.digest, theirs.digest);
-    for (name, c) in [("rs-alice", mine), ("rs-bob", theirs)] {
+    let elsewhere = CodeRecord {
+        issuer: IssuerId::new(OWN),
+        ..code("rs-alice-own", "contract-client", "alice")
+    };
+    let (mine_digest, theirs_digest, elsewhere_digest) =
+        (mine.digest, theirs.digest, elsewhere.digest);
+    for (name, c) in [
+        ("rs-alice", mine),
+        ("rs-bob", theirs),
+        ("rs-alice-own", elsewhere),
+    ] {
         let put = ok("put_code", a.put_code(c, at(T0)).await)?;
         ensure!(put == CodePut::Stored, "put_code of {name}: {put:?}");
     }
@@ -1067,6 +1077,19 @@ async fn revoke_subject_forgets_a_code_not_yet_taken([a, b]: [Arc<dyn GrantStore
     ensure!(
         matches!(took, CodeTake::Fresh { .. }),
         "another subject's code, put before revoke_subject: {took:?}"
+    );
+    let took = ok(
+        "take_code",
+        a.take_code(
+            &elsewhere_digest,
+            &GrantId::new("contract-grant-rs-alice-own"),
+            at(T0 + 2),
+        )
+        .await,
+    )?;
+    ensure!(
+        matches!(took, CodeTake::Fresh { .. }),
+        "the same subject's code at another issuer, put before revoke_subject: {took:?}"
     );
     Ok(())
 }
