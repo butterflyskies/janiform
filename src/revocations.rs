@@ -142,6 +142,7 @@ impl Held {
     }
 
     /// Every entry, live or not.
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.tokens.len() + self.grants.len() + self.subjects.len()
     }
@@ -202,15 +203,18 @@ impl RevocationList {
     }
 
     /// Adds an entry this instance wrote to the store, at once (invariant
-    /// 47).
+    /// 47), at `now` on the host clock.
     #[cfg_attr(not(test), allow(dead_code))] // janiform adds through `add_all`
-    pub(crate) fn add(&self, entry: Revocation) {
-        self.add_all([entry]);
+    pub(crate) fn add(&self, entry: Revocation, now: SystemTime) {
+        self.add_all([entry], now);
     }
 
     /// Adds every entry of `entries` this instance wrote, as
-    /// [`RevocationList::add`] does each.
-    pub(crate) fn add_all(&self, entries: impl IntoIterator<Item = Revocation>) {
+    /// [`RevocationList::add`] does each. The entries dead at `now` are
+    /// forgotten in the same copy, as a poll forgets them, so the list
+    /// holds no more than its live entries however long nothing polls,
+    /// and the bound is checked against those (D12a).
+    pub(crate) fn add_all(&self, entries: impl IntoIterator<Item = Revocation>, now: SystemTime) {
         let entries: Vec<Revocation> = entries.into_iter().collect();
         if entries.is_empty() {
             return;
@@ -221,9 +225,10 @@ impl RevocationList {
             for entry in &entries {
                 new.take(issuer, entry.clone());
             }
+            new.forget_dead(now);
             Arc::new(new)
         });
-        self.check_bound(self.held.load().len());
+        self.check_bound(self.held.load().live_at(now));
     }
 
     /// Logs at `error` a count above the bound: a limit failed, which is
@@ -558,7 +563,7 @@ mod tests {
         let store = MemoryGrantStore::default();
         let l = list(StaleRevocations::FailClosed);
         l.poll(&store, at(T0), mono(0)).await.unwrap();
-        l.add(grant_entry("g1", T0 + 300));
+        l.add(grant_entry("g1", T0 + 300), at(T0));
         assert_eq!(
             l.verdict(&token("j1", "g1", 0), at(T0 + 1), mono(1)),
             Verdict::Revoked
@@ -648,7 +653,7 @@ mod tests {
         let store = MemoryGrantStore::default();
         let l = list(StaleRevocations::FallBackToExp);
         l.poll(&store, at(T0), mono(0)).await.unwrap();
-        l.add(grant_entry("g1", T0 + 100));
+        l.add(grant_entry("g1", T0 + 100), at(T0));
         let t = token("j1", "g1", 0);
         assert_eq!(l.verdict(&t, at(T0 + 99), mono(99)), Verdict::Revoked);
         assert_eq!(l.verdict(&t, at(T0 + 100), mono(100)), Verdict::Accept);
@@ -663,17 +668,23 @@ mod tests {
         let store = MemoryGrantStore::default();
         let l = list(StaleRevocations::FallBackToExp);
         l.poll(&store, at(T0), mono(0)).await.unwrap();
-        l.add(Revocation::Subject {
-            issuer: IssuerId::new(UPSTREAM),
-            subject: SubjectId::new("alice"),
-            below: 2,
-            until: at(T0 + 300),
-        });
-        l.add(Revocation::Token {
-            issuer: IssuerId::new(ISSUER),
-            jti: "j9".into(),
-            until: at(T0 + 300),
-        });
+        l.add(
+            Revocation::Subject {
+                issuer: IssuerId::new(UPSTREAM),
+                subject: SubjectId::new("alice"),
+                below: 2,
+                until: at(T0 + 300),
+            },
+            at(T0),
+        );
+        l.add(
+            Revocation::Token {
+                issuer: IssuerId::new(ISSUER),
+                jti: "j9".into(),
+                until: at(T0 + 300),
+            },
+            at(T0),
+        );
         let now = at(T0 + 1);
         assert_eq!(
             l.verdict(&token("j1", "g1", 1), now, mono(1)),
@@ -697,11 +708,13 @@ mod tests {
     // ----- The bound (invariant 46) -----
 
     /// The most tokens the bucket allows, each revoked three ways, its
-    /// `jti`, its grant and its subject: at every second the list holds at
-    /// most 3 × (`I` × `T` + `B`) live entries (D12a). `I` = 5 a second,
-    /// `B` = 10, an access token lifetime of 60 s, so `T` = 120 s and the
-    /// bound is 3 × (600 + 10) = 1,830, over 300 s of the bucket at its
-    /// rate.
+    /// `jti`, its grant and its subject: at every second each list holds at
+    /// most 3 × (`I` × `T` + `B`) entries, live or dead (D12a). `I` = 5 a
+    /// second, `B` = 10, an access token lifetime of 60 s, so `T` = 120 s
+    /// and the bound is 3 × (600 + 10) = 1,830, over 300 s of the bucket at
+    /// its rate. Two lists: one fed by its polls, and the revoking
+    /// instance's own, fed only by what it adds and never polled, so a
+    /// dead entry it keeps is counted and not hidden by a poll's forgetting.
     #[tokio::test]
     async fn the_list_never_holds_more_than_the_bound() {
         // Invariant 46 (tier 1).
@@ -724,6 +737,7 @@ mod tests {
         };
         let instance = crate::grants::InstanceId::new("one");
         let l = RevocationList::new(ISSUER, MAX_AGE, StaleRevocations::FallBackToExp, BOUND);
+        let here = RevocationList::new(ISSUER, MAX_AGE, StaleRevocations::FallBackToExp, BOUND);
         let mut n = 0u64;
         let mut most = 0;
         for second in 0..300u64 {
@@ -740,30 +754,58 @@ mod tests {
                 let subject = format!("s{n}");
                 let live_until = now + Duration::from_secs(T);
                 let grant = active(&store, n, &format!("c{n}"), &subject, now, live_until).await;
-                store.revoke_grant(&grant, now).await.unwrap();
+                here.add_all(store.revoke_grant(&grant, now).await.unwrap(), now);
+                let jti = format!("j{n}");
                 store
-                    .revoke_token(&IssuerId::new(ISSUER), &format!("j{n}"), live_until, now)
+                    .revoke_token(&IssuerId::new(ISSUER), &jti, live_until, now)
                     .await
                     .unwrap();
-                store
+                here.add(
+                    Revocation::Token {
+                        issuer: IssuerId::new(ISSUER),
+                        jti,
+                        until: live_until,
+                    },
+                    now,
+                );
+                let revoked = store
                     .revoke_subject(&IssuerId::new(UPSTREAM), &SubjectId::new(&subject), now)
                     .await
                     .unwrap();
+                here.add_all(revoked.entries, now);
                 n += 1;
             }
             l.poll(&store, now, mono(second)).await.unwrap();
-            let held = l.len_at(now);
-            assert!(
-                held <= BOUND,
-                "second {second}: {held} entries over {BOUND}"
-            );
-            most = most.max(held);
+            for (name, list) in [("polled", &l), ("here", &here)] {
+                let held = list.held.load().len();
+                assert!(
+                    held <= BOUND,
+                    "second {second}, {name}: {held} entries over {BOUND}"
+                );
+                most = most.max(held);
+            }
         }
         assert!(n > 1_000, "the bucket was exercised: {n} tokens");
         assert!(
             most > BOUND / 3,
             "entries were written: at most {most} held"
         );
+    }
+
+    /// An entry dead at an add is forgotten in the same copy, so a list
+    /// that is never polled holds only its live entries: ten entries until
+    /// `T0 + 1`, then one until `T0 + 100` added at `T0 + 2`, leave one
+    /// held, not eleven (D12a).
+    #[test]
+    fn an_add_forgets_the_entries_dead_at_its_now() {
+        // Invariant 46.
+        let l = list(StaleRevocations::FallBackToExp);
+        for i in 0..10 {
+            l.add(grant_entry(&format!("dead-{i}"), T0 + 1), at(T0));
+        }
+        assert_eq!(l.held.load().len(), 10, "all live at T0");
+        l.add(grant_entry("live", T0 + 100), at(T0 + 2));
+        assert_eq!(l.held.load().len(), 1, "the ten dead at T0 + 1 are gone");
     }
 
     /// Counts the `error` events this thread's subscriber sees.
@@ -799,8 +841,8 @@ mod tests {
         let store = MemoryGrantStore::default();
         let l = RevocationList::new(ISSUER, MAX_AGE, StaleRevocations::FallBackToExp, 1);
         l.poll(&store, at(T0), mono(0)).await.unwrap();
-        l.add(grant_entry("g1", T0 + 300));
-        l.add(grant_entry("g2", T0 + 300));
+        l.add(grant_entry("g1", T0 + 300), at(T0));
+        l.add(grant_entry("g2", T0 + 300), at(T0));
         assert_eq!(l.len_at(at(T0)), 2, "the list carries no cap of its own");
         assert!(
             errors.0.load(Ordering::SeqCst) > 0,

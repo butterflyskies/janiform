@@ -476,7 +476,7 @@ impl Janiform {
         };
         // This handle's validators refuse what was written from the next
         // request on (invariant 47).
-        server.revocations.add_all(revoked.entries);
+        server.revocations.add_all(revoked.entries, now);
         // Revoke, then write: the record follows the revocation and a
         // failed write never undoes it (D27). Not an HTTP route, so no
         // `OnAuditFailure` is asked: the failure is the host's to see.

@@ -824,7 +824,7 @@ async fn revoke_changed_client(e: &Endpoint, client_id: &str) -> Result<(), Box<
     );
     // This handle's validators refuse what was written from the next
     // request on (invariant 47).
-    e.server.revocations.add_all(entries);
+    e.server.revocations.add_all(entries, now);
     // Revoke, then write: the record follows the revocation and a failed
     // write never undoes it (D27).
     tracing::info!(

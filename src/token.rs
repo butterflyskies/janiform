@@ -615,7 +615,7 @@ async fn token(
                     // second record follows (ADR-0006).
                     tracing::debug!("a refresh token was reused across a rotation");
                     match e.server.grants.revoke_grant(&reused, now).await {
-                        Ok(entry) => e.server.revocations.add_all(entry),
+                        Ok(entry) => e.server.revocations.add_all(entry, now),
                         Err(err) => tracing::warn!(
                             error = %crate::oidc::error_chain(&err),
                             "grant store failed reading back a reused grant's entry"
@@ -869,7 +869,7 @@ async fn refresh_token(
             .revoke_grant(&view.grant, now)
             .await
             .map_err(store)?;
-        e.server.revocations.add_all(entry);
+        e.server.revocations.add_all(entry, now);
         return Err(Refused::InvalidGrant("refresh_reused").into());
     }
     // 4. Dead at its expiry, the earlier of its own and the grant's end.
@@ -1060,7 +1060,7 @@ async fn revocation(
         if view.client_id.as_str() == id {
             facts.person = Some((view.subject.clone(), view.issuer.clone()));
             let entry = grants.revoke_grant(&view.grant, now).await.map_err(store)?;
-            e.server.revocations.add_all(entry);
+            e.server.revocations.add_all(entry, now);
         }
         return Ok(());
     }
@@ -1104,11 +1104,14 @@ async fn revocation(
         .revoke_token(&issuer, &own.jti, until, now)
         .await
         .map_err(store)?;
-    e.server.revocations.add_all([Revocation::Token {
-        issuer,
-        jti: own.jti,
-        until,
-    }]);
+    e.server.revocations.add_all(
+        [Revocation::Token {
+            issuer,
+            jti: own.jti,
+            until,
+        }],
+        now,
+    );
     Ok(())
 }
 
@@ -1176,7 +1179,7 @@ async fn authorization_code(
             // first use reserved; sticky on a `Pending` grant. Its entry,
             // if the grant had issued, is held here at once.
             let entry = grants.revoke_grant(&first, now).await.map_err(store)?;
-            e.server.revocations.add_all(entry);
+            e.server.revocations.add_all(entry, now);
             return Err(Refused::InvalidGrant("code_reused").into());
         }
         Err(err) => return Err(store(err)),
@@ -1290,8 +1293,9 @@ fn after_take(p: &Params, id: &str, rec: &CodeRecord, now: SystemTime) -> Result
 /// An entry the store answers is held by this instance's list at once
 /// (invariant 47).
 async fn abandon(e: &Endpoint, grant: &GrantId) {
-    match e.server.grants.revoke_grant(grant, e.clock.now()).await {
-        Ok(entry) => e.server.revocations.add_all(entry),
+    let now = e.clock.now();
+    match e.server.grants.revoke_grant(grant, now).await {
+        Ok(entry) => e.server.revocations.add_all(entry, now),
         Err(err) => tracing::warn!(
             error = %crate::oidc::error_chain(&err),
             "grant store failed revoking a grant that issued nothing; it stops counting at its expiry (D47)"
