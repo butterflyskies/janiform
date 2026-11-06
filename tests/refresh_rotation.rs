@@ -16,7 +16,12 @@
 //! invariant 44); `rotate_refresh`'s used-token arm answering `Unknown`
 //! without revoking (`a_used_token_presented_again_revokes_its_grant`,
 //! invariant 20); the store's rotation not single-use
-//! (`n_refreshes_of_one_token_race_and_exactly_one_succeeds`, invariant 20).
+//! (`n_refreshes_of_one_token_race_and_exactly_one_succeeds`, invariant 20);
+//! step 3 without its bound at the grant's end, so a used token past it
+//! is answered as a reuse (`a_used_token_past_its_grants_end_is_not_a_reuse`,
+//! invariant 44); the reuse arm of the rotation not holding the entry
+//! it answers, or the store answering none
+//! (`a_reuse_met_at_the_rotation_is_refused_here_at_once`, invariant 47).
 
 mod common;
 

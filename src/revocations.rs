@@ -296,6 +296,9 @@ mod tests {
     //! age read from the last poll attempt, not the last success
     //! (`a_failed_poll_keeps_the_list_and_its_age`, 47); an entry kept
     //! past its `until` (`the_list_never_holds_more_than_the_bound`, 46);
+    //! an add that does not forget the entries dead at its `now`
+    //! (`an_add_forgets_the_entries_dead_at_its_now` and
+    //! `the_list_never_holds_more_than_the_bound`, 46);
     //! the subject cutoff compared with `<=`
     //! (`a_subject_cutoff_refuses_lower_generations_only`, 45).
 

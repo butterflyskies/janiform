@@ -8,6 +8,10 @@
 //! rejected revocation has still revoked, and a rejected refresh returns
 //! no token and leaves its grant as it was (28, and the definition of
 //! "refused" on the design page).
+//!
+//! Mutant: the signature check of `/revoke`'s access-token path made a
+//! no-op, so a client's own JWT naming another token's `jti` lists it
+//! (`revoke_lists_no_jti_from_a_token_that_fails_a_check`, invariant 22).
 
 mod common;
 

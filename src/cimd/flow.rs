@@ -1758,7 +1758,8 @@ async fn a_changed_client_id_has_revoked_its_grants_when_the_error_page_is_answe
 /// a fetch that fails, a fetch held off by the attempt interval, and a
 /// document refused for another reason each answer their error page and
 /// leave the grant live, with no entry written. The control at the end:
-/// the document naming another id revokes it.
+/// the document naming another id revokes it. Mutant: D74's trigger made
+/// unconditional, so every resolve error revokes.
 #[tokio::test]
 async fn only_a_changed_client_id_revokes_an_ids_grants() {
     // Invariant 49 (D74).
