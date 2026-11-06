@@ -2,7 +2,8 @@
 //! declaration (#25 increment 5; D76, proposed; invariant 50): refresh
 //! step 5 checks invariant 6 against the configuration of the instance
 //! that answers, so the scope narrows silently, a resource the client may
-//! no longer have is `invalid_target`, a client no longer registered is
+//! no longer have, or the server no longer issues for, is
+//! `invalid_target`, a client no longer registered is
 //! `invalid_client`, and a wider configuration never widens a grant.
 //!
 //! Each case is two instances over one grant store and one key store: the
@@ -135,6 +136,38 @@ async fn a_client_no_longer_allowed_the_resource_gets_invalid_target() {
         ))
         .unwrap(),
         None,
+    )
+    .await;
+    refused(
+        &refresh(&now.router, WEB, &t.refresh).await,
+        400,
+        "invalid_target",
+    );
+    tokens(&refresh(&s.h.router, WEB, &t.refresh).await);
+}
+
+/// A second instance that no longer issues for the grant's resource gets
+/// `invalid_target`, and the token is not spent: the first instance still
+/// refreshes it. A client there may be allowed only what that instance
+/// issues for (`with_authorization_server` refuses anything else), so
+/// `web` is allowed the files resource alone.
+#[tokio::test]
+async fn a_resource_the_server_no_longer_issues_for_gets_invalid_target() {
+    // Invariant 50 (D76).
+    let (s, grants, keys, t) = first().await;
+    // `web` alone, allowed only the files resource: the other clients
+    // are allowed the MCP resource, which this instance does not issue for.
+    let mut allowed = clients_with(&["notes:read", "calendar:read"], &[FILES], true);
+    allowed.retain(|c| c.id() == WEB);
+    let now = host(
+        Upstream::Fake(&s.idp),
+        Opts {
+            grants: Some(grants.clone()),
+            keys: Some(keys.clone()),
+            clients: Some(Clients::new(allowed).unwrap()),
+            resources: Some(vec![FILES]),
+            ..Opts::default()
+        },
     )
     .await;
     refused(

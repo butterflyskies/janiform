@@ -159,6 +159,10 @@ pub struct Opts {
     pub keys: Option<Arc<dyn SigningKeyStore>>,
     /// The scope declaration, [`scopes`] when `None`.
     pub scopes: Option<janiform::Scopes>,
+    /// The resources the server issues for, `RESOURCES` when `None`. The
+    /// guarded `/mcp/whoami` is mounted only when they include the MCP
+    /// resource.
+    pub resources: Option<Vec<&'static str>>,
 }
 
 /// An issuance limit a host sets (D35): the rate a second, the capacity,
@@ -182,6 +186,7 @@ impl Default for Opts {
             issuance: None,
             keys: None,
             scopes: None,
+            resources: None,
         }
     }
 }
@@ -205,7 +210,8 @@ pub async fn host(upstream: Upstream<'_>, opts: Opts) -> AsHost {
     let grants = opts
         .grants
         .unwrap_or_else(|| Arc::new(MemoryGrantStore::default()));
-    let mut server = AuthorizationServerConfig::new(ISSUER, RESOURCES)
+    let resources = opts.resources.unwrap_or_else(|| RESOURCES.to_vec());
+    let mut server = AuthorizationServerConfig::new(ISSUER, resources.iter().copied())
         .with_access_token_ttl(Duration::from_secs(TTL));
     if let Some(age) = opts.max_auth_age {
         server = server.with_max_auth_age(age);
@@ -238,20 +244,21 @@ pub async fn host(upstream: Upstream<'_>, opts: Opts) -> AsHost {
     if let Some(r) = opts.renderer {
         jf = jf.with_consent_renderer(r);
     }
-    let rs = jf
-        .resource_server(&ProtectedResource::new(MCP))
-        .await
-        .unwrap();
-    let mcp = Router::new()
-        .route("/mcp/whoami", get(whoami))
-        .route_layer(require_principal())
-        .layer(rs.layer());
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/app", get(|| async { "app" }))
-        .nest("/auth", jf.routes().await.expect("routes"))
-        .merge(rs.metadata())
-        .merge(mcp)
-        .layer(jf.layer());
+        .nest("/auth", jf.routes().await.expect("routes"));
+    if resources.contains(&MCP) {
+        let rs = jf
+            .resource_server(&ProtectedResource::new(MCP))
+            .await
+            .unwrap();
+        let mcp = Router::new()
+            .route("/mcp/whoami", get(whoami))
+            .route_layer(require_principal())
+            .layer(rs.layer());
+        app = app.merge(rs.metadata()).merge(mcp);
+    }
+    let app = app.layer(jf.layer());
     let router = jf.compose(app).unwrap();
     AsHost {
         router,
