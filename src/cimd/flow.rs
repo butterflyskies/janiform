@@ -1498,3 +1498,144 @@ async fn a_long_fetched_id_is_audited_whole() {
         assert_eq!(rec.client_id, whole, "{point:?} {outcome:?}");
     }
 }
+
+// ----- Increment 5: a CIMD client's refresh (invariants 48 and 49; D74
+// and D75, proposed) -----
+
+/// A valid document for `id` that lists the refresh grant beside the
+/// authorization code grant, written out.
+fn refresh_document(id: &str, name: &str, redirect_uris: &[&str]) -> String {
+    serde_json::json!({
+        "client_id": id,
+        "client_name": name,
+        "redirect_uris": redirect_uris,
+        "grant_types": ["authorization_code", "refresh_token"],
+    })
+    .to_string()
+}
+
+fn refresh_form<'a>(client: &'a str, token: &'a str) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("grant_type", "refresh_token"),
+        ("client_id", client),
+        ("refresh_token", token),
+    ]
+}
+
+/// The refresh token of a 200, which must carry one.
+fn refresh_token_of(a: &Answer) -> String {
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    a.json()["refresh_token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no refresh token: {}", a.body))
+        .to_string()
+}
+
+/// A CIMD client's refresh makes no outbound request: one fetch, at
+/// `/authorize`, for the sign-in, the redemption and two refreshes (D63,
+/// D74).
+#[tokio::test]
+async fn a_cimd_refresh_makes_no_fetch() {
+    // Invariant 49 (D74).
+    let f = host(Opts::default()).await;
+    f.fake
+        .serve(CIMD, refresh_document(CIMD, "Notes", &[CB]), None);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut b, CIMD, CB).await;
+    let first = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await);
+    let second = refresh_token_of(&redeem(&f, &refresh_form(CIMD, &first), &[]).await);
+    assert_ne!(first, second, "it rotates (D11)");
+    refresh_token_of(&redeem(&f, &refresh_form(CIMD, &second), &[]).await);
+    assert_eq!(f.fake.all_calls(), 1, "/token fetched nothing");
+}
+
+/// A CIMD client gets a refresh token only when the document validated at
+/// its `/authorize` listed `refresh_token` in `grant_types`: one that
+/// lists it does, one that does not gets an access token alone.
+#[tokio::test]
+async fn a_cimd_client_gets_a_refresh_token_only_where_its_document_lists_the_grant() {
+    // Invariant 49 (D74).
+    let f = host(Opts::default()).await;
+    let lists = "https://meta.example/lists";
+    let silent = "https://meta.example/silent";
+    f.fake
+        .serve(lists, refresh_document(lists, "Lists", &[CB]), None);
+    serve(&f, silent, "Silent", &[CB]);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let code_l = code(&f, &mut b, lists, CB).await;
+    refresh_token_of(&redeem(&f, &redeem_form(lists, &code_l, CB), &[]).await);
+    let code_s = code(&f, &mut b, silent, CB).await;
+    let a = redeem(&f, &redeem_form(silent, &code_s, CB), &[]).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert!(a.json()["access_token"].is_string());
+    assert!(a.json().get("refresh_token").is_none(), "{}", a.body);
+}
+
+/// When a later `/authorize` fetches the id's document and refuses it
+/// because its `client_id` is not the id fetched, every grant of that id
+/// is revoked, Alice's and Bob's, and neither refreshes again; a
+/// pre-registered client's grant is left as it was.
+#[tokio::test]
+async fn a_later_document_naming_another_client_id_revokes_every_grant_of_that_id() {
+    // Invariant 49 (D74).
+    let f = host(Opts::default()).await;
+    f.fake.serve(
+        CIMD,
+        refresh_document(CIMD, "Notes", &[CB]),
+        Some("max-age=60"),
+    );
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let mut bob = Browser::signed_in(&f, "bob").await;
+    let code_a = code(&f, &mut alice, CIMD, CB).await;
+    let alices = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code_a, CB), &[]).await);
+    let code_b = code(&f, &mut bob, CIMD, CB).await;
+    let bobs = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code_b, CB), &[]).await);
+    // The cached document expires, and the URL now names another id.
+    f.clock.advance(Duration::from_secs(61));
+    f.fake.serve(
+        CIMD,
+        refresh_document("https://meta.example/other", "Notes", &[CB]),
+        None,
+    );
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert!(a.location().is_none(), "an error page, never a redirect");
+    assert_eq!(f.fake.calls(CIMD), 2, "the later sign-in fetched");
+    for token in [&alices, &bobs] {
+        let r = redeem(&f, &refresh_form(CIMD, token), &[]).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert_eq!(r.json()["error"], "invalid_grant");
+    }
+}
+
+/// A CIMD client's refresh is charged to the share of the principal its
+/// grant is of, never to a share of its id (D57, D75). With shares of 2,
+/// the redemption and one refresh take Alice's; the next refresh answers
+/// 503 with `Retry-After`, its token unspent, and refreshes once the
+/// share has regained a charge. The store holds one share, Alice's.
+#[tokio::test]
+async fn a_cimd_refresh_is_charged_to_its_principals_share() {
+    // Invariant 48 (D75).
+    let f = limited_host(20);
+    f.fake
+        .serve(CIMD, refresh_document(CIMD, "Notes", &[CB]), None);
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut alice, CIMD, CB).await;
+    let first = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await);
+    let second = refresh_token_of(&redeem(&f, &refresh_form(CIMD, &first), &[]).await);
+    let over = redeem(&f, &refresh_form(CIMD, &second), &[]).await;
+    assert_eq!(
+        over.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        over.body
+    );
+    assert!(over.headers.contains_key(header::RETRY_AFTER));
+    let alices = crate::grants::IssuanceShare::Principal {
+        issuer: IssuerId::new(UPSTREAM),
+        subject: SubjectId::new(ALICE),
+    };
+    assert_eq!(f.grants.shares_held(), vec![alices]);
+    f.clock.advance(Duration::from_secs(10));
+    refresh_token_of(&redeem(&f, &refresh_form(CIMD, &second), &[]).await);
+}

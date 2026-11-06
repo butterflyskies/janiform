@@ -128,3 +128,524 @@ impl RevocationList {
         todo!("increment 5: the revocation list's count")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Invariants 46 and 47 on one instance's list, polled by hand over a
+    //! `MemoryGrantStore`: what the list refuses, fresh and stale, under
+    //! both host choices; a failed poll; another instance's revocation;
+    //! and the bound, by charging the most the issuance bucket allows and
+    //! revoking each token three ways (design page, "Acceptance work for
+    //! increment 5": "a test that tries to exceed `3 × (I × T + B)`
+    //! through issuance"). The bound test drives the bucket and the store
+    //! directly, not `/token`.
+    //!
+    //! Mutants to record once the list is built (ADR-0003, tier 1): the
+    //! age read from the last poll attempt, not the last success
+    //! (`a_failed_poll_keeps_the_list_and_its_age`, 47); an entry kept
+    //! past its `until` (`the_list_never_holds_more_than_the_bound`, 46);
+    //! the subject cutoff compared with `<=`
+    //! (`a_subject_cutoff_refuses_lower_generations_only`, 45).
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::grants::{
+        CodePut, CodeRecord, CodeTake, GrantActivation, GrantId, IssuanceBucket, IssuanceCharge,
+        IssuanceLimit, IssuanceShare, MemoryGrantStore, RefreshIssue, RevocationCursor,
+        RevocationPage, TokenDigest,
+    };
+    use crate::principal::{ClientId, IssuerId, SubjectId};
+    use crate::BoxFut;
+
+    const ISSUER: &str = "https://app.test/oauth";
+    const UPSTREAM: &str = "https://idp.test";
+    const T0: u64 = 2_000_000_000;
+    const MAX_AGE: Duration = Duration::from_secs(30);
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn mono(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
+    fn list(stale: StaleRevocations) -> RevocationList {
+        RevocationList::new(ISSUER, MAX_AGE, stale, 1_000)
+    }
+
+    /// A user's token of grant `grant`, Alice's at generation `generation`.
+    fn token<'a>(jti: &'a str, grant: &'a str, generation: u64) -> Revocable<'a> {
+        Revocable {
+            iss: ISSUER,
+            jti,
+            grant: Some(grant),
+            principal_issuer: UPSTREAM,
+            subject: "alice",
+            generation,
+        }
+    }
+
+    fn grant_entry(grant: &str, until: u64) -> Revocation {
+        Revocation::Grant {
+            grant: GrantId::new(grant),
+            until: at(until),
+        }
+    }
+
+    /// A memory store whose `revocations_since` fails while `down` is set.
+    #[derive(Default)]
+    struct Flaky {
+        inner: MemoryGrantStore,
+        down: AtomicBool,
+    }
+
+    impl GrantStore for Flaky {
+        fn use_assertion<'a>(
+            &'a self,
+            client: &'a ClientId,
+            jti: &'a str,
+            exp: SystemTime,
+            now: SystemTime,
+        ) -> BoxFut<'a, Result<crate::grants::AssertionUse, GrantStoreError>> {
+            self.inner.use_assertion(client, jti, exp, now)
+        }
+        fn charge_issuance<'a>(
+            &'a self,
+            share: &'a IssuanceShare,
+            limit: &'a IssuanceLimit,
+            instance: &'a crate::grants::InstanceId,
+            now: SystemTime,
+        ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
+            self.inner.charge_issuance(share, limit, instance, now)
+        }
+        fn put_code(
+            &self,
+            code: CodeRecord,
+            now: SystemTime,
+        ) -> BoxFut<'_, Result<CodePut, GrantStoreError>> {
+            self.inner.put_code(code, now)
+        }
+        fn take_code<'a>(
+            &'a self,
+            digest: &'a TokenDigest,
+            grant: &'a GrantId,
+            now: SystemTime,
+        ) -> BoxFut<'a, Result<CodeTake, GrantStoreError>> {
+            self.inner.take_code(digest, grant, now)
+        }
+        fn activate_grant<'a>(
+            &'a self,
+            grant: &'a GrantId,
+            refresh: Option<RefreshIssue>,
+            live_until: SystemTime,
+        ) -> BoxFut<'a, Result<GrantActivation, GrantStoreError>> {
+            self.inner.activate_grant(grant, refresh, live_until)
+        }
+        fn revoke_grant<'a>(
+            &'a self,
+            grant: &'a GrantId,
+        ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+            self.inner.revoke_grant(grant)
+        }
+        fn refresh<'a>(
+            &'a self,
+            digest: &'a TokenDigest,
+        ) -> BoxFut<'a, Result<Option<crate::grants::RefreshView>, GrantStoreError>> {
+            self.inner.refresh(digest)
+        }
+        fn rotate_refresh<'a>(
+            &'a self,
+            presented: &'a TokenDigest,
+            next: RefreshIssue,
+            now: SystemTime,
+            live_until: SystemTime,
+        ) -> BoxFut<'a, Result<crate::grants::RefreshRotation, GrantStoreError>> {
+            self.inner.rotate_refresh(presented, next, now, live_until)
+        }
+        fn revoke_subject<'a>(
+            &'a self,
+            issuer: &'a IssuerId,
+            subject: &'a SubjectId,
+            now: SystemTime,
+        ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+            self.inner.revoke_subject(issuer, subject, now)
+        }
+        fn revoke_client<'a>(
+            &'a self,
+            client: &'a ClientId,
+        ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+            self.inner.revoke_client(client)
+        }
+        fn revoke_token<'a>(
+            &'a self,
+            issuer: &'a IssuerId,
+            jti: &'a str,
+            until: SystemTime,
+        ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+            self.inner.revoke_token(issuer, jti, until)
+        }
+        fn revocations_since<'a>(
+            &'a self,
+            cursor: Option<RevocationCursor>,
+            now: SystemTime,
+        ) -> BoxFut<'a, Result<RevocationPage, GrantStoreError>> {
+            if self.down.load(Ordering::SeqCst) {
+                return Box::pin(async {
+                    Err(GrantStoreError::Backend("the test store is down".into()))
+                });
+            }
+            self.inner.revocations_since(cursor, now)
+        }
+        fn consent<'a>(
+            &'a self,
+            issuer: &'a IssuerId,
+            subject: &'a SubjectId,
+            client: &'a ClientId,
+            resource: &'a str,
+        ) -> BoxFut<'a, Result<Option<Vec<String>>, GrantStoreError>> {
+            self.inner.consent(issuer, subject, client, resource)
+        }
+        fn put_consent<'a>(
+            &'a self,
+            issuer: &'a IssuerId,
+            subject: &'a SubjectId,
+            client: &'a ClientId,
+            resource: &'a str,
+            scope: &'a [String],
+        ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+            self.inner
+                .put_consent(issuer, subject, client, resource, scope)
+        }
+        fn revoke_consent<'a>(
+            &'a self,
+            issuer: &'a IssuerId,
+            subject: &'a SubjectId,
+            client: &'a ClientId,
+            resource: &'a str,
+        ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+            self.inner.revoke_consent(issuer, subject, client, resource)
+        }
+    }
+
+    /// An active grant `n` of `client` for `subject`, live until
+    /// `live_until`.
+    async fn active(
+        store: &dyn GrantStore,
+        n: u64,
+        client: &str,
+        subject: &str,
+        now: SystemTime,
+        live_until: SystemTime,
+    ) -> GrantId {
+        let digest = TokenDigest::of(&format!("code-{n}"));
+        let code = CodeRecord {
+            digest,
+            client_id: ClientId::new(client),
+            redirect_uri: "https://client.test/cb".into(),
+            code_challenge: "c".repeat(43),
+            subject: SubjectId::new(subject),
+            issuer: IssuerId::new(UPSTREAM),
+            scope: vec!["notes:read".into()],
+            resource: "https://app.test/mcp".into(),
+            expires_at: now + Duration::from_secs(120),
+        };
+        assert_eq!(store.put_code(code, now).await.unwrap(), CodePut::Stored);
+        let grant = GrantId::new(format!("grant-{n}"));
+        assert!(matches!(
+            store.take_code(&digest, &grant, now).await.unwrap(),
+            CodeTake::Fresh(_)
+        ));
+        let refresh = RefreshIssue {
+            digest: TokenDigest::of(&format!("refresh-{n}")),
+            expires_at: now + Duration::from_secs(7 * 86_400),
+            grant_ends_at: now + Duration::from_secs(30 * 86_400),
+        };
+        assert_eq!(
+            store
+                .activate_grant(&grant, Some(refresh), live_until)
+                .await
+                .unwrap(),
+            GrantActivation::Activated
+        );
+        grant
+    }
+
+    // ----- Staleness (invariant 47) -----
+
+    /// A list never polled is stale: with fail-closed it refuses every
+    /// token as stale (503), and by default it accepts what it does not
+    /// hold, until the token's `exp`.
+    #[test]
+    fn a_list_never_polled_is_stale() {
+        // Invariant 47.
+        let t = token("j1", "g1", 0);
+        assert_eq!(
+            list(StaleRevocations::FailClosed).verdict(&t, at(T0), mono(0)),
+            Verdict::Stale
+        );
+        assert_eq!(
+            list(StaleRevocations::FallBackToExp).verdict(&t, at(T0), mono(0)),
+            Verdict::Accept
+        );
+    }
+
+    /// A revocation this instance makes is refused at once, before any
+    /// poll; a token it does not name is accepted beside it.
+    #[tokio::test]
+    async fn a_revocation_made_here_is_refused_at_once() {
+        // Invariant 47.
+        let store = MemoryGrantStore::default();
+        let l = list(StaleRevocations::FailClosed);
+        l.poll(&store, at(T0), mono(0)).await.unwrap();
+        l.add(grant_entry("g1", T0 + 300));
+        assert_eq!(
+            l.verdict(&token("j1", "g1", 0), at(T0 + 1), mono(1)),
+            Verdict::Revoked
+        );
+        assert_eq!(
+            l.verdict(&token("j2", "g2", 0), at(T0 + 1), mono(1)),
+            Verdict::Accept
+        );
+    }
+
+    /// Another instance's revocation is accepted until this instance's
+    /// next poll, and refused from it on.
+    #[tokio::test]
+    async fn another_instances_revocation_is_refused_from_the_next_poll() {
+        // Invariant 47.
+        let store = MemoryGrantStore::default();
+        let now = at(T0);
+        let grant = active(&store, 1, "web", "alice", now, at(T0 + 400)).await;
+        let here = list(StaleRevocations::FallBackToExp);
+        here.poll(&store, now, mono(0)).await.unwrap();
+        // The other instance revokes, through the store alone.
+        store.revoke_grant(&grant).await.unwrap();
+        let t = token("j1", grant.as_str(), 0);
+        assert_eq!(here.verdict(&t, at(T0 + 1), mono(1)), Verdict::Accept);
+        here.poll(&store, at(T0 + 2), mono(2)).await.unwrap();
+        assert_eq!(here.verdict(&t, at(T0 + 2), mono(2)), Verdict::Revoked);
+    }
+
+    /// A failed poll keeps the old list and its age: what it held is
+    /// still refused, and once the last success is older than the maximum
+    /// age the list is stale, under either choice as each says.
+    #[tokio::test]
+    async fn a_failed_poll_keeps_the_list_and_its_age() {
+        // Invariant 47.
+        for stale in [
+            StaleRevocations::FallBackToExp,
+            StaleRevocations::FailClosed,
+        ] {
+            let store = Flaky::default();
+            let now = at(T0);
+            let grant = active(&store, 1, "web", "alice", now, at(T0 + 400)).await;
+            store.revoke_grant(&grant).await.unwrap();
+            let l = list(stale);
+            l.poll(&store, now, mono(0)).await.unwrap();
+            store.down.store(true, Ordering::SeqCst);
+            assert!(l.poll(&store, at(T0 + 20), mono(20)).await.is_err());
+            let held = token("j1", grant.as_str(), 0);
+            let other = token("j2", "unseen", 0);
+            // 29 s after the last success: fresh.
+            assert_eq!(l.verdict(&held, at(T0 + 29), mono(29)), Verdict::Revoked);
+            assert_eq!(l.verdict(&other, at(T0 + 29), mono(29)), Verdict::Accept);
+            // 30 s: stale, whatever the failed poll at 20 s.
+            assert_eq!(
+                l.verdict(&held, at(T0 + 30), mono(30)),
+                Verdict::Revoked,
+                "{stale:?}: a stale list still refuses what it holds"
+            );
+            let want = match stale {
+                StaleRevocations::FallBackToExp => Verdict::Accept,
+                StaleRevocations::FailClosed => Verdict::Stale,
+            };
+            assert_eq!(l.verdict(&other, at(T0 + 30), mono(30)), want, "{stale:?}");
+            // A poll that succeeds again makes it fresh.
+            store.down.store(false, Ordering::SeqCst);
+            l.poll(&store, at(T0 + 31), mono(31)).await.unwrap();
+            assert_eq!(l.verdict(&other, at(T0 + 31), mono(31)), Verdict::Accept);
+        }
+    }
+
+    /// The age is read on the monotonic reading: a wall clock set back
+    /// does not make a stale list fresh.
+    #[tokio::test]
+    async fn the_lists_age_is_read_on_the_monotonic_clock() {
+        // Invariant 47.
+        let store = MemoryGrantStore::default();
+        let l = list(StaleRevocations::FailClosed);
+        l.poll(&store, at(T0 + 1_000), mono(0)).await.unwrap();
+        let t = token("j1", "g1", 0);
+        assert_eq!(l.verdict(&t, at(T0), mono(31)), Verdict::Stale);
+    }
+
+    /// A stale list refuses each entry it holds until that entry's `until`,
+    /// and not from then on.
+    #[tokio::test]
+    async fn a_stale_list_refuses_what_it_holds_until_each_entry_expires() {
+        // Invariant 47.
+        let store = MemoryGrantStore::default();
+        let l = list(StaleRevocations::FallBackToExp);
+        l.poll(&store, at(T0), mono(0)).await.unwrap();
+        l.add(grant_entry("g1", T0 + 100));
+        let t = token("j1", "g1", 0);
+        assert_eq!(l.verdict(&t, at(T0 + 99), mono(99)), Verdict::Revoked);
+        assert_eq!(l.verdict(&t, at(T0 + 100), mono(100)), Verdict::Accept);
+    }
+
+    /// A subject entry refuses a token whose generation is below its
+    /// cutoff, and accepts one at it; a `jti` entry refuses that token of
+    /// janiform's own issuer alone (D12).
+    #[tokio::test]
+    async fn a_subject_cutoff_refuses_lower_generations_only() {
+        // Invariants 45 and 46.
+        let store = MemoryGrantStore::default();
+        let l = list(StaleRevocations::FallBackToExp);
+        l.poll(&store, at(T0), mono(0)).await.unwrap();
+        l.add(Revocation::Subject {
+            issuer: IssuerId::new(UPSTREAM),
+            subject: SubjectId::new("alice"),
+            below: 2,
+            until: at(T0 + 300),
+        });
+        l.add(Revocation::Token {
+            issuer: IssuerId::new(ISSUER),
+            jti: "j9".into(),
+            until: at(T0 + 300),
+        });
+        let now = at(T0 + 1);
+        assert_eq!(
+            l.verdict(&token("j1", "g1", 1), now, mono(1)),
+            Verdict::Revoked
+        );
+        assert_eq!(
+            l.verdict(&token("j2", "g2", 2), now, mono(1)),
+            Verdict::Accept
+        );
+        assert_eq!(
+            l.verdict(&token("j9", "g3", 2), now, mono(1)),
+            Verdict::Revoked
+        );
+        let bob = Revocable {
+            subject: "bob",
+            ..token("j3", "g4", 1)
+        };
+        assert_eq!(l.verdict(&bob, now, mono(1)), Verdict::Accept);
+    }
+
+    // ----- The bound (invariant 46) -----
+
+    /// The most tokens the bucket allows, each revoked three ways, its
+    /// `jti`, its grant and its subject: at every second the list holds at
+    /// most 3 × (`I` × `T` + `B`) live entries (D12a). `I` = 5 a second,
+    /// `B` = 10, an access token lifetime of 60 s, so `T` = 120 s and the
+    /// bound is 3 × (600 + 10) = 1,830, over 300 s of the bucket at its
+    /// rate.
+    #[tokio::test]
+    async fn the_list_never_holds_more_than_the_bound() {
+        // Invariant 46 (tier 1).
+        const RATE: u64 = 5;
+        const BURST: u32 = 10;
+        const TTL: u64 = 60;
+        const T: u64 = TTL + 60;
+        const BOUND: usize = 3 * (RATE as usize * T as usize + BURST as usize);
+        let store = MemoryGrantStore::default()
+            .with_caps(1_000_000, 1_000_000)
+            .with_principal_code_cap(1_000_000)
+            .with_principal_total_code_cap(1_000_000);
+        let bucket = IssuanceBucket {
+            capacity: BURST,
+            interval: Duration::from_millis(1_000 / RATE),
+        };
+        let limit = IssuanceLimit {
+            deployment: bucket,
+            client: bucket,
+        };
+        let instance = crate::grants::InstanceId::new("one");
+        let l = RevocationList::new(ISSUER, MAX_AGE, StaleRevocations::FallBackToExp, BOUND);
+        let mut n = 0u64;
+        let mut most = 0;
+        for second in 0..300u64 {
+            let now = at(T0 + second);
+            loop {
+                let share = IssuanceShare::Client(ClientId::new(format!("c{n}")));
+                let charged = store
+                    .charge_issuance(&share, &limit, &instance, now)
+                    .await
+                    .unwrap();
+                if charged != IssuanceCharge::Charged {
+                    break;
+                }
+                let subject = format!("s{n}");
+                let live_until = now + Duration::from_secs(T);
+                let grant = active(&store, n, &format!("c{n}"), &subject, now, live_until).await;
+                store.revoke_grant(&grant).await.unwrap();
+                store
+                    .revoke_token(&IssuerId::new(ISSUER), &format!("j{n}"), live_until)
+                    .await
+                    .unwrap();
+                store
+                    .revoke_subject(&IssuerId::new(UPSTREAM), &SubjectId::new(&subject), now)
+                    .await
+                    .unwrap();
+                n += 1;
+            }
+            l.poll(&store, now, mono(second)).await.unwrap();
+            let held = l.len_at(now);
+            assert!(
+                held <= BOUND,
+                "second {second}: {held} entries over {BOUND}"
+            );
+            most = most.max(held);
+        }
+        assert!(n > 1_000, "the bucket was exercised: {n} tokens");
+        assert!(
+            most > BOUND / 3,
+            "entries were written: at most {most} held"
+        );
+    }
+
+    /// Counts the `error` events this thread's subscriber sees.
+    #[derive(Clone, Default)]
+    struct Errors(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Errors {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::ERROR {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// A count above the bound means a limit failed, and is logged at
+    /// `error`.
+    #[tokio::test]
+    async fn a_count_above_the_bound_is_logged_at_error() {
+        // Invariant 46.
+        let errors = Errors::default();
+        let _guard = {
+            use tracing_subscriber::layer::SubscriberExt;
+            // A global registry, as `src/cimd/flow.rs` sets, so no callsite's
+            // interest is cached as never by a thread with no subscriber; a
+            // second set by another module fails, and is ignored.
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(errors.clone()))
+        };
+        let store = MemoryGrantStore::default();
+        let l = RevocationList::new(ISSUER, MAX_AGE, StaleRevocations::FallBackToExp, 1);
+        l.poll(&store, at(T0), mono(0)).await.unwrap();
+        l.add(grant_entry("g1", T0 + 300));
+        l.add(grant_entry("g2", T0 + 300));
+        assert_eq!(l.len_at(at(T0)), 2, "the list carries no cap of its own");
+        assert!(
+            errors.0.load(Ordering::SeqCst) > 0,
+            "an error event over the bound"
+        );
+    }
+}

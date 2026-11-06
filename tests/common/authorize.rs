@@ -157,6 +157,8 @@ pub struct Opts {
     pub issuance: Option<Issuance>,
     /// The signing key store, a `MemorySigningKeyStore` when `None`.
     pub keys: Option<Arc<dyn SigningKeyStore>>,
+    /// The scope declaration, [`scopes`] when `None`.
+    pub scopes: Option<janiform::Scopes>,
 }
 
 /// An issuance limit a host sets (D35): the rate a second, the capacity,
@@ -179,6 +181,7 @@ impl Default for Opts {
             start: None,
             issuance: None,
             keys: None,
+            scopes: None,
         }
     }
 }
@@ -225,7 +228,7 @@ pub async fn host(upstream: Upstream<'_>, opts: Opts) -> AsHost {
     .with_clock(clock.clone())
     .with_authorization_server(
         server,
-        scopes(),
+        opts.scopes.unwrap_or_else(scopes),
         opts.clients.unwrap_or_else(clients),
         grants.clone(),
         opts.keys
