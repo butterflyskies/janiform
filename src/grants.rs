@@ -1720,8 +1720,10 @@ impl GrantStore for MemoryGrantStore {
                 None => RefreshRotation::Unknown,
                 // A used token: its grant is revoked in this step, whether
                 // or not the token has expired (invariant 20). Of a grant
-                // already revoked, it is still answered as a reuse.
-                Some((id, _, _, slot)) if slot.used => {
+                // already revoked, it is still answered as a reuse. Past
+                // the grant's end the grant is not live, and nothing is
+                // left to revoke: `Unknown`, below.
+                Some((id, _, ends, slot)) if slot.used && ends.is_some_and(|e| now < e) => {
                     held.forget_dead_entries(now);
                     held.revoke(&id, now);
                     RefreshRotation::Reused { grant: id }

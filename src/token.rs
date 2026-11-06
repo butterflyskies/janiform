@@ -859,8 +859,10 @@ async fn refresh_token(
     }
     facts.person = Some((view.subject.clone(), view.issuer.clone()));
     // 3. Before the expiry: a used token revokes its grant, even expired
-    // (invariant 20), and is charged nothing.
-    if view.used {
+    // (invariant 20), and is charged nothing. Past the grant's absolute
+    // end its tokens are all dead and nothing is left to revoke (D6), so
+    // it is refused at step 4.
+    if view.used && now < view.grant_ends_at {
         let entry = e
             .server
             .grants
