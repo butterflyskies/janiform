@@ -8,19 +8,29 @@ release has to change.
 
 ### Added
 - Refresh and revocation (#25 increment 5; invariants 44 to 50 and D74
-  to D76, proposed), as stubs: the names are in place and the behaviour
-  is not built yet. `grant_type=refresh_token` at `/token`,
-  `POST {issuer}/revoke` (RFC 7009) and `Janiform::revoke_subject`, with
-  `RevokeError`; `Client::refresh_token` registers a client for the
-  grant; `AuthorizationServerConfig::with_refresh_token_ttl`
+  to D76, proposed). `grant_type=refresh_token` at `/token`, rotating
+  on every use, a used token revoking its grant even once expired (D11);
+  a redemption answers a refresh token where its code may (D11, D74).
+  `POST {issuer}/revoke` (RFC 7009) for refresh and access tokens, and
+  `Janiform::revoke_subject`, with `RevokeError`. Janiform's own
+  validator refuses what its handle's revocation list holds (D12, D24);
+  the list is filled by this handle's revocations, and its poll of the
+  store is not driven yet (D24, open), so a revocation made through
+  another instance is refused there only by the token's `exp` and the
+  grant's state. A CIMD document naming another `client_id` revokes
+  every grant of its id (D74). `Client::refresh_token` registers a
+  client for the grant; `AuthorizationServerConfig::with_refresh_token_ttl`
   (`DEFAULT_REFRESH_TOKEN_TTL`, 7 days), `with_grant_ttl`
   (`DEFAULT_GRANT_TTL`, 30 days), `with_revocation_max_age`
   (`DEFAULT_REVOCATION_MAX_AGE`, 30 s) and `with_stale_revocations`
-  (`StaleRevocations`, `FallBackToExp` by default); the store's types
-  `RefreshIssue`, `RefreshView`, `RefreshRotation`, `Revocation`,
-  `RevocationCursor`, `RevocationPage` and `SubjectRevocation`; and `grant_store_contract`
-  with `ContractCaps` and `ContractFailure`, the `GrantStore` contract a
-  host runs against its own store. Every name is provisional.
+  (`StaleRevocations`, `FallBackToExp` by default), each refused as
+  `ConfigError::ZeroDuration` when zero; the store's types
+  `RefreshIssue`, `RefreshView` (with `grant_ends_at`, the end a
+  rotation's next token keeps), `RefreshRotation`, `Revocation`,
+  `RevocationCursor`, `RevocationPage` and `SubjectRevocation`, built in
+  `MemoryGrantStore`; and `grant_store_contract` with `ContractCaps` and
+  `ContractFailure`, the `GrantStore` contract a host runs against its
+  own store. Every name is provisional.
 - A cap of live codes per principal across all clients (D57, invariant
   43; #25 increment 4): `DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`, 100, set
   with `MemoryGrantStore::with_principal_total_code_cap` (under Breaks).
