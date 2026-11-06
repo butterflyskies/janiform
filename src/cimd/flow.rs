@@ -1700,3 +1700,56 @@ async fn a_cimd_refresh_is_charged_to_its_principals_share() {
     f.clock.advance(Duration::from_secs(10));
     refresh_token_of(&redeem(&f, &refresh_form(CIMD, &second), &[]).await);
 }
+
+/// The grants of an id whose document now names another `client_id` are
+/// revoked by the time `/authorize` answers its error page: read from the
+/// store with no other request between, the grant is revoked and its
+/// entry written (D74, "before the error page is answered"). A revocation
+/// put off to a later request, such as the next refresh or the next
+/// bearer request, fails here. janiform has no runtime to defer work onto
+/// after an answer, so a revocation later in the same handler cannot be
+/// written and is not tested.
+#[tokio::test]
+async fn a_changed_client_id_has_revoked_its_grants_when_the_error_page_is_answered() {
+    // Invariant 49 (D74).
+    let f = host(Opts::default()).await;
+    f.fake.serve(
+        CIMD,
+        refresh_document(CIMD, "Notes", &[CB]),
+        Some("max-age=60"),
+    );
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut alice, CIMD, CB).await;
+    let refresh = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await);
+    let digest = crate::grants::TokenDigest::of(&refresh);
+    // The control: live before.
+    let before = f.grants.refresh(&digest).await.unwrap().unwrap();
+    assert!(!before.revoked);
+    f.clock.advance(Duration::from_secs(61));
+    f.fake.serve(
+        CIMD,
+        refresh_document("https://meta.example/other", "Notes", &[CB]),
+        None,
+    );
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    // No request between the page and these reads.
+    // A store may forget a revoked grant: then its token is unknown.
+    let after = f.grants.refresh(&digest).await.unwrap();
+    assert!(
+        after.as_ref().is_none_or(|v| v.revoked),
+        "revoked before the page was answered: {after:?}"
+    );
+    let entries = f
+        .grants
+        .revocations_since(None, f.clock.now())
+        .await
+        .unwrap()
+        .entries;
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e, crate::grants::Revocation::Grant { grant, .. } if *grant == before.grant)),
+        "its grant entry is written: {entries:?}"
+    );
+}
