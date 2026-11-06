@@ -20,6 +20,7 @@ use crate::keys::{
 use crate::own_keys::OwnKeys;
 use crate::published_keys::PublishedKeys;
 use crate::resource::check_resource;
+use crate::revocations::RevocationList;
 use crate::scopes::Scopes;
 
 /// How long a signer may take from reading the ring to signing with it,
@@ -82,6 +83,24 @@ pub(crate) struct AuthorizationServer {
     /// `resource`), as parsed when they were checked: `compose` refuses an
     /// issuer path over one on the issuer's origin.
     pub(crate) app_urls: Vec<(&'static str, Url)>,
+    /// This handle's copy of the revocation list (D12, D24): its
+    /// validators read it, and each revocation made through the handle is
+    /// added to it at once (invariant 47).
+    pub(crate) revocations: Arc<RevocationList>,
+}
+
+/// D12a's bound on the revocation list's live entries, 3 × (`I` × `T` +
+/// `B`), with `T` the access token lifetime + 60 s, in whole requests and
+/// seconds; saturating, so a bound too large to count is never reached.
+fn revocation_bound(config: &AuthorizationServerConfig) -> usize {
+    let t = config
+        .access_token_ttl()
+        .as_secs()
+        .saturating_add(crate::bearer::EXP_ALLOWANCE.as_secs());
+    let per_window = u64::from(config.issuance_rate())
+        .saturating_mul(t)
+        .saturating_add(u64::from(config.issuance_capacity()));
+    usize::try_from(per_window.saturating_mul(3)).unwrap_or(usize::MAX)
 }
 
 impl AuthorizationServer {
@@ -97,6 +116,9 @@ impl AuthorizationServer {
             ("key_rotation_period", config.key_rotation_period()),
             ("key_publish_lead", config.key_publish_lead()),
             ("key_ring_deadline", config.key_ring_deadline()),
+            ("refresh_token_ttl", config.refresh_token_ttl()),
+            ("grant_ttl", config.grant_ttl()),
+            ("revocation_max_age", config.revocation_max_age()),
         ] {
             if d.is_zero() {
                 return Err(ConfigError::ZeroDuration { setting });
@@ -142,7 +164,14 @@ impl AuthorizationServer {
             config.key_ring_deadline(),
             config.key_publish_lead(),
         );
+        let revocations = Arc::new(RevocationList::new(
+            config.issuer(),
+            config.revocation_max_age(),
+            config.stale_revocations(),
+            revocation_bound(&config),
+        ));
         Ok(Self {
+            revocations,
             config,
             scopes,
             keys,

@@ -762,8 +762,10 @@ async fn authorization_code(
         Ok(CodeTake::AtCapacity) => return Err(Refused::InvalidGrant("grant_capacity").into()),
         Ok(CodeTake::Redeemed { grant: first }) => {
             // RFC 6749, section 4.1.2: a code used twice revokes what the
-            // first use reserved; sticky on a `Pending` grant.
-            grants.revoke_grant(&first, now).await.map_err(store)?;
+            // first use reserved; sticky on a `Pending` grant. Its entry,
+            // if the grant had issued, is held here at once.
+            let entry = grants.revoke_grant(&first, now).await.map_err(store)?;
+            e.server.revocations.add_all(entry);
             return Err(Refused::InvalidGrant("code_reused").into());
         }
         Err(err) => return Err(store(err)),
@@ -866,14 +868,15 @@ fn after_take(p: &Params, id: &str, rec: &CodeRecord, now: SystemTime) -> Result
 /// A grant this misses stops counting toward the cap at its code's expiry
 /// plus 60 s, or its `live_until` (D47).
 ///
-/// An entry the store answers is not yet held by this instance's list:
-/// that waits for the list (increment 5, invariant 47).
+/// An entry the store answers is held by this instance's list at once
+/// (invariant 47).
 async fn abandon(e: &Endpoint, grant: &GrantId) {
-    if let Err(err) = e.server.grants.revoke_grant(grant, e.clock.now()).await {
-        tracing::warn!(
+    match e.server.grants.revoke_grant(grant, e.clock.now()).await {
+        Ok(entry) => e.server.revocations.add_all(entry),
+        Err(err) => tracing::warn!(
             error = %crate::oidc::error_chain(&err),
             "grant store failed revoking a grant that issued nothing; it stops counting at its expiry (D47)"
-        );
+        ),
     }
 }
 

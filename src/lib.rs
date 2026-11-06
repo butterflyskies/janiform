@@ -35,9 +35,6 @@ mod policy;
 mod principal;
 mod published_keys;
 mod resource;
-// Increment 5's stub: read by its own tests until the bearer layer and
-// `/revoke` are built on it.
-#[allow(dead_code)]
 mod revocations;
 mod scopes;
 mod session;
@@ -592,7 +589,8 @@ impl Janiform {
                     server.max_remaining,
                     resource,
                     challenges,
-                );
+                )
+                .with_revocations(server.revocations.clone());
                 (bearer, document)
             }
             None => {

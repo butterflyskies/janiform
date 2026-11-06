@@ -172,6 +172,9 @@ impl RevocationList {
     /// # Errors
     ///
     /// The store's error; the list is unchanged.
+    // Nothing in janiform calls it outside the tests until a driver is
+    // decided (D24, left open).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn poll(
         &self,
         store: &dyn GrantStore,
@@ -200,11 +203,24 @@ impl RevocationList {
 
     /// Adds an entry this instance wrote to the store, at once (invariant
     /// 47).
+    #[cfg_attr(not(test), allow(dead_code))] // janiform adds through `add_all`
     pub(crate) fn add(&self, entry: Revocation) {
+        self.add_all([entry]);
+    }
+
+    /// Adds every entry of `entries` this instance wrote, as
+    /// [`RevocationList::add`] does each.
+    pub(crate) fn add_all(&self, entries: impl IntoIterator<Item = Revocation>) {
+        let entries: Vec<Revocation> = entries.into_iter().collect();
+        if entries.is_empty() {
+            return;
+        }
         let issuer = self.issuer.as_str();
         self.held.rcu(|old| {
             let mut new = Held::clone(old);
-            new.take(issuer, entry.clone());
+            for entry in &entries {
+                new.take(issuer, entry.clone());
+            }
             Arc::new(new)
         });
         self.check_bound(self.held.load().len());
@@ -254,6 +270,7 @@ impl RevocationList {
     }
 
     /// The live entries held at `now`.
+    #[cfg_attr(not(test), allow(dead_code))] // read by the tests of the bound
     pub(crate) fn len_at(&self, now: SystemTime) -> usize {
         self.held.load().live_at(now)
     }
