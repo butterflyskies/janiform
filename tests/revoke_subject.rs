@@ -257,8 +257,9 @@ impl GrantStore for Held {
 }
 
 /// A refresh caught between its reads and its rotation while
-/// `revoke_subject` runs yields no live token: whatever it answers, every
-/// token it hands out is refused, and so is the token it presented.
+/// `revoke_subject` runs yields no token: its rotation finds the grant
+/// revoked, so it is `invalid_grant`, and the token it presented is
+/// refused.
 #[tokio::test]
 async fn a_refresh_in_flight_across_revoke_subject_yields_no_live_token() {
     // Invariant 45.
@@ -277,18 +278,17 @@ async fn a_refresh_in_flight_across_revoke_subject_yields_no_live_token() {
     gate.entered().await;
     revoke_alice(&s.h).await;
     gate.release();
+    // The rotation runs after the revocation, so it finds the grant
+    // revoked: the outcome is decided, never a token.
     let a = in_flight.await.unwrap();
-    if a.status == 200 {
-        all_refused(&s.h, &tokens(&a)).await;
-    } else {
-        refused(&a, 400, "invalid_grant");
-    }
+    refused(&a, 400, "invalid_grant");
     all_refused(&s.h, &first).await;
 }
 
 /// A sign-in whose code is taken before `revoke_subject` and whose grant
-/// activates after it yields no live token: the take recorded the old
-/// generation in its own step, so the grant is one the revocation covers.
+/// activates after it yields no token: the take made the grant `Pending`
+/// at the old generation in its own step, so the revocation covers it and
+/// revokes it, and its activation fails as `invalid_grant`.
 #[tokio::test]
 async fn a_sign_in_racing_revoke_subject_is_ordered_by_the_store() {
     // Invariant 45.
@@ -319,12 +319,10 @@ async fn a_sign_in_racing_revoke_subject_is_ordered_by_the_store() {
     gate.entered().await;
     revoke_alice(&s.h).await;
     gate.release();
+    // The take ran before the revocation and the activation after it,
+    // so the activation finds the grant revoked: never a token.
     let a = redemption.await.unwrap();
-    if a.status == 200 {
-        all_refused(&s.h, &tokens(&a)).await;
-    } else {
-        refused(&a, 400, "invalid_grant");
-    }
+    refused(&a, 400, "invalid_grant");
     // A sign-in begun after the revocation passes.
     let after = grant_of(&mut s, WEB, WEB_CB, 2, "notes:read").await;
     all_work(&s.h, &after).await;
