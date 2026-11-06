@@ -288,7 +288,9 @@ pub enum CodeTake {
         /// The grant the first redemption reserved.
         grant: GrantId,
     },
-    /// No such code, or its tombstone has expired.
+    /// No such code, or its tombstone has expired, or a
+    /// [`GrantStore::revoke_subject`] or [`GrantStore::revoke_client`]
+    /// forgot it before its take.
     Unknown,
     /// The principal or client already holds the cap of live grants: the
     /// code is spent and no grant appears.
@@ -848,7 +850,11 @@ pub trait GrantStore: Send + Sync + 'static {
     /// generation, in one step (D12; invariant 45). A grant reserved by
     /// [`GrantStore::take_code`] records the generation current in the
     /// take's own step, so a take ordered after this call is at the new
-    /// generation. A subject entry is written to the revocation list,
+    /// generation. In the same step every code of the principal not yet
+    /// taken is forgotten, so a later [`GrantStore::take_code`] of it
+    /// answers [`CodeTake::Unknown`]: a code issued before the revocation
+    /// is never redeemed after it, at the new generation. A taken code's
+    /// tombstone may stay. A subject entry is written to the revocation list,
     /// replacing any older one, when the subject's `live_until` is ahead of
     /// `now` (D12a). Answers the new generation and every entry written.
     fn revoke_subject<'a>(
@@ -861,7 +867,11 @@ pub trait GrantStore: Send + Sync + 'static {
     /// Revokes every grant of `client`, as [`GrantStore::revoke_grant`]
     /// does each at `now` (D74, proposed; invariant 49): for a client
     /// registered by a metadata document whose document no longer names
-    /// it. Answers every entry written.
+    /// it. In one step with those revocations, every code of `client` not yet taken is
+    /// forgotten, so a later [`GrantStore::take_code`] of it answers
+    /// [`CodeTake::Unknown`]: a code issued before the revocation is never
+    /// redeemed after it. A taken code's tombstone may stay. Answers every
+    /// entry written.
     fn revoke_client<'a>(
         &'a self,
         client: &'a ClientId,
@@ -1856,6 +1866,15 @@ impl GrantStore for MemoryGrantStore {
                 .iter()
                 .filter_map(|id| held.revoke(id, now))
                 .collect();
+            // A code issued before this step is never redeemed after it:
+            // its take would read the new generation (invariant 45).
+            // Tombstones stay, so a replay still names its grant.
+            held.codes.retain(|_, slot| match slot {
+                CodeSlot::Live(rec) => {
+                    rec.issuer.as_str() != key.0 || rec.subject.as_str() != key.1
+                }
+                CodeSlot::Redeemed { .. } => true,
+            });
             let rec = held.subjects.entry(key).or_default();
             rec.generation += 1;
             let rec = *rec;
@@ -1891,6 +1910,12 @@ impl GrantStore for MemoryGrantStore {
                 .filter(|(_, g)| g.client == client.as_str() && g.state != GrantState::Revoked)
                 .map(|(id, _)| id.clone())
                 .collect();
+            // A code issued before this step is never redeemed after it
+            // (invariant 49); tombstones stay, as in `revoke_subject`.
+            held.codes.retain(|_, slot| match slot {
+                CodeSlot::Live(rec) => rec.client_id.as_str() != client.as_str(),
+                CodeSlot::Redeemed { .. } => true,
+            });
             theirs
                 .iter()
                 .filter_map(|id| held.revoke(id, now))

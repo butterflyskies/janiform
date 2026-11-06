@@ -539,10 +539,13 @@ release has to change.
     record's `live_until` and reads its generation in one step, ordered
     against `revoke_subject` as a code's take is;
   - `revoke_subject(issuer, subject, now) -> SubjectRevocation`, every
-    grant of the principal revoked and its generation advanced in one
-    step, answering the new generation with the entries written;
+    grant of the principal revoked, its codes not yet taken forgotten
+    and its generation advanced in one step, so a code issued before
+    the revocation is `Unknown` at its take, answering the new
+    generation with the entries written;
   - `revoke_client(client, now) -> Vec<Revocation>`, every grant of a
-    client, answering the entries written (D74);
+    client revoked and its codes not yet taken forgotten in one step,
+    answering the entries written (D74);
   - `revoke_token(issuer, jti, until, now)`, a token entry kept until
     `until`, the token's `exp` + 60 s;
   - `revocations_since(cursor, now) -> RevocationPage`, the entries

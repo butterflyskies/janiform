@@ -150,8 +150,10 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     every grant of that principal and advances the subject's generation
     in one step; a grant reserved by `take_code` records the generation
     in its own linearizable step, so the two are ordered by the store
-    (design, D12). It answers the new generation and every entry it
-    wrote: a grant entry for each grant whose `live_until` was ahead, and
+    (design, D12). In the same step it forgets every code of that
+    principal not yet taken, so a code issued before the revocation is
+    never redeemed after it (`take_code` answers `Unknown`). It answers
+    the new generation and every entry it wrote: a grant entry for each grant whose `live_until` was ahead, and
     a subject entry, replacing any older one, while the subject's
     `live_until` is.
   - `issue_service(issuer, subject, live_until) -> generation`, for a
@@ -160,7 +162,8 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     issuance is ordered against `revoke_subject` as a take is (design,
     "Two boundaries").
   - `revoke_client(client, now) -> Vec<Revocation>` revokes every grant
-    of that client, as `revoke_grant` does each (D74, proposed).
+    of that client, as `revoke_grant` does each, and forgets every code
+    of that client not yet taken in the same step (D74, proposed).
   - `revoke_token(issuer, jti, until, now)` writes a token entry, and
     may forget the entries dead at `now` in the same step, as the
     other writers may; and

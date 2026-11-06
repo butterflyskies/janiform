@@ -166,6 +166,8 @@ sending it no new browser legs. `/token` traffic can move at once.
 grant of that person and advances their generation (D12):
 
 - no refresh of those grants succeeds again, on any instance;
+- a code issued to them before the call is not redeemed after it: the
+  same step forgets their codes not yet taken;
 - the instance that made the call refuses their live access tokens at
   once; the others within one notice or poll. The entry is always written
   while any of their tokens is still live, and not at all once every one
