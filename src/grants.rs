@@ -333,8 +333,12 @@ pub struct RefreshView {
     pub resource: String,
     /// The subject's generation when the grant was made (D12).
     pub generation: u64,
-    /// The token's own expiry.
+    /// The token's expiry: the earlier of its own and the grant's end, so
+    /// the token is dead at it.
     pub expires_at: SystemTime,
+    /// The grant's absolute end (D6), as stored at activation: the next
+    /// token of a rotation ends no later.
+    pub grant_ends_at: SystemTime,
     /// Whether the token was used: a later token of its grant is current.
     pub used: bool,
     /// Whether the grant is revoked.
@@ -1001,15 +1005,55 @@ pub const DEFAULT_GRANT_CAP: usize = 100_000;
 /// A principal, as the caps count it: issuer and subject.
 type PrincipalKey = (String, String);
 
-/// What the memory store holds for the authorization code grant.
+/// What the memory store holds for the authorization code grant, refresh
+/// and revocation, under one lock, so a revocation and the entry it
+/// writes are one step.
 #[derive(Debug, Default)]
 struct Codes {
     /// Each code by digest: live, or the tombstone of a taken one.
     codes: HashMap<TokenDigest, CodeSlot>,
     /// Each grant by id.
     grants: HashMap<GrantId, Grant>,
+    /// The grant of each refresh token the store holds, current or used.
+    refresh: HashMap<TokenDigest, GrantId>,
+    /// Each subject's generation record (D12, D12a), by issuer and
+    /// subject: a subject with none is at generation 0. Kept for good,
+    /// since a generation must never go back.
+    subjects: HashMap<PrincipalKey, SubjectRecord>,
+    /// The revocation list (D12): each entry with the sequence number it
+    /// was written at, oldest first.
+    revocations: Vec<(u64, Revocation)>,
+    /// The sequence number of the last entry written.
+    written: u64,
     /// Remembered consents, by issuer, subject, client and resource.
     consents: HashMap<(String, String, String, String), Vec<String>>,
+}
+
+/// A subject's generation record.
+#[derive(Debug, Default, Clone, Copy)]
+struct SubjectRecord {
+    /// Advanced by each `revoke_subject`.
+    generation: u64,
+    /// Raised by each service issuance (D12a); `None` before the first.
+    live_until: Option<SystemTime>,
+}
+
+/// One refresh token of a grant.
+#[derive(Debug, Clone, Copy)]
+struct RefreshSlot {
+    /// The earlier of its own expiry and the grant's end.
+    expires_at: SystemTime,
+    /// A later token of the grant is current.
+    used: bool,
+}
+
+/// When a revocation entry stops matching anything.
+fn entry_until(entry: &Revocation) -> SystemTime {
+    match entry {
+        Revocation::Token { until, .. }
+        | Revocation::Grant { until, .. }
+        | Revocation::Subject { until, .. } => *until,
+    }
 }
 
 #[derive(Debug)]
@@ -1042,12 +1086,44 @@ struct Grant {
     /// `live_until` once `Active`. `None` when that instant is past what a
     /// `SystemTime` holds: never dead by time.
     until: Option<SystemTime>,
+    /// The code's scope names, unexpanded (D8).
+    scope: Vec<String>,
+    /// The code's one resource (D7).
+    resource: String,
+    /// The subject's generation the take read (D12).
+    generation: u64,
+    /// The absolute end activation stored with the first refresh token
+    /// (D6); `None` for a grant with no refresh token.
+    ends_at: Option<SystemTime>,
+    /// Every refresh token of the grant, current and used, kept until
+    /// `ends_at` so a reuse is found for as long as the grant could live.
+    refresh: HashMap<TokenDigest, RefreshSlot>,
 }
 
 impl Grant {
     /// Whether the grant counts toward the cap at `now` (D38, D47).
     fn is_live_at(&self, now: SystemTime) -> bool {
         self.state != GrantState::Revoked && self.until.is_none_or(|until| now < until)
+    }
+
+    /// Whether the store keeps the grant at `now`: while it counts toward
+    /// the cap, and, once its access tokens are dead, while an unrevoked
+    /// grant can still be refreshed, until its absolute end.
+    fn is_kept_at(&self, now: SystemTime) -> bool {
+        self.is_live_at(now)
+            || (self.state == GrantState::Active && self.ends_at.is_some_and(|end| now < end))
+    }
+
+    /// The grant entry revoking it at `now` writes: one while its
+    /// `live_until` is ahead (D12a). A `Pending` grant has issued nothing.
+    fn entry_at(&self, id: &GrantId, now: SystemTime) -> Option<Revocation> {
+        match (self.state, self.until) {
+            (GrantState::Active, Some(until)) if now < until => Some(Revocation::Grant {
+                grant: id.clone(),
+                until,
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -1100,9 +1176,93 @@ impl Codes {
     }
 
     /// Forgets grants that are no longer live at `now`, revoked or past
-    /// their `until` (D47), so the map holds only grants the caps count.
+    /// their `until` (D47), with their refresh tokens, unless an
+    /// unrevoked grant can still be refreshed: the map holds the grants
+    /// the caps count, and those.
     fn forget_dead_grants(&mut self, now: SystemTime) {
-        self.grants.retain(|_, g| g.is_live_at(now));
+        let mut gone = Vec::new();
+        self.grants.retain(|_, g| {
+            let keep = g.is_kept_at(now);
+            if !keep {
+                gone.extend(g.refresh.keys().copied());
+            }
+            keep
+        });
+        for digest in gone {
+            self.refresh.remove(&digest);
+        }
+    }
+
+    /// Writes `entry` to the revocation list. A subject's entry replaces
+    /// any older one of that subject, and a token's any older one of that
+    /// token, so each holds one (D12a).
+    fn write(&mut self, entry: Revocation) {
+        self.revocations.retain(|(_, held)| match (held, &entry) {
+            (
+                Revocation::Subject {
+                    issuer: a,
+                    subject: b,
+                    ..
+                },
+                Revocation::Subject {
+                    issuer: c,
+                    subject: d,
+                    ..
+                },
+            ) => !(a == c && b == d),
+            (
+                Revocation::Token {
+                    issuer: a, jti: b, ..
+                },
+                Revocation::Token {
+                    issuer: c, jti: d, ..
+                },
+            ) => !(a == c && b == d),
+            _ => true,
+        });
+        self.written += 1;
+        self.revocations.push((self.written, entry));
+    }
+
+    /// Forgets the entries no longer live at `now`.
+    fn forget_dead_entries(&mut self, now: SystemTime) {
+        self.revocations
+            .retain(|(_, entry)| now < entry_until(entry));
+    }
+
+    /// The live grant entry for `grant` the list holds at `now`, if any.
+    fn entry_of(&self, grant: &GrantId, now: SystemTime) -> Option<Revocation> {
+        self.revocations
+            .iter()
+            .rev()
+            .find_map(|(_, entry)| match entry {
+                Revocation::Grant { grant: g, until } if g == grant && now < *until => {
+                    Some(entry.clone())
+                }
+                _ => None,
+            })
+    }
+
+    /// Revokes `grant` at `now`, writing its grant entry while its
+    /// `live_until` is ahead. A grant revoked before writes nothing again,
+    /// and answers the entry it wrote then, while it is live.
+    fn revoke(&mut self, grant: &GrantId, now: SystemTime) -> Option<Revocation> {
+        let fresh = match self.grants.get_mut(grant) {
+            Some(g) if g.state != GrantState::Revoked => {
+                let entry = g.entry_at(grant, now);
+                g.state = GrantState::Revoked;
+                Some(entry)
+            }
+            _ => None,
+        };
+        match fresh {
+            Some(Some(entry)) => {
+                self.write(entry.clone());
+                Some(entry)
+            }
+            Some(None) => None,
+            None => self.entry_of(grant, now),
+        }
     }
 
     /// The live grants at `now`, `Pending` or `Active` and not past their
@@ -1174,8 +1334,11 @@ impl MemoryGrantStore {
         // half-written: every critical section is one operation, whose
         // writes come after every computation that could panic, and each
         // write is one insert, remove or retain, two inserts that
-        // `take_code` makes together after its checks, or the two field
-        // writes of an activation (state and `until`), which cannot panic.
+        // `take_code` makes together after its checks, the field writes
+        // and inserts of an activation or a rotation, made after its
+        // checks, or a revocation's state writes and list pushes, none of
+        // which can panic. An `expect` in a rotation reads a grant the
+        // same section has just read.
         self.codes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1421,6 +1584,10 @@ impl GrantStore for MemoryGrantStore {
                                 expires_at: rec.expires_at,
                             },
                         );
+                        // The generation is read in the take's own step,
+                        // so the take and a `revoke_subject` are ordered
+                        // by this lock (D12).
+                        let generation = held.subjects.get(&principal).map_or(0, |s| s.generation);
                         held.grants.insert(
                             grant.clone(),
                             Grant {
@@ -1428,13 +1595,16 @@ impl GrantStore for MemoryGrantStore {
                                 client: rec.client_id.as_str().to_string(),
                                 state: GrantState::Pending,
                                 until: rec.expires_at.checked_add(ASSERTION_KEPT_AFTER_EXP),
+                                scope: rec.scope.clone(),
+                                resource: rec.resource.clone(),
+                                generation,
+                                ends_at: None,
+                                refresh: HashMap::new(),
                             },
                         );
-                        // Increment 5's stub: no generation record is kept
-                        // yet, and every subject's first generation is 0.
                         CodeTake::Fresh {
                             code: rec,
-                            generation: 0,
+                            generation,
                         }
                     }
                 }
@@ -1449,16 +1619,29 @@ impl GrantStore for MemoryGrantStore {
         refresh: Option<RefreshIssue>,
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<GrantActivation, GrantStoreError>> {
-        // Increment 5's stub: the refresh token is not kept yet, and there
-        // is no revocation list; `live_until` ends the grant's place in the
-        // cap (D47).
-        let _ = refresh;
         let outcome = {
             let mut held = self.codes();
+            // A refresh digest the store already holds for a grant is
+            // refused, so no token is ever two grants' (it is 256 random
+            // bits, so this never happens by chance).
+            let clash = refresh.is_some_and(|r| held.refresh.contains_key(&r.digest));
             match held.grants.get_mut(grant) {
-                Some(g) if g.state == GrantState::Pending => {
+                Some(g) if g.state == GrantState::Pending && !clash => {
                     g.state = GrantState::Active;
+                    // `live_until` ends the grant's place in the cap (D47)
+                    // and bounds its revocation entry (D12a).
                     g.until = Some(live_until);
+                    if let Some(r) = refresh {
+                        g.ends_at = Some(r.grant_ends_at);
+                        g.refresh.insert(
+                            r.digest,
+                            RefreshSlot {
+                                expires_at: r.expires_at.min(r.grant_ends_at),
+                                used: false,
+                            },
+                        );
+                        held.refresh.insert(r.digest, grant.clone());
+                    }
                     GrantActivation::Activated
                 }
                 _ => GrantActivation::Revoked,
@@ -1472,24 +1655,40 @@ impl GrantStore for MemoryGrantStore {
         grant: &'a GrantId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<Option<Revocation>, GrantStoreError>> {
-        // Increment 5's stub: no revocation list is kept yet, so no entry
-        // is written and none answered.
-        let _ = now;
-        {
+        let written = {
             let mut held = self.codes();
-            if let Some(g) = held.grants.get_mut(grant) {
-                g.state = GrantState::Revoked;
-            }
-        }
-        Box::pin(async move { Ok(None) })
+            held.forget_dead_entries(now);
+            held.revoke(grant, now)
+        };
+        Box::pin(async move { Ok(written) })
     }
 
     fn refresh<'a>(
         &'a self,
         digest: &'a TokenDigest,
     ) -> BoxFut<'a, Result<Option<RefreshView>, GrantStoreError>> {
-        let _ = digest;
-        todo!("increment 5: the memory store's refresh read")
+        let view = {
+            let held = self.codes();
+            held.refresh.get(digest).and_then(|id| {
+                let g = held.grants.get(id)?;
+                let slot = g.refresh.get(digest)?;
+                let ends = g.ends_at?;
+                Some(RefreshView {
+                    grant: id.clone(),
+                    client_id: ClientId::new(g.client.as_str()),
+                    subject: SubjectId::new(g.principal.1.as_str()),
+                    issuer: IssuerId::new(g.principal.0.as_str()),
+                    scope: g.scope.clone(),
+                    resource: g.resource.clone(),
+                    generation: g.generation,
+                    expires_at: slot.expires_at.min(ends),
+                    grant_ends_at: ends,
+                    used: slot.used,
+                    revoked: g.state == GrantState::Revoked,
+                })
+            })
+        };
+        Box::pin(async move { Ok(view) })
     }
 
     fn rotate_refresh<'a>(
@@ -1499,8 +1698,52 @@ impl GrantStore for MemoryGrantStore {
         now: SystemTime,
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<RefreshRotation, GrantStoreError>> {
-        let _ = (presented, next, now, live_until);
-        todo!("increment 5: the memory store's rotation")
+        let outcome = {
+            let mut held = self.codes();
+            let clash = held.refresh.contains_key(&next.digest);
+            let found = held.refresh.get(presented).cloned().and_then(|id| {
+                let g = held.grants.get(&id)?;
+                let slot = *g.refresh.get(presented)?;
+                Some((id, g.state, g.ends_at, slot))
+            });
+            match found {
+                None => RefreshRotation::Unknown,
+                // A used token: its grant is revoked in this step, whether
+                // or not the token has expired (invariant 20). Of a grant
+                // already revoked, it is still answered as a reuse.
+                Some((id, _, _, slot)) if slot.used => {
+                    held.forget_dead_entries(now);
+                    held.revoke(&id, now);
+                    RefreshRotation::Reused { grant: id }
+                }
+                Some((id, GrantState::Active, Some(ends), slot))
+                    if now < slot.expires_at.min(ends) && !clash =>
+                {
+                    let g = held
+                        .grants
+                        .get_mut(&id)
+                        .expect("the grant was read under this lock");
+                    if let Some(s) = g.refresh.get_mut(presented) {
+                        s.used = true;
+                    }
+                    // Activation's end wins over the one `next` names, so
+                    // a rotation never moves it (D6).
+                    g.refresh.insert(
+                        next.digest,
+                        RefreshSlot {
+                            expires_at: next.expires_at.min(ends),
+                            used: false,
+                        },
+                    );
+                    g.until = Some(g.until.map_or(live_until, |u| u.max(live_until)));
+                    held.refresh.insert(next.digest, id.clone());
+                    RefreshRotation::Rotated(id)
+                }
+                // Expired, past the grant's end, or of a revoked grant.
+                Some(_) => RefreshRotation::Unknown,
+            }
+        };
+        Box::pin(async move { Ok(outcome) })
     }
 
     fn issue_service<'a>(
@@ -1509,8 +1752,16 @@ impl GrantStore for MemoryGrantStore {
         subject: &'a SubjectId,
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
-        let _ = (issuer, subject, live_until);
-        todo!("increment 5: the memory store's service issuance")
+        let generation = {
+            let mut held = self.codes();
+            let rec = held
+                .subjects
+                .entry((issuer.as_str().to_string(), subject.as_str().to_string()))
+                .or_default();
+            rec.live_until = Some(rec.live_until.map_or(live_until, |u| u.max(live_until)));
+            rec.generation
+        };
+        Box::pin(async move { Ok(generation) })
     }
 
     fn revoke_subject<'a>(
@@ -1519,8 +1770,39 @@ impl GrantStore for MemoryGrantStore {
         subject: &'a SubjectId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<SubjectRevocation, GrantStoreError>> {
-        let _ = (issuer, subject, now);
-        todo!("increment 5: the memory store's subject revocation")
+        let outcome = {
+            let mut held = self.codes();
+            held.forget_dead_entries(now);
+            let key = (issuer.as_str().to_string(), subject.as_str().to_string());
+            let theirs: Vec<GrantId> = held
+                .grants
+                .iter()
+                .filter(|(_, g)| g.principal == key && g.state != GrantState::Revoked)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut entries: Vec<Revocation> = theirs
+                .iter()
+                .filter_map(|id| held.revoke(id, now))
+                .collect();
+            let rec = held.subjects.entry(key).or_default();
+            rec.generation += 1;
+            let rec = *rec;
+            if let Some(until) = rec.live_until.filter(|until| now < *until) {
+                let entry = Revocation::Subject {
+                    issuer: issuer.clone(),
+                    subject: subject.clone(),
+                    below: rec.generation,
+                    until,
+                };
+                held.write(entry.clone());
+                entries.push(entry);
+            }
+            SubjectRevocation {
+                generation: rec.generation,
+                entries,
+            }
+        };
+        Box::pin(async move { Ok(outcome) })
     }
 
     fn revoke_client<'a>(
@@ -1528,8 +1810,21 @@ impl GrantStore for MemoryGrantStore {
         client: &'a ClientId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<Vec<Revocation>, GrantStoreError>> {
-        let _ = (client, now);
-        todo!("increment 5: the memory store's client revocation (D74)")
+        let entries = {
+            let mut held = self.codes();
+            held.forget_dead_entries(now);
+            let theirs: Vec<GrantId> = held
+                .grants
+                .iter()
+                .filter(|(_, g)| g.client == client.as_str() && g.state != GrantState::Revoked)
+                .map(|(id, _)| id.clone())
+                .collect();
+            theirs
+                .iter()
+                .filter_map(|id| held.revoke(id, now))
+                .collect()
+        };
+        Box::pin(async move { Ok(entries) })
     }
 
     fn revoke_token<'a>(
@@ -1538,8 +1833,12 @@ impl GrantStore for MemoryGrantStore {
         jti: &'a str,
         until: SystemTime,
     ) -> BoxFut<'a, Result<(), GrantStoreError>> {
-        let _ = (issuer, jti, until);
-        todo!("increment 5: the memory store's token entry")
+        self.codes().write(Revocation::Token {
+            issuer: issuer.clone(),
+            jti: jti.to_string(),
+            until,
+        });
+        Box::pin(async move { Ok(()) })
     }
 
     fn revocations_since<'a>(
@@ -1547,8 +1846,21 @@ impl GrantStore for MemoryGrantStore {
         cursor: Option<RevocationCursor>,
         now: SystemTime,
     ) -> BoxFut<'a, Result<RevocationPage, GrantStoreError>> {
-        let _ = (cursor, now);
-        todo!("increment 5: the memory store's revocation list read")
+        let page = {
+            let mut held = self.codes();
+            held.forget_dead_entries(now);
+            let after = cursor.map_or(0, |c| c.0);
+            RevocationPage {
+                entries: held
+                    .revocations
+                    .iter()
+                    .filter(|(at, _)| *at > after)
+                    .map(|(_, entry)| entry.clone())
+                    .collect(),
+                cursor: RevocationCursor(held.written.max(after)),
+            }
+        };
+        Box::pin(async move { Ok(page) })
     }
 
     fn consent<'a>(
