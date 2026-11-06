@@ -20,7 +20,9 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use common::audit::{required, Decide, Sink};
 use common::authorize::{whoami_with, Opts, ALICE};
@@ -29,7 +31,10 @@ use common::refresh::{
     GRANT_TTL, REFRESH_TTL, WEB,
 };
 use common::token::{post_token, FILES, MCP};
-use janiform::{AuditOutcome, AuditPoint, OnFail, TokenDigest};
+use janiform::{
+    AuditOutcome, AuditPoint, BoxFut, GrantStore, GrantStoreError, MemoryGrantStore, OnFail,
+    RefreshIssue, RefreshRotation, TokenDigest,
+};
 use proptest::prelude::*;
 
 /// A host whose audit records go to an acking sink, so a test can read
@@ -215,6 +220,137 @@ async fn a_used_token_past_its_grants_end_is_not_a_reuse() {
         ended_view.as_ref().is_none_or(|v| !v.revoked),
         "past its end nothing was revoked: {ended_view:?}"
     );
+}
+
+/// A grant store whose `refresh` read, while `stale` is set, reports the
+/// token unused: the read a request made before another request rotated
+/// the token, so the rotation itself is the step that meets the reuse.
+#[derive(Default)]
+struct StaleRead {
+    inner: MemoryGrantStore,
+    stale: AtomicBool,
+}
+
+impl GrantStore for StaleRead {
+    fn use_assertion<'a>(
+        &'a self,
+        client: &'a janiform::ClientId,
+        jti: &'a str,
+        exp: SystemTime,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<janiform::AssertionUse, GrantStoreError>> {
+        self.inner.use_assertion(client, jti, exp, now)
+    }
+
+    fn charge_issuance<'a>(
+        &'a self,
+        share: &'a janiform::IssuanceShare,
+        limit: &'a janiform::IssuanceLimit,
+        instance: &'a janiform::InstanceId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<janiform::IssuanceCharge, GrantStoreError>> {
+        self.inner.charge_issuance(share, limit, instance, now)
+    }
+
+    crate::delegate_code_ops!(inner);
+
+    fn refresh<'a>(
+        &'a self,
+        digest: &'a TokenDigest,
+    ) -> BoxFut<'a, Result<Option<janiform::RefreshView>, GrantStoreError>> {
+        Box::pin(async move {
+            let view = self.inner.refresh(digest).await?;
+            let stale = self.stale.load(Ordering::SeqCst);
+            Ok(view.map(|v| janiform::RefreshView {
+                used: v.used && !stale,
+                ..v
+            }))
+        })
+    }
+
+    fn rotate_refresh<'a>(
+        &'a self,
+        presented: &'a TokenDigest,
+        next: RefreshIssue,
+        now: SystemTime,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<RefreshRotation, GrantStoreError>> {
+        self.inner.rotate_refresh(presented, next, now, live_until)
+    }
+
+    fn issue_service<'a>(
+        &'a self,
+        issuer: &'a janiform::IssuerId,
+        subject: &'a janiform::SubjectId,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+        self.inner.issue_service(issuer, subject, live_until)
+    }
+
+    fn revoke_subject<'a>(
+        &'a self,
+        issuer: &'a janiform::IssuerId,
+        subject: &'a janiform::SubjectId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<janiform::SubjectRevocation, GrantStoreError>> {
+        self.inner.revoke_subject(issuer, subject, now)
+    }
+
+    fn revoke_client<'a>(
+        &'a self,
+        client: &'a janiform::ClientId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Vec<janiform::Revocation>, GrantStoreError>> {
+        self.inner.revoke_client(client, now)
+    }
+
+    fn revoke_token<'a>(
+        &'a self,
+        issuer: &'a janiform::IssuerId,
+        jti: &'a str,
+        until: SystemTime,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        self.inner.revoke_token(issuer, jti, until, now)
+    }
+
+    fn revocations_since<'a>(
+        &'a self,
+        cursor: Option<janiform::RevocationCursor>,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<janiform::RevocationPage, GrantStoreError>> {
+        self.inner.revocations_since(cursor, now)
+    }
+}
+
+/// A reuse met by the rotation, not by the read (another request rotated
+/// in between), revokes the grant, and the instance that met it refuses
+/// the grant's access tokens from the next request on: the entry comes
+/// back with the rotation's answer and is held at once (invariant 47).
+/// Nothing polls in this test, so a grant entry held only in the store
+/// would leave the access token open here until its `exp`.
+#[tokio::test]
+async fn a_reuse_met_at_the_rotation_is_refused_here_at_once() {
+    // Invariants 20 and 47.
+    let store = Arc::new(StaleRead::default());
+    let sink = Sink::acking();
+    let mut s = setup(Opts {
+        grants: Some(store.clone()),
+        audit: required(&sink, &Decide::new(OnFail::Proceed)),
+        ..Opts::default()
+    })
+    .await;
+    let first = web_grant(&mut s, 1).await;
+    let second = tokens(&refresh(&s.h.router, WEB, &first.refresh).await);
+    assert!(whoami_with(&s.h, &second.access).await.is_ok(), "control");
+    store.stale.store(true, Ordering::SeqCst);
+    refused(
+        &refresh(&s.h.router, WEB, &first.refresh).await,
+        400,
+        "invalid_grant",
+    );
+    assert_eq!(rejected_tags(&sink), ["refresh_reused"]);
+    assert_eq!(whoami_with(&s.h, &second.access).await, Err(401));
 }
 
 // ----- The steps' positions (invariant 44) -----
