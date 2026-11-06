@@ -521,9 +521,10 @@ order:
    tagged `issuance_limit_code_spent` or `issuance_clock_code_spent`. A
    `Retry-After` would send the client back with the same request, to
    meet the spent code and be refused as `code_reused`.
-8. `activate_grant(grant, refresh)`: compare-and-set `Pending → Active`,
-   storing the first refresh token (if the client is registered for the
-   `refresh_token` grant, D11) in the same step. It fails on `Revoked`,
+8. `activate_grant(grant, refresh, live_until)`: compare-and-set
+   `Pending → Active`, storing the first refresh token (if the client is
+   registered for the `refresh_token` grant, D11) and `live_until`
+   (D12a) in the same step. It fails on `Revoked`,
    and the answer is then `invalid_grant` with no token. On `Activated`,
    issue the access token and that refresh token. The grant is active
    before the response is sent.
@@ -586,7 +587,7 @@ OAuth 2.1 draft, section 4.3.1).
    present, is the grant's; otherwise `invalid_scope` or `invalid_target`.
    A refresh never widens a grant.
 6. The audit record is written, then `rotate_refresh(presented, next,
-   now)`. `Rotated`: issue the access token and `next`. `Reused` (another
+   now, live_until)`. `Rotated`: issue the access token and `next`. `Reused` (another
    request rotated between 2 and 6): the store has revoked the grant;
    `invalid_grant`, and a second record (`Rejected`, `refresh_reused`),
    as the callback writes a second record when its save fails
@@ -1116,9 +1117,9 @@ SHA-256 of the token. A grant is `Pending`, `Active` or `Revoked`.
 |---|---|
 | `put_code(CodeRecord) -> Stored \| AtCapacity` | a single write, refused when the code's principal already holds its cap of live codes at the code's client (D54) or its larger cap across all clients (D57), or its client its own, larger, cap |
 | `take_code(digest, grant, now) -> Fresh(CodeRecord) \| Redeemed { grant } \| Unknown \| AtCapacity` | one linearizable step: at most one caller gets `Fresh`, and for it the code becomes a tombstone `Redeemed { grant }` and a grant record with that id appears as `Pending`; the tombstone lives until the code's expiry. `AtCapacity` when the principal or client already holds the cap of live grants at `now`: the code is spent and no grant appears (answered `invalid_grant`, recorded `grant_capacity`). A grant is live until it is revoked, and a `Pending` one no longer than its code's expiry plus 60 s, an `Active` one no longer than its `live_until` (D47); a store may forget a grant once it is not live |
-| `activate_grant(grant, refresh, live_until) -> Activated \| Revoked` | compare-and-set `Pending → Active`, storing the first refresh token, if any, and `live_until` (D12a) in the same step; fails on `Revoked`, and on a grant the store does not hold (one it forgot included). From `live_until` the grant no longer counts toward the cap (D47) |
+| `activate_grant(grant, refresh, live_until) -> Activated \| Revoked` | compare-and-set `Pending → Active`, storing the first refresh token, if any, and `live_until` (D12a) in the same step; fails on `Revoked`, and on a grant the store does not hold (one it forgot included). `refresh` is a `RefreshIssue`: the token's digest, its `expires_at` (the earlier of its own lifetime and the grant's absolute end, D6) and the grant's absolute end, `grant_ends_at`, which the store keeps as the grant's. From `live_until` the grant no longer counts toward the cap (D47) |
 | `refresh(digest) -> Option<RefreshView>` | a read, used for the early checks |
-| `rotate_refresh(presented, next, now, live_until) -> Rotated(grant) \| Reused { grant } \| Unknown` | one step: if `presented` is current, unused, unexpired and the grant live, mark it used, make `next` current and raise `live_until` to the max of its old value and the new one (D12a); if it is a used token of a live grant, revoke the grant in the same step, whether or not the used token has expired. Used digests are kept until the grant's absolute end |
+| `rotate_refresh(presented, next, now, live_until) -> Rotated(grant) \| Reused { grant } \| Unknown` | one step: if `presented` is current, unused, unexpired and the grant live, mark it used, make `next` current and raise `live_until` to the max of its old value and the new one (D12a); if it is a used token of a live grant, revoke the grant in the same step, whether or not the used token has expired. `next` is a `RefreshIssue`, as for `activate_grant`; "unexpired" is `now` before `presented`'s `expires_at`. The grant's absolute end is the `grant_ends_at` stored at activation: where `next` names another, activation's wins, so a rotation never moves the end, and a token is dead at that end whatever its own `expires_at` says (D6). Used digests are kept until the grant's absolute end |
 | `revoke_grant(grant)` | after `Ok`, no rotation of that grant succeeds, and a `Pending` grant never activates: revocation is sticky |
 | `revoke_subject(issuer, subject)` | every grant of that principal, as `revoke_grant`, and the subject's generation advanced, in one step; a grant reserved by `take_code` records the generation current in that same linearizable step (D12) |
 | `revoke_token(issuer, jti, until)` / `revocations_since(cursor)` | the revocation list: an entry is written with its expiry; the read returns entries after a cursor, for the poll (D12) |

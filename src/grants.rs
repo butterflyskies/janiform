@@ -291,9 +291,10 @@ pub enum GrantActivation {
 /// store keeps a used digest until then, so a reuse is found for as long
 /// as the grant could live (design page, "Refresh with rotation").
 ///
-/// Name and shape are provisional: the design names `activate_grant(grant,
-/// refresh, live_until)` and `rotate_refresh(presented, next, ...)`
-/// without saying where the expiry lives.
+/// The grant's end is the one given to [`GrantStore::activate_grant`]:
+/// where a [`GrantStore::rotate_refresh`]'s `next` names another,
+/// activation's wins, and a token is dead at that end whatever its own
+/// `expires_at` says (the stores table). The name is provisional.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefreshIssue {
     /// The SHA-256 digest of the refresh token.
@@ -668,8 +669,9 @@ pub trait GrantStore: Send + Sync + 'static {
     ) -> BoxFut<'a, Result<CodeTake, GrantStoreError>>;
 
     /// Compare-and-set `Pending → Active` on `grant`, storing the first
-    /// refresh token's digest, if any, and `live_until` (D12a) in the same
-    /// step; [`GrantActivation::Revoked`] when the grant was revoked. The
+    /// refresh token, if any (its digest, its expiry and the grant's
+    /// absolute end, which is the grant's from then on), and `live_until`
+    /// (D12a) in the same step; [`GrantActivation::Revoked`] when the grant was revoked. The
     /// step fails, as `Revoked`, for any grant that is not `Pending`: one
     /// already active, or one the store does not hold, a grant it has
     /// forgotten included. From `live_until` on the grant no longer counts
@@ -705,6 +707,11 @@ pub trait GrantStore: Send + Sync + 'static {
     /// [`RefreshRotation::Reused`]. Of any number of concurrent calls with
     /// one `presented`, from any instance sharing the store, at most one is
     /// `Rotated`.
+    ///
+    /// The grant's absolute end stays the `grant_ends_at` given to
+    /// [`GrantStore::activate_grant`]: a `next` naming another changes
+    /// nothing, and `next` is dead at that end even when its own
+    /// `expires_at` is later.
     fn rotate_refresh<'a>(
         &'a self,
         presented: &'a TokenDigest,
