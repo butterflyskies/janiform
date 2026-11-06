@@ -118,10 +118,12 @@ async fn two_grants_made_at_the_same_instant_are_ordered_by_the_generation() {
 /// made before it, stamped later than that grant, is refused.
 #[tokio::test]
 async fn a_clock_set_back_across_revoke_subject_cannot_reorder_it() {
-    // Invariant 45.
+    // Invariant 45. The clock goes back by less than the issuance
+    // limiter's skew allowance (D35, 60 s), which would otherwise refuse
+    // the second redemption before ordering is tested at all.
     let mut s = setup(Opts::default()).await;
     let start = s.h.clock.now();
-    s.h.clock.set(start + Duration::from_secs(100));
+    s.h.clock.set(start + Duration::from_secs(50));
     let before = web_grant(&mut s, 1).await;
     revoke_alice(&s.h).await;
     s.h.clock.set(start);
