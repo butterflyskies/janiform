@@ -5,7 +5,9 @@
 //! 45): a grant made before it is refused and one made after it is not,
 //! for a sign-in racing it, a refresh in flight across it, two grants made
 //! at the same instant, and a host clock set back across it. A service
-//! account's token is ordered the same way. Each call leaves a `Revoke`
+//! account's token is ordered the same way, by the store's
+//! `issue_service` step, with an issuance caught on either side of it.
+//! Each call leaves a `Revoke`
 //! record, written after the revocation (D27; invariant 28).
 //!
 //! Mutants to record once it is built (ADR-0003, tier 1, invariant 45): the
@@ -13,7 +15,10 @@
 //! revocation is refused too
 //! (`a_grant_made_after_revoke_subject_passes_and_one_made_before_does_not`);
 //! the cutoff judged by `iat` against the revocation's time
-//! (`a_clock_set_back_across_revoke_subject_cannot_reorder_it`).
+//! (`a_clock_set_back_across_revoke_subject_cannot_reorder_it`); a service
+//! token's generation read in a step apart from the one that raises the
+//! subject's `live_until`
+//! (`a_service_issuance_racing_revoke_subject_is_ordered_by_the_store`).
 
 mod common;
 
@@ -116,14 +121,26 @@ async fn a_clock_set_back_across_revoke_subject_cannot_reorder_it() {
 
 /// A grant store that holds the next `rotate_refresh` until the test
 /// releases it, so a refresh can be caught after its reads and before its
-/// rotation.
+/// rotation; or the next `issue_service`, before or after its step, so a
+/// service account's issuance can be caught on either side of it.
 #[derive(Default)]
-struct HeldRotation {
+struct Held {
     inner: MemoryGrantStore,
     gate: std::sync::Mutex<Option<Arc<Gate>>>,
+    issuance: std::sync::Mutex<Option<(Arc<Gate>, Side)>>,
 }
 
-impl GrantStore for HeldRotation {
+/// Where [`Held`] holds an `issue_service`.
+#[derive(Clone, Copy, Debug)]
+enum Side {
+    /// Before its step: the store has not yet read the generation.
+    Before,
+    /// After its step: the generation is read and `live_until` raised,
+    /// and the token is not yet signed.
+    After,
+}
+
+impl GrantStore for Held {
     fn use_assertion<'a>(
         &'a self,
         client: &'a janiform::ClientId,
@@ -177,7 +194,17 @@ impl GrantStore for HeldRotation {
         subject: &'a SubjectId,
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
-        self.inner.issue_service(issuer, subject, live_until)
+        Box::pin(async move {
+            let held = self.issuance.lock().unwrap().take();
+            if let Some((gate, Side::Before)) = &held {
+                gate.enter_and_wait().await;
+            }
+            let got = self.inner.issue_service(issuer, subject, live_until).await;
+            if let Some((gate, Side::After)) = &held {
+                gate.enter_and_wait().await;
+            }
+            got
+        })
     }
 
     fn revoke_subject<'a>(
@@ -221,7 +248,7 @@ impl GrantStore for HeldRotation {
 #[tokio::test]
 async fn a_refresh_in_flight_across_revoke_subject_yields_no_live_token() {
     // Invariant 45.
-    let store = Arc::new(HeldRotation::default());
+    let store = Arc::new(Held::default());
     let mut s = setup(Opts {
         grants: Some(store.clone()),
         ..Opts::default()
@@ -338,6 +365,76 @@ async fn a_service_token_is_ordered_by_the_generation_read_at_issuance() {
         .await,
     );
     assert_eq!(who(after).await, StatusCode::OK);
+}
+
+/// A client credentials request caught on one side of its
+/// `issue_service` step while `revoke_subject` of its client id runs: held
+/// after the step, its token carries the old generation and is refused,
+/// and the store wrote the subject's entry for as long as that token can
+/// live, so every instance refuses it; held before the step, its token is
+/// at the new generation and opens the resource ("Two boundaries"; D12a).
+#[tokio::test]
+async fn a_service_issuance_racing_revoke_subject_is_ordered_by_the_store() {
+    // Invariants 45 and 46, from both sides.
+    use common::token::{assertion, form, host_on, known, post_token, send, ISSUER, MCP, T0};
+    for side in [Side::After, Side::Before] {
+        let k = known();
+        let store = Arc::new(Held::default());
+        let h = host_on(
+            &k,
+            janiform::AuditMode::DiagnosticOnly,
+            Arc::new(janiform::ManualClock::new(common::token::t0())),
+            Arc::new(janiform::MemorySigningKeyStore::default()),
+            store.clone(),
+        )
+        .await;
+        let gate = Arc::new(Gate::default());
+        *store.issuance.lock().unwrap() = Some((gate.clone(), side));
+        let router = h.router.clone();
+        let form = form(&assertion(&k[0], "race", T0), MCP, None);
+        let issuing = tokio::spawn(async move { post_token(&router, &form, &[]).await });
+        tokio::time::timeout(Duration::from_secs(10), gate.entered())
+            .await
+            .unwrap_or_else(|_| panic!("{side:?}: the issuance never reached issue_service"));
+        h.jf.revoke_subject(&IssuerId::new(ISSUER), &SubjectId::new(k[0].id))
+            .await
+            .unwrap();
+        gate.release();
+        let a = issuing.await.unwrap();
+        assert_eq!(a.status, StatusCode::OK, "{side:?}: {}", a.text());
+        let token = a.json()["access_token"].as_str().unwrap().to_string();
+        let status = send(
+            &h.router,
+            Request::get("/mcp/whoami")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .status;
+        match side {
+            Side::After => {
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{side:?}");
+                // `live_until` is the token's `exp` + 60 s (D12a).
+                let live_until =
+                    SystemTime::UNIX_EPOCH + Duration::from_secs(T0 + common::token::TTL + 60);
+                let page = store
+                    .inner
+                    .revocations_since(None, h.clock.now())
+                    .await
+                    .unwrap();
+                assert!(
+                    page.entries.iter().any(|e| matches!(
+                        e,
+                        janiform::Revocation::Subject { subject, until, .. }
+                            if subject.as_str() == k[0].id && *until >= live_until
+                    )),
+                    "{side:?}: the store holds the subject's entry for other instances: {page:?}"
+                );
+            }
+            Side::Before => assert_eq!(status, StatusCode::OK, "{side:?}"),
+        }
+    }
 }
 
 // ----- The `Revoke` record (D27; invariant 28) -----

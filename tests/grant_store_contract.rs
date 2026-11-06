@@ -11,7 +11,9 @@
 //!   never rotates (21); the grant's end is the one given at activation,
 //!   and a rotation's `next` cannot move it (20, D6);
 //! - `revoke_subject` advances the generation, and a take after it is at
-//!   the new one (45);
+//!   the new one (45); a service account's `issue_service` raises the
+//!   subject's `live_until` so the revocation writes its entry, and each
+//!   issuance racing a revocation is covered by it or after it (45, 46);
 //! - the revocation list's entries live until their `until`, a subject
 //!   holds one, and none is read once it has passed (46);
 //! - `revoke_client` revokes every grant of that client, and no other
@@ -761,4 +763,118 @@ async fn activations_grant_end_wins_over_one_a_rotation_names() {
         RefreshRotation::Unknown,
         "dead at the end given at activation"
     );
+}
+
+// ----- A service account's issuance ("Two boundaries"; D12a) -----
+
+/// Janiform's own issuer, at which a service account is a subject.
+const ISSUER: &str = "https://app.test/oauth";
+
+/// `issue_service` answers the subject's generation and raises its
+/// record's `live_until`, never lowers it; a `revoke_subject` after it
+/// writes the subject's entry until that `live_until` and answers it, and
+/// an issuance after the revocation is at the new generation.
+#[tokio::test]
+async fn issue_service_raises_live_until_so_revoke_subject_writes_its_entry() {
+    // Invariants 45 and 46, at the store.
+    let store = memory();
+    let issuer = IssuerId::new(ISSUER);
+    let svc = SubjectId::new("svc");
+    assert_eq!(
+        store
+            .issue_service(&issuer, &svc, at(T0 + 300))
+            .await
+            .unwrap(),
+        0,
+        "a subject with no record is at generation 0"
+    );
+    // An earlier `live_until` does not lower the record's.
+    assert_eq!(
+        store
+            .issue_service(&issuer, &svc, at(T0 + 100))
+            .await
+            .unwrap(),
+        0
+    );
+    let revoked = store
+        .revoke_subject(&issuer, &svc, at(T0 + 1))
+        .await
+        .unwrap();
+    assert!(revoked.generation > 0, "{revoked:?}");
+    let entry = Revocation::Subject {
+        issuer: issuer.clone(),
+        subject: svc.clone(),
+        below: revoked.generation,
+        until: at(T0 + 300),
+    };
+    assert!(revoked.entries.contains(&entry), "{revoked:?}");
+    assert_eq!(
+        store
+            .issue_service(&issuer, &svc, at(T0 + 301))
+            .await
+            .unwrap(),
+        revoked.generation,
+        "an issuance after the revocation is at the new generation"
+    );
+    let read = store.revocations_since(None, at(T0 + 299)).await.unwrap();
+    assert!(read.entries.contains(&entry), "{read:?}");
+    let gone = store.revocations_since(None, at(T0 + 300)).await.unwrap();
+    assert!(
+        !gone
+            .entries
+            .iter()
+            .any(|e| matches!(e, Revocation::Subject { .. })),
+        "{gone:?}"
+    );
+}
+
+/// Issuances racing one `revoke_subject` from parallel threads are each
+/// ordered wholly before or after it: every issuance that answered the
+/// old generation is covered by the subject entry the revocation wrote,
+/// until at least its own `live_until`, and every other answered the new
+/// generation.
+#[test]
+fn issuances_racing_revoke_subject_are_each_covered_or_after_it() {
+    // Invariants 45 and 46 (tier 1), at the store, from both sides.
+    for round in 0..10u64 {
+        let store = Arc::new(memory());
+        let s = store.clone();
+        let got = at_once(12, move |i| {
+            let s = s.clone();
+            async move {
+                let issuer = IssuerId::new(ISSUER);
+                let svc = SubjectId::new("svc");
+                if i == 0 {
+                    let r = s.revoke_subject(&issuer, &svc, at(T0)).await.unwrap();
+                    Err(r)
+                } else {
+                    let until = T0 + 100 + i as u64;
+                    let g = s.issue_service(&issuer, &svc, at(until)).await.unwrap();
+                    Ok((g, until))
+                }
+            }
+        });
+        let revoked = got
+            .iter()
+            .find_map(|g| g.as_ref().err())
+            .expect("one revocation")
+            .clone();
+        let covered_until = revoked.entries.iter().find_map(|e| match e {
+            Revocation::Subject { below, until, .. } if *below == revoked.generation => {
+                Some(*until)
+            }
+            _ => None,
+        });
+        for (g, until) in got.iter().filter_map(|g| g.as_ref().ok()) {
+            if *g < revoked.generation {
+                assert!(
+                    covered_until.is_some_and(|c| c >= at(*until)),
+                    "round {round}: an issuance at {g} before the cutoff {} is not covered: {revoked:?}",
+                    revoked.generation
+                );
+            } else {
+                assert_eq!(*g, revoked.generation, "round {round}");
+            }
+        }
+    }
 }
