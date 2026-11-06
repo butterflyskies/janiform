@@ -1566,8 +1566,10 @@ rule ends it.
 27. The token, revocation, key set and metadata routes never read a
     cookie, and answer alike with and without a valid session cookie.
 28. Under `AuditMode::Required` with `Reject`, a rejected consent leaves
-    no code, a rejected token request leaves no live grant and returns no
-    token, and a rejected revocation has still revoked.
+    no code, a rejected token request returns no token and leaves no
+    grant it would have made live (a code's grant is revoked, D48; a
+    refresh leaves the presented token unspent and its grant as it was,
+    invariant 44), and a rejected revocation has still revoked.
 29. CORS headers appear only on routes that read no cookie (D20). No
     response from the consent routes carries `Access-Control-Allow-Origin`,
     whatever the `Origin` (foreign, `null`, a look-alike or the issuer's
