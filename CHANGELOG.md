@@ -140,7 +140,9 @@ release has to change.
   `docs/authorization-server.md`, Decisions). A grant stops counting
   toward the cap of live grants at its `live_until` once `Active`, and at
   its code's expiry plus 60 s while `Pending` (D47); `MemoryGrantStore`
-  forgets such grants, and revoked ones, at the next take. A redemption
+  forgets such grants, and revoked ones, at the next take (since
+  increment 5, an unrevoked `Active` grant only past its absolute end,
+  since a refresh reads it until then). A redemption
   refused after its take (a check, a host `Reject` of its `Token`
   record, a signing failure after activation, a grant store error at
   activation) revokes the grant it reserved, best-effort, and keeps its

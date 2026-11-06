@@ -692,10 +692,19 @@ pub trait GrantStore: Send + Sync + 'static {
     /// - `Active`, until the `live_until` [`GrantStore::activate_grant`]
     ///   stored with it, when the last token it issued is dead.
     ///
-    /// A grant is dead at that instant on the caller's clock. A store may
-    /// forget a grant once it is not live; [`GrantStore::activate_grant`]
-    /// then answers [`GrantActivation::Revoked`] for it, and
-    /// [`GrantStore::revoke_grant`] has nothing to do.
+    /// A grant is dead at that instant on the caller's clock, and no
+    /// longer counts toward the caps. Live here means counted, not
+    /// refreshable: an unrevoked `Active` grant can still be refreshed
+    /// after its last access token is dead, until its absolute end, the
+    /// `grant_ends_at` stored at activation (D6), and
+    /// [`GrantStore::refresh`] and [`GrantStore::rotate_refresh`] read it,
+    /// and its used digests, until then (D11). So a store may forget a
+    /// grant once it is not live and, if it is `Active` and unrevoked, past
+    /// its absolute end too; a store that forgot it at its `live_until`
+    /// would refuse every refresh after the first access token's expiry,
+    /// and find no reuse. For a grant it has forgotten,
+    /// [`GrantStore::activate_grant`] answers [`GrantActivation::Revoked`],
+    /// and [`GrantStore::revoke_grant`] has nothing to do.
     ///
     /// The store need not refuse a code past its `expires_at`: janiform
     /// checks the expiry after the take (design page, check 5), and a

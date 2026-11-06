@@ -204,7 +204,10 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     `Pending` grant until its code's expiry plus 60 s
     (`ASSERTION_KEPT_AFTER_EXP`), an `Active` one until the `live_until`
     its activation stored, dead at that instant on the caller's clock.
-    A store may forget a grant once it is not live. `take_code` refused
+    A store may forget a grant once it is not live, except an unrevoked
+    `Active` grant, which a refresh still reads, with its used digests,
+    until its absolute end, the `grant_ends_at` stored at activation (D6,
+    D11): not counted is not forgettable. `take_code` refused
     at the cap spends the code, and no grant appears. The token endpoint
     revokes, best-effort, the grant of a redemption refused after its
     take (D48), so the bound is the backstop, not the usual way a grant
