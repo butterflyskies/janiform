@@ -561,8 +561,9 @@ impl Janiform {
     /// running this never resolves. It proves the first read only: once
     /// resolved it stays so, and it does not see a refresher that stops
     /// later, or polls that fail from then on. Until it resolves, a
-    /// [`StaleRevocations::FallBackToExp`] handle refuses only the
-    /// revocations made through it.
+    /// [`StaleRevocations::FailClosed`] handle answers every bearer
+    /// request 503, and a [`StaleRevocations::FallBackToExp`] handle
+    /// refuses only the revocations made through it.
     ///
     /// # Errors
     ///

@@ -55,10 +55,10 @@ release has to change.
   (`DEFAULT_GRANT_TTL`, 30 days) and `with_revocation_max_age`
   (`DEFAULT_REVOCATION_MAX_AGE`, 30 s), each refused as
   `ConfigError::ZeroDuration` when zero, and `with_stale_revocations`
-  (`StaleRevocations`, `FallBackToExp` by default; `FailClosed` is
-  refused as `ConfigError::FailClosedWithoutPollDriver` until the poll
-  has a driver, since a list never polled is stale from start-up and
-  every bearer request would be 503). Used refresh digests are kept
+  (`StaleRevocations`, `FallBackToExp` by default; with `FailClosed`,
+  every bearer request is 503 until the list's first successful
+  refresh, which `Janiform::revocations_ready` waits for, and whenever
+  the list is older than `revocation_max_age`). Used refresh digests are kept
   until their grant's end, one per rotation per live grant, which a
   host's store sizes for (design page, "Refresh with rotation"). The
   store's types
@@ -538,11 +538,6 @@ release has to change.
   `POST {issuer}/revoke`, `Janiform::revoke_subject` and `/authorize`'s
   D74 revocation. `AuditPoint` is not `#[non_exhaustive]`, so a host's
   exhaustive `match` on it adds the arm.
-- `ConfigError` gains `FailClosedWithoutPollDriver` (#25 increment 5),
-  returned by `with_authorization_server` for
-  `StaleRevocations::FailClosed` until the revocation list's poll has a
-  driver (#71, Decision 1). `ConfigError` is not `#[non_exhaustive]`: a
-  host's exhaustive `match` adds the arm.
 - `GrantStore` gains seven required methods, none with a default body,
   so a host's store implements each (#25 increment 5; D11, D12, D12a,
   D74; invariants 20 and 45 to 47):

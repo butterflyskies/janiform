@@ -25,7 +25,7 @@ use janiform::{
     InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare, Janiform, KeyRing, KeyStoreError,
     ManualClock, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore, Principal,
     ProtectedResource, ProviderConfig, Scope, Scopes, SessionStore, SigningKeyStore,
-    DEFAULT_KEY_PUBLISH_LEAD,
+    StaleRevocations, DEFAULT_KEY_PUBLISH_LEAD,
 };
 use openidconnect::url::form_urlencoded;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -329,6 +329,35 @@ pub async fn host_on(
     }
 }
 
+/// A host with `known`'s clients on fresh stores, starting at [`t0`],
+/// whose stale revocation list does as `stale` says.
+pub async fn host_stale(known: &[Known], stale: StaleRevocations) -> Host {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let keys = Arc::new(MemorySigningKeyStore::default());
+    let grants: Arc<dyn GrantStore> = Arc::new(MemoryGrantStore::default());
+    let sessions = Arc::new(MemorySessionStore::default());
+    let mut lifetimes = Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD);
+    lifetimes.stale = Some(stale);
+    let (jf, router) = compose_on(
+        known,
+        AuditMode::DiagnosticOnly,
+        clock.clone(),
+        keys.clone() as Arc<dyn SigningKeyStore>,
+        grants.clone(),
+        sessions.clone(),
+        lifetimes,
+    )
+    .await;
+    Host {
+        jf: Arc::new(jf),
+        router,
+        clock,
+        keys,
+        grants,
+        sessions,
+    }
+}
+
 /// The router of a host at [`t0`] on any key store and grant store, such as
 /// the failing ones below.
 pub async fn router_on(
@@ -461,11 +490,13 @@ pub async fn host_with_limit(known: &[Known], ttl: u64, limit: Limit) -> Host {
 }
 
 /// The access token lifetime, in seconds, and the key publish lead a
-/// host is built with, and its issuance limit, the default when `None`.
+/// host is built with, its issuance limit, the default when `None`, and
+/// what its stale revocation list does, the default when `None`.
 struct Lifetimes {
     ttl: u64,
     lead: Duration,
     limit: Option<Limit>,
+    stale: Option<StaleRevocations>,
 }
 
 impl Lifetimes {
@@ -474,6 +505,7 @@ impl Lifetimes {
             ttl,
             lead,
             limit: None,
+            stale: None,
         }
     }
 }
@@ -536,9 +568,12 @@ async fn compose_clients(
     .with_clock(clock.clone())
     .with_authorization_server(
         {
-            let c = AuthorizationServerConfig::new(ISSUER, RESOURCES)
+            let mut c = AuthorizationServerConfig::new(ISSUER, RESOURCES)
                 .with_access_token_ttl(Duration::from_secs(lifetimes.ttl))
                 .with_key_publish_lead(lifetimes.lead);
+            if let Some(stale) = lifetimes.stale {
+                c = c.with_stale_revocations(stale);
+            }
             match lifetimes.limit {
                 None => c,
                 Some(l) => c

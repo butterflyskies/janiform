@@ -250,13 +250,6 @@ pub enum ConfigError {
         /// The shadowed path.
         path: String,
     },
-    /// [`StaleRevocations::FailClosed`] was chosen, but nothing in
-    /// janiform polls the revocation list yet: a list never polled is
-    /// stale from start-up, so every bearer request would be answered 503.
-    /// Returned by [`crate::Janiform::with_authorization_server`]. It
-    /// lifts once what drives the poll is decided (#71, Decision 1).
-    #[error("stale_revocations FailClosed needs a revocation list poll, which nothing drives yet; every bearer request would be refused")]
-    FailClosedWithoutPollDriver,
 }
 
 /// The default [`AuthorizationServerConfig::access_token_ttl`]: 5 minutes
@@ -318,9 +311,11 @@ pub enum StaleRevocations {
     FallBackToExp,
     /// Refuse every bearer request with 503 until a poll succeeds.
     ///
-    /// Refused for now as [`ConfigError::FailClosedWithoutPollDriver`]:
-    /// nothing polls the list yet, so it would never be fresh (#71,
-    /// Decision 1).
+    /// A list never polled is stale, so from start-up until the
+    /// handle's [`crate::RevocationRefresher`] first reads the store
+    /// ([`crate::Janiform::revocations_ready`]) every bearer request is
+    /// 503; and if the refresher is never spawned or stops, every one is
+    /// 503 once the list is older than the maximum trusted age.
     FailClosed,
 }
 
@@ -407,11 +402,6 @@ impl AuthorizationServerConfig {
     /// With [`StaleRevocations::FallBackToExp`], until the list's poll has
     /// a driver, revocations are local to this instance and lost on
     /// restart (#71, Decision 1).
-    ///
-    /// [`StaleRevocations::FailClosed`] is refused by
-    /// [`crate::Janiform::with_authorization_server`] as
-    /// [`ConfigError::FailClosedWithoutPollDriver`] until the list's poll
-    /// has a driver (#71, Decision 1).
     pub fn with_stale_revocations(mut self, stale: StaleRevocations) -> Self {
         self.stale_revocations = stale;
         self

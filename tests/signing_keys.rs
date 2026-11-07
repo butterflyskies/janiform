@@ -137,12 +137,11 @@ fn with_authorization_server_refuses_a_zero_key_ring_deadline() {
     );
 }
 
-/// Fail-closed is refused while nothing polls the revocation list: a list
-/// never polled is stale from start-up, so every bearer request would be
-/// 503 (#71, Decision 1). The default, falling back to `exp`, is accepted
-/// with the same settings otherwise.
+/// Either choice for a stale revocation list is accepted: fail-closed
+/// is no longer refused at start-up now that the list has a refresher
+/// (#71, Decision 1).
 #[test]
-fn with_authorization_server_refuses_fail_closed_while_nothing_polls() {
+fn with_authorization_server_accepts_either_stale_revocations_choice() {
     let server = |stale| {
         janiform().with_authorization_server(
             AuthorizationServerConfig::new("https://app.test/oauth", ["https://app.test/mcp"])
@@ -153,10 +152,7 @@ fn with_authorization_server_refuses_fail_closed_while_nothing_polls() {
             Arc::new(MemorySigningKeyStore::default()),
         )
     };
-    assert_eq!(
-        server(StaleRevocations::FailClosed).err(),
-        Some(ConfigError::FailClosedWithoutPollDriver)
-    );
+    assert!(server(StaleRevocations::FailClosed).is_ok());
     assert!(server(StaleRevocations::FallBackToExp).is_ok());
 }
 
