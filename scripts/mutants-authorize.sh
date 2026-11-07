@@ -419,7 +419,7 @@ mutant d18b-at-answer consent.rs \
 # D18a/D13, the remembered-consent shortcut taken before the freshness
 # check.
 mutant d18-remembered-first consent.rs \
-    's#^    match session {$#    let remembered_first = match \&session { Some(s) => remembered(\&e, \&s.principal(), client_id, client, resource, \&scope).await, None => false };\n    match session {#; s#Some(s) if fresh_enough(max_age, s\.auth_time, now) => {#Some(s) if remembered_first || fresh_enough(max_age, s.auth_time, now) => {#' \
+    's#^    match session {$#    let remembered_first = match \&session { Some(s) => remembered(\&e, \&s.principal(), client_id, \&client, resource, \&scope).await, None => false };\n    match session {#; s#Some(s) if fresh_enough(max_age, s\.auth_time, now) => {#Some(s) if remembered_first || fresh_enough(max_age, s.auth_time, now) => {#' \
     authorize_upstream consent
 
 # D50, a public client's remembered consent honoured.
