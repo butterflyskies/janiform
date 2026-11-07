@@ -24,7 +24,7 @@ release has to change.
   time: a second take while one is alive is
   `RevocationsError::RefresherTaken`, and one without an authorization
   server `RevocationsError::NotConfigured`. tokio's `time` feature is
-  now on, which adds no crate to the tree.
+  now on, which adds no crate to the tree, and tokio's floor is 1.33.
 - `Janiform::revocations_ready()`, async, answering `Result<(),
   RevocationsError>` (#71, Decision 1): it resolves once the handle's
   revocation list has first read the grant store successfully, and a
