@@ -57,7 +57,7 @@ fn reserved(store: &Recording) -> GrantId {
         .calls()
         .into_iter()
         .find_map(|c| match c {
-            Call::TakeCode(_, g, CodeTake::Fresh(_)) => Some(g),
+            Call::TakeCode(_, g, CodeTake::Fresh { .. }) => Some(g),
             _ => None,
         })
         .expect("a take won the code")
@@ -170,7 +170,7 @@ async fn of_many_concurrent_redemptions_at_most_one_gets_a_token() {
     let fresh = store
         .calls()
         .iter()
-        .filter(|c| matches!(c, Call::TakeCode(_, _, CodeTake::Fresh(_))))
+        .filter(|c| matches!(c, Call::TakeCode(_, _, CodeTake::Fresh { .. })))
         .count();
     assert_eq!(fresh, 1, "exactly one take won");
     // Every other redemption found the code redeemed and revoked its grant.

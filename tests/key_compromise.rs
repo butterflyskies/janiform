@@ -125,6 +125,12 @@ async fn after_compromise_rotation() -> (Arc<MemorySigningKeyStore>, Router) {
         store.clone(),
     )
     .unwrap();
+    // One refresh of the revocation list, then none: a list never
+    // refreshed refuses every bearer request.
+    let refresher = tokio::spawn(jf.revocation_refresher().unwrap().run());
+    jf.revocations_ready().await.unwrap();
+    refresher.abort();
+    assert!(refresher.await.unwrap_err().is_cancelled());
     let rs = jf
         .resource_server(&ProtectedResource::new(RESOURCE))
         .await

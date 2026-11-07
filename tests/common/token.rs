@@ -25,7 +25,7 @@ use janiform::{
     InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare, Janiform, KeyRing, KeyStoreError,
     ManualClock, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore, Principal,
     ProtectedResource, ProviderConfig, Scope, Scopes, SessionStore, SigningKeyStore,
-    DEFAULT_KEY_PUBLISH_LEAD,
+    StaleRevocations, DEFAULT_KEY_PUBLISH_LEAD,
 };
 use openidconnect::url::form_urlencoded;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -308,6 +308,39 @@ pub async fn host_on(
     keys: Arc<MemorySigningKeyStore>,
     grants: Arc<dyn GrantStore>,
 ) -> Host {
+    host_on_with(
+        known,
+        audit,
+        clock,
+        keys,
+        grants,
+        Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD),
+    )
+    .await
+}
+
+/// [`host_on`], with a revocation list never refreshed: every valid
+/// bearer token is refused 503 until the test refreshes it.
+pub async fn host_on_unrefreshed(
+    known: &[Known],
+    audit: AuditMode,
+    clock: Arc<ManualClock>,
+    keys: Arc<MemorySigningKeyStore>,
+    grants: Arc<dyn GrantStore>,
+) -> Host {
+    let mut lifetimes = Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD);
+    lifetimes.refresh = false;
+    host_on_with(known, audit, clock, keys, grants, lifetimes).await
+}
+
+async fn host_on_with(
+    known: &[Known],
+    audit: AuditMode,
+    clock: Arc<ManualClock>,
+    keys: Arc<MemorySigningKeyStore>,
+    grants: Arc<dyn GrantStore>,
+    lifetimes: Lifetimes,
+) -> Host {
     let sessions = Arc::new(MemorySessionStore::default());
     let (jf, router) = compose_on(
         known,
@@ -316,7 +349,39 @@ pub async fn host_on(
         keys.clone() as Arc<dyn SigningKeyStore>,
         grants.clone(),
         sessions.clone(),
-        Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD),
+        lifetimes,
+    )
+    .await;
+    Host {
+        jf: Arc::new(jf),
+        router,
+        clock,
+        keys,
+        grants,
+        sessions,
+    }
+}
+
+/// A host with `known`'s clients on fresh stores, starting at [`t0`],
+/// whose stale revocation list does as `stale` says, and has never been
+/// refreshed: every valid bearer token is refused 503 until the test
+/// refreshes it.
+pub async fn host_stale(known: &[Known], stale: StaleRevocations) -> Host {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let keys = Arc::new(MemorySigningKeyStore::default());
+    let grants: Arc<dyn GrantStore> = Arc::new(MemoryGrantStore::default());
+    let sessions = Arc::new(MemorySessionStore::default());
+    let mut lifetimes = Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD);
+    lifetimes.stale = Some(stale);
+    lifetimes.refresh = false;
+    let (jf, router) = compose_on(
+        known,
+        AuditMode::DiagnosticOnly,
+        clock.clone(),
+        keys.clone() as Arc<dyn SigningKeyStore>,
+        grants.clone(),
+        sessions.clone(),
+        lifetimes,
     )
     .await;
     Host {
@@ -430,12 +495,46 @@ pub async fn router_with_limit(
     .1
 }
 
+/// A host at [`t0`] on fresh stores, whose access tokens live `ttl`
+/// seconds and whose issuance limit is `limit`: the handle, its router,
+/// its clock and its grant store.
+pub async fn host_with_limit(known: &[Known], ttl: u64, limit: Limit) -> Host {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let keys = Arc::new(MemorySigningKeyStore::default());
+    let grants: Arc<dyn GrantStore> = Arc::new(MemoryGrantStore::default());
+    let sessions = Arc::new(MemorySessionStore::default());
+    let mut lifetimes = Lifetimes::new(ttl, DEFAULT_KEY_PUBLISH_LEAD);
+    lifetimes.limit = Some(limit);
+    let (jf, router) = compose_on(
+        known,
+        AuditMode::DiagnosticOnly,
+        clock.clone(),
+        keys.clone() as Arc<dyn SigningKeyStore>,
+        grants.clone(),
+        sessions.clone(),
+        lifetimes,
+    )
+    .await;
+    Host {
+        jf: Arc::new(jf),
+        router,
+        clock,
+        keys,
+        grants,
+        sessions,
+    }
+}
+
 /// The access token lifetime, in seconds, and the key publish lead a
-/// host is built with, and its issuance limit, the default when `None`.
+/// host is built with, its issuance limit, the default when `None`, what
+/// its stale revocation list does, the default when `None`, and whether
+/// its list is refreshed once before the host is handed over.
 struct Lifetimes {
     ttl: u64,
     lead: Duration,
     limit: Option<Limit>,
+    stale: Option<StaleRevocations>,
+    refresh: bool,
 }
 
 impl Lifetimes {
@@ -444,8 +543,22 @@ impl Lifetimes {
             ttl,
             lead,
             limit: None,
+            stale: None,
+            refresh: true,
         }
     }
+}
+
+/// Refreshes `jf`'s revocation list once and stops: spawns its refresher,
+/// waits for the first successful poll, aborts the task and awaits it, so
+/// the handle can give another refresher. A list never refreshed refuses
+/// every valid bearer token 503, in either choice of [`StaleRevocations`]; after
+/// this the handle does as a host whose refresher stopped.
+pub async fn refresh_once(jf: &Janiform) {
+    let task = tokio::spawn(jf.revocation_refresher().unwrap().run());
+    jf.revocations_ready().await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
 }
 
 async fn compose_on(
@@ -506,9 +619,12 @@ async fn compose_clients(
     .with_clock(clock.clone())
     .with_authorization_server(
         {
-            let c = AuthorizationServerConfig::new(ISSUER, RESOURCES)
+            let mut c = AuthorizationServerConfig::new(ISSUER, RESOURCES)
                 .with_access_token_ttl(Duration::from_secs(lifetimes.ttl))
                 .with_key_publish_lead(lifetimes.lead);
+            if let Some(stale) = lifetimes.stale {
+                c = c.with_stale_revocations(stale);
+            }
             match lifetimes.limit {
                 None => c,
                 Some(l) => c
@@ -523,6 +639,9 @@ async fn compose_clients(
         keys,
     )
     .unwrap();
+    if lifetimes.refresh {
+        refresh_once(&jf).await;
+    }
     let app = app(&jf).await;
     let router = jf.compose(app).unwrap();
     (jf, router)
@@ -554,7 +673,7 @@ macro_rules! delegate_code_ops {
         fn activate_grant<'a>(
             &'a self,
             grant: &'a janiform::GrantId,
-            refresh: Option<janiform::TokenDigest>,
+            refresh: Option<janiform::RefreshIssue>,
             live_until: std::time::SystemTime,
         ) -> janiform::BoxFut<'a, Result<janiform::GrantActivation, janiform::GrantStoreError>> {
             self.$inner.activate_grant(grant, refresh, live_until)
@@ -563,8 +682,9 @@ macro_rules! delegate_code_ops {
         fn revoke_grant<'a>(
             &'a self,
             grant: &'a janiform::GrantId,
-        ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
-            self.$inner.revoke_grant(grant)
+            now: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<Option<janiform::Revocation>, janiform::GrantStoreError>> {
+            self.$inner.revoke_grant(grant, now)
         }
 
         fn consent<'a>(
@@ -598,6 +718,76 @@ macro_rules! delegate_code_ops {
         ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
             self.$inner
                 .revoke_consent(issuer, subject, client, resource)
+        }
+    };
+}
+
+/// The refresh, revocation and revocation list operations of
+/// [`GrantStore`] (#25 increment 5), passed to the store in `self.$inner`,
+/// for the wrapping stores here, which change none of them.
+#[macro_export]
+macro_rules! delegate_refresh_ops {
+    ($inner:ident) => {
+        fn refresh<'a>(
+            &'a self,
+            digest: &'a janiform::TokenDigest,
+        ) -> janiform::BoxFut<'a, Result<Option<janiform::RefreshView>, janiform::GrantStoreError>>
+        {
+            self.$inner.refresh(digest)
+        }
+
+        fn rotate_refresh<'a>(
+            &'a self,
+            presented: &'a janiform::TokenDigest,
+            next: janiform::RefreshIssue,
+            now: std::time::SystemTime,
+            live_until: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<janiform::RefreshRotation, janiform::GrantStoreError>> {
+            self.$inner.rotate_refresh(presented, next, now, live_until)
+        }
+
+        fn issue_service<'a>(
+            &'a self,
+            issuer: &'a janiform::IssuerId,
+            subject: &'a janiform::SubjectId,
+            live_until: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<u64, janiform::GrantStoreError>> {
+            self.$inner.issue_service(issuer, subject, live_until)
+        }
+
+        fn revoke_subject<'a>(
+            &'a self,
+            issuer: &'a janiform::IssuerId,
+            subject: &'a janiform::SubjectId,
+            now: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<janiform::SubjectRevocation, janiform::GrantStoreError>> {
+            self.$inner.revoke_subject(issuer, subject, now)
+        }
+
+        fn revoke_client<'a>(
+            &'a self,
+            client: &'a janiform::ClientId,
+            now: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<Vec<janiform::Revocation>, janiform::GrantStoreError>> {
+            self.$inner.revoke_client(client, now)
+        }
+
+        fn revoke_token<'a>(
+            &'a self,
+            issuer: &'a janiform::IssuerId,
+            jti: &'a str,
+            until: std::time::SystemTime,
+            now: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
+            self.$inner.revoke_token(issuer, jti, until, now)
+        }
+
+        fn revocations_since<'a>(
+            &'a self,
+            cursor: Option<janiform::RevocationCursor>,
+            now: std::time::SystemTime,
+        ) -> janiform::BoxFut<'a, Result<janiform::RevocationPage, janiform::GrantStoreError>> {
+            self.$inner.revocations_since(cursor, now)
         }
     };
 }
@@ -666,6 +856,7 @@ impl GrantStore for FailingGrantStore {
     }
 
     crate::delegate_code_ops!(inner);
+    crate::delegate_refresh_ops!(inner);
 }
 
 /// A memory grant store that records the `jti` of every `use_assertion`
@@ -745,6 +936,7 @@ impl GrantStore for CountingGrantStore {
     }
 
     crate::delegate_code_ops!(inner);
+    crate::delegate_refresh_ops!(inner);
 }
 
 /// A memory key store whose `load` and `replace` fail once `fail` is set.

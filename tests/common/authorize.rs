@@ -157,6 +157,12 @@ pub struct Opts {
     pub issuance: Option<Issuance>,
     /// The signing key store, a `MemorySigningKeyStore` when `None`.
     pub keys: Option<Arc<dyn SigningKeyStore>>,
+    /// The scope declaration, [`scopes`] when `None`.
+    pub scopes: Option<janiform::Scopes>,
+    /// The resources the server issues for, `RESOURCES` when `None`. The
+    /// guarded `/mcp/whoami` is mounted only when they include the MCP
+    /// resource.
+    pub resources: Option<Vec<&'static str>>,
 }
 
 /// An issuance limit a host sets (D35): the rate a second, the capacity,
@@ -179,6 +185,8 @@ impl Default for Opts {
             start: None,
             issuance: None,
             keys: None,
+            scopes: None,
+            resources: None,
         }
     }
 }
@@ -202,7 +210,8 @@ pub async fn host(upstream: Upstream<'_>, opts: Opts) -> AsHost {
     let grants = opts
         .grants
         .unwrap_or_else(|| Arc::new(MemoryGrantStore::default()));
-    let mut server = AuthorizationServerConfig::new(ISSUER, RESOURCES)
+    let resources = opts.resources.unwrap_or_else(|| RESOURCES.to_vec());
+    let mut server = AuthorizationServerConfig::new(ISSUER, resources.iter().copied())
         .with_access_token_ttl(Duration::from_secs(TTL));
     if let Some(age) = opts.max_auth_age {
         server = server.with_max_auth_age(age);
@@ -225,7 +234,7 @@ pub async fn host(upstream: Upstream<'_>, opts: Opts) -> AsHost {
     .with_clock(clock.clone())
     .with_authorization_server(
         server,
-        scopes(),
+        opts.scopes.unwrap_or_else(scopes),
         opts.clients.unwrap_or_else(clients),
         grants.clone(),
         opts.keys
@@ -235,20 +244,22 @@ pub async fn host(upstream: Upstream<'_>, opts: Opts) -> AsHost {
     if let Some(r) = opts.renderer {
         jf = jf.with_consent_renderer(r);
     }
-    let rs = jf
-        .resource_server(&ProtectedResource::new(MCP))
-        .await
-        .unwrap();
-    let mcp = Router::new()
-        .route("/mcp/whoami", get(whoami))
-        .route_layer(require_principal())
-        .layer(rs.layer());
-    let app = Router::new()
+    super::token::refresh_once(&jf).await;
+    let mut app = Router::new()
         .route("/app", get(|| async { "app" }))
-        .nest("/auth", jf.routes().await.expect("routes"))
-        .merge(rs.metadata())
-        .merge(mcp)
-        .layer(jf.layer());
+        .nest("/auth", jf.routes().await.expect("routes"));
+    if resources.contains(&MCP) {
+        let rs = jf
+            .resource_server(&ProtectedResource::new(MCP))
+            .await
+            .unwrap();
+        let mcp = Router::new()
+            .route("/mcp/whoami", get(whoami))
+            .route_layer(require_principal())
+            .layer(rs.layer());
+        app = app.merge(rs.metadata()).merge(mcp);
+    }
+    let app = app.layer(jf.layer());
     let router = jf.compose(app).unwrap();
     AsHost {
         router,
@@ -735,7 +746,7 @@ impl GrantStore for Recording {
         Box::pin(async move {
             let got = self.inner.take_code(digest, grant, now).await?;
             self.push(Call::TakeCode(*digest, grant.clone(), got.clone()));
-            if matches!(got, CodeTake::Fresh(_)) {
+            if matches!(got, CodeTake::Fresh { .. }) {
                 let gate = self.hold.lock().unwrap().take();
                 if let Some(gate) = gate {
                     gate.enter_and_wait().await;
@@ -748,7 +759,7 @@ impl GrantStore for Recording {
     fn activate_grant<'a>(
         &'a self,
         grant: &'a GrantId,
-        refresh: Option<TokenDigest>,
+        refresh: Option<janiform::RefreshIssue>,
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<GrantActivation, GrantStoreError>> {
         Box::pin(async move {
@@ -761,11 +772,15 @@ impl GrantStore for Recording {
         })
     }
 
-    fn revoke_grant<'a>(&'a self, grant: &'a GrantId) -> BoxFut<'a, Result<(), GrantStoreError>> {
+    fn revoke_grant<'a>(
+        &'a self,
+        grant: &'a GrantId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Option<janiform::Revocation>, GrantStoreError>> {
         Box::pin(async move {
-            self.inner.revoke_grant(grant).await?;
+            let entry = self.inner.revoke_grant(grant, now).await?;
             self.push(Call::Revoke(grant.clone()));
-            Ok(())
+            Ok(entry)
         })
     }
 
@@ -810,6 +825,8 @@ impl GrantStore for Recording {
     ) -> BoxFut<'a, Result<(), GrantStoreError>> {
         self.inner.revoke_consent(issuer, subject, client, resource)
     }
+
+    crate::delegate_refresh_ops!(inner);
 }
 
 /// The `Bearer` answer of the MCP resource for `token`: its subject and

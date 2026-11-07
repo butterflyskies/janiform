@@ -15,6 +15,10 @@ pub(crate) struct Document {
     pub(crate) client_name: String,
     /// The redirect URIs, each valid under D65.
     pub(crate) redirect_uris: Vec<String>,
+    /// `grant_types` lists `refresh_token` beside `authorization_code`
+    /// (D74): the client's codes may answer a refresh token. An absent
+    /// list is RFC 7591's default, `authorization_code` alone.
+    pub(crate) refresh_token: bool,
 }
 
 /// Why a document is refused.
@@ -159,10 +163,17 @@ pub(crate) fn validate(id: &str, body: &[u8]) -> Result<Document, DocRefusal> {
     if !lists(m.get("response_types"), "code") {
         return Err(DocRefusal::ResponseTypes);
     }
+    // D74: kept by the filter beside `authorization_code`, never a
+    // default.
+    let refresh_token = matches!(
+        m.get("grant_types"),
+        Some(Value::Array(a)) if a.iter().any(|g| g.as_str() == Some("refresh_token"))
+    );
     Ok(Document {
         client_id: id.to_string(),
         client_name,
         redirect_uris,
+        refresh_token,
     })
 }
 
@@ -480,7 +491,7 @@ mod tests {
             // The control: the base itself is accepted, as written.
             prop_assert_eq!(
                 validate(ID, &bytes(&good)),
-                Ok(Document { client_id: ID.into(), client_name: name.clone(), redirect_uris: uris.clone() })
+                Ok(Document { client_id: ID.into(), client_name: name.clone(), redirect_uris: uris.clone(), refresh_token: false })
             );
             let offs = offs();
             let (what, off, want) = offs[pick.index(offs.len())];

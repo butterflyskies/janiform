@@ -23,7 +23,8 @@ chrono = { version = "0.4.38", default-features = false, features = ["std"] }
 cedar-policy = { version = "4.14.0", default-features = false, features = ["decimal", "ipaddr", "datetime"] }
 arc-swap = "1.9.3"
 serde_json = { version = "1", default-features = false, features = ["std"] }
-tokio = { version = "1", default-features = false, features = ["sync"] }
+# `time`: the revocation list's refresher sleeps between polls (#71).
+tokio = { version = "1.33", default-features = false, features = ["sync", "time"] }
 # Already in the tree through openidconnect: the RFC 7638 key thumbprint of
 # a signing key (ADR-0014).
 sha2 = { version = "0.10", default-features = false }
@@ -42,7 +43,8 @@ axum = { version = "0.8", default-features = false, features = ["query", "json",
 reqwest = { version = "0.12", default-features = false }
 serde_json = "1"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
-tokio = { version = "1", features = ["macros", "rt", "time", "net", "sync"] }
+# `test-util`: the refresher's tests pause and advance tokio's clock.
+tokio = { version = "1.33", features = ["macros", "rt", "time", "net", "sync", "test-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 # Already in the tree through openidconnect, at these versions: they sign

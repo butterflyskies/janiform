@@ -259,14 +259,20 @@ impl GrantStore for Failing {
     fn activate_grant<'a>(
         &'a self,
         grant: &'a GrantId,
-        refresh: Option<TokenDigest>,
+        refresh: Option<janiform::RefreshIssue>,
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<GrantActivation, GrantStoreError>> {
         self.inner.activate_grant(grant, refresh, live_until)
     }
 
-    fn revoke_grant<'a>(&'a self, grant: &'a GrantId) -> BoxFut<'a, Result<(), GrantStoreError>> {
-        self.inner.revoke_grant(grant)
+    crate::delegate_refresh_ops!(inner);
+
+    fn revoke_grant<'a>(
+        &'a self,
+        grant: &'a GrantId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Option<janiform::Revocation>, GrantStoreError>> {
+        self.inner.revoke_grant(grant, now)
     }
 
     fn consent<'a>(

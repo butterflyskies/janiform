@@ -69,7 +69,8 @@ use base64::Engine as _;
 use openidconnect::url::{form_urlencoded, Url};
 
 use crate::audit::{AuditMode, AuditOutcome, AuditPoint, AuditRecord, OnFail};
-use crate::cimd::document::Document;
+use crate::cimd::cache::ResolveError;
+use crate::cimd::document::{DocRefusal, Document};
 use crate::cimd::Cimd;
 use crate::clients::Registered;
 use crate::cookie::single_cookie;
@@ -767,7 +768,84 @@ async fn resolve_client<'e>(
                 client_id = %crate::cimd::loggable(client_id),
                 "authorize: client metadata document not resolved"
             );
+            // D74 (proposed): a document that no longer names the id it
+            // was fetched from ends every grant of that id, before the
+            // error page is answered (invariant 49).
+            if err == ResolveError::Document(DocRefusal::ClientId) {
+                revoke_changed_client(e, client_id).await?;
+            }
             Err(Box::new(error_page(err.status())))
+        }
+    }
+}
+
+/// Revokes every grant of the CIMD client `client_id`, through
+/// `revoke_client`, and holds the entries written at once (D74, proposed;
+/// invariants 47 and 49). A store failure is the error page's 500: the
+/// grants may still be live, and a later sign-in tries again.
+///
+/// A `Revoke` record follows the revocation, as
+/// [`crate::Janiform::revoke_subject`]'s does (D27): the `janiform::audit`
+/// event, and under [`AuditMode::Required`] a record naming the client,
+/// its id whole (invariant 42). A failed write undoes nothing; the host's
+/// [`crate::OnAuditFailure`] decides the answer, its `Reject` status in
+/// place of the error page. A store failure is audited as an error event
+/// alone, as `revoke_subject`'s is.
+async fn revoke_changed_client(e: &Endpoint, client_id: &str) -> Result<(), Box<Response>> {
+    let now = e.clock.now();
+    let client = crate::cimd::loggable(client_id);
+    let entries = match e
+        .server
+        .grants
+        .revoke_client(&ClientId::new(client_id), now)
+        .await
+    {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::warn!(
+                error = %crate::oidc::error_chain(&err),
+                client_id = %client,
+                "grant store failed revoking the grants of a client whose document changed"
+            );
+            tracing::error!(
+                target: "janiform::audit",
+                point = "revoke",
+                outcome = "error",
+                reason = "grant_store",
+                client = &*client,
+            );
+            return Err(Box::new(error_page(StatusCode::INTERNAL_SERVER_ERROR)));
+        }
+    };
+    tracing::info!(
+        client_id = %client,
+        grants = entries.len(),
+        "a client metadata document names another client_id: every grant of its id is revoked (D74)"
+    );
+    // This handle's validators refuse what was written from the next
+    // request on (invariant 47).
+    e.server.revocations.add_all(entries, now);
+    // Revoke, then write: the record follows the revocation and a failed
+    // write never undoes it (D27).
+    tracing::info!(
+        target: "janiform::audit",
+        point = "revoke",
+        outcome = "ok",
+        client = &*client,
+    );
+    let AuditMode::Required { sink, on_fail } = &e.audit else {
+        return Ok(());
+    };
+    let mut rec = AuditRecord::new(AuditPoint::Revoke, AuditOutcome::Ok, now);
+    rec.client_id = Some(ClientId::new(client_id));
+    match sink.write(rec).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            tracing::warn!(error = %err, point = ?AuditPoint::Revoke, "audit write failed");
+            match on_fail.decide(AuditPoint::Revoke, &err) {
+                OnFail::Proceed => Ok(()),
+                OnFail::Reject(status) => Err(Box::new(status.into_response())),
+            }
         }
     }
 }
@@ -1307,6 +1385,16 @@ pub(crate) async fn consent_answer(
         scope: p.scope.clone(),
         resource: p.resource.clone(),
         expires_at: now + CODE_TTL,
+        // The document `/authorize` validated, for a CIMD client (D74);
+        // the registration now, for a pre-registered one.
+        refresh_token: match &p.document {
+            Some(document) => document.refresh_token,
+            None => e
+                .server
+                .clients
+                .get(&p.client_id)
+                .is_some_and(|c| c.refresh_token),
+        },
     };
     match e.server.grants.put_code(record, now).await {
         Ok(CodePut::Stored) => {}

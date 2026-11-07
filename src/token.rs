@@ -25,7 +25,11 @@
 //! The authorization code grant (#25 increment 3) has its own steps after
 //! step 0, listed at [`authorization_code`]: client authentication, the
 //! take, the code's checks, then the write, the grant's activation, and
-//! issuance.
+//! issuance. The refresh token grant (#25 increment 5) has its own too,
+//! listed at [`refresh_token`]: client authentication, the token's read,
+//! reuse, expiry, scope and resource, then the write, the rotation and
+//! issuance. A redemption answers a refresh token beside the access token
+//! when its code may (D11, D74), and every refresh answers a new one.
 //!
 //! None of these routes reads a cookie (design invariant 27): the route
 //! table removes the `Cookie` headers before they run (D45). Every answer
@@ -65,7 +69,7 @@ use crate::clients::Registered;
 use crate::clock::Clock;
 use crate::grants::{
     AssertionUse, CodeRecord, CodeTake, GrantActivation, GrantId, IssuanceCharge, IssuanceShare,
-    TokenDigest,
+    RefreshIssue, RefreshRotation, Revocation, TokenDigest,
 };
 use crate::issuer::{AuthorizationServer, Holder, TokenRequest};
 use crate::principal::{ClientId, IssuerId, SubjectId};
@@ -205,12 +209,14 @@ async fn no_cors(mut resp: Response) -> Response {
     resp
 }
 
-/// The router `compose` nests at the issuer's path: the token endpoint and
-/// the key set, `/authorize` and the consent routes, and a 404 for every
-/// other path under it, so the whole prefix is janiform's (D19a).
+/// The router `compose` nests at the issuer's path: the token and
+/// revocation endpoints and the key set, `/authorize` and the consent
+/// routes, and a 404 for every other path under it, so the whole prefix
+/// is janiform's (D19a).
 pub(crate) fn issuer_router(endpoint: Arc<Endpoint>) -> Router {
     Routes::new()
         .cookie_free("/token", post(token).options(preflight))
+        .cookie_free("/revoke", post(revoke).options(preflight))
         .cookie_free("/jwks", get(jwks).options(preflight))
         .reads_cookies("/authorize", get(crate::consent::authorize))
         .reads_cookies(
@@ -479,7 +485,7 @@ async fn token(
             Err(Refused::Body(rejection.status()).into())
         }
     };
-    let Granted { req, grant } = match checked {
+    let Granted { mut req, then } = match checked {
         Ok(ok) => ok,
         Err(Failure::Refused(r)) => {
             tracing::debug!(reason = r.tag(), "token request refused");
@@ -510,62 +516,144 @@ async fn token(
         }
     };
     // Validate, write, then issue and answer ("Audit" on the design page):
-    // on `Reject` nothing is signed, and a grant the code reserved is
-    // revoked (D48).
+    // on `Reject` nothing is signed, a grant the code reserved is revoked
+    // (D48), and a refresh token presented is left unspent, since the
+    // rotation has not run (invariants 28 and 44).
     if let OnFail::Reject(status) = e.write(Outcome::Ok, &facts).await {
         trace(Outcome::Rejected("audit_write"), &facts);
-        if let Some(reserved) = &grant {
-            abandon(&e, reserved).await;
+        if let Then::Activate { grant, .. } = &then {
+            abandon(&e, grant).await;
         }
         return finish(status.into_response());
     }
     trace(Outcome::Ok, &facts);
-    // The authorization code grant: `Pending → Active` before anything is
-    // signed (design page, check 8). A replay that revoked the grant
-    // since the take wins: no token (invariant 11).
-    if let Some(grant) = &grant {
-        let live_until = e.clock.now() + e.server.max_remaining;
-        match e
-            .server
-            .grants
-            .activate_grant(grant, None, live_until)
-            .await
-        {
-            Ok(GrantActivation::Activated) => {}
-            Ok(GrantActivation::Revoked) => {
-                tracing::debug!("the grant was revoked before it activated");
-                let refused = Refused::InvalidGrant("grant_revoked");
-                let decision = e.audit(Outcome::Rejected(refused.tag()), &facts).await;
-                return finish(overrule(decision, refused.response()));
+    let store_failed = |e: Arc<Endpoint>, facts: Seen| async move {
+        let decision = e.audit(Outcome::Error("grant_store"), &facts).await;
+        finish(overrule(
+            decision,
+            StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        ))
+    };
+    let now = e.clock.now();
+    let live_until = now + e.server.max_remaining;
+    // The refresh token this answer hands out, if any, and the grant an
+    // issuance that fails now revokes.
+    let (refresh, issued_for) = match &then {
+        // A service account's token has no grant: its generation is read,
+        // and its subject's `live_until` raised, in one store step, which
+        // orders the issuance against `revoke_subject` ("Two boundaries";
+        // D12, D12a). Its subject is the client id at janiform's own
+        // issuer (ADR-0017).
+        Then::Sign => {
+            let issuer = IssuerId::new(e.server.config.issuer());
+            let subject = SubjectId::new(req.client_id.as_str());
+            match e
+                .server
+                .grants
+                .issue_service(&issuer, &subject, live_until)
+                .await
+            {
+                Ok(generation) => req.generation = generation,
+                Err(err) => {
+                    tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+                    return store_failed(e.clone(), facts).await;
+                }
             }
-            Err(err) => {
-                tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
-                // Whether the step happened is unknown: the grant is
-                // revoked either way, so it never issues (D48).
-                abandon(&e, grant).await;
-                let decision = e.audit(Outcome::Error("grant_store"), &facts).await;
-                return finish(overrule(
-                    decision,
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                ));
-            }
+            (None, None)
         }
-    }
+        // The authorization code grant: `Pending → Active` before anything
+        // is signed, storing the first refresh token in the same step
+        // (design page, check 8). A replay that revoked the grant since
+        // the take wins: no token (invariant 11).
+        Then::Activate { grant, refresh } => {
+            let first = refresh.then(|| {
+                let ends = now + e.server.config.grant_ttl();
+                new_refresh(now + e.server.config.refresh_token_ttl(), ends)
+            });
+            match e
+                .server
+                .grants
+                .activate_grant(grant, first.as_ref().map(|(_, issue)| *issue), live_until)
+                .await
+            {
+                Ok(GrantActivation::Activated) => {}
+                Ok(GrantActivation::Revoked) => {
+                    tracing::debug!("the grant was revoked before it activated");
+                    let refused = Refused::InvalidGrant("grant_revoked");
+                    let decision = e.audit(Outcome::Rejected(refused.tag()), &facts).await;
+                    return finish(overrule(decision, refused.response()));
+                }
+                Err(err) => {
+                    tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+                    // Whether the step happened is unknown: the grant is
+                    // revoked either way, so it never issues (D48).
+                    abandon(&e, grant).await;
+                    return store_failed(e.clone(), facts).await;
+                }
+            }
+            (first.map(|(token, _)| token), Some(grant.clone()))
+        }
+        // A refresh: `rotate_refresh` after the write (design page, step
+        // 6). Its next token ends no later than the grant (D6).
+        Then::Rotate {
+            presented,
+            grant,
+            ends_at,
+        } => {
+            let (token, next) = new_refresh(now + e.server.config.refresh_token_ttl(), *ends_at);
+            match e
+                .server
+                .grants
+                .rotate_refresh(presented, next, now, live_until)
+                .await
+            {
+                Ok(RefreshRotation::Rotated(_)) => {}
+                Ok(RefreshRotation::Reused { entry, .. }) => {
+                    // Another request rotated between the read and here:
+                    // the store revoked the grant in the same step, and
+                    // answers its entry for this instance's list
+                    // (invariant 47). A second record follows (ADR-0006).
+                    tracing::debug!("a refresh token was reused across a rotation");
+                    e.server.revocations.add_all(entry, now);
+                    let refused = Refused::InvalidGrant("refresh_reused");
+                    let decision = e.audit(Outcome::Rejected(refused.tag()), &facts).await;
+                    return finish(overrule(decision, refused.response()));
+                }
+                Ok(RefreshRotation::Unknown) => {
+                    // Revoked, expired or forgotten since the read.
+                    tracing::debug!("the refresh token was no longer current at its rotation");
+                    let refused = Refused::InvalidGrant("invalid_grant");
+                    let decision = e.audit(Outcome::Rejected(refused.tag()), &facts).await;
+                    return finish(overrule(decision, refused.response()));
+                }
+                Err(err) => {
+                    tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+                    return store_failed(e.clone(), facts).await;
+                }
+            }
+            (Some(token), Some(grant.clone()))
+        }
+    };
     match e.server.issue(&req, &e.clock).await {
         Ok(token) => {
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "access_token": token,
                 "token_type": "Bearer",
                 "expires_in": e.server.config.access_token_ttl().as_secs(),
                 "scope": req.scope.join(" "),
             });
+            if let Some(refresh) = refresh {
+                body["refresh_token"] = serde_json::Value::String(refresh);
+            }
             finish(json(StatusCode::OK, &body))
         }
         Err(err) => {
             tracing::warn!(error = %crate::oidc::error_chain(&err), "access token could not be issued");
-            // The grant activated, and issued nothing: revoked (D48).
-            if let Some(reserved) = &grant {
-                abandon(&e, reserved).await;
+            // The grant activated, or rotated, and issued nothing: revoked
+            // (D48). After a rotation the presented token is spent, so the
+            // client could only meet a reuse with it.
+            if let Some(grant) = &issued_for {
+                abandon(&e, grant).await;
             }
             // A second record, as the callback writes when its save fails
             // (ADR-0006): the first said the request was allowed. Its tag
@@ -618,11 +706,39 @@ impl From<Refused> for Failure {
 }
 
 /// What a request that passed its checks is granted: the token to issue,
-/// and for the authorization code grant the grant the code reserved, to
-/// activate before it is issued.
+/// and what the store does after the write and before it is signed.
 struct Granted {
     req: TokenRequest,
-    grant: Option<GrantId>,
+    then: Then,
+}
+
+/// The store step between the audit write and the signing.
+enum Then {
+    /// None: client credentials.
+    Sign,
+    /// Activate the grant the code reserved, with a first refresh token
+    /// when the code may answer one (design page, check 8).
+    Activate { grant: GrantId, refresh: bool },
+    /// Rotate the presented refresh token of `grant`, whose absolute end
+    /// is `ends_at` (design page, refresh step 6).
+    Rotate {
+        presented: TokenDigest,
+        grant: GrantId,
+        ends_at: SystemTime,
+    },
+}
+
+/// A new refresh token, 256 bits from the CSPRNG (invariant 13), and what
+/// the store is given of it: its digest, its expiry, the earlier of
+/// `expires` and the grant's end `ends_at` (D6), and that end.
+fn new_refresh(expires: SystemTime, ends_at: SystemTime) -> (String, RefreshIssue) {
+    let token = crate::oidc::random_token();
+    let issue = RefreshIssue {
+        digest: TokenDigest::of(&token),
+        expires_at: expires.min(ends_at),
+        grant_ends_at: ends_at,
+    };
+    (token, issue)
 }
 
 /// Step 0, then the grant's own steps.
@@ -638,14 +754,363 @@ async fn check(
         Some("client_credentials") => {
             facts.grant = Some("client_credentials");
             let req = client_credentials(e, headers, &p, facts).await?;
-            Ok(Granted { req, grant: None })
+            Ok(Granted {
+                req,
+                then: Then::Sign,
+            })
         }
         Some("authorization_code") => {
             facts.grant = Some("authorization_code");
             authorization_code(e, headers, &p, facts).await
         }
+        Some("refresh_token") => {
+            facts.grant = Some("refresh_token");
+            refresh_token(e, headers, &p, facts).await
+        }
         Some(_) => Err(Refused::UnsupportedGrantType.into()),
     }
+}
+
+/// The refresh token grant (#25 increment 5; design page, "Refresh with
+/// rotation"), steps 1 to 5 in order; step 6, the write and then
+/// `rotate_refresh`, follows in [`token`] (invariant 44):
+///
+/// 1. client authentication, as for the authorization code grant;
+/// 2. the token's digest is read: unknown, of a revoked grant, or of
+///    another client, `invalid_grant`;
+/// 3. a used token revokes its grant, `refresh_reused`, whether or not it
+///    has expired;
+/// 4. the token's own expiry, on the host clock;
+/// 5. `scope`, if given, within the grant's, and `resource`, if given, the
+///    grant's (`invalid_scope`, `invalid_target`), checked against the
+///    current configuration too (D76, proposed).
+///
+/// A public client is charged only after steps 2, 4 and 5, once, to the
+/// deployment's bucket and its own share, or for a CIMD client its
+/// principal's (D75, proposed; D57); a reuse is never charged.
+///
+/// A pre-registered client no longer registered for the grant is
+/// `unauthorized_client` at step 1 (RFC 6749, section 5.2).
+async fn refresh_token(
+    e: &Endpoint,
+    headers: &HeaderMap,
+    p: &Params,
+    facts: &mut Seen,
+) -> Result<Granted, Failure> {
+    // 1. As for the authorization code grant; a client no longer
+    // registered is `invalid_client` here (D76).
+    let public = p.get("client_assertion").is_none() && p.get("client_assertion_type").is_none();
+    let (id, taken) = if public {
+        public_client(e, headers, p)?
+    } else {
+        (authenticate(e, headers, p).await?.0, TakenAs::PreRegistered)
+    };
+    facts.client = Some(id.clone());
+    // What the client may have now, on this instance's configuration
+    // (D76): its registration, or a CIMD client's ceiling.
+    let (allowed_scopes, allowed_resources): (Vec<String>, Vec<String>) = match taken {
+        TakenAs::PreRegistered => {
+            let client = e
+                .server
+                .clients
+                .get(&id)
+                .expect("step 1 found the client registered");
+            if !client.refresh_token {
+                return Err(Refused::UnauthorizedClient.into());
+            }
+            (client.scopes.clone(), client.resources.clone())
+        }
+        TakenAs::MetadataDocument => {
+            let ceiling = e
+                .cimd
+                .as_ref()
+                .expect("step 1 takes a CIMD id only with CIMD on")
+                .ceiling();
+            (ceiling.scopes.clone(), ceiling.resources.clone())
+        }
+    };
+    let Some(presented) = p.get("refresh_token") else {
+        return Err(Refused::InvalidRequest.into());
+    };
+    let digest = TokenDigest::of(presented);
+    let now = e.clock.now();
+    let store = |err: crate::GrantStoreError| {
+        tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+        Failure::Store
+    };
+    let invalid = || Failure::Refused(Refused::InvalidGrant("invalid_grant"));
+    // 2. Unknown, of a revoked grant, or of another client: neither spent
+    // nor revoked.
+    let view = e
+        .server
+        .grants
+        .refresh(&digest)
+        .await
+        .map_err(store)?
+        .ok_or_else(invalid)?;
+    if view.revoked || view.client_id.as_str() != id {
+        return Err(invalid());
+    }
+    facts.person = Some((view.subject.clone(), view.issuer.clone()));
+    // 3. Before the expiry: a used token revokes its grant, even expired
+    // (invariant 20), and is charged nothing. Past the grant's absolute
+    // end its tokens are all dead and nothing is left to revoke (D6), so
+    // it is refused at step 4.
+    if view.used && now < view.grant_ends_at {
+        let entry = e
+            .server
+            .grants
+            .revoke_grant(&view.grant, now)
+            .await
+            .map_err(store)?;
+        e.server.revocations.add_all(entry, now);
+        return Err(Refused::InvalidGrant("refresh_reused").into());
+    }
+    // 4. Dead at its expiry, the earlier of its own and the grant's end.
+    if now >= view.expires_at {
+        return Err(invalid());
+    }
+    // 5. Never wider than the grant: an asked name outside it is
+    // `invalid_scope`, another resource `invalid_target`.
+    let mut scope: Vec<String> = Vec::new();
+    match p.get("scope") {
+        None => scope.clone_from(&view.scope),
+        Some(asked) => {
+            // RFC 6749, section 3.3: scope-tokens separated by single
+            // spaces.
+            for name in asked.split(' ') {
+                if !view.scope.iter().any(|g| g == name) {
+                    return Err(Refused::InvalidScope.into());
+                }
+                if !scope.iter().any(|s| s == name) {
+                    scope.push(name.to_string());
+                }
+            }
+        }
+    }
+    if !p.resources.is_empty() && p.resources[..] != [view.resource.clone()] {
+        return Err(Refused::InvalidTarget.into());
+    }
+    // D76: the grant's resource is one this instance still issues for and
+    // the client may still have, and the scope narrows, with no error, to
+    // the names still declared and still allowed it.
+    if !e.server.config.resources().contains(&view.resource)
+        || !allowed_resources.contains(&view.resource)
+    {
+        return Err(Refused::InvalidTarget.into());
+    }
+    let scopes = &e.server.scopes;
+    let allowed: Vec<&str> = allowed_scopes.iter().map(String::as_str).collect();
+    scope.retain(|name| scopes.is_declared(name) && scopes.satisfies(&allowed, &[name.as_str()]));
+    // D75: a public client's charge, once steps 2, 4 and 5 have passed.
+    // Refused, the token is unspent, so the 503 carries `Retry-After`.
+    if public {
+        let client = ClientId::new(id.as_str());
+        let share = match taken {
+            TakenAs::MetadataDocument => IssuanceShare::Principal {
+                issuer: view.issuer.clone(),
+                subject: view.subject.clone(),
+            },
+            TakenAs::PreRegistered => IssuanceShare::Client(client.clone()),
+        };
+        charge(e, &client, &share, now).await?;
+    }
+    facts.scope = Some(scope.join(" "));
+    facts.audience = Some(view.resource.clone());
+    Ok(Granted {
+        req: TokenRequest {
+            holder: Holder::User {
+                subject: view.subject.as_str().to_string(),
+                upstream: view.issuer.as_str().to_string(),
+                grant: view.grant.as_str().to_string(),
+            },
+            client_id: id,
+            resource: view.resource,
+            scope,
+            // The generation the grant's take recorded (D12).
+            generation: view.generation,
+        },
+        then: Then::Rotate {
+            presented: digest,
+            grant: view.grant,
+            ends_at: view.grant_ends_at,
+        },
+    })
+}
+
+/// `POST {issuer}/revoke` (RFC 7009; #25 increment 5; design page,
+/// "Revocation"): the client authenticates as at the token endpoint; a
+/// refresh token of its own revokes its grant, an access token of
+/// janiform's own issuer, live and its own, is added to the revocation
+/// list, and anything else changes nothing. Every answer to a request
+/// that authenticated and carries a `token` is 200 with an empty body,
+/// whatever the token is (invariant 22). That includes a token issued to
+/// another client, which RFC 7009, section 2.1, has the server refuse
+/// with an error: janiform departs from it on purpose, so that the answer
+/// tells a client nothing of another client's tokens, and changes
+/// nothing. A missing or empty `token` is
+/// `invalid_request`, 400, after client authentication (RFC 7009,
+/// section 2.1, where `token` is REQUIRED; RFC 6749, section 5.2). Every
+/// answer carries `Cache-Control: no-store` (invariant 26). The `Revoke`
+/// record is written after the revocation (invariant 28), so
+/// a host's `Reject` replaces the answer and undoes nothing.
+///
+/// A confidential client is charged at client authentication, as at
+/// `/token` (D35); a public client only for an access token found to be
+/// janiform's, live and its own, and over the limit it answers 503 with
+/// `Retry-After` and has revoked nothing (D75, proposed; D12a). The
+/// `token_type_hint` is not read: a refresh token is looked for first,
+/// then an access token (RFC 7009, section 2.1, lets the server search
+/// across types).
+async fn revoke(
+    State(e): State<Arc<Endpoint>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let mut facts = Seen::default();
+    let done = match &body {
+        Ok(body) => revocation(&e, &headers, body, &mut facts).await,
+        Err(rejection) => {
+            tracing::debug!(error = %rejection, "revocation request body could not be read");
+            Err(Refused::Body(rejection.status()).into())
+        }
+    };
+    let revoke = AuditPoint::Revoke;
+    let resp = match done {
+        // Revoke, then write, as logout does: a failing sink cannot keep a
+        // grant alive (D27).
+        Ok(()) => {
+            let decision = e.audit_at(revoke, Outcome::Ok, &facts).await;
+            overrule(decision, StatusCode::OK.into_response())
+        }
+        Err(Failure::Refused(r)) => {
+            tracing::debug!(reason = r.tag(), "revocation request refused");
+            let decision = e.audit_at(revoke, Outcome::Rejected(r.tag()), &facts).await;
+            overrule(decision, r.response())
+        }
+        Err(Failure::Store) => {
+            let decision = e
+                .audit_at(revoke, Outcome::Error("grant_store"), &facts)
+                .await;
+            overrule(decision, StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(Failure::Limited(retry_after)) => {
+            let decision = e
+                .audit_at(revoke, Outcome::Rejected("issuance_limit"), &facts)
+                .await;
+            overrule(decision, limited(retry_after))
+        }
+        Err(Failure::ClockDisputed(retry_after)) => {
+            let decision = e
+                .audit_at(revoke, Outcome::Rejected("issuance_clock"), &facts)
+                .await;
+            overrule(decision, limited(retry_after))
+        }
+        // Only a redemption spends a code.
+        Err(Failure::Spent(tag)) => {
+            let decision = e.audit_at(revoke, Outcome::Rejected(tag), &facts).await;
+            overrule(decision, StatusCode::SERVICE_UNAVAILABLE.into_response())
+        }
+    };
+    finish(resp)
+}
+
+/// The revocation's checks and its store steps: `Ok` once whatever the
+/// token names is revoked, or when it names nothing this client may
+/// revoke; `invalid_request` when there is no token.
+async fn revocation(
+    e: &Endpoint,
+    headers: &HeaderMap,
+    body: &[u8],
+    facts: &mut Seen,
+) -> Result<(), Failure> {
+    let p = params(headers, body)?;
+    let public = p.get("client_assertion").is_none() && p.get("client_assertion_type").is_none();
+    let (id, taken) = if public {
+        public_client(e, headers, &p)?
+    } else {
+        (
+            authenticate(e, headers, &p).await?.0,
+            TakenAs::PreRegistered,
+        )
+    };
+    facts.client = Some(id.clone());
+    // `token` is REQUIRED (RFC 7009, section 2.1): none, or an empty one
+    // (`params` omits a parameter sent with no value), is
+    // `invalid_request` (RFC 6749, section 5.2), after client
+    // authentication.
+    let Some(token) = p.get("token") else {
+        return Err(Refused::InvalidRequest.into());
+    };
+    let store = |err: crate::GrantStoreError| {
+        tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+        Failure::Store
+    };
+    let grants = &e.server.grants;
+    let now = e.clock.now();
+    // A refresh token: its grant is revoked, with every token in it; one
+    // of another client is left as it was.
+    if let Some(view) = grants
+        .refresh(&TokenDigest::of(token))
+        .await
+        .map_err(store)?
+    {
+        if view.client_id.as_str() == id {
+            facts.person = Some((view.subject.clone(), view.issuer.clone()));
+            let entry = grants.revoke_grant(&view.grant, now).await.map_err(store)?;
+            e.server.revocations.add_all(entry, now);
+        }
+        return Ok(());
+    }
+    // An access token of janiform's own issuer, live and this client's
+    // (D12, D12a); anything else changes nothing.
+    let issuer = e.server.config.issuer();
+    let Some(own) = crate::bearer::own_token_of(
+        &e.server.own_keys,
+        issuer,
+        e.server.max_remaining,
+        &id,
+        token,
+        &e.clock,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    // D75: a public client's charge, once the token is found to be
+    // janiform's, live and its own; refused, nothing is revoked.
+    if public {
+        let client = ClientId::new(id.as_str());
+        // A CIMD client's is its principal's share, never one keyed by its
+        // id (D57): the token's subject at the upstream that vouched.
+        let share = match taken {
+            TakenAs::MetadataDocument => IssuanceShare::Principal {
+                issuer: IssuerId::new(own.upstream.as_deref().unwrap_or(issuer)),
+                subject: SubjectId::new(own.subject.as_str()),
+            },
+            TakenAs::PreRegistered => IssuanceShare::Client(client.clone()),
+        };
+        charge(e, &client, &share, now).await?;
+    }
+    // Kept until the token's `exp` + 60 s (D12; invariant 46).
+    let until = own
+        .exp
+        .checked_add(crate::bearer::EXP_ALLOWANCE)
+        .unwrap_or(own.exp);
+    let issuer = IssuerId::new(issuer);
+    grants
+        .revoke_token(&issuer, &own.jti, until, now)
+        .await
+        .map_err(store)?;
+    e.server.revocations.add_all(
+        [Revocation::Token {
+            issuer,
+            jti: own.jti,
+            until,
+        }],
+        now,
+    );
+    Ok(())
 }
 
 /// The authorization code grant (#25 increment 3; design page, "`POST
@@ -703,14 +1168,16 @@ async fn authorization_code(
         tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
         Failure::Store
     };
-    let rec = match grants.take_code(&TokenDigest::of(code), &grant, now).await {
-        Ok(CodeTake::Fresh(rec)) => rec,
+    let (rec, generation) = match grants.take_code(&TokenDigest::of(code), &grant, now).await {
+        Ok(CodeTake::Fresh { code, generation }) => (code, generation),
         Ok(CodeTake::Unknown) => return Err(Refused::InvalidGrant("invalid_grant").into()),
         Ok(CodeTake::AtCapacity) => return Err(Refused::InvalidGrant("grant_capacity").into()),
         Ok(CodeTake::Redeemed { grant: first }) => {
             // RFC 6749, section 4.1.2: a code used twice revokes what the
-            // first use reserved; sticky on a `Pending` grant.
-            grants.revoke_grant(&first).await.map_err(store)?;
+            // first use reserved; sticky on a `Pending` grant. Its entry,
+            // if the grant had issued, is held here at once.
+            let entry = grants.revoke_grant(&first, now).await.map_err(store)?;
+            e.server.revocations.add_all(entry, now);
             return Err(Refused::InvalidGrant("code_reused").into());
         }
         Err(err) => return Err(store(err)),
@@ -751,6 +1218,14 @@ async fn authorization_code(
     }
     facts.scope = Some(rec.scope.join(" "));
     facts.audience = Some(rec.resource.clone());
+    // A refresh token where the code may answer one (D74: what
+    // `/authorize` saw), and a pre-registered client is still registered
+    // for the grant (D11).
+    let refresh = rec.refresh_token
+        && match taken {
+            TakenAs::MetadataDocument => true,
+            TakenAs::PreRegistered => e.server.clients.get(&id).is_some_and(|c| c.refresh_token),
+        };
     Ok(Granted {
         req: TokenRequest {
             holder: Holder::User {
@@ -761,10 +1236,10 @@ async fn authorization_code(
             client_id: id,
             resource: rec.resource,
             scope: rec.scope,
-            // No subject generation exists before increment 5 (D12).
-            generation: 0,
+            // The generation the take read in its own step (D12).
+            generation,
         },
-        grant: Some(grant),
+        then: Then::Activate { grant, refresh },
     })
 }
 
@@ -812,12 +1287,17 @@ fn after_take(p: &Params, id: &str, rec: &CodeRecord, now: SystemTime) -> Result
 /// best-effort, since the answer is already decided and stays as it is.
 /// A grant this misses stops counting toward the cap at its code's expiry
 /// plus 60 s, or its `live_until` (D47).
+///
+/// An entry the store answers is held by this instance's list at once
+/// (invariant 47).
 async fn abandon(e: &Endpoint, grant: &GrantId) {
-    if let Err(err) = e.server.grants.revoke_grant(grant).await {
-        tracing::warn!(
+    let now = e.clock.now();
+    match e.server.grants.revoke_grant(grant, now).await {
+        Ok(entry) => e.server.revocations.add_all(entry, now),
+        Err(err) => tracing::warn!(
             error = %crate::oidc::error_chain(&err),
             "grant store failed revoking a grant that issued nothing; it stops counting at its expiry (D47)"
-        );
+        ),
     }
 }
 
@@ -902,8 +1382,8 @@ async fn client_credentials(
         client_id: id,
         resource: resource.clone(),
         scope,
-        // No subject generation exists before increment 5 (D12); every
-        // service token carries generation 0 until then.
+        // Read by `GrantStore::issue_service` after the audit write, in
+        // the step that raises the subject's `live_until` (D12a).
         generation: 0,
     })
 }
@@ -1223,11 +1703,20 @@ enum Outcome {
 
 impl Endpoint {
     async fn audit(&self, outcome: Outcome, facts: &Seen) -> OnFail {
-        trace(outcome, facts);
-        self.write(outcome, facts).await
+        self.audit_at(AuditPoint::Token, outcome, facts).await
     }
 
     async fn write(&self, outcome: Outcome, facts: &Seen) -> OnFail {
+        self.write_at(AuditPoint::Token, outcome, facts).await
+    }
+
+    /// The event and the record at `point`, `Token` or `Revoke`.
+    async fn audit_at(&self, point: AuditPoint, outcome: Outcome, facts: &Seen) -> OnFail {
+        trace_at(point, outcome, facts);
+        self.write_at(point, outcome, facts).await
+    }
+
+    async fn write_at(&self, point: AuditPoint, outcome: Outcome, facts: &Seen) -> OnFail {
         let AuditMode::Required { sink, on_fail } = &self.audit else {
             return OnFail::Proceed;
         };
@@ -1236,7 +1725,7 @@ impl Endpoint {
             Outcome::Rejected(r) => (AuditOutcome::Rejected, Some(r)),
             Outcome::Error(r) => (AuditOutcome::Error, Some(r)),
         };
-        let mut rec = AuditRecord::new(AuditPoint::Token, kind, self.clock.now());
+        let mut rec = AuditRecord::new(point, kind, self.clock.now());
         rec.reason = reason;
         rec.client_id = facts.client.clone().map(ClientId::new);
         rec.grant_type = facts.grant;
@@ -1256,31 +1745,40 @@ impl Endpoint {
         match sink.write(rec).await {
             Ok(()) => OnFail::Proceed,
             Err(err) => {
-                tracing::warn!(error = %err, point = ?AuditPoint::Token, "audit write failed");
-                on_fail.decide(AuditPoint::Token, &err)
+                tracing::warn!(error = %err, point = ?point, "audit write failed");
+                on_fail.decide(point, &err)
             }
         }
     }
 }
 
-/// The `janiform::audit` event for one token request. The client id is
-/// set before the code is checked, so a CIMD id of up to 2,048 bytes may
-/// reach here with a junk code: it is logged cut and escaped (invariant
-/// 42). The audit record keeps it whole.
+/// The `janiform::audit` event for one token request.
 fn trace(outcome: Outcome, facts: &Seen) {
+    trace_at(AuditPoint::Token, outcome, facts);
+}
+
+/// The `janiform::audit` event for one token or revocation request. The
+/// client id is set before the code is checked, so a CIMD id of up to
+/// 2,048 bytes may reach here with a junk code: it is logged cut and
+/// escaped (invariant 42). The audit record keeps it whole.
+fn trace_at(point: AuditPoint, outcome: Outcome, facts: &Seen) {
+    let point = match point {
+        AuditPoint::Revoke => "revoke",
+        _ => "token",
+    };
     let client = facts.client.as_deref().map(crate::cimd::loggable);
     let client = client.as_deref();
     match outcome {
         Outcome::Ok => tracing::info!(
             target: "janiform::audit",
-            point = "token",
+            point,
             outcome = "ok",
             client,
             grant_type = facts.grant,
         ),
         Outcome::Rejected(reason) => tracing::warn!(
             target: "janiform::audit",
-            point = "token",
+            point,
             outcome = "rejected",
             reason,
             client,
@@ -1288,7 +1786,7 @@ fn trace(outcome: Outcome, facts: &Seen) {
         ),
         Outcome::Error(reason) => tracing::error!(
             target: "janiform::audit",
-            point = "token",
+            point,
             outcome = "error",
             reason,
             client,

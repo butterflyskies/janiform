@@ -7,6 +7,85 @@ release has to change.
 ## Unreleased
 
 ### Added
+- The revocation list's refresher (#71, Decision 1).
+  `Janiform::revocation_refresher()` answers `Result<RevocationRefresher,
+  RevocationsError>`; the host spawns `RevocationRefresher::run` on its
+  tokio runtime (`tokio::spawn(refresher.run())`) and stops it by
+  aborting the task and awaiting its handle before taking another
+  refresher: dropping the `JoinHandle` leaves the task running, and
+  `abort()` cancels it asynchronously, so a take right after `abort()`
+  can still be `RefresherTaken`. Under a runtime built without
+  `enable_time` the task panics at its first tick, and
+  `revocations_ready` never resolves. It polls the grant store's revocations
+  at once and then every `RevocationRefresher::interval()`, a third of
+  `revocation_max_age` (10 s at the default 30 s) and at least 1 ms; a
+  failed poll is logged and retried at the next tick. It is
+  the one way the list is refreshed. `RevocationRefresher` is
+  `#[must_use]`: `jf.revocation_refresher()?;` alone drops it unrun, and
+  warns. A handle gives one refresher at a time: a second take while one is alive is
+  `RevocationsError::RefresherTaken`, and one without an authorization
+  server `RevocationsError::NotConfigured`. tokio's `time` feature is
+  now on, which adds no crate to the tree, and tokio's floor is 1.33.
+- `Janiform::revocations_ready()`, async, answering `Result<(),
+  RevocationsError>` (#71, Decision 1): it resolves once the handle's
+  revocation list has first read the grant store successfully, and a
+  failed poll does not resolve it. It never resolves while no poll has
+  succeeded: with no refresher running, when every poll fails, or when
+  the task ends before its first success, aborted or panicked, so a
+  host bounds it with `tokio::time::timeout`. It proves that first
+  read only: it does not see a refresher that stops later. Until it resolves,
+  janiform's own resource server answers 503 to every bearer token
+  whose signature and claims verify, with either `StaleRevocations`;
+  a token refused on its signature or claims is still 401. Without an authorization server,
+  `RevocationsError::NotConfigured` at once.
+- Refresh and revocation (#25 increment 5; invariants 44 to 50 and D74
+  to D76, proposed). `grant_type=refresh_token` at `/token`, rotating
+  on every use, a used token revoking its grant even once expired (D11);
+  a redemption answers a refresh token where its code may (D11, D74).
+  A pre-registered client no longer registered for the grant is
+  `unauthorized_client`; a refresh narrows silently to what the client
+  may still have, to an empty scope if nothing is left, and the grant
+  keeps its scope, so a restored allowance widens the next refresh again
+  (D76). `POST {issuer}/revoke` (RFC 7009) for refresh and access
+  tokens: 200 with an empty body for any token, known or not, and
+  `invalid_request` for a missing or empty `token`, after client
+  authentication. `Janiform::revoke_subject(issuer, subject)` answers
+  `Result<(), RevokeError>`. Each revocation writes an
+  `AuditPoint::Revoke` record after it is made (D27): `/revoke`,
+  `revoke_subject`, and D74's below. Janiform's own validator refuses
+  what its handle's revocation list holds (D12, D24).
+  Another instance refuses it from its refresher's next successful poll
+  (`Janiform::revocation_refresher`, below). An instance whose list has
+  never refreshed answers 503 to every token whose signature and claims
+  verify, with either choice.
+  One whose refresher has stopped after a successful poll sees only
+  what that poll read and the revocations made through it since: with
+  `FallBackToExp` it accepts any other revoked access token until its
+  `exp`; with `FailClosed` it answers those tokens 503 once its list is
+  older than `revocation_max_age`. A revoked grant refreshes nowhere, since that
+  is the store's record. A CIMD document naming another `client_id`
+  revokes every grant of its id (D74). `Client::refresh_token` registers
+  a client for the grant; `AuthorizationServerConfig::with_refresh_token_ttl`
+  (`DEFAULT_REFRESH_TOKEN_TTL`, 7 days), `with_grant_ttl`
+  (`DEFAULT_GRANT_TTL`, 30 days) and `with_revocation_max_age`
+  (`DEFAULT_REVOCATION_MAX_AGE`, 30 s), each refused as
+  `ConfigError::ZeroDuration` when zero, and `with_stale_revocations`
+  (`StaleRevocations`, `FallBackToExp` by default; with either, a
+  token whose signature and claims verify is 503 until the list's
+  first successful refresh, which `Janiform::revocations_ready` waits
+  for; after it, with `FailClosed` such a token is 503 whenever the list
+  is older
+  than `revocation_max_age`, and with `FallBackToExp` a revocation the
+  list has not seen is accepted until the token's `exp`). Used refresh digests are kept
+  until their grant's end, one per rotation per live grant, which a
+  host's store sizes for (design page, "Refresh with rotation"). The
+  store's types
+  `RefreshIssue`, `RefreshView` (with `grant_ends_at`, the end a
+  rotation's next token keeps), `RefreshRotation`, `Revocation`,
+  `RevocationCursor`, `RevocationPage` and `SubjectRevocation`, built in
+  `MemoryGrantStore`; and `grant_store_contract` with `ContractCaps` and
+  `ContractFailure`, the `GrantStore` contract a host runs against its
+  own store. Every name is provisional.
 - A cap of live codes per principal across all clients (D57, invariant
   43; #25 increment 4): `DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`, 100, set
   with `MemoryGrantStore::with_principal_total_code_cap` (under Breaks).
@@ -98,7 +177,9 @@ release has to change.
   `docs/authorization-server.md`, Decisions). A grant stops counting
   toward the cap of live grants at its `live_until` once `Active`, and at
   its code's expiry plus 60 s while `Pending` (D47); `MemoryGrantStore`
-  forgets such grants, and revoked ones, at the next take. A redemption
+  forgets such grants, and revoked ones, at the next take (since
+  increment 5, an unrevoked `Active` grant only past its absolute end,
+  since a refresh reads it until then). A redemption
   refused after its take (a check, a host `Reject` of its `Token`
   record, a signing failure after activation, a grant store error at
   activation) revokes the grant it reserved, best-effort, and keeps its
@@ -465,6 +546,71 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- A host with janiform's authorization server must run the revocation
+  list's refresher (#71, Decision 1). Until the list's first successful
+  poll, janiform's own resource server answers 503 to every bearer
+  token whose signature and claims verify, with either
+  `StaleRevocations`, `FallBackToExp` included, where a host without
+  the refresher used to serve those tokens. Start-up gains two lines,
+  after `compose` and before serving:
+  `tokio::spawn(jf.revocation_refresher()?.run());` and
+  `jf.revocations_ready().await?;`, the second best bounded by a
+  `tokio::time::timeout`, since it never resolves while no poll
+  succeeds.
+- `CodeRecord` gains `refresh_token: bool` (#25 increment 5; D11, D74):
+  whether the code's redemption may answer a refresh token, read at
+  `/authorize` from the client's registration or, for a CIMD client,
+  from the document it validated, since `/token` fetches nothing (D63).
+  A host's store keeps it with the code and answers it from
+  `take_code`; a struct literal adds the field.
+- `AuditPoint` gains `Revoke` (D27; #25 increment 5), written by
+  `POST {issuer}/revoke`, `Janiform::revoke_subject` and `/authorize`'s
+  D74 revocation. `AuditPoint` is not `#[non_exhaustive]`, so a host's
+  exhaustive `match` on it adds the arm.
+- `GrantStore` gains seven required methods, none with a default body,
+  so a host's store implements each (#25 increment 5; D11, D12, D12a,
+  D74; invariants 20 and 45 to 47):
+  - `refresh(digest) -> Option<RefreshView>`, the read for a refresh's
+    early checks;
+  - `rotate_refresh(presented, next, now, live_until) ->
+    RefreshRotation`, one linearizable step, revoking the grant on a
+    reuse and answering its live revocation entry in
+    `RefreshRotation::Reused { grant, entry }`, or `Unknown` for a used token of a grant already revoked that the store has forgotten (D47); used digests of an unrevoked grant are kept until the grant's absolute end, one
+    per rotation per live grant, a bound to size the store for;
+  - `issue_service(issuer, subject, live_until) -> u64`: a service
+    account's token has no grant, so its issuance raises the subject
+    record's `live_until` and reads its generation in one step, ordered
+    against `revoke_subject` as a code's take is;
+  - `revoke_subject(issuer, subject, now) -> SubjectRevocation`, every
+    grant of the principal revoked, its codes not yet taken forgotten
+    and its generation advanced in one step, so a code issued before
+    the revocation is `Unknown` at its take, answering the new
+    generation with the entries written;
+  - `revoke_client(client, now) -> Vec<Revocation>`, every grant of a
+    client revoked and its codes not yet taken forgotten in one step,
+    answering the entries written (D74);
+  - `revoke_token(issuer, jti, until, now)`, a token entry kept until
+    `until`, the token's `exp` + 60 s;
+  - `revocations_since(cursor, now) -> RevocationPage`, the entries
+    written after `cursor` still live at `now`, for an instance's poll.
+  An entry is written only while its record's `live_until` is ahead,
+  which needs an instant from the host clock, and the revoking instance
+  holds what was written at once (invariant 47). A host's store passes
+  `now` through and answers what it wrote.
+- `GrantStore::revoke_grant(grant)` becomes `revoke_grant(grant, now)`
+  and answers `Option<Revocation>`, the grant entry it wrote to the
+  revocation list while the grant's `live_until` is ahead (D12a), in
+  place of `()` (#25 increment 5).
+- `GrantStore::activate_grant` takes `refresh: Option<RefreshIssue>`,
+  the digest with its expiry and the grant's absolute end, in place of
+  `Option<TokenDigest>` (#25 increment 5; D6).
+- `CodeTake::Fresh` is a struct variant, `Fresh { code, generation }`,
+  in place of `Fresh(CodeRecord)` (#25 increment 5; D12, invariant 45):
+  the take reads the subject's generation in its own step, and the first
+  access token's `jf_gen` is that generation, which nothing else could
+  answer for a grant with no refresh token. A host's store answers the
+  generation it recorded with the grant; a `match` on `Fresh(rec)`
+  becomes `Fresh { code: rec, .. }`.
 - `GrantStore::put_code`'s contract adds a cap (D57, invariant 43): a
   code is refused as `AtCapacity` when its principal already holds the
   store's cap of live codes across all clients, pre-registered or not,

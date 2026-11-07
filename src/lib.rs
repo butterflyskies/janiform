@@ -35,6 +35,7 @@ mod policy;
 mod principal;
 mod published_keys;
 mod resource;
+mod revocations;
 mod scopes;
 mod session;
 mod token;
@@ -47,21 +48,24 @@ pub use cimd::{ClientMetadataDocuments, DEFAULT_MAX_DOCUMENT_BYTES};
 pub use clients::{Client, ClientError, Clients};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
-    AuthorizationServerConfig, Config, ConfigError, ProviderConfig, DEFAULT_ACCESS_TOKEN_TTL,
-    DEFAULT_CLIENT_SHARE, DEFAULT_CONNECT_TIMEOUT, DEFAULT_ISSUANCE_CAPACITY,
-    DEFAULT_ISSUANCE_RATE, DEFAULT_JWKS_REFETCH_INTERVAL, DEFAULT_KEY_PUBLISH_LEAD,
-    DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD, DEFAULT_REQUEST_TIMEOUT,
+    AuthorizationServerConfig, Config, ConfigError, ProviderConfig, StaleRevocations,
+    DEFAULT_ACCESS_TOKEN_TTL, DEFAULT_CLIENT_SHARE, DEFAULT_CONNECT_TIMEOUT, DEFAULT_GRANT_TTL,
+    DEFAULT_ISSUANCE_CAPACITY, DEFAULT_ISSUANCE_RATE, DEFAULT_JWKS_REFETCH_INTERVAL,
+    DEFAULT_KEY_PUBLISH_LEAD, DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD,
+    DEFAULT_REFRESH_TOKEN_TTL, DEFAULT_REQUEST_TIMEOUT, DEFAULT_REVOCATION_MAX_AGE,
 };
 pub use consent::{
     ClientRegistration, ConsentRenderer, ConsentScope, ConsentView, AUTHORIZE_COOKIE,
     MAX_PENDING_AUTHORIZATIONS, MAX_STATE_BYTES,
 };
+pub use grants::contract::{grant_store_contract, ContractCaps, ContractFailure};
 pub use grants::{
     AssertionUse, CodePut, CodeRecord, CodeTake, GrantActivation, GrantId, GrantStore,
     GrantStoreError, InstanceId, IssuanceBucket, IssuanceCharge, IssuanceLimit, IssuanceShare,
-    MemoryGrantStore, TokenDigest, ASSERTION_KEPT_AFTER_EXP, DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP,
-    DEFAULT_PRINCIPAL_CODE_CAP, DEFAULT_PRINCIPAL_TOTAL_CODE_CAP, DISPUTE_WINDOW, MAX_CLOCK_SKEW,
-    MAX_JTI_BYTES,
+    MemoryGrantStore, RefreshIssue, RefreshRotation, RefreshView, Revocation, RevocationCursor,
+    RevocationPage, RevokeError, SubjectRevocation, TokenDigest, ASSERTION_KEPT_AFTER_EXP,
+    DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP, DEFAULT_PRINCIPAL_CODE_CAP,
+    DEFAULT_PRINCIPAL_TOTAL_CODE_CAP, DISPUTE_WINDOW, MAX_CLOCK_SKEW, MAX_JTI_BYTES,
 };
 pub use issuer::SigningKeyError;
 pub use keys::{
@@ -78,6 +82,7 @@ pub use policy::{
 };
 pub use principal::{ClientId, IssuerId, Principal, SessionId, SubjectId};
 pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH};
+pub use revocations::{RevocationRefresher, RevocationsError};
 pub use scopes::{DefaultScopes, Scope, ScopeError, Scopes};
 pub use session::{MemorySessionStore, SessionRecord, SessionStore, StoreError};
 
@@ -430,6 +435,164 @@ impl Janiform {
         Ok(())
     }
 
+    /// Revokes every grant of the principal `issuer` and `subject`, and
+    /// every token they issued, for every handle that shares the grant
+    /// store, for example when a person is deprovisioned (#25 increment 5;
+    /// D12; invariant 45). It advances the subject's generation in the
+    /// store in the same step: a sign-in ordered after it makes a grant at
+    /// the new generation, which passes. This handle's validators refuse
+    /// the revoked access tokens from the next request on (invariant 47).
+    /// Another handle sharing the grant store refuses them from its
+    /// refresher's next successful poll, within one
+    /// [`RevocationRefresher::interval`] plus one poll while its
+    /// [`Janiform::revocation_refresher`] runs. A handle whose list has
+    /// never refreshed answers 503 to every token whose signature and
+    /// claims verify, under either [`StaleRevocations`]. One whose
+    /// refresher stopped before the revocation was written does not see
+    /// it: with [`StaleRevocations::FallBackToExp`] it accepts the revoked
+    /// access token until its `exp`; with [`StaleRevocations::FailClosed`]
+    /// it answers that token 503 once its list is older than the maximum
+    /// trusted age. No instance refreshes a revoked grant, since that is the
+    /// store's record. A `Revoke` record follows the
+    /// revocation (D27).
+    ///
+    /// # Errors
+    ///
+    /// [`RevokeError::NotConfigured`] without
+    /// [`Janiform::with_authorization_server`]; [`RevokeError::Store`]
+    /// when the grant store fails; [`RevokeError::AuditUnacknowledged`]
+    /// when the revocation happened and its record was not acknowledged.
+    pub async fn revoke_subject(
+        &self,
+        issuer: &IssuerId,
+        subject: &SubjectId,
+    ) -> Result<(), RevokeError> {
+        let server = self
+            .authorization_server
+            .as_ref()
+            .ok_or(RevokeError::NotConfigured)?;
+        let now = self.clock.now();
+        let revoked = match server.grants.revoke_subject(issuer, subject, now).await {
+            Ok(revoked) => revoked,
+            Err(err) => {
+                tracing::error!(
+                    target: "janiform::audit",
+                    point = "revoke",
+                    outcome = "error",
+                    reason = "grant_store",
+                    subject = subject.as_str(),
+                    issuer = issuer.as_str(),
+                );
+                return Err(RevokeError::Store(err));
+            }
+        };
+        // This handle's validators refuse what was written from the next
+        // request on (invariant 47).
+        server.revocations.add_all(revoked.entries, now);
+        // Revoke, then write: the record follows the revocation and a
+        // failed write never undoes it (D27). Not an HTTP route, so no
+        // `OnAuditFailure` is asked: the failure is the host's to see.
+        tracing::info!(
+            target: "janiform::audit",
+            point = "revoke",
+            outcome = "ok",
+            subject = subject.as_str(),
+            issuer = issuer.as_str(),
+        );
+        if let AuditMode::Required { sink, .. } = &self.audit {
+            let mut rec = AuditRecord::new(AuditPoint::Revoke, AuditOutcome::Ok, now);
+            rec.subject = Some(subject.clone());
+            rec.issuer = Some(issuer.clone());
+            sink.write(rec)
+                .await
+                .map_err(RevokeError::AuditUnacknowledged)?;
+        }
+        Ok(())
+    }
+
+    /// The driver of this handle's revocation list (#71, Decision 1),
+    /// for the host to spawn on its tokio runtime:
+    ///
+    /// ```no_run
+    /// # async fn host(jf: janiform::Janiform) -> Result<(), janiform::RevocationsError> {
+    /// let refresher = jf.revocation_refresher()?;
+    /// let task = tokio::spawn(refresher.run());
+    /// // …and at shutdown: abort, then await, so the refresher is dropped.
+    /// task.abort();
+    /// let _ = task.await;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Janiform owns its timing and the host its runtime and shutdown:
+    /// [`RevocationRefresher::run`] polls the grant store's revocations
+    /// at once, then every [`RevocationRefresher::interval`], a third of
+    /// [`AuthorizationServerConfig::revocation_max_age`], and never
+    /// returns. It is the one way the list is refreshed: a revocation
+    /// made on another instance reaches this one only through it. See
+    /// [`RevocationRefresher`] for a handle whose refresher is not
+    /// running.
+    ///
+    /// # Errors
+    ///
+    /// [`RevocationsError::NotConfigured`] without
+    /// [`Janiform::with_authorization_server`];
+    /// [`RevocationsError::RefresherTaken`] while a refresher this method
+    /// gave is alive. To restart one, the host aborts the task and awaits
+    /// its handle before taking another: dropping the `JoinHandle` leaves
+    /// the task running, and `abort()` cancels it asynchronously, so a
+    /// take right after `abort()` can still be `RefresherTaken`.
+    pub fn revocation_refresher(&self) -> Result<RevocationRefresher, RevocationsError> {
+        let server = self
+            .authorization_server
+            .as_ref()
+            .ok_or(RevocationsError::NotConfigured)?;
+        server
+            .revocations
+            .refresher(server.grants.clone(), self.clock.clone())
+            .ok_or(RevocationsError::RefresherTaken)
+    }
+
+    /// Resolves once this handle's revocation list has read the grant
+    /// store successfully for the first time, at once if it already has:
+    /// a host awaits it at start-up, after spawning the refresher, before
+    /// it serves bearer requests.
+    ///
+    /// ```no_run
+    /// # async fn host(jf: janiform::Janiform) -> Result<(), Box<dyn std::error::Error>> {
+    /// use std::time::Duration;
+    /// tokio::spawn(jf.revocation_refresher()?.run());
+    /// // Bounded, since it never resolves while no poll succeeds.
+    /// tokio::time::timeout(Duration::from_secs(30), jf.revocations_ready()).await??;
+    /// // …now serve.
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A failed poll does not make the list ready. This never resolves
+    /// while no poll has succeeded: with no refresher running, when every
+    /// poll fails, or when the task running the refresher ends before its
+    /// first success, aborted or panicked (under a runtime without its
+    /// timer, it panics at its first tick), so a host bounds the wait, as
+    /// above. It proves the first read only: once resolved it stays so,
+    /// and it does not see a refresher that stops later, or polls that
+    /// fail from then on. Until it resolves, the
+    /// handle answers 503 to every bearer token whose signature and
+    /// claims verify, with either [`StaleRevocations`].
+    ///
+    /// # Errors
+    ///
+    /// [`RevocationsError::NotConfigured`] without
+    /// [`Janiform::with_authorization_server`], at once.
+    pub async fn revocations_ready(&self) -> Result<(), RevocationsError> {
+        let server = self
+            .authorization_server
+            .as_ref()
+            .ok_or(RevocationsError::NotConfigured)?;
+        server.revocations.ready().await;
+        Ok(())
+    }
+
     /// The layer that attaches a [`Principal`] to requests carrying a valid
     /// session cookie, and nothing otherwise. It never rejects.
     pub fn layer(&self) -> PrincipalLayer {
@@ -560,7 +723,8 @@ impl Janiform {
                     server.max_remaining,
                     resource,
                     challenges,
-                );
+                )
+                .with_revocations(server.revocations.clone());
                 (bearer, document)
             }
             None => {

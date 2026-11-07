@@ -77,7 +77,7 @@ fn reserved(store: &Recording) -> GrantId {
         .into_iter()
         .rev()
         .find_map(|c| match c {
-            Call::TakeCode(_, grant, CodeTake::Fresh(_)) => Some(grant),
+            Call::TakeCode(_, grant, CodeTake::Fresh { .. }) => Some(grant),
             _ => None,
         })
         .expect("a fresh take")

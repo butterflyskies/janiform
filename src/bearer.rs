@@ -18,7 +18,10 @@
 //! `verify` accepts (D32; an external server's tokens stay on the plain
 //! one), `exp` may be at most the access token lifetime plus 60 s after
 //! the host clock (D28), and the scope check uses the declaration's
-//! hierarchy (ADR-0015).
+//! hierarchy (ADR-0015). Before the scope, a token that passed every other
+//! claim check is judged against the handle's revocation list, in memory
+//! (D12, D24): one an entry names is refused, and a stale list the host
+//! chose to fail closed answers 503 (invariant 47).
 //! After every other check the principal is mapped by `jf_idp` (ADR-0017):
 //! a configured upstream gives the user's principal, no claim gives the
 //! client's, and anything else is refused.
@@ -42,6 +45,7 @@ use crate::oidc::{discover, issuer_url, provider_client, OidcError, ASYMMETRIC_A
 use crate::own_keys::OwnKeys;
 use crate::principal::{IssuerId, Principal, SubjectId};
 use crate::resource::{Challenge, Challenges, ProtectedResource};
+use crate::revocations::{Revocable, RevocationList, Verdict};
 use crate::scopes::Scopes;
 
 /// Why a token was refused. Logged at `debug` by its tag, never with the
@@ -91,6 +95,12 @@ pub(crate) enum Refusal {
     /// with a compromised key may carry any `exp`, and this bounds what is
     /// left of its life.
     Lifetime,
+    /// One of janiform's own tokens that an entry of the revocation list
+    /// names (D12).
+    Revoked,
+    /// The revocation list is past its maximum trusted age and the host
+    /// chose fail-closed (invariant 47): 503, never `invalid_token`.
+    RevocationsStale,
 }
 
 impl Refusal {
@@ -114,6 +124,8 @@ impl Refusal {
             Refusal::StaleKeys => "stale_keys",
             Refusal::Upstream => "upstream",
             Refusal::Lifetime => "lifetime",
+            Refusal::Revoked => "revoked",
+            Refusal::RevocationsStale => "revocations_stale",
         }
     }
 }
@@ -168,14 +180,27 @@ struct Claims {
     /// Read only for janiform's own tokens (ADR-0017), and of any type, so
     /// that a wrong type is refused as `upstream`, not as malformed.
     jf_idp: Option<serde_json::Value>,
+    /// The grant of one of janiform's own user tokens (D12); read only
+    /// for janiform's own tokens, and of any type.
+    jf_grant: Option<serde_json::Value>,
+    /// The subject's generation in one of janiform's own tokens (D12);
+    /// read only for janiform's own tokens, and of any type.
+    jf_gen: Option<serde_json::Value>,
 }
 
 /// What the claims checks pass on: the subject, the `scope` claim, and,
-/// for janiform's own tokens only, the `jf_idp` claim.
+/// for janiform's own tokens only, the `jf_idp` claim, and what the
+/// revocation list judges.
 struct Valid {
     subject: String,
     scope: Option<serde_json::Value>,
     upstream: Upstream,
+    jti: String,
+    /// `jf_grant`, when a string.
+    grant: Option<String>,
+    /// `jf_gen`, when an unsigned integer; otherwise 0, the lowest, which
+    /// any subject cutoff refuses.
+    generation: u64,
 }
 
 /// The `jf_idp` claim of one of janiform's own tokens. It is never read
@@ -212,6 +237,9 @@ enum Mode {
         /// The most `exp − now` may be: the access token lifetime plus
         /// 60 s (D28).
         max_remaining: Duration,
+        /// The authorization server's revocation list on this handle
+        /// (D12), when given.
+        revocations: Option<Arc<RevocationList>>,
     },
 }
 
@@ -296,12 +324,25 @@ impl Bearer {
                 upstreams,
                 scopes,
                 max_remaining,
+                revocations: None,
             },
             issuer: issuer.to_string(),
             resource: resource.resource().to_string(),
             scope: resource.scope().map(str::to_string),
             challenges,
         }
+    }
+
+    /// The validator, judging each of janiform's own tokens against
+    /// `list` once its other claims pass (D12, D24): a token an entry
+    /// names is refused, and a stale list the host chose to fail closed
+    /// refuses every token with 503 (invariant 47). An external
+    /// validator is left as it is.
+    pub(crate) fn with_revocations(mut self, list: Arc<RevocationList>) -> Self {
+        if let Mode::Own { revocations, .. } = &mut self.mode {
+            *revocations = Some(list);
+        }
+        self
     }
 
     /// The principal for the request's bearer token, or, when it carries
@@ -323,6 +364,7 @@ impl Bearer {
                 tracing::debug!(reason = refusal.tag(), "bearer token refused");
                 Err(match refusal {
                     Refusal::Scope => self.challenges.insufficient(),
+                    Refusal::RevocationsStale => self.challenges.unavailable(),
                     _ => self.challenges.invalid(),
                 })
             }
@@ -382,6 +424,32 @@ impl Bearer {
             Source::Own(_) => verify_strict(&key, &jws)?,
         }
         let valid = self.claims(&jws.payload, clock.now())?;
+        // The revocation list, read in memory, never the store (D24): after
+        // the claims, so only a token valid in every other way is looked
+        // up, and before the scope, so a revoked token is `invalid_token`.
+        if let Mode::Own {
+            revocations: Some(list),
+            ..
+        } = &self.mode
+        {
+            let principal_issuer = match &valid.upstream {
+                Upstream::Named(named) => named.as_str(),
+                Upstream::Absent | Upstream::Other => self.issuer.as_str(),
+            };
+            let token = Revocable {
+                iss: &self.issuer,
+                jti: &valid.jti,
+                grant: valid.grant.as_deref(),
+                principal_issuer,
+                subject: &valid.subject,
+                generation: valid.generation,
+            };
+            match list.verdict(&token, clock.now(), clock.monotonic()) {
+                Verdict::Accept => {}
+                Verdict::Revoked => return Err(Refusal::Revoked),
+                Verdict::Stale => return Err(Refusal::RevocationsStale),
+            }
+        }
         // Last, so that 403 means the token is valid in every other way.
         // Not part of `claims`, so a token signed by a new key that lacks
         // only the scope still triggers a refetch, and is answered 403.
@@ -461,14 +529,17 @@ impl Bearer {
         if claims.iat.and_then(instant).is_none() {
             return Err(Refusal::IssuedAt);
         }
-        match claims.jti {
-            Some(jti) if !jti.is_empty() => {}
+        let jti = match claims.jti {
+            Some(jti) if !jti.is_empty() => jti,
             _ => return Err(Refusal::TokenId),
-        }
+        };
         match claims.client_id {
             Some(client_id) if !client_id.is_empty() => {}
             _ => return Err(Refusal::ClientId),
         }
+        // `jf_grant` and `jf_gen` are read only from janiform's own tokens
+        // ("Two boundaries").
+        let own = matches!(self.mode, Mode::Own { .. });
         Ok(Valid {
             subject,
             scope: claims.scope,
@@ -478,8 +549,94 @@ impl Bearer {
                 (Mode::Own { .. }, Some(serde_json::Value::String(s))) => Upstream::Named(s),
                 (Mode::Own { .. }, _) => Upstream::Other,
             },
+            jti,
+            grant: match claims.jf_grant {
+                Some(serde_json::Value::String(g)) if own => Some(g),
+                _ => None,
+            },
+            generation: claims
+                .jf_gen
+                .filter(|_| own)
+                .and_then(|g| g.as_u64())
+                .unwrap_or(0),
         })
     }
+}
+
+/// What `/revoke` reads of one of janiform's own live access tokens (RFC
+/// 7009; D12): its `jti`, and its `exp`.
+pub(crate) struct OwnToken {
+    pub(crate) jti: String,
+    pub(crate) exp: SystemTime,
+    /// The token's `sub`.
+    pub(crate) subject: String,
+    /// The token's `jf_idp`, a user's upstream; none for a client's.
+    pub(crate) upstream: Option<String>,
+}
+
+/// The claims `/revoke` reads, each checked for its type below.
+#[derive(Deserialize)]
+struct RevokedClaims {
+    iss: Option<String>,
+    sub: Option<String>,
+    exp: Option<f64>,
+    jti: Option<String>,
+    client_id: Option<String>,
+    jf_idp: Option<String>,
+}
+
+/// `token` as one of janiform's own access tokens that `/revoke` may add
+/// to the revocation list, for any resource: a compact JWS with the
+/// header the validator requires, signed under `keys` (`verify_strict`,
+/// D32; the copy refetched once on an unknown key id, as the validator
+/// does), `iss` the issuer, live at the host clock and with at most
+/// `max_remaining` of its life left (D28), a `jti`, and `client_id` equal
+/// to `client`. `None` for anything else: another client's token, an
+/// expired one, another issuer's or garbage, which `/revoke` leaves as
+/// they are (invariant 22).
+pub(crate) async fn own_token_of(
+    keys: &OwnKeys,
+    issuer: &str,
+    max_remaining: Duration,
+    client: &str,
+    token: &str,
+    clock: &Arc<dyn Clock>,
+) -> Option<OwnToken> {
+    let jws = parse(token).ok()?;
+    let held = keys.fresh(clock).await?;
+    let key = match signing_key(&held, &jws) {
+        Ok(key) => key.clone(),
+        Err(_) => {
+            let kid = jws.header.kid.as_deref()?;
+            if holds(&held, kid) || !keys.refresh(kid, clock).await {
+                return None;
+            }
+            let reloaded = keys.current()?;
+            signing_key(&reloaded, &jws).ok()?.clone()
+        }
+    };
+    verify_strict(&key, &jws).ok()?;
+    let (claims, _): (RevokedClaims, _) = object(&jws.payload)?;
+    if claims.iss.as_deref() != Some(issuer) || claims.client_id.as_deref() != Some(client) {
+        return None;
+    }
+    let now = clock.now();
+    let exp = claims.exp.and_then(instant)?;
+    if now >= exp
+        || exp
+            .duration_since(now)
+            .is_ok_and(|left| left > max_remaining)
+    {
+        return None;
+    }
+    let jti = claims.jti.filter(|j| !j.is_empty())?;
+    let subject = claims.sub.filter(|s| !s.is_empty())?;
+    Some(OwnToken {
+        jti,
+        exp,
+        subject,
+        upstream: claims.jf_idp,
+    })
 }
 
 /// What D28 allows `exp − now` beyond the access token lifetime, for

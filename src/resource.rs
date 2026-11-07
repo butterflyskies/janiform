@@ -302,11 +302,23 @@ impl Challenges {
             status,
             value: HeaderValue::from_str(&www_authenticate(metadata_url, scope, error))
                 .expect("a URL and a scope token are visible ASCII"),
+            sent: true,
         };
         Self {
             missing: make(StatusCode::UNAUTHORIZED, None),
             invalid: make(StatusCode::UNAUTHORIZED, Some("invalid_token")),
             insufficient: make(StatusCode::FORBIDDEN, Some("insufficient_scope")),
+        }
+    }
+
+    /// The validator cannot judge revocations: its list is stale and the
+    /// host chose fail-closed (invariant 47). 503 with no challenge, so a
+    /// client is not sent to sign in again, which would not help.
+    pub(crate) fn unavailable(&self) -> Challenge {
+        Challenge {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            sent: false,
+            ..self.missing.clone()
         }
     }
 
@@ -364,6 +376,9 @@ fn quoted(value: &str) -> String {
 pub(crate) struct Challenge {
     pub(crate) status: StatusCode,
     pub(crate) value: HeaderValue,
+    /// Whether `value` is sent as `WWW-Authenticate`: not on a 503
+    /// (invariant 47).
+    pub(crate) sent: bool,
 }
 
 /// The answer to a request that carries no [`Principal`](crate::Principal):
@@ -374,7 +389,10 @@ pub(crate) struct Challenge {
 /// From the cookie layer it is a bare 401. From a bearer layer it carries
 /// the resource's `WWW-Authenticate` challenge: 401 when there was no
 /// token or it was refused, 403 with `error="insufficient_scope"` when a
-/// valid token lacks the required scope (ADR-0011). It never has a body.
+/// valid token lacks the required scope (ADR-0011). With janiform's own
+/// authorization server, a bearer layer whose revocation list is stale
+/// under fail-closed answers 503 with no challenge (invariant 47). It never
+/// has a body.
 #[derive(Clone, Debug)]
 pub struct PrincipalRejection {
     status: StatusCode,
@@ -386,7 +404,7 @@ impl PrincipalRejection {
         match challenge {
             Some(c) => Self {
                 status: c.status,
-                challenge: Some(c.value.clone()),
+                challenge: c.sent.then(|| c.value.clone()),
             },
             None => Self {
                 status: StatusCode::UNAUTHORIZED,
@@ -396,7 +414,8 @@ impl PrincipalRejection {
     }
 
     /// The status the rejection answers with: 401, or 403 for a token
-    /// that lacks the required scope.
+    /// that lacks the required scope, or 503 for a stale revocation list
+    /// under fail-closed.
     pub fn status(&self) -> StatusCode {
         self.status
     }

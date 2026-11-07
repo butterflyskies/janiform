@@ -171,7 +171,32 @@ async fn host(opts: Opts) -> Flow {
     if let Some(r) = opts.renderer {
         jf = jf.with_consent_renderer(r);
     }
-    let router = jf.compose(Router::new()).unwrap();
+    // One poll of the revocation list, as its refresher's first tick
+    // would: a list never refreshed refuses every bearer request.
+    {
+        let server = jf.authorization_server.as_deref().unwrap();
+        server
+            .revocations
+            .poll(&*server.grants, clock.now(), clock.monotonic())
+            .await
+            .unwrap();
+    }
+    // The MCP resource, guarded by janiform's own resource server, so a
+    // test can present an access token (`GET /mcp/whoami`).
+    let rs = jf
+        .resource_server(&crate::ProtectedResource::new(MCP))
+        .await
+        .unwrap();
+    let app = Router::new()
+        .route(
+            "/mcp/whoami",
+            axum::routing::get(
+                |who: crate::Principal| async move { who.subject.as_str().to_string() },
+            ),
+        )
+        .route_layer(crate::require_principal())
+        .layer(rs.layer());
+    let router = jf.compose(app).unwrap();
     Flow {
         router,
         fake,
@@ -1497,4 +1522,554 @@ async fn a_long_fetched_id_is_audited_whole() {
             .unwrap_or_else(|| panic!("no {point:?} {outcome:?} record of {}", records.len()));
         assert_eq!(rec.client_id, whole, "{point:?} {outcome:?}");
     }
+}
+
+// ----- Increment 5: a CIMD client's refresh (invariants 48 and 49; D74
+// and D75, proposed) -----
+
+/// A valid document for `id` that lists the refresh grant beside the
+/// authorization code grant, written out.
+fn refresh_document(id: &str, name: &str, redirect_uris: &[&str]) -> String {
+    serde_json::json!({
+        "client_id": id,
+        "client_name": name,
+        "redirect_uris": redirect_uris,
+        "grant_types": ["authorization_code", "refresh_token"],
+    })
+    .to_string()
+}
+
+fn refresh_form<'a>(client: &'a str, token: &'a str) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("grant_type", "refresh_token"),
+        ("client_id", client),
+        ("refresh_token", token),
+    ]
+}
+
+/// The refresh token of a 200, which must carry one.
+fn refresh_token_of(a: &Answer) -> String {
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    a.json()["refresh_token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no refresh token: {}", a.body))
+        .to_string()
+}
+
+/// A CIMD client's refresh makes no outbound request: one fetch, at
+/// `/authorize`, for the sign-in, the redemption and two refreshes (D63,
+/// D74).
+#[tokio::test]
+async fn a_cimd_refresh_makes_no_fetch() {
+    // Invariant 49 (D74).
+    let f = host(Opts::default()).await;
+    f.fake
+        .serve(CIMD, refresh_document(CIMD, "Notes", &[CB]), None);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut b, CIMD, CB).await;
+    let first = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await);
+    let second = refresh_token_of(&redeem(&f, &refresh_form(CIMD, &first), &[]).await);
+    assert_ne!(first, second, "it rotates (D11)");
+    refresh_token_of(&redeem(&f, &refresh_form(CIMD, &second), &[]).await);
+    assert_eq!(f.fake.all_calls(), 1, "/token fetched nothing");
+}
+
+/// A CIMD client gets a refresh token only when the document validated at
+/// its `/authorize` listed `refresh_token` in `grant_types`: one that
+/// lists it does, one that does not gets an access token alone.
+#[tokio::test]
+async fn a_cimd_client_gets_a_refresh_token_only_where_its_document_lists_the_grant() {
+    // Invariant 49 (D74).
+    let f = host(Opts::default()).await;
+    let lists = "https://meta.example/lists";
+    let silent = "https://meta.example/silent";
+    f.fake
+        .serve(lists, refresh_document(lists, "Lists", &[CB]), None);
+    serve(&f, silent, "Silent", &[CB]);
+    let mut b = Browser::signed_in(&f, ALICE).await;
+    let code_l = code(&f, &mut b, lists, CB).await;
+    refresh_token_of(&redeem(&f, &redeem_form(lists, &code_l, CB), &[]).await);
+    let code_s = code(&f, &mut b, silent, CB).await;
+    let a = redeem(&f, &redeem_form(silent, &code_s, CB), &[]).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert!(a.json()["access_token"].is_string());
+    assert!(a.json().get("refresh_token").is_none(), "{}", a.body);
+}
+
+/// When a later `/authorize` fetches the id's document and refuses it
+/// because its `client_id` is not the id fetched, every grant of that id
+/// is revoked, Alice's and Bob's: neither refreshes again, and neither's
+/// access token opens the resource. A pre-registered client's grant of
+/// Alice's, made beside them, is left as it was: its access token opens
+/// the resource and its refresh token rotates.
+#[tokio::test]
+async fn a_later_document_naming_another_client_id_revokes_every_grant_of_that_id() {
+    // Invariant 49 (D74).
+    let f = host(Opts {
+        clients: Clients::new([Client::public(WEB, [WEB_CB])
+            .scopes(["notes:read", "calendar:read"])
+            .resources([MCP])
+            .refresh_token()])
+        .unwrap(),
+        ..Opts::default()
+    })
+    .await;
+    f.fake.serve(
+        CIMD,
+        refresh_document(CIMD, "Notes", &[CB]),
+        Some("max-age=60"),
+    );
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let mut bob = Browser::signed_in(&f, "bob").await;
+    let grant = |a: &Answer| {
+        let access = a.json()["access_token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no access token: {}", a.body))
+            .to_string();
+        (access, refresh_token_of(a))
+    };
+    let code_a = code(&f, &mut alice, CIMD, CB).await;
+    let alices = grant(&redeem(&f, &redeem_form(CIMD, &code_a, CB), &[]).await);
+    let code_b = code(&f, &mut bob, CIMD, CB).await;
+    let bobs = grant(&redeem(&f, &redeem_form(CIMD, &code_b, CB), &[]).await);
+    let code_w = code(&f, &mut alice, WEB, WEB_CB).await;
+    let webs = grant(&redeem(&f, &redeem_form(WEB, &code_w, WEB_CB), &[]).await);
+    let opens = |token: String| {
+        let router = f.router.clone();
+        async move {
+            Browser::default()
+                .send(
+                    &router,
+                    "GET",
+                    "/mcp/whoami",
+                    &[("authorization", &format!("Bearer {token}"))],
+                    None,
+                )
+                .await
+                .status
+        }
+    };
+    // Controls: every access token opens the resource before.
+    for (access, _) in [&alices, &bobs, &webs] {
+        assert_eq!(opens(access.clone()).await, StatusCode::OK);
+    }
+    // The cached document expires, and the URL now names another id.
+    f.clock.advance(Duration::from_secs(61));
+    f.fake.serve(
+        CIMD,
+        refresh_document("https://meta.example/other", "Notes", &[CB]),
+        None,
+    );
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert!(a.location().is_none(), "an error page, never a redirect");
+    assert_eq!(f.fake.calls(CIMD), 2, "the later sign-in fetched");
+    for (access, refresh) in [&alices, &bobs] {
+        assert_eq!(
+            opens(access.clone()).await,
+            StatusCode::UNAUTHORIZED,
+            "the revoked grant's access token is refused"
+        );
+        let r = redeem(&f, &refresh_form(CIMD, refresh), &[]).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert_eq!(r.json()["error"], "invalid_grant");
+    }
+    // The pre-registered client's grant is left as it was.
+    assert_eq!(opens(webs.0.clone()).await, StatusCode::OK);
+    refresh_token_of(&redeem(&f, &refresh_form(WEB, &webs.1), &[]).await);
+}
+
+/// A CIMD client's refresh is charged to the share of the principal its
+/// grant is of, never to a share of its id (D57, D75). With shares of 2,
+/// the redemption and one refresh take Alice's; the next refresh answers
+/// 503 with `Retry-After`, its token unspent, and refreshes once the
+/// share has regained a charge. The store holds one share, Alice's.
+#[tokio::test]
+async fn a_cimd_refresh_is_charged_to_its_principals_share() {
+    // Invariant 48 (D75).
+    let f = limited_host(20);
+    f.fake
+        .serve(CIMD, refresh_document(CIMD, "Notes", &[CB]), None);
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut alice, CIMD, CB).await;
+    let first = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await);
+    let second = refresh_token_of(&redeem(&f, &refresh_form(CIMD, &first), &[]).await);
+    let over = redeem(&f, &refresh_form(CIMD, &second), &[]).await;
+    assert_eq!(
+        over.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        over.body
+    );
+    assert!(over.headers.contains_key(header::RETRY_AFTER));
+    let alices = crate::grants::IssuanceShare::Principal {
+        issuer: IssuerId::new(UPSTREAM),
+        subject: SubjectId::new(ALICE),
+    };
+    assert_eq!(f.grants.shares_held(), vec![alices]);
+    f.clock.advance(Duration::from_secs(10));
+    refresh_token_of(&redeem(&f, &refresh_form(CIMD, &second), &[]).await);
+}
+
+/// The grants of an id whose document now names another `client_id` are
+/// revoked by the time `/authorize` answers its error page: read from the
+/// store with no other request between, the grant is revoked and its
+/// entry written (D74, "before the error page is answered"). A revocation
+/// put off to a later request, such as the next refresh or the next
+/// bearer request, fails here. janiform has no runtime to defer work onto
+/// after an answer, so a revocation later in the same handler cannot be
+/// written and is not tested.
+#[tokio::test]
+async fn a_changed_client_id_has_revoked_its_grants_when_the_error_page_is_answered() {
+    // Invariant 49 (D74).
+    let f = host(Opts::default()).await;
+    f.fake.serve(
+        CIMD,
+        refresh_document(CIMD, "Notes", &[CB]),
+        Some("max-age=60"),
+    );
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut alice, CIMD, CB).await;
+    let refresh = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await);
+    let digest = crate::grants::TokenDigest::of(&refresh);
+    // The control: live before.
+    let before = f.grants.refresh(&digest).await.unwrap().unwrap();
+    assert!(!before.revoked);
+    f.clock.advance(Duration::from_secs(61));
+    f.fake.serve(
+        CIMD,
+        refresh_document("https://meta.example/other", "Notes", &[CB]),
+        None,
+    );
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    // No request between the page and these reads.
+    // A store may forget a revoked grant: then its token is unknown.
+    let after = f.grants.refresh(&digest).await.unwrap();
+    assert!(
+        after.as_ref().is_none_or(|v| v.revoked),
+        "revoked before the page was answered: {after:?}"
+    );
+    let entries = f
+        .grants
+        .revocations_since(None, f.clock.now())
+        .await
+        .unwrap()
+        .entries;
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e, crate::grants::Revocation::Grant { grant, .. } if *grant == before.grant)),
+        "its grant entry is written: {entries:?}"
+    );
+}
+
+/// Only a document naming another `client_id` ends an id's grants (D74):
+/// a fetch that fails, a fetch held off by the attempt interval, and a
+/// document refused for another reason each answer their error page and
+/// leave the grant live, with no entry written. The control at the end:
+/// the document naming another id revokes it. Mutant: D74's trigger made
+/// unconditional, so every resolve error revokes.
+#[tokio::test]
+async fn only_a_changed_client_id_revokes_an_ids_grants() {
+    // Invariant 49 (D74).
+    let f = host(Opts::default()).await;
+    f.fake.serve(
+        CIMD,
+        refresh_document(CIMD, "Notes", &[CB]),
+        Some("max-age=60"),
+    );
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut alice, CIMD, CB).await;
+    let refresh = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await);
+    let digest = crate::grants::TokenDigest::of(&refresh);
+    let live = |why: &'static str| {
+        let f = &f;
+        async move {
+            let view = f.grants.refresh(&digest).await.unwrap();
+            assert!(
+                view.as_ref().is_some_and(|v| !v.revoked),
+                "{why}: the grant is live: {view:?}"
+            );
+            let entries = f
+                .grants
+                .revocations_since(None, f.clock.now())
+                .await
+                .unwrap()
+                .entries;
+            assert!(entries.is_empty(), "{why}: nothing written: {entries:?}");
+        }
+    };
+    // The cached document expires; the next fetch fails with a 500.
+    f.clock.advance(Duration::from_secs(61));
+    f.fake.fail(CIMD, FetchError::Status(500));
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE, "{}", a.body);
+    live("a fetch that failed").await;
+    // Within the attempt interval: no fetch, `Throttled`.
+    let calls = f.fake.calls(CIMD);
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE, "{}", a.body);
+    assert_eq!(
+        f.fake.calls(CIMD),
+        calls,
+        "held off by the attempt interval"
+    );
+    live("a throttled fetch").await;
+    // Past it: a document that is not JSON.
+    f.clock
+        .advance(super::ATTEMPT_INTERVAL + Duration::from_secs(1));
+    f.fake.serve(CIMD, "not a document", None);
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert_eq!(f.fake.calls(CIMD), calls + 1, "the document was fetched");
+    live("a document refused as not JSON").await;
+    // The control: a document naming another id revokes the grant.
+    f.clock
+        .advance(super::ATTEMPT_INTERVAL + Duration::from_secs(1));
+    f.fake.serve(
+        CIMD,
+        refresh_document("https://meta.example/other", "Notes", &[CB]),
+        None,
+    );
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    let after = f.grants.refresh(&digest).await.unwrap();
+    assert!(
+        after.as_ref().is_none_or(|v| v.revoked),
+        "the control revoked: {after:?}"
+    );
+}
+
+/// D74's revocation is audited as `revoke_subject`'s is (D27): under
+/// `AuditMode::Required`, the page that revokes an id's grants writes one
+/// `Revoke` record, `Ok`, naming the client by its whole id. None is
+/// written before the document changes.
+#[tokio::test]
+async fn a_changed_client_id_writes_a_revoke_record() {
+    // Invariant 49 (D74); D27.
+    use crate::{AuditOutcome, AuditPoint};
+    let sink = Arc::new(Records::default());
+    let fake = FakeTransport::new();
+    let sessions = Arc::new(MemorySessionStore::default());
+    let grants = Arc::new(MemoryGrantStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let audit = AuditMode::Required {
+        sink: sink.clone(),
+        on_fail: Arc::new(Proceed),
+    };
+    let router = with_server(
+        handle_audited(sessions.clone(), clock.clone(), audit),
+        clients(),
+        grants.clone(),
+    )
+    .with_client_metadata_documents_over(policy(), fake.clone())
+    .unwrap()
+    .compose(Router::new())
+    .unwrap();
+    let f = Flow {
+        router,
+        fake,
+        sessions,
+        grants,
+        clock,
+    };
+    let revokes = || -> Vec<crate::AuditRecord> {
+        sink.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.point == AuditPoint::Revoke)
+            .cloned()
+            .collect()
+    };
+    f.fake.serve(
+        CIMD,
+        refresh_document(CIMD, "Notes", &[CB]),
+        Some("max-age=60"),
+    );
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut alice, CIMD, CB).await;
+    refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await);
+    // The control: nothing revoked, nothing recorded.
+    assert_eq!(revokes(), []);
+    f.clock.advance(Duration::from_secs(61));
+    f.fake.serve(
+        CIMD,
+        refresh_document("https://meta.example/other", "Notes", &[CB]),
+        None,
+    );
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    let got = revokes();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].outcome, AuditOutcome::Ok);
+    assert_eq!(got[0].client_id, Some(ClientId::new(CIMD)));
+}
+
+/// A sink that keeps every record and refuses each `Revoke` one.
+#[derive(Default)]
+struct RefusesRevoke(Mutex<Vec<crate::AuditRecord>>);
+
+impl crate::AuditSink for RefusesRevoke {
+    fn write(&self, rec: crate::AuditRecord) -> crate::BoxFut<'_, Result<(), crate::AuditError>> {
+        let refused = rec.point == crate::AuditPoint::Revoke;
+        self.0.lock().unwrap().push(rec);
+        Box::pin(async move {
+            if refused {
+                Err(crate::AuditError::Sink("the test sink refused it".into()))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+/// A host's `Reject` with a status no other answer here gives.
+struct RejectTeapot;
+
+impl crate::OnAuditFailure for RejectTeapot {
+    fn decide(&self, _: crate::AuditPoint, _: &crate::AuditError) -> crate::OnFail {
+        crate::OnFail::Reject(StatusCode::IM_A_TEAPOT)
+    }
+}
+
+/// D74's record refused under `OnFail::Reject`: the page that revokes an
+/// id's grants answers the host's `Reject` status in place of its error
+/// page, and the revocation stands, since a failed write undoes nothing
+/// (D27). A handler that dropped the host's answer would show the 400.
+#[tokio::test]
+async fn a_changed_client_ids_refused_revoke_record_answers_the_hosts_reject() {
+    // Invariant 49 (D74); D27.
+    let sink = Arc::new(RefusesRevoke::default());
+    let fake = FakeTransport::new();
+    let sessions = Arc::new(MemorySessionStore::default());
+    let grants = Arc::new(MemoryGrantStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let audit = AuditMode::Required {
+        sink: sink.clone(),
+        on_fail: Arc::new(RejectTeapot),
+    };
+    let router = with_server(
+        handle_audited(sessions.clone(), clock.clone(), audit),
+        clients(),
+        grants.clone(),
+    )
+    .with_client_metadata_documents_over(policy(), fake.clone())
+    .unwrap()
+    .compose(Router::new())
+    .unwrap();
+    let f = Flow {
+        router,
+        fake,
+        sessions,
+        grants,
+        clock,
+    };
+    f.fake.serve(
+        CIMD,
+        refresh_document(CIMD, "Notes", &[CB]),
+        Some("max-age=60"),
+    );
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut alice, CIMD, CB).await;
+    let refresh = refresh_token_of(&redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await);
+    let digest = crate::grants::TokenDigest::of(&refresh);
+    // The control: the grant is live, and no Revoke record was asked for.
+    let before = f.grants.refresh(&digest).await.unwrap().unwrap();
+    assert!(!before.revoked);
+    let revokes = || {
+        sink.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.point == crate::AuditPoint::Revoke)
+            .count()
+    };
+    assert_eq!(revokes(), 0);
+    f.clock.advance(Duration::from_secs(61));
+    f.fake.serve(
+        CIMD,
+        refresh_document("https://meta.example/other", "Notes", &[CB]),
+        None,
+    );
+    let a = alice.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
+    assert_eq!(a.status, StatusCode::IM_A_TEAPOT, "{}", a.body);
+    assert_eq!(revokes(), 1, "the Revoke record was written and refused");
+    let after = f.grants.refresh(&digest).await.unwrap();
+    assert!(
+        after.as_ref().is_none_or(|v| v.revoked),
+        "a refused record undoes no revocation: {after:?}"
+    );
+}
+
+/// `/revoke` of an access token forgets, in the same step, the entries
+/// dead at its host clock's `now` (D12a; invariant 46): a token revoked
+/// at T0 is held, dead, past its `exp` + 60 s until the next revocation
+/// at T0 + 361 s, which leaves the list holding that one entry alone. A
+/// `/revoke` that read another time for its add would keep both.
+#[tokio::test]
+async fn revoking_an_access_token_forgets_the_entries_dead_at_its_now() {
+    // Invariant 46 (D12a), on the instance that revokes.
+    let fake = FakeTransport::new();
+    let sessions = Arc::new(MemorySessionStore::default());
+    let grants = Arc::new(MemoryGrantStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let jf = with_server(
+        handle(sessions.clone(), clock.clone()),
+        clients(),
+        grants.clone(),
+    )
+    .with_client_metadata_documents_over(policy(), fake.clone())
+    .unwrap();
+    let server = jf.authorization_server.clone().unwrap();
+    let f = Flow {
+        router: jf.compose(Router::new()).unwrap(),
+        fake,
+        sessions,
+        grants,
+        clock,
+    };
+    f.fake.serve(
+        CIMD,
+        refresh_document(CIMD, "Notes", &[CB]),
+        Some("max-age=60"),
+    );
+    let revoke = |token: String| {
+        let f = &f;
+        async move {
+            let form = [("client_id", CIMD), ("token", token.as_str())];
+            let a = Browser::default()
+                .send(&f.router, "POST", "/oauth/revoke", &[], Some(&form))
+                .await;
+            assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        }
+    };
+    let access_of = |a: &Answer| {
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        a.json()["access_token"].as_str().unwrap().to_string()
+    };
+    let mut alice = Browser::signed_in(&f, ALICE).await;
+    let code = code(&f, &mut alice, CIMD, CB).await;
+    let first = redeem(&f, &redeem_form(CIMD, &code, CB), &[]).await;
+    let refresh = refresh_token_of(&first);
+    assert_eq!(server.revocations.held_len(), 0);
+    // Issued at T0 with the default 300 s lifetime: its entry is kept
+    // until T0 + 360 s.
+    revoke(access_of(&first)).await;
+    assert_eq!(server.revocations.held_len(), 1, "the first token's entry");
+    f.clock.advance(Duration::from_secs(361));
+    let second = redeem(&f, &refresh_form(CIMD, &refresh), &[]).await;
+    assert_eq!(
+        server.revocations.held_len(),
+        1,
+        "the control: nothing between has forgotten the dead entry"
+    );
+    revoke(access_of(&second)).await;
+    assert_eq!(
+        server.revocations.held_len(),
+        1,
+        "the second token's entry alone: the first, dead at this now, is forgotten"
+    );
+    assert_eq!(server.revocations.len_at(f.clock.now()), 1);
 }

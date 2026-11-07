@@ -8,8 +8,11 @@
 //! code grant: codes ([`GrantStore::put_code`], [`GrantStore::take_code`]),
 //! grants ([`GrantStore::activate_grant`], [`GrantStore::revoke_grant`]),
 //! under the admission caps on live codes and live grants (design
-//! invariant 30), and remembered consent (D13). Refresh tokens arrive with
-//! increment 5 (D31).
+//! invariant 30), and remembered consent (D13). Increment 5 adds refresh
+//! tokens ([`GrantStore::refresh`], [`GrantStore::rotate_refresh`]),
+//! revocation by subject and by client, and the revocation list
+//! ([`GrantStore::revoke_token`], [`GrantStore::revocations_since`]), and
+//! the contract a host runs against its own store (`grants/contract.rs`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -17,6 +20,8 @@ use std::time::{Duration, SystemTime};
 
 use crate::principal::{ClientId, IssuerId, SubjectId};
 use crate::BoxFut;
+
+pub(crate) mod contract;
 
 /// How long past its `exp` a store keeps an assertion's use: 60 s, the
 /// most the clocks of instances sharing a store may differ (the
@@ -240,6 +245,13 @@ pub struct CodeRecord {
     pub resource: String,
     /// The code is dead at and after this instant on the host clock.
     pub expires_at: SystemTime,
+    /// Whether its redemption may answer a refresh token: the client was
+    /// registered for the refresh token grant when the code was made, or,
+    /// for a client registered by metadata document, the document
+    /// validated at its `/authorize` listed `refresh_token` in
+    /// `grant_types` (D11, D74). The token endpoint fetches no document
+    /// (D63), so the code carries what `/authorize` saw.
+    pub refresh_token: bool,
 }
 
 /// The outcome of [`GrantStore::put_code`].
@@ -254,17 +266,31 @@ pub enum CodePut {
 }
 
 /// The outcome of [`GrantStore::take_code`].
+// One answer per redemption, moved once: boxing the record would only
+// change the public variant again for a few bytes.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodeTake {
     /// The caller is the one redeemer: the code is now the tombstone
     /// `Redeemed { grant }` and the grant is `Pending`.
-    Fresh(CodeRecord),
+    Fresh {
+        /// The code as it was stored.
+        code: CodeRecord,
+        /// The generation of the code's subject, read in the take's own
+        /// step and recorded with the grant (D12): the first access
+        /// token's `jf_gen`. A take ordered after
+        /// [`GrantStore::revoke_subject`] of that subject is at the new
+        /// generation.
+        generation: u64,
+    },
     /// The code was redeemed before, reserving `grant`.
     Redeemed {
         /// The grant the first redemption reserved.
         grant: GrantId,
     },
-    /// No such code, or its tombstone has expired.
+    /// No such code, or its tombstone has expired, or a
+    /// [`GrantStore::revoke_subject`] or [`GrantStore::revoke_client`]
+    /// forgot it before its take.
     Unknown,
     /// The principal or client already holds the cap of live grants: the
     /// code is spent and no grant appears.
@@ -280,12 +306,166 @@ pub enum GrantActivation {
     Revoked,
 }
 
+/// A refresh token as the store is given it (#25 increment 5): its digest,
+/// never the token, with its own expiry and the grant's absolute end.
+/// Every refresh token of one grant carries the same `grant_ends_at`; the
+/// store keeps a used digest until then, so a reuse is found for as long
+/// as the grant could live (design page, "Refresh with rotation").
+///
+/// The grant's end is the one given to [`GrantStore::activate_grant`]:
+/// where a [`GrantStore::rotate_refresh`]'s `next` names another,
+/// activation's wins, and a token is dead at that end whatever its own
+/// `expires_at` says (the stores table). The name is provisional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshIssue {
+    /// The SHA-256 digest of the refresh token.
+    pub digest: TokenDigest,
+    /// The token is dead at and after this instant on the host clock: the
+    /// earlier of its own lifetime and `grant_ends_at` (D6).
+    pub expires_at: SystemTime,
+    /// The grant's absolute end (D6).
+    pub grant_ends_at: SystemTime,
+}
+
+/// What [`GrantStore::refresh`] reads of a refresh token, for the early
+/// checks of a refresh (design page, steps 2 to 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshView {
+    /// The grant the token belongs to.
+    pub grant: GrantId,
+    /// The client the grant was made for.
+    pub client_id: ClientId,
+    /// The subject of the grant's principal.
+    pub subject: SubjectId,
+    /// That principal's issuer, the upstream provider.
+    pub issuer: IssuerId,
+    /// The grant's scope names, unexpanded (D8).
+    pub scope: Vec<String>,
+    /// The grant's one resource (D7).
+    pub resource: String,
+    /// The subject's generation when the grant was made (D12).
+    pub generation: u64,
+    /// The token's expiry: the earlier of its own and the grant's end, so
+    /// the token is dead at it.
+    pub expires_at: SystemTime,
+    /// The grant's absolute end (D6), as stored at activation: the next
+    /// token of a rotation ends no later.
+    pub grant_ends_at: SystemTime,
+    /// Whether the token was used: a later token of its grant is current.
+    pub used: bool,
+    /// Whether the grant is revoked.
+    pub revoked: bool,
+}
+
+/// The outcome of [`GrantStore::rotate_refresh`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshRotation {
+    /// The presented token was current: it is used now, and `next` is
+    /// current.
+    Rotated(GrantId),
+    /// The presented token was used before: the grant is revoked, in the
+    /// same step.
+    Reused {
+        /// The grant the store revoked.
+        grant: GrantId,
+        /// The grant's entry in the revocation list, live at the call's
+        /// `now`: the one this step wrote, or, for a grant an earlier
+        /// revocation ended and the store still holds, the one that wrote
+        /// while it is live. `None` when the grant's `live_until` is not
+        /// ahead of `now`, so it has no live entry. The caller holds it at
+        /// once (invariant 47), and needs no second call to read it back.
+        entry: Option<Revocation>,
+    },
+    /// No such token, or it is expired, or its grant is not live. A used
+    /// token of a grant already revoked is answered so by a store that has
+    /// forgotten the grant, as D47 lets it from the revocation on.
+    Unknown,
+}
+
+/// One entry of the revocation list (D12), as the store holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Revocation {
+    /// One access token, by issuer and `jti`, written by `/revoke`.
+    Token {
+        /// Janiform's own issuer; no other is written.
+        issuer: IssuerId,
+        /// The token's `jti`.
+        jti: String,
+        /// The token's `exp` + 60 s.
+        until: SystemTime,
+    },
+    /// Every token of a grant.
+    Grant {
+        /// The grant revoked.
+        grant: GrantId,
+        /// The grant record's `live_until` (D12a).
+        until: SystemTime,
+    },
+    /// Every token of a subject whose generation is below `below`.
+    Subject {
+        /// The subject's issuer.
+        issuer: IssuerId,
+        /// The subject.
+        subject: SubjectId,
+        /// The cutoff: the generation `revoke_subject` advanced to.
+        below: u64,
+        /// The subject record's `live_until` (D12a).
+        until: SystemTime,
+    },
+}
+
+/// What [`GrantStore::revoke_subject`] did: the generation it advanced
+/// to, and the entries it wrote to the revocation list, for the revoking
+/// instance to hold at once (invariant 47). The name is provisional.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubjectRevocation {
+    /// The subject's new generation: a grant taken from now on is at it.
+    pub generation: u64,
+    /// The entries written: a grant entry for each revoked grant whose
+    /// `live_until` was ahead, and a subject entry when the subject's was.
+    pub entries: Vec<Revocation>,
+}
+
+/// Where a poll of the revocation list stopped: the next
+/// [`GrantStore::revocations_since`] returns what was written after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct RevocationCursor(pub u64);
+
+/// One read of the revocation list: the live entries written after the
+/// cursor asked for, and the cursor to ask with next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationPage {
+    /// The entries, oldest first.
+    pub entries: Vec<Revocation>,
+    /// The cursor after the last of them.
+    pub cursor: RevocationCursor,
+}
+
 /// A grant store backend failed.
 #[derive(Debug, thiserror::Error)]
 pub enum GrantStoreError {
     /// The backend reported an error.
     #[error("grant store backend error: {0}")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// A host's revocation through [`crate::Janiform::revoke_subject`] failed
+/// (#25 increment 5).
+#[derive(Debug, thiserror::Error)]
+pub enum RevokeError {
+    /// The handle has no authorization server
+    /// ([`crate::Janiform::with_authorization_server`]).
+    #[error("no authorization server is configured")]
+    NotConfigured,
+    /// The grant store failed: whether the revocation happened is unknown,
+    /// and the host should call again.
+    #[error("grant store failed")]
+    Store(#[source] GrantStoreError),
+    /// The revocation happened, and its `Revoke` record was not
+    /// acknowledged under [`crate::AuditMode::Required`]. The write follows
+    /// the revocation and never undoes it (D27).
+    #[error("the revocation happened, and its audit record was not acknowledged")]
+    AuditUnacknowledged(#[source] crate::audit::AuditError),
 }
 
 /// Host-supplied storage for the authorization server's grants (ADR-0012).
@@ -516,10 +696,19 @@ pub trait GrantStore: Send + Sync + 'static {
     /// - `Active`, until the `live_until` [`GrantStore::activate_grant`]
     ///   stored with it, when the last token it issued is dead.
     ///
-    /// A grant is dead at that instant on the caller's clock. A store may
-    /// forget a grant once it is not live; [`GrantStore::activate_grant`]
-    /// then answers [`GrantActivation::Revoked`] for it, and
-    /// [`GrantStore::revoke_grant`] has nothing to do.
+    /// A grant is dead at that instant on the caller's clock, and no
+    /// longer counts toward the caps. Live here means counted, not
+    /// refreshable: an unrevoked `Active` grant can still be refreshed
+    /// after its last access token is dead, until its absolute end, the
+    /// `grant_ends_at` stored at activation (D6), and
+    /// [`GrantStore::refresh`] and [`GrantStore::rotate_refresh`] read it,
+    /// and its used digests, until then (D11). So a store may forget a
+    /// grant once it is not live and, if it is `Active` and unrevoked, past
+    /// its absolute end too; a store that forgot it at its `live_until`
+    /// would refuse every refresh after the first access token's expiry,
+    /// and find no reuse. For a grant it has forgotten,
+    /// [`GrantStore::activate_grant`] answers [`GrantActivation::Revoked`],
+    /// and [`GrantStore::revoke_grant`] has nothing to do.
     ///
     /// The store need not refuse a code past its `expires_at`: janiform
     /// checks the expiry after the take (design page, check 5), and a
@@ -535,8 +724,9 @@ pub trait GrantStore: Send + Sync + 'static {
     ) -> BoxFut<'a, Result<CodeTake, GrantStoreError>>;
 
     /// Compare-and-set `Pending → Active` on `grant`, storing the first
-    /// refresh token's digest, if any, and `live_until` (D12a) in the same
-    /// step; [`GrantActivation::Revoked`] when the grant was revoked. The
+    /// refresh token, if any (its digest, its expiry and the grant's
+    /// absolute end, which is the grant's from then on), and `live_until`
+    /// (D12a) in the same step; [`GrantActivation::Revoked`] when the grant was revoked. The
     /// step fails, as `Revoked`, for any grant that is not `Pending`: one
     /// already active, or one the store does not hold, a grant it has
     /// forgotten included. From `live_until` on the grant no longer counts
@@ -544,13 +734,170 @@ pub trait GrantStore: Send + Sync + 'static {
     fn activate_grant<'a>(
         &'a self,
         grant: &'a GrantId,
-        refresh: Option<TokenDigest>,
+        refresh: Option<RefreshIssue>,
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<GrantActivation, GrantStoreError>>;
 
     /// Revokes `grant`. Sticky: after `Ok`, a `Pending` grant never
-    /// activates.
-    fn revoke_grant<'a>(&'a self, grant: &'a GrantId) -> BoxFut<'a, Result<(), GrantStoreError>>;
+    /// activates, and no rotation of it succeeds. When its `live_until`
+    /// is ahead of `now`, a grant entry is written to the revocation list
+    /// in the same step (D12a), and answered, so the revoking instance can
+    /// hold it at once (invariant 47); `None` when this call wrote none.
+    ///
+    /// A grant revoked before writes nothing again, and the rule is the
+    /// one [`GrantStore::rotate_refresh`] follows for a reuse of such a
+    /// grant: a store may answer the live entry the earlier revocation
+    /// wrote, or `None` once it has forgotten the grant, as D47 allows
+    /// from the revocation on. [`MemoryGrantStore`] answers the entry from
+    /// its list while the entry is live, whether or not it still holds
+    /// the grant. Janiform holds whatever this
+    /// answers, at `/revoke`, at a code used twice, at a redemption
+    /// refused after its take, and at refresh step 3, which calls it on a
+    /// used token whose grant the read found unrevoked. `None` for a
+    /// grant already revoked means another call revoked it first, and the
+    /// instance that made that call already holds its entry (invariant
+    /// 47); every other reads it from the list.
+    fn revoke_grant<'a>(
+        &'a self,
+        grant: &'a GrantId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Option<Revocation>, GrantStoreError>>;
+
+    /// Reads the refresh token whose digest is `digest`, for the early
+    /// checks of a refresh (#25 increment 5): `None` for a digest the store
+    /// does not hold. A used digest of an unrevoked grant is held until its
+    /// grant's absolute end; one of a revoked grant may be forgotten with
+    /// the grant (D47).
+    fn refresh<'a>(
+        &'a self,
+        digest: &'a TokenDigest,
+    ) -> BoxFut<'a, Result<Option<RefreshView>, GrantStoreError>>;
+
+    /// Rotates a refresh token in one linearizable step (#25 increment 5;
+    /// invariant 20): if `presented` is current, unused, unexpired at
+    /// `now` and its grant live, it is marked used, `next` becomes current
+    /// and the grant's `live_until` is raised to the later of its old value
+    /// and `live_until` (D12a), answered [`RefreshRotation::Rotated`]. If
+    /// `presented` is a used token of a live grant, the grant is revoked in
+    /// the same step, whether or not the used token has expired, answered
+    /// [`RefreshRotation::Reused`] with the grant's live entry, if it has
+    /// one, written in this step, so the instance that revoked holds it at
+    /// once (invariant 47). Of any number of concurrent calls with
+    /// one `presented`, from any instance sharing the store, at most one is
+    /// `Rotated`.
+    ///
+    /// A used token of a grant already revoked is answered either way,
+    /// and the store chooses: [`RefreshRotation::Reused`] with the entry the
+    /// earlier revocation wrote, while it is live, by a store that still
+    /// holds the grant, or [`RefreshRotation::Unknown`] by one that has
+    /// forgotten it, as D47 lets a store forget a revoked grant at once.
+    /// [`MemoryGrantStore`] answers `Reused` until a later
+    /// [`GrantStore::take_code`] forgets its dead grants, then `Unknown`. Nothing rotates, and janiform answers
+    /// the request `invalid_grant` on both. The instance that met the
+    /// later reuse holds no entry from `Unknown`; the one that revoked
+    /// already holds it (invariant 47), and every other reads it from the
+    /// list.
+    ///
+    /// The grant's absolute end stays the `grant_ends_at` given to
+    /// [`GrantStore::activate_grant`]: a `next` naming another changes
+    /// nothing, and `next` is dead at that end even when its own
+    /// `expires_at` is later.
+    ///
+    /// Sizing: a used digest of an unrevoked grant is kept until its
+    /// grant's absolute end, so a reuse is found for as long as the grant
+    /// could live (D11); once a reuse or a revocation has ended the grant,
+    /// the digest may go with it (D47). The store holds one per rotation
+    /// per live grant; every rotation is
+    /// charged to the issuance limit, so across the deployment that is at
+    /// most `I` × the grant lifetime + `B` digests (design page, "Refresh
+    /// with rotation"). It is a bound to size for, not a cap to enforce.
+    fn rotate_refresh<'a>(
+        &'a self,
+        presented: &'a TokenDigest,
+        next: RefreshIssue,
+        now: SystemTime,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<RefreshRotation, GrantStoreError>>;
+
+    /// Records an access token issued to a service account (#25 increment
+    /// 5; design page, "Two boundaries"; D12, D12a), in one linearizable
+    /// step on the generation record of the subject `issuer` and
+    /// `subject` (the client's id, at janiform's own issuer): it raises
+    /// the record's `live_until` to the later of its old value and
+    /// `live_until`, and answers the subject's generation, which the token
+    /// carries as `jf_gen`. A subject the store holds no record for is at
+    /// generation 0.
+    ///
+    /// A service token has no grant, so this step orders its issuance
+    /// against [`GrantStore::revoke_subject`] as [`GrantStore::take_code`]
+    /// orders a grant's creation. An issuance ordered after the
+    /// revocation answers the new generation. One ordered before it has
+    /// raised `live_until` in time for the revocation to read it, so the
+    /// subject's entry is written and every instance refuses the token.
+    /// Of concurrent calls from any instance sharing the store, each is
+    /// ordered wholly before or wholly after a revocation.
+    ///
+    /// The name is provisional.
+    fn issue_service<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<u64, GrantStoreError>>;
+
+    /// Revokes every grant of the principal `issuer` and `subject`, as
+    /// [`GrantStore::revoke_grant`] does each, and advances the subject's
+    /// generation, in one step (D12; invariant 45). A grant reserved by
+    /// [`GrantStore::take_code`] records the generation current in the
+    /// take's own step, so a take ordered after this call is at the new
+    /// generation. In the same step every code of the principal not yet
+    /// taken is forgotten, so a later [`GrantStore::take_code`] of it
+    /// answers [`CodeTake::Unknown`]: a code issued before the revocation
+    /// is never redeemed after it, at the new generation. A taken code's
+    /// tombstone may stay. A subject entry is written to the revocation list,
+    /// replacing any older one, when the subject's `live_until` is ahead of
+    /// `now` (D12a). Answers the new generation and every entry written.
+    fn revoke_subject<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<SubjectRevocation, GrantStoreError>>;
+
+    /// Revokes every grant of `client`, as [`GrantStore::revoke_grant`]
+    /// does each at `now` (D74, proposed; invariant 49): for a client
+    /// registered by a metadata document whose document no longer names
+    /// it. In one step with those revocations, every code of `client` not yet taken is
+    /// forgotten, so a later [`GrantStore::take_code`] of it answers
+    /// [`CodeTake::Unknown`]: a code issued before the revocation is never
+    /// redeemed after it. A taken code's tombstone may stay. Answers every
+    /// entry written.
+    fn revoke_client<'a>(
+        &'a self,
+        client: &'a ClientId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Vec<Revocation>, GrantStoreError>>;
+
+    /// Writes a `(issuer, jti)` entry to the revocation list, kept until
+    /// `until`, the token's `exp` + 60 s (D12; invariant 46). `now` is the
+    /// caller's host clock, as the other writers take it: a store may
+    /// forget, in the same step, every entry no longer live at `now`.
+    fn revoke_token<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        jti: &'a str,
+        until: SystemTime,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<(), GrantStoreError>>;
+
+    /// The revocation list's entries written after `cursor` (every live
+    /// one, with `None`) that are still live at `now`, for an instance's
+    /// poll (D12, D24).
+    fn revocations_since<'a>(
+        &'a self,
+        cursor: Option<RevocationCursor>,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<RevocationPage, GrantStoreError>>;
 
     /// The scopes a principal approved for a client and resource, if a
     /// consent is remembered (D13).
@@ -738,15 +1085,55 @@ pub const DEFAULT_GRANT_CAP: usize = 100_000;
 /// A principal, as the caps count it: issuer and subject.
 type PrincipalKey = (String, String);
 
-/// What the memory store holds for the authorization code grant.
+/// What the memory store holds for the authorization code grant, refresh
+/// and revocation, under one lock, so a revocation and the entry it
+/// writes are one step.
 #[derive(Debug, Default)]
 struct Codes {
     /// Each code by digest: live, or the tombstone of a taken one.
     codes: HashMap<TokenDigest, CodeSlot>,
     /// Each grant by id.
     grants: HashMap<GrantId, Grant>,
+    /// The grant of each refresh token the store holds, current or used.
+    refresh: HashMap<TokenDigest, GrantId>,
+    /// Each subject's generation record (D12, D12a), by issuer and
+    /// subject: a subject with none is at generation 0. Kept for good,
+    /// since a generation must never go back.
+    subjects: HashMap<PrincipalKey, SubjectRecord>,
+    /// The revocation list (D12): each entry with the sequence number it
+    /// was written at, oldest first.
+    revocations: Vec<(u64, Revocation)>,
+    /// The sequence number of the last entry written.
+    written: u64,
     /// Remembered consents, by issuer, subject, client and resource.
     consents: HashMap<(String, String, String, String), Vec<String>>,
+}
+
+/// A subject's generation record.
+#[derive(Debug, Default, Clone, Copy)]
+struct SubjectRecord {
+    /// Advanced by each `revoke_subject`.
+    generation: u64,
+    /// Raised by each service issuance (D12a); `None` before the first.
+    live_until: Option<SystemTime>,
+}
+
+/// One refresh token of a grant.
+#[derive(Debug, Clone, Copy)]
+struct RefreshSlot {
+    /// The earlier of its own expiry and the grant's end.
+    expires_at: SystemTime,
+    /// A later token of the grant is current.
+    used: bool,
+}
+
+/// When a revocation entry stops matching anything.
+fn entry_until(entry: &Revocation) -> SystemTime {
+    match entry {
+        Revocation::Token { until, .. }
+        | Revocation::Grant { until, .. }
+        | Revocation::Subject { until, .. } => *until,
+    }
 }
 
 #[derive(Debug)]
@@ -779,12 +1166,44 @@ struct Grant {
     /// `live_until` once `Active`. `None` when that instant is past what a
     /// `SystemTime` holds: never dead by time.
     until: Option<SystemTime>,
+    /// The code's scope names, unexpanded (D8).
+    scope: Vec<String>,
+    /// The code's one resource (D7).
+    resource: String,
+    /// The subject's generation the take read (D12).
+    generation: u64,
+    /// The absolute end activation stored with the first refresh token
+    /// (D6); `None` for a grant with no refresh token.
+    ends_at: Option<SystemTime>,
+    /// Every refresh token of the grant, current and used, kept until
+    /// `ends_at` so a reuse is found for as long as the grant could live.
+    refresh: HashMap<TokenDigest, RefreshSlot>,
 }
 
 impl Grant {
     /// Whether the grant counts toward the cap at `now` (D38, D47).
     fn is_live_at(&self, now: SystemTime) -> bool {
         self.state != GrantState::Revoked && self.until.is_none_or(|until| now < until)
+    }
+
+    /// Whether the store keeps the grant at `now`: while it counts toward
+    /// the cap, and, once its access tokens are dead, while an unrevoked
+    /// grant can still be refreshed, until its absolute end.
+    fn is_kept_at(&self, now: SystemTime) -> bool {
+        self.is_live_at(now)
+            || (self.state == GrantState::Active && self.ends_at.is_some_and(|end| now < end))
+    }
+
+    /// The grant entry revoking it at `now` writes: one while its
+    /// `live_until` is ahead (D12a). A `Pending` grant has issued nothing.
+    fn entry_at(&self, id: &GrantId, now: SystemTime) -> Option<Revocation> {
+        match (self.state, self.until) {
+            (GrantState::Active, Some(until)) if now < until => Some(Revocation::Grant {
+                grant: id.clone(),
+                until,
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -837,9 +1256,93 @@ impl Codes {
     }
 
     /// Forgets grants that are no longer live at `now`, revoked or past
-    /// their `until` (D47), so the map holds only grants the caps count.
+    /// their `until` (D47), with their refresh tokens, unless an
+    /// unrevoked grant can still be refreshed: the map holds the grants
+    /// the caps count, and those.
     fn forget_dead_grants(&mut self, now: SystemTime) {
-        self.grants.retain(|_, g| g.is_live_at(now));
+        let mut gone = Vec::new();
+        self.grants.retain(|_, g| {
+            let keep = g.is_kept_at(now);
+            if !keep {
+                gone.extend(g.refresh.keys().copied());
+            }
+            keep
+        });
+        for digest in gone {
+            self.refresh.remove(&digest);
+        }
+    }
+
+    /// Writes `entry` to the revocation list. A subject's entry replaces
+    /// any older one of that subject, and a token's any older one of that
+    /// token, so each holds one (D12a).
+    fn write(&mut self, entry: Revocation) {
+        self.revocations.retain(|(_, held)| match (held, &entry) {
+            (
+                Revocation::Subject {
+                    issuer: a,
+                    subject: b,
+                    ..
+                },
+                Revocation::Subject {
+                    issuer: c,
+                    subject: d,
+                    ..
+                },
+            ) => !(a == c && b == d),
+            (
+                Revocation::Token {
+                    issuer: a, jti: b, ..
+                },
+                Revocation::Token {
+                    issuer: c, jti: d, ..
+                },
+            ) => !(a == c && b == d),
+            _ => true,
+        });
+        self.written += 1;
+        self.revocations.push((self.written, entry));
+    }
+
+    /// Forgets the entries no longer live at `now`.
+    fn forget_dead_entries(&mut self, now: SystemTime) {
+        self.revocations
+            .retain(|(_, entry)| now < entry_until(entry));
+    }
+
+    /// The live grant entry for `grant` the list holds at `now`, if any.
+    fn entry_of(&self, grant: &GrantId, now: SystemTime) -> Option<Revocation> {
+        self.revocations
+            .iter()
+            .rev()
+            .find_map(|(_, entry)| match entry {
+                Revocation::Grant { grant: g, until } if g == grant && now < *until => {
+                    Some(entry.clone())
+                }
+                _ => None,
+            })
+    }
+
+    /// Revokes `grant` at `now`, writing its grant entry while its
+    /// `live_until` is ahead. A grant revoked before writes nothing again,
+    /// and answers the entry it wrote then, while it is live.
+    fn revoke(&mut self, grant: &GrantId, now: SystemTime) -> Option<Revocation> {
+        let fresh = match self.grants.get_mut(grant) {
+            Some(g) if g.state != GrantState::Revoked => {
+                let entry = g.entry_at(grant, now);
+                g.state = GrantState::Revoked;
+                Some(entry)
+            }
+            _ => None,
+        };
+        match fresh {
+            Some(Some(entry)) => {
+                self.write(entry.clone());
+                Some(entry)
+            }
+            Some(None) => None,
+            None => self.entry_of(grant, now),
+        }
     }
 
     /// The live grants at `now`, `Pending` or `Active` and not past their
@@ -911,8 +1414,11 @@ impl MemoryGrantStore {
         // half-written: every critical section is one operation, whose
         // writes come after every computation that could panic, and each
         // write is one insert, remove or retain, two inserts that
-        // `take_code` makes together after its checks, or the two field
-        // writes of an activation (state and `until`), which cannot panic.
+        // `take_code` makes together after its checks, the field writes
+        // and inserts of an activation or a rotation, made after its
+        // checks, or a revocation's state writes and list pushes, none of
+        // which can panic. An `expect` in a rotation reads a grant the
+        // same section has just read.
         self.codes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1158,6 +1664,10 @@ impl GrantStore for MemoryGrantStore {
                                 expires_at: rec.expires_at,
                             },
                         );
+                        // The generation is read in the take's own step,
+                        // so the take and a `revoke_subject` are ordered
+                        // by this lock (D12).
+                        let generation = held.subjects.get(&principal).map_or(0, |s| s.generation);
                         held.grants.insert(
                             grant.clone(),
                             Grant {
@@ -1165,9 +1675,17 @@ impl GrantStore for MemoryGrantStore {
                                 client: rec.client_id.as_str().to_string(),
                                 state: GrantState::Pending,
                                 until: rec.expires_at.checked_add(ASSERTION_KEPT_AFTER_EXP),
+                                scope: rec.scope.clone(),
+                                resource: rec.resource.clone(),
+                                generation,
+                                ends_at: None,
+                                refresh: HashMap::new(),
                             },
                         );
-                        CodeTake::Fresh(rec)
+                        CodeTake::Fresh {
+                            code: rec,
+                            generation,
+                        }
                     }
                 }
             }
@@ -1178,19 +1696,32 @@ impl GrantStore for MemoryGrantStore {
     fn activate_grant<'a>(
         &'a self,
         grant: &'a GrantId,
-        refresh: Option<TokenDigest>,
+        refresh: Option<RefreshIssue>,
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<GrantActivation, GrantStoreError>> {
-        // The memory store keeps no refresh token before increment 5, and
-        // no revocation list; `live_until` ends the grant's place in the cap
-        // (D47).
-        let _ = refresh;
         let outcome = {
             let mut held = self.codes();
+            // A refresh digest the store already holds for a grant is
+            // refused, so no token is ever two grants' (it is 256 random
+            // bits, so this never happens by chance).
+            let clash = refresh.is_some_and(|r| held.refresh.contains_key(&r.digest));
             match held.grants.get_mut(grant) {
-                Some(g) if g.state == GrantState::Pending => {
+                Some(g) if g.state == GrantState::Pending && !clash => {
                     g.state = GrantState::Active;
+                    // `live_until` ends the grant's place in the cap (D47)
+                    // and bounds its revocation entry (D12a).
                     g.until = Some(live_until);
+                    if let Some(r) = refresh {
+                        g.ends_at = Some(r.grant_ends_at);
+                        g.refresh.insert(
+                            r.digest,
+                            RefreshSlot {
+                                expires_at: r.expires_at.min(r.grant_ends_at),
+                                used: false,
+                            },
+                        );
+                        held.refresh.insert(r.digest, grant.clone());
+                    }
                     GrantActivation::Activated
                 }
                 _ => GrantActivation::Revoked,
@@ -1199,14 +1730,239 @@ impl GrantStore for MemoryGrantStore {
         Box::pin(async move { Ok(outcome) })
     }
 
-    fn revoke_grant<'a>(&'a self, grant: &'a GrantId) -> BoxFut<'a, Result<(), GrantStoreError>> {
+    fn revoke_grant<'a>(
+        &'a self,
+        grant: &'a GrantId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Option<Revocation>, GrantStoreError>> {
+        let written = {
+            let mut held = self.codes();
+            held.forget_dead_entries(now);
+            held.revoke(grant, now)
+        };
+        Box::pin(async move { Ok(written) })
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        digest: &'a TokenDigest,
+    ) -> BoxFut<'a, Result<Option<RefreshView>, GrantStoreError>> {
+        let view = {
+            let held = self.codes();
+            held.refresh.get(digest).and_then(|id| {
+                let g = held.grants.get(id)?;
+                let slot = g.refresh.get(digest)?;
+                let ends = g.ends_at?;
+                Some(RefreshView {
+                    grant: id.clone(),
+                    client_id: ClientId::new(g.client.as_str()),
+                    subject: SubjectId::new(g.principal.1.as_str()),
+                    issuer: IssuerId::new(g.principal.0.as_str()),
+                    scope: g.scope.clone(),
+                    resource: g.resource.clone(),
+                    generation: g.generation,
+                    expires_at: slot.expires_at.min(ends),
+                    grant_ends_at: ends,
+                    used: slot.used,
+                    revoked: g.state == GrantState::Revoked,
+                })
+            })
+        };
+        Box::pin(async move { Ok(view) })
+    }
+
+    fn rotate_refresh<'a>(
+        &'a self,
+        presented: &'a TokenDigest,
+        next: RefreshIssue,
+        now: SystemTime,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<RefreshRotation, GrantStoreError>> {
+        let outcome = {
+            let mut held = self.codes();
+            let clash = held.refresh.contains_key(&next.digest);
+            let found = held.refresh.get(presented).cloned().and_then(|id| {
+                let g = held.grants.get(&id)?;
+                let slot = *g.refresh.get(presented)?;
+                Some((id, g.state, g.ends_at, slot))
+            });
+            match found {
+                None => RefreshRotation::Unknown,
+                // A used token: its grant is revoked in this step, whether
+                // or not the token has expired (invariant 20). Of a grant
+                // already revoked, it is still answered as a reuse. Past
+                // the grant's end the grant is not live, and nothing is
+                // left to revoke: `Unknown`, below.
+                Some((id, _, ends, slot)) if slot.used && ends.is_some_and(|e| now < e) => {
+                    held.forget_dead_entries(now);
+                    let entry = held.revoke(&id, now);
+                    RefreshRotation::Reused { grant: id, entry }
+                }
+                Some((id, GrantState::Active, Some(ends), slot))
+                    if now < slot.expires_at.min(ends) && !clash =>
+                {
+                    let g = held
+                        .grants
+                        .get_mut(&id)
+                        .expect("the grant was read under this lock");
+                    if let Some(s) = g.refresh.get_mut(presented) {
+                        s.used = true;
+                    }
+                    // Activation's end wins over the one `next` names, so
+                    // a rotation never moves it (D6).
+                    g.refresh.insert(
+                        next.digest,
+                        RefreshSlot {
+                            expires_at: next.expires_at.min(ends),
+                            used: false,
+                        },
+                    );
+                    g.until = Some(g.until.map_or(live_until, |u| u.max(live_until)));
+                    held.refresh.insert(next.digest, id.clone());
+                    RefreshRotation::Rotated(id)
+                }
+                // Expired, past the grant's end, or of a revoked grant.
+                Some(_) => RefreshRotation::Unknown,
+            }
+        };
+        Box::pin(async move { Ok(outcome) })
+    }
+
+    fn issue_service<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+        let generation = {
+            let mut held = self.codes();
+            let rec = held
+                .subjects
+                .entry((issuer.as_str().to_string(), subject.as_str().to_string()))
+                .or_default();
+            rec.live_until = Some(rec.live_until.map_or(live_until, |u| u.max(live_until)));
+            rec.generation
+        };
+        Box::pin(async move { Ok(generation) })
+    }
+
+    fn revoke_subject<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<SubjectRevocation, GrantStoreError>> {
+        let outcome = {
+            let mut held = self.codes();
+            held.forget_dead_entries(now);
+            let key = (issuer.as_str().to_string(), subject.as_str().to_string());
+            let theirs: Vec<GrantId> = held
+                .grants
+                .iter()
+                .filter(|(_, g)| g.principal == key && g.state != GrantState::Revoked)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut entries: Vec<Revocation> = theirs
+                .iter()
+                .filter_map(|id| held.revoke(id, now))
+                .collect();
+            // A code issued before this step is never redeemed after it:
+            // its take would read the new generation (invariant 45).
+            // Tombstones stay, so a replay still names its grant.
+            held.codes.retain(|_, slot| match slot {
+                CodeSlot::Live(rec) => {
+                    rec.issuer.as_str() != key.0 || rec.subject.as_str() != key.1
+                }
+                CodeSlot::Redeemed { .. } => true,
+            });
+            let rec = held.subjects.entry(key).or_default();
+            rec.generation += 1;
+            let rec = *rec;
+            if let Some(until) = rec.live_until.filter(|until| now < *until) {
+                let entry = Revocation::Subject {
+                    issuer: issuer.clone(),
+                    subject: subject.clone(),
+                    below: rec.generation,
+                    until,
+                };
+                held.write(entry.clone());
+                entries.push(entry);
+            }
+            SubjectRevocation {
+                generation: rec.generation,
+                entries,
+            }
+        };
+        Box::pin(async move { Ok(outcome) })
+    }
+
+    fn revoke_client<'a>(
+        &'a self,
+        client: &'a ClientId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Vec<Revocation>, GrantStoreError>> {
+        let entries = {
+            let mut held = self.codes();
+            held.forget_dead_entries(now);
+            let theirs: Vec<GrantId> = held
+                .grants
+                .iter()
+                .filter(|(_, g)| g.client == client.as_str() && g.state != GrantState::Revoked)
+                .map(|(id, _)| id.clone())
+                .collect();
+            // A code issued before this step is never redeemed after it
+            // (invariant 49); tombstones stay, as in `revoke_subject`.
+            held.codes.retain(|_, slot| match slot {
+                CodeSlot::Live(rec) => rec.client_id.as_str() != client.as_str(),
+                CodeSlot::Redeemed { .. } => true,
+            });
+            theirs
+                .iter()
+                .filter_map(|id| held.revoke(id, now))
+                .collect()
+        };
+        Box::pin(async move { Ok(entries) })
+    }
+
+    fn revoke_token<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        jti: &'a str,
+        until: SystemTime,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
         {
             let mut held = self.codes();
-            if let Some(g) = held.grants.get_mut(grant) {
-                g.state = GrantState::Revoked;
-            }
+            held.forget_dead_entries(now);
+            held.write(Revocation::Token {
+                issuer: issuer.clone(),
+                jti: jti.to_string(),
+                until,
+            });
         }
         Box::pin(async move { Ok(()) })
+    }
+
+    fn revocations_since<'a>(
+        &'a self,
+        cursor: Option<RevocationCursor>,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<RevocationPage, GrantStoreError>> {
+        let page = {
+            let mut held = self.codes();
+            held.forget_dead_entries(now);
+            let after = cursor.map_or(0, |c| c.0);
+            RevocationPage {
+                entries: held
+                    .revocations
+                    .iter()
+                    .filter(|(at, _)| *at > after)
+                    .map(|(_, entry)| entry.clone())
+                    .collect(),
+                cursor: RevocationCursor(held.written.max(after)),
+            }
+        };
+        Box::pin(async move { Ok(page) })
     }
 
     fn consent<'a>(
@@ -1265,6 +2021,45 @@ mod tests {
         store
             .assertions()
             .contains_key(&(client.to_string(), jti.to_string()))
+    }
+
+    /// `revoke_token` forgets the entries dead at its `now`, as the other
+    /// writers do, so a run of access token revocations alone does not
+    /// keep dead entries until some other writer or a poll comes. An entry
+    /// is dead at its `until`, and kept until then. The contract only
+    /// allows forgetting, so no answer can show it; this reads the list.
+    #[tokio::test]
+    async fn revoke_token_forgets_the_entries_dead_at_its_now() {
+        let store = MemoryGrantStore::default();
+        let own = IssuerId::new("https://app.test/oauth");
+        let held = |store: &MemoryGrantStore| -> Vec<String> {
+            store
+                .codes()
+                .revocations
+                .iter()
+                .filter_map(|(_, e)| match e {
+                    Revocation::Token { jti, .. } => Some(jti.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        store
+            .revoke_token(&own, "first", at(1_000), at(900))
+            .await
+            .unwrap();
+        // One nanosecond before `first`'s until: kept.
+        let before = at(1_000) - Duration::from_nanos(1);
+        store
+            .revoke_token(&own, "second", at(2_000), before)
+            .await
+            .unwrap();
+        assert_eq!(held(&store), ["first", "second"]);
+        // At its until: forgotten.
+        store
+            .revoke_token(&own, "third", at(2_000), at(1_000))
+            .await
+            .unwrap();
+        assert_eq!(held(&store), ["second", "third"]);
     }
 
     /// The store's entries stay bounded: a use is forgotten once a call's

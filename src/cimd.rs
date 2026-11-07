@@ -219,6 +219,13 @@ impl Cimd {
         }
     }
 
+    /// The host's ceiling of scopes and resources for every CIMD client:
+    /// all `/token` knows of what such a client may have, since it fetches
+    /// no document (D63, D76).
+    pub(crate) fn ceiling(&self) -> &ClientMetadataDocuments {
+        &self.ceiling
+    }
+
     /// What a `client_id` is checked against for `server` (D64).
     pub(crate) fn context(server: &AuthorizationServer) -> id::IdContext<'_> {
         id::IdContext {
@@ -239,6 +246,8 @@ impl Cimd {
             client_credentials: false,
             redirect_uris: document.redirect_uris.clone(),
             public: true,
+            // D74: from the document's `grant_types`.
+            refresh_token: document.refresh_token,
         }
     }
 }
