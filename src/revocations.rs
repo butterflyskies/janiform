@@ -358,7 +358,9 @@ pub(crate) fn refresh_interval(max_age: Duration) -> Duration {
 /// does not stop it: the task runs on, detached. It is the one way the
 /// list is refreshed. The runtime needs its timer (`enable_time`):
 /// without it the task panics at its first tick, the refresher is
-/// dropped, and [`crate::Janiform::revocations_ready`] never resolves.
+/// dropped, and [`crate::Janiform::revocations_ready`] never resolves,
+/// as it does not when every poll fails, or the task is aborted before
+/// its first success.
 ///
 /// While it runs, a revocation made on another instance sharing the
 /// grant store reaches this handle's validators within one

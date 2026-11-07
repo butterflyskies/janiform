@@ -29,8 +29,11 @@ release has to change.
 - `Janiform::revocations_ready()`, async, answering `Result<(),
   RevocationsError>` (#71, Decision 1): it resolves once the handle's
   revocation list has first read the grant store successfully, and a
-  failed poll does not resolve it. It proves that first read only: it
-  does not see a refresher that stops later. Until it resolves,
+  failed poll does not resolve it. It never resolves while no poll has
+  succeeded: with no refresher running, when every poll fails, or when
+  the task ends before its first success, aborted or panicked, so a
+  host bounds it with `tokio::time::timeout`. It proves that first
+  read only: it does not see a refresher that stops later. Until it resolves,
   janiform's own resource server answers 503 to every bearer token
   whose signature and claims verify, with either `StaleRevocations`;
   a token refused on its signature or claims is still 401. Without an authorization server,

@@ -190,7 +190,7 @@ let app = Router::new()
 let app = jf.compose(app)?; // new (D19a); synchronous as built in increment 2: janiform's routes and metadata first, app as fallback
 
 let refreshing = tokio::spawn(jf.revocation_refresher()?.run()); // new (#71): the revocation list's poll; at shutdown, `refreshing.abort()` then await it
-jf.revocations_ready().await?; // new (#71): its first successful read, before serving
+tokio::time::timeout(Duration::from_secs(30), jf.revocations_ready()).await??; // new (#71): its first successful read, before serving, bounded since it never resolves while no poll succeeds
 ```
 
 - `with_authorization_server` validates the configuration (zero
@@ -797,7 +797,10 @@ logged and tried again at the next tick. A handle gives one refresher
 at a time. `Janiform::revocations_ready()` resolves at the list's
 first successful poll, for the host to await before it serves; it
 proves that first read only, and does not see a refresher that stops
-later.
+later. It never resolves while no poll has succeeded: with no
+refresher running, when every poll fails, or when the task ends before
+its first success (aborted, or panicked for want of a timer), so the
+host bounds the wait with a timeout.
 
 With the refresher running, a revocation made on one instance reaches
 the others within one interval plus one poll: the next poll starts

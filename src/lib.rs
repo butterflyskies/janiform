@@ -559,18 +559,24 @@ impl Janiform {
     /// it serves bearer requests.
     ///
     /// ```no_run
-    /// # async fn host(jf: janiform::Janiform) -> Result<(), janiform::RevocationsError> {
+    /// # async fn host(jf: janiform::Janiform) -> Result<(), Box<dyn std::error::Error>> {
+    /// use std::time::Duration;
     /// tokio::spawn(jf.revocation_refresher()?.run());
-    /// jf.revocations_ready().await?;
+    /// // Bounded, since it never resolves while no poll succeeds.
+    /// tokio::time::timeout(Duration::from_secs(30), jf.revocations_ready()).await??;
     /// // …now serve.
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// A failed poll does not make the list ready; with no refresher
-    /// running this never resolves. It proves the first read only: once
-    /// resolved it stays so, and it does not see a refresher that stops
-    /// later, or polls that fail from then on. Until it resolves, the
+    /// A failed poll does not make the list ready. This never resolves
+    /// while no poll has succeeded: with no refresher running, when every
+    /// poll fails, or when the task running the refresher ends before its
+    /// first success, aborted or panicked (under a runtime without its
+    /// timer, it panics at its first tick), so a host bounds the wait, as
+    /// above. It proves the first read only: once resolved it stays so,
+    /// and it does not see a refresher that stops later, or polls that
+    /// fail from then on. Until it resolves, the
     /// handle answers 503 to every bearer token whose signature and
     /// claims verify, with either [`StaleRevocations`].
     ///
