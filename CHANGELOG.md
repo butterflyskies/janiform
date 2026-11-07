@@ -539,6 +539,17 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- A host with janiform's authorization server must run the revocation
+  list's refresher (#71, Decision 1). Until the list's first successful
+  poll, janiform's own resource server answers 503 to every bearer
+  token whose signature and claims verify, with either
+  `StaleRevocations`, `FallBackToExp` included, where a host without
+  the refresher used to serve those tokens. Start-up gains two lines,
+  after `compose` and before serving:
+  `tokio::spawn(jf.revocation_refresher()?.run());` and
+  `jf.revocations_ready().await?;`, the second best bounded by a
+  `tokio::time::timeout`, since it never resolves while no poll
+  succeeds.
 - `CodeRecord` gains `refresh_token: bool` (#25 increment 5; D11, D74):
   whether the code's redemption may answer a refresh token, read at
   `/authorize` from the client's registration or, for a CIMD client,

@@ -674,10 +674,12 @@ own tokens: in external authorization server mode, like `jf_idp`
 **Each instance holds the list in memory** behind an `ArcSwap`, so the
 validator reads no store on a request (D24). A revocation made on this
 instance is swapped in at once. Revocations made on another instance
-arrive by the store's change notice where the backend has one (for
-example Postgres `LISTEN/NOTIFY`), and otherwise by a poll every few
-seconds; the poll stays as the floor either way, so a missed notice
-never looks fresh. With one instance no other instance writes
+arrive by this instance's poll, every third of the maximum trusted age
+(10 s by default), which its refresher drives; that is the one way the
+list is refreshed. A store's change notice (for example Postgres
+`LISTEN/NOTIFY`) is not wired: one could be added beside the poll,
+which would stay as the floor, so a missed notice never looked fresh,
+but janiform does not use one today. With one instance no other instance writes
 anything to poll for, though every list needs its refresher's first
 poll before it accepts a token, and a fail-closed list needs the
 refresher to stay fresh (see "What drives the poll" below).
@@ -714,7 +716,7 @@ it can no longer refresh.
 - **Grant and subject entries are always written** when `live_until` is
   still ahead, and live until it; when it has passed, none is written.
   A theft, a replay or a deprovisioning always ends live tokens at once
-  on the instance that revoked, and at the others' next notice or poll.
+  on the instance that revoked, and at the others' next successful poll.
   A subject's entry is replaced by its newest generation, never added
   beside it.
 - **Issuance is limited** (where it is charged: D35, decided below the
@@ -1824,15 +1826,19 @@ in its model test's module doc.
     issued and revoked; a count above it is logged at `error` (D12a).
 47. (tier 1) A revocation made through an instance is refused by that
     instance's validator from the next request on, and by another
-    instance once its next poll or notice has succeeded. The
-    validator reads no store on a request (D24). The list's age runs
-    from its last successful poll, on the monotonic reading; a failed
-    poll keeps the old list and its age. Past the maximum trusted age
-    (default 30 s), the instance still refuses every entry it holds
-    until that entry expires. A revocation it has not seen is then
-    accepted until the token's `exp`, by default; with fail-closed
-    chosen, every bearer request is refused with 503, never
-    `invalid_token`, until a poll succeeds.
+    instance once its refresher's next poll has succeeded (#71,
+    Decision 1). The validator reads no store on a request (D24). Until
+    the list's first successful poll, the instance answers 503, never
+    `invalid_token`, to every token whose signature and claims verify
+    and that the list does not hold, with either choice: falling back
+    to `exp` applies only to a list that has been polled. The list's
+    age runs from its last successful poll, on the monotonic reading; a
+    failed poll keeps the old list and its age. Past the maximum
+    trusted age (default 30 s), the instance still refuses every entry
+    it holds until that entry expires. A revocation it has not seen is
+    then accepted until the token's `exp`, by default; with fail-closed
+    chosen, it answers those tokens 503 again, as before its first
+    poll, until a poll succeeds.
 48. (Conditional on D75.) A confidential client's refresh is charged
     at client authentication, as every request is (D35). A public
     client's refresh is charged nothing until steps 2, 4 and 5 have

@@ -63,10 +63,17 @@ composed.
    janiform's store contract tests against the backend before it carries
    traffic (ADR-0012, Consequences). The store holds private signing keys
    as Ed25519 seeds; protect it at rest (ADR-0012).
-3. **A change notice, if the backend has one.** Revocations made on one
-   instance reach the others by the store's change notice (for example
-   Postgres `LISTEN/NOTIFY`) or else by a poll. The poll runs either way,
-   so a missed notice cannot hide a revocation (D12).
+3. **The revocation refresher, running on every instance.** Revocations
+   made on one instance reach the others only by each one's poll of the
+   store, which the handle's refresher drives (#71, Decision 1): the
+   host spawns `jf.revocation_refresher()?.run()` on its runtime and
+   awaits `jf.revocations_ready()`, with a time limit, before serving.
+   An instance whose list has never polled successfully answers 503 to
+   every bearer token valid in every other way, whatever the
+   stale-list setting, so an instance with no refresher serves no
+   bearer request. A store's change notice (for example Postgres
+   `LISTEN/NOTIFY`) is not wired: D12 allows one beside the poll, and
+   janiform does not use one today.
 4. **Clocks within 60 s of each other.** The validator refuses a token
    whose `exp` is more than the access token lifetime plus 60 s ahead of
    its own clock (D28, item 4). An issuing instance whose clock is more
@@ -98,7 +105,7 @@ exposing.
 | External key set refresh / hard deadline | 5 min / 15 min (D28) | operator | the same, for an external issuer |
 | Unknown-`kid` refetch interval | 60 s (ADR-0008) | code | longer: a new key is picked up later, and `/jwks`, which refreshes its snapshot once per interval (at most half the publish lead and half the key ring deadline, at least 1 s) and is cached for less than that, publishes another instance's new key later; shorter: more key store reads from `/jwks` (janiform#45) |
 | Issuance limit on `/token`: `I` (`with_issuance_rate`), `B` (`with_issuance_capacity`) and each client's share (`with_client_share`) | 100 a second, 1,000, and a tenth of each per client (D35) | operator | higher: more tokens a second, and a larger revocation list bound (below); lower: `/token` and `/revoke` answer 503 sooner. A larger share lets one client, or one replayed assertion, spend more of the deployment's issuance |
-| Revocation-list trusted age | 30 s (D12) | code | longer: an instance runs on a stale list for longer before it counts as stale; shorter: store hiccups make it stale more often |
+| Revocation-list trusted age | 30 s (D12) | code | the refresher polls every third of it, 10 s at the default, so one failed poll does not make the list stale (#71, Decision 1). Longer: an instance runs on a stale list for longer before it counts as stale, and polls less often; shorter: store hiccups make it stale more often, and each instance polls the store more often |
 | Stale revocation list | fall back to `exp` (D12) | operator | fail-closed instead: every bearer request is refused with 503 while the list is stale. Either way, the own key ring's 5-minute deadline still applies: the fallback never extends it (D28) |
 | Audit delivery | (ADR-0006) | code | `AuditMode::Required` with `OnAuditFailure::Reject` makes an audit write failure refuse the request |
 
@@ -140,7 +147,8 @@ ends the grant).
   request (D24); at most one per minute per instance for `/jwks` (one per
   refresh period: the refetch interval, at most half the publish lead and half the key ring deadline, at least 1 s),
   however often it is called (janiform#45). Each instance also reloads its ring
-  every 5 minutes and polls the revocation list.
+  every 5 minutes and polls the revocation list every 10 s (a third of
+  its trusted age).
 
 ## Operations
 
@@ -169,11 +177,14 @@ grant of that person and advances their generation (D12):
 - a code issued to them before the call is not redeemed after it: the
   same step forgets their codes not yet taken;
 - the instance that made the call refuses their live access tokens at
-  once; the others within one notice or poll. The entry is always written
+  once; the others within one refresher interval plus one poll (10 s
+  plus the poll, by default). The entry is always written
   while any of their tokens is still live, and not at all once every one
   has expired (D12a);
 - an instance whose list is stale refuses them by `exp` (at most 5 min),
-  or refuses everything if it fails closed;
+  or answers 503 to every token valid in every other way if it fails
+  closed; one whose list has never polled answers 503 so with either
+  choice;
 - a remote validator that checks only the key set refuses them by `exp`.
 
 A new sign-in after the revocation passes.
@@ -205,7 +216,7 @@ retiring it (D5). Then:
 |---|---|
 | at once | `/token` answers 500: the signer keeps no ring to fall back to (ADR-0012, ADR-0014). No token is issued or refreshed. |
 | at once | the consent step cannot issue a code (`put_code`). A plain sign-in to the host uses its `SessionStore`, not these stores |
-| 30 s | the revocation list is stale: unseen revocations fall back to `exp`, or every bearer request answers 503 if the host chose fail-closed (D12) |
+| 30 s | the revocation list is stale: unseen revocations fall back to `exp`, or every bearer token valid in every other way answers 503 if the host chose fail-closed (D12). An instance that starts during the outage has never polled: it answers those tokens 503 from the start, with either choice, until its refresher's first poll succeeds (#71, Decision 1) |
 | 5 min | bearer requests are refused: the own key ring is past its hard deadline (D28, item 2) |
 
 One outage that takes both the revocation list and the key store stops
@@ -273,7 +284,10 @@ entry is always written while it has live tokens.
   `behind_secs` (D35).
 - `/token` 500s: store errors.
 - `/token` and `/revoke` 503s: the issuance limit.
-- Bearer 503s on a fail-closed host: a stale revocation list.
+- Bearer 503s: a revocation list that is stale on a fail-closed host,
+  or, on any host, one that has never polled successfully: its
+  refresher was never spawned, its runtime has no timer, or every poll
+  since start-up has failed (#71, Decision 1).
 - An error-level count of list entries above 3 × (`I` × `T` + `B`): a
   limit failed, which is a bug (D12a).
 
@@ -281,13 +295,12 @@ entry is always written while it has live tokens.
 
 Each of these is a number or a choice the design does not give yet:
 
-1. The poll interval for the revocation list ("every few seconds", D12).
-2. Defaults for the admission caps on codes and grants (ADR-0012).
-3. Whether the access token lifetime should be a setting at all. It moves
+1. Defaults for the admission caps on codes and grants (ADR-0012).
+2. Whether the access token lifetime should be a setting at all. It moves
    the revocation fallback window, the list's size bound and `/token`
    load together.
-4. The accepted client assertion algorithms and the assertion's maximum
+3. The accepted client assertion algorithms and the assertion's maximum
    lifetime (D21; settled in increment 2).
-5. Whether `LOGIN_TTL` and `MAX_PENDING_LOGINS`, constants today, become
+4. Whether `LOGIN_TTL` and `MAX_PENDING_LOGINS`, constants today, become
    settings once a deployment has several instances. Under D18b a shorter
    `LOGIN_TTL` is also how a host tightens the freshness bound.
