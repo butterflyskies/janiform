@@ -42,13 +42,15 @@ release has to change.
   `AuditPoint::Revoke` record after it is made (D27): `/revoke`,
   `revoke_subject`, and D74's below. Janiform's own validator refuses
   what its handle's revocation list holds (D12, D24).
-  **Until the poll driver lands (#71, Decision 1), a revocation reaches
-  only the instance that made it**: nothing polls the store's list, so
-  another instance accepts a revoked access token until its `exp`, and
-  an instance's list starts empty after a restart, so a restarted
-  instance accepts every access token revoked before it started until
-  that token's `exp`. A revoked grant refreshes nowhere, since that is
-  the store's record. A CIMD document naming another `client_id`
+  Another instance refuses it from its refresher's next successful poll
+  (`Janiform::revocation_refresher`, below). An instance whose
+  refresher is never spawned, or has stopped, sees only the revocations
+  made through it since it started: with `FallBackToExp` it accepts any
+  other revoked access token until its `exp`, and after a restart every
+  access token revoked before it started; with `FailClosed` it answers
+  every bearer request 503 once its list is older than
+  `revocation_max_age`. A revoked grant refreshes nowhere, since that
+  is the store's record. A CIMD document naming another `client_id`
   revokes every grant of its id (D74). `Client::refresh_token` registers
   a client for the grant; `AuthorizationServerConfig::with_refresh_token_ttl`
   (`DEFAULT_REFRESH_TOKEN_TTL`, 7 days), `with_grant_ttl`

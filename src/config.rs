@@ -302,11 +302,13 @@ pub const DEFAULT_REVOCATION_MAX_AGE: Duration = Duration::from_secs(30);
 pub enum StaleRevocations {
     /// Accept a token the list does not name, until its `exp`.
     ///
-    /// Until the list's poll has a driver (#71, Decision 1), the list
-    /// holds only the revocations made through this instance since it
-    /// started: revocations are local to this instance and lost on
-    /// restart. A token revoked on another instance, or before this one
-    /// restarted, is accepted until its `exp`.
+    /// While the handle's [`crate::RevocationRefresher`] runs, a
+    /// revocation made on another instance reaches this one within one
+    /// [`crate::RevocationRefresher::interval`]. If the host never spawns
+    /// it, or it stops, the list holds only the revocations made through
+    /// this instance since it started: they are local to this instance
+    /// and lost on restart, and a token revoked on another instance, or
+    /// before this one restarted, is accepted until its `exp`.
     #[default]
     FallBackToExp,
     /// Refuse every bearer request with 503 until a poll succeeds.
@@ -399,9 +401,9 @@ impl AuthorizationServerConfig {
     /// not seen ([`StaleRevocations::FallBackToExp`] by default; D12). The
     /// name is provisional (#25 increment 5).
     ///
-    /// With [`StaleRevocations::FallBackToExp`], until the list's poll has
-    /// a driver, revocations are local to this instance and lost on
-    /// restart (#71, Decision 1).
+    /// Either way the list is kept fresh by the handle's
+    /// [`crate::RevocationRefresher`], which the host spawns; each variant
+    /// says what happens when it is not running.
     pub fn with_stale_revocations(mut self, stale: StaleRevocations) -> Self {
         self.stale_revocations = stale;
         self

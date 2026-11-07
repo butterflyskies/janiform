@@ -188,6 +188,9 @@ let app = Router::new()
     .nest("/auth", jf.routes().await?)
     .merge(mcp);
 let app = jf.compose(app)?; // new (D19a); synchronous as built in increment 2: janiform's routes and metadata first, app as fallback
+
+let refresher = tokio::spawn(jf.revocation_refresher()?.run()); // new (#71): the revocation list's poll
+jf.revocations_ready().await?; // new (#71): its first successful read, before serving
 ```
 
 - `with_authorization_server` validates the configuration (zero
@@ -674,7 +677,9 @@ instance is swapped in at once. Revocations made on another instance
 arrive by the store's change notice where the backend has one (for
 example Postgres `LISTEN/NOTIFY`), and otherwise by a poll every few
 seconds; the poll stays as the floor either way, so a missed notice
-never looks fresh. With one instance there is nothing to poll.
+never looks fresh. With one instance no other instance writes
+anything to poll for, though a fail-closed list still needs its
+refresher to stay fresh (see "What drives the poll" below).
 
 **When entries are written.** Normal use writes none: a refresh rotates
 the refresh token and issues a new access token, and the old access
@@ -768,15 +773,29 @@ should know what it chooses: recovery is a complete reload, not a new
 sign-in, so the refusals are 503, never an invalid token that sends
 clients into a login loop.
 
-As built in increment 5 nothing drives the poll: what does is open
-(#71, Decision 1). A list never polled is stale from start-up, so
-fail-closed would refuse every bearer request, and
-`with_authorization_server` refuses it
-(`ConfigError::FailClosedWithoutPollDriver`) until the poll has a
-driver. Until then a revocation reaches only the instance that made it,
-and an instance's list starts empty when it starts: after a restart it
-accepts a revoked access token until the token's `exp`, though a
-revoked grant still refreshes nowhere, since that is the store's
+**What drives the poll** (**Decided**, #71, Decision 1). The handle gives the host a
+refresher, `Janiform::revocation_refresher()`, and the host spawns it
+(`tokio::spawn(refresher.run())`): janiform owns the timing, the host
+its runtime and the refresher's shutdown, by dropping or aborting the
+task. It is the one way the list is refreshed. It polls at once, then
+every `RevocationRefresher::interval()`, a third of the maximum
+trusted age (10 s at the default 30 s), so a healthy list is never
+stale and one failed poll does not make it so; a failed poll is
+logged and tried again at the next tick. A handle gives one refresher
+at a time. `Janiform::revocations_ready()` resolves at the list's
+first successful poll, for the host to await before it serves; it
+proves that first read only, and does not see a refresher that stops
+later.
+
+With the refresher running, a revocation made on one instance reaches
+the others within one interval. If the host never spawns it, or it
+stops, the instance polls no more: with fall-back to `exp` its list
+holds only the revocations made through it since it started, so they
+are local to it and lost on restart, and it accepts any other revoked
+access token until the token's `exp`; with fail-closed it refuses every
+bearer request with 503 once its list is older than the maximum
+trusted age, and from start-up until the first poll succeeds. A
+revoked grant refreshes nowhere either way, since that is the store's
 record.
 
 **Acceptance work for increment 5:** the

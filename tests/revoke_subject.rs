@@ -24,7 +24,7 @@
 //! refreshes, uses, revocations and clock steps, against a model of the
 //! generation written from "Revocation" and D12, and checks the store's
 //! revocation list after every step (invariants 45 and 46; 47 on one
-//! instance, since what drives another instance's poll is open). Mutants
+//! instance, with another's in `tests/revocation_refresh.rs`). Mutants
 //! for it: a subject entry added beside the older one rather than
 //! replacing it (46, one entry per subject); an entry kept past its
 //! `until` (46, the bound); a revocation held only in the store and not
