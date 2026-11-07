@@ -181,7 +181,7 @@ mutant() {
 # 11, a replayed code answered invalid_grant without revoking the grant
 # the first redemption reserved.
 mutant 11-no-revoke token.rs \
-    's#grants\.revoke_grant(&first)\.await\.map_err(store)?;#let _ = \&first;#' \
+    '/let entry = grants\.revoke_grant(&first, now)\.await\.map_err(store)?;/{N;s#let entry = grants\.revoke_grant(&first, now)\.await\.map_err(store)?;\n *e\.server\.revocations\.add_all(entry, now);#let _ = (\&first, now);#;}' \
     code_replay authorize_model
 
 # 11, activate_grant's Revoked ignored: the token is issued anyway.
@@ -192,12 +192,12 @@ mutant 11-revoked-ignored token.rs \
 # 11, the grant activated at the take, before the checks that follow it
 # (one step instead of reserve, then activate).
 mutant 11-activate-early token.rs \
-    's#Ok(CodeTake::Fresh(rec)) => rec,#Ok(CodeTake::Fresh(rec)) => { let _ = grants.activate_grant(\&grant, None, now).await; rec }#; s#if let Some(grant) = &grant {#if let Some(grant) = \&None::<GrantId> {#' \
+    's#Ok(CodeTake::Fresh { code, generation }) => (code, generation),#Ok(CodeTake::Fresh { code, generation }) => { let _ = grants.activate_grant(\&grant, None, now).await; (code, generation) }#; /^        Then::Activate { grant, refresh } => {$/,/^                \.await$/{s#^            match e$#            match if true { Ok(GrantActivation::Activated) } else { e#;s#^                \.await$#                .await }#;}' \
     code_replay token_code authorize_audit
 
 # 11, store half: activate_grant answers Activated for a revoked grant.
 mutant 11-store-activate grants.rs \
-    's#Some(g) if g\.state == GrantState::Pending => {#Some(g) if g.state != GrantState::Active => {#' \
+    's#Some(g) if g\.state == GrantState::Pending && !clash => {#Some(g) if g.state != GrantState::Active \&\& !clash => {#' \
     grant_store_codes code_replay
 
 # D48, a check after the take that refuses leaves the grant Pending.
@@ -207,12 +207,12 @@ mutant d48-check token.rs \
 
 # D48, a rejected Token write leaves the grant Pending.
 mutant d48-reject token.rs \
-    '/trace(Outcome::Rejected("audit_write"), &facts);/,/return finish/s#abandon(&e, reserved)\.await;#let _ = reserved;#' \
+    '/trace(Outcome::Rejected("audit_write"), &facts);/,/return finish/s#abandon(&e, grant)\.await;#let _ = grant;#' \
     code_abandon
 
 # D48, an issuance that fails after activation leaves the grant Active.
 mutant d48-issue token.rs \
-    '/"access token could not be issued"/,/let decision/s#abandon(&e, reserved)\.await;#let _ = reserved;#' \
+    '/"access token could not be issued"/,/let decision/s#abandon(&e, grant)\.await;#let _ = grant;#' \
     code_abandon
 
 # ----- 12 (tier 1, expiry and validation) -----
@@ -456,7 +456,7 @@ mutant d52-no-warning oidc.rs \
 
 # 11, revoke_grant ends only a Pending grant: an Active one stays live.
 mutant 11-revoke-active grants.rs \
-    's#if let Some(g) = held\.grants\.get_mut(grant) {#if let Some(g) = held.grants.get_mut(grant).filter(|g| g.state == GrantState::Pending) {#' \
+    's#^            held\.revoke(grant, now)$#            if held.grants.get(grant).is_some_and(|g| g.state == GrantState::Active) { None } else { held.revoke(grant, now) }#' \
     grant_store_codes
 
 # A tombstone forgotten at its code's expiry, with no skew allowance.
