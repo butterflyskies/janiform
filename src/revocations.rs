@@ -4,10 +4,12 @@
 //! A revocation this instance makes is added at once; another instance's
 //! arrives at this one's next poll.
 //!
-//! What drives the poll in a host is not decided here: the design says
-//! "a poll every few seconds" and janiform has no runtime of its own, so
-//! [`RevocationList::poll`] is a function its caller invokes, and nothing
-//! in janiform calls it yet. The tests call it themselves.
+//! What drives the poll is a [`RevocationRefresher`] (#71, Decision 1):
+//! janiform owns its timing, polling every [`refresh_interval`], and the
+//! host spawns it on its own runtime and owns its shutdown, by dropping
+//! or aborting the task. It is the one way a host refreshes the list;
+//! [`RevocationList::poll`] stays crate-internal, and the tests of the
+//! list call it themselves.
 //!
 //! Each snapshot is replaced whole, never changed in place, and a guard
 //! from `load()` lives only for the synchronous check in
@@ -15,11 +17,14 @@
 //! an `await` (design page, "The bound follows").
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
+use tokio::time::MissedTickBehavior;
 
+use crate::clock::Clock;
 use crate::config::StaleRevocations;
 use crate::grants::{GrantStore, GrantStoreError, Revocation, RevocationCursor};
 
@@ -69,6 +74,9 @@ pub(crate) struct RevocationList {
     bound: usize,
     /// The current snapshot.
     held: ArcSwap<Held>,
+    /// Whether a [`RevocationRefresher`] of this list is alive: at most
+    /// one is, so a host that takes it twice does not poll twice.
+    driven: AtomicBool,
 }
 
 /// One snapshot of the list: each kind of entry by what it matches, with
@@ -162,6 +170,7 @@ impl RevocationList {
             stale,
             bound,
             held: ArcSwap::from_pointee(Held::default()),
+            driven: AtomicBool::new(false),
         }
     }
 
@@ -173,9 +182,6 @@ impl RevocationList {
     /// # Errors
     ///
     /// The store's error; the list is unchanged.
-    // Nothing in janiform calls it outside the tests until a driver is
-    // decided (D24, left open).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn poll(
         &self,
         store: &dyn GrantStore,
@@ -200,6 +206,23 @@ impl RevocationList {
         drop(next);
         self.check_bound(self.held.load().live_at(now));
         Ok(())
+    }
+
+    /// This list's refresher over `store` on `clock`, or `None` while
+    /// another of it is alive.
+    pub(crate) fn refresher(
+        self: &Arc<Self>,
+        store: Arc<dyn GrantStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Option<RevocationRefresher> {
+        if self.driven.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(RevocationRefresher {
+            list: self.clone(),
+            store,
+            clock,
+        })
     }
 
     /// Adds an entry this instance wrote to the store, at once (invariant
@@ -287,6 +310,103 @@ impl RevocationList {
     }
 }
 
+/// The least interval a refresher waits between polls, so a tiny
+/// maximum age never makes it spin.
+const MIN_REFRESH_INTERVAL: Duration = Duration::from_millis(1);
+
+/// How long a refresher waits between polls of a list whose maximum
+/// trusted age is `max_age`: a third of it, and at least 1 ms. A healthy
+/// list is then at most a third of its maximum age old when a poll
+/// starts, and one poll that fails leaves it two thirds old at the next,
+/// still fresh, with a third of the age to spare for the store's answer.
+/// At the default 30 s it polls every 10 s. Below 3 ms the floor holds
+/// it at 1 ms, which is not under a third of such an age.
+pub(crate) fn refresh_interval(max_age: Duration) -> Duration {
+    (max_age / 3).max(MIN_REFRESH_INTERVAL)
+}
+
+/// The driver of a handle's revocation list (#71, Decision 1), from
+/// [`crate::Janiform::revocation_refresher`]: the host spawns
+/// [`RevocationRefresher::run`] on its tokio runtime, and drops or aborts
+/// the task to stop it. It is the one way the list is refreshed.
+///
+/// While it runs, a revocation made on another instance sharing the
+/// grant store reaches this handle's validators within one
+/// [`RevocationRefresher::interval`] of being written, once the poll
+/// that reads it succeeds. A handle whose refresher never runs, or has
+/// stopped, polls no more: with [`StaleRevocations::FallBackToExp`] it
+/// refuses only the revocations made through it since it started, and
+/// accepts any other revoked access token until its `exp`; with
+/// [`StaleRevocations::FailClosed`] it answers every bearer request 503
+/// once its list is older than the maximum trusted age, or from start-up
+/// if no poll has succeeded.
+///
+/// At most one refresher of a handle is alive at a time: dropping it, or
+/// the task running it, frees the handle to give another.
+pub struct RevocationRefresher {
+    list: Arc<RevocationList>,
+    store: Arc<dyn GrantStore>,
+    clock: Arc<dyn Clock>,
+}
+
+impl RevocationRefresher {
+    /// How long it waits between the starts of two polls: a third of
+    /// [`crate::AuthorizationServerConfig::revocation_max_age`], and at
+    /// least 1 ms, so a healthy list is never stale and one failed poll
+    /// does not make it so.
+    pub fn interval(&self) -> Duration {
+        refresh_interval(self.list.max_age)
+    }
+
+    /// Polls the grant store's revocations at once and then every
+    /// [`RevocationRefresher::interval`], forever: it never returns. A
+    /// failed poll is logged at `warn` and tried again at the next tick;
+    /// the list keeps what it held, and its age (invariant 47). A poll
+    /// slower than the interval delays the next tick rather than
+    /// bunching the ticks it missed.
+    pub async fn run(self) {
+        let mut ticks = tokio::time::interval(self.interval());
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            let (now, monotonic) = (self.clock.now(), self.clock.monotonic());
+            if let Err(err) = self.list.poll(&*self.store, now, monotonic).await {
+                tracing::warn!(
+                    error = %crate::oidc::error_chain(&err),
+                    "the revocation list's poll failed; the next tick tries again"
+                );
+            }
+        }
+    }
+}
+
+/// A handle could not give its revocation refresher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RevocationsError {
+    /// No authorization server is configured on this handle, so it holds
+    /// no revocation list.
+    #[error("no authorization server is configured")]
+    NotConfigured,
+    /// The handle's refresher is alive: taken before, and neither it nor
+    /// the task running it dropped yet.
+    #[error("the revocation list's refresher is already taken")]
+    RefresherTaken,
+}
+
+impl Drop for RevocationRefresher {
+    fn drop(&mut self) {
+        self.list.driven.store(false, Ordering::SeqCst);
+    }
+}
+
+impl std::fmt::Debug for RevocationRefresher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevocationRefresher")
+            .field("interval", &self.interval())
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Invariants 46 and 47 on one instance's list, polled by hand over a
@@ -307,10 +427,18 @@ mod tests {
     //! `the_list_never_holds_more_than_the_bound`, 46);
     //! the subject cutoff compared with `<=`
     //! (`a_subject_cutoff_refuses_lower_generations_only`, 45).
+    //!
+    //! The refresher (#71, Decision 1) runs on tokio's paused clock, with a
+    //! `ManualClock` moved beside it. Its mutants: `run` that never polls
+    //! (`a_failed_poll_does_not_end_the_refresher`, and
+    //! `tests/revocation_refresh.rs`); an interval of the maximum age or
+    //! longer (`a_driven_list_is_never_stale`); a failed poll that ends
+    //! the loop (`a_failed_poll_does_not_end_the_refresher`).
 
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+    use crate::clock::ManualClock;
     use crate::grants::{
         CodePut, CodeRecord, CodeTake, GrantActivation, GrantId, IssuanceBucket, IssuanceCharge,
         IssuanceLimit, IssuanceShare, MemoryGrantStore, RefreshIssue, RevocationCursor,
@@ -881,5 +1009,112 @@ mod tests {
             errors.0.load(Ordering::SeqCst) > 0,
             "an error event over the bound"
         );
+    }
+
+    // ----- The refresher (#71, Decision 1) -----
+
+    /// Lets the spawned refresher run what is due on tokio's paused clock.
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Moves the host clock and tokio's paused clock forward together by
+    /// `by`, and lets the refresher run what falls due.
+    async fn advance(clock: &ManualClock, by: Duration) {
+        clock.advance(by);
+        tokio::time::advance(by).await;
+        settle().await;
+    }
+
+    /// The interval is a third of the maximum age, at least 1 ms.
+    #[test]
+    fn the_refresh_interval_is_a_third_of_the_maximum_age() {
+        assert_eq!(refresh_interval(MAX_AGE), Duration::from_secs(10));
+        assert_eq!(
+            refresh_interval(Duration::from_secs(1)),
+            Duration::from_nanos(333_333_333)
+        );
+        assert_eq!(
+            refresh_interval(Duration::from_nanos(1)),
+            Duration::from_millis(1)
+        );
+    }
+
+    /// A list its refresher drives is never stale: read every half second
+    /// over four maximum ages, each time just before the refresher's tick
+    /// at that instant runs, it accepts what it does not hold, with
+    /// fail-closed chosen, so a stale read would be `Stale`.
+    #[tokio::test(start_paused = true)]
+    async fn a_driven_list_is_never_stale() {
+        // Invariant 47.
+        let store = Arc::new(Flaky::default());
+        let clock = Arc::new(ManualClock::new(at(T0)));
+        let l = Arc::new(list(StaleRevocations::FailClosed));
+        let r = l.refresher(store.clone(), clock.clone()).unwrap();
+        assert!(r.interval() < MAX_AGE, "{:?}", r.interval());
+        let task = tokio::spawn(r.run());
+        settle().await;
+        let t = token("j1", "g1", 0);
+        let step = Duration::from_millis(500);
+        let mut read = Duration::ZERO;
+        while read < 4 * MAX_AGE {
+            // The host clock first: the read sees the list as it is just
+            // before the refresher wakes at this instant.
+            clock.advance(step);
+            read += step;
+            assert_eq!(
+                l.verdict(&t, clock.now(), clock.monotonic()),
+                Verdict::Accept,
+                "at {read:?}"
+            );
+            tokio::time::advance(step).await;
+            settle().await;
+        }
+        task.abort();
+    }
+
+    /// A failed poll is retried at the next tick and does not end the
+    /// refresher: with the store down for its first two ticks, the list is
+    /// never polled until the third, which succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_poll_does_not_end_the_refresher() {
+        // Invariant 47.
+        let store = Arc::new(Flaky::default());
+        store.down.store(true, Ordering::SeqCst);
+        let clock = Arc::new(ManualClock::new(at(T0)));
+        let l = Arc::new(list(StaleRevocations::FailClosed));
+        let r = l.refresher(store.clone(), clock.clone()).unwrap();
+        let every = r.interval();
+        let task = tokio::spawn(r.run());
+        settle().await;
+        assert!(l.held.load().polled.is_none(), "the first tick failed");
+        advance(&clock, every).await;
+        assert!(l.held.load().polled.is_none(), "the second tick failed");
+        store.down.store(false, Ordering::SeqCst);
+        advance(&clock, every).await;
+        assert_eq!(l.held.load().polled, Some(2 * every), "the third tick read");
+        assert!(!task.is_finished(), "the refresher still runs");
+        task.abort();
+    }
+
+    /// A list gives one refresher at a time: a second while the first is
+    /// alive is `None`, and dropping the first, or the task that ran it,
+    /// frees the list to give another.
+    #[tokio::test]
+    async fn a_list_gives_one_refresher_at_a_time() {
+        let store: Arc<dyn GrantStore> = Arc::new(MemoryGrantStore::default());
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(at(T0)));
+        let l = Arc::new(list(StaleRevocations::FallBackToExp));
+        let first = l.refresher(store.clone(), clock.clone()).unwrap();
+        assert!(l.refresher(store.clone(), clock.clone()).is_none());
+        drop(first);
+        let second = l.refresher(store.clone(), clock.clone()).unwrap();
+        let task = tokio::spawn(second.run());
+        assert!(l.refresher(store.clone(), clock.clone()).is_none());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(l.refresher(store, clock).is_some());
     }
 }

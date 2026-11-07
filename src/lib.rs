@@ -82,6 +82,7 @@ pub use policy::{
 };
 pub use principal::{ClientId, IssuerId, Principal, SessionId, SubjectId};
 pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH};
+pub use revocations::{RevocationRefresher, RevocationsError};
 pub use scopes::{DefaultScopes, Scope, ScopeError, Scopes};
 pub use session::{MemorySessionStore, SessionRecord, SessionStore, StoreError};
 
@@ -500,6 +501,46 @@ impl Janiform {
                 .map_err(RevokeError::AuditUnacknowledged)?;
         }
         Ok(())
+    }
+
+    /// The driver of this handle's revocation list (#71, Decision 1),
+    /// for the host to spawn on its tokio runtime:
+    ///
+    /// ```no_run
+    /// # async fn host(jf: janiform::Janiform) -> Result<(), janiform::RevocationsError> {
+    /// let refresher = jf.revocation_refresher()?;
+    /// let task = tokio::spawn(refresher.run());
+    /// // …and at shutdown:
+    /// task.abort();
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Janiform owns its timing and the host its runtime and shutdown:
+    /// [`RevocationRefresher::run`] polls the grant store's revocations
+    /// at once, then every [`RevocationRefresher::interval`], a third of
+    /// [`AuthorizationServerConfig::revocation_max_age`], and never
+    /// returns. It is the one way the list is refreshed: a revocation
+    /// made on another instance reaches this one only through it. See
+    /// [`RevocationRefresher`] for a handle whose refresher is not
+    /// running.
+    ///
+    /// # Errors
+    ///
+    /// [`RevocationsError::NotConfigured`] without
+    /// [`Janiform::with_authorization_server`];
+    /// [`RevocationsError::RefresherTaken`] while a refresher this method
+    /// gave is alive. Dropping it, or the task running it, frees the
+    /// handle to give another, so a host can restart one it stopped.
+    pub fn revocation_refresher(&self) -> Result<RevocationRefresher, RevocationsError> {
+        let server = self
+            .authorization_server
+            .as_ref()
+            .ok_or(RevocationsError::NotConfigured)?;
+        server
+            .revocations
+            .refresher(server.grants.clone(), self.clock.clone())
+            .ok_or(RevocationsError::RefresherTaken)
     }
 
     /// The layer that attaches a [`Principal`] to requests carrying a valid

@@ -7,6 +7,19 @@ release has to change.
 ## Unreleased
 
 ### Added
+- The revocation list's refresher (#71, Decision 1).
+  `Janiform::revocation_refresher()` answers `Result<RevocationRefresher,
+  RevocationsError>`; the host spawns `RevocationRefresher::run` on its
+  tokio runtime (`tokio::spawn(refresher.run())`) and stops it by
+  dropping or aborting the task. It polls the grant store's revocations
+  at once and then every `RevocationRefresher::interval()`, a third of
+  `revocation_max_age` (10 s at the default 30 s) and at least 1 ms; a
+  failed poll is logged at `warn` and retried at the next tick. It is
+  the one way the list is refreshed. A handle gives one refresher at a
+  time: a second take while one is alive is
+  `RevocationsError::RefresherTaken`, and one without an authorization
+  server `RevocationsError::NotConfigured`. tokio's `time` feature is
+  now on, which adds no crate to the tree.
 - Refresh and revocation (#25 increment 5; invariants 44 to 50 and D74
   to D76, proposed). `grant_type=refresh_token` at `/token`, rotating
   on every use, a used token revoking its grant even once expired (D11);
