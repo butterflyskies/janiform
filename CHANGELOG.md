@@ -20,8 +20,9 @@ release has to change.
   at once and then every `RevocationRefresher::interval()`, a third of
   `revocation_max_age` (10 s at the default 30 s) and at least 1 ms; a
   failed poll is logged at `warn` and retried at the next tick. It is
-  the one way the list is refreshed. A handle gives one refresher at a
-  time: a second take while one is alive is
+  the one way the list is refreshed. `RevocationRefresher` is
+  `#[must_use]`: `jf.revocation_refresher()?;` alone drops it unrun, and
+  warns. A handle gives one refresher at a time: a second take while one is alive is
   `RevocationsError::RefresherTaken`, and one without an authorization
   server `RevocationsError::NotConfigured`. tokio's `time` feature is
   now on, which adds no crate to the tree, and tokio's floor is 1.33.

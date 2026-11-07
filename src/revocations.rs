@@ -380,6 +380,7 @@ pub(crate) fn refresh_interval(max_age: Duration) -> Duration {
 /// that task has ended. `abort()` cancels the task asynchronously, so
 /// await its handle before taking another; a take right after `abort()`
 /// can still be [`RevocationsError::RefresherTaken`].
+#[must_use = "the list is refreshed only while `run()` is spawned; a refresher dropped unrun polls nothing"]
 pub struct RevocationRefresher {
     list: Arc<RevocationList>,
     store: Arc<dyn GrantStore>,
