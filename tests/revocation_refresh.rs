@@ -19,7 +19,9 @@
 //! (`a_fall_back_list_that_has_never_refreshed_refuses`, and
 //! `without_its_refresher_a_handle_never_sees_another_handles_revocation`);
 //! missed ticks that burst, or skip to the schedule
-//! (`a_slow_poll_delays_the_next_rather_than_bunching_them`).
+//! (`a_slow_poll_delays_the_next_rather_than_bunching_them`); a list
+//! built with the default maximum age, not the configured one
+//! (`the_refreshers_interval_follows_the_configured_maximum_age`).
 
 mod common;
 
@@ -420,6 +422,40 @@ async fn a_slow_poll_delays_the_next_rather_than_bunching_them() {
     assert_eq!(
         soon, 1,
         "one poll in the interval after the slow one, not its missed ticks back to back: {at:?}"
+    );
+}
+
+/// The refresher's interval is a third of the maximum trusted age the
+/// host configured: 2 s for 6 s, not the default's 10 s.
+#[tokio::test]
+async fn the_refreshers_interval_follows_the_configured_maximum_age() {
+    // #71, Decision 1.
+    let jf = janiform::Janiform::new(
+        janiform::Config {
+            provider: janiform::ProviderConfig::new(
+                common::token::UPSTREAM,
+                "app",
+                common::token::REDIRECT,
+            ),
+            session_ttl: Duration::from_secs(3600),
+        },
+        Arc::new(janiform::MemorySessionStore::default()),
+        AuditMode::DiagnosticOnly,
+    )
+    .unwrap()
+    .with_clock(Arc::new(ManualClock::new(common::token::t0())))
+    .with_authorization_server(
+        janiform::AuthorizationServerConfig::new(ISSUER, common::token::RESOURCES)
+            .with_revocation_max_age(Duration::from_secs(6)),
+        common::token::scopes(),
+        common::token::clients(&known()),
+        Arc::new(MemoryGrantStore::default()),
+        Arc::new(MemorySigningKeyStore::default()),
+    )
+    .unwrap();
+    assert_eq!(
+        jf.revocation_refresher().unwrap().interval(),
+        Duration::from_secs(2)
     );
 }
 
