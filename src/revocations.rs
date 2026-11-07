@@ -471,7 +471,9 @@ mod tests {
     //! (`a_subject_cutoff_refuses_lower_generations_only`, 45); a list
     //! never polled that falls back to `exp` (`a_list_never_polled_is_stale`,
     //! and `a_fall_back_list_that_has_never_refreshed_refuses` in
-    //! `tests/revocation_refresh.rs`, 47).
+    //! `tests/revocation_refresh.rs`, 47); an entry that counts only once
+    //! the list has been polled
+    //! (`a_list_never_polled_refuses_what_it_holds_as_revoked`, 47).
     //!
     //! The refresher (#71, Decision 1) runs on tokio's paused clock, with a
     //! `ManualClock` moved beside it. Its mutants: `run` that never polls
@@ -741,6 +743,32 @@ mod tests {
             list(StaleRevocations::FallBackToExp).verdict(&t, at(T0), mono(0)),
             Verdict::Stale
         );
+    }
+
+    /// A list never polled still refuses what it holds as revoked, not as
+    /// stale, under either choice: a revocation made here before the
+    /// first poll is `invalid_token` (401), and only a token it does not
+    /// hold is 503.
+    #[test]
+    fn a_list_never_polled_refuses_what_it_holds_as_revoked() {
+        // Invariant 47.
+        for stale in [
+            StaleRevocations::FallBackToExp,
+            StaleRevocations::FailClosed,
+        ] {
+            let l = list(stale);
+            l.add(grant_entry("g1", T0 + 300), at(T0));
+            assert_eq!(
+                l.verdict(&token("j1", "g1", 0), at(T0 + 1), mono(1)),
+                Verdict::Revoked,
+                "{stale:?}"
+            );
+            assert_eq!(
+                l.verdict(&token("j2", "g2", 0), at(T0 + 1), mono(1)),
+                Verdict::Stale,
+                "{stale:?}"
+            );
+        }
     }
 
     /// A revocation this instance makes is refused at once, before any
