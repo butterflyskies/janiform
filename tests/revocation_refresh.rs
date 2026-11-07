@@ -41,7 +41,9 @@ use janiform::{
 };
 use tokio::time::Instant;
 
-/// Two hosts on one clock, one key store and one grant store.
+/// Two hosts on one clock, one key store and one grant store: the first
+/// refreshed once, the second never, so only its own refresher makes it
+/// ready.
 async fn two_hosts() -> (Host, Host) {
     let k = known();
     let clock = Arc::new(ManualClock::new(common::token::t0()));
@@ -55,7 +57,7 @@ async fn two_hosts() -> (Host, Host) {
         grants.clone(),
     )
     .await;
-    let two = host_on(&k, AuditMode::DiagnosticOnly, clock, keys, grants).await;
+    let two = host_on_unrefreshed(&k, AuditMode::DiagnosticOnly, clock, keys, grants).await;
     (one, two)
 }
 
@@ -101,13 +103,21 @@ async fn advance(clock: &ManualClock, by: Duration) {
     settle().await;
 }
 
-/// With the second handle's refresher running, a revocation made through
-/// the first is accepted at the second until the refresher's next tick,
-/// and refused from it on; the first refuses it at once.
+/// The second handle, never refreshed, refuses a valid token 503 until its
+/// refresher's first tick, and serves it from then on. With the
+/// refresher running, a revocation made through the first is accepted at
+/// the second until the refresher's next tick, and refused from it on;
+/// the first refuses it at once.
 #[tokio::test(start_paused = true)]
 async fn a_revocation_on_one_handle_reaches_the_other_through_its_refresher() {
     // Invariant 47.
     let (one, two) = two_hosts().await;
+    let token = service_token(&one, "t1").await;
+    assert_eq!(
+        whoami(&two, &token).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "never refreshed"
+    );
     let refresher = two.jf.revocation_refresher().unwrap();
     let every = refresher.interval();
     let task = tokio::spawn(refresher.run());
@@ -115,7 +125,6 @@ async fn a_revocation_on_one_handle_reaches_the_other_through_its_refresher() {
         .await
         .expect("ready from the refresher's first tick")
         .unwrap();
-    let token = service_token(&one, "t1").await;
     assert_eq!(whoami(&two, &token).await, StatusCode::OK);
     revoke_indexer(&one).await;
     assert_eq!(whoami(&one, &token).await, StatusCode::UNAUTHORIZED);
