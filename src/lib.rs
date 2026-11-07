@@ -446,13 +446,13 @@ impl Janiform {
     /// refresher's next successful poll, within one
     /// [`RevocationRefresher::interval`] plus one poll while its
     /// [`Janiform::revocation_refresher`] runs. A handle whose list has
-    /// never refreshed answers every bearer request 503, under either
-    /// [`StaleRevocations`]. One whose refresher stopped before the
-    /// revocation was written does not see it: with
-    /// [`StaleRevocations::FallBackToExp`] it accepts the revoked access
-    /// token until its `exp`; with [`StaleRevocations::FailClosed`] it
-    /// answers every bearer request 503 once its list is older than the
-    /// maximum trusted age. No instance refreshes a revoked grant, since that is the
+    /// never refreshed answers 503 to every token whose signature and
+    /// claims verify, under either [`StaleRevocations`]. One whose
+    /// refresher stopped before the revocation was written does not see
+    /// it: with [`StaleRevocations::FallBackToExp`] it accepts the revoked
+    /// access token until its `exp`; with [`StaleRevocations::FailClosed`]
+    /// it answers that token 503 once its list is older than the maximum
+    /// trusted age. No instance refreshes a revoked grant, since that is the
     /// store's record. A `Revoke` record follows the
     /// revocation (D27).
     ///
@@ -571,8 +571,8 @@ impl Janiform {
     /// running this never resolves. It proves the first read only: once
     /// resolved it stays so, and it does not see a refresher that stops
     /// later, or polls that fail from then on. Until it resolves, the
-    /// handle answers every bearer request 503, with either
-    /// [`StaleRevocations`].
+    /// handle answers 503 to every bearer token whose signature and
+    /// claims verify, with either [`StaleRevocations`].
     ///
     /// # Errors
     ///

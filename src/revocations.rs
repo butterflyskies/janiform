@@ -3,8 +3,9 @@
 //! read by a poll, behind an `ArcSwap`, so a bearer request reads no store.
 //! A revocation this instance makes is added at once; another instance's
 //! arrives at this one's next poll. A list never polled successfully is
-//! stale whatever the host chose, so it refuses every bearer request;
-//! [`StaleRevocations`] decides only what a list that has been polled
+//! stale whatever the host chose, so it refuses with 503 every token it
+//! is asked about and does not hold, and the validator asks only about a
+//! token whose signature and claims verify; [`StaleRevocations`] decides only what a list that has been polled
 //! does once it is older than its maximum trusted age.
 //!
 //! What drives the poll is a [`RevocationRefresher`] (#71, Decision 1):
@@ -366,14 +367,14 @@ pub(crate) fn refresh_interval(max_age: Duration) -> Duration {
 /// interval, and the revocation is held when that poll ends. A poll
 /// slower than the interval lengthens this by as much as it is slower,
 /// since the next one waits for it. Until its first successful poll, a
-/// handle answers every bearer request 503, with either
-/// [`StaleRevocations`].
+/// handle answers 503 to every bearer token whose signature and claims
+/// verify, with either [`StaleRevocations`].
 /// A handle whose refresher stops after that polls no more: with
 /// [`StaleRevocations::FallBackToExp`] it refuses what its last poll read
 /// and the revocations made through it since, and accepts any other
 /// revoked access token until its `exp`; with
-/// [`StaleRevocations::FailClosed`] it answers every bearer request 503
-/// once its list is older than the maximum trusted age.
+/// [`StaleRevocations::FailClosed`] it answers those tokens 503 once its
+/// list is older than the maximum trusted age.
 ///
 /// At most one refresher of a handle is alive at a time. It is freed
 /// when it is dropped: a refresher never run, or the task running it once

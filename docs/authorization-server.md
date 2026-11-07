@@ -768,12 +768,14 @@ error.
 
 **Freshness.** The list has a maximum trusted age (default 30 s): a
 failed poll keeps the old list and its age, and never counts as fresh.
-A list no poll has yet read is stale too, and refuses every bearer
-request with 503 whatever the host chose (#71, Decision 1).
+A list no poll has yet read is stale too, and refuses with 503 every
+token whose signature and claims verify, whatever the host chose (#71,
+Decision 1); the list is read only after those checks, so a token they
+refuse is still `invalid_token`.
 Past that age the instance is stale: it still refuses every entry it
 holds until that entry expires, and a revocation it has not seen falls
-back to `exp` (default), or, if the host chose fail-closed, every bearer
-request is refused until the list is fresh again. A fail-closed host
+back to `exp` (default), or, if the host chose fail-closed, every such
+token is refused with 503 until the list is fresh again. A fail-closed host
 should know what it chooses: recovery is a complete reload, not a new
 sign-in, so the refusals are 503, never an invalid token that sends
 clients into a login loop.
@@ -802,14 +804,14 @@ the others within one interval plus one poll: the next poll starts
 within an interval, and the revocation is held when it ends. A poll
 slower than the interval lengthens this by as much as it is slower.
 Until the list's first successful poll, the instance refuses every
-bearer request with 503, with either
+token whose signature and claims verify with 503, with either
 choice: a list never polled is stale, and falling back to `exp`
 applies only to a list that has been. If the refresher stops after
 that, the instance polls no more: with fall-back to `exp` its list
 holds what the last poll read and the revocations made through it
 since, and it accepts any other revoked access token until the token's
-`exp`; with fail-closed it refuses every bearer request with 503 once
-its list is older than the maximum trusted age. A revoked grant
+`exp`; with fail-closed it refuses those tokens with 503 once its list
+is older than the maximum trusted age. A revoked grant
 refreshes nowhere either way, since that is the store's record.
 
 **Acceptance work for increment 5:** the

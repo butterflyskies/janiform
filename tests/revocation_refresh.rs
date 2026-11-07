@@ -3,7 +3,7 @@
 //! made through one reaches the other's validators at the other's next
 //! tick when its refresher runs, and is accepted there until the token's
 //! `exp` when it has refreshed once and stopped (invariant 47). A handle
-//! never refreshed refuses every bearer request 503, in either choice of
+//! never refreshed refuses every valid token 503, in either choice of
 //! `StaleRevocations`. The handle gives one refresher at a time, and
 //! `revocations_ready` resolves once its refresher has read the store.
 //!

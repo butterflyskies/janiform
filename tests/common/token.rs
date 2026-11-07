@@ -319,8 +319,8 @@ pub async fn host_on(
     .await
 }
 
-/// [`host_on`], with a revocation list never refreshed: every bearer
-/// request is refused until the test refreshes it.
+/// [`host_on`], with a revocation list never refreshed: every valid
+/// bearer token is refused 503 until the test refreshes it.
 pub async fn host_on_unrefreshed(
     known: &[Known],
     audit: AuditMode,
@@ -364,7 +364,8 @@ async fn host_on_with(
 
 /// A host with `known`'s clients on fresh stores, starting at [`t0`],
 /// whose stale revocation list does as `stale` says, and has never been
-/// refreshed: every bearer request is refused until the test refreshes it.
+/// refreshed: every valid bearer token is refused 503 until the test
+/// refreshes it.
 pub async fn host_stale(known: &[Known], stale: StaleRevocations) -> Host {
     let clock = Arc::new(ManualClock::new(t0()));
     let keys = Arc::new(MemorySigningKeyStore::default());
@@ -551,7 +552,7 @@ impl Lifetimes {
 /// Refreshes `jf`'s revocation list once and stops: spawns its refresher,
 /// waits for the first successful poll, aborts the task and awaits it, so
 /// the handle can give another refresher. A list never refreshed refuses
-/// every bearer request, in either choice of [`StaleRevocations`]; after
+/// every valid bearer token 503, in either choice of [`StaleRevocations`]; after
 /// this the handle does as a host whose refresher stopped.
 pub async fn refresh_once(jf: &Janiform) {
     let task = tokio::spawn(jf.revocation_refresher().unwrap().run());

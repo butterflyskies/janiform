@@ -298,7 +298,9 @@ pub const DEFAULT_REVOCATION_MAX_AGE: Duration = Duration::from_secs(30);
 /// Either way it still refuses every entry it holds. Neither applies to
 /// a list that has never been polled successfully: until the handle's
 /// first refresh ([`crate::Janiform::revocations_ready`]) every bearer
-/// request is 503 with either.
+/// token whose signature and claims verify, and that the list does not
+/// hold, is 503 with either. The list is read only after those checks,
+/// so a token they refuse is still 401.
 ///
 /// The name is provisional (#25 increment 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -311,17 +313,18 @@ pub enum StaleRevocations {
     /// stops after its first successful poll, the list holds only what
     /// that poll read and the revocations made through this instance
     /// since, and a token revoked on another instance after it stopped is
-    /// accepted until its `exp`. If it is never spawned, every bearer
-    /// request is 503.
+    /// accepted until its `exp`. If it is never spawned, every token
+    /// whose signature and claims verify is 503.
     #[default]
     FallBackToExp,
-    /// Refuse every bearer request with 503 until a poll succeeds again.
+    /// Refuse every token whose signature and claims verify with 503,
+    /// until a poll succeeds again.
     ///
     /// As with either choice, from start-up until the handle's
     /// [`crate::RevocationRefresher`] first reads the store
-    /// ([`crate::Janiform::revocations_ready`]) every bearer request is
-    /// 503; and if the refresher stops, every one is 503 once the list is
-    /// older than the maximum trusted age.
+    /// ([`crate::Janiform::revocations_ready`]) such a token is 503; and
+    /// if the refresher stops, it is 503 once the list is older than the
+    /// maximum trusted age.
     FailClosed,
 }
 
