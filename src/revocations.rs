@@ -395,8 +395,9 @@ impl RevocationRefresher {
     /// [`RevocationRefresher::interval`], forever: it never returns. A
     /// failed poll is logged at `warn` and tried again at the next tick;
     /// the list keeps what it held, and its age (invariant 47). A poll
-    /// slower than the interval delays the next tick rather than
-    /// bunching the ticks it missed.
+    /// slower than the interval is followed by one poll at once, and the
+    /// next an interval after that: the ticks it missed are not polled
+    /// back to back.
     ///
     /// The first successful poll makes the list ready
     /// ([`crate::Janiform::revocations_ready`]).

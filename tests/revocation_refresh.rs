@@ -17,12 +17,15 @@
 //! (`a_revocation_on_one_handle_reaches_the_other_through_its_refresher`);
 //! a list never polled that falls back to `exp`
 //! (`a_fall_back_list_that_has_never_refreshed_refuses`, and
-//! `without_its_refresher_a_handle_never_sees_another_handles_revocation`).
+//! `without_its_refresher_a_handle_never_sees_another_handles_revocation`);
+//! missed ticks that burst, or skip to the schedule
+//! (`a_slow_poll_delays_the_next_rather_than_bunching_them`).
 
 mod common;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use axum::body::Body;
 use common::token::{
@@ -31,9 +34,10 @@ use common::token::{
 };
 use http::{Request, StatusCode};
 use janiform::{
-    AuditMode, GrantStore, IssuerId, ManualClock, MemoryGrantStore, MemorySigningKeyStore,
-    RevocationsError, StaleRevocations, SubjectId,
+    AuditMode, BoxFut, GrantStore, GrantStoreError, IssuerId, ManualClock, MemoryGrantStore,
+    MemorySigningKeyStore, RevocationsError, StaleRevocations, SubjectId,
 };
+use tokio::time::Instant;
 
 /// Two hosts on one clock, one key store and one grant store.
 async fn two_hosts() -> (Host, Host) {
@@ -238,6 +242,185 @@ async fn a_handle_gives_one_refresher_at_a_time() {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     assert!(one.jf.revocation_refresher().is_ok());
+}
+
+/// A memory grant store whose first `revocations_since` takes `slow` on
+/// tokio's clock, the others none, and which records when each call
+/// started and ended.
+struct Slow {
+    inner: MemoryGrantStore,
+    slow: Duration,
+    calls: Mutex<Vec<(Instant, Instant)>>,
+    first: AtomicBool,
+}
+
+impl Slow {
+    fn new(slow: Duration) -> Self {
+        Self {
+            inner: MemoryGrantStore::default(),
+            slow,
+            calls: Mutex::new(Vec::new()),
+            first: AtomicBool::new(true),
+        }
+    }
+
+    /// The start and end of each call that has ended, in order.
+    fn calls(&self) -> Vec<(Instant, Instant)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl GrantStore for Slow {
+    fn use_assertion<'a>(
+        &'a self,
+        client: &'a janiform::ClientId,
+        jti: &'a str,
+        exp: SystemTime,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<janiform::AssertionUse, GrantStoreError>> {
+        self.inner.use_assertion(client, jti, exp, now)
+    }
+
+    fn charge_issuance<'a>(
+        &'a self,
+        share: &'a janiform::IssuanceShare,
+        limit: &'a janiform::IssuanceLimit,
+        instance: &'a janiform::InstanceId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<janiform::IssuanceCharge, GrantStoreError>> {
+        self.inner.charge_issuance(share, limit, instance, now)
+    }
+
+    crate::delegate_code_ops!(inner);
+
+    fn refresh<'a>(
+        &'a self,
+        digest: &'a janiform::TokenDigest,
+    ) -> BoxFut<'a, Result<Option<janiform::RefreshView>, GrantStoreError>> {
+        self.inner.refresh(digest)
+    }
+
+    fn rotate_refresh<'a>(
+        &'a self,
+        presented: &'a janiform::TokenDigest,
+        next: janiform::RefreshIssue,
+        now: SystemTime,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<janiform::RefreshRotation, GrantStoreError>> {
+        self.inner.rotate_refresh(presented, next, now, live_until)
+    }
+
+    fn issue_service<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+        self.inner.issue_service(issuer, subject, live_until)
+    }
+
+    fn revoke_subject<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<janiform::SubjectRevocation, GrantStoreError>> {
+        self.inner.revoke_subject(issuer, subject, now)
+    }
+
+    fn revoke_client<'a>(
+        &'a self,
+        client: &'a janiform::ClientId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Vec<janiform::Revocation>, GrantStoreError>> {
+        self.inner.revoke_client(client, now)
+    }
+
+    fn revoke_token<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        jti: &'a str,
+        until: SystemTime,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        self.inner.revoke_token(issuer, jti, until, now)
+    }
+
+    fn revocations_since<'a>(
+        &'a self,
+        cursor: Option<janiform::RevocationCursor>,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<janiform::RevocationPage, GrantStoreError>> {
+        Box::pin(async move {
+            let start = Instant::now();
+            if self.first.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(self.slow).await;
+            }
+            let page = self.inner.revocations_since(cursor, now).await;
+            self.calls.lock().unwrap().push((start, Instant::now()));
+            page
+        })
+    }
+}
+
+/// A poll slower than the interval is followed by one poll at once, for
+/// the tick it missed, and the next one interval after that: the ticks it
+/// missed are not polled back to back. With a first poll of 3.5
+/// intervals, the second starts as the first ends, the third one interval
+/// after the second, and the interval from the end of the first holds the
+/// second poll alone. Run to 6 intervals from the start, four polls have
+/// ended.
+#[tokio::test(start_paused = true)]
+async fn a_slow_poll_delays_the_next_rather_than_bunching_them() {
+    // #71, Decision 1.
+    // A third of the default maximum age, 30 s.
+    let every = Duration::from_secs(10);
+    let store = Arc::new(Slow::new(every * 7 / 2));
+    let h = host_on_unrefreshed(
+        &known(),
+        AuditMode::DiagnosticOnly,
+        Arc::new(ManualClock::new(common::token::t0())),
+        Arc::new(MemorySigningKeyStore::default()),
+        store.clone(),
+    )
+    .await;
+    assert!(store.calls().is_empty(), "no poll before the refresher's");
+    let refresher = h.jf.revocation_refresher().unwrap();
+    assert_eq!(refresher.interval(), every);
+    let start = Instant::now();
+    let task = tokio::spawn(refresher.run());
+    // The paused clock runs on to each timer due before this one.
+    tokio::time::sleep(every * 6).await;
+    task.abort();
+    let calls = store.calls();
+    let at: Vec<(Duration, Duration)> = calls
+        .iter()
+        .map(|(s, e)| (*s - start, *e - start))
+        .collect();
+    assert_eq!(at.len(), 4, "four polls ended by 6 intervals: {at:?}");
+    assert_eq!(
+        at[0],
+        (Duration::ZERO, every * 7 / 2),
+        "the slow first poll"
+    );
+    assert_eq!(
+        at[1].0, at[0].1,
+        "one poll at once for the missed tick: {at:?}"
+    );
+    assert_eq!(
+        at[2].0 - at[1].0,
+        every,
+        "the next one interval after it: {at:?}"
+    );
+    let end = at[0].1;
+    let soon = at
+        .iter()
+        .filter(|(s, _)| *s >= end && *s < end + every)
+        .count();
+    assert_eq!(
+        soon, 1,
+        "one poll in the interval after the slow one, not its missed ticks back to back: {at:?}"
+    );
 }
 
 /// Without an authorization server a handle holds no list: it gives no
