@@ -398,7 +398,7 @@ impl RevocationRefresher {
 
     /// Polls the grant store's revocations at once and then every
     /// [`RevocationRefresher::interval`], forever: it never returns. A
-    /// failed poll is logged at `warn` and tried again at the next tick;
+    /// failed poll is logged and tried again at the next tick;
     /// the list keeps what it held, and its age (invariant 47). A poll
     /// slower than the interval is followed by one poll at once, and the
     /// next an interval after that: the ticks it missed are not polled

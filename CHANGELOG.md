@@ -19,7 +19,7 @@ release has to change.
   `revocations_ready` never resolves. It polls the grant store's revocations
   at once and then every `RevocationRefresher::interval()`, a third of
   `revocation_max_age` (10 s at the default 30 s) and at least 1 ms; a
-  failed poll is logged at `warn` and retried at the next tick. It is
+  failed poll is logged and retried at the next tick. It is
   the one way the list is refreshed. `RevocationRefresher` is
   `#[must_use]`: `jf.revocation_refresher()?;` alone drops it unrun, and
   warns. A handle gives one refresher at a time: a second take while one is alive is
