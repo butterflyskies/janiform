@@ -481,7 +481,10 @@ mod tests {
     //! the loop (`a_failed_poll_does_not_end_the_refresher` and
     //! `readiness_waits_for_the_first_successful_poll`); readiness
     //! signalled on any attempt, not only a successful one
-    //! (`readiness_waits_for_the_first_successful_poll`).
+    //! (`readiness_waits_for_the_first_successful_poll`); a poll that
+    //! reads `UNIX_EPOCH` for the host clock's `now`, so it never forgets
+    //! an entry
+    //! (`a_refreshed_list_forgets_an_entry_at_the_first_tick_past_its_until`).
 
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1144,6 +1147,44 @@ mod tests {
         advance(&clock, every).await;
         assert_eq!(l.held.load().polled, Some(2 * every), "the third tick read");
         assert!(!task.is_finished(), "the refresher still runs");
+        task.abort();
+    }
+
+    /// Each of the refresher's polls reads the host clock, and forgets the
+    /// entries dead at that reading: an entry another instance wrote,
+    /// live until half way between two ticks, is held from the tick
+    /// after it was written and gone from the next, so a refreshed list
+    /// holds no more than its live entries (D12a).
+    #[tokio::test(start_paused = true)]
+    async fn a_refreshed_list_forgets_an_entry_at_the_first_tick_past_its_until() {
+        // Invariants 46 and 47.
+        let store = Arc::new(Flaky::default());
+        let clock = Arc::new(ManualClock::new(at(T0)));
+        let l = Arc::new(list(StaleRevocations::FailClosed));
+        let r = l.refresher(store.clone(), clock.clone()).unwrap();
+        let every = r.interval();
+        let task = tokio::spawn(r.run());
+        settle().await;
+        assert!(l.held.load().polled.is_some(), "the first tick read");
+        // Another instance revokes, through the store alone.
+        let until = clock.now() + every + every / 2;
+        store
+            .revoke_token(&IssuerId::new(ISSUER), "j1", until, clock.now())
+            .await
+            .unwrap();
+        advance(&clock, every).await;
+        assert_eq!(l.held_len(), 1, "held from the next tick");
+        assert_eq!(
+            l.verdict(&token("j1", "g1", 0), clock.now(), clock.monotonic()),
+            Verdict::Revoked
+        );
+        advance(&clock, every).await;
+        assert!(clock.now() > until);
+        assert_eq!(
+            l.held_len(),
+            0,
+            "forgotten at the first tick past its until"
+        );
         task.abort();
     }
 
