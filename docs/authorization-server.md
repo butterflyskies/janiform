@@ -189,7 +189,7 @@ let app = Router::new()
     .merge(mcp);
 let app = jf.compose(app)?; // new (D19a); synchronous as built in increment 2: janiform's routes and metadata first, app as fallback
 
-let refresher = tokio::spawn(jf.revocation_refresher()?.run()); // new (#71): the revocation list's poll
+let refreshing = tokio::spawn(jf.revocation_refresher()?.run()); // new (#71): the revocation list's poll; at shutdown, `refreshing.abort()` then await it
 jf.revocations_ready().await?; // new (#71): its first successful read, before serving
 ```
 
