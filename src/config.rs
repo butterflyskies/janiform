@@ -307,11 +307,12 @@ pub enum StaleRevocations {
     ///
     /// While the handle's [`crate::RevocationRefresher`] runs, a
     /// revocation made on another instance reaches this one within one
-    /// [`crate::RevocationRefresher::interval`]. If it stops after its
-    /// first successful poll, the list holds only what that poll read and
-    /// the revocations made through this instance since, and a token
-    /// revoked on another instance after it stopped is accepted until its
-    /// `exp`. If it is never spawned, every bearer request is 503.
+    /// [`crate::RevocationRefresher::interval`] plus one poll. If it
+    /// stops after its first successful poll, the list holds only what
+    /// that poll read and the revocations made through this instance
+    /// since, and a token revoked on another instance after it stopped is
+    /// accepted until its `exp`. If it is never spawned, every bearer
+    /// request is 503.
     #[default]
     FallBackToExp,
     /// Refuse every bearer request with 503 until a poll succeeds again.

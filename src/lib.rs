@@ -444,7 +444,7 @@ impl Janiform {
     /// the revoked access tokens from the next request on (invariant 47).
     /// Another handle sharing the grant store refuses them from its
     /// refresher's next successful poll, within one
-    /// [`RevocationRefresher::interval`] while its
+    /// [`RevocationRefresher::interval`] plus one poll while its
     /// [`Janiform::revocation_refresher`] runs. A handle whose list has
     /// never refreshed answers every bearer request 503, under either
     /// [`StaleRevocations`]. One whose refresher stopped before the

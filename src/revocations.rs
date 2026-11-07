@@ -361,9 +361,13 @@ pub(crate) fn refresh_interval(max_age: Duration) -> Duration {
 ///
 /// While it runs, a revocation made on another instance sharing the
 /// grant store reaches this handle's validators within one
-/// [`RevocationRefresher::interval`] of being written, once the poll
-/// that reads it succeeds. Until its first successful poll, a handle
-/// answers every bearer request 503, with either [`StaleRevocations`].
+/// [`RevocationRefresher::interval`] plus one poll of being written,
+/// once the poll that reads it succeeds: the next poll starts within an
+/// interval, and the revocation is held when that poll ends. A poll
+/// slower than the interval lengthens this by as much as it is slower,
+/// since the next one waits for it. Until its first successful poll, a
+/// handle answers every bearer request 503, with either
+/// [`StaleRevocations`].
 /// A handle whose refresher stops after that polls no more: with
 /// [`StaleRevocations::FallBackToExp`] it refuses what its last poll read
 /// and the revocations made through it since, and accepts any other

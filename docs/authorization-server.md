@@ -796,8 +796,11 @@ proves that first read only, and does not see a refresher that stops
 later.
 
 With the refresher running, a revocation made on one instance reaches
-the others within one interval. Until the list's first successful
-poll, the instance refuses every bearer request with 503, with either
+the others within one interval plus one poll: the next poll starts
+within an interval, and the revocation is held when it ends. A poll
+slower than the interval lengthens this by as much as it is slower.
+Until the list's first successful poll, the instance refuses every
+bearer request with 503, with either
 choice: a list never polled is stale, and falling back to `exp`
 applies only to a list that has been. If the refresher stops after
 that, the instance polls no more: with fall-back to `exp` its list
