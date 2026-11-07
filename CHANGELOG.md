@@ -24,8 +24,10 @@ release has to change.
   RevocationsError>` (#71, Decision 1): it resolves once the handle's
   revocation list has first read the grant store successfully, and a
   failed poll does not resolve it. It proves that first read only: it
-  does not see a refresher that stops later. Without an authorization
-  server, `RevocationsError::NotConfigured` at once.
+  does not see a refresher that stops later. Until it resolves, every
+  bearer request to janiform's own resource server is 503, with either
+  `StaleRevocations`. Without an authorization server,
+  `RevocationsError::NotConfigured` at once.
 - Refresh and revocation (#25 increment 5; invariants 44 to 50 and D74
   to D76, proposed). `grant_type=refresh_token` at `/token`, rotating
   on every use, a used token revoking its grant even once expired (D11);
@@ -43,13 +45,13 @@ release has to change.
   `revoke_subject`, and D74's below. Janiform's own validator refuses
   what its handle's revocation list holds (D12, D24).
   Another instance refuses it from its refresher's next successful poll
-  (`Janiform::revocation_refresher`, below). An instance whose
-  refresher is never spawned, or has stopped, sees only the revocations
-  made through it since it started: with `FallBackToExp` it accepts any
-  other revoked access token until its `exp`, and after a restart every
-  access token revoked before it started; with `FailClosed` it answers
-  every bearer request 503 once its list is older than
-  `revocation_max_age`. A revoked grant refreshes nowhere, since that
+  (`Janiform::revocation_refresher`, below). An instance whose list has
+  never refreshed answers every bearer request 503, with either choice.
+  One whose refresher has stopped after a successful poll sees only
+  what that poll read and the revocations made through it since: with
+  `FallBackToExp` it accepts any other revoked access token until its
+  `exp`; with `FailClosed` it answers every bearer request 503 once its
+  list is older than `revocation_max_age`. A revoked grant refreshes nowhere, since that
   is the store's record. A CIMD document naming another `client_id`
   revokes every grant of its id (D74). `Client::refresh_token` registers
   a client for the grant; `AuthorizationServerConfig::with_refresh_token_ttl`
@@ -57,10 +59,12 @@ release has to change.
   (`DEFAULT_GRANT_TTL`, 30 days) and `with_revocation_max_age`
   (`DEFAULT_REVOCATION_MAX_AGE`, 30 s), each refused as
   `ConfigError::ZeroDuration` when zero, and `with_stale_revocations`
-  (`StaleRevocations`, `FallBackToExp` by default; with `FailClosed`,
-  every bearer request is 503 until the list's first successful
-  refresh, which `Janiform::revocations_ready` waits for, and whenever
-  the list is older than `revocation_max_age`). Used refresh digests are kept
+  (`StaleRevocations`, `FallBackToExp` by default; with either, every
+  bearer request is 503 until the list's first successful refresh,
+  which `Janiform::revocations_ready` waits for; after it, with
+  `FailClosed` every bearer request is 503 whenever the list is older
+  than `revocation_max_age`, and with `FallBackToExp` a revocation the
+  list has not seen is accepted until the token's `exp`). Used refresh digests are kept
   until their grant's end, one per rotation per live grant, which a
   host's store sizes for (design page, "Refresh with rotation"). The
   store's types

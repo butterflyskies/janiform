@@ -2,7 +2,10 @@
 //! D12a, D24; design page, "The revocation list"): the store's entries,
 //! read by a poll, behind an `ArcSwap`, so a bearer request reads no store.
 //! A revocation this instance makes is added at once; another instance's
-//! arrives at this one's next poll.
+//! arrives at this one's next poll. A list never polled successfully is
+//! stale whatever the host chose, so it refuses every bearer request;
+//! [`StaleRevocations`] decides only what a list that has been polled
+//! does once it is older than its maximum trusted age.
 //!
 //! What drives the poll is a [`RevocationRefresher`] (#71, Decision 1):
 //! janiform owns its timing, polling every [`refresh_interval`], and the
@@ -52,13 +55,14 @@ pub(crate) struct Revocable<'a> {
 /// The list's answer for one token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// No entry names the token, and the list is fresh, or stale with
-    /// [`StaleRevocations::FallBackToExp`].
+    /// No entry names the token, and the list is fresh, or has been
+    /// polled once and is stale with [`StaleRevocations::FallBackToExp`].
     Accept,
     /// An entry the list holds names the token.
     Revoked,
-    /// The list is stale and the host chose
-    /// [`StaleRevocations::FailClosed`]: 503, never `invalid_token`.
+    /// The list has never been polled successfully, or is stale and the
+    /// host chose [`StaleRevocations::FailClosed`]: 503, never
+    /// `invalid_token`.
     Stale,
 }
 
@@ -305,9 +309,12 @@ impl RevocationList {
         if by_jti || by_grant || by_subject {
             return Verdict::Revoked;
         }
-        let fresh = held
-            .polled
-            .is_some_and(|at| monotonic.saturating_sub(at) < self.max_age);
+        // A list never polled is stale under either choice: falling back
+        // to `exp` applies only once a poll has succeeded (#71, Decision 1).
+        let Some(polled) = held.polled else {
+            return Verdict::Stale;
+        };
+        let fresh = monotonic.saturating_sub(polled) < self.max_age;
         match (fresh, self.stale) {
             (true, _) | (false, StaleRevocations::FallBackToExp) => Verdict::Accept,
             (false, StaleRevocations::FailClosed) => Verdict::Stale,
@@ -350,13 +357,14 @@ pub(crate) fn refresh_interval(max_age: Duration) -> Duration {
 /// While it runs, a revocation made on another instance sharing the
 /// grant store reaches this handle's validators within one
 /// [`RevocationRefresher::interval`] of being written, once the poll
-/// that reads it succeeds. A handle whose refresher never runs, or has
-/// stopped, polls no more: with [`StaleRevocations::FallBackToExp`] it
-/// refuses only the revocations made through it since it started, and
-/// accepts any other revoked access token until its `exp`; with
+/// that reads it succeeds. Until its first successful poll, a handle
+/// answers every bearer request 503, with either [`StaleRevocations`].
+/// A handle whose refresher stops after that polls no more: with
+/// [`StaleRevocations::FallBackToExp`] it refuses what its last poll read
+/// and the revocations made through it since, and accepts any other
+/// revoked access token until its `exp`; with
 /// [`StaleRevocations::FailClosed`] it answers every bearer request 503
-/// once its list is older than the maximum trusted age, or from start-up
-/// if no poll has succeeded.
+/// once its list is older than the maximum trusted age.
 ///
 /// At most one refresher of a handle is alive at a time: dropping it, or
 /// the task running it, frees the handle to give another.
@@ -447,7 +455,10 @@ mod tests {
     //! (`an_add_forgets_the_entries_dead_at_its_now` and
     //! `the_list_never_holds_more_than_the_bound`, 46);
     //! the subject cutoff compared with `<=`
-    //! (`a_subject_cutoff_refuses_lower_generations_only`, 45).
+    //! (`a_subject_cutoff_refuses_lower_generations_only`, 45); a list
+    //! never polled that falls back to `exp` (`a_list_never_polled_is_stale`,
+    //! and `a_fall_back_list_that_has_never_refreshed_refuses` in
+    //! `tests/revocation_refresh.rs`, 47).
     //!
     //! The refresher (#71, Decision 1) runs on tokio's paused clock, with a
     //! `ManualClock` moved beside it. Its mutants: `run` that never polls
@@ -699,9 +710,9 @@ mod tests {
 
     // ----- Staleness (invariant 47) -----
 
-    /// A list never polled is stale: with fail-closed it refuses every
-    /// token as stale (503), and by default it accepts what it does not
-    /// hold, until the token's `exp`.
+    /// A list never polled is stale under either choice: it refuses every
+    /// token it does not hold as stale (503). Falling back to `exp` starts
+    /// only from the first successful poll.
     #[test]
     fn a_list_never_polled_is_stale() {
         // Invariant 47.
@@ -712,7 +723,7 @@ mod tests {
         );
         assert_eq!(
             list(StaleRevocations::FallBackToExp).verdict(&t, at(T0), mono(0)),
-            Verdict::Accept
+            Verdict::Stale
         );
     }
 

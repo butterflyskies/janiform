@@ -171,6 +171,16 @@ async fn host(opts: Opts) -> Flow {
     if let Some(r) = opts.renderer {
         jf = jf.with_consent_renderer(r);
     }
+    // One poll of the revocation list, as its refresher's first tick
+    // would: a list never refreshed refuses every bearer request.
+    {
+        let server = jf.authorization_server.as_deref().unwrap();
+        server
+            .revocations
+            .poll(&*server.grants, clock.now(), clock.monotonic())
+            .await
+            .unwrap();
+    }
     // The MCP resource, guarded by janiform's own resource server, so a
     // test can present an access token (`GET /mcp/whoami`).
     let rs = jf

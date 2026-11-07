@@ -678,7 +678,8 @@ arrive by the store's change notice where the backend has one (for
 example Postgres `LISTEN/NOTIFY`), and otherwise by a poll every few
 seconds; the poll stays as the floor either way, so a missed notice
 never looks fresh. With one instance no other instance writes
-anything to poll for, though a fail-closed list still needs its
+anything to poll for, though every list needs its refresher's first
+poll before it accepts a token, and a fail-closed list needs the
 refresher to stay fresh (see "What drives the poll" below).
 
 **When entries are written.** Normal use writes none: a refresh rotates
@@ -765,6 +766,8 @@ error.
 
 **Freshness.** The list has a maximum trusted age (default 30 s): a
 failed poll keeps the old list and its age, and never counts as fresh.
+A list no poll has yet read is stale too, and refuses every bearer
+request with 503 whatever the host chose (#71, Decision 1).
 Past that age the instance is stale: it still refuses every entry it
 holds until that entry expires, and a revocation it has not seen falls
 back to `exp` (default), or, if the host chose fail-closed, every bearer
@@ -788,15 +791,16 @@ proves that first read only, and does not see a refresher that stops
 later.
 
 With the refresher running, a revocation made on one instance reaches
-the others within one interval. If the host never spawns it, or it
-stops, the instance polls no more: with fall-back to `exp` its list
-holds only the revocations made through it since it started, so they
-are local to it and lost on restart, and it accepts any other revoked
-access token until the token's `exp`; with fail-closed it refuses every
-bearer request with 503 once its list is older than the maximum
-trusted age, and from start-up until the first poll succeeds. A
-revoked grant refreshes nowhere either way, since that is the store's
-record.
+the others within one interval. Until the list's first successful
+poll, the instance refuses every bearer request with 503, with either
+choice: a list never polled is stale, and falling back to `exp`
+applies only to a list that has been. If the refresher stops after
+that, the instance polls no more: with fall-back to `exp` its list
+holds what the last poll read and the revocations made through it
+since, and it accepts any other revoked access token until the token's
+`exp`; with fail-closed it refuses every bearer request with 503 once
+its list is older than the maximum trusted age. A revoked grant
+refreshes nowhere either way, since that is the store's record.
 
 **Acceptance work for increment 5:** the
 backing store's own capacity under churn, using the host's existing

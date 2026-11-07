@@ -308,6 +308,39 @@ pub async fn host_on(
     keys: Arc<MemorySigningKeyStore>,
     grants: Arc<dyn GrantStore>,
 ) -> Host {
+    host_on_with(
+        known,
+        audit,
+        clock,
+        keys,
+        grants,
+        Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD),
+    )
+    .await
+}
+
+/// [`host_on`], with a revocation list never refreshed: every bearer
+/// request is refused until the test refreshes it.
+pub async fn host_on_unrefreshed(
+    known: &[Known],
+    audit: AuditMode,
+    clock: Arc<ManualClock>,
+    keys: Arc<MemorySigningKeyStore>,
+    grants: Arc<dyn GrantStore>,
+) -> Host {
+    let mut lifetimes = Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD);
+    lifetimes.refresh = false;
+    host_on_with(known, audit, clock, keys, grants, lifetimes).await
+}
+
+async fn host_on_with(
+    known: &[Known],
+    audit: AuditMode,
+    clock: Arc<ManualClock>,
+    keys: Arc<MemorySigningKeyStore>,
+    grants: Arc<dyn GrantStore>,
+    lifetimes: Lifetimes,
+) -> Host {
     let sessions = Arc::new(MemorySessionStore::default());
     let (jf, router) = compose_on(
         known,
@@ -316,7 +349,7 @@ pub async fn host_on(
         keys.clone() as Arc<dyn SigningKeyStore>,
         grants.clone(),
         sessions.clone(),
-        Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD),
+        lifetimes,
     )
     .await;
     Host {
@@ -330,7 +363,8 @@ pub async fn host_on(
 }
 
 /// A host with `known`'s clients on fresh stores, starting at [`t0`],
-/// whose stale revocation list does as `stale` says.
+/// whose stale revocation list does as `stale` says, and has never been
+/// refreshed: every bearer request is refused until the test refreshes it.
 pub async fn host_stale(known: &[Known], stale: StaleRevocations) -> Host {
     let clock = Arc::new(ManualClock::new(t0()));
     let keys = Arc::new(MemorySigningKeyStore::default());
@@ -338,6 +372,7 @@ pub async fn host_stale(known: &[Known], stale: StaleRevocations) -> Host {
     let sessions = Arc::new(MemorySessionStore::default());
     let mut lifetimes = Lifetimes::new(TTL, DEFAULT_KEY_PUBLISH_LEAD);
     lifetimes.stale = Some(stale);
+    lifetimes.refresh = false;
     let (jf, router) = compose_on(
         known,
         AuditMode::DiagnosticOnly,
@@ -490,13 +525,15 @@ pub async fn host_with_limit(known: &[Known], ttl: u64, limit: Limit) -> Host {
 }
 
 /// The access token lifetime, in seconds, and the key publish lead a
-/// host is built with, its issuance limit, the default when `None`, and
-/// what its stale revocation list does, the default when `None`.
+/// host is built with, its issuance limit, the default when `None`, what
+/// its stale revocation list does, the default when `None`, and whether
+/// its list is refreshed once before the host is handed over.
 struct Lifetimes {
     ttl: u64,
     lead: Duration,
     limit: Option<Limit>,
     stale: Option<StaleRevocations>,
+    refresh: bool,
 }
 
 impl Lifetimes {
@@ -506,8 +543,21 @@ impl Lifetimes {
             lead,
             limit: None,
             stale: None,
+            refresh: true,
         }
     }
+}
+
+/// Refreshes `jf`'s revocation list once and stops: spawns its refresher,
+/// waits for the first successful poll, aborts the task and awaits it, so
+/// the handle can give another refresher. A list never refreshed refuses
+/// every bearer request, in either choice of [`StaleRevocations`]; after
+/// this the handle does as a host whose refresher stopped.
+pub async fn refresh_once(jf: &Janiform) {
+    let task = tokio::spawn(jf.revocation_refresher().unwrap().run());
+    jf.revocations_ready().await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
 }
 
 async fn compose_on(
@@ -588,6 +638,9 @@ async fn compose_clients(
         keys,
     )
     .unwrap();
+    if lifetimes.refresh {
+        refresh_once(&jf).await;
+    }
     let app = app(&jf).await;
     let router = jf.compose(app).unwrap();
     (jf, router)

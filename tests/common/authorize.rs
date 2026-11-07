@@ -244,6 +244,7 @@ pub async fn host(upstream: Upstream<'_>, opts: Opts) -> AsHost {
     if let Some(r) = opts.renderer {
         jf = jf.with_consent_renderer(r);
     }
+    super::token::refresh_once(&jf).await;
     let mut app = Router::new()
         .route("/app", get(|| async { "app" }))
         .nest("/auth", jf.routes().await.expect("routes"));

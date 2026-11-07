@@ -2,15 +2,22 @@
 //! grant store and one key store stand for two instances; a revocation
 //! made through one reaches the other's validators at the other's next
 //! tick when its refresher runs, and is accepted there until the token's
-//! `exp` when it does not (invariant 47). The handle gives one refresher
-//! at a time, and `revocations_ready` resolves once its refresher has
-//! read the store.
+//! `exp` when it has refreshed once and stopped (invariant 47). A handle
+//! never refreshed refuses every bearer request 503, in either choice of
+//! `StaleRevocations`. The handle gives one refresher at a time, and
+//! `revocations_ready` resolves once its refresher has read the store.
+//!
+//! The hosts of `common::token` are refreshed once at construction,
+//! unless built by `host_stale` or `host_on_unrefreshed`.
 //!
 //! Each test runs on tokio's paused clock, with the hosts' `ManualClock`
 //! moved beside it.
 //!
-//! Mutant: `run` that never polls
-//! (`a_revocation_on_one_handle_reaches_the_other_through_its_refresher`).
+//! Mutants: `run` that never polls
+//! (`a_revocation_on_one_handle_reaches_the_other_through_its_refresher`);
+//! a list never polled that falls back to `exp`
+//! (`a_fall_back_list_that_has_never_refreshed_refuses`, and
+//! `without_its_refresher_a_handle_never_sees_another_handles_revocation`).
 
 mod common;
 
@@ -19,7 +26,8 @@ use std::time::Duration;
 
 use axum::body::Body;
 use common::token::{
-    assertion, form, host_on, host_stale, known, post_token, send, Host, ISSUER, MCP, T0,
+    assertion, form, host_on, host_on_unrefreshed, host_stale, known, post_token, refresh_once,
+    send, Host, ISSUER, MCP, T0,
 };
 use http::{Request, StatusCode};
 use janiform::{
@@ -119,14 +127,35 @@ async fn a_revocation_on_one_handle_reaches_the_other_through_its_refresher() {
     task.abort();
 }
 
-/// The control: with no refresher running at the second handle, the
-/// revocation never reaches it, and it accepts the revoked token,
-/// falling back to `exp`, however long it waits short of that.
+/// The control: the second handle, never refreshed, refuses the token
+/// 503; refreshed once, with its refresher stopped before the first
+/// handle revokes, the revocation never reaches it, and it accepts the
+/// revoked token, falling back to `exp`, however long it waits short of
+/// that.
 #[tokio::test(start_paused = true)]
 async fn without_its_refresher_a_handle_never_sees_another_handles_revocation() {
     // Invariant 47.
-    let (one, two) = two_hosts().await;
+    let k = known();
+    let clock = Arc::new(ManualClock::new(common::token::t0()));
+    let keys = Arc::new(MemorySigningKeyStore::default());
+    let grants: Arc<dyn GrantStore> = Arc::new(MemoryGrantStore::default());
+    let one = host_on(
+        &k,
+        AuditMode::DiagnosticOnly,
+        clock.clone(),
+        keys.clone(),
+        grants.clone(),
+    )
+    .await;
+    let two = host_on_unrefreshed(&k, AuditMode::DiagnosticOnly, clock, keys, grants).await;
     let token = service_token(&one, "t1").await;
+    assert_eq!(
+        whoami(&two, &token).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "never refreshed"
+    );
+    refresh_once(&two.jf).await;
+    assert_eq!(whoami(&two, &token).await, StatusCode::OK);
     revoke_indexer(&one).await;
     assert_eq!(whoami(&one, &token).await, StatusCode::UNAUTHORIZED);
     for _ in 0..6 {
@@ -169,6 +198,30 @@ async fn a_fail_closed_handle_opens_from_its_first_refresh_and_closes_once_it_st
         StatusCode::SERVICE_UNAVAILABLE,
         "stale once the refresher stopped"
     );
+}
+
+/// A fall-back handle whose list has never refreshed refuses a valid
+/// token 503, as fail-closed does, however long it waits: falling back to
+/// `exp` starts only from the first successful refresh. From one, it
+/// accepts the token.
+#[tokio::test(start_paused = true)]
+async fn a_fall_back_list_that_has_never_refreshed_refuses() {
+    // Invariant 47; #71, Decision 1.
+    let h = host_stale(&known(), StaleRevocations::FallBackToExp).await;
+    let token = service_token(&h, "t1").await;
+    assert_eq!(
+        whoami(&h, &token).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "never refreshed"
+    );
+    advance(&h.clock, Duration::from_secs(31)).await;
+    assert_eq!(
+        whoami(&h, &token).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "still never refreshed, past the maximum trusted age"
+    );
+    refresh_once(&h.jf).await;
+    assert_eq!(whoami(&h, &token).await, StatusCode::OK, "refreshed once");
 }
 
 /// A handle gives one refresher at a time: a second take while the first

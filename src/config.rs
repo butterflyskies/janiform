@@ -295,7 +295,10 @@ pub const DEFAULT_REVOCATION_MAX_AGE: Duration = Duration::from_secs(30);
 /// What an instance's validator does with a revocation it has not seen
 /// once its revocation list is older than
 /// [`AuthorizationServerConfig::revocation_max_age`] (D12; invariant 47).
-/// Either way it still refuses every entry it holds.
+/// Either way it still refuses every entry it holds. Neither applies to
+/// a list that has never been polled successfully: until the handle's
+/// first refresh ([`crate::Janiform::revocations_ready`]) every bearer
+/// request is 503 with either.
 ///
 /// The name is provisional (#25 increment 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -304,20 +307,20 @@ pub enum StaleRevocations {
     ///
     /// While the handle's [`crate::RevocationRefresher`] runs, a
     /// revocation made on another instance reaches this one within one
-    /// [`crate::RevocationRefresher::interval`]. If the host never spawns
-    /// it, or it stops, the list holds only the revocations made through
-    /// this instance since it started: they are local to this instance
-    /// and lost on restart, and a token revoked on another instance, or
-    /// before this one restarted, is accepted until its `exp`.
+    /// [`crate::RevocationRefresher::interval`]. If it stops after its
+    /// first successful poll, the list holds only what that poll read and
+    /// the revocations made through this instance since, and a token
+    /// revoked on another instance after it stopped is accepted until its
+    /// `exp`. If it is never spawned, every bearer request is 503.
     #[default]
     FallBackToExp,
-    /// Refuse every bearer request with 503 until a poll succeeds.
+    /// Refuse every bearer request with 503 until a poll succeeds again.
     ///
-    /// A list never polled is stale, so from start-up until the
-    /// handle's [`crate::RevocationRefresher`] first reads the store
+    /// As with either choice, from start-up until the handle's
+    /// [`crate::RevocationRefresher`] first reads the store
     /// ([`crate::Janiform::revocations_ready`]) every bearer request is
-    /// 503; and if the refresher is never spawned or stops, every one is
-    /// 503 once the list is older than the maximum trusted age.
+    /// 503; and if the refresher stops, every one is 503 once the list is
+    /// older than the maximum trusted age.
     FailClosed,
 }
 

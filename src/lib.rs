@@ -445,13 +445,14 @@ impl Janiform {
     /// Another handle sharing the grant store refuses them from its
     /// refresher's next successful poll, within one
     /// [`RevocationRefresher::interval`] while its
-    /// [`Janiform::revocation_refresher`] runs. A handle whose refresher
-    /// is never spawned, or has stopped, does not see the revocation:
-    /// with [`StaleRevocations::FallBackToExp`] it accepts a revoked
-    /// access token until its `exp`, and this handle's own refusal is lost
-    /// on restart; with [`StaleRevocations::FailClosed`] it answers every
-    /// bearer request 503 once its list is older than the maximum trusted
-    /// age. No instance refreshes a revoked grant, since that is the
+    /// [`Janiform::revocation_refresher`] runs. A handle whose list has
+    /// never refreshed answers every bearer request 503, under either
+    /// [`StaleRevocations`]. One whose refresher stopped before the
+    /// revocation was written does not see it: with
+    /// [`StaleRevocations::FallBackToExp`] it accepts the revoked access
+    /// token until its `exp`; with [`StaleRevocations::FailClosed`] it
+    /// answers every bearer request 503 once its list is older than the
+    /// maximum trusted age. No instance refreshes a revoked grant, since that is the
     /// store's record. A `Revoke` record follows the
     /// revocation (D27).
     ///
@@ -566,10 +567,9 @@ impl Janiform {
     /// A failed poll does not make the list ready; with no refresher
     /// running this never resolves. It proves the first read only: once
     /// resolved it stays so, and it does not see a refresher that stops
-    /// later, or polls that fail from then on. Until it resolves, a
-    /// [`StaleRevocations::FailClosed`] handle answers every bearer
-    /// request 503, and a [`StaleRevocations::FallBackToExp`] handle
-    /// refuses only the revocations made through it.
+    /// later, or polls that fail from then on. Until it resolves, the
+    /// handle answers every bearer request 503, with either
+    /// [`StaleRevocations`].
     ///
     /// # Errors
     ///

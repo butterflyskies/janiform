@@ -99,6 +99,18 @@ async fn whoami(who: Principal) -> Result<String, StatusCode> {
     Ok(format!("{}\n{}", who.subject.as_str(), who.issuer.as_str()))
 }
 
+/// Polls `jf`'s revocation list once, by hand, as its refresher's first
+/// tick would: a list never refreshed refuses every bearer request, in
+/// either choice of [`crate::StaleRevocations`].
+pub(crate) async fn refresh_once(jf: &Janiform, clock: &Arc<dyn Clock>) {
+    let server = jf.authorization_server.as_deref().unwrap();
+    server
+        .revocations
+        .poll(&*server.grants, clock.now(), clock.monotonic())
+        .await
+        .unwrap();
+}
+
 pub(crate) async fn host(
     store: Arc<dyn SigningKeyStore>,
     clock: Arc<ManualClock>,
@@ -129,6 +141,7 @@ pub(crate) async fn host(
         store,
     )
     .unwrap();
+    refresh_once(&jf, &clock).await;
     let mut servers = Vec::new();
     for (i, resource) in RESOURCES.into_iter().enumerate() {
         let mut pr = ProtectedResource::new(resource);

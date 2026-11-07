@@ -119,6 +119,15 @@ async fn router_aged(hang: bool, age: Duration) -> (Router, Arc<HangingStore>) {
     (router, store)
 }
 
+/// Refreshes `jf`'s revocation list once and stops its refresher: a list
+/// never refreshed refuses every bearer request.
+async fn refresh_once(jf: &Janiform) {
+    let task = tokio::spawn(jf.revocation_refresher().unwrap().run());
+    jf.revocations_ready().await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
 /// A token naming key id `x` with `claims`, and a zero signature.
 fn token_with(claims: &str) -> String {
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -316,6 +325,7 @@ async fn after_another_instance_rotated() -> (Router, Arc<HangingStore>) {
         store.clone(),
     )
     .unwrap();
+    refresh_once(&jf).await;
     let rs = jf
         .resource_server(&ProtectedResource::new(RESOURCE))
         .await
