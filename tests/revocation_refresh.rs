@@ -3,7 +3,8 @@
 //! made through one reaches the other's validators at the other's next
 //! tick when its refresher runs, and is accepted there until the token's
 //! `exp` when it does not (invariant 47). The handle gives one refresher
-//! at a time.
+//! at a time, and `revocations_ready` resolves once its refresher has
+//! read the store.
 //!
 //! Each test runs on tokio's paused clock, with the hosts' `ManualClock`
 //! moved beside it.
@@ -94,7 +95,10 @@ async fn a_revocation_on_one_handle_reaches_the_other_through_its_refresher() {
     let refresher = two.jf.revocation_refresher().unwrap();
     let every = refresher.interval();
     let task = tokio::spawn(refresher.run());
-    settle().await;
+    tokio::time::timeout(every, two.jf.revocations_ready())
+        .await
+        .expect("ready from the refresher's first tick")
+        .unwrap();
     let token = service_token(&one, "t1").await;
     assert_eq!(whoami(&two, &token).await, StatusCode::OK);
     revoke_indexer(&one).await;
@@ -145,10 +149,10 @@ async fn a_handle_gives_one_refresher_at_a_time() {
     assert!(one.jf.revocation_refresher().is_ok());
 }
 
-/// Without an authorization server a handle holds no list and gives no
-/// refresher.
-#[test]
-fn a_handle_without_an_authorization_server_gives_no_refresher() {
+/// Without an authorization server a handle holds no list: it gives no
+/// refresher, and has no list to wait for.
+#[tokio::test]
+async fn a_handle_without_an_authorization_server_gives_no_refresher() {
     let jf = janiform::Janiform::new(
         janiform::Config {
             provider: janiform::ProviderConfig::new(
@@ -165,5 +169,9 @@ fn a_handle_without_an_authorization_server_gives_no_refresher() {
     assert_eq!(
         jf.revocation_refresher().err(),
         Some(RevocationsError::NotConfigured)
+    );
+    assert_eq!(
+        jf.revocations_ready().await,
+        Err(RevocationsError::NotConfigured)
     );
 }

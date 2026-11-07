@@ -543,6 +543,40 @@ impl Janiform {
             .ok_or(RevocationsError::RefresherTaken)
     }
 
+    /// Resolves once this handle's revocation list has read the grant
+    /// store successfully for the first time, at once if it already has:
+    /// a host awaits it at start-up, after spawning the refresher, before
+    /// it serves bearer requests.
+    ///
+    /// ```no_run
+    /// # async fn host(jf: janiform::Janiform) -> Result<(), janiform::RevocationsError> {
+    /// tokio::spawn(jf.revocation_refresher()?.run());
+    /// jf.revocations_ready().await?;
+    /// // …now serve.
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A failed poll does not make the list ready; with no refresher
+    /// running this never resolves. It proves the first read only: once
+    /// resolved it stays so, and it does not see a refresher that stops
+    /// later, or polls that fail from then on. Until it resolves, a
+    /// [`StaleRevocations::FallBackToExp`] handle refuses only the
+    /// revocations made through it.
+    ///
+    /// # Errors
+    ///
+    /// [`RevocationsError::NotConfigured`] without
+    /// [`Janiform::with_authorization_server`], at once.
+    pub async fn revocations_ready(&self) -> Result<(), RevocationsError> {
+        let server = self
+            .authorization_server
+            .as_ref()
+            .ok_or(RevocationsError::NotConfigured)?;
+        server.revocations.ready().await;
+        Ok(())
+    }
+
     /// The layer that attaches a [`Principal`] to requests carrying a valid
     /// session cookie, and nothing otherwise. It never rejects.
     pub fn layer(&self) -> PrincipalLayer {

@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
+use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
 use crate::clock::Clock;
@@ -74,6 +75,9 @@ pub(crate) struct RevocationList {
     bound: usize,
     /// The current snapshot.
     held: ArcSwap<Held>,
+    /// `true` from the first successful poll on, when `polled` is first
+    /// `Some`: what [`RevocationList::ready`] waits for.
+    ready: watch::Sender<bool>,
     /// Whether a [`RevocationRefresher`] of this list is alive: at most
     /// one is, so a host that takes it twice does not poll twice.
     driven: AtomicBool,
@@ -170,6 +174,7 @@ impl RevocationList {
             stale,
             bound,
             held: ArcSwap::from_pointee(Held::default()),
+            ready: watch::Sender::new(false),
             driven: AtomicBool::new(false),
         }
     }
@@ -181,7 +186,8 @@ impl RevocationList {
     ///
     /// # Errors
     ///
-    /// The store's error; the list is unchanged.
+    /// The store's error; the list is unchanged, and a list not yet
+    /// ready stays so.
     pub(crate) async fn poll(
         &self,
         store: &dyn GrantStore,
@@ -204,8 +210,19 @@ impl RevocationList {
             Arc::new(new)
         });
         drop(next);
+        // Only here, after the store answered and the snapshot holds it.
+        self.ready.send_replace(true);
         self.check_bound(self.held.load().live_at(now));
         Ok(())
+    }
+
+    /// Resolves once a poll has succeeded, at once if one already has. A
+    /// failed poll does not resolve it.
+    pub(crate) async fn ready(&self) {
+        let mut ready = self.ready.subscribe();
+        // `wait_for` fails only once the sender is dropped, and it is this
+        // list's own field, alive while `self` is borrowed.
+        let _ = ready.wait_for(|ready| *ready).await;
     }
 
     /// This list's refresher over `store` on `clock`, or `None` while
@@ -364,6 +381,9 @@ impl RevocationRefresher {
     /// the list keeps what it held, and its age (invariant 47). A poll
     /// slower than the interval delays the next tick rather than
     /// bunching the ticks it missed.
+    ///
+    /// The first successful poll makes the list ready
+    /// ([`crate::Janiform::revocations_ready`]).
     pub async fn run(self) {
         let mut ticks = tokio::time::interval(self.interval());
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -380,7 +400,8 @@ impl RevocationRefresher {
     }
 }
 
-/// A handle could not give its revocation refresher.
+/// A handle could not give its revocation refresher, or wait for its
+/// revocation list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RevocationsError {
     /// No authorization server is configured on this handle, so it holds
@@ -433,7 +454,10 @@ mod tests {
     //! (`a_failed_poll_does_not_end_the_refresher`, and
     //! `tests/revocation_refresh.rs`); an interval of the maximum age or
     //! longer (`a_driven_list_is_never_stale`); a failed poll that ends
-    //! the loop (`a_failed_poll_does_not_end_the_refresher`).
+    //! the loop (`a_failed_poll_does_not_end_the_refresher` and
+    //! `readiness_waits_for_the_first_successful_poll`); readiness
+    //! signalled on any attempt, not only a successful one
+    //! (`readiness_waits_for_the_first_successful_poll`).
 
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1116,5 +1140,66 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(l.refresher(store, clock).is_some());
+    }
+
+    /// The list is ready from its first successful poll, not from a failed
+    /// one: with the store down for the refresher's first two ticks,
+    /// readiness has not resolved after either, and resolves after the
+    /// third, which succeeds. Once ready it stays so, and a later waiter
+    /// resolves at once.
+    #[tokio::test(start_paused = true)]
+    async fn readiness_waits_for_the_first_successful_poll() {
+        // Invariant 47.
+        let store = Arc::new(Flaky::default());
+        store.down.store(true, Ordering::SeqCst);
+        let clock = Arc::new(ManualClock::new(at(T0)));
+        let l = Arc::new(list(StaleRevocations::FailClosed));
+        let r = l.refresher(store.clone(), clock.clone()).unwrap();
+        let every = r.interval();
+        let task = tokio::spawn(r.run());
+        let waiter = {
+            let l = l.clone();
+            tokio::spawn(async move { l.ready().await })
+        };
+        settle().await;
+        assert!(!waiter.is_finished(), "not ready after a failed first tick");
+        advance(&clock, every).await;
+        assert!(
+            !waiter.is_finished(),
+            "not ready after a second failed tick"
+        );
+        store.down.store(false, Ordering::SeqCst);
+        advance(&clock, every).await;
+        tokio::time::timeout(every, waiter)
+            .await
+            .expect("ready after the tick that read the store")
+            .unwrap();
+        store.down.store(true, Ordering::SeqCst);
+        advance(&clock, every).await;
+        tokio::time::timeout(Duration::from_millis(1), l.ready())
+            .await
+            .expect("still ready after a later failed poll: it proves the first read only");
+        task.abort();
+    }
+
+    /// A poll by hand makes the list ready too, and a failed one does not.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_poll_by_hand_does_not_make_the_list_ready() {
+        // Invariant 47.
+        let store = Flaky::default();
+        store.down.store(true, Ordering::SeqCst);
+        let l = list(StaleRevocations::FailClosed);
+        assert!(l.poll(&store, at(T0), mono(0)).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), l.ready())
+                .await
+                .is_err(),
+            "not ready after a failed poll"
+        );
+        store.down.store(false, Ordering::SeqCst);
+        l.poll(&store, at(T0), mono(1)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), l.ready())
+            .await
+            .expect("ready after a successful poll");
     }
 }

@@ -20,6 +20,12 @@ release has to change.
   `RevocationsError::RefresherTaken`, and one without an authorization
   server `RevocationsError::NotConfigured`. tokio's `time` feature is
   now on, which adds no crate to the tree.
+- `Janiform::revocations_ready()`, async, answering `Result<(),
+  RevocationsError>` (#71, Decision 1): it resolves once the handle's
+  revocation list has first read the grant store successfully, and a
+  failed poll does not resolve it. It proves that first read only: it
+  does not see a refresher that stops later. Without an authorization
+  server, `RevocationsError::NotConfigured` at once.
 - Refresh and revocation (#25 increment 5; invariants 44 to 50 and D74
   to D76, proposed). `grant_type=refresh_token` at `/token`, rotating
   on every use, a used token revoking its grant even once expired (D11);
