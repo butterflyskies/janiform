@@ -137,8 +137,7 @@ fn with_authorization_server_refuses_a_zero_key_ring_deadline() {
     );
 }
 
-/// Either choice for a stale revocation list is accepted: fail-closed
-/// is no longer refused at start-up now that the list has a refresher
+/// Either choice for a stale revocation list is accepted at start-up
 /// (#71, Decision 1).
 #[test]
 fn with_authorization_server_accepts_either_stale_revocations_choice() {

@@ -517,8 +517,9 @@ impl Janiform {
     /// # async fn host(jf: janiform::Janiform) -> Result<(), janiform::RevocationsError> {
     /// let refresher = jf.revocation_refresher()?;
     /// let task = tokio::spawn(refresher.run());
-    /// // …and at shutdown:
+    /// // …and at shutdown: abort, then await, so the refresher is dropped.
     /// task.abort();
+    /// let _ = task.await;
     /// # Ok(())
     /// # }
     /// ```
@@ -537,8 +538,10 @@ impl Janiform {
     /// [`RevocationsError::NotConfigured`] without
     /// [`Janiform::with_authorization_server`];
     /// [`RevocationsError::RefresherTaken`] while a refresher this method
-    /// gave is alive. Dropping it, or the task running it, frees the
-    /// handle to give another, so a host can restart one it stopped.
+    /// gave is alive. To restart one, the host aborts the task and awaits
+    /// its handle before taking another: dropping the `JoinHandle` leaves
+    /// the task running, and `abort()` cancels it asynchronously, so a
+    /// take right after `abort()` can still be `RefresherTaken`.
     pub fn revocation_refresher(&self) -> Result<RevocationRefresher, RevocationsError> {
         let server = self
             .authorization_server

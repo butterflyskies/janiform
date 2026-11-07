@@ -9,8 +9,9 @@
 //!
 //! What drives the poll is a [`RevocationRefresher`] (#71, Decision 1):
 //! janiform owns its timing, polling every [`refresh_interval`], and the
-//! host spawns it on its own runtime and owns its shutdown, by dropping
-//! or aborting the task. It is the one way a host refreshes the list;
+//! host spawns it on its own runtime and owns its shutdown: it aborts the
+//! task, and awaits its handle before taking another refresher. It is the
+//! one way a host refreshes the list;
 //! [`RevocationList::poll`] stays crate-internal, and the tests of the
 //! list call it themselves.
 //!
@@ -351,8 +352,12 @@ pub(crate) fn refresh_interval(max_age: Duration) -> Duration {
 
 /// The driver of a handle's revocation list (#71, Decision 1), from
 /// [`crate::Janiform::revocation_refresher`]: the host spawns
-/// [`RevocationRefresher::run`] on its tokio runtime, and drops or aborts
-/// the task to stop it. It is the one way the list is refreshed.
+/// [`RevocationRefresher::run`] on its tokio runtime, and stops it by
+/// aborting the task and awaiting its handle. Dropping the `JoinHandle`
+/// does not stop it: the task runs on, detached. It is the one way the
+/// list is refreshed. The runtime needs its timer (`enable_time`):
+/// without it the task panics at its first tick, the refresher is
+/// dropped, and [`crate::Janiform::revocations_ready`] never resolves.
 ///
 /// While it runs, a revocation made on another instance sharing the
 /// grant store reaches this handle's validators within one
@@ -366,8 +371,11 @@ pub(crate) fn refresh_interval(max_age: Duration) -> Duration {
 /// [`StaleRevocations::FailClosed`] it answers every bearer request 503
 /// once its list is older than the maximum trusted age.
 ///
-/// At most one refresher of a handle is alive at a time: dropping it, or
-/// the task running it, frees the handle to give another.
+/// At most one refresher of a handle is alive at a time. It is freed
+/// when it is dropped: a refresher never run, or the task running it once
+/// that task has ended. `abort()` cancels the task asynchronously, so
+/// await its handle before taking another; a take right after `abort()`
+/// can still be [`RevocationsError::RefresherTaken`].
 pub struct RevocationRefresher {
     list: Arc<RevocationList>,
     store: Arc<dyn GrantStore>,
@@ -416,8 +424,8 @@ pub enum RevocationsError {
     /// no revocation list.
     #[error("no authorization server is configured")]
     NotConfigured,
-    /// The handle's refresher is alive: taken before, and neither it nor
-    /// the task running it dropped yet.
+    /// The handle's refresher is alive: taken before, and not yet
+    /// dropped, nor the task running it ended.
     #[error("the revocation list's refresher is already taken")]
     RefresherTaken,
 }
@@ -1135,8 +1143,8 @@ mod tests {
     }
 
     /// A list gives one refresher at a time: a second while the first is
-    /// alive is `None`, and dropping the first, or the task that ran it,
-    /// frees the list to give another.
+    /// alive is `None`, and dropping the first, or aborting the task that
+    /// runs it and awaiting it, frees the list to give another.
     #[tokio::test]
     async fn a_list_gives_one_refresher_at_a_time() {
         let store: Arc<dyn GrantStore> = Arc::new(MemoryGrantStore::default());

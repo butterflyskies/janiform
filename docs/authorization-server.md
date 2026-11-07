@@ -779,8 +779,13 @@ clients into a login loop.
 **What drives the poll** (**Decided**, #71, Decision 1). The handle gives the host a
 refresher, `Janiform::revocation_refresher()`, and the host spawns it
 (`tokio::spawn(refresher.run())`): janiform owns the timing, the host
-its runtime and the refresher's shutdown, by dropping or aborting the
-task. It is the one way the list is refreshed. It polls at once, then
+its runtime and the refresher's shutdown: it aborts the task, and
+awaits its handle before taking another refresher, since dropping a
+tokio `JoinHandle` leaves the task running and `abort()` cancels it
+asynchronously. The runtime needs its timer: under one built without
+`enable_time` the task panics at its first tick and
+`revocations_ready()` never resolves. It is the one way the list is
+refreshed. It polls at once, then
 every `RevocationRefresher::interval()`, a third of the maximum
 trusted age (10 s at the default 30 s), so a healthy list is never
 stale and one failed poll does not make it so; a failed poll is

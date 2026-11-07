@@ -225,8 +225,8 @@ async fn a_fall_back_list_that_has_never_refreshed_refuses() {
 }
 
 /// A handle gives one refresher at a time: a second take while the first
-/// is alive is `RefresherTaken`, and aborting the task that runs it frees
-/// the handle to give another.
+/// is alive is `RefresherTaken`, and aborting the task that runs it, then
+/// awaiting it, frees the handle to give another.
 #[tokio::test(start_paused = true)]
 async fn a_handle_gives_one_refresher_at_a_time() {
     let (one, _two) = two_hosts().await;

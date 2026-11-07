@@ -11,7 +11,12 @@ release has to change.
   `Janiform::revocation_refresher()` answers `Result<RevocationRefresher,
   RevocationsError>`; the host spawns `RevocationRefresher::run` on its
   tokio runtime (`tokio::spawn(refresher.run())`) and stops it by
-  dropping or aborting the task. It polls the grant store's revocations
+  aborting the task and awaiting its handle before taking another
+  refresher: dropping the `JoinHandle` leaves the task running, and
+  `abort()` cancels it asynchronously, so a take right after `abort()`
+  can still be `RefresherTaken`. Under a runtime built without
+  `enable_time` the task panics at its first tick, and
+  `revocations_ready` never resolves. It polls the grant store's revocations
   at once and then every `RevocationRefresher::interval()`, a third of
   `revocation_max_age` (10 s at the default 30 s) and at least 1 ms; a
   failed poll is logged at `warn` and retried at the next tick. It is
