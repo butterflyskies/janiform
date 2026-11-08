@@ -690,10 +690,15 @@ cargo deny check                                      # advisories, bans, licens
   `cargo deny check` before pushing. CI runs it.
 - Only crates.io is allowed. Unknown registries and git dependencies are
   denied (`deny.toml` `[sources]`).
-- `tokio` is a normal dependency with the `sync` feature only, for the
-  key refresh mutex; `tokio` already reaches hosts through `reqwest`, and
-  axum's `tokio` feature stays dev-only (ADR-0008). Do not widen its
-  features in `[dependencies]`.
+- `tokio` is a normal dependency with the `sync`, `time` and `rt`
+  features only: `sync` for the key refresh mutex (ADR-0008) and the
+  key set owners' ask and answer, `time` for the revocation list's poll
+  (#71), `rt` to spawn and abort the key set owners that the host
+  starts and stops (ADR-0018; `rt` enters `Cargo.toml` with the code
+  that spawns them). `tokio` already reaches hosts through `reqwest`,
+  and axum's `tokio` feature
+  stays dev-only (ADR-0008). Do not widen its features in
+  `[dependencies]` beyond these without an ADR.
 - Duplicate versions are a warning, not an error (`multiple-versions =
   "warn"`). Do not add to them without reason.
 - Advisory ignores need a written reason and a review date, both in
