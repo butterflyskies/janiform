@@ -19,6 +19,8 @@ use sha2::Digest as _;
 
 use crate::BoxFut;
 
+pub(crate) mod contract;
+
 /// The fixed 16-byte PKCS#8 DER prefix of an Ed25519 private key (RFC 8410,
 /// section 7); the 32-byte seed follows it.
 const PKCS8_ED25519_PREFIX: [u8; 16] = [
@@ -256,7 +258,10 @@ pub enum KeyStoreError {
 }
 
 /// Host-supplied storage for the authorization server's key ring
-/// (ADR-0012). Every instance of the host shares one.
+/// (ADR-0012). Every instance of the host shares one. A host's store is
+/// held to [`crate::signing_key_store_contract`], which janiform runs
+/// against [`MemorySigningKeyStore`], from a test of the host's own
+/// (ADR-0003).
 ///
 /// Methods return boxed futures so the trait is dyn-compatible and can be
 /// held as `Arc<dyn SigningKeyStore>`.

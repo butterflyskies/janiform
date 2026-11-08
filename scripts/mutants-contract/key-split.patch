@@ -1,0 +1,27 @@
+--- a/src/keys.rs	2026-11-07 18:24:48.650543309 -0800
++++ b/src/keys.rs	2026-11-07 18:24:48.650708810 -0800
+@@ -326,16 +326,15 @@
+         expected_generation: u64,
+         ring: KeyRing,
+     ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
+-        let outcome = {
+-            let mut stored = self.ring();
+-            if stored.generation == expected_generation {
+-                *stored = ring;
+-                CompareAndSet::Replaced
+-            } else {
+-                CompareAndSet::Conflict
++        let matches = self.ring().generation == expected_generation;
++        Box::pin(async move {
++            if !matches {
++                return Ok(CompareAndSet::Conflict);
+             }
+-        };
+-        Box::pin(async move { Ok(outcome) })
++            { let mut y = false; std::future::poll_fn(move |cx| if y { std::task::Poll::Ready(()) } else { y = true; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await; }
++            *self.ring() = ring;
++            Ok(CompareAndSet::Replaced)
++        })
+     }
+ }
+ 

@@ -24,13 +24,14 @@
 
 mod common;
 
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use janiform::{
     grant_store_contract, BoxFut, ClientId, CodePut, CodeRecord, CodeTake, ContractCaps,
-    GrantActivation, GrantId, GrantStore, GrantStoreError, IssuerId, MemoryGrantStore,
-    RefreshIssue, RefreshRotation, Revocation, SubjectId, TokenDigest,
+    ContractRun, ContractStores, GrantActivation, GrantId, GrantStore, GrantStoreError, IssuerId,
+    MemoryGrantStore, RefreshIssue, RefreshRotation, Revocation, SubjectId, TokenDigest,
 };
 
 const T0: u64 = 2_000_000_000;
@@ -56,10 +57,16 @@ fn memory() -> MemoryGrantStore {
         .with_principal_total_code_cap(CAPS.codes_per_principal_total)
 }
 
+/// Two handles onto `store`, one object, as the contract's `open`
+/// answers them, for a store that cannot be opened again.
+/// The memory store's `open` cannot fail.
+fn both(store: Arc<dyn GrantStore>) -> Result<ContractStores<dyn GrantStore>, Infallible> {
+    Ok(ContractStores::new([store.clone(), store]).without_restart())
+}
+
 /// Two handles onto one fresh memory store.
-fn open_memory() -> [Arc<dyn GrantStore>; 2] {
-    let store: Arc<dyn GrantStore> = Arc::new(memory());
-    [store.clone(), store]
+async fn open_memory() -> Result<ContractStores<dyn GrantStore>, Infallible> {
+    both(Arc::new(memory()))
 }
 
 // ----- The host's harness (invariants 20, 30) -----
@@ -69,7 +76,66 @@ fn open_memory() -> [Arc<dyn GrantStore>; 2] {
 async fn the_memory_store_passes_the_host_contract() {
     // Invariants 20, 21, 30, 45 and 46, through the harness.
     let got = grant_store_contract(open_memory, CAPS).await;
-    assert_eq!(got, Ok(()));
+    // The memory store cannot be opened again on its data, and says so:
+    // the restart case is the one not run.
+    assert_eq!(
+        got,
+        Ok(ContractRun {
+            not_run: vec!["restart"]
+        })
+    );
+    assert!(!got.unwrap().is_complete());
+}
+
+/// At a grant cap of two the memory store passes too, and the cases that
+/// reach every grant of a client or a principal still run, with one
+/// `Active` grant and one `Pending` (review 2977, P3, the Security lens's):
+/// `rs-one-grant` survived here when they went to `not_run`.
+#[tokio::test]
+async fn the_memory_store_passes_the_host_contract_at_a_grant_cap_of_two() {
+    let caps = ContractCaps { grants: 2, ..CAPS };
+    let got = grant_store_contract(
+        || async move {
+            both(Arc::new(
+                MemoryGrantStore::default()
+                    .with_caps(caps.codes_per_client, caps.grants)
+                    .with_principal_code_cap(caps.codes_per_principal)
+                    .with_principal_total_code_cap(caps.codes_per_principal_total),
+            ))
+        },
+        caps,
+    )
+    .await;
+    assert_eq!(
+        got,
+        Ok(ContractRun {
+            not_run: vec!["restart"]
+        })
+    );
+}
+
+/// A store whose `open` says neither that it can be reopened nor that it
+/// cannot fails the restart case, so a host's run that skipped it never
+/// reads as a pass (review 2970, P2-4).
+#[tokio::test]
+async fn a_store_that_says_nothing_of_a_restart_fails_the_restart_case() {
+    let failures = grant_store_contract(
+        || async {
+            let s: Arc<dyn GrantStore> = Arc::new(memory());
+            Ok::<_, Infallible>(ContractStores::new([s.clone(), s]))
+        },
+        CAPS,
+    )
+    .await
+    .unwrap_err();
+    let cases: Vec<_> = failures.iter().map(|f| f.case).collect();
+    assert_eq!(cases, ["restart"], "{failures:?}");
+    assert!(
+        failures[0]
+            .detail
+            .contains("neither with_reopen nor without_restart"),
+        "{failures:?}"
+    );
 }
 
 /// A store whose rotation answers `Rotated` where it found a reuse.
@@ -475,14 +541,13 @@ wrapper!(ForgetsRevoked);
 wrapper!(SkipsARacingRevoke);
 wrapper!(UnansweredReuse);
 
-fn unanswered(kind: Unanswered) -> [Arc<dyn GrantStore>; 2] {
-    let s: Arc<dyn GrantStore> = Arc::new(UnansweredReuse(
+async fn unanswered(kind: Unanswered) -> Result<ContractStores<dyn GrantStore>, Infallible> {
+    both(Arc::new(UnansweredReuse(
         memory(),
         kind,
         Mutex::default(),
         Mutex::default(),
-    ));
-    [s.clone(), s]
+    )))
 }
 
 /// A store that forgets a revoked grant at once, as D47 lets it, passes
@@ -491,11 +556,8 @@ fn unanswered(kind: Unanswered) -> [Arc<dyn GrantStore>; 2] {
 #[tokio::test]
 async fn the_contract_accepts_a_store_that_forgets_a_revoked_grant() {
     // D47 against invariants 20 and 47, the harness's own check.
-    let open = || -> [Arc<dyn GrantStore>; 2] {
-        let s: Arc<dyn GrantStore> = Arc::new(ForgetsRevoked(memory()));
-        [s.clone(), s]
-    };
-    assert_eq!(grant_store_contract(open, CAPS).await, Ok(()));
+    let open = || async { both(Arc::new(ForgetsRevoked(memory()))) };
+    assert!(grant_store_contract(open, CAPS).await.is_ok());
 }
 
 /// A store whose rotation is not single-use fails the contract, in a
@@ -503,10 +565,7 @@ async fn the_contract_accepts_a_store_that_forgets_a_revoked_grant() {
 #[tokio::test]
 async fn the_contract_fails_a_store_whose_rotation_is_not_single_use() {
     // Invariant 20, the harness's own check.
-    let open = || -> [Arc<dyn GrantStore>; 2] {
-        let s: Arc<dyn GrantStore> = Arc::new(LaxRotation(memory()));
-        [s.clone(), s]
-    };
+    let open = || async { both(Arc::new(LaxRotation(memory()))) };
     let failures = grant_store_contract(open, CAPS).await.unwrap_err();
     assert!(
         failures.iter().any(|f| f.case.contains("refresh")),
@@ -520,13 +579,12 @@ async fn the_contract_fails_a_store_whose_rotation_is_not_single_use() {
 #[tokio::test]
 async fn the_contract_fails_a_store_that_skips_a_racing_revoke() {
     // Invariant 20 under D47, the harness's own check (review 2939).
-    let open = || -> [Arc<dyn GrantStore>; 2] {
-        let s: Arc<dyn GrantStore> = Arc::new(SkipsARacingRevoke(
+    let open = || async {
+        both(Arc::new(SkipsARacingRevoke(
             memory(),
             Mutex::default(),
             Mutex::default(),
-        ));
-        [s.clone(), s]
+        )))
     };
     let failures = grant_store_contract(open, CAPS).await.unwrap_err();
     assert!(
@@ -570,10 +628,7 @@ async fn the_contract_fails_a_store_that_skips_a_first_reuse() {
 #[tokio::test]
 async fn the_contract_fails_a_store_that_ignores_its_code_caps() {
     // Invariant 30, the harness's own check.
-    let open = || -> [Arc<dyn GrantStore>; 2] {
-        let s: Arc<dyn GrantStore> = Arc::new(NoCodeCap(memory()));
-        [s.clone(), s]
-    };
+    let open = || async { both(Arc::new(NoCodeCap(memory()))) };
     let failures = grant_store_contract(open, CAPS).await.unwrap_err();
     assert!(
         failures.iter().any(|f| f.case.contains("cap")),
@@ -1176,4 +1231,47 @@ async fn a_fresh_take_answers_the_generation_it_recorded() {
         .await
         .unwrap();
     assert_eq!(take(2).await, revoked.generation);
+}
+
+/// An `open` that fails, as a store that cannot connect does, fails every
+/// case by name with its error, the restart case included, and panics
+/// nothing.
+#[tokio::test]
+async fn an_open_that_fails_fails_each_case_with_its_error() {
+    let failures = grant_store_contract(
+        || async { Err::<ContractStores<dyn GrantStore>, _>("down") },
+        CAPS,
+    )
+    .await
+    .unwrap_err();
+    assert!(failures.len() > 1, "{failures:?}");
+    assert!(
+        failures.iter().all(|f| f.detail == "open failed: down"),
+        "{failures:?}"
+    );
+    assert_eq!(failures.last().map(|f| f.case), Some("restart"));
+}
+
+/// An `open` that fails once fails only the case it was opened for: the
+/// cases after it open again and pass (review 2969).
+#[tokio::test]
+async fn an_open_that_fails_once_fails_only_that_case() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let failures = grant_store_contract(
+        || {
+            let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    return Err("down once");
+                }
+                both(Arc::new(memory())).map_err(|e| match e {})
+            }
+        },
+        CAPS,
+    )
+    .await
+    .unwrap_err();
+    let cases: Vec<_> = failures.iter().map(|f| f.case).collect();
+    assert_eq!(cases, ["assertion_single_use"], "{failures:?}");
+    assert_eq!(failures[0].detail, "open failed: down once");
 }

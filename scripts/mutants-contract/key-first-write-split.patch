@@ -1,0 +1,34 @@
+--- a/src/keys.rs	2026-11-07 19:49:26.307766824 -0800
++++ b/src/keys.rs	2026-11-07 19:49:26.329311822 -0800
+@@ -326,16 +326,26 @@
+         expected_generation: u64,
+         ring: KeyRing,
+     ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
+-        let outcome = {
++        // Mutant: the first write of a never-written store compares under
++        // the lock and stores after an await (the empty-table INSERT path).
++        let matches = self.ring().generation == expected_generation;
++        Box::pin(async move {
++            if !matches {
++                return Ok(CompareAndSet::Conflict);
++            }
++            if expected_generation == 0 {
++                { let mut y = false; std::future::poll_fn(move |cx| if y { std::task::Poll::Ready(()) } else { y = true; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await; }
++                *self.ring() = ring;
++                return Ok(CompareAndSet::Replaced);
++            }
+             let mut stored = self.ring();
+             if stored.generation == expected_generation {
+                 *stored = ring;
+-                CompareAndSet::Replaced
++                Ok(CompareAndSet::Replaced)
+             } else {
+-                CompareAndSet::Conflict
++                Ok(CompareAndSet::Conflict)
+             }
+-        };
+-        Box::pin(async move { Ok(outcome) })
++        })
+     }
+ }
+ 

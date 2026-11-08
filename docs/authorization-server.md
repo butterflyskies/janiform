@@ -1679,7 +1679,8 @@ rule ends it.
     redemption, whose code the take has spent. A caller whose clock is more than 60 s
     behind the store's moves no bucket while correctly clocked callers
     charge (D12a, D35; `tests/token_issuance.rs`,
-    `tests/token_issuance_clock.rs`, `tests/grant_store.rs`; D57:
+    `tests/token_issuance_clock.rs`, `tests/grant_store.rs` and the
+    `GrantStore` contract's issuance cases; D57:
     `ten_cimd_ids_of_one_principal_hold_one_share` in
     `src/cimd/flow.rs`).
 
@@ -1872,6 +1873,60 @@ in its model test's module doc.
     no longer have, or the server no longer issues for, is
     `invalid_target`. A client no longer registered is `invalid_client`
     at step 1. A refresh never widens a grant.
+
+**Stores (increment 6)**
+
+Proposed with increment 6, the Postgres store (D30). Through D30 the
+increment proves the store halves of 10, 11, 20, 21, 23, 30, 31, 43,
+45 and 46 against Postgres, through the same contract the memory store
+passes; these are new. 51 and 52 are cases of that contract, so every
+backend that runs it is held to them, the memory store included as far
+as it can be (52 needs a store that can be reopened, which the memory
+store cannot). 53 to 56 are the adapter's own. 56 holds only as the
+driver choice is decided. Tier 1 (ADR-0003) is marked; each tier-1
+invariant records its mutant in its model test's module doc.
+
+51. (tier 1) A poll of the revocation list never answers a cursor past
+    an entry that poll did not return, with writers on separate
+    connections committing concurrently: every entry written is
+    returned by some poll of a chain of polls that starts from no
+    cursor and passes each answer's cursor to the next, unless it is
+    no longer live when the poll that would return it runs. A sequence
+    alone does not give this: its numbers are handed out in one order
+    and committed in another.
+52. (tier 1) After every handle of a store is dropped and the store is
+    opened again on the same data, every operation answers as a store
+    that was never interrupted would: codes and their tombstones,
+    grants and their state, refresh tokens and used digests, subject
+    generations and `live_until`, the revocation list and its cursor,
+    the issuance buckets and each instance's give-way, used assertion
+    `jti`s, remembered consents, and the key ring with its generation
+    (D30's restart). What the contract lets a store forget (D47; an
+    instance's dispute) may be forgotten across a restart too, and
+    nothing else.
+53. (tier 1) Errors are not answers (ADR-0012). A serialization
+    failure, a deadlock, a timeout or a lost connection is retried
+    within the call or answered as `GrantStoreError` or
+    `KeyStoreError`, never as `Unknown`, `Replayed`, `Conflict`,
+    `AtCapacity`, `Exhausted` or any other answer of the contract. A
+    call that fails leaves the store as it was before the call or as
+    it would be after it, never half-way.
+54. No store error and no log line of the adapter carries a key seed, a
+    token digest, a `jti` or any other value of a call. An error keeps
+    the backend's error code (for Postgres, the SQLSTATE) and the name
+    of the operation, never the server's detail text, which can echo
+    values. This extends invariants 7 and 13 to the new store.
+55. Values round-trip exactly: an instant keeps its nanoseconds, a
+    bound the memory store holds as never (one past what a `SystemTime`
+    can hold) stays never, and ids at their maximum lengths
+    (a 2,048-byte CIMD `client_id`, a 256-byte `jti`) and any UTF-8
+    come back unchanged. The adapter answers what `MemoryGrantStore`
+    answers for the same calls.
+56. (Conditional on the driver choice, open with the maintainer: the
+    host hands the adapter its connections.) No answer depends on the
+    session defaults of a connection the host hands over: its isolation
+    level, `search_path` or timeouts. Each call sets what it relies on
+    for its own transaction.
 
 **RFC 8725, JWT best current practices**
 

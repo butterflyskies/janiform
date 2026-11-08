@@ -1,0 +1,23 @@
+diff --git a/src/grants/contract/restart.rs b/src/grants/contract/restart.rs
+index 3fb3dfc..4ad1e03 100644
+--- a/src/grants/contract/restart.rs
++++ b/src/grants/contract/restart.rs
+@@ -695,18 +695,6 @@ pub(super) async fn restart(
+         CodeTake::AtCapacity,
+         "a take over the grant cap per client mae's client filled before the restart"
+     );
+-    ensure_eq!(
+-        ok(
+-            "put_code",
+-            c.put_code(
+-                code("rs-jack-over", "contract-client-jack", "jack"),
+-                at(T0 + 6)
+-            )
+-            .await
+-        )?,
+-        CodePut::AtCapacity,
+-        "a code over the code cap jack filled before the restart"
+-    );
+     ensure_eq!(
+         ok(
+             "put_code",

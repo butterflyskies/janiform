@@ -1,0 +1,38 @@
+--- a/src/grants.rs
++++ b/src/grants.rs
+@@ -1901,7 +1901,7 @@
+         client: &'a ClientId,
+         now: SystemTime,
+     ) -> BoxFut<'a, Result<Vec<Revocation>, GrantStoreError>> {
+-        let entries = {
++        let entries: Vec<Revocation> = {
+             let mut held = self.codes();
+             held.forget_dead_entries(now);
+             let theirs: Vec<GrantId> = held
+@@ -1910,18 +1910,19 @@
+                 .filter(|(_, g)| g.client == client.as_str() && g.state != GrantState::Revoked)
+                 .map(|(id, _)| id.clone())
+                 .collect();
+-            // A code issued before this step is never redeemed after it
+-            // (invariant 49); tombstones stay, as in `revoke_subject`.
+-            held.codes.retain(|_, slot| match slot {
+-                CodeSlot::Live(rec) => rec.client_id.as_str() != client.as_str(),
+-                CodeSlot::Redeemed { .. } => true,
+-            });
+             theirs
+                 .iter()
+                 .filter_map(|id| held.revoke(id, now))
+                 .collect()
+         };
+-        Box::pin(async move { Ok(entries) })
++        Box::pin(async move {
++            { let mut y = false; std::future::poll_fn(move |cx| if y { std::task::Poll::Ready(()) } else { y = true; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await; }
++            self.codes().codes.retain(|_, slot| match slot {
++                CodeSlot::Live(rec) => rec.client_id.as_str() != client.as_str(),
++                CodeSlot::Redeemed { .. } => true,
++            });
++            Ok(entries)
++        })
+     }
+ 
+     fn revoke_token<'a>(

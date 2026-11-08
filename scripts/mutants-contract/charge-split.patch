@@ -1,0 +1,39 @@
+--- a/src/grants.rs	2026-11-07 19:47:36.749615802 -0800
++++ b/src/grants.rs	2026-11-07 19:50:48.618049594 -0800
+@@ -1498,6 +1498,7 @@
+         instance: &'a InstanceId,
+         now: SystemTime,
+     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
++        let mut pending = None;
+         let outcome = {
+             let mut held = self.buckets();
+             // Step 1: a caller more than the skew behind the store's clock
+@@ -1573,9 +1574,7 @@
+             let own = fit(held.shares.get(share).copied(), &limit.client, t);
+             match (deployment, own) {
+                 (Ok(deployment), Ok(own)) => {
+-                    held.clock = Some(t);
+-                    held.deployment = Some(deployment);
+-                    held.shares.insert(share.clone(), own);
++                    pending = Some((t, deployment, own));
+                     IssuanceCharge::Charged
+                 }
+                 // Neither bucket is charged: a refused charge takes
+@@ -1591,7 +1590,16 @@
+                 },
+             }
+         };
+-        Box::pin(async move { Ok(outcome) })
++        Box::pin(async move {
++            { let mut y = false; std::future::poll_fn(move |cx| if y { std::task::Poll::Ready(()) } else { y = true; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await; }
++            if let Some((t, deployment, own)) = pending {
++                let mut held = self.buckets();
++                held.clock = Some(t);
++                held.deployment = Some(deployment);
++                held.shares.insert(share.clone(), own);
++            }
++            Ok(outcome)
++        })
+     }
+ 
+     fn put_code(

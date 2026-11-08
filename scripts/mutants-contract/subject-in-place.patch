@@ -1,0 +1,25 @@
+--- a/src/grants.rs	2026-11-07 19:47:36.749615802 -0800
++++ b/src/grants.rs	2026-11-07 19:47:45.625701733 -0800
+@@ -1277,7 +1277,8 @@
+     /// any older one of that subject, and a token's any older one of that
+     /// token, so each holds one (D12a).
+     fn write(&mut self, entry: Revocation) {
+-        self.revocations.retain(|(_, held)| match (held, &entry) {
++        let mut reuse = None;
++        self.revocations.retain(|(n, held)| { let keep = match (held, &entry) {
+             (
+                 Revocation::Subject {
+                     issuer: a,
+@@ -1299,9 +1300,9 @@
+                 },
+             ) => !(a == c && b == d),
+             _ => true,
+-        });
+-        self.written += 1;
+-        self.revocations.push((self.written, entry));
++        }; if !keep && matches!(entry, Revocation::Subject { .. }) { reuse = Some(*n); } keep });
++        let n = reuse.unwrap_or_else(|| { self.written += 1; self.written });
++        self.revocations.push((n, entry));
+     }
+ 
+     /// Forgets the entries no longer live at `now`.

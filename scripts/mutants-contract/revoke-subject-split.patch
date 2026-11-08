@@ -1,0 +1,44 @@
+--- a/src/grants.rs	2026-11-07 19:47:36.749615802 -0800
++++ b/src/grants.rs	2026-11-07 19:48:36.361856750 -0800
+@@ -1852,7 +1852,7 @@
+         subject: &'a SubjectId,
+         now: SystemTime,
+     ) -> BoxFut<'a, Result<SubjectRevocation, GrantStoreError>> {
+-        let outcome = {
++        let (mut entries, key) = {
+             let mut held = self.codes();
+             held.forget_dead_entries(now);
+             let key = (issuer.as_str().to_string(), subject.as_str().to_string());
+@@ -1862,10 +1862,15 @@
+                 .filter(|(_, g)| g.principal == key && g.state != GrantState::Revoked)
+                 .map(|(id, _)| id.clone())
+                 .collect();
+-            let mut entries: Vec<Revocation> = theirs
++            let entries: Vec<Revocation> = theirs
+                 .iter()
+                 .filter_map(|id| held.revoke(id, now))
+                 .collect();
++            (entries, key)
++        };
++        Box::pin(async move {
++            { let mut y = false; std::future::poll_fn(move |cx| if y { std::task::Poll::Ready(()) } else { y = true; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await; }
++            let mut held = self.codes();
+             // A code issued before this step is never redeemed after it:
+             // its take would read the new generation (invariant 45).
+             // Tombstones stay, so a replay still names its grant.
+@@ -1888,12 +1893,11 @@
+                 held.write(entry.clone());
+                 entries.push(entry);
+             }
+-            SubjectRevocation {
++            Ok(SubjectRevocation {
+                 generation: rec.generation,
+                 entries,
+-            }
+-        };
+-        Box::pin(async move { Ok(outcome) })
++            })
++        })
+     }
+ 
+     fn revoke_client<'a>(

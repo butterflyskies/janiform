@@ -1,0 +1,30 @@
+--- a/src/grants.rs	2026-11-07 18:24:48.643694594 -0800
++++ b/src/grants.rs	2026-11-07 18:24:48.644732726 -0800
+@@ -1602,6 +1602,7 @@
+         let (cap, _) = self.caps();
+         let principal_cap = self.principal_code_cap();
+         let total_cap = self.principal_total_code_cap();
++        let mut pending = None;
+         let outcome = {
+             let mut held = self.codes();
+             held.forget_dead(now);
+@@ -1620,11 +1621,17 @@
+             {
+                 CodePut::AtCapacity
+             } else {
+-                held.codes.insert(code.digest, CodeSlot::Live(code));
++                pending = Some(code);
+                 CodePut::Stored
+             }
+         };
+-        Box::pin(async move { Ok(outcome) })
++        Box::pin(async move {
++            { let mut y = false; std::future::poll_fn(move |cx| if y { std::task::Poll::Ready(()) } else { y = true; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await; }
++            if let Some(code) = pending {
++                self.codes().codes.insert(code.digest, CodeSlot::Live(code));
++            }
++            Ok(outcome)
++        })
+     }
+ 
+     fn take_code<'a>(

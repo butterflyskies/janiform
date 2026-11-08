@@ -469,7 +469,9 @@ pub enum RevokeError {
 }
 
 /// Host-supplied storage for the authorization server's grants (ADR-0012).
-/// Every instance of the host shares one.
+/// Every instance of the host shares one. A host's store is held to
+/// [`crate::grant_store_contract`], which janiform runs against
+/// [`MemoryGrantStore`], from a test of the host's own (ADR-0003).
 ///
 /// Methods return boxed futures so the trait is dyn-compatible and can be
 /// held as `Arc<dyn GrantStore>`.

@@ -24,7 +24,8 @@
 # mutant and on exit, so run it on a clean tree. A mutant is KILLED when a
 # listed target fails (any cargo exit status but 0) without a build
 # failure, SURVIVED when every target passes, NOT APPLIED when the sed
-# program changed nothing (the code moved: update it), and BUILD FAILED
+# program changed nothing (the code moved: update it), NOT CHECKED when
+# `diff` could not compare the two (not a pass), and BUILD FAILED
 # when cargo could not compile the mutant (not a kill). A KILLED line
 # names the target and the tests that failed in it.
 #
@@ -121,12 +122,24 @@ mutant() {
     fi
     restore
     sed "$expr" "$ORIG/$file" > "src/$file"
-    if cmp -s "$ORIG/$file" "src/$file"; then
-        echo "$name: NOT APPLIED (src/$file unchanged)"
-        printf '%s\tNOT APPLIED\t\t\n' "$name" >> "$TSV"
-        other=$((other + 1))
-        return
-    fi
+    # diff answers 0 for the same, 1 for different; anything else (2, or
+    # 127 with no diff) compared nothing, and is not a pass.
+    diff -q "$ORIG/$file" "src/$file" > /dev/null
+    case $? in
+        0)
+            echo "$name: NOT APPLIED (src/$file unchanged)"
+            printf '%s\tNOT APPLIED\t\t\n' "$name" >> "$TSV"
+            other=$((other + 1))
+            return
+            ;;
+        1) ;;
+        *)
+            echo "$name: NOT CHECKED (diff could not compare src/$file)"
+            printf '%s\tNOT CHECKED\t\t\n' "$name" >> "$TSV"
+            other=$((other + 1))
+            return
+            ;;
+    esac
     if [ "$DRY" = 1 ]; then
         echo "$name: APPLIED (src/$file)"
         diff "$ORIG/$file" "src/$file"

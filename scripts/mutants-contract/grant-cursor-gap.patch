@@ -1,0 +1,25 @@
+--- a/src/grants.rs
++++ b/src/grants.rs
+@@ -1735,12 +1735,19 @@
+         grant: &'a GrantId,
+         now: SystemTime,
+     ) -> BoxFut<'a, Result<Option<Revocation>, GrantStoreError>> {
+-        let written = {
++        let (written, parked) = {
+             let mut held = self.codes();
+             held.forget_dead_entries(now);
+-            held.revoke(grant, now)
++            let before = held.written;
++            let w = held.revoke(grant, now);
++            let parked = if held.written > before { held.revocations.pop() } else { None };
++            (w, parked)
+         };
+-        Box::pin(async move { Ok(written) })
++        Box::pin(async move {
++            { let mut y = false; std::future::poll_fn(move |cx| if y { std::task::Poll::Ready(()) } else { y = true; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await; }
++            if let Some(p) = parked { self.codes().revocations.push(p); }
++            Ok(written)
++        })
+     }
+ 
+     fn refresh<'a>(

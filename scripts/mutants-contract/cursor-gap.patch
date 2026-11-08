@@ -1,0 +1,33 @@
+--- a/src/grants.rs	2026-11-07 18:24:48.649355134 -0800
++++ b/src/grants.rs	2026-11-07 18:24:48.649516969 -0800
+@@ -1931,16 +1931,22 @@
+         until: SystemTime,
+         now: SystemTime,
+     ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+-        {
++        let entry = Revocation::Token {
++            issuer: issuer.clone(),
++            jti: jti.to_string(),
++            until,
++        };
++        let n = {
+             let mut held = self.codes();
+             held.forget_dead_entries(now);
+-            held.write(Revocation::Token {
+-                issuer: issuer.clone(),
+-                jti: jti.to_string(),
+-                until,
+-            });
+-        }
+-        Box::pin(async move { Ok(()) })
++            held.written += 1;
++            held.written
++        };
++        Box::pin(async move {
++            { let mut y = false; std::future::poll_fn(move |cx| if y { std::task::Poll::Ready(()) } else { y = true; cx.waker().wake_by_ref(); std::task::Poll::Pending }).await; }
++            self.codes().revocations.push((n, entry));
++            Ok(())
++        })
+     }
+ 
+     fn revocations_since<'a>(

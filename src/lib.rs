@@ -58,7 +58,9 @@ pub use consent::{
     ClientRegistration, ConsentRenderer, ConsentScope, ConsentView, AUTHORIZE_COOKIE,
     MAX_PENDING_AUTHORIZATIONS, MAX_STATE_BYTES,
 };
-pub use grants::contract::{grant_store_contract, ContractCaps, ContractFailure};
+pub use grants::contract::{
+    grant_store_contract, ContractCaps, ContractFailure, ContractRun, ContractStores,
+};
 pub use grants::{
     AssertionUse, CodePut, CodeRecord, CodeTake, GrantActivation, GrantId, GrantStore,
     GrantStoreError, InstanceId, IssuanceBucket, IssuanceCharge, IssuanceLimit, IssuanceShare,
@@ -68,6 +70,7 @@ pub use grants::{
     DEFAULT_PRINCIPAL_TOTAL_CODE_CAP, DISPUTE_WINDOW, MAX_CLOCK_SKEW, MAX_JTI_BYTES,
 };
 pub use issuer::SigningKeyError;
+pub use keys::contract::signing_key_store_contract;
 pub use keys::{
     CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningKey,
     SigningKeyStore,

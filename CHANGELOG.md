@@ -7,6 +7,21 @@ release has to change.
 ## Unreleased
 
 ### Added
+- `signing_key_store_contract(open)` (#25 increment 6): the
+  `SigningKeyStore` contract a host runs against its own store, as
+  `grant_store_contract` is for the grant store. `open` answers a
+  `ContractStores<dyn SigningKeyStore>`; the answer is
+  `Result<ContractRun, Vec<ContractFailure>>`, with `key_ring_restart`
+  in `not_run` for a store opened `without_restart()`. Provisional.
+- `ContractRun::ran_all_but(&[case, …])` (#25 increment 6): whether every
+  case ran but those named, for a host whose store is opened
+  `without_restart()`, for which `is_complete()` is never true.
+- `grant_store_contract` runs more cases (#25 increment 6): the
+  assertion and issuance cases that pinned the memory store alone, the
+  consent cases, races on every admission cap and the issuance limit
+  across both handles, a race on the revocation list's cursor
+  (invariant 51), and `restart` (invariant 52) for a store that can be
+  reopened.
 - The revocation list's refresher (#71, Decision 1).
   `Janiform::revocation_refresher()` answers `Result<RevocationRefresher,
   RevocationsError>`; the host spawns `RevocationRefresher::run` on its
@@ -546,6 +561,51 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `grant_store_contract`'s `open` is async and fallible, and answers
+  `Result<ContractStores<dyn GrantStore>, E>` with `E: Display` in place
+  of `[Arc<dyn GrantStore>; 2]` (#25 increment 6), so a networked store
+  can connect, or make a schema, for each case, and a connect error
+  fails that case by name with the error, displayed, rather than
+  panicking. A host's run of it changes `|| [s.clone(), s]` to an
+  `open` that says how its store is opened again on its data, with `s`
+  made inside the closure as before, and typed `Arc<dyn GrantStore>`
+  (an `Arc<MyStore>` there does not compile, E0271):
+
+  ```rust
+  let open = || async {
+      // A fresh schema for each case; `connect` opens a store on it.
+      let schema = fresh_schema().await?;
+      let s: Arc<dyn GrantStore> = Arc::new(connect(&schema).await?);
+      Ok::<_, MyError>(ContractStores::new([s.clone(), s]).with_reopen(
+          move || async move {
+              let s: Arc<dyn GrantStore> = Arc::new(connect(&schema).await?);
+              Ok::<_, MyError>([s.clone(), s])
+          },
+      ))
+  };
+  let run = grant_store_contract(open, caps).await.expect("the contract");
+  assert!(run.is_complete(), "{run:?}");
+  ```
+
+  A store whose data lives and dies with the process, as the memory
+  store's does, answers `Ok::<_, Infallible>(ContractStores::new([s.clone(),
+  s]).without_restart())` instead, and its host checks
+  `run.ran_all_but(&["restart"])`, since `is_complete()` is never true for
+  it. Open the store with small caps, and pass the same ones as
+  `caps`: the cases fill each cap, so at the memory store's defaults a
+  run makes more than half a million calls. Each case needs a store of its
+  own, a fresh schema for a SQL backend: the cases use fixed ids that
+  would collide in a shared one. It answers `Ok(ContractRun)` in place of
+  `Ok(())`: `ContractRun::not_run` names the cases the store could not
+  run, `restart` for a store opened
+  `ContractStores::without_restart()`, so a host that claims its store
+  survives a restart checks `ContractRun::is_complete()`. A store says
+  which it is: `ContractStores::new(handles)` is followed by
+  `.with_reopen(reopen)` (whose `reopen` is fallible too, and must answer
+  new handles) or `.without_restart()`; one that says neither fails
+  `restart`, so a run that skipped it cannot read as a pass, and
+  `ContractRun` is `#[must_use]`. The harness was provisional, and
+  still is.
 - A host with janiform's authorization server must run the revocation
   list's refresher (#71, Decision 1). Until the list's first successful
   poll, janiform's own resource server answers 503 to every bearer

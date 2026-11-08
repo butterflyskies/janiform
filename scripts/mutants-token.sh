@@ -2,7 +2,8 @@
 # The recorded mutants of the authorization server's token endpoint
 # (ADR-0003): the tier-1 tables in the module docs of
 # tests/token_model.rs (invariants 23, 4, 6 and 26), tests/grant_store.rs
-# (23 and the issuance limit, D35), tests/token_issuance.rs (D35),
+# (23 and the issuance limit, D35, whose cases by example are the
+# harness's, run by tests/grant_store_contract.rs), tests/token_issuance.rs (D35),
 # tests/token_audit.rs (28) and tests/token_endpoint.rs, with the other
 # mutants those docs list. Invariant 27's mutant is in
 # scripts/mutants-authorize.sh.
@@ -12,18 +13,25 @@
 #
 #     sh scripts/mutants-token.sh
 #
-# `DRY=1 sh scripts/mutants-token.sh` applies and shows each edit,
-# restores the originals and runs no cargo; `DRY=check` runs only
-# `cargo check --tests` on each mutant. `ONLY="name name"` runs the
+# `DRY=1 sh scripts/mutants-token.sh` (any value but 0 or `check`)
+# applies and shows each edit, restores the originals and runs no cargo;
+# `DRY=check` runs only `cargo check --tests` on each mutant. `ONLY="name name"` runs the
 # baseline and only the mutants named. A full run takes a few minutes.
 #
 # Each mutant is one sed edit, applied to a copy of the original file and
 # written over the tree's file; the originals are restored before each
 # mutant and on exit, so run it on a clean tree. A mutant is KILLED when a
-# listed target fails (any cargo exit status but 0) without a build
-# failure, SURVIVED when every target passes, NOT APPLIED when the sed
-# edit changed nothing (the code moved: update the edit), and BUILD FAILED
-# when cargo could not compile the mutant (not a kill). cargo's output
+# listed target's output shows a failed test, SURVIVED when every target
+# passes, NOT APPLIED when the sed edit changed nothing (the code moved:
+# update the edit), NOT CHECKED when `diff` could not compare the two
+# (not a pass), BUILD FAILED when cargo could not compile or link the
+# mutant, INTERRUPTED when a process was killed by signal 9 (the OOM
+# killer, on a small host), and FAILED WITH NO FAILING TEST when cargo
+# failed otherwise; none of those three is a kill. The targets are
+# run in the order listed and the first that fails is the verdict, so a
+# mutant of the grant store lists grant_store_contract before
+# grant_store: a kill then shows whether the host's contract catches it,
+# not only the memory store's own tests (review 2970, P3). cargo's output
 # goes to one log per run in a temp dir, never through a pipe, so its exit
 # status is the one recorded.
 #
@@ -82,7 +90,7 @@ baseline=pass
 if [ "$DRY" != 0 ]; then
     baseline="not run (DRY)"
 else
-    for t in token_model grant_store token_endpoint token_audit token_issuance token_issuance_clock \
+    for t in token_model grant_store grant_store_contract token_endpoint token_audit token_issuance token_issuance_clock \
         lib:each_issuance_failure_has_its_documented_tag \
         lib:a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then \
         lib:at_most_64_disputes_are_kept_and_a_trusted_call_ends_them_all \
@@ -111,16 +119,22 @@ mutant() {
     fi
     restore
     sed "$expr" "$ORIG/$file" > "src/$file"
-    if cmp -s "$ORIG/$file" "src/$file"; then
-        echo "$name: NOT APPLIED (src/$file unchanged)"
-        other=$((other + 1))
-        return
-    fi
-    if [ "$DRY" = 1 ]; then
-        echo "$name: APPLIED (src/$file)"
-        diff "$ORIG/$file" "src/$file"
-        return
-    fi
+    # diff answers 0 for the same, 1 for different; anything else (2, or
+    # 127 with no diff) compared nothing, and is not a pass.
+    diff -q "$ORIG/$file" "src/$file" > /dev/null
+    case $? in
+        0)
+            echo "$name: NOT APPLIED (src/$file unchanged)"
+            other=$((other + 1))
+            return
+            ;;
+        1) ;;
+        *)
+            echo "$name: NOT CHECKED (diff could not compare src/$file)"
+            other=$((other + 1))
+            return
+            ;;
+    esac
     if [ "$DRY" = check ]; then
         log="$ORIG/$name.check.log"
         cargo check --offline --tests > "$log" 2>&1
@@ -131,14 +145,26 @@ mutant() {
         fi
         return
     fi
+    # Any other value but 0 shows the edit and runs no cargo, as the
+    # baseline reads it.
+    if [ "$DRY" != 0 ]; then
+        echo "$name: APPLIED (src/$file)"
+        diff "$ORIG/$file" "src/$file"
+        return
+    fi
     verdict=SURVIVED
     for t in "$@"; do
         cargo_target "$name" "$t"
         if [ "$rc" -ne 0 ]; then
-            if grep -q "could not compile" "$log"; then
+            if grep -qE "could not compile|error: linking with" "$log"; then
                 verdict="BUILD FAILED ($t, exit $rc, $log)"
-            else
+            elif grep -qE "signal: 9|SIGKILL|signal 9" "$log"; then
+                # Killed, by the OOM killer most likely: no test failed.
+                verdict="INTERRUPTED ($t, exit $rc, signal 9, $log)"
+            elif grep -q "^test result: FAILED" "$log"; then
                 verdict="KILLED ($t, exit $rc)"
+            else
+                verdict="FAILED WITH NO FAILING TEST ($t, exit $rc, $log)"
             fi
             break
         fi
@@ -161,7 +187,7 @@ mutant 23-aud token.rs \
 # 23, replay: a replayed jti authenticates.
 mutant 23-replay token.rs \
     's#Ok(AssertionUse::Replayed) => Err(bad("a replayed jti")),#Ok(AssertionUse::Replayed) => Ok((id, client)),#' \
-    token_model grant_store
+    token_model grant_store grant_store_contract
 
 # 23, iss: the iss = sub check removed.
 mutant 23-iss token.rs \
@@ -181,18 +207,18 @@ mutant 23-one-method token.rs \
 # 23, store: one client's jti replays another's.
 mutant 23-store grants.rs \
     's#held\.entry((client\.as_str()\.to_string(), jti\.to_string()))#held.entry((String::new(), jti.to_string()))#' \
-    grant_store token_model
+    grant_store_contract grant_store token_model
 
 # 23, store expiry: a use kept past its exp is still a replay.
 mutant 23-store-expiry grants.rs \
     's#Occupied(slot) if \*slot\.get() > now =>#Occupied(slot) if true =>#' \
-    grant_store
+    grant_store_contract grant_store
 
 # 23, store skew: a use is forgotten at its exp by the earliest clock to
 # reach it, not kept for the 60 s other instances' clocks may lag.
 mutant 23-store-skew grants.rs \
     's#\.checked_add(ASSERTION_KEPT_AFTER_EXP)#.checked_add(Duration::ZERO)#' \
-    grant_store
+    grant_store_contract grant_store
 
 # Store bound: a use is never forgotten, so the map grows without limit.
 mutant 23-store-forget grants.rs \
@@ -255,64 +281,64 @@ mutant d35-no-limit token.rs \
 # D35, the share ignored: a client's bucket is fitted as the deployment's.
 mutant d35-no-share grants.rs \
     's#&limit\.client,#\&limit.deployment,#' \
-    grant_store token_issuance
+    grant_store_contract grant_store token_issuance
 
 # D35, a refusal takes from the deployment when the deployment had room.
 mutant d35-refusal-takes grants.rs \
     's#^                    retry_after: deployment$#                    retry_after: { held.deployment = deployment.ok().or(held.deployment); deployment }#' \
-    grant_store token_issuance
+    grant_store_contract grant_store token_issuance
 
 # D35, the last charge a bucket holds is refused.
 mutant d35-fit-boundary grants.rs \
     's#if ahead <= window {#if ahead < window {#' \
-    grant_store token_issuance
+    grant_store_contract grant_store token_issuance
 
 # D35, the store's clock ignored: a clock behind is refused for the skew.
 mutant d35-store-clock grants.rs \
     's#let t = held\.clock\.map_or(now, |clock| clock\.max(now));#let t = now;#' \
-    grant_store
+    grant_store_contract grant_store
 
 # D35, the wait counted from the store's clock: a caller behind is told
 # to retry too soon.
 mutant d35-retry-store-clock grants.rs \
     's#\.saturating_add(t\.duration_since(now)\.unwrap_or_default()),#,#' \
-    grant_store
+    grant_store_contract grant_store
 
 # D35, no dispute: a clock far behind is served on its own clock, and a
 # clock far ahead freezes the others.
 mutant d35-dispute-off grants.rs \
     's#\.filter(|behind| \*behind > MAX_CLOCK_SKEW);#.filter(|_| false);#' \
-    grant_store token_issuance_clock token_issuance
+    grant_store_contract grant_store token_issuance_clock token_issuance
 
 # D35, never giving way: a clock far ahead holds the others off until real
 # time catches up.
 mutant d35-never-give-way grants.rs \
     's#if !wait\.is_zero() {#if true {#' \
-    grant_store token_issuance
+    grant_store_contract grant_store token_issuance
 
 # D35, a dispute outliving a trusted call: a clock far behind gets its
 # way while correct clocks charge.
 mutant d35-dispute-kept grants.rs \
     '/^            held\.disputes\.clear();$/d' \
-    grant_store
+    grant_store_contract grant_store
 
 # D35, disputes ended only by a charge: a trusted refusal leaves them, and
 # giving way leaves another instance's stale `since` to win at once.
 mutant d35-dispute-kept-refused grants.rs \
     '/^            held\.disputes\.clear();$/d; s#^                    held\.clock = Some(t);$#                    held.clock = Some(t);\n                    held.disputes.clear();#' \
-    grant_store
+    grant_store_contract grant_store
 
 # D35, one dispute shared by every instance: two clocks behind by amounts
 # within the window of each other make the store give way at once.
 mutant d35-dispute-shared grants.rs \
     '/^                    \.disputes$/{n;s#\.get(instance\.as_str())#.get("")#;}; s#insert_capped(&mut held\.disputes, instance\.as_str(), now);#insert_capped(\&mut held.disputes, "", now);#' \
-    grant_store
+    grant_store_contract grant_store
 
 # D35, no window: one clock that jumps forward while disputed ends its
 # dispute at once.
 mutant d35-window-off grants.rs \
     's#\.filter(|lasted| \*lasted <= DISPUTE_WINDOW);#.filter(|_| true);#' \
-    grant_store
+    grant_store_contract grant_store
 
 # D35, disputes and give-ways not capped: the store keeps one per
 # instance without limit.
@@ -325,37 +351,37 @@ mutant d35-dispute-cap grants.rs \
 # give way on every flap.
 mutant d35-cooldown-off grants.rs \
     's#^                    \.max(cooling\.min(MAX_CLOCK_SKEW));$#;#' \
-    grant_store
+    grant_store_contract grant_store
 
 # D35, one give-way record shared by every instance: an instance's
 # cooldown is measured from another's give-way, on another clock.
 mutant d35-cooldown-shared grants.rs \
     '/^                    \.gave_way$/{n;s#\.get(instance\.as_str())#.get("")#;}; s#insert_capped(&mut held\.gave_way, instance\.as_str(), now);#insert_capped(\&mut held.gave_way, "", now);#' \
-    grant_store
+    grant_store_contract grant_store
 
 # D35, the cooldown 1 ns longer: at exactly 60 s past its last give-way
 # on its clock, an instance is still refused.
 mutant d35-cooldown-late grants.rs \
     's#\.and_then(|at| at\.checked_add(MAX_CLOCK_SKEW))#.and_then(|at| at.checked_add(MAX_CLOCK_SKEW + Duration::from_nanos(1)))#' \
-    grant_store
+    grant_store_contract grant_store
 
 # D35, the cooldown 1 ns shorter: 1 ns before 60 s past its last give-way,
 # an instance is given way to.
 mutant d35-cooldown-early grants.rs \
     's#\.and_then(|at| at\.checked_add(MAX_CLOCK_SKEW))#.and_then(|at| at.checked_add(MAX_CLOCK_SKEW - Duration::from_nanos(1)))#' \
-    grant_store
+    grant_store_contract grant_store
 
 # D35, the cooldown's wait not capped: a clock stepped a day back after a
 # give-way is told to retry in a day.
 mutant d35-cooldown-uncapped grants.rs \
     's#^                    \.max(cooling\.min(MAX_CLOCK_SKEW));$#                    .max(cooling);#' \
-    grant_store
+    grant_store_contract grant_store
 
 # D35, the cooldown ended by a trusted call: wiped with the disputes, it
 # no longer outlasts the correct clocks' calls.
 mutant d35-cooldown-cleared grants.rs \
     's#^            held\.disputes\.clear();$#            held.disputes.clear();\n            held.gave_way.clear();#' \
-    grant_store lib:at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them
+    grant_store_contract grant_store lib:at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them
 
 # D57, a full share never forgotten: the map grows by one bucket for
 # every share ever charged.
@@ -372,7 +398,7 @@ mutant d57-shares-early grants.rs \
 # until real time catches up.
 mutant d35-full-at-kept grants.rs \
     's#Some(most) => full_at\.min(most),#Some(_) => full_at,#' \
-    grant_store token_issuance
+    grant_store_contract grant_store token_issuance
 
 # D35, a failed charge passes: a store whose buckets are down issues
 # tokens without limit.
