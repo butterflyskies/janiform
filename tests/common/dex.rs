@@ -7,10 +7,20 @@
 
 #![allow(dead_code)] // each test binary uses a different part of this
 
+use std::io::Read;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// How long, from spawn, Dex has to answer its discovery URL. Healthy starts
+/// take well under 3 s, but the shared CI runner has paused whole jobs for
+/// longer than 5 s (lacuna/janiform#75). The deadline only costs time when
+/// Dex is genuinely not coming up, and a Dex that exits fails the wait at
+/// once.
+const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The client janiform is registered as.
 pub const CLIENT_ID: &str = "janiform-test";
@@ -88,7 +98,7 @@ impl Dex {
                  storage:\n  type: memory\n\
                  web:\n  http: 127.0.0.1:{port}\n\
                  oauth2:\n  skipApprovalScreen: true\n\
-                 logger:\n  level: warn\n\
+                 logger:\n  level: info\n\
                  enablePasswordDB: true\n\
                  staticPasswords:\n{users}\
                  staticClients:\n\
@@ -96,18 +106,21 @@ impl Dex {
             ),
         )
         .unwrap();
-        let child = Command::new(bin)
+        let spawned = Instant::now();
+        let mut child = Command::new(bin)
             .arg("serve")
             .arg(&config)
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("failed to start Dex");
+        let stdout = drain(child.stdout.take().expect("Dex stdout"));
+        let stderr = drain(child.stderr.take().expect("Dex stderr"));
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
-        let dex = Dex {
+        let mut dex = Dex {
             child,
             config,
             issuer,
@@ -115,15 +128,74 @@ impl Dex {
             redirect_origin: redirect_origin.to_string(),
         };
         let discovery = format!("{}/.well-known/openid-configuration", dex.issuer);
-        for _ in 0..100 {
-            if let Ok(r) = dex.http.get(&discovery).send().await {
-                if r.status().is_success() {
-                    return dex;
-                }
+        loop {
+            let last_error = match dex.http.get(&discovery).send().await {
+                Ok(r) if r.status().is_success() => return dex,
+                Ok(r) => format!("non-success status {}", r.status()),
+                Err(e) => format!("{e:?}"),
+            };
+            if let Ok(Some(_)) = dex.child.try_wait() {
+                dex.startup_failed(
+                    "Dex exited before it answered",
+                    port,
+                    spawned,
+                    &last_error,
+                    stdout,
+                    stderr,
+                );
+            }
+            if spawned.elapsed() >= STARTUP_DEADLINE {
+                dex.startup_failed(
+                    &format!("Dex did not answer within {STARTUP_DEADLINE:?}"),
+                    port,
+                    spawned,
+                    &last_error,
+                    stdout,
+                    stderr,
+                );
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("Dex did not come up at {}", dex.issuer);
+    }
+
+    /// Panics with everything known about a Dex that did not come up: its
+    /// process state, the time since spawn, the last poll's error, whether
+    /// its port accepts a TCP connection, and the end of its output.
+    fn startup_failed(
+        &mut self,
+        why: &str,
+        port: u16,
+        spawned: Instant,
+        last_error: &str,
+        stdout: Drained,
+        stderr: Drained,
+    ) -> ! {
+        let elapsed = spawned.elapsed();
+        let (child_state, exited) = match self.child.try_wait() {
+            Ok(Some(status)) => (format!("exited with {status}"), true),
+            Ok(None) => ("still running".to_string(), false),
+            Err(e) => (format!("try_wait failed: {e:?}"), false),
+        };
+        let tcp = match std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_secs(1),
+        ) {
+            Ok(_) => "accepted".to_string(),
+            Err(e) => format!("refused/failed: {e:?}"),
+        };
+        panic!(
+            "{why}, at {}\n\
+             --- child: {child_state}\n\
+             --- elapsed since spawn: {elapsed:?}\n\
+             --- last poll error: {last_error}\n\
+             --- TCP connect 127.0.0.1:{port} (1 s): {tcp}\n\
+             --- Dex stdout (last 4000 bytes):\n{}\n\
+             --- Dex stderr (last 4000 bytes):\n{}\n\
+             --- end",
+            self.issuer,
+            tail(stdout, exited),
+            tail(stderr, exited),
+        );
     }
 
     /// Plays the user's browser at Dex: follows `authorize_url` to the
@@ -158,6 +230,41 @@ impl Dex {
         }
         panic!("Dex never showed the password form");
     }
+}
+
+/// One of Dex's output pipes, read on a background thread into a buffer.
+struct Drained {
+    buf: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
+}
+
+/// Reads `pipe` to its end on a background thread, so that Dex never blocks
+/// on a full pipe and its output can be shown if it fails to come up.
+fn drain(mut pipe: impl Read + Send + 'static) -> Drained {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&buf);
+    let reader = std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => sink.lock().unwrap().extend_from_slice(&chunk[..n]),
+            }
+        }
+    });
+    Drained { buf, reader }
+}
+
+/// The last ~4000 bytes of `out`, as lossy UTF-8. When Dex has `exited`, its
+/// pipe is at its end once the reader has caught up, so the reader is joined
+/// first and nothing Dex wrote last is missed; a running Dex is not waited on.
+fn tail(out: Drained, exited: bool) -> String {
+    if exited {
+        let _ = out.reader.join();
+    }
+    let bytes = out.buf.lock().unwrap();
+    let start = bytes.len().saturating_sub(4000);
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
 }
 
 fn location(resp: &reqwest::Response) -> String {
