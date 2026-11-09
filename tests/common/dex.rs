@@ -30,6 +30,9 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// end of its pipes before showing what they hold.
 const READER_GRACE: Duration = Duration::from_millis(500);
 
+/// The most recent bytes kept from each Dex pipe, so a flood cannot exhaust memory.
+const OUTPUT_KEEP: usize = 64 * 1024;
+
 /// The client janiform is registered as.
 pub const CLIENT_ID: &str = "janiform-test";
 /// That client's secret. Dex is the only party that ever sees it.
@@ -282,10 +285,16 @@ fn drain(mut pipe: impl Read + Send + 'static) -> Drained {
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => sink
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    let mut kept = sink.lock().unwrap_or_else(|e| e.into_inner());
+                    kept.extend_from_slice(&chunk[..n]);
+                    // Trimmed only once twice the cap is held, so the copy
+                    // is paid once per OUTPUT_KEEP bytes read.
+                    if kept.len() > 2 * OUTPUT_KEEP {
+                        let excess = kept.len() - OUTPUT_KEEP;
+                        kept.drain(..excess);
+                    }
+                }
             }
         }
     });
