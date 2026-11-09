@@ -266,7 +266,7 @@ impl Drained {
 
     /// The last ~4000 bytes read so far, as lossy UTF-8.
     fn tail(&self) -> String {
-        let bytes = self.buf.lock().unwrap();
+        let bytes = self.buf.lock().unwrap_or_else(|e| e.into_inner());
         let start = bytes.len().saturating_sub(4000);
         String::from_utf8_lossy(&bytes[start..]).into_owned()
     }
@@ -282,7 +282,10 @@ fn drain(mut pipe: impl Read + Send + 'static) -> Drained {
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => sink.lock().unwrap().extend_from_slice(&chunk[..n]),
+                Ok(n) => sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(&chunk[..n]),
             }
         }
     });
