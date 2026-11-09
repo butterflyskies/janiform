@@ -16,6 +16,7 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::dex::{subject, Dex, USERS};
@@ -25,6 +26,10 @@ use janiform::{LOGIN_COOKIE, SESSION_COOKIE};
 use proptest::prelude::*;
 
 const BROWSERS: usize = 3;
+
+/// Set once a failing case has shown Dex's output: proptest shrinks a failure
+/// through many more failing cases, and one report is enough.
+static DEX_OUTPUT_SHOWN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
 enum Step {
@@ -166,8 +171,20 @@ proptest! {
     fn lifecycle_matches_the_model(steps in proptest::collection::vec(step(), 1..14)) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let dex = Dex::start().await;
-            run(&dex, steps).await
+            let mut dex = Dex::start().await;
+            let result = run(&dex, steps).await;
+            // A failed case returns, not panics, so Dex's `Drop` would show
+            // nothing: show its output here, for the first failing case only.
+            if result.is_err() {
+                let report = dex.take_output_report(
+                    "a model case failed (Dex output for later failing cases, \
+                     shrinking included, is suppressed)",
+                );
+                if !DEX_OUTPUT_SHOWN.swap(true, Ordering::Relaxed) {
+                    eprintln!("{report}");
+                }
+            }
+            result
         })?;
     }
 }

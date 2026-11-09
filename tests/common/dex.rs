@@ -15,11 +15,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// How long, from spawn, Dex has to answer its discovery URL. Healthy starts
-/// take well under 3 s, but the shared CI runner has paused whole jobs for
-/// longer than 5 s (lacuna/janiform#75). The deadline only costs time when
-/// Dex is genuinely not coming up, and a Dex that exits fails the wait at
-/// once.
+/// A hard bound, from spawn, on Dex answering its discovery URL: no poll
+/// starts after it, and an answer that arrives after it fails the test.
+/// Healthy starts take well under 3 s, but the shared CI runner has paused
+/// whole jobs for longer than 5 s (lacuna/janiform#75), so the budget is
+/// sized for that; a pause longer than the budget is reported, not absorbed.
+/// A Dex that exits fails the wait at once.
 const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The longest one startup poll may take, and so the longest between two
@@ -147,28 +148,42 @@ impl Dex {
             output_shown: false,
         };
         let discovery = format!("{}/.well-known/openid-configuration", dex.issuer);
+        let mut last_error = String::from("(no poll completed)");
         loop {
-            // A Dex that accepts the connection and never answers must not
-            // hold a poll past the deadline, nor keep the exit check waiting.
-            let left = STARTUP_DEADLINE
-                .saturating_sub(spawned.elapsed())
-                .max(Duration::from_millis(10));
-            let poll = dex.http.get(&discovery).timeout(POLL_TIMEOUT.min(left));
-            let last_error = match poll.send().await {
-                Ok(r) if r.status().is_success() => return dex,
-                Ok(r) => format!("non-success status {}", r.status()),
-                Err(e) => format!("{e:?}"),
-            };
-            if let Ok(Some(_)) = dex.child.try_wait() {
-                dex.startup_failed("Dex exited before it answered", port, spawned, &last_error);
-            }
-            if spawned.elapsed() >= STARTUP_DEADLINE {
+            // No poll starts once the budget is spent.
+            let left = STARTUP_DEADLINE.saturating_sub(spawned.elapsed());
+            if left.is_zero() {
                 dex.startup_failed(
                     &format!("Dex did not answer within {STARTUP_DEADLINE:?}"),
                     port,
                     spawned,
                     &last_error,
                 );
+            }
+            // A Dex that accepts the connection and never answers must not
+            // hold a poll past the deadline, nor keep the exit check waiting.
+            let poll = dex.http.get(&discovery).timeout(POLL_TIMEOUT.min(left));
+            last_error = match poll.send().await {
+                Ok(r) if r.status().is_success() => {
+                    let elapsed = spawned.elapsed();
+                    if elapsed <= STARTUP_DEADLINE {
+                        return dex;
+                    }
+                    dex.startup_failed(
+                        &format!(
+                            "Dex answered only after the {STARTUP_DEADLINE:?} startup budget \
+                             (at {elapsed:?})"
+                        ),
+                        port,
+                        spawned,
+                        "(none: the last poll succeeded, too late)",
+                    );
+                }
+                Ok(r) => format!("non-success status {}", r.status()),
+                Err(e) => format!("{e:?}"),
+            };
+            if let Ok(Some(_)) = dex.child.try_wait() {
+                dex.startup_failed("Dex exited before it answered", port, spawned, &last_error);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -211,6 +226,27 @@ impl Dex {
             self.stdout.tail(),
             self.stderr.tail(),
         );
+    }
+
+    /// The end of Dex's output, under a header that starts with `what`, for a
+    /// test that failed while this Dex was up. The caller shows it (or
+    /// decides not to): from here on `Drop` does not show it again.
+    pub fn take_output_report(&mut self, what: &str) -> String {
+        self.output_shown = true;
+        let stdout = self.stdout.tail();
+        let stdout = if stdout.is_empty() {
+            String::new()
+        } else {
+            format!("--- Dex stdout (last 4000 bytes):\n{stdout}\n")
+        };
+        format!(
+            "--- {what}; Dex at {} said:\n\
+             {stdout}\
+             --- Dex stderr (last 4000 bytes):\n{}\n\
+             --- end",
+            self.issuer,
+            self.stderr.tail(),
+        )
     }
 
     /// Plays the user's browser at Dex: follows `authorize_url` to the
@@ -323,20 +359,7 @@ impl Drop for Dex {
             // bounded moment to take in what it wrote last.
             self.stdout.settle(READER_GRACE);
             self.stderr.settle(READER_GRACE);
-            let stdout = self.stdout.tail();
-            let stdout = if stdout.is_empty() {
-                String::new()
-            } else {
-                format!("--- Dex stdout (last 4000 bytes):\n{stdout}\n")
-            };
-            eprintln!(
-                "--- the test panicked; Dex at {} said:\n\
-                 {stdout}\
-                 --- Dex stderr (last 4000 bytes):\n{}\n\
-                 --- end",
-                self.issuer,
-                self.stderr.tail(),
-            );
+            eprintln!("{}", self.take_output_report("the test panicked"));
         }
     }
 }
