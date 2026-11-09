@@ -11,6 +11,7 @@ use std::io::Read;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -76,6 +77,8 @@ pub struct Dex {
     /// Set once a failure message has shown Dex's output, so that `Drop`
     /// does not show it again.
     output_shown: bool,
+    /// Shared by every Dex whose output is shown for one failing test only.
+    report_once: Option<&'static AtomicBool>,
 }
 
 fn free_port() -> u16 {
@@ -146,6 +149,7 @@ impl Dex {
             stdout,
             stderr,
             output_shown: false,
+            report_once: None,
         };
         let discovery = format!("{}/.well-known/openid-configuration", dex.issuer);
         let mut last_error = String::from("(no poll completed)");
@@ -247,6 +251,18 @@ impl Dex {
             self.issuer,
             self.stderr.tail(),
         )
+    }
+
+    /// Dex output is shown for at most one failing test across every Dex sharing this flag.
+    pub fn report_once_via(&mut self, flag: &'static AtomicBool) {
+        self.report_once = Some(flag);
+    }
+
+    /// Whether this Dex may show its output: always, unless it shares a
+    /// report-once flag that another failing test has already claimed.
+    fn claim_report(&self) -> bool {
+        self.report_once
+            .is_none_or(|flag| !flag.swap(true, Ordering::Relaxed))
     }
 
     /// Plays the user's browser at Dex: follows `authorize_url` to the
@@ -354,7 +370,7 @@ impl Drop for Dex {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.config);
-        if std::thread::panicking() && !self.output_shown {
+        if std::thread::panicking() && !self.output_shown && self.claim_report() {
             // Dex is gone, so its pipes are closed: give the readers a
             // bounded moment to take in what it wrote last.
             self.stdout.settle(READER_GRACE);

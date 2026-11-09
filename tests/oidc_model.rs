@@ -27,8 +27,9 @@ use proptest::prelude::*;
 
 const BROWSERS: usize = 3;
 
-/// Set once a failing case has shown Dex's output: proptest shrinks a failure
-/// through many more failing cases, and one report is enough.
+/// Set once a failing case has shown Dex's output, whether the case returned
+/// an error or panicked (Dex's `Drop` claims it too): proptest shrinks a
+/// failure through many more failing cases, and one report is enough.
 static DEX_OUTPUT_SHOWN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
@@ -172,9 +173,11 @@ proptest! {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let mut dex = Dex::start().await;
+            dex.report_once_via(&DEX_OUTPUT_SHOWN);
             let result = run(&dex, steps).await;
             // A failed case returns, not panics, so Dex's `Drop` would show
-            // nothing: show its output here, for the first failing case only.
+            // nothing: show its output here. A case that panics is shown by
+            // `Drop`; either way only the first failing case claims the flag.
             if result.is_err() {
                 let report = dex.take_output_report(
                     "a model case failed (Dex output for later failing cases, \
