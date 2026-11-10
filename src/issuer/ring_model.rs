@@ -41,6 +41,20 @@
 //!
 //! After every rotation the test also asserts directly that no later
 //! signing, through either handle, uses the key it retired or dropped.
+//!
+//! Beside the model, three cases hold the age of the key set the signer
+//! and the host rotation publish (#45): it counts from before the read
+//! the ring came from. Their mutants, applied and seen to fail at
+//! `d13da85` in runner job
+//! `20261110T204508Z-gwydion-jf52-mutants-d141aaec`:
+//! - T1, the signer's reading taken after its load (the signing budget's
+//!   cases fail on it too);
+//! - T2 and T3, the ring the signer read, and the ring it wrote, stamped
+//!   after the load;
+//! - T4, a rotation's reading taken after its first load;
+//! - T5, the ring a rotation wrote stamped after the load;
+//! - T6, no new reading after a rotation's write conflicts;
+//! - T7, the ring that overtook a rotation stamped after the load.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -729,5 +743,125 @@ async fn a_rotation_overtaken_by_another_moves_off_what_it_first_read() {
             assert!(matches!(state(&old), Some(KeyState::Retired { .. })));
             assert!(matches!(state(&next), Some(KeyState::Current { .. })));
         }
+    }
+}
+
+/// The `max-age` `/jwks` would answer with now, which is how a client
+/// sees the published snapshot's age. With the lead `L` the refresh
+/// period is 50 s, half of it, so a set `age` seconds old is answered
+/// with `49 - age`. The store is not read: the snapshot is younger than
+/// a period wherever this is called, and each caller checks that.
+async fn published_max_age(
+    s: &AuthorizationServer,
+    store: &TestStore,
+    clock: &Arc<dyn Clock>,
+) -> u64 {
+    let before = store.loads.load(Ordering::SeqCst);
+    let served = s.published.current(clock).await;
+    assert_eq!(
+        store.loads.load(Ordering::SeqCst),
+        before,
+        "the request refreshed the snapshot, so its age is not the signer's"
+    );
+    served.expect("a snapshot young enough to serve").max_age
+}
+
+/// The next load takes 10 s, well inside the signing budget.
+fn slow_once(store: &TestStore, clock: &Arc<ManualClock>) {
+    *store.stall.lock().unwrap() = Some(Stall {
+        clock: clock.clone(),
+        by: Duration::from_secs(10),
+        times: 1,
+    });
+}
+
+/// The set a signer publishes is as old as the read it came from: a read
+/// that takes 10 s publishes a set 10 s old, so a slow store cannot make
+/// the set look younger than the ring it holds (#45). Both of the
+/// signer's hand-overs are held to it: the ring it wrote (the first key),
+/// and, 20 s later, a ring it only read. A stamp taken after the read, in
+/// either place, answers 49 here.
+#[tokio::test]
+async fn a_slow_signers_read_publishes_a_set_aged_from_before_the_read() {
+    let store = Arc::new(TestStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let s = server(store.clone());
+
+    slow_once(&store, &clock);
+    let (first, _) = s.signing_ring(&dyn_clock).await.unwrap();
+    assert_eq!(first.generation(), 1, "the signer wrote the first key");
+    assert_eq!(published_max_age(&s, &store, &dyn_clock).await, 39);
+
+    clock.advance(Duration::from_secs(20));
+    slow_once(&store, &clock);
+    let (again, _) = s.signing_ring(&dyn_clock).await.unwrap();
+    assert_eq!(again, first, "the signer only read the ring");
+    assert_eq!(published_max_age(&s, &store, &dyn_clock).await, 39);
+}
+
+/// The set a host rotation publishes is as old as the read the rotation
+/// was planned from: a read that takes 10 s publishes a set 10 s old,
+/// routine or compromised. A stamp taken after the read answers 49 here.
+#[tokio::test]
+async fn a_slow_host_rotation_publishes_a_set_aged_from_before_its_read() {
+    for compromised in [false, true] {
+        let store = Arc::new(TestStore::default());
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let s = server(store.clone());
+        let (first, _) = s.signing_ring(&dyn_clock).await.unwrap();
+        clock.advance(Duration::from_secs(20));
+
+        slow_once(&store, &clock);
+        let rotated = s.rotate(compromised, &dyn_clock).await.unwrap().unwrap();
+        assert_eq!(rotated.generation(), first.generation() + 1);
+        assert_eq!(
+            published_max_age(&s, &store, &dyn_clock).await,
+            39,
+            "compromised: {compromised}"
+        );
+    }
+}
+
+/// A host rotation whose write conflicts reads the ring again, and the
+/// set it publishes is as old as that second read: each read takes 10 s,
+/// so the set is 10 s old. A rotation that kept its first reading would
+/// publish it as 20 s old and answer 29 here; a stamp taken after the
+/// second read answers 49. Routine, the rotation publishes the ring that
+/// overtook it; compromised, the ring it then writes.
+#[tokio::test]
+async fn a_host_rotation_that_conflicts_ages_its_set_from_the_second_read() {
+    for compromised in [false, true] {
+        let store = Arc::new(TestStore::default());
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let s = server(store.clone());
+        let first = ring_with_next(&s, &clock).await;
+        let from = first.current().unwrap().kid().to_string();
+        let r = s.rotation();
+        let now = clock.now();
+        // Both of this rotation's reads are slow, and another instance
+        // rotates off the same key while the first is in flight.
+        *store.stall.lock().unwrap() = Some(Stall {
+            clock: clock.clone(),
+            by: Duration::from_secs(10),
+            times: 2,
+        });
+        *store.after_load.lock().unwrap() = Some(Box::new(move |inner| {
+            let ring = super::issue_model::inner_ring(inner);
+            let theirs = crate::keys::rotate_away(&ring, &from, now, &r, || Ok::<_, ()>([91; 32]))
+                .unwrap()
+                .unwrap();
+            inner.set(theirs);
+        }));
+
+        s.rotate(compromised, &dyn_clock).await.unwrap().unwrap();
+        assert_eq!(store.conflicts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            published_max_age(&s, &store, &dyn_clock).await,
+            39,
+            "compromised: {compromised}"
+        );
     }
 }

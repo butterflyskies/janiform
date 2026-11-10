@@ -265,7 +265,12 @@ async fn preflight() -> Response {
 }
 
 fn json(status: StatusCode, body: &serde_json::Value) -> Response {
-    let mut resp = (status, body.to_string()).into_response();
+    json_text(status, body.to_string())
+}
+
+/// A response whose body is already JSON text.
+fn json_text(status: StatusCode, body: impl IntoResponse) -> Response {
+    let mut resp = (status, body).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -290,13 +295,8 @@ async fn metadata(State(e): State<Arc<Endpoint>>) -> Response {
 async fn jwks(State(e): State<Arc<Endpoint>>) -> Response {
     match e.server.published.current(&e.clock).await {
         Some(served) => {
-            let mut resp = cors((StatusCode::OK, served.body).into_response());
-            let h = resp.headers_mut();
-            h.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            h.insert(
+            let mut resp = cors(json_text(StatusCode::OK, served.body));
+            resp.headers_mut().insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_str(&format!("public, max-age={}", served.max_age))
                     .expect("a decimal number is a valid header value"),
@@ -305,7 +305,7 @@ async fn jwks(State(e): State<Arc<Endpoint>>) -> Response {
         }
         None => {
             // A failed refresh is logged at `warn` where it happens, at most
-            // once per interval; each request answered from it only here.
+            // once per refresh period; each request answered from it only here.
             tracing::debug!("key set has no snapshot within the key ring deadline");
             let mut resp = cors(StatusCode::INTERNAL_SERVER_ERROR.into_response());
             resp.headers_mut()

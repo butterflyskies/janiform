@@ -798,8 +798,9 @@ async fn the_key_set_is_cached_for_less_than_the_interval_and_the_publish_lead()
 /// the lead reaches the route (#45): the answer's `max-age` is 14, the
 /// largest whole number of seconds below the refresh period, half the
 /// lead, and the store is read again at 15 s, not 60 s. What the clamp
-/// guarantees about the set itself (none served as old as the lead, a key
-/// published a lead ahead served before it signs) is checked in
+/// gives the set itself (none served as old as the lead; a key published
+/// a lead ahead served before it signs, under a clock that does not move
+/// during the signer's read and write) is checked in
 /// `src/published_keys.rs`'s tests, not here, where the store stays empty.
 #[tokio::test]
 async fn a_publish_lead_shorter_than_the_interval_bounds_the_key_set() {

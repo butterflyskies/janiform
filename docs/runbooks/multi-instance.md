@@ -144,10 +144,11 @@ ends the grant).
   window keeps each Retired key until its own window ends, so there may
   be more for a while (ADR-0014).
 - **Store reads:** one key store read per token issued; none per bearer
-  request (D24); at most one per minute per instance for `/jwks` (one per
-  refresh period: the refetch interval, at most half the publish lead and half the key ring deadline, at least 1 s),
-  however often it is called (janiform#45). Each instance also reloads its ring
-  every 5 minutes and polls the revocation list every 10 s (a third of
+  request (D24); at most one per refresh period per instance for `/jwks`,
+  however often it is called (janiform#45). The period is one minute at
+  the defaults: the refetch interval, at most half the publish lead and
+  half the key ring deadline, at least 1 s. Each instance also reloads
+  its ring every 5 minutes and polls the revocation list every 10 s (a third of
   its trusted age).
 
 ## Operations

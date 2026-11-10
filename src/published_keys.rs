@@ -9,10 +9,19 @@
 //! key ring deadline if longer, and raised to 1 s if shorter
 //! ([`refresh_period`]). Half, as `OwnKeys` reloads from half its deadline:
 //! the snapshot is due well before it can no longer be served, so a
-//! request that arrives while a healthy refresh loads, or after one failed
-//! refresh, is still answered with the set. A request that
-//! finds the snapshot missing or a period old refreshes it, and only when a
-//! period has passed since the last attempt, failed or not. Both are
+//! request that arrives while a healthy refresh loads is still answered
+//! with the set. A request that finds the snapshot missing or a period old
+//! refreshes it, and only when a period has passed since the last attempt,
+//! failed or not. So a failed refresh is next tried by the first request a
+//! full period later, whichever setting made the period. When the
+//! failure came less than a
+//! period before the serve limit, requests from the limit until the retry
+//! can be refused even if the store has recovered (this instance issuing
+//! a token or rotating refills the snapshot sooner): up to a period of them,
+//! a minute at the defaults
+//! (`a_failed_refresh_at_half_the_serve_limit_is_retried_only_past_it`,
+//! where the period is half the lead and the first attempt came late).
+//! Both are
 //! measured on the clock's monotonic reading (D28), so stepping the wall
 //! clock back cannot bring a refresh forward. A snapshot's age counts from
 //! the reading taken before its load began, so a slow store cannot make it
@@ -25,10 +34,10 @@
 //! hangs, no other request refreshes, so the snapshot ages until it is
 //! past what may be served and the route answers 500, until the hung load
 //! returns; a store whose every load takes as long as the serve limit
-//! yields only snapshots too old to serve. And an instance with no snapshot yet answers 500 to every
-//! request that arrives while its first load runs, even on a healthy
-//! store. A bounded wait would need a timer, which janiform's dependencies
-//! do not carry (AGENTS.md 5.5).
+//! yields only snapshots too old to serve. And an instance with no
+//! snapshot yet answers 500 to every request that arrives while its first
+//! load runs, even on a healthy store. A bounded wait would need a timer,
+//! which janiform's dependencies do not carry (AGENTS.md 5.5).
 //!
 //! A failed refresh leaves the snapshot as it was, and its age still counts
 //! from its load. The last good set is served while it is younger than both
@@ -69,7 +78,7 @@ use crate::keys::{KeyRing, SigningKeyStore};
 
 /// The shortest refresh period: an interval of zero would let every request
 /// read the store.
-pub(crate) const MIN_REFRESH: Duration = Duration::from_secs(1);
+const MIN_REFRESH: Duration = Duration::from_secs(1);
 
 /// One published key set, as the route answers it.
 struct Snapshot {
@@ -104,7 +113,7 @@ pub(crate) struct PublishedKeys {
     refresh: Duration,
     /// The least of the key ring deadline and the publish lead: no snapshot
     /// this old is served.
-    serve_until: Duration,
+    max_served_age: Duration,
 }
 
 /// The refresh period for `interval`, the key ring `deadline` and the
@@ -112,8 +121,11 @@ pub(crate) struct PublishedKeys {
 /// deadline if longer, then raised to [`MIN_REFRESH`] if shorter. Half, as
 /// `OwnKeys` reloads from half its deadline: the snapshot is due well
 /// before it can no longer be served (the lesser of the deadline and the
-/// lead), so a request arriving while a refresh loads, or after one failed
-/// refresh, is still served.
+/// lead), so a request arriving while a refresh loads is still served. A
+/// failed refresh is retried a period later, which is past that limit
+/// when the failure came less than a period before it. Half the deadline
+/// never ends up the period above the floor: the server's configuration
+/// refuses an interval that is not below it.
 ///
 /// The floor is applied last, so a lead or deadline of 2 s or less leaves
 /// no such margin. Below 1 s it is worse: the period (1 s) is longer than
@@ -122,7 +134,7 @@ pub(crate) struct PublishedKeys {
 /// Config accepts any lead and deadline above zero; whether to refuse
 /// these is the maintainer's call (review 2790). Pinned by
 /// `a_lead_under_a_second_is_refused_from_the_lead_until_a_second`.
-pub(crate) fn refresh_period(interval: Duration, deadline: Duration, lead: Duration) -> Duration {
+fn refresh_period(interval: Duration, deadline: Duration, lead: Duration) -> Duration {
     interval.min(lead / 2).min(deadline / 2).max(MIN_REFRESH)
 }
 
@@ -142,7 +154,7 @@ impl PublishedKeys {
             snapshot: ArcSwapOption::empty(),
             last_attempt: tokio::sync::Mutex::new(None),
             refresh: refresh_period(interval, deadline, lead),
-            serve_until: deadline.min(lead),
+            max_served_age: deadline.min(lead),
         }
     }
 
@@ -211,7 +223,7 @@ impl PublishedKeys {
         }
         let snapshot = self.snapshot.load_full()?;
         let age = clock.monotonic().saturating_sub(snapshot.loaded_at);
-        if age >= self.serve_until {
+        if age >= self.max_served_age {
             return None;
         }
         Some(Served {
@@ -228,7 +240,7 @@ impl PublishedKeys {
 /// refresh. That is also below the lead and the deadline: the period is
 /// at most half of each unless the 1 s floor wins, and then `max-age` is
 /// 0, for an answer served only while younger than both.
-pub(crate) fn max_age(age: Duration, refresh: Duration) -> u64 {
+fn max_age(age: Duration, refresh: Duration) -> u64 {
     let left = refresh.saturating_sub(age);
     // Strictly below `left`: the largest whole number of seconds less than
     // it, so `age + max-age` never equals the bound.
@@ -272,21 +284,25 @@ mod tests {
     //!
     //! In the same job, K16 (the signer's rotation not handed over) and K17
     //! (a host rotation not handed over) in `src/issuer.rs` were killed,
-    //! the latter by `issuer::round_trip`. Three survived, each now with a
-    //! test meant to kill it, NOT YET RECORDED (to be confirmed by the next
-    //! mutant run):
-    //! - K15, the signer's read-side `take` removed:
-    //!   `issuer::round_trip::the_signers_read_publishes_another_instances_first_key`;
-    //! - K19, the "already moved off" ring not handed over:
-    //!   `issuer::round_trip::a_host_rotation_already_moved_off_publishes_the_ring_that_moved`;
-    //! - K18, `refresh_period`'s floor and caps applied in the other order:
-    //!   `a_lead_under_a_second_is_refused_from_the_lead_until_a_second`.
+    //! the latter by `issuer::round_trip`. Three survived it, and two more
+    //! were added after it. All five were applied and seen to fail at
+    //! `d13da85`, in runner job
+    //! `20261110T204508Z-gwydion-jf52-mutants-d141aaec` (the lib tests of
+    //! `issuer::` and `published_keys::`):
+    //! - K15, the signer's read-side `take` removed
+    //!   (`issuer::round_trip::the_signers_read_publishes_another_instances_first_key`);
+    //! - K19, the "already moved off" ring not handed over
+    //!   (`issuer::round_trip::a_host_rotation_already_moved_off_publishes_the_ring_that_moved`);
+    //! - K18, `refresh_period`'s floor and caps applied in the other order
+    //!   (`a_lead_under_a_second_is_refused_from_the_lead_until_a_second`);
+    //! - K20, the refresh period capped at the lead instead of half of it
+    //!   (`a_failing_store_serves_no_set_as_old_as_the_lead`, among others);
+    //! - K21, `max-age` from a fixed 60 s, the default interval, instead of
+    //!   the refresh period
+    //!   (`a_key_published_a_lead_ahead_is_served_before_it_signs_when_the_lead_is_short`).
     //!
-    //! Also NOT YET RECORDED, added after that run: the refresh period
-    //! clamped to the lead instead of half of it
-    //! (`a_request_during_a_refresh_under_the_serve_limit_is_served`; the
-    //! review's repro R1 showed the 500 at `083d531`), and `max-age` from
-    //! the interval instead of the refresh period.
+    //! The stamps the signer and the host rotation hand over with their
+    //! rings have their mutants in `src/issuer/ring_model.rs`.
 
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -407,7 +423,7 @@ mod tests {
         /// The refresh period and the serve limit, as the module doc
         /// states them.
         period: i64,
-        serve_until: i64,
+        max_served_age: i64,
         now: i64,
         /// When each generation was written to the store.
         written_at: Vec<i64>,
@@ -426,7 +442,7 @@ mod tests {
                 // leads drawn below (1, 30, 60, 3600) make exact but for
                 // 1 s, where the 1 s floor wins either way.
                 period: interval.min(lead / 2).clamp(1, DEADLINE / 2),
-                serve_until: DEADLINE.min(lead),
+                max_served_age: DEADLINE.min(lead),
                 now: 0,
                 written_at: vec![0],
                 failing: false,
@@ -466,7 +482,7 @@ mod tests {
             }
             let (g, at) = self.snapshot?;
             let age = self.now - at;
-            if age >= self.serve_until {
+            if age >= self.max_served_age {
                 return None;
             }
             let left = self.period - age;
@@ -705,6 +721,38 @@ mod tests {
         );
     }
 
+    /// A failed refresh has no second chance under the serve limit when
+    /// the period is half of it: attempts are a full period apart, so with
+    /// a lead of 30 s (period 15 s) a refresh that fails at 20 s is next
+    /// tried at 35 s. The store recovers at once, yet requests from 30 s
+    /// find the set too old and no attempt spaced, and get nothing until
+    /// the one at 35 s reloads it. Pinned as the price of one store read
+    /// per period, failed or not, so the prose cannot promise more.
+    #[tokio::test]
+    async fn a_failed_refresh_at_half_the_serve_limit_is_retried_only_past_it() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        store.inner.set(ring(1));
+        let keys = keys(&store, 60, 300, 30);
+        assert!(keys.current(&dyn_clock).await.is_some());
+        store.fail.store(true, Ordering::SeqCst);
+        clock.advance(secs(20));
+        assert!(keys.current(&dyn_clock).await.is_some(), "at 20 s");
+        assert_eq!(store.loads.load(Ordering::SeqCst), 2, "a failed refresh");
+        store.fail.store(false, Ordering::SeqCst);
+        clock.advance(secs(9));
+        assert!(keys.current(&dyn_clock).await.is_some(), "at 29 s");
+        clock.advance(secs(1));
+        assert_eq!(keys.current(&dyn_clock).await, None, "at 30 s");
+        clock.advance(secs(4));
+        assert_eq!(keys.current(&dyn_clock).await, None, "at 34 s");
+        assert_eq!(store.loads.load(Ordering::SeqCst), 2, "spaced by 15 s");
+        clock.advance(secs(1));
+        assert_eq!(keys.current(&dyn_clock).await.unwrap().max_age, 14);
+        assert_eq!(store.loads.load(Ordering::SeqCst), 3, "retried at 35 s");
+    }
+
     /// With a lead (30 s) shorter than the interval (60 s), a refresh is
     /// already due at 29 s, under the serve limit, and a request arriving
     /// while it loads is answered with the set, without reading the store.
@@ -940,9 +988,9 @@ mod tests {
             if MIN_REFRESH <= interval && interval <= lead / 2 && interval <= deadline / 2 {
                 prop_assert_eq!(p, interval);
             }
-            let serve_until = deadline.min(lead);
-            if serve_until > MIN_REFRESH {
-                prop_assert!(p < serve_until);
+            let max_served_age = deadline.min(lead);
+            if max_served_age > MIN_REFRESH {
+                prop_assert!(p < max_served_age);
             }
         }
     }

@@ -14,7 +14,8 @@ EdDSA with ed25519-dalek's `verify_strict` (D32, RFC 8725 section 3.4;
 authorization server's tokens stay on openidconnect's plain `verify`.
 Increment 2 serves the published key set at `GET {issuer}/jwks`, from a
 snapshot that reads the key store at most once per refresh period
-(`jwks_refetch_interval`, at most half the publish lead and half the key ring deadline, at least 1 s) and
+(`jwks_refetch_interval`, at most half the publish lead and half the key
+ring deadline, at least 1 s) and
 serves the last good set while younger than both the key ring deadline
 and the publish lead (janiform#45; `src/published_keys.rs`).
 
@@ -159,8 +160,10 @@ it are still live.
   validator refreshes on its own schedule (D28) or on an unknown `kid`
   (ADR-0008); an idle one meets the new key cold. For a key published
   with its lead, the unknown-`kid` reload succeeds, because the key has
-  been in the store, and in every instance's `/jwks`, since a lead
-  before it signs. A key that signs with no lead (the first key, a host
+  been in the store since before it signs, and is in every
+  instance's `/jwks` by a lead after it was written (the gap between
+  the two is in `docs/authorization-server.md`, "`/jwks` serves a
+  snapshot"). A key that signs with no lead (the first key, a host
   rotation with no Next key, a compromise rotation) is a different case
   for a remote validator (Consequences).
 - **Defaults** (**Decided (D6)**): rotation period 6 hours (Dex's default),
@@ -213,8 +216,9 @@ it are still live.
   issue first on an empty store and checks that one key results.
 - Every issuance costs one key store read. Bearer validation costs none.
   `GET {issuer}/jwks` costs at most one per refresh period per instance
-  (`jwks_refetch_interval`, at most half the publish lead and half the key ring deadline, at least 1 s),
-  however often it is called (janiform#45).
+  (`jwks_refetch_interval`, at most half the publish lead and half the
+  key ring deadline, at least 1 s), however often it is called
+  (janiform#45).
 - **A key that signs with no publish lead can be missing from another
   instance's `/jwks`** (janiform#45), as it can be missing from another
   instance's own validator (above). The first key, a host rotation with

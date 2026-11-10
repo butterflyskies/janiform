@@ -990,14 +990,19 @@ ADR-0014 records this.
   lead and half `key_ring_deadline` if longer and raised to 1 s if
   shorter: half, as the own validator reloads from half its deadline, so
   a refresh is due well before the snapshot can no longer be served, and
-  a request that arrives while one loads, or after one failed refresh,
-  is still answered with the set. The 1 s floor is applied last, so a
-  lead or deadline of 2 s or less leaves no such margin, and one under
-  1 s makes the period longer than the serve limit: on a healthy store,
-  every request from the age of the lead until the snapshot is 1 s old
-  gets a 500. Config accepts any lead and deadline above zero; refusing
-  such values would be a new `ConfigError`, a decision for the
-  maintainer. A request that finds the
+  a request that arrives while one loads is still answered with the set.
+  A failed refresh is next tried by the first request a full period
+  later, whichever setting made the period. When the failure came less than a period before the
+  serve limit, requests from the limit until the retry can get a 500 even
+  if the store has recovered: at the defaults, up to a minute of them.
+  (Half `key_ring_deadline` never ends up the period above the floor:
+  configuration refuses an interval that is not below it.) The 1 s floor is
+  applied last, so a lead or deadline of 2 s or less leaves no such
+  margin, and one under 1 s makes the period longer than the serve
+  limit: on a healthy store, every request from the age of the lead
+  until the snapshot is 1 s old gets a 500. Config accepts any lead and
+  deadline above zero; refusing such values would be a new
+  `ConfigError`, a decision for the maintainer. A request that finds the
   snapshot a period old refreshes it, if a period has passed since the
   last attempt, failed or not, both on the monotonic reading, and the
   snapshot's age counts from before its load. One refresh runs at a
@@ -1011,14 +1016,22 @@ ADR-0014 records this.
   (the first key, a lazy rotation, a host rotation) reach the snapshot at
   once, since the signer and the rotation hand it the rings they read and
   write; another instance's reach it at the next refresh. So a key
-  published with its lead is in every instance's answers before it
-  signs, whatever the settings; a key that signs with no lead may be
-  missing from another instance's answers for up to a refresh period
-  (ADR-0014, Consequences). The answer carries `Cache-Control: public,
-  max-age=N`, with `N` the largest whole number of seconds for which the
-  snapshot's age plus `N` stays below the refresh period, so a client
-  that honours it holds no older set than the instance serves. The 500
-  carries `no-store`.
+  published with its lead is in every instance's answers by a lead
+  after it was written to the store. The lead itself counts from the
+  clock reading the signer took before it read the ring, which is
+  before that write, and on the writing instance's clock. So another
+  instance can answer without the key after it first signs: one whose
+  last good load began before the write ended, and whose later
+  refreshes have failed or are still loading when the key first signs.
+  It can do so for as long as lay between that clock reading and the
+  end of the write (the read, the plan and the write), plus the skew
+  between the two clocks. A key that signs with no
+  lead may be missing from another instance's answers for up to a
+  refresh period (ADR-0014, Consequences). The answer carries
+  `Cache-Control: public, max-age=N`, with `N` the largest whole number
+  of seconds for which the snapshot's age plus `N` stays below the
+  refresh period, so a client that honours it holds no older set than
+  the instance serves. The 500 carries `no-store`.
 - **Key material**: the ring stores each private key as its 32-byte
   Ed25519 seed. Generating one moves the PKCS#8 wrapper `ed25519_pem` from
   `tests/common/fake_idp.rs` into `src`: a seed from the OS random number

@@ -344,7 +344,9 @@ release has to change.
   served and a request during one is still answered. While a refresh fails it
   serves the last good set until it is as old as `key_ring_deadline` or
   the publish lead, whichever is shorter (then 500), so a key published
-  with its lead is in every instance's answers before it signs. It
+  with its lead is in every instance's answers by a lead after it was
+  written to the store; `docs/authorization-server.md` says how that
+  can fall a little after it first signs. It
   publishes this handle's own key writes at once, and carries
   `Cache-Control: public, max-age=N` with `N` below the refresh period
   (janiform#45). These routes never read a cookie, and their handlers
