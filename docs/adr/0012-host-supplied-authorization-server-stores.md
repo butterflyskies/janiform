@@ -55,6 +55,14 @@ with which janiform remembers a consent, so a `revoke_consent` that
 lands while a consent is remembered is not undone; `put_consent` stays,
 for a host that sets a consent outright.
 
+Increment 6 amends the decision that janiform ships no database driver
+(the maintainer's O1 to O4, janiform#25, 2026-11-08): a `postgres`
+feature, off by default, ships `PostgresGrantStore` and
+`PostgresSigningKeyStore` on sqlx, made from `PostgresConfig`, with
+their contract tests run in CI against one pinned Postgres major. An
+embedded SQLite store is to follow as a feature of its own (#72). The
+two traits stay backend-neutral, and a host picks a backend per store.
+
 ## Context
 As an authorization server (see [the design](../authorization-server.md)),
 janiform keeps state that outlives one request and must be shared by every
@@ -95,15 +103,46 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
   which both traits could be built, may come later.
 - **Janiform ships `MemoryGrantStore` and `MemorySigningKeyStore`** for
   tests and examples, as it ships `MemorySessionStore`. They do not
-  survive a restart and are not shared between processes. Janiform ships
-  no database driver.
+  survive a restart and are not shared between processes.
+- **Janiform ships optional SQL backends behind features, none in the
+  default build** (amended in increment 6, O1; it said "Janiform ships
+  no database driver"). The `postgres` feature holds a Postgres
+  implementation of both traits. A host that leaves it off builds no
+  driver, and a host may still bring its own store for either trait,
+  keys in a secret manager beside grants in Postgres included (D2).
+  - **The host gives a URL; janiform owns the pool and its TLS** (O2).
+    The driver is sqlx, which fills what the URL leaves out from the
+    `PG*` environment variables and `~/.pgpass`, as libpq clients do.
+    The maintainer accepted that: it is the one exception, under this
+    feature only, to the rule that janiform reads no file, environment
+    variable or flag (the multi-instance runbook). A URL that names no
+    `sslmode` is connected `verify-full`.
+  - **The schema is janiform's** (O4). The host calls
+    `PostgresConfig::migrate()` once at deploy, with a role that may
+    create tables, never at connect, so the runtime role needs no DDL
+    rights. The tables live in a schema named `janiform` unless the host
+    names another. The version is recorded; a store refuses a schema not
+    migrated or at a version it does not know, and `migrate` never drops
+    data. From its first release the schema is a compatibility promise.
+  - **Poll only** (O3). The revocation list is read by each instance's
+    poll; a change notice (`LISTEN/NOTIFY`) is its own later change, and
+    invariant 47 is unchanged.
+  - Each call is one transaction that sets its own isolation level,
+    timeouts and `search_path`, retried a bounded number of times on a
+    serialization failure or a deadlock and answered as an error
+    otherwise. Its errors carry the operation and the SQLSTATE, never a
+    value of the call or the server's text (design page, invariants 51
+    to 56).
 - **Secrets are stored only as digests.** Codes and refresh tokens are 32
   bytes from a CSPRNG, base64url, as session ids are (`random_token` in
   `src/oidc.rs`). The store is given and queried by the SHA-256 digest of
   the token, never the token. A copy of the store does not yield a usable
   code or refresh token. Private signing keys are the exception: the key
   store must hold them, as 32-byte Ed25519 seeds (ADR-0014), and the host
-  protects them at rest.
+  protects them at rest. `PostgresSigningKeyStore` stores the ring as
+  `KeyRing`'s serde form, seeds included, unencrypted: a host that
+  chooses it has the seeds in that database and in every backup of it.
+  Janiform encrypts nothing at rest.
 - **The atomicity contract is part of the trait.** Each operation below is
   linearizable: concurrent calls behave as if they ran one at a time.
   - `take_code(digest, grant, now)` reserves the grant atomically. Of two
@@ -254,7 +293,19 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
   half of a trait.
 - **Janiform-managed storage** (an embedded database or a SQL driver).
   It would choose a backend for every host and add a large dependency.
-  The host already brings storage for sessions and policies.
+  The host already brings storage for sessions and policies. Taken in
+  part by the increment 6 amendment: the backends are optional
+  features, not a choice made for every host, and the traits stay the
+  seam.
+- **A host-built pool handed to janiform** (the scope's first proposal
+  for O2). It would keep janiform from building connect options, and so
+  from triggering sqlx's environment reads, at the cost of a sqlx type
+  in janiform's API that breaks at each sqlx minor version. The
+  maintainer chose the URL, with janiform owning connectivity. A
+  "bring your own pool" constructor stays possible later.
+- **tokio-postgres** for O2, which reads no environment: a second
+  driver family, a pool crate and a third-party rustls adapter, where
+  sqlx covers Postgres and SQLite with one.
 - **Plain tokens in the store, compared on load.** A read-only leak of the
   store (a backup, a replica, a log of queries) would hand out live
   refresh tokens.
@@ -275,6 +326,10 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
   WHERE used = false` and check the row count; the design page lists the
   operations.
 - `tests/dyn_compat.rs` gains both traits.
+- With the `postgres` feature, the lockfile and a host's build carry sqlx
+  and its dependencies (37 lockfile entries, a second RustCrypto
+  generation among them), and the tokio features sqlx's runtime needs.
+  Without it, nothing changes. `deny.toml` checks every feature.
 - Each atomicity clause gets a concurrency test against
   `MemoryGrantStore` (N concurrent redemptions, exactly one succeeds) and
   a contract test module a host can run against its own store, the
