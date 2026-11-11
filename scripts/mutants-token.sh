@@ -285,7 +285,7 @@ mutant d35-no-share grants.rs \
 
 # D35, a refusal takes from the deployment when the deployment had room.
 mutant d35-refusal-takes grants.rs \
-    's#^                    retry_after: deployment$#                    retry_after: { held.deployment = deployment.ok().or(held.deployment); deployment }#' \
+    's#^            retry_after: deployment$#            retry_after: { held.deployment = deployment.ok().or(held.deployment); deployment }#' \
     grant_store_contract grant_store token_issuance
 
 # D35, the last charge a bucket holds is refused.
@@ -319,19 +319,19 @@ mutant d35-never-give-way grants.rs \
 # D35, a dispute outliving a trusted call: a clock far behind gets its
 # way while correct clocks charge.
 mutant d35-dispute-kept grants.rs \
-    '/^            held\.disputes\.clear();$/d' \
+    '/^                held\.disputes\.clear();$/d' \
     grant_store_contract grant_store
 
 # D35, disputes ended only by a charge: a trusted refusal leaves them, and
 # giving way leaves another instance's stale `since` to win at once.
 mutant d35-dispute-kept-refused grants.rs \
-    '/^            held\.disputes\.clear();$/d; s#^                    held\.clock = Some(t);$#                    held.clock = Some(t);\n                    held.disputes.clear();#' \
+    '/^                held\.disputes\.clear();$/d; s#^                held\.shares\.insert(share\.clone(), own);$#                held.shares.insert(share.clone(), own);\n                held.disputes.clear();#' \
     grant_store_contract grant_store
 
 # D35, one dispute shared by every instance: two clocks behind by amounts
 # within the window of each other make the store give way at once.
 mutant d35-dispute-shared grants.rs \
-    '/^                    \.disputes$/{n;s#\.get(instance\.as_str())#.get("")#;}; s#insert_capped(&mut held\.disputes, instance\.as_str(), now);#insert_capped(\&mut held.disputes, "", now);#' \
+    's#held\.disputes\.get(instance\.as_str())#held.disputes.get("")#; s#insert_capped(&mut held\.disputes, instance\.as_str(), now);#insert_capped(\&mut held.disputes, "", now);#' \
     grant_store_contract grant_store
 
 # D35, no window: one clock that jumps forward while disputed ends its
@@ -350,13 +350,13 @@ mutant d35-dispute-cap grants.rs \
 # D35, no cooldown: one clock flapping within the window makes the store
 # give way on every flap.
 mutant d35-cooldown-off grants.rs \
-    's#^                    \.max(cooling\.min(MAX_CLOCK_SKEW));$#;#' \
+    's#^            \.max(cooling\.min(MAX_CLOCK_SKEW));$#;#' \
     grant_store_contract grant_store
 
 # D35, one give-way record shared by every instance: an instance's
 # cooldown is measured from another's give-way, on another clock.
 mutant d35-cooldown-shared grants.rs \
-    '/^                    \.gave_way$/{n;s#\.get(instance\.as_str())#.get("")#;}; s#insert_capped(&mut held\.gave_way, instance\.as_str(), now);#insert_capped(\&mut held.gave_way, "", now);#' \
+    's#held\.gave_way\.get(instance\.as_str())#held.gave_way.get("")#; s#insert_capped(&mut held\.gave_way, instance\.as_str(), now);#insert_capped(\&mut held.gave_way, "", now);#' \
     grant_store_contract grant_store
 
 # D35, the cooldown 1 ns longer: at exactly 60 s past its last give-way
@@ -374,13 +374,13 @@ mutant d35-cooldown-early grants.rs \
 # D35, the cooldown's wait not capped: a clock stepped a day back after a
 # give-way is told to retry in a day.
 mutant d35-cooldown-uncapped grants.rs \
-    's#^                    \.max(cooling\.min(MAX_CLOCK_SKEW));$#                    .max(cooling);#' \
+    's#^            \.max(cooling\.min(MAX_CLOCK_SKEW));$#            .max(cooling);#' \
     grant_store_contract grant_store
 
 # D35, the cooldown ended by a trusted call: wiped with the disputes, it
 # no longer outlasts the correct clocks' calls.
 mutant d35-cooldown-cleared grants.rs \
-    's#^            held\.disputes\.clear();$#            held.disputes.clear();\n            held.gave_way.clear();#' \
+    's#^                held\.disputes\.clear();$#                held.disputes.clear();\n                held.gave_way.clear();#' \
     grant_store_contract grant_store lib:at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them
 
 # D57, a full share never forgotten: the map grows by one bucket for
