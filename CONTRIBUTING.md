@@ -74,10 +74,20 @@ CI is defined in [`.forgejo/workflows/ci.yml`](.forgejo/workflows/ci.yml)
 and runs on every pull request and on pushes to `main`. In order, it:
 
 1. checks formatting with `cargo fmt -- --check`;
-2. lints with `cargo clippy --workspace --all-targets -- -D warnings`;
+2. lints with `cargo clippy --workspace --all-targets -- -D warnings`,
+   and again with `--features postgres`;
 3. fetches the pinned Dex binary with `scripts/fetch-dex.sh`;
-4. runs the tests with `cargo nextest run --workspace --no-fail-fast`;
+4. runs the tests with `cargo nextest run --workspace --no-fail-fast
+   --features postgres`, against a Postgres 18 service container
+   pinned by digest, at `JANIFORM_POSTGRES_URL`;
 5. runs `cargo deny check`.
+
+The Postgres store's tests (`tests/postgres_store.rs`) build only with
+the `postgres` feature, and then need `JANIFORM_POSTGRES_URL`, a
+database whose role may create schemas: each case makes a schema of
+its own and leaves it, so point them at a disposable database. With
+the feature on and the variable unset they fail, saying so; they are
+not skipped. Without the feature they are not built.
 
 You can run the same test command locally if you have
 [cargo-nextest](https://nexte.st) installed; plain `cargo test` covers the
