@@ -1,0 +1,8 @@
+# The Dex sign-in helper prints one "janiform#79 sighting:" line when a pooled
+# POST fails and a fresh connection is tried (tests/common/dex.rs). nextest
+# hides a passing test's output by default, so a recovery would never reach
+# the CI log; show it for the suites that sign in through Dex (#79, #80),
+# including the lib's own oidc tests (src/oidc.rs signs in through Dex).
+[[profile.default.overrides]]
+filter = 'binary_id(janiform::audit_events) | binary_id(janiform::audit_required) | binary_id(janiform::authorize_upstream) | binary_id(janiform::oidc_lifecycle) | binary_id(janiform::oidc_model) | (binary_id(janiform) & test(/^oidc::tests::/))'
+success-output = "final"

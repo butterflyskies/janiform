@@ -81,6 +81,18 @@ pub struct Dex {
     report_once: Option<&'static AtomicBool>,
 }
 
+/// The client that plays the browser at Dex: it never follows a redirect.
+/// Unpooled, it opens a fresh connection for each request.
+fn dex_client(pooled: bool) -> reqwest::Client {
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let builder = if pooled {
+        builder
+    } else {
+        builder.pool_max_idle_per_host(0)
+    };
+    builder.build().unwrap()
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
@@ -136,10 +148,7 @@ impl Dex {
             .expect("failed to start Dex");
         let stdout = drain(child.stdout.take().expect("Dex stdout"));
         let stderr = drain(child.stderr.take().expect("Dex stderr"));
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
+        let http = dex_client(true);
         let mut dex = Dex {
             child,
             config,
@@ -276,13 +285,41 @@ impl Dex {
             let loc = location(&resp);
             if loc.contains("/auth/local/login") {
                 let form = format!("{origin}{loc}");
-                let resp = self
-                    .http
-                    .post(&form)
-                    .form(&[("login", email), ("password", "password")])
-                    .send()
-                    .await
-                    .unwrap();
+                let creds = [("login", email), ("password", "password")];
+                // Main run 279 failed this POST with hyper `IncompleteMessage`
+                // (janiform#79), perhaps on a pooled connection Dex had closed.
+                // Pooling stays on so a sighting can show itself (review of
+                // PR #80): a send error is retried once on a fresh connection
+                // and reported in one line, which is grepped from CI logs. A
+                // recovery shows only that a later fresh attempt worked, not
+                // the cause. This retry is fixture-only and no evidence for a
+                // production POST-retry policy: a failed POST does not show
+                // that the first request was not processed.
+                let resp = match self.http.post(&form).form(&creds).send().await {
+                    Ok(resp) => resp,
+                    Err(e) if e.is_request() => {
+                        match dex_client(false).post(&form).form(&creds).send().await {
+                            Ok(resp) => {
+                                eprintln!(
+                                    "janiform#79 sighting: pooled POST failed ({e:?}); \
+                                     recovered on a fresh connection (not proof of the cause)"
+                                );
+                                resp
+                            }
+                            Err(e2) => {
+                                eprintln!(
+                                    "janiform#79 sighting: pooled POST failed ({e:?}); \
+                                     fresh connection failed too ({e2:?})"
+                                );
+                                panic!(
+                                    "sign-in POST failed on a pooled connection ({e:?}) \
+                                     and again on a fresh one ({e2:?})"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => panic!("sign-in POST failed: {e:?}"),
+                };
                 let back = location(&resp);
                 return back
                     .strip_prefix(self.redirect_origin.as_str())
