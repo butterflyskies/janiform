@@ -1049,6 +1049,9 @@ pub struct MemoryGrantStore {
     /// The admission caps, codes per client and grants, when the host set
     /// them; the defaults otherwise.
     caps: Option<(usize, usize)>,
+    /// The cap of live grants per client, when the host set it apart from
+    /// the one per principal; the grant cap of `caps` otherwise.
+    client_grants: Option<usize>,
     /// The cap of live codes per principal, when the host set it;
     /// [`DEFAULT_PRINCIPAL_CODE_CAP`] otherwise.
     principal_codes: Option<usize>,
@@ -1375,9 +1378,20 @@ impl MemoryGrantStore {
     /// "Admission limits"; invariant 30), in place of [`DEFAULT_CODE_CAP`]
     /// and [`DEFAULT_GRANT_CAP`]. The cap of live codes per principal is
     /// set apart, by [`MemoryGrantStore::with_principal_code_cap`] and
-    /// [`MemoryGrantStore::with_principal_total_code_cap`].
+    /// [`MemoryGrantStore::with_principal_total_code_cap`], and the cap of
+    /// live grants per client, by [`MemoryGrantStore::with_client_grant_cap`],
+    /// in either order: this does not undo a cap set there.
     pub fn with_caps(mut self, codes: usize, grants: usize) -> Self {
         self.caps = Some((codes, grants));
+        self
+    }
+
+    /// A store whose cap of live grants per client is `grants`, apart from
+    /// the cap per principal, which stays as [`MemoryGrantStore::with_caps`]
+    /// set it, or at [`DEFAULT_GRANT_CAP`] (invariant 30). Order does not
+    /// matter: a later `with_caps` leaves this cap as it is.
+    pub fn with_client_grant_cap(mut self, grants: usize) -> Self {
+        self.client_grants = Some(grants);
         self
     }
 
@@ -1400,6 +1414,10 @@ impl MemoryGrantStore {
 
     fn caps(&self) -> (usize, usize) {
         self.caps.unwrap_or((DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP))
+    }
+
+    fn client_grant_cap(&self) -> usize {
+        self.client_grants.unwrap_or(self.caps().1)
     }
 
     fn principal_code_cap(&self) -> usize {
@@ -1635,7 +1653,8 @@ impl GrantStore for MemoryGrantStore {
         grant: &'a GrantId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<CodeTake, GrantStoreError>> {
-        let (_, cap) = self.caps();
+        let (_, principal_cap) = self.caps();
+        let client_cap = self.client_grant_cap();
         let outcome = {
             let mut held = self.codes();
             held.forget_dead(now);
@@ -1653,7 +1672,10 @@ impl GrantStore for MemoryGrantStore {
                     );
                     let (by_principal, by_client) =
                         held.live_grants(&principal, rec.client_id.as_str(), now);
-                    if by_principal >= cap || by_client >= cap || held.grants.contains_key(grant) {
+                    if by_principal >= principal_cap
+                        || by_client >= client_cap
+                        || held.grants.contains_key(grant)
+                    {
                         // Spent, and no grant appears: a second take finds
                         // nothing.
                         held.codes.remove(digest);
@@ -2292,5 +2314,18 @@ mod tests {
         assert_eq!(total.caps(), (1_000, 100_000));
         assert_eq!(total.principal_code_cap(), 20);
         assert_eq!(total.principal_total_code_cap(), 5);
+        assert_eq!(store.client_grant_cap(), 100_000, "grants per client");
+        assert_eq!(caps.client_grant_cap(), 4, "with_caps sets both grant caps");
+        let client = MemoryGrantStore::default()
+            .with_caps(3, 4)
+            .with_client_grant_cap(7);
+        assert_eq!(client.caps(), (3, 4));
+        assert_eq!(client.client_grant_cap(), 7);
+        let again = client.with_caps(3, 4);
+        assert_eq!(
+            again.client_grant_cap(),
+            7,
+            "a later with_caps keeps the client cap"
+        );
     }
 }

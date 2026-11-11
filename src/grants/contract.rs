@@ -147,6 +147,16 @@ use crate::BoxFut;
 /// below those, `revoke_client` and `revoke_subject_reaches_every_grant`
 /// (a grant cap of 1), or a grant race (a code cap of 1), go to
 /// [`ContractRun::not_run`]. Janiform's own tests use 6, 3, 4 and 5.
+///
+/// Some cases check less when the caps are small or tied, and still pass.
+/// `revoke_client` and `revoke_subject_reaches_every_grant` check that a
+/// revocation reaches several `Active` grants only at a `grants` of 3 or
+/// more; at 2 they run with one `Active` grant and one `Pending`. The
+/// restart case checks that a store keeps its cap of live codes per
+/// principal at one client only when `codes_per_principal` is below both
+/// `codes_per_client` and `codes_per_principal_total`; when it ties with
+/// either, the other cap refuses the code, and a store that lost only the
+/// cap per principal passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContractCaps {
     /// Live codes per client.
@@ -287,6 +297,7 @@ pub struct ContractRun {
 
 impl ContractRun {
     /// Whether every case ran.
+    #[must_use]
     pub fn is_complete(&self) -> bool {
         self.not_run.is_empty()
     }
@@ -296,6 +307,7 @@ impl ContractRun {
     /// `ran_all_but(&["restart"])` (or `&["key_ring_restart"]`), since
     /// [`ContractRun::is_complete`] is never true for it, and so learns
     /// when its caps left another case unrun (review 2977, P3).
+    #[must_use]
     pub fn ran_all_but(&self, allowed: &[&str]) -> bool {
         self.not_run.iter().all(|case| allowed.contains(case))
     }

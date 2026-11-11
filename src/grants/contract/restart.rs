@@ -247,7 +247,7 @@ pub(super) async fn restart(
     // A client revoked, with an Active grant and a live code, and another
     // with a Pending grant: the grants are revoked and the code forgotten.
     let doc = ClientId::new("https://meta.contract.test/restart");
-    active(&*a, "rs-doc-lena", doc.as_str(), "lena", "contract-rs-l0").await?;
+    let g_lena = active(&*a, "rs-doc-lena", doc.as_str(), "lena", "contract-rs-l0").await?;
     let doc2 = ClientId::new("https://meta.contract.test/restart-2");
     let monas = code("rs-doc-mona", doc2.as_str(), "mona");
     let monas_digest = monas.digest;
@@ -530,6 +530,11 @@ pub(super) async fn restart(
         jti: jti.into(),
         until: at(T0 + 300),
     };
+    // Lena's grant entry, written by `revoke_client` after `before`.
+    let lena_entry = Revocation::Grant {
+        grant: g_lena,
+        until: at(T0 + 400),
+    };
     let after = ok(
         "revocations_since",
         d.revocations_since(Some(before.cursor), at(T0 + 6)).await,
@@ -538,6 +543,7 @@ pub(super) async fn restart(
         after.cursor > before.cursor
             && after.entries.contains(&token("contract-rs-token-2"))
             && after.entries.contains(&svc_entry)
+            && after.entries.contains(&lena_entry)
             && !after.entries.contains(&token("contract-rs-token"))
             && !after.entries.iter().any(|e| before.entries.contains(e)),
         "a poll from the cursor answered before the restart, {:?}: {after:?}",

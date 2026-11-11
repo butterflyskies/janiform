@@ -15,18 +15,21 @@
 #
 #     sh scripts/mutants-authorize.sh
 #
-# `DRY=1` applies and shows each edit, restores the originals and runs no
-# cargo; `DRY=check` runs only `cargo check --tests` on each mutant.
+# `DRY=1` (any value but 0 or `check`) applies and shows each edit,
+# restores the originals and runs no cargo; `DRY=check` runs only
+# `cargo check --tests` on each mutant.
 # `ONLY="name name"` runs the baseline and only the mutants named.
 #
 # Each mutant is one sed program, applied to a copy of the original file
 # and written over the tree's file; the originals are restored before each
 # mutant and on exit, so run it on a clean tree. A mutant is KILLED when a
-# listed target fails (any cargo exit status but 0) without a build
-# failure, SURVIVED when every target passes, NOT APPLIED when the sed
-# program changed nothing (the code moved: update it), NOT CHECKED when
-# `diff` could not compare the two (not a pass), and BUILD FAILED
-# when cargo could not compile the mutant (not a kill). A KILLED line
+# listed target's output shows a failed test, SURVIVED when every target
+# passes, NOT APPLIED when the sed program changed nothing (the code
+# moved: update it), NOT CHECKED when `diff` could not compare the two
+# (not a pass), BUILD FAILED when cargo could not compile or link the
+# mutant, INTERRUPTED when a process was killed by signal 9 (the OOM
+# killer, on a small host), and FAILED WITH NO FAILING TEST when cargo
+# failed otherwise; none of those three is a kill. A KILLED line
 # names the target and the tests that failed in it.
 #
 # Every test target runs with `--skip dex_`: the tests named `dex_*` need
@@ -140,11 +143,6 @@ mutant() {
             return
             ;;
     esac
-    if [ "$DRY" = 1 ]; then
-        echo "$name: APPLIED (src/$file)"
-        diff "$ORIG/$file" "src/$file"
-        return
-    fi
     if [ "$DRY" = check ]; then
         log="$ORIG/$name.check.log"
         cargo check --offline --tests > "$log" 2>&1
@@ -155,6 +153,13 @@ mutant() {
         fi
         return
     fi
+    # Any other value but 0 shows the edit and runs no cargo, as the
+    # baseline reads it.
+    if [ "$DRY" != 0 ]; then
+        echo "$name: APPLIED (src/$file)"
+        diff "$ORIG/$file" "src/$file"
+        return
+    fi
     verdict=SURVIVED
     target=""
     tests=""
@@ -162,11 +167,16 @@ mutant() {
         cargo_target "$name" "$t"
         if [ "$rc" -ne 0 ]; then
             target=$t
-            if grep -q "could not compile" "$log"; then
+            if grep -qE "could not compile|error: linking with" "$log"; then
                 verdict="BUILD FAILED"
-            else
+            elif grep -qE "signal: 9|SIGKILL|signal 9" "$log"; then
+                # Killed, by the OOM killer most likely: no test failed.
+                verdict="INTERRUPTED"
+            elif grep -q "^test result: FAILED" "$log"; then
                 verdict=KILLED
                 tests=$(failed_tests "$log")
+            else
+                verdict="FAILED WITH NO FAILING TEST"
             fi
             break
         fi
@@ -347,7 +357,7 @@ mutant 29-allow-credentials token.rs \
 
 # 30, codes: the live-code counts compared with > instead of >=.
 mutant 30-codes-gt grants.rs \
-    's#if by_principal >= principal_cap$#if by_principal > principal_cap#; s#^\( *\)|| by_client >= cap$#\1|| by_client > cap#' \
+    '/fn put_code(/,/fn take_code</ { s#if by_principal >= principal_cap$#if by_principal > principal_cap#; s#^\( *\)|| by_client >= cap$#\1|| by_client > cap#; }' \
     grant_store_codes authorize_model
 
 # 30, codes per client: only the principal's count checked.
@@ -358,7 +368,7 @@ mutant 30-codes-client grants.rs \
 # 30, codes per principal: the principal's count held to the client's cap,
 # so one person can fill a client's codes (review 2812, P2-D).
 mutant 30-codes-principal-cap grants.rs \
-    's#if by_principal >= principal_cap$#if by_principal >= cap#' \
+    '/fn put_code(/,/fn take_code</ s#if by_principal >= principal_cap$#if by_principal >= cap#' \
     grant_store_codes code_flow_limits
 
 # D47, a grant counted as live until it is revoked, whatever its until:
@@ -408,7 +418,7 @@ mutant 30-codes-expiry grants.rs \
 # 30, grants: take_code reserves a grant without counting the
 # principal's live grants.
 mutant 30-grants-principal grants.rs \
-    's#if by_principal >= cap || by_client >= cap || held\.grants#if by_client >= cap || held.grants#' \
+    '/fn take_code</,/fn activate_grant</ { /^ *if by_principal >= principal_cap$/{N; s#if by_principal >= principal_cap\n *|| by_client#if by_client#; }; }' \
     grant_store_codes
 
 # ----- D18a, D18b: tests/authorize_upstream.rs -----

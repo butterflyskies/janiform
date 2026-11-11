@@ -1,9 +1,9 @@
---- a/src/grants.rs	2026-11-07 18:24:48.648024208 -0800
-+++ b/src/grants.rs	2026-11-07 18:24:48.648206418 -0800
-@@ -1634,6 +1634,18 @@
-         now: SystemTime,
+--- a/src/grants.rs
++++ b/src/grants.rs
+@@ -1656,6 +1656,18 @@
      ) -> BoxFut<'a, Result<CodeTake, GrantStoreError>> {
-         let (_, cap) = self.caps();
+         let (_, principal_cap) = self.caps();
+         let client_cap = self.client_grant_cap();
 +        Box::pin(async move {
 +        let counted = {
 +            let held = self.codes();
@@ -19,7 +19,7 @@
          let outcome = {
              let mut held = self.codes();
              held.forget_dead(now);
-@@ -1649,8 +1661,8 @@
+@@ -1671,8 +1683,8 @@
                          rec.issuer.as_str().to_string(),
                          rec.subject.as_str().to_string(),
                      );
@@ -27,10 +27,10 @@
 -                        held.live_grants(&principal, rec.client_id.as_str(), now);
 +                    let (by_principal, by_client) = counted
 +                        .unwrap_or_else(|| held.live_grants(&principal, rec.client_id.as_str(), now));
-                     if by_principal >= cap || by_client >= cap || held.grants.contains_key(grant) {
-                         // Spent, and no grant appears: a second take finds
-                         // nothing.
-@@ -1690,7 +1702,8 @@
+                     if by_principal >= principal_cap
+                         || by_client >= client_cap
+                         || held.grants.contains_key(grant)
+@@ -1715,7 +1727,8 @@
                  }
              }
          };

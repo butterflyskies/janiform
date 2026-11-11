@@ -14,13 +14,15 @@
 //!   `revoke_client`, `revoke_consent`), every take, or the caps, as a
 //!   store that counts them in the process does; one whose
 //!   `revoke_client` kept the client's grants, or whose put kept the wider
-//!   consent it narrowed (review 2977, P2-1); and one whose reopen hands
+//!   consent it narrowed (review 2977, P2-1); one whose `revoke_client`
+//!   kept only the client's `Pending` grants (round 3), or only its live
+//!   codes (review 2979, P3-3); and one whose reopen hands
 //!   back the handles it was given (review 2969; review 2970, P2-4).
 //!
 //! The store here keeps each family in a `MemoryGrantStore` of its own,
 //! so a reopen can start one family afresh and keep the others.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -30,7 +32,7 @@ use janiform::{
     ContractCaps, ContractRun, ContractStores, GrantActivation, GrantId, GrantStore,
     GrantStoreError, InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare, IssuerId,
     MemoryGrantStore, RefreshIssue, RefreshRotation, RefreshView, Revocation, RevocationCursor,
-    RevocationPage, SubjectId, SubjectRevocation, TokenDigest, DEFAULT_CODE_CAP,
+    RevocationPage, SubjectId, SubjectRevocation, TokenDigest, DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP,
 };
 
 const CAPS: ContractCaps = ContractCaps {
@@ -55,8 +57,10 @@ const ISSUANCE: usize = 1;
 const GRANTS: usize = 2;
 const CONSENTS: usize = 3;
 
-/// A grant store whose families are four memory stores.
-struct Families([Arc<MemoryGrantStore>; 4]);
+/// A grant store whose families are four memory stores, and whose
+/// revocation list also answers the entries kept beside them, for
+/// [`Unkept::ListOnly`].
+struct Families([Arc<MemoryGrantStore>; 4], Arc<Mutex<Vec<Revocation>>>);
 
 impl Families {
     fn of(&self, family: usize) -> &MemoryGrantStore {
@@ -76,7 +80,7 @@ enum Reopen {
 async fn open(how: Reopen) -> Result<ContractStores<dyn GrantStore>, Infallible> {
     let data = [memory(), memory(), memory(), memory()];
     let handle = |data: [Arc<MemoryGrantStore>; 4]| -> [Arc<dyn GrantStore>; 2] {
-        let s: Arc<dyn GrantStore> = Arc::new(Families(data));
+        let s: Arc<dyn GrantStore> = Arc::new(Families(data, Arc::default()));
         [s.clone(), s]
     };
     let kept = data.clone();
@@ -237,7 +241,11 @@ impl GrantStore for Families {
         cursor: Option<RevocationCursor>,
         now: SystemTime,
     ) -> BoxFut<'a, Result<RevocationPage, GrantStoreError>> {
-        self.of(GRANTS).revocations_since(cursor, now)
+        Box::pin(async move {
+            let mut page = self.of(GRANTS).revocations_since(cursor, now).await?;
+            page.entries.extend(self.1.lock().unwrap().iter().cloned());
+            Ok(page)
+        })
     }
 
     fn consent<'a>(
@@ -316,6 +324,18 @@ enum Unkept {
     /// revokes none of its grants there, as a store that revokes the
     /// grants in the process does (review 2977, P2-1).
     RevokeClientGrants,
+    /// `revoke_client` forgets the client's live codes and revokes its
+    /// `Active` grants in the copy, but leaves its `Pending` grants live
+    /// there (Gwydion's round 3, `act-check`).
+    RevokeClientPending,
+    /// `revoke_client` revokes every grant of the client in the copy, but
+    /// leaves its live codes there (review 2979, P3-3).
+    RevokeClientKeepsCodes,
+    /// `revoke_client` keeps the entries it answers on the revocation list,
+    /// and forgets the client's live codes and revokes its `Pending` grants
+    /// in the copy, but leaves its `Active` grants live there: the list
+    /// tells lena's grant revoked, and only her rotation can tell it is not.
+    ListOnly,
     /// `put_consent` writes the copy a consent it does not hold and keeps
     /// one it does, as an upsert written `ON CONFLICT DO NOTHING` behind a
     /// cache that replaces (review 2977, P2-1).
@@ -330,6 +350,9 @@ enum Unkept {
     /// Nothing, but the copy holds the default code cap across clients
     /// (review 2977, P3, the Safety lens's).
     TotalCodeCap,
+    /// Nothing, but the copy holds the default grant cap per client, and
+    /// the cap per principal as given (review 2979, `mae-over`).
+    GrantCapPerClient,
 }
 
 /// A store whose answers come from `live`, and whose every call is made
@@ -341,8 +364,18 @@ struct Mirrored {
     durable: Arc<MemoryGrantStore>,
     unkept: Unkept,
     /// The digests of the codes put, by client, for
-    /// [`Unkept::RevokeClientGrants`].
+    /// [`Unkept::RevokeClientGrants`], [`Unkept::RevokeClientPending`] and
+    /// [`Unkept::ListOnly`].
     codes: Mutex<HashMap<String, Vec<TokenDigest>>>,
+    /// The grants taken, by client, for [`Unkept::RevokeClientPending`],
+    /// [`Unkept::RevokeClientKeepsCodes`] and [`Unkept::ListOnly`].
+    taken: Mutex<HashMap<String, Vec<GrantId>>>,
+    /// The grants activated, for [`Unkept::RevokeClientPending`] and
+    /// [`Unkept::ListOnly`].
+    activated: Mutex<HashSet<GrantId>>,
+    /// The entries `revoke_client` answered, for [`Unkept::ListOnly`]: the
+    /// reopened store's revocation list holds them.
+    listed: Arc<Mutex<Vec<Revocation>>>,
 }
 
 impl Mirrored {
@@ -366,19 +399,32 @@ impl Mirrored {
                     .with_caps(CAPS.codes_per_client, CAPS.grants)
                     .with_principal_code_cap(CAPS.codes_per_principal),
             ),
+            Unkept::GrantCapPerClient => Arc::new(
+                MemoryGrantStore::default()
+                    .with_caps(CAPS.codes_per_client, CAPS.grants)
+                    .with_client_grant_cap(DEFAULT_GRANT_CAP)
+                    .with_principal_code_cap(CAPS.codes_per_principal)
+                    .with_principal_total_code_cap(CAPS.codes_per_principal_total),
+            ),
             _ => memory(),
         };
+        let listed: Arc<Mutex<Vec<Revocation>>> = Arc::default();
         let kept = durable.clone();
         let s: Arc<dyn GrantStore> = Arc::new(Mirrored {
             live: memory(),
             durable,
             unkept,
             codes: Mutex::default(),
+            taken: Mutex::default(),
+            activated: Mutex::default(),
+            listed: listed.clone(),
         });
         Ok(
             ContractStores::new([s.clone(), s]).with_reopen(move || async move {
-                let s: Arc<dyn GrantStore> =
-                    Arc::new(Families([kept.clone(), kept.clone(), kept.clone(), kept]));
+                let s: Arc<dyn GrantStore> = Arc::new(Families(
+                    [kept.clone(), kept.clone(), kept.clone(), kept],
+                    listed,
+                ));
                 Ok::<_, Infallible>([s.clone(), s])
             }),
         )
@@ -491,7 +537,18 @@ impl GrantStore for Mirrored {
         grant: &'a GrantId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<CodeTake, GrantStoreError>> {
-        mirror!(self, Some(Unkept::Takes), take_code(digest, grant, now))
+        Box::pin(async move {
+            let got = mirror!(self, Some(Unkept::Takes), take_code(digest, grant, now)).await;
+            if let Ok(CodeTake::Fresh { code, .. }) = &got {
+                self.taken
+                    .lock()
+                    .unwrap()
+                    .entry(code.client_id.as_str().to_string())
+                    .or_default()
+                    .push(grant.clone());
+            }
+            got
+        })
     }
 
     fn activate_grant<'a>(
@@ -500,11 +557,18 @@ impl GrantStore for Mirrored {
         refresh: Option<RefreshIssue>,
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<GrantActivation, GrantStoreError>> {
-        mirror!(
-            self,
-            None::<Unkept>,
-            activate_grant(grant, refresh, live_until)
-        )
+        Box::pin(async move {
+            let got = mirror!(
+                self,
+                None::<Unkept>,
+                activate_grant(grant, refresh, live_until)
+            )
+            .await;
+            if let Ok(GrantActivation::Activated) = got {
+                self.activated.lock().unwrap().insert(grant.clone());
+            }
+            got
+        })
     }
 
     fn revoke_grant<'a>(
@@ -567,26 +631,58 @@ impl GrantStore for Mirrored {
         client: &'a ClientId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<Vec<Revocation>, GrantStoreError>> {
-        if !matches!(self.unkept, Unkept::RevokeClientGrants) {
+        if !matches!(
+            self.unkept,
+            Unkept::RevokeClientGrants
+                | Unkept::RevokeClientPending
+                | Unkept::RevokeClientKeepsCodes
+                | Unkept::ListOnly
+        ) {
             return mirror!(self, Some(Unkept::RevokeClient), revoke_client(client, now));
         }
         Box::pin(async move {
             let got = self.live.revoke_client(client, now).await;
-            // The copy's live codes of the client are spent, and the grant
-            // a take made of each revoked; the client's grants are not.
-            let digests = self
-                .codes
+            if let (Unkept::ListOnly, Ok(entries)) = (self.unkept, &got) {
+                // The copy's revocation list holds what the live one does.
+                self.listed.lock().unwrap().extend(entries.iter().cloned());
+            }
+            if !matches!(self.unkept, Unkept::RevokeClientKeepsCodes) {
+                // The copy's live codes of the client are spent, and the
+                // grant a take made of each revoked.
+                let digests = self
+                    .codes
+                    .lock()
+                    .unwrap()
+                    .get(client.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                for (i, digest) in digests.iter().enumerate() {
+                    let spent = GrantId::new(format!("durable-spent-{i}-{}", client.as_str()));
+                    if let Ok(CodeTake::Fresh { .. }) =
+                        self.durable.take_code(digest, &spent, now).await
+                    {
+                        let _ = self.durable.revoke_grant(&spent, now).await;
+                    }
+                }
+            }
+            // The copy's grants of the client: none revoked, its Active
+            // ones alone, its Pending ones alone, or every one.
+            let taken = self
+                .taken
                 .lock()
                 .unwrap()
                 .get(client.as_str())
                 .cloned()
                 .unwrap_or_default();
-            for (i, digest) in digests.iter().enumerate() {
-                let spent = GrantId::new(format!("durable-spent-{i}-{}", client.as_str()));
-                if let Ok(CodeTake::Fresh { .. }) =
-                    self.durable.take_code(digest, &spent, now).await
-                {
-                    let _ = self.durable.revoke_grant(&spent, now).await;
+            for grant in taken {
+                let revoke = match self.unkept {
+                    Unkept::RevokeClientPending => self.activated.lock().unwrap().contains(&grant),
+                    Unkept::RevokeClientKeepsCodes => true,
+                    Unkept::ListOnly => !self.activated.lock().unwrap().contains(&grant),
+                    _ => false,
+                };
+                if revoke {
+                    let _ = self.durable.revoke_grant(&grant, now).await;
                 }
             }
             got
@@ -675,9 +771,11 @@ impl GrantStore for Mirrored {
 /// A store whose reopen has lost one kind of call fails the restart case,
 /// and only it, at the check that kind is asked about: deletions of
 /// every kind (a revoked consent back is Gwydion's `VolatileRevokes`),
-/// takes, caps counted in the process (all of them, or one code cap of
-/// three), a client's grants left unrevoked
-/// and a narrowed consent kept wide (Gwydion's, review 2977, P2-1).
+/// takes, caps counted in the process (all of them, one code cap of
+/// three, or the grant cap per client), a client's grants left unrevoked
+/// and a narrowed consent kept wide (Gwydion's, review 2977, P2-1), and a
+/// client's `Pending` grants alone left unrevoked (Gwydion's round 3), or
+/// its live codes kept (review 2979, P3-3).
 #[tokio::test]
 async fn a_store_that_loses_deletions_takes_or_caps_across_a_restart_fails_the_restart_case() {
     for (unkept, says) in [
@@ -689,7 +787,10 @@ async fn a_store_that_loses_deletions_takes_or_caps_across_a_restart_fails_the_r
             Unkept::RevokeSubject,
             "a take for the revoked subject after the restart",
         ),
-        (Unkept::RevokeClient, "forgotten by revoke_client"),
+        (
+            Unkept::RevokeClient,
+            "a poll from the cursor answered before the restart",
+        ),
         (
             Unkept::RevokeConsent,
             "a consent revoked before the restart",
@@ -715,7 +816,23 @@ async fn a_store_that_loses_deletions_takes_or_caps_across_a_restart_fails_the_r
             "a code over the code cap across clients lee filled before the restart",
         ),
         (
+            Unkept::GrantCapPerClient,
+            "a take over the grant cap per client mae's client filled before the restart",
+        ),
+        (
             Unkept::RevokeClientGrants,
+            "a poll from the cursor answered before the restart",
+        ),
+        (
+            Unkept::RevokeClientPending,
+            "mona's Pending grant, of a client revoked before the restart",
+        ),
+        (
+            Unkept::RevokeClientKeepsCodes,
+            "gina's, forgotten by revoke_client",
+        ),
+        (
+            Unkept::ListOnly,
             "lena's Active grant, of a client revoked before the restart",
         ),
         (

@@ -235,7 +235,7 @@ mutant consent-revoke-all grants.rs \
 
 # The cap per principal one too high.
 mutant cap-off-by-one grants.rs \
-    's#if by_principal >= principal_cap$#if by_principal > principal_cap#' \
+    '/fn put_code(/,/fn take_code</ s#if by_principal >= principal_cap$#if by_principal > principal_cap#' \
     grant_store_contract
 
 # put_code counts and decides under the lock, then inserts after an
@@ -370,12 +370,12 @@ mutant scope-sorted grants.rs \
 
 # A take counts no grant cap per client.
 mutant grant-cap-client-dropped grants.rs \
-    's#if by_principal >= cap || by_client >= cap || held\.grants\.contains_key(grant) {#if by_principal >= cap || held.grants.contains_key(grant) {#' \
+    '/fn take_code</,/fn activate_grant</ { /^ *|| by_client >= client_cap$/d; }' \
     grant_store_contract
 
 # A take counts no grant cap per principal.
 mutant grant-cap-principal-dropped grants.rs \
-    's#if by_principal >= cap || by_client >= cap || held\.grants\.contains_key(grant) {#if by_client >= cap || held.grants.contains_key(grant) {#' \
+    '/fn take_code</,/fn activate_grant</ { /^ *if by_principal >= principal_cap$/{N; s#if by_principal >= principal_cap\n *|| by_client#if by_client#; }; }' \
     grant_store_contract
 
 # A grant still counted at its live_until.
