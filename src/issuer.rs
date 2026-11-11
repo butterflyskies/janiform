@@ -141,6 +141,15 @@ impl AuthorizationServer {
         if config.access_token_ttl().subsec_nanos() != 0 {
             return Err(ConfigError::FractionalAccessTokenTtl);
         }
+        // Each is added to a clock reading at the token endpoint (#84).
+        for (setting, d) in [
+            ("refresh_token_ttl", config.refresh_token_ttl()),
+            ("grant_ttl", config.grant_ttl()),
+        ] {
+            if crate::config::too_long(d) {
+                return Err(ConfigError::DurationTooLong { setting });
+            }
+        }
         let max_remaining = crate::bearer::max_remaining(config.access_token_ttl())
             .filter(|most| most.as_secs() <= MAX_REMAINING_SECS)
             .ok_or(ConfigError::AccessTokenTtlTooLong)?;
@@ -717,6 +726,39 @@ mod tests {
             );
         }
         assert!(build(config().with_access_token_ttl(Duration::from_secs(most))).is_ok());
+    }
+
+    #[test]
+    fn a_refresh_token_or_grant_lifetime_over_the_limit_is_refused() {
+        // Each is added to a clock reading at the token endpoint, as a
+        // plain `SystemTime + Duration` (#84). Both were accepted before.
+        let most = Duration::from_secs(crate::config::MAX_LIFETIME_SECS);
+        let over = [
+            most + Duration::from_nanos(1),
+            Duration::from_secs(i64::MAX as u64),
+            Duration::MAX,
+        ];
+        for d in over {
+            assert_eq!(
+                build(config().with_refresh_token_ttl(d)).err(),
+                Some(ConfigError::DurationTooLong {
+                    setting: "refresh_token_ttl"
+                }),
+                "{d:?}"
+            );
+            assert_eq!(
+                build(config().with_grant_ttl(d)).err(),
+                Some(ConfigError::DurationTooLong {
+                    setting: "grant_ttl"
+                }),
+                "{d:?}"
+            );
+        }
+        assert!(build(config().with_refresh_token_ttl(most).with_grant_ttl(most)).is_ok());
+        // What the limit is for: the sum the token endpoint makes, at a
+        // clock as late as the limit itself.
+        let late = std::time::SystemTime::UNIX_EPOCH + most;
+        assert!(late.checked_add(most).is_some());
     }
 
     #[test]

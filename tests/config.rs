@@ -56,6 +56,25 @@ fn zero_session_ttl_is_rejected() {
 }
 
 #[test]
+fn a_session_ttl_over_the_limit_is_rejected() {
+    // 2^52 s is the most; it is added to a clock when a session is made
+    // (#84), and anything longer was accepted before.
+    let most = Duration::from_secs(1 << 52);
+    for d in [most + Duration::from_nanos(1), Duration::MAX] {
+        let err = build(config(d), AuditMode::DiagnosticOnly)
+            .err()
+            .expect("a session_ttl over the limit must be rejected");
+        assert_eq!(
+            err,
+            ConfigError::DurationTooLong {
+                setting: "session_ttl"
+            }
+        );
+    }
+    assert!(build(config(most), AuditMode::DiagnosticOnly).is_ok());
+}
+
+#[test]
 fn provider_debug_redacts_the_secret() {
     let p = ProviderConfig::new("https://idp.test", "app", "https://app.test/callback")
         .with_secret("not-for-logs");

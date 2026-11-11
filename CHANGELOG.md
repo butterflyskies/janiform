@@ -563,6 +563,13 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `ConfigError` gains `DurationTooLong { setting }` (#84):
+  `Janiform::new` refuses a `session_ttl` of more than 2^52 seconds, and
+  `with_authorization_server` a `refresh_token_ttl` or `grant_ttl` of
+  more than that. Each is added to a clock reading as a plain
+  `SystemTime + Duration`, which panics when the sum does not fit; the
+  limit is the one #41 set for the access token lifetime. A host that
+  matches `ConfigError` exhaustively adds the arm.
 - `GrantStore` gains a required method, `add_consent_scopes(issuer,
   subject, client, resource, scope)` (#74): in one step, the consent
   then holds every name it held and every name of `scope`, each once.

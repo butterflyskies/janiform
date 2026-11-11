@@ -110,6 +110,19 @@ pub struct Config {
     pub session_ttl: Duration,
 }
 
+/// The most seconds a lifetime that is added to a clock reading may be:
+/// 2^52, about 142 million years, the limit #41 set for the access token
+/// lifetime (#84). A clock reading up to 2^52 s plus a lifetime up to it
+/// is at most 2^53 s, which the `SystemTime` of the platforms CI builds
+/// for holds, so the plain `now + lifetime` of the token endpoint and
+/// the session cookie cannot panic.
+pub(crate) const MAX_LIFETIME_SECS: u64 = 1 << 52;
+
+/// Whether `lifetime` is over [`MAX_LIFETIME_SECS`].
+pub(crate) fn too_long(lifetime: Duration) -> bool {
+    lifetime > Duration::from_secs(MAX_LIFETIME_SECS)
+}
+
 /// The configuration was rejected by [`crate::Janiform::new`] or
 /// [`crate::Janiform::with_authorization_server`].
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -160,6 +173,15 @@ pub enum ConfigError {
     /// counted at all.
     #[error("access_token_ttl plus 60 s must be at most 2^52 seconds")]
     AccessTokenTtlTooLong,
+    /// A lifetime that is added to a clock reading is more than 2^52
+    /// seconds, past which that sum is not sure to fit the clock's time
+    /// (#84).
+    #[error("{setting} must be at most 2^52 seconds")]
+    DurationTooLong {
+        /// The setting, by its name: `session_ttl`, `refresh_token_ttl`
+        /// or `grant_ttl`.
+        setting: &'static str,
+    },
     /// The key publish lead is not shorter than the rotation period, so a
     /// Next key would be made as soon as its Current key.
     #[error("the key publish lead must be shorter than the key rotation period")]

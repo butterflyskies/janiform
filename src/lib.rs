@@ -116,7 +116,8 @@ impl Janiform {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::ZeroSessionTtl`] when `cfg.session_ttl` is zero.
+    /// [`ConfigError::ZeroSessionTtl`] when `cfg.session_ttl` is zero;
+    /// [`ConfigError::DurationTooLong`] when it is more than 2^52 seconds.
     pub fn new(
         cfg: Config,
         sessions: Arc<dyn SessionStore>,
@@ -124,6 +125,12 @@ impl Janiform {
     ) -> Result<Self, ConfigError> {
         if cfg.session_ttl.is_zero() {
             return Err(ConfigError::ZeroSessionTtl);
+        }
+        // It is added to a clock reading when a session is made (#84).
+        if crate::config::too_long(cfg.session_ttl) {
+            return Err(ConfigError::DurationTooLong {
+                setting: "session_ttl",
+            });
         }
         Ok(Self {
             config: cfg,
@@ -186,6 +193,8 @@ impl Janiform {
     /// lifetime that is not whole seconds;
     /// [`ConfigError::AccessTokenTtlTooLong`] for one that, plus the 60 s
     /// a token's `exp` may lie beyond it, is more than 2^52 seconds;
+    /// [`ConfigError::DurationTooLong`] for a refresh token or grant
+    /// lifetime of more than 2^52 seconds;
     /// [`ConfigError::PublishLeadNotBelowRotation`] when the publish lead is
     /// not shorter than the rotation period;
     /// [`ConfigError::RefetchIntervalNotBelowHalfDeadline`] when
