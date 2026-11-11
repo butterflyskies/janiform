@@ -1,0 +1,734 @@
+//! The Postgres grant and key stores (#25 increment 6; ADR-0012, as
+//! amended), behind the `postgres` feature, which is off by default.
+//!
+//! The host gives a URL; janiform builds and owns the connection pool and
+//! its TLS ([`PostgresConfig`]; the maintainer's O2). The schema is
+//! janiform's own: the host calls [`PostgresConfig::migrate`] once at
+//! deploy, never at connect, and a store refuses a schema at a version it
+//! does not know (O4). The stores answer only from the poll: a change
+//! notice (`LISTEN/NOTIFY`) is a later change (O3), and invariant 47 is
+//! unchanged.
+//!
+//! Each call of a store is one transaction, at the isolation level, with
+//! the timeouts and the `search_path` it sets for itself (invariant 56),
+//! retried a bounded number of times on a serialization failure or a
+//! deadlock, and answered as an error otherwise, never as an answer of the
+//! contract (53). An error names the operation and the SQLSTATE, never a
+//! value of the call or the server's text (54).
+//!
+//! Locks are taken in one order: the client's, then the principal's
+//! (advisory transaction locks, keyed by a digest of the schema and the
+//! id), then rows, then the revocation list's counter row last. The
+//! counter row is what keeps a poll's cursor from passing an entry it did
+//! not return (invariant 51): every writer of the list takes its numbers
+//! from it, and holds its lock until commit, so numbers commit in order.
+
+use std::str::FromStr as _;
+use std::time::Duration;
+
+use sha2::Digest as _;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, PgConnection, PgPool, Row as _};
+
+mod encode;
+mod grants;
+mod keys;
+mod schema;
+
+pub use grants::PostgresGrantStore;
+pub use keys::PostgresSigningKeyStore;
+
+/// The version of the schema this janiform's Postgres stores read and
+/// write, recorded by [`PostgresConfig::migrate`] in the schema's
+/// `schema_version` table. A store refuses a schema at any other.
+pub const POSTGRES_SCHEMA_VERSION: i32 = 1;
+
+/// The schema janiform's tables live in unless the host names another
+/// ([`PostgresConfig::with_schema`]).
+pub const DEFAULT_POSTGRES_SCHEMA: &str = "janiform";
+
+/// The most connections each store's pool opens unless the host sets it
+/// ([`PostgresConfig::with_max_connections`]).
+pub const DEFAULT_POSTGRES_MAX_CONNECTIONS: u32 = 5;
+
+/// How long one statement of a store's call may run before Postgres
+/// cancels it, unless the host sets it
+/// ([`PostgresConfig::with_statement_timeout`]). The call then fails: the
+/// trait says a store bounds its own calls (ADR-0012).
+pub const DEFAULT_POSTGRES_STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a store's call waits for a row or advisory lock before
+/// Postgres refuses it, unless the host sets it
+/// ([`PostgresConfig::with_lock_timeout`]).
+pub const DEFAULT_POSTGRES_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a store's call waits for a connection from its pool, unless
+/// the host sets it ([`PostgresConfig::with_acquire_timeout`]).
+pub const DEFAULT_POSTGRES_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many times a call runs its transaction when Postgres answers a
+/// serialization failure (`40001`) or a deadlock (`40P01`), before it
+/// answers the error.
+const ATTEMPTS: usize = 3;
+
+/// How janiform reaches a Postgres database for its stores (#25 increment
+/// 6): a connection URL, and the schema its tables live in.
+///
+/// The URL is libpq's form, `postgres://user:password@host:port/database`
+/// with query parameters such as `sslmode`. Janiform builds the pool and
+/// the TLS from it, with sqlx. Where the URL leaves a field out, sqlx fills
+/// it as libpq clients do, from the `PG*` environment variables (`PGHOST`,
+/// `PGUSER`, `PGPASSWORD`, `PGSSLROOTCERT`, `PGOPTIONS` and the others)
+/// and, with no password set, from `PGPASSFILE` or `~/.pgpass`: the one
+/// place janiform reads the environment or a file, and only with this
+/// feature (the multi-instance runbook). A URL that names every field it
+/// needs reads neither.
+///
+/// TLS: a URL that names no `sslmode` is connected with `verify-full`,
+/// the server's certificate checked against the platform's roots and the
+/// host name, whatever `PGSSLMODE` says; a Unix socket is connected as it
+/// is. A URL that names `sslmode` gets what it names, `disable` included.
+///
+/// `Debug` shows the schema and the settings, never the URL, which can
+/// carry a password.
+#[derive(Clone)]
+pub struct PostgresConfig {
+    url: String,
+    schema: String,
+    max_connections: u32,
+    statement_timeout: Duration,
+    lock_timeout: Duration,
+    acquire_timeout: Duration,
+}
+
+impl std::fmt::Debug for PostgresConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresConfig")
+            .field("url", &"<redacted>")
+            .field("schema", &self.schema)
+            .field("max_connections", &self.max_connections)
+            .field("statement_timeout", &self.statement_timeout)
+            .field("lock_timeout", &self.lock_timeout)
+            .field("acquire_timeout", &self.acquire_timeout)
+            .finish()
+    }
+}
+
+/// A Postgres store failed, or could not be opened (#25 increment 6). It
+/// carries the operation and the backend's code, never a value of the
+/// call, the URL, or the server's message, which can echo values
+/// (invariant 54).
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PostgresError {
+    /// A statement, the connection or the pool failed. `code` is the
+    /// SQLSTATE for an error the server reported (`SQLSTATE 40001`), or
+    /// the kind of a client-side failure (`io ConnectionRefused`, `tls`,
+    /// `pool timed out`, `decode an instant`).
+    #[error("postgres store: {operation} failed: {code}")]
+    Backend {
+        /// The store operation, or `connect` or `migrate`.
+        operation: &'static str,
+        /// The SQLSTATE, or the kind of failure.
+        code: String,
+    },
+    /// The URL is not a Postgres connection URL sqlx can read.
+    #[error("postgres store: the connection URL could not be read")]
+    Url,
+    /// The schema name is not a plain identifier: 1 to 63 bytes of `a-z`,
+    /// `0-9` and `_`, not starting with a digit or `pg_`.
+    #[error("postgres store: the schema name is not a plain lowercase identifier")]
+    SchemaName,
+    /// The schema holds no janiform tables: the host runs
+    /// [`PostgresConfig::migrate`] at deploy first.
+    #[error("postgres store: schema {schema} has not been migrated; run migrate() at deploy")]
+    NotMigrated {
+        /// The schema name.
+        schema: String,
+    },
+    /// The schema is at a version this janiform does not know, written by
+    /// a later janiform, or by something else.
+    #[error(
+        "postgres store: schema {schema} is at version {found}; this janiform knows version {}",
+        POSTGRES_SCHEMA_VERSION
+    )]
+    UnknownVersion {
+        /// The schema name.
+        schema: String,
+        /// The version the schema records.
+        found: i64,
+    },
+}
+
+impl PostgresConfig {
+    /// A database at `url`, with janiform's tables in the schema
+    /// [`DEFAULT_POSTGRES_SCHEMA`] and the default pool and timeouts.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            schema: DEFAULT_POSTGRES_SCHEMA.to_string(),
+            max_connections: DEFAULT_POSTGRES_MAX_CONNECTIONS,
+            statement_timeout: DEFAULT_POSTGRES_STATEMENT_TIMEOUT,
+            lock_timeout: DEFAULT_POSTGRES_LOCK_TIMEOUT,
+            acquire_timeout: DEFAULT_POSTGRES_ACQUIRE_TIMEOUT,
+        }
+    }
+
+    /// Janiform's tables in the schema `name` instead of
+    /// [`DEFAULT_POSTGRES_SCHEMA`]. The name is checked when the stores
+    /// connect or migrate: 1 to 63 bytes of `a-z`, `0-9` and `_`, not
+    /// starting with a digit or `pg_` ([`PostgresError::SchemaName`]).
+    pub fn with_schema(mut self, name: impl Into<String>) -> Self {
+        self.schema = name.into();
+        self
+    }
+
+    /// At most `n` connections in each store's pool, at least 1, in place
+    /// of [`DEFAULT_POSTGRES_MAX_CONNECTIONS`].
+    pub fn with_max_connections(mut self, n: u32) -> Self {
+        self.max_connections = n.max(1);
+        self
+    }
+
+    /// Each statement bounded by `timeout`, in place of
+    /// [`DEFAULT_POSTGRES_STATEMENT_TIMEOUT`]; at least 1 ms.
+    pub fn with_statement_timeout(mut self, timeout: Duration) -> Self {
+        self.statement_timeout = timeout;
+        self
+    }
+
+    /// Each wait for a lock bounded by `timeout`, in place of
+    /// [`DEFAULT_POSTGRES_LOCK_TIMEOUT`]; at least 1 ms.
+    pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = timeout;
+        self
+    }
+
+    /// Each wait for a pooled connection bounded by `timeout`, in place
+    /// of [`DEFAULT_POSTGRES_ACQUIRE_TIMEOUT`].
+    pub fn with_acquire_timeout(mut self, timeout: Duration) -> Self {
+        self.acquire_timeout = timeout;
+        self
+    }
+
+    /// Creates janiform's schema and tables, or brings them to
+    /// [`POSTGRES_SCHEMA_VERSION`], in one transaction; the host calls it
+    /// once at deploy, with a role that may create them, never at connect.
+    /// A schema already at this version is left as it is, so a second call
+    /// changes nothing. It never drops or rewrites data. Concurrent calls
+    /// are serialized by an advisory lock.
+    ///
+    /// # Errors
+    ///
+    /// [`PostgresError::SchemaName`], [`PostgresError::Url`],
+    /// [`PostgresError::UnknownVersion`] for a schema at a version this
+    /// janiform does not know (it is left untouched), or
+    /// [`PostgresError::Backend`].
+    pub async fn migrate(&self) -> Result<(), PostgresError> {
+        let schema = Schema::new(&self.schema)?;
+        let options = self.options()?;
+        let fail = |e| backend("migrate", Fail::Sql(e));
+        let mut conn = PgConnection::connect_with(&options).await.map_err(fail)?;
+        let mut tx = conn
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE")
+            .await
+            .map_err(fail)?;
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(millis(self.lock_timeout))
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(schema.lock(b"migrate"))
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
+        sqlx::raw_sql(schema.sql("CREATE SCHEMA IF NOT EXISTS $S"))
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
+        sqlx::raw_sql(schema.sql(schema::VERSION_TABLE))
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
+        let found: Option<i32> =
+            sqlx::query_scalar(schema.sql("SELECT version FROM $S.schema_version WHERE id = 1"))
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(fail)?;
+        match found {
+            None => {
+                for statement in schema::V1 {
+                    sqlx::raw_sql(schema.sql(statement))
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(fail)?;
+                }
+                sqlx::query(
+                    schema.sql("INSERT INTO $S.schema_version (id, version) VALUES (1, $1)"),
+                )
+                .bind(POSTGRES_SCHEMA_VERSION)
+                .execute(&mut *tx)
+                .await
+                .map_err(fail)?;
+            }
+            Some(POSTGRES_SCHEMA_VERSION) => {}
+            Some(found) => {
+                return Err(PostgresError::UnknownVersion {
+                    schema: self.schema.clone(),
+                    found: found.into(),
+                })
+            }
+        }
+        tx.commit().await.map_err(fail)?;
+        conn.close().await.map_err(fail)?;
+        Ok(())
+    }
+
+    /// Connects a grant store: a pool of its own, onto a schema that
+    /// [`PostgresConfig::migrate`] brought to [`POSTGRES_SCHEMA_VERSION`].
+    /// Its admission caps are the memory store's defaults until set
+    /// ([`PostgresGrantStore::with_caps`] and the others).
+    ///
+    /// # Errors
+    ///
+    /// [`PostgresError::SchemaName`], [`PostgresError::Url`],
+    /// [`PostgresError::NotMigrated`], [`PostgresError::UnknownVersion`],
+    /// or [`PostgresError::Backend`] when the database cannot be reached.
+    pub async fn grant_store(&self) -> Result<PostgresGrantStore, PostgresError> {
+        Ok(PostgresGrantStore::new(self.connect().await?))
+    }
+
+    /// Connects a key store: a pool of its own, onto a schema that
+    /// [`PostgresConfig::migrate`] brought to [`POSTGRES_SCHEMA_VERSION`].
+    /// The ring it holds carries the private seeds, unencrypted: a host
+    /// that keeps its keys here has them in this database and in every
+    /// backup of it (ADR-0012).
+    ///
+    /// # Errors
+    ///
+    /// As [`PostgresConfig::grant_store`].
+    pub async fn signing_key_store(&self) -> Result<PostgresSigningKeyStore, PostgresError> {
+        Ok(PostgresSigningKeyStore::new(self.connect().await?))
+    }
+
+    /// The connect options from the URL, with janiform's TLS default.
+    fn options(&self) -> Result<PgConnectOptions, PostgresError> {
+        let options = PgConnectOptions::from_str(&self.url).map_err(|_| PostgresError::Url)?;
+        let options = if names_sslmode(&self.url) || options.get_socket().is_some() {
+            options
+        } else {
+            options.ssl_mode(PgSslMode::VerifyFull)
+        };
+        // sqlx's statement log carries no bound value, but the store's
+        // statements are its own business, not the host's log's.
+        Ok(options.disable_statement_logging())
+    }
+
+    async fn connect(&self) -> Result<Db, PostgresError> {
+        let schema = Schema::new(&self.schema)?;
+        let options = self.options()?;
+        let pool = PgPoolOptions::new()
+            .max_connections(self.max_connections)
+            .acquire_timeout(self.acquire_timeout)
+            .connect_with(options)
+            .await
+            .map_err(|e| backend("connect", Fail::Sql(e)))?;
+        let db = Db {
+            pool,
+            schema,
+            statement_timeout: millis(self.statement_timeout),
+            lock_timeout: millis(self.lock_timeout),
+        };
+        db.check_version(&self.schema).await?;
+        Ok(db)
+    }
+}
+
+/// Whether `url`'s query names `sslmode` (or sqlx's `ssl-mode`).
+fn names_sslmode(url: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    query
+        .split('&')
+        .map(|pair| pair.split_once('=').map_or(pair, |(key, _)| key))
+        .any(|key| key == "sslmode" || key == "ssl-mode")
+}
+
+/// A `set_config` value in milliseconds, at least 1 (0 would turn the
+/// bound off).
+fn millis(d: Duration) -> String {
+    d.as_millis().clamp(1, i32::MAX as u128).to_string()
+}
+
+/// A checked schema name, and the SQL that names it.
+#[derive(Debug, Clone)]
+pub(crate) struct Schema {
+    name: String,
+    quoted: String,
+}
+
+impl Schema {
+    fn new(name: &str) -> Result<Self, PostgresError> {
+        let plain = !name.is_empty()
+            && name.len() <= 63
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && !name.starts_with("pg_")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !plain {
+            return Err(PostgresError::SchemaName);
+        }
+        Ok(Self {
+            name: name.to_string(),
+            quoted: format!("\"{name}\""),
+        })
+    }
+
+    /// `template` with each `$S` replaced by the quoted schema name. The
+    /// name is a checked identifier, and every value is bound, so the
+    /// result is SQL janiform wrote.
+    pub(crate) fn sql(&self, template: &str) -> AssertSqlSafe<String> {
+        AssertSqlSafe(template.replace("$S", &self.quoted))
+    }
+
+    /// The advisory lock key of `what` in this schema: two schemas in one
+    /// database never share a key but by a 64-bit collision, which only
+    /// serializes two calls that need not be.
+    pub(crate) fn lock(&self, what: &[u8]) -> i64 {
+        let mut h = sha2::Sha256::new();
+        h.update(b"janiform lock\0");
+        h.update(self.name.as_bytes());
+        h.update(b"\0");
+        h.update(what);
+        let d = h.finalize();
+        i64::from_be_bytes(d[..8].try_into().expect("a digest is 32 bytes"))
+    }
+}
+
+/// What a store's call failed on, before it is named for the host.
+#[derive(Debug)]
+pub(crate) enum Fail {
+    /// sqlx reported an error.
+    Sql(sqlx::Error),
+    /// A stored value could not be read back as what it should be.
+    Decode(&'static str),
+}
+
+impl From<sqlx::Error> for Fail {
+    fn from(e: sqlx::Error) -> Self {
+        Fail::Sql(e)
+    }
+}
+
+impl Fail {
+    /// A serialization failure or a deadlock: the transaction rolled back,
+    /// and running it again is safe.
+    fn retryable(&self) -> bool {
+        match self {
+            Fail::Sql(sqlx::Error::Database(e)) => {
+                matches!(e.code().as_deref(), Some("40001") | Some("40P01"))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `fail` named for the host: the operation and a code, nothing more
+/// (invariant 54).
+fn backend(operation: &'static str, fail: Fail) -> PostgresError {
+    let code = match fail {
+        Fail::Decode(what) => format!("decode {what}"),
+        Fail::Sql(e) => match e {
+            sqlx::Error::Database(e) => match e.code() {
+                Some(code) => format!("SQLSTATE {code}"),
+                None => "database".to_string(),
+            },
+            sqlx::Error::Io(e) => format!("io {:?}", e.kind()),
+            sqlx::Error::Tls(_) => "tls".to_string(),
+            sqlx::Error::Protocol(_) => "protocol".to_string(),
+            sqlx::Error::Configuration(_) => "configuration".to_string(),
+            sqlx::Error::PoolTimedOut => "pool timed out".to_string(),
+            sqlx::Error::PoolClosed => "pool closed".to_string(),
+            sqlx::Error::WorkerCrashed => "worker crashed".to_string(),
+            sqlx::Error::RowNotFound => "row not found".to_string(),
+            sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => "decode".to_string(),
+            sqlx::Error::Encode(_) => "encode".to_string(),
+            sqlx::Error::BeginFailed => "begin failed".to_string(),
+            _ => "other".to_string(),
+        },
+    };
+    PostgresError::Backend { operation, code }
+}
+
+/// One store's pool, onto one checked schema, with its timeouts.
+#[derive(Debug)]
+pub(crate) struct Db {
+    pool: PgPool,
+    pub(crate) schema: Schema,
+    statement_timeout: String,
+    lock_timeout: String,
+}
+
+/// One call's transaction, handed to its body and back.
+pub(crate) type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
+
+/// How a call's transaction begins.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Mode {
+    /// Read Committed, read-write: every writer, and the reads that need
+    /// no snapshot beyond one statement.
+    Write,
+    /// Repeatable Read, read-only: the poll of the revocation list, whose
+    /// counter and entries are read in one snapshot.
+    Snapshot,
+}
+
+impl Db {
+    /// `template` with the schema filled in.
+    pub(crate) fn sql(&self, template: &str) -> AssertSqlSafe<String> {
+        self.schema.sql(template)
+    }
+
+    /// Runs `body` in a transaction of its own that sets its isolation
+    /// level, its timeouts and its `search_path` (invariant 56), commits
+    /// it, and answers what it answered. A serialization failure or a
+    /// deadlock runs it again, [`ATTEMPTS`] times at most; every other
+    /// failure, and the last of those, is [`PostgresError::Backend`] for
+    /// `operation`. A body that fails leaves its transaction rolled back.
+    pub(crate) async fn transact<T, F, Fut>(
+        &self,
+        operation: &'static str,
+        mode: Mode,
+        mut body: F,
+    ) -> Result<T, PostgresError>
+    where
+        F: FnMut(Tx) -> Fut,
+        Fut: std::future::Future<Output = (Tx, Result<T, Fail>)>,
+    {
+        let begin = match mode {
+            Mode::Write => "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
+            Mode::Snapshot => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        };
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let outcome: Result<T, Fail> = async {
+                let mut tx = self.pool.begin_with(begin).await?;
+                sqlx::query(
+                    "SELECT set_config('statement_timeout', $1, true), \
+                     set_config('lock_timeout', $2, true), \
+                     set_config('search_path', 'pg_catalog', true)",
+                )
+                .bind(&self.statement_timeout)
+                .bind(&self.lock_timeout)
+                .execute(&mut *tx)
+                .await?;
+                let (tx, answered) = body(tx).await;
+                match answered {
+                    Ok(value) => {
+                        tx.commit().await?;
+                        Ok(value)
+                    }
+                    Err(fail) => {
+                        // Dropping it would roll back too, later; this
+                        // hands the connection back clean. A failed
+                        // rollback closes the connection, and the body's
+                        // failure is the one to answer.
+                        let _ = tx.rollback().await;
+                        Err(fail)
+                    }
+                }
+            }
+            .await;
+            match outcome {
+                Ok(value) => return Ok(value),
+                Err(fail) if fail.retryable() && attempt < ATTEMPTS => continue,
+                Err(fail) => return Err(backend(operation, fail)),
+            }
+        }
+    }
+
+    /// Fails unless the schema is at [`POSTGRES_SCHEMA_VERSION`].
+    async fn check_version(&self, name: &str) -> Result<(), PostgresError> {
+        let found = self
+            .transact("connect", Mode::Write, move |mut tx| async move {
+                let found: Result<Option<i32>, Fail> = async {
+                    let table: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+                        .bind(format!("{}.schema_version", self.schema.quoted))
+                        .fetch_one(&mut *tx)
+                        .await?;
+                    if table.is_none() {
+                        return Ok(None);
+                    }
+                    let version: Option<i32> = sqlx::query_scalar(
+                        self.sql("SELECT version FROM $S.schema_version WHERE id = 1"),
+                    )
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    Ok(version)
+                }
+                .await;
+                (tx, found)
+            })
+            .await?;
+        match found {
+            Some(POSTGRES_SCHEMA_VERSION) => Ok(()),
+            None => Err(PostgresError::NotMigrated {
+                schema: name.to_string(),
+            }),
+            Some(found) => Err(PostgresError::UnknownVersion {
+                schema: name.to_string(),
+                found: found.into(),
+            }),
+        }
+    }
+}
+
+/// Reads column `i` of `row`.
+pub(crate) fn col<'r, T>(row: &'r sqlx::postgres::PgRow, i: usize) -> Result<T, Fail>
+where
+    T: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+{
+    row.try_get(i).map_err(Fail::Sql)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_schema_name_is_a_plain_lowercase_identifier() {
+        for good in [
+            "janiform",
+            "_j",
+            "jf_test_0123456789abcdef",
+            &"a".repeat(63),
+        ] {
+            assert!(Schema::new(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "Janiform",
+            "jani form",
+            "jani\"form",
+            "0janiform",
+            "pg_janiform",
+            "janiform;drop",
+            "ja-niform",
+            "janifôrm",
+            &"a".repeat(64),
+        ] {
+            assert!(
+                matches!(Schema::new(bad), Err(PostgresError::SchemaName)),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_schema_is_quoted_into_every_statement() {
+        let s = Schema::new("jf").unwrap();
+        assert_eq!(
+            s.sql("SELECT 1 FROM $S.codes, $S.grants").0,
+            "SELECT 1 FROM \"jf\".codes, \"jf\".grants"
+        );
+    }
+
+    #[test]
+    fn two_schemas_never_share_a_lock_key() {
+        let (a, b) = (Schema::new("a").unwrap(), Schema::new("b").unwrap());
+        assert_ne!(a.lock(b"client"), b.lock(b"client"));
+        assert_ne!(a.lock(b"client"), a.lock(b"principal"));
+        assert_eq!(a.lock(b"client"), Schema::new("a").unwrap().lock(b"client"));
+    }
+
+    #[test]
+    fn an_sslmode_named_in_the_url_is_seen_and_one_left_out_is_not() {
+        assert!(names_sslmode("postgres://h/db?sslmode=disable"));
+        assert!(names_sslmode("postgres://h/db?a=1&ssl-mode=require"));
+        assert!(!names_sslmode("postgres://h/db"));
+        assert!(!names_sslmode("postgres://h/db?application_name=sslmode"));
+        assert!(!names_sslmode("postgres://h/db?xsslmode=disable"));
+    }
+
+    #[test]
+    fn a_url_naming_no_sslmode_is_verified_in_full_and_one_naming_it_gets_it() {
+        let verify = PostgresConfig::new("postgres://u@db.test/jf")
+            .options()
+            .unwrap();
+        assert!(matches!(verify.get_ssl_mode(), PgSslMode::VerifyFull));
+        let off = PostgresConfig::new("postgres://u@db.test/jf?sslmode=disable")
+            .options()
+            .unwrap();
+        assert!(matches!(off.get_ssl_mode(), PgSslMode::Disable));
+        let socket = PostgresConfig::new("postgres://u@%2Fvar%2Frun%2Fpostgresql/jf")
+            .options()
+            .unwrap();
+        assert!(socket.get_socket().is_some());
+        assert!(!matches!(socket.get_ssl_mode(), PgSslMode::VerifyFull));
+    }
+
+    #[test]
+    fn a_config_s_debug_never_shows_the_url() {
+        let config = PostgresConfig::new("postgres://u:hunter2@db.test/jf");
+        let shown = format!("{config:?}");
+        assert!(
+            !shown.contains("hunter2") && !shown.contains("db.test"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn an_error_carries_the_operation_and_the_code_and_nothing_else() {
+        let e = backend(
+            "take_code",
+            Fail::Sql(sqlx::Error::Protocol("digest 0xdead".into())),
+        );
+        assert_eq!(e.to_string(), "postgres store: take_code failed: protocol");
+        let e = backend(
+            "use_assertion",
+            Fail::Sql(sqlx::Error::Configuration("password=hunter2".into())),
+        );
+        assert!(!e.to_string().contains("hunter2"), "{e}");
+        let e = backend("load", Fail::Decode("the key ring"));
+        assert_eq!(
+            e.to_string(),
+            "postgres store: load failed: decode the key ring"
+        );
+    }
+
+    /// A connect that fails names neither the URL's password nor its host
+    /// (invariant 54), for the pool and for `migrate`. Nothing listens on
+    /// port 1 of the loopback, so no database is needed.
+    #[tokio::test]
+    async fn a_failed_connect_names_no_password_and_no_host() {
+        let config = PostgresConfig::new("postgres://u:hunter2@127.0.0.1:1/jf?sslmode=disable")
+            .with_acquire_timeout(Duration::from_secs(1));
+        let pool = config.grant_store().await.unwrap_err().to_string();
+        assert!(
+            pool.starts_with("postgres store: connect failed: "),
+            "{pool}"
+        );
+        let migrate = config.migrate().await.unwrap_err().to_string();
+        assert!(
+            migrate.starts_with("postgres store: migrate failed: "),
+            "{migrate}"
+        );
+        for shown in [pool, migrate] {
+            assert!(
+                !shown.contains("hunter2") && !shown.contains("127.0.0.1"),
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_millisecond_bound_is_never_zero() {
+        assert_eq!(millis(Duration::ZERO), "1");
+        assert_eq!(millis(Duration::from_secs(5)), "5000");
+        assert_eq!(millis(Duration::MAX), i32::MAX.to_string());
+    }
+}

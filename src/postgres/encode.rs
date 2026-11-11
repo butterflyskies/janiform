@@ -1,0 +1,222 @@
+//! How the Postgres stores keep values (invariant 55): instants as two
+//! columns, whole seconds and nanoseconds since the epoch, with `NULL` for
+//! never; long keys as SHA-256 digests, so a 2,048-byte client id beside an
+//! issuer and a subject stays far under the btree's row limit; scopes as
+//! JSON text, in the order given. Nothing here is Postgres's own, so a
+//! later SQLite store can keep the same shapes.
+
+use std::time::{Duration, SystemTime};
+
+use sha2::Digest as _;
+
+use super::Fail;
+
+/// The kinds of key, so two ids of different kinds that are the same
+/// string are never one key: a client's share and a principal's (D57)
+/// included.
+#[derive(Debug, Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Kind {
+    Assertion = 1,
+    ClientShare = 2,
+    PrincipalShare = 3,
+    Instance = 4,
+    Client = 5,
+    Principal = 6,
+    Grant = 7,
+    Consent = 8,
+    TokenEntry = 9,
+}
+
+/// The SHA-256 of `kind` and each of `parts`, each part preceded by its
+/// length, so no two lists of parts give one key but by a collision.
+pub(crate) fn key(kind: Kind, parts: &[&str]) -> Vec<u8> {
+    let mut h = sha2::Sha256::new();
+    h.update([kind as u8]);
+    for part in parts {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize().to_vec()
+}
+
+/// `t` as whole seconds since the epoch, rounded down, and the
+/// nanoseconds past them, `0..1_000_000_000`, so the pair compares as the
+/// instant does. An instant before the epoch has negative seconds.
+pub(crate) fn split(t: SystemTime) -> Result<(i64, i32), Fail> {
+    let too_far = || Fail::Decode("an instant past what a bigint of seconds holds");
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => Ok((
+            i64::try_from(d.as_secs()).map_err(|_| too_far())?,
+            d.subsec_nanos() as i32,
+        )),
+        Err(before) => {
+            let d = before.duration();
+            let secs = -i128::from(d.as_secs());
+            let (secs, nanos) = match d.subsec_nanos() {
+                0 => (secs, 0),
+                n => (secs - 1, 1_000_000_000 - n),
+            };
+            Ok((i64::try_from(secs).map_err(|_| too_far())?, nanos as i32))
+        }
+    }
+}
+
+/// The instant [`split`] made `(secs, nanos)` of.
+pub(crate) fn join(secs: i64, nanos: i32) -> Result<SystemTime, Fail> {
+    let bad = || Fail::Decode("an instant");
+    let nanos = u32::try_from(nanos)
+        .ok()
+        .filter(|n| *n < 1_000_000_000)
+        .ok_or_else(bad)?;
+    let whole = if secs >= 0 {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs.unsigned_abs()))
+    } else {
+        SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs()))
+    };
+    whole
+        .and_then(|t| t.checked_add(Duration::from_nanos(nanos.into())))
+        .ok_or_else(bad)
+}
+
+/// An instant that may be never (`None`), as two nullable columns.
+pub(crate) fn split_opt(t: Option<SystemTime>) -> Result<(Option<i64>, Option<i32>), Fail> {
+    match t {
+        None => Ok((None, None)),
+        Some(t) => split(t).map(|(s, n)| (Some(s), Some(n))),
+    }
+}
+
+/// The instant [`split_opt`] made of it.
+pub(crate) fn join_opt(secs: Option<i64>, nanos: Option<i32>) -> Result<Option<SystemTime>, Fail> {
+    match (secs, nanos) {
+        (None, None) => Ok(None),
+        (Some(s), Some(n)) => join(s, n).map(Some),
+        _ => Err(Fail::Decode("an instant half written")),
+    }
+}
+
+/// A scope list as JSON text, in the order given (D8: unexpanded, and
+/// never sorted).
+pub(crate) fn scope_text(scope: &[String]) -> String {
+    serde_json::to_string(scope).expect("a list of strings serializes")
+}
+
+/// The scope list [`scope_text`] wrote.
+pub(crate) fn scope_parse(text: &str) -> Result<Vec<String>, Fail> {
+    serde_json::from_str(text).map_err(|_| Fail::Decode("a scope list"))
+}
+
+/// A `u64` count kept in a `bigint`.
+pub(crate) fn count(n: u64) -> Result<i64, Fail> {
+    i64::try_from(n).map_err(|_| Fail::Decode("a count past what a bigint holds"))
+}
+
+/// The `u64` [`count`] kept.
+pub(crate) fn uncount(n: i64) -> Result<u64, Fail> {
+    u64::try_from(n).map_err(|_| Fail::Decode("a negative count"))
+}
+
+/// A cap as a SQL `LIMIT`: one past it would do, but the cap itself
+/// suffices, since a count that reaches it refuses.
+pub(crate) fn limit(cap: usize) -> i64 {
+    i64::try_from(cap).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn last_instant() -> SystemTime {
+        let mut t = SystemTime::UNIX_EPOCH;
+        for shift in (0..64).rev() {
+            if let Some(later) = t.checked_add(Duration::from_secs(1 << shift)) {
+                t = later;
+            }
+        }
+        for shift in (0..30).rev() {
+            if let Some(later) = t.checked_add(Duration::from_nanos(1 << shift)) {
+                t = later;
+            }
+        }
+        t
+    }
+
+    fn first_instant() -> SystemTime {
+        let mut t = SystemTime::UNIX_EPOCH;
+        for shift in (0..64).rev() {
+            if let Some(earlier) = t.checked_sub(Duration::from_secs(1 << shift)) {
+                t = earlier;
+            }
+        }
+        t
+    }
+
+    /// Invariant 55: every instant comes back to the nanosecond, the last
+    /// and first a `SystemTime` holds included, and the pairs compare as
+    /// the instants do, which is what the stores' row comparisons read.
+    #[test]
+    fn instants_round_trip_and_compare_as_pairs() {
+        let e = SystemTime::UNIX_EPOCH;
+        let ns = Duration::from_nanos;
+        let cases = [
+            e,
+            e + ns(1),
+            e - ns(1),
+            e - Duration::from_secs(1),
+            e - ns(1_500_000_000),
+            e + Duration::from_secs(2_000_000_000) + ns(123_456_789),
+            last_instant(),
+            first_instant(),
+        ];
+        for t in cases {
+            let (s, n) = split(t).unwrap();
+            assert!((0..1_000_000_000).contains(&n), "{t:?}: {n}");
+            assert_eq!(join(s, n).unwrap(), t, "{t:?}");
+        }
+        for a in cases {
+            for b in cases {
+                assert_eq!(
+                    split(a).unwrap().cmp(&split(b).unwrap()),
+                    a.cmp(&b),
+                    "{a:?} against {b:?}"
+                );
+            }
+        }
+        assert_eq!(split(e - ns(1)).unwrap(), (-1, 999_999_999));
+    }
+
+    #[test]
+    fn never_is_null_and_a_half_written_instant_is_refused() {
+        assert_eq!(split_opt(None).unwrap(), (None, None));
+        assert_eq!(join_opt(None, None).unwrap(), None);
+        assert!(join_opt(Some(1), None).is_err());
+        assert!(join(0, 1_000_000_000).is_err());
+        assert!(join(0, -1).is_err());
+    }
+
+    /// A client's share and a principal's never collide, nor two lists of
+    /// parts that join to one string (D57).
+    #[test]
+    fn keys_of_other_kinds_or_other_splits_differ() {
+        assert_ne!(
+            key(Kind::ClientShare, &["https://idp.test"]),
+            key(Kind::PrincipalShare, &["https://idp.test"])
+        );
+        assert_ne!(
+            key(Kind::Consent, &["ab", "c"]),
+            key(Kind::Consent, &["a", "bc"])
+        );
+        assert_eq!(key(Kind::Client, &["c"]).len(), 32);
+    }
+
+    #[test]
+    fn a_scope_keeps_its_order_and_its_characters() {
+        let scope = vec![
+            "z".to_string(),
+            "ノート:読む".to_string(),
+            "a\"b".to_string(),
+        ];
+        assert_eq!(scope_parse(&scope_text(&scope)).unwrap(), scope);
+    }
+}

@@ -7,6 +7,27 @@ release has to change.
 ## Unreleased
 
 ### Added
+- The `postgres` feature, off by default (#25 increment 6; ADR-0012, as
+  amended): `PostgresGrantStore` and `PostgresSigningKeyStore`, a
+  `GrantStore` and a `SigningKeyStore` on Postgres, built on sqlx. A host
+  gives a URL to `PostgresConfig::new(url)`, and janiform builds and owns
+  each store's pool and its TLS: a URL that names no `sslmode` is
+  connected `verify-full`. Where the URL leaves a field out, sqlx fills it
+  from the `PG*` environment variables and `~/.pgpass`, as libpq clients
+  do: the one place janiform reads the environment or a file, and only
+  with this feature. The schema is janiform's own: the host calls
+  `PostgresConfig::migrate()` once at deploy, with a role that may create
+  tables, and `grant_store()` and `signing_key_store()` refuse a schema
+  not migrated (`PostgresError::NotMigrated`) or at a version they do
+  not know (`PostgresError::UnknownVersion`); `migrate` never drops data.
+  The tables live in the schema `janiform` unless `with_schema` names
+  another. `with_max_connections`, `with_statement_timeout`,
+  `with_lock_timeout` and `with_acquire_timeout` bound each store; the
+  grant store's caps are set as `MemoryGrantStore`'s
+  (`with_caps` and the others). A host that keeps its signing keys in the
+  Postgres key store has the private seeds, unencrypted, in that
+  database and in its backups. The revocation list is read by the poll
+  alone; a change notice is not wired. Provisional.
 - `signing_key_store_contract(open)` (#25 increment 6): the
   `SigningKeyStore` contract a host runs against its own store, as
   `grant_store_contract` is for the grant store. `open` answers a

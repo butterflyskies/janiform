@@ -1,0 +1,139 @@
+//! Janiform's schema, version 1 (#25 increment 6; the maintainer's O4).
+//! `$S` is the quoted schema name. [`super::PostgresConfig::migrate`]
+//! runs [`V1`] once, in one transaction, on a schema that has no version
+//! recorded; it never drops or rewrites what is there.
+//!
+//! The logical shape, which a later SQLite store can keep in its own
+//! dialect:
+//!
+//! - every instant is two columns, `_s` (`bigint` seconds since the
+//!   epoch, rounded down) and `_ns` (`integer` nanoseconds past them);
+//!   both `NULL` is never;
+//! - a key built from ids a host or a client chose (a client id of up to
+//!   2,048 bytes, a `jti`, an issuer and subject) is their SHA-256 digest
+//!   (`_h`, or `key`), and the ids are kept beside it as text when a call
+//!   answers them;
+//! - single rows (`id = 1`) hold the issuance clock and the deployment's
+//!   bucket, the revocation list's counter and the key ring, each locked
+//!   by the calls that change it.
+//!
+//! A grant's `state` is 0 `Pending`, 1 `Active`, 2 `Revoked`; its
+//! `forget` is the instant from which a store may forget it (D47), the
+//! least `bigint` for a revoked one. A list entry's `kind` is 0 a token's,
+//! 1 a grant's, 2 a subject's; a token's and a subject's are one per key.
+
+/// The table that records the version, made before it is read.
+pub(super) const VERSION_TABLE: &str = "CREATE TABLE IF NOT EXISTS $S.schema_version (
+    id integer PRIMARY KEY CHECK (id = 1),
+    version integer NOT NULL
+)";
+
+/// Version 1, statement by statement.
+pub(super) const V1: &[&str] = &[
+    // Used client assertions (D21): until `exp`, kept until `keep`.
+    "CREATE TABLE $S.assertions (
+        key bytea PRIMARY KEY,
+        exp_s bigint NOT NULL, exp_ns integer NOT NULL,
+        keep_s bigint, keep_ns integer
+    )",
+    "CREATE INDEX assertions_keep ON $S.assertions (keep_s, keep_ns)",
+    // The issuance limit (D12a, D35): the store's clock and the
+    // deployment's bucket in one row, which serializes every charge.
+    "CREATE TABLE $S.issuance (
+        id integer PRIMARY KEY CHECK (id = 1),
+        clock_s bigint, clock_ns integer,
+        deployment_s bigint, deployment_ns integer
+    )",
+    "INSERT INTO $S.issuance (id) VALUES (1)",
+    "CREATE TABLE $S.issuance_shares (
+        key bytea PRIMARY KEY,
+        full_s bigint NOT NULL, full_ns integer NOT NULL
+    )",
+    "CREATE INDEX issuance_shares_full ON $S.issuance_shares (full_s, full_ns)",
+    "CREATE TABLE $S.issuance_instances (
+        key bytea PRIMARY KEY,
+        since_s bigint, since_ns integer,
+        gave_way_s bigint, gave_way_ns integer
+    )",
+    "CREATE INDEX issuance_instances_since ON $S.issuance_instances (since_s)
+        WHERE since_s IS NOT NULL",
+    // Codes, live or the tombstone of a taken one.
+    "CREATE TABLE $S.codes (
+        digest bytea PRIMARY KEY,
+        redeemed boolean NOT NULL,
+        grant_id text,
+        client_id text NOT NULL, client_h bytea NOT NULL,
+        issuer text NOT NULL, subject text NOT NULL, principal_h bytea NOT NULL,
+        redirect_uri text NOT NULL, code_challenge text NOT NULL,
+        scope text NOT NULL, resource text NOT NULL,
+        expires_s bigint NOT NULL, expires_ns integer NOT NULL,
+        keep_s bigint, keep_ns integer,
+        refresh_token boolean NOT NULL
+    )",
+    "CREATE INDEX codes_principal_client ON $S.codes (principal_h, client_h)",
+    "CREATE INDEX codes_client ON $S.codes (client_h)",
+    "CREATE INDEX codes_keep ON $S.codes (keep_s, keep_ns)",
+    // Grants.
+    "CREATE TABLE $S.grants (
+        id_h bytea PRIMARY KEY,
+        id text NOT NULL,
+        client_id text NOT NULL, client_h bytea NOT NULL,
+        issuer text NOT NULL, subject text NOT NULL, principal_h bytea NOT NULL,
+        state smallint NOT NULL,
+        until_s bigint, until_ns integer,
+        ends_s bigint, ends_ns integer,
+        forget_s bigint, forget_ns integer,
+        scope text NOT NULL, resource text NOT NULL,
+        generation bigint NOT NULL
+    )",
+    "CREATE INDEX grants_principal ON $S.grants (principal_h)",
+    "CREATE INDEX grants_client ON $S.grants (client_h)",
+    "CREATE INDEX grants_forget ON $S.grants (forget_s, forget_ns)",
+    // Refresh tokens, current and used, gone with their grant.
+    "CREATE TABLE $S.refresh (
+        digest bytea PRIMARY KEY,
+        grant_h bytea NOT NULL REFERENCES $S.grants (id_h) ON DELETE CASCADE,
+        expires_s bigint NOT NULL, expires_ns integer NOT NULL,
+        used boolean NOT NULL
+    )",
+    "CREATE INDEX refresh_grant ON $S.refresh (grant_h)",
+    // Subjects' generation records (D12, D12a), kept for good.
+    "CREATE TABLE $S.subjects (
+        principal_h bytea PRIMARY KEY,
+        issuer text NOT NULL, subject text NOT NULL,
+        generation bigint NOT NULL,
+        live_until_s bigint, live_until_ns integer
+    )",
+    // The revocation list (D12) and its counter (invariant 51).
+    "CREATE TABLE $S.revocation_counter (
+        id integer PRIMARY KEY CHECK (id = 1),
+        last bigint NOT NULL
+    )",
+    "INSERT INTO $S.revocation_counter (id, last) VALUES (1, 0)",
+    "CREATE TABLE $S.revocations (
+        seq bigint PRIMARY KEY,
+        kind smallint NOT NULL,
+        key bytea NOT NULL,
+        issuer text, subject text, jti text, grant_id text, below bigint,
+        until_s bigint NOT NULL, until_ns integer NOT NULL
+    )",
+    "CREATE UNIQUE INDEX revocations_one_per_key ON $S.revocations (kind, key)
+        WHERE kind <> 1",
+    "CREATE INDEX revocations_key ON $S.revocations (kind, key)",
+    "CREATE INDEX revocations_until ON $S.revocations (until_s, until_ns)",
+    // Remembered consents (D13).
+    "CREATE TABLE $S.consents (
+        key bytea PRIMARY KEY,
+        issuer text NOT NULL, subject text NOT NULL,
+        client_id text NOT NULL, resource text NOT NULL,
+        scope text NOT NULL
+    )",
+    // The key ring (ADR-0014), seeds included, as `KeyRing`'s serde form;
+    // `NULL` before the first write, read as the empty ring.
+    "CREATE TABLE $S.key_ring (
+        id integer PRIMARY KEY CHECK (id = 1),
+        generation bigint NOT NULL,
+        ring text
+    )",
+    "INSERT INTO $S.key_ring (id, generation) VALUES (1, 0)",
+];

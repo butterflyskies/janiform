@@ -34,6 +34,8 @@ mod layer;
 mod oidc;
 mod own_keys;
 mod policy;
+#[cfg(feature = "postgres")]
+mod postgres;
 mod principal;
 mod published_keys;
 mod resource;
@@ -84,6 +86,13 @@ pub use layer::{
 pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS};
 pub use policy::{
     MemoryPolicyStore, Policies, PolicyError, PolicyStore, PolicyStoreError, Probe, ReplaceError,
+};
+#[cfg(feature = "postgres")]
+pub use postgres::{
+    PostgresConfig, PostgresError, PostgresGrantStore, PostgresSigningKeyStore,
+    DEFAULT_POSTGRES_ACQUIRE_TIMEOUT, DEFAULT_POSTGRES_LOCK_TIMEOUT,
+    DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA, DEFAULT_POSTGRES_STATEMENT_TIMEOUT,
+    POSTGRES_SCHEMA_VERSION,
 };
 pub use principal::{ClientId, IssuerId, Principal, SessionId, SubjectId};
 pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH};
