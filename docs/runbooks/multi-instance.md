@@ -20,7 +20,16 @@ It is written for two readers:
 
 Janiform is a library. It reads no file, environment variable or flag:
 every setting below is a builder call in the host's code
-(`AuthorizationServerConfig::with_*`, `ProviderConfig::with_*`). A host
+(`AuthorizationServerConfig::with_*`, `ProviderConfig::with_*`), with
+one exception. With the `postgres` feature, the stores connect with
+sqlx, which fills each field the URL given to `PostgresConfig::new`
+leaves out from the `PG*` environment variables (`PGHOST`, `PGUSER`,
+`PGPASSWORD`, `PGSSLROOTCERT`, `PGOPTIONS` and the others) and, with no
+password set, from `PGPASSFILE` or `~/.pgpass`, as libpq clients do.
+The maintainer accepted this for that feature only (ADR-0012, as
+amended). A URL that names every field it needs reads neither; `sslmode`
+is never taken from the environment (a URL naming none is connected
+`verify-full`). A host
 that layers configuration from files, env and args (for example with
 Figment) maps its keys to those calls. Which settings reach the operator
 is the integrator's choice; the "Who" column below gives a recommendation.
@@ -47,8 +56,20 @@ composed.
    `/jwks`, the metadata documents and the protected resource need no
    stickiness.
 2. **A store that keeps the contract.** The reference backend is
-   Postgres, planned as increment 6, with its contract tests in CI as a
-   release criterion (D30). Every `GrantStore` and
+   Postgres, built in increment 6 behind the `postgres` feature
+   (`PostgresConfig`, `PostgresGrantStore`, `PostgresSigningKeyStore`),
+   with its contract tests in CI against Postgres 18 as a release
+   criterion (D30); no other major is claimed. Run
+   `PostgresConfig::migrate()` once per deploy, before the new
+   instances start, with a role that may create the schema (default
+   `janiform`, `with_schema` to rename it); the instances' own role
+   needs no DDL rights, and a store refuses a schema not migrated, or at
+   a version its janiform does not know, so roll back the application,
+   not the schema. `migrate` never drops data. Set the same caps on
+   every instance's grant store. A host that keeps its signing keys in
+   `PostgresSigningKeyStore` has the private seeds, unencrypted, in that
+   database and in every backup of it: protect both, or keep the keys
+   in a store of its own (D2). Every `GrantStore` and
    `SigningKeyStore` operation is linearizable (ADR-0012): a SQL backend
    uses a conditional `UPDATE … WHERE` and checks the row count. The
    store also enforces the admission caps on live codes and grants, per
@@ -171,6 +192,15 @@ middle of a login or consent on an instance that is drained loses its
 pending state, and its callback fails. **Drain an instance for at least
 `LOGIN_TTL` (10 minutes)** before stopping it, with the load balancer
 sending it no new browser legs. `/token` traffic can move at once.
+
+### Restoring the grant store from a backup
+
+Restart every instance after the grant store is restored. Each holds
+the cursor of its last poll of the revocation list, which may be ahead
+of the restored list's counter; until it restarts, it would skip the
+entries numbered between the two. A restored store also forgets every
+revocation made after the backup: plan it as you would a store outage
+(below), and revoke again what was revoked since.
 
 ### Revoke a person
 
