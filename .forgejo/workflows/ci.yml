@@ -70,6 +70,23 @@ jobs:
           dex="$(scripts/fetch-dex.sh /tmp/janiform-dex)"
           echo "JANIFORM_DEX_BIN=$dex" >> "$GITHUB_ENV"
 
+      - name: Show whether the Postgres service is reachable
+        # Prints only: it never fails the job. If `postgres` does not
+        # resolve, the job and the service are not on a network with
+        # name resolution (Docker's default `bridge` has none), and the
+        # Postgres tests below fail at connect with `io Uncategorized`.
+        run: |
+          if getent hosts postgres; then
+            echo "postgres: resolves"
+          else
+            echo "postgres: does not resolve (getent exit $?)"
+          fi
+          if timeout 5 bash -c 'exec 3<>/dev/tcp/postgres/5432' 2>/dev/null; then
+            echo "postgres:5432: accepts a connection"
+          else
+            echo "postgres:5432: no connection (exit $?)"
+          fi
+
       - name: Test
         # With the `postgres` feature, so the Postgres tests run; without
         # the URL they would fail, not skip.
