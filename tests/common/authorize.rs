@@ -668,17 +668,21 @@ pub enum Call {
     Activate(GrantId, GrantActivation),
     Revoke(GrantId),
     PutConsent(String, String, String, Vec<String>),
+    /// The scopes added, not the consent they made.
+    AddConsentScopes(String, String, String, Vec<String>),
 }
 
 /// A memory grant store that records the code, grant and consent calls it
 /// answers, and can hold the first redemption that wins a code after
 /// `take_code` returns, until the test releases it (the replay race,
-/// ADR-0012, Consequences).
+/// ADR-0012, Consequences), or the next consent read after it has read,
+/// so a revocation can commit before the write that follows it (#74).
 #[derive(Default)]
 pub struct Recording {
     pub inner: MemoryGrantStore,
     calls: Mutex<Vec<Call>>,
     hold: Mutex<Option<Arc<Gate>>>,
+    hold_consent: Mutex<Option<Arc<Gate>>>,
 }
 
 impl Recording {
@@ -697,6 +701,12 @@ impl Recording {
     /// returns.
     pub fn hold_next_fresh_take(&self, gate: Arc<Gate>) {
         *self.hold.lock().unwrap() = Some(gate);
+    }
+
+    /// The next `consent` waits on `gate` once it has read, before it
+    /// returns what it read.
+    pub fn hold_next_consent_read(&self, gate: Arc<Gate>) {
+        *self.hold_consent.lock().unwrap() = Some(gate);
     }
 
     fn push(&self, c: Call) {
@@ -791,7 +801,17 @@ impl GrantStore for Recording {
         client: &'a ClientId,
         resource: &'a str,
     ) -> BoxFut<'a, Result<Option<Vec<String>>, GrantStoreError>> {
-        self.inner.consent(issuer, subject, client, resource)
+        Box::pin(async move {
+            let got = self
+                .inner
+                .consent(issuer, subject, client, resource)
+                .await?;
+            let gate = self.hold_consent.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.enter_and_wait().await;
+            }
+            Ok(got)
+        })
     }
 
     fn put_consent<'a>(
@@ -807,6 +827,28 @@ impl GrantStore for Recording {
                 .put_consent(issuer, subject, client, resource, scope)
                 .await?;
             self.push(Call::PutConsent(
+                subject.as_str().into(),
+                client.as_str().into(),
+                resource.into(),
+                scope.to_vec(),
+            ));
+            Ok(())
+        })
+    }
+
+    fn add_consent_scopes<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+        scope: &'a [String],
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        Box::pin(async move {
+            self.inner
+                .add_consent_scopes(issuer, subject, client, resource, scope)
+                .await?;
+            self.push(Call::AddConsentScopes(
                 subject.as_str().into(),
                 client.as_str().into(),
                 resource.into(),

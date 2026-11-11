@@ -1430,11 +1430,15 @@ pub(crate) async fn consent_answer(
     spent(to_client(&e, &p.redirect_uri, &params))
 }
 
-/// Remembers an allowed consent (D13), with the names remembered before,
-/// so a narrower consent never shrinks a wider one; nothing is written
-/// when it adds nothing, nor for a public client, whose consent is never
-/// remembered (D50). A failure is logged and changes nothing else: the
-/// page is shown next time.
+/// Remembers an allowed consent (D13), adding its names to those
+/// remembered before, so a narrower consent never shrinks a wider one;
+/// nothing is written when it adds nothing, nor for a public client,
+/// whose consent is never remembered (D50). A failure is logged and
+/// changes nothing else: the page is shown next time.
+///
+/// The store makes the union itself, in one step (#74): what this reads
+/// decides only whether to write, never what, so a revocation that
+/// commits after the read is not undone by the write.
 async fn remember(e: &Endpoint, who: &Who, p: &Pending) {
     // A CIMD client is public (D13, D50; invariant 37); checked by its
     // kind, not only by the registry's answer.
@@ -1446,27 +1450,19 @@ async fn remember(e: &Endpoint, who: &Who, p: &Pending) {
     }
     let client = ClientId::new(p.client_id.as_str());
     let grants = &e.server.grants;
-    let before = match grants
+    match grants
         .consent(&who.issuer, &who.subject, &client, &p.resource)
         .await
     {
-        Ok(before) => before.unwrap_or_default(),
+        Ok(Some(held)) if p.scope.iter().all(|s| held.contains(s)) => return,
+        Ok(_) => {}
         Err(err) => {
             tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed reading a consent");
             return;
         }
-    };
-    let mut names = before.clone();
-    for s in &p.scope {
-        if !names.contains(s) {
-            names.push(s.clone());
-        }
-    }
-    if names.len() == before.len() && !before.is_empty() {
-        return;
     }
     if let Err(err) = grants
-        .put_consent(&who.issuer, &who.subject, &client, &p.resource, &names)
+        .add_consent_scopes(&who.issuer, &who.subject, &client, &p.resource, &p.scope)
         .await
     {
         tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed remembering a consent");

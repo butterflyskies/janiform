@@ -912,13 +912,63 @@ pub trait GrantStore: Send + Sync + 'static {
     ) -> BoxFut<'a, Result<Option<Vec<String>>, GrantStoreError>>;
 
     /// Remembers that a principal approved `scope` for a client and
-    /// resource (D13), replacing what was remembered. Janiform calls it
-    /// only for a pre-registered client that is not public, with the
-    /// names remembered before and the names just approved, so a narrower
-    /// consent never shrinks a wider one. A public client's consent is
-    /// never written (D50): each fresh authorization by one shows the
-    /// page, so a store is never asked to remember it.
+    /// resource (D13), replacing what was remembered, a narrower set
+    /// included. Janiform remembers an allowed consent with
+    /// [`GrantStore::add_consent_scopes`] instead (#74), and no route of
+    /// janiform's calls this: it is for a host that sets a consent
+    /// outright.
     fn put_consent<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+        scope: &'a [String],
+    ) -> BoxFut<'a, Result<(), GrantStoreError>>;
+
+    /// Adds `scope` to what a principal approved for a client and
+    /// resource (D13; #74), in one step: the consent then holds every
+    /// name it held and every name of `scope`, each once, and one the
+    /// store held none for holds `scope`. The order of the names is the
+    /// store's; [`MemoryGrantStore`] keeps those it held first.
+    ///
+    /// Janiform calls it to remember an allowed consent, only for a
+    /// pre-registered client that is not public, so a narrower consent
+    /// never shrinks a wider one. It reads the consent with
+    /// [`GrantStore::consent`] first, only to skip the call when the
+    /// consent already holds every name of `scope`; what it reads never
+    /// decides what is written. A public client's consent is never
+    /// written (D50): each fresh authorization by one shows the page, so
+    /// a store is never asked to remember it.
+    ///
+    /// The read of what is held and the write of the union are one step,
+    /// against every other write of the same consent from any instance
+    /// sharing the store:
+    ///
+    /// - a [`GrantStore::revoke_consent`] is ordered wholly before it, and
+    ///   the consent then holds `scope` alone, or wholly after it, and the
+    ///   consent is forgotten;
+    /// - another `add_consent_scopes`, as two sign-ins remembering at
+    ///   once make, is ordered wholly before or after it, and the consent
+    ///   holds the names of both;
+    /// - a [`GrantStore::put_consent`] is ordered wholly before it, and
+    ///   the consent holds the put's names and `scope`, or wholly after
+    ///   it, and the consent holds the put's names alone.
+    ///
+    /// A store that reads the consent and writes the union in two steps
+    /// puts back the names a revocation between them forgot, and loses
+    /// the names of an add or a put between them. On a SQL backend the
+    /// safe shapes are one statement, an upsert whose update makes the
+    /// union of the stored names and the new ones (`INSERT ... ON
+    /// CONFLICT (issuer, subject, client, resource) DO UPDATE SET scopes
+    /// = <union of the old and the new>`), or a transaction that reads
+    /// the row with `SELECT ... FOR UPDATE` and then writes it. A read and
+    /// a write in two statements outside such a transaction is not one
+    /// step. [`crate::grant_store_contract`] races an add against a
+    /// revocation (`consent_add_racing_revoke`), which catches a store
+    /// that reads, awaits and writes; a pass cannot prove that a store's
+    /// add is one step.
+    fn add_consent_scopes<'a>(
         &'a self,
         issuer: &'a IssuerId,
         subject: &'a SubjectId,
@@ -2016,6 +2066,31 @@ impl GrantStore for MemoryGrantStore {
             consent_key(issuer, subject, client, resource),
             scope.to_vec(),
         );
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn add_consent_scopes<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+        scope: &'a [String],
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        {
+            // Read and written under one lock: a revocation is ordered
+            // wholly before or after it (#74).
+            let mut held = self.codes();
+            let names = held
+                .consents
+                .entry(consent_key(issuer, subject, client, resource))
+                .or_default();
+            for s in scope {
+                if !names.contains(s) {
+                    names.push(s.clone());
+                }
+            }
+        }
         Box::pin(async move { Ok(()) })
     }
 

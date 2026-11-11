@@ -709,6 +709,18 @@ macro_rules! delegate_code_ops {
                 .put_consent(issuer, subject, client, resource, scope)
         }
 
+        fn add_consent_scopes<'a>(
+            &'a self,
+            issuer: &'a janiform::IssuerId,
+            subject: &'a janiform::SubjectId,
+            client: &'a janiform::ClientId,
+            resource: &'a str,
+            scope: &'a [String],
+        ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
+            self.$inner
+                .add_consent_scopes(issuer, subject, client, resource, scope)
+        }
+
         fn revoke_consent<'a>(
             &'a self,
             issuer: &'a janiform::IssuerId,

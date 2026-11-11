@@ -1,14 +1,19 @@
 //! The contract's cases for remembered consent (D13): `consent`,
-//! `put_consent` and `revoke_consent` (increment 6). Janiform calls
-//! `put_consent` with the names it means the store to hold, the union of
-//! what was remembered and what was just approved, so the store replaces
-//! what it held and never merges; the cases hold it to that.
+//! `put_consent` and `revoke_consent` (increment 6). `put_consent` is
+//! handed the names the store is to hold, so the store replaces what it
+//! held and never merges; the cases hold it to that. Janiform itself
+//! remembers a consent with `add_consent_scopes` (#74), which is to merge
+//! in one step: the cases check that an add makes the union, and that an
+//! add raced against a revocation does not bring back what the
+//! revocation forgot, which catches an add that reads, awaits and writes
+//! but cannot prove one is a single step.
 
 use std::sync::Arc;
 
-use super::{ok, Outcome};
-use crate::grants::GrantStore;
+use super::{join_all, ok, Outcome};
+use crate::grants::{GrantStore, GrantStoreError};
 use crate::principal::{ClientId, IssuerId, SubjectId};
+use crate::BoxFut;
 
 /// One consent's key: issuer, subject, client and resource.
 type Key<'k> = (&'k str, &'k str, &'k str, &'k str);
@@ -43,6 +48,22 @@ async fn put(store: &dyn GrantStore, k: Key<'_>, scope: &[&str]) -> Outcome {
     )
 }
 
+async fn add(store: &dyn GrantStore, k: Key<'_>, scope: &[&str]) -> Outcome {
+    let scope: Vec<String> = scope.iter().map(|s| s.to_string()).collect();
+    ok(
+        "add_consent_scopes",
+        store
+            .add_consent_scopes(
+                &IssuerId::new(k.0),
+                &SubjectId::new(k.1),
+                &ClientId::new(k.2),
+                k.3,
+                &scope,
+            )
+            .await,
+    )
+}
+
 async fn revoke(store: &dyn GrantStore, k: Key<'_>) -> Outcome {
     ok(
         "revoke_consent",
@@ -59,6 +80,15 @@ async fn revoke(store: &dyn GrantStore, k: Key<'_>) -> Outcome {
 
 fn names(scope: &[&str]) -> Option<Vec<String>> {
     Some(scope.iter().map(|s| s.to_string()).collect())
+}
+
+/// A consent's names sorted, for the cases where their order is the
+/// store's: a name held twice still shows twice.
+fn sorted(got: Option<Vec<String>>) -> Option<Vec<String>> {
+    got.map(|mut names| {
+        names.sort();
+        names
+    })
 }
 
 const ISSUER: &str = "https://idp.contract.test";
@@ -262,5 +292,139 @@ pub(super) async fn consent_revoke_forgets_only_that_one(
         names(&["notes:write"]),
         "a put after the revocation"
     );
+    Ok(())
+}
+
+/// `add_consent_scopes` makes the union of what was remembered and the
+/// names added, each name once, in an order the store chooses (#74): an
+/// add where none was remembered holds its names, none included; an add
+/// of names already held changes nothing; an add after a revocation
+/// holds the names added alone, none of those revoked; an add to one
+/// consent leaves the others as they were. Each read is through the
+/// handle that wrote last, so a handle that keeps what it read is not
+/// what this case catches.
+pub(super) async fn consent_add_unites([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
+    let k = (ISSUER, "alice", "contract-client", RESOURCE);
+    let other = (
+        ISSUER,
+        "alice",
+        "contract-client",
+        "https://app.contract.test/other",
+    );
+    add(&*a, k, &["notes:read", "notes:read"]).await?;
+    ensure_eq!(
+        sorted(read(&*a, k).await?),
+        names(&["notes:read"]),
+        "an add where none was remembered, a name given twice"
+    );
+    add(&*b, k, &["notes:write", "notes:read"]).await?;
+    ensure_eq!(
+        sorted(read(&*b, k).await?),
+        names(&["notes:read", "notes:write"]),
+        "an add to a remembered consent: the union, each name once"
+    );
+    add(&*a, k, &["notes:write"]).await?;
+    add(&*a, k, &[]).await?;
+    ensure_eq!(
+        sorted(read(&*a, k).await?),
+        names(&["notes:read", "notes:write"]),
+        "an add of a name already held, then of none"
+    );
+    revoke(&*b, k).await?;
+    add(&*a, k, &["notes:admin"]).await?;
+    ensure_eq!(
+        sorted(read(&*a, k).await?),
+        names(&["notes:admin"]),
+        "an add after a revocation: the names added, none of those revoked"
+    );
+    add(&*b, other, &[]).await?;
+    ensure_eq!(
+        read(&*b, other).await?,
+        names(&[]),
+        "an add of no name where none was remembered"
+    );
+    ensure_eq!(
+        sorted(read(&*a, k).await?),
+        names(&["notes:admin"]),
+        "the consent beside one added to"
+    );
+    Ok(())
+}
+
+/// How many times each order of [`consent_add_racing_revoke`]'s two
+/// calls is raced.
+const ADD_RACE_ROUNDS: usize = 3;
+
+/// An add raced against a revocation of the same consent, through the
+/// other handle, is to be ordered wholly before it or wholly after it
+/// (#74): the consent is then forgotten, or holds the names added alone,
+/// and never the names the revocation forgot. Each order of the two
+/// calls is raced, on a consent of its own each round.
+///
+/// What a pass shows: the revocation did not land between the add's read
+/// and its write in these rounds. The two calls overlap only at their
+/// await points, so this fails a store whose add reads, awaits and then
+/// writes the union while the revocation is answered in one poll (the
+/// `StaleUnion` store, and the memory store's `consent-add-split`
+/// mutant). It cannot prove an add is one step: a store whose add makes
+/// two statements with no await between them, or whose revocation awaits
+/// longer than the add, passes it and can still lose a revocation on a
+/// networked backend. Nor does it race an add against another add or a
+/// put. The trait's doc names the shapes that are one step.
+pub(super) async fn consent_add_racing_revoke([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
+    for round in 0..2 * ADD_RACE_ROUNDS {
+        let subject = format!("racer-{round}");
+        let k = (ISSUER, subject.as_str(), "contract-client", RESOURCE);
+        put(&*a, k, &["notes:read", "notes:write"]).await?;
+        let adding: BoxFut<'static, Result<(), GrantStoreError>> = {
+            let (s, subject) = (a.clone(), subject.clone());
+            Box::pin(async move {
+                let (i, sub, c) = (
+                    IssuerId::new(ISSUER),
+                    SubjectId::new(subject),
+                    ClientId::new("contract-client"),
+                );
+                let scope = ["notes:admin".to_string()];
+                s.add_consent_scopes(&i, &sub, &c, RESOURCE, &scope).await
+            })
+        };
+        let revoking: BoxFut<'static, Result<(), GrantStoreError>> = {
+            let (s, subject) = (b.clone(), subject.clone());
+            Box::pin(async move {
+                let (i, sub, c) = (
+                    IssuerId::new(ISSUER),
+                    SubjectId::new(subject),
+                    ClientId::new("contract-client"),
+                );
+                s.revoke_consent(&i, &sub, &c, RESOURCE).await
+            })
+        };
+        let add_first = round % 2 == 0;
+        let order = if add_first {
+            "the add sent first"
+        } else {
+            "the revocation sent first"
+        };
+        let answers = if add_first {
+            join_all(vec![adding, revoking]).await
+        } else {
+            join_all(vec![revoking, adding]).await
+        };
+        let mut answers = answers.into_iter();
+        let (first, second) = (answers.next(), answers.next());
+        let (added, revoked) = if add_first {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        ok("add_consent_scopes", added.expect("two answers"))?;
+        ok("revoke_consent", revoked.expect("two answers"))?;
+        let got = sorted(read(&*a, k).await?);
+        ensure!(
+            got.is_none() || got == names(&["notes:admin"]),
+            "an add racing a revocation, {order}: the consent holds {got:?}, \
+             the contract says none, or the names added alone, never the names revoked"
+        );
+    }
     Ok(())
 }

@@ -231,6 +231,20 @@ mutant consent-revoke-all grants.rs \
     's#\.remove(&consent_key(issuer, subject, client, resource));#.clear();#' \
     grant_store_contract
 
+# An add replaces what was remembered instead of adding to it (#74).
+mutant consent-add-replaces grants.rs \
+    '/fn add_consent_scopes</,/^    }$/s#^                \.or_default();$#                .or_default();\n            names.clear();#' \
+    grant_store_contract
+
+# An add keeps a name it already holds twice (#74).
+mutant consent-add-twice grants.rs \
+    '/fn add_consent_scopes</,/^    }$/s#if !names\.contains(s) {#if !s.is_empty() {#' \
+    grant_store_contract
+
+# An add that reads the consent under the lock, then, after an await,
+# writes the union under the lock again (#74; a patch).
+pmutant consent-add-split grant_store_contract
+
 # ----- The caps, raced (30, 43; src/grants/contract/races.rs) -----
 
 # The cap per principal one too high.

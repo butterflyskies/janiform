@@ -563,6 +563,23 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `GrantStore` gains a required method, `add_consent_scopes(issuer,
+  subject, client, resource, scope)` (#74): in one step, the consent
+  then holds every name it held and every name of `scope`, each once.
+  Janiform remembers an allowed consent with it, where it wrote the
+  union it had read with `put_consent`, which let a `revoke_consent`
+  landing between the read and the write be undone. It still reads
+  `consent` first, only to skip a write that would add nothing. A
+  host's own grant store makes the add one step against a revocation,
+  another add and a put: on SQL, one statement (`INSERT ... ON CONFLICT
+  (...) DO UPDATE SET scopes = <union of the old and the new>`) or a
+  transaction with `SELECT ... FOR UPDATE` and then the write, never a
+  read and a write in two statements. `grant_store_contract` checks
+  the union (`consent_add_unites`) and races an add against a
+  revocation (`consent_add_racing_revoke`): the race fails an add that
+  reads, awaits and writes, but a pass does not prove the add is one
+  step, and no case races two adds, or an add and a put. `put_consent`
+  stays, and janiform no longer calls it.
 - `grant_store_contract`'s `open` is async and fallible, and answers
   `Result<ContractStores<dyn GrantStore>, E>` with `E: Display` in place
   of `[Arc<dyn GrantStore>; 2]` (#25 increment 6), so a networked store

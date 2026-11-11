@@ -23,6 +23,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::audit::Gate;
 use common::authorize::{
     allow, assert_auto_post, code_for, confidential_key, host, is_consent_route, location, param,
     session, sha256, split, verifier, AsHost, Browser, Call, Opts, Recording, Req, Upstream, ALICE,
@@ -646,7 +647,7 @@ async fn a_denial_remembers_nothing() {
         .store
         .calls()
         .iter()
-        .any(|c| matches!(c, Call::PutConsent(..))));
+        .any(|c| matches!(c, Call::PutConsent(..) | Call::AddConsentScopes(..))));
 }
 
 #[tokio::test]
@@ -659,7 +660,10 @@ async fn an_allowed_consent_is_remembered_for_its_principal_client_and_resource(
         .calls()
         .into_iter()
         .filter_map(|c| match c {
-            Call::PutConsent(sub, client, resource, scope) => Some((sub, client, resource, scope)),
+            Call::AddConsentScopes(sub, client, resource, scope) => {
+                Some((sub, client, resource, scope))
+            }
+            Call::PutConsent(..) => panic!("a consent remembered by a put: {c:?}"),
             _ => None,
         })
         .collect();
@@ -672,6 +676,83 @@ async fn an_allowed_consent_is_remembered_for_its_principal_client_and_resource(
             vec!["notes:read".to_string()]
         )]
     );
+}
+
+/// A revocation that commits while an allowed consent is being remembered,
+/// after the store was read and before it is written, is not undone: the
+/// consent then holds what was just approved, and none of what was
+/// revoked (#74). A write of the union read before the revocation would
+/// put the revoked names back.
+#[tokio::test]
+async fn a_revocation_while_a_consent_is_remembered_is_not_undone() {
+    let mut s = remembering().await;
+    allow(&s.h, &mut s.b, &notes("notes:read")).await;
+    let (issuer, alice, client) = (
+        IssuerId::new(&s.h.upstream),
+        SubjectId::new(ALICE),
+        ClientId::new(NOTES),
+    );
+    // Not covered by what is remembered: the page, then an allow.
+    start(&mut s, &notes("calendar:read")).await;
+    let page = s.b.get(&s.h.router, CONSENT_PATH).await;
+    assert_eq!(page.status, 200, "the consent page: {}", page.text());
+    let gate = Arc::new(Gate::default());
+    s.store.hold_next_consent_read(gate.clone());
+    let answer = {
+        let router = s.h.router.clone();
+        let mut b = s.b.clone();
+        tokio::spawn(async move { b.consent(&router, "allow").await })
+    };
+    gate.entered().await;
+    // The consent answer has read `notes:read`, and waits before writing.
+    s.store
+        .revoke_consent(&issuer, &alice, &client, MCP)
+        .await
+        .unwrap();
+    gate.release();
+    let a = answer.await.unwrap();
+    assert!(a.status.is_redirection(), "consent answered {}", a.status);
+    assert_eq!(
+        s.store
+            .inner
+            .consent(&issuer, &alice, &client, MCP)
+            .await
+            .unwrap(),
+        Some(vec!["calendar:read".to_string()]),
+        "only what was approved after the revocation"
+    );
+}
+
+/// An allow wider than the consent remembered adds its new names: a
+/// remembered `notes:read` and an allowed `notes:read calendar:read`
+/// leave both remembered (D13). A consent that holds some of the names
+/// asked for, not all, is not one the write can be skipped for.
+#[tokio::test]
+async fn a_wider_allow_remembers_the_names_it_adds() {
+    let mut s = remembering().await;
+    allow(&s.h, &mut s.b, &notes("notes:read")).await;
+    start(&mut s, &notes("notes:read calendar:read")).await;
+    let page = s.b.get(&s.h.router, CONSENT_PATH).await;
+    assert_eq!(page.status, 200, "the consent page: {}", page.text());
+    let a = s.b.consent(&s.h.router, "allow").await;
+    assert!(a.status.is_redirection(), "consent answered {}", a.status);
+    let mut held = s
+        .store
+        .inner
+        .consent(
+            &IssuerId::new(&s.h.upstream),
+            &SubjectId::new(ALICE),
+            &ClientId::new(NOTES),
+            MCP,
+        )
+        .await
+        .unwrap()
+        .expect("a remembered consent");
+    held.sort();
+    assert_eq!(held, ["calendar:read", "notes:read"]);
+    // The wider request is now covered: the page that posts the answer.
+    let a = s.b.get(&s.h.router, &notes("calendar:read").path()).await;
+    assert_eq!(a.status, 200, "the page that posts the answer");
 }
 
 /// A public client's consent is never remembered (D50; RFC 8252, section
@@ -687,7 +768,7 @@ async fn a_public_clients_consent_is_never_remembered() {
         !s.store
             .calls()
             .iter()
-            .any(|c| matches!(c, Call::PutConsent(..))),
+            .any(|c| matches!(c, Call::PutConsent(..) | Call::AddConsentScopes(..))),
         "no consent written for a public client"
     );
     start(&mut s, &req()).await;

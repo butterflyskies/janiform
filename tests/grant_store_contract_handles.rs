@@ -8,6 +8,11 @@
 //!
 //! From Gwydion's review fixtures for #73 (`tests/review_consent_gaps.rs`
 //! at `41cb2ac`, the Security lens's).
+//!
+//! A store whose `add_consent_scopes` reads the consent, awaits, and puts
+//! the union, as an adapter with two statements and no lock between them
+//! does, fails the case that races an add against a revocation, and no
+//! other case (#74).
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -49,7 +54,7 @@ fn key(i: &IssuerId, s: &SubjectId, c: &ClientId, r: &str) -> Key {
     )
 }
 
-/// Every method but the three consent ones, forwarded to `self.inner`.
+/// Every method but the four consent ones, forwarded to `self.inner`.
 macro_rules! forward_all_but_consent {
     () => {
         fn use_assertion<'a>(
@@ -211,6 +216,22 @@ impl GrantStore for CachedConsents {
             .put_consent(issuer, subject, client, resource, scope)
     }
 
+    fn add_consent_scopes<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+        scope: &'a [String],
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        self.cache
+            .lock()
+            .unwrap()
+            .remove(&key(issuer, subject, client, resource));
+        self.inner
+            .add_consent_scopes(issuer, subject, client, resource, scope)
+    }
+
     fn revoke_consent<'a>(
         &'a self,
         issuer: &'a IssuerId,
@@ -245,6 +266,113 @@ async fn the_contract_fails_a_store_whose_instance_misses_another_instances_cons
     assert_eq!(
         cases,
         ["consent_read_again_after_another_handle_writes"],
+        "{failures:?}"
+    );
+}
+
+// ----- 2. An add made of a read and a put: a revocation between them is
+// undone (#74). -----
+
+/// A store whose `add_consent_scopes` reads the consent, yields, and puts
+/// the union of what it read and the names added: two steps, as two
+/// statements with no lock between them are. Everything else, the other
+/// consent operations included, is the memory store's.
+struct StaleUnion {
+    inner: Arc<MemoryGrantStore>,
+}
+
+impl GrantStore for StaleUnion {
+    forward_all_but_consent!();
+
+    fn consent<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+    ) -> BoxFut<'a, Result<Option<Vec<String>>, GrantStoreError>> {
+        self.inner.consent(issuer, subject, client, resource)
+    }
+
+    fn put_consent<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+        scope: &'a [String],
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        self.inner
+            .put_consent(issuer, subject, client, resource, scope)
+    }
+
+    fn add_consent_scopes<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+        scope: &'a [String],
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        Box::pin(async move {
+            let mut names = self
+                .inner
+                .consent(issuer, subject, client, resource)
+                .await?
+                .unwrap_or_default();
+            // The read has answered; another call may run before the put.
+            tokio::task::yield_now().await;
+            for s in scope {
+                if !names.contains(s) {
+                    names.push(s.clone());
+                }
+            }
+            self.inner
+                .put_consent(issuer, subject, client, resource, &names)
+                .await
+        })
+    }
+
+    fn revoke_consent<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        self.inner.revoke_consent(issuer, subject, client, resource)
+    }
+}
+
+#[tokio::test]
+async fn the_contract_fails_a_store_whose_add_puts_back_a_consent_revoked_between_its_read_and_its_put(
+) {
+    let open = || async {
+        let data = memory();
+        let handle = || -> Arc<dyn GrantStore> {
+            Arc::new(StaleUnion {
+                inner: data.clone(),
+            })
+        };
+        Ok::<_, Infallible>(ContractStores::new([handle(), handle()]).without_restart())
+    };
+    let failures = grant_store_contract(open, CAPS)
+        .await
+        .expect_err("a store whose add undid a racing revocation passed");
+    let cases: Vec<_> = failures.iter().map(|f| f.case).collect();
+    assert_eq!(cases, ["consent_add_racing_revoke"], "{failures:?}");
+    // At the check of what the race left, with the add sent first: the
+    // names revoked are back.
+    assert!(
+        failures[0]
+            .detail
+            .contains("an add racing a revocation, the add sent first"),
+        "{failures:?}"
+    );
+    assert!(
+        failures[0]
+            .detail
+            .contains(r#"["notes:admin", "notes:read", "notes:write"]"#),
         "{failures:?}"
     );
 }

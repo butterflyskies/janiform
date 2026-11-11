@@ -297,6 +297,18 @@ impl GrantStore for Failing {
             .put_consent(issuer, subject, client, resource, scope)
     }
 
+    fn add_consent_scopes<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+        client: &'a ClientId,
+        resource: &'a str,
+        scope: &'a [String],
+    ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        self.inner
+            .add_consent_scopes(issuer, subject, client, resource, scope)
+    }
+
     fn revoke_consent<'a>(
         &'a self,
         issuer: &'a IssuerId,

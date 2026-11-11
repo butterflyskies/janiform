@@ -49,7 +49,11 @@ generation }`, `revoke_grant(grant, now)` answers the entry it wrote,
 `activate_grant` takes a `RefreshIssue`, and `CodeRecord` carries
 `refresh_token`. Their tests are `tests/grant_store_contract.rs`, which
 also runs `grant_store_contract`, the cases a host runs against its own
-store.
+store. #74 added `add_consent_scopes(issuer, subject, client, resource,
+scope)`, the union of what is remembered and `scope` made in one step,
+with which janiform remembers a consent, so a `revoke_consent` that
+lands while a consent is remembered is not undone; `put_consent` stays,
+for a host that sets a consent outright.
 
 ## Context
 As an authorization server (see [the design](../authorization-server.md)),

@@ -104,6 +104,26 @@
 //!   before it (`dead-grant-freed-early`); a code counted at its
 //!   `expires_at` (`dead-code-counted-at-end`).
 //!
+//! Added for #74:
+//! - D13, an add that replaces what was remembered
+//!   (`consent-add-replaces`), or keeps a name given twice twice
+//!   (`consent-add-twice`): `consent_add_unites`, confirmed for both by
+//!   the script's run at `ea0ec85` on 2026-11-08 (batch job
+//!   `20261108T222031Z-taliesin-jf74-mutants-53866d30`), which also
+//!   saw `consent-put-keeps` still killed;
+//! - D13, an add that reads the consent and writes the union in two
+//!   steps (`StaleUnion`, a store in
+//!   `tests/grant_store_contract_handles.rs`): only
+//!   `consent_add_racing_revoke`, which its own test pins, and which
+//!   passed at `ea0ec85` (batch job
+//!   `20261108T222024Z-taliesin-jf74-c3-targeted-90f1e824`);
+//! - D13, the memory store's add reading under the lock and writing the
+//!   union under it again after an await (`consent-add-split`, a
+//!   patch): `consent_add_racing_revoke`, confirmed by the script's run
+//!   at `5a2f8c9` on 2026-11-09 (batch job
+//!   `20261109T000632Z-taliesin-jf74-r2-mutants-7cf0312d`), which also
+//!   saw the three mutants above still killed.
+//!
 //! The moved issuance cases keep their mutants in
 //! `scripts/mutants-token.sh`.
 //!
@@ -364,6 +384,13 @@ impl ContractRun {
 /// against `revoke_client` or `revoke_subject` never makes a grant that
 /// activates (45, 49); a consent read through one handle is read again
 /// after the other writes (D13).
+///
+/// From #74: `add_consent_scopes` makes the union of what was remembered
+/// and the names added (`consent_add_unites`), and an add raced against a
+/// revocation of the same consent, through the other handle, does not put
+/// back the names revoked (`consent_add_racing_revoke`; D13). The race
+/// catches an add that reads, awaits and writes; a pass does not prove an
+/// add is one step (the doc of `GrantStore::add_consent_scopes`).
 ///
 /// # Running it
 ///
@@ -630,6 +657,12 @@ fn cases() -> Vec<(&'static str, Case)> {
         }),
         ("consent_read_again_after_another_handle_writes", |s, _| {
             Box::pin(consent::consent_read_again_after_another_handle_writes(s))
+        }),
+        ("consent_add_unites", |s, _| {
+            Box::pin(consent::consent_add_unites(s))
+        }),
+        ("consent_add_racing_revoke", |s, _| {
+            Box::pin(consent::consent_add_racing_revoke(s))
         }),
         ("code_cap_race_per_principal", |s, c| {
             Box::pin(races::code_cap_race_per_principal(s, c))
