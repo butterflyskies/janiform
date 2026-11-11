@@ -89,6 +89,20 @@ pub(crate) struct AuthorizationServer {
     pub(crate) revocations: Arc<RevocationList>,
 }
 
+/// The most seconds the access token lifetime plus its 60 s allowance may
+/// be: 2^52, about 142 million years (#41). Under it, for any clock
+/// reading up to 2^52 s: `exp` fits a `u64`; `now` plus the allowance
+/// fits a `SystemTime`, which the token endpoint adds without a check;
+/// and `exp` is below 2^53, so the `f64` the verifier reads it as is
+/// exact and D28's bound on `exp − now` is not crossed by rounding.
+const MAX_REMAINING_SECS: u64 = 1 << 52;
+
+/// A token's `exp` for its `iat` and the access token lifetime, both in
+/// whole seconds; `None` when a `u64` cannot hold it.
+fn expiry(iat: u64, access_token_ttl: Duration) -> Option<u64> {
+    iat.checked_add(access_token_ttl.as_secs())
+}
+
 /// D12a's bound on the revocation list's live entries, 3 × (`I` × `T` +
 /// `B`), with `T` the access token lifetime + 60 s, in whole requests and
 /// seconds; saturating, so a bound too large to count is never reached.
@@ -128,6 +142,7 @@ impl AuthorizationServer {
             return Err(ConfigError::FractionalAccessTokenTtl);
         }
         let max_remaining = crate::bearer::max_remaining(config.access_token_ttl())
+            .filter(|most| most.as_secs() <= MAX_REMAINING_SECS)
             .ok_or(ConfigError::AccessTokenTtlTooLong)?;
         if config.key_publish_lead() >= config.key_rotation_period() {
             return Err(ConfigError::PublishLeadNotBelowRotation);
@@ -486,7 +501,10 @@ impl AuthorizationServer {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_err(|_| IssueError::Clock)?
             .as_secs();
-        let exp = iat + self.config.access_token_ttl().as_secs();
+        // The lifetime is at most 2^52 s (`MAX_REMAINING_SECS`), so this is
+        // `None` only for a clock within 2^52 s of `u64::MAX`, which no
+        // Unix `SystemTime` reads.
+        let exp = expiry(iat, self.config.access_token_ttl()).ok_or(IssueError::Clock)?;
         let jti: [u8; 16] = rand::random();
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         claims.insert("iss".into(), self.config.issuer().into());
@@ -610,7 +628,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::AuthorizationServer;
+    use super::{expiry, AuthorizationServer, MAX_REMAINING_SECS};
     use crate::config::{AuthorizationServerConfig, ConfigError, ProviderConfig};
     use crate::keys::MemorySigningKeyStore;
     use crate::scopes::{DefaultScopes, Scopes};
@@ -681,16 +699,60 @@ mod tests {
 
     #[test]
     fn an_access_token_ttl_too_long_for_the_expiry_allowance_is_refused() {
-        // u64::MAX - 60 s plus the 60 s allowance is the longest a
-        // `Duration` of whole seconds holds.
-        for secs in [u64::MAX, u64::MAX - 59] {
+        // With its 60 s allowance the lifetime may be 2^52 seconds and no
+        // more (#41). The first two do not fit a `Duration` either; the
+        // next two fit one, and were accepted before.
+        let most = (1 << 52) - 60;
+        for secs in [
+            u64::MAX,
+            u64::MAX - 59,
+            u64::MAX - 60,
+            i64::MAX as u64 - 60,
+            most + 1,
+        ] {
             assert_eq!(
                 build(config().with_access_token_ttl(Duration::from_secs(secs))).err(),
                 Some(ConfigError::AccessTokenTtlTooLong),
                 "{secs}"
             );
         }
-        assert!(build(config().with_access_token_ttl(Duration::from_secs(u64::MAX - 60))).is_ok());
+        assert!(build(config().with_access_token_ttl(Duration::from_secs(most))).is_ok());
+    }
+
+    #[test]
+    fn an_expiry_is_the_issue_time_plus_the_lifetime_or_nothing() {
+        assert_eq!(expiry(7, Duration::from_secs(300)), Some(307));
+        // Past what a `u64` holds there is no `exp`, where the sum
+        // panicked in a debug build and wrapped in a release one.
+        assert_eq!(expiry(u64::MAX - 299, Duration::from_secs(300)), None);
+        assert_eq!(
+            expiry(u64::MAX - 300, Duration::from_secs(300)),
+            Some(u64::MAX)
+        );
+    }
+
+    /// What the limit is for: with the longest lifetime a host can set,
+    /// and a clock as late as 2^52 s, everything downstream of the
+    /// configuration can still count.
+    #[test]
+    fn the_longest_lifetime_leaves_every_later_sum_countable() {
+        let late = 1u64 << 52;
+        let longest = Duration::from_secs(MAX_REMAINING_SECS - 60);
+        // `exp` fits, and reads back exactly from the `f64` a verifier
+        // parses it into.
+        let exp = expiry(late, longest).expect("exp fits a u64");
+        assert_eq!(exp, (1 << 53) - 60);
+        assert_eq!((exp as f64) as u64, exp);
+        assert_eq!(((exp + 1) as f64) as u64, exp + 1);
+        // The token endpoint's `now + max_remaining` (`src/token.rs`)
+        // is a plain `SystemTime + Duration`: it must not overflow.
+        let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(late);
+        assert!(now
+            .checked_add(Duration::from_secs(MAX_REMAINING_SECS))
+            .is_some());
+        // One doubling of the limit is already inexact for a verifier.
+        let past = (1u64 << 53) + 1;
+        assert_ne!((past as f64) as u64, past);
     }
 
     #[test]

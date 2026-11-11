@@ -155,8 +155,10 @@ pub enum ConfigError {
     #[error("access_token_ttl must be a whole number of seconds")]
     FractionalAccessTokenTtl,
     /// The access token lifetime plus the 60 s a token's `exp` may lie
-    /// beyond it (D28) is longer than a `Duration` can hold.
-    #[error("access_token_ttl plus 60 s must fit in a Duration")]
+    /// beyond it (D28) is more than 2^52 seconds, past which a token's
+    /// `exp` is not exact for a verifier and, further on, cannot be
+    /// counted at all.
+    #[error("access_token_ttl plus 60 s must be at most 2^52 seconds")]
     AccessTokenTtlTooLong,
     /// The key publish lead is not shorter than the rotation period, so a
     /// Next key would be made as soon as its Current key.

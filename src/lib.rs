@@ -185,7 +185,7 @@ impl Janiform {
     /// [`ConfigError::FractionalAccessTokenTtl`] for an access token
     /// lifetime that is not whole seconds;
     /// [`ConfigError::AccessTokenTtlTooLong`] for one that, plus the 60 s
-    /// a token's `exp` may lie beyond it, a `Duration` cannot hold;
+    /// a token's `exp` may lie beyond it, is more than 2^52 seconds;
     /// [`ConfigError::PublishLeadNotBelowRotation`] when the publish lead is
     /// not shorter than the rotation period;
     /// [`ConfigError::RefetchIntervalNotBelowHalfDeadline`] when

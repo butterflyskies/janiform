@@ -808,9 +808,11 @@ release has to change.
   copy was past it, refusing every own token. The defaults (60 s and
   300 s) are accepted.
 - `with_authorization_server` refuses an access token lifetime that,
-  with the 60 s a token's `exp` may lie beyond it (D28), does not fit in
-  a `Duration` (`ConfigError::AccessTokenTtlTooLong`), where
-  `resource_server` panicked on the overflow before.
+  with the 60 s a token's `exp` may lie beyond it (D28), is more than
+  2^52 seconds (`ConfigError::AccessTokenTtlTooLong`), where
+  `resource_server` panicked on the overflow before, and where a longer
+  one could overflow `exp` at issuance or the token endpoint's own
+  clock sum (#41).
 - A host's own `Clock` that drives `now()` in its tests and wants
   janiform's key cache ages to follow implements `Clock::monotonic`;
   without it the default reads `Instant`.
