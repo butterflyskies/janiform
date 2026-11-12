@@ -8,7 +8,11 @@ maintainer accepted the `rt` feature (Lacuna message
 1566540469415190701): "i'm okay with `rt` being added to scope for what
 it buys us". The rest of that message asks for the design implications,
 which this ADR sets out; the entries marked **Open, for the
-maintainer** are not decided. When built, it changes who runs the
+maintainer** are not decided. Two that were open are now decided: the
+maintainer chose A for both, 2026-11-12 (Lacuna messages
+1570354256941158522 and 1570354765274292336: every request that needs
+fresh keys waits, up to a deadline; janiform times each key-store read
+itself). See **Decided, by the maintainer**. When built, it changes who runs the
 refreshes ADR-0014 describes for `/jwks` (janiform#45) and for the own
 validator (D28), and it bears on ADR-0014's D5 clause "there is no
 background task" (see Open). AGENTS.md section 5.5 is amended with it;
@@ -64,7 +68,10 @@ from the code shape this decision:
   copy lacks, "which any sender can arrange" (`OwnKeys::refresh` doc).
   Today exactly one request is exposed to a hung load: the one running
   it. Tests pin this (`requests_during_a_refresh_neither_read_the_store_nor_wait`,
-  mutant K14; `tests/own_keys_hung_store.rs`).
+  mutant K14; `tests/own_keys_hung_store.rs`). This ADR reverses it, at
+  the maintainer's choice: every request that needs fresh keys waits,
+  and the wait is bounded, because janiform times both the wait and
+  each load (Decision).
 - **The snapshots have other writers.** The signer and the host's
   rotation call `PublishedKeys::take` with every ring they read or write
   (`signing_ring` and `rotate` in `src/issuer.rs`), and
@@ -88,7 +95,9 @@ from the code shape this decision:
 - **Ownership.** Each key set splits into a shared part and the
   owner's part. The shared part, in an `Arc` the requests and the owner
   both hold, is the snapshot (`ArcSwapOption<Snapshot>`, as today), the
-  ask (`tokio::sync::Notify`), the claim (an `AtomicBool`, below), the
+  ask (`tokio::sync::Notify`), the claim (one `AtomicU64` holding a
+  round number and a held bit, below) and the claim holder's deadline
+  beside it (an `AtomicU64`), the
   attempt stamps (an `AtomicU64` per kind), which only the owner
   writes and requests only read, and a `watch::Receiver` for answers. The owner's part, which no
   request can touch, is the store (`Arc<dyn SigningKeyStore>`), the
@@ -107,69 +116,147 @@ from the code shape this decision:
 - **Reads stay direct.** A request reads the snapshot from the
   `ArcSwapOption`, as today. When it needs no refresh, it touches
   nothing else: no channel, no task, no wake.
-- **Asking is coalesced by one claim, and at most one request waits.**
-  A request asks only where it would refresh today: `/jwks` with the
-  snapshot missing or a refresh period old; `fresh` with the copy half
-  its deadline old or more; `refresh` for an unknown `kid` the copy
-  lacks. First it reads the owner's stamp for that kind of refresh (two
-  for `OwnKeys`) and applies today's spacing rule to it. If the attempt
-  would not be spaced, it does not ask, as today it does not load; the
-  owner checks again, and its check decides. Otherwise it tries the
-  claim with a compare-and-swap. The one request that wins it reads
-  the baseline of the answer channel (`borrow_and_update`), then asks with
-  `Notify::notify_one()`, then waits for the next answer. Its claim is
-  a guard that releases on drop, so a cancelled waiter frees it. A
-  request that finds the claim held does not ask and does not wait: it
-  serves the snapshot as it is, or is refused, as today when
-  `try_lock` fails. An unknown-`kid` ask sets a flag beside the claim,
-  so the owner spends the right stamp; the `kid` itself never reaches
-  the owner.
+- **Asking is coalesced by one claim, and every request that needs the
+  answer waits for it, up to its deadline.** A request needs fresh keys
+  only where it would refresh today: `/jwks` with the snapshot missing
+  or a refresh period old; `fresh` with the copy half its deadline old
+  or more; `refresh` for an unknown `kid` the copy lacks. This includes
+  a request whose snapshot is still within its limit: serving it
+  without waiting was option B, which the maintainer declined.
+
+  Each claim is a round. The claim word holds the number of the latest
+  round and whether it is still held; rounds only count up, across
+  stops and starts too. A request that needs fresh keys reads its
+  deadline (below), then reads the claim word once:
+  - **Held, at round r.** A fetch for round r is asked for or in
+    flight. The request joins round r: it does not ask, and waits for
+    an answer to round r or later.
+  - **Free, at round r.** It looks again at whether its refresh is
+    still due (round r's ring may just have been taken); if not, it
+    answers from the snapshot. If still due, it reads the owner's stamp
+    for its kind of refresh (two for `OwnKeys`) and applies today's
+    spacing rule. If the attempt would not be spaced, no answer is
+    coming: it does not ask or wait, and serves the snapshot as it is,
+    or is refused, as today when a refresh is not spaced; the owner
+    checks spacing again on any wake, and its check decides. If it
+    would be spaced, the request takes a new round, with a
+    compare-and-swap from "r, free" to "r + 1, held". If it wins, it
+    writes its deadline beside the claim, tagged with r + 1, asks with
+    `Notify::notify_one()`, and waits for an answer to round r + 1 or
+    later. If it loses, another request took the round first: it
+    rereads the word and starts again, and now finds it held.
+
+  So a request never accepts the answer to a round before its own, and
+  never an answer published before it was admitted. A request that
+  joins a held round takes that round's answer, whenever in the round
+  it joined, even if the load had just failed and the owner had not yet
+  released the claim: that is what joining a fetch in flight means.
+  An unknown-`kid` ask sets a flag beside the claim, so the owner
+  spends the right stamp; the `kid` itself never reaches the owner. A
+  request that joins a periodic round with an unknown `kid` takes that
+  round's answer and looks for its key in the copy it brings.
+
+  The owner, not a waiter, releases the claim. On a wake it reads the
+  word; if it is held at round r, the answer it sends carries r, and it
+  clears the held bit, keeping r, just before it sends that answer. If
+  the deadline beside the claim is not yet tagged r, the holder has won
+  the round but not yet asked: the owner reads no deadline and waits for
+  that ask, which the holder sends only after the write. A
+  wake with the claim free, from a permit left over, answers with the
+  latest round, already answered, so it releases no one early.
+  `start_key_owners` takes a new round for its first ask. So a cancelled waiter, the claim
+  holder included, frees nothing the others need: the fetch goes on,
+  and its answer reaches every waiter still there.
 
   So there is no queue a flood can grow: one claim, one stored permit,
   one owner fetch in flight per key set (`resource_server`'s own load
-  is the one other, below). No `mpsc` is used (Ari: coalescing
+  is the one other, below), however many wait. A waiter costs a clone
+  of the receiver and a timer. No `mpsc` is used (Ari: coalescing
   removes the queue, and a bounded `mpsc` is FIFO for admission, not
-  fair across kinds of message). `notify_one` keeps one permit when the
-  owner is not parked in `notified()`, so an ask made while it is busy
-  is still seen; `notify_waiters` keeps none, and the waiter would wait
-  for an ask that no other request makes, since only the claim holder
-  asks. The baseline is read before the ask, so an answer that comes
-  between the two is not missed.
+  fair across kinds of message). The ask stays `notify_one`: it has
+  one listener, the owner, and keeps one permit when the owner is not
+  parked in `notified()`, so an ask made while it is busy is still
+  seen; `notify_waiters` keeps none, and the ask would be lost.
 
-  This departs from the agreed wording, which had every request that
-  needs a refresh await a reply. Duplicate asks are coalesced as agreed
-  (they start no fetch), but they do not wait. With no deadline on the
-  load (below), coalesced waiters on a hung store would all be held,
-  and forged unknown-`kid` tokens could make any number of them.
+  The answer goes to many waiters, so it is a broadcast, and the `watch`
+  already is one. A waiter waits with `wait_for(|a| a.round >= mine)`
+  on its clone of the shared receiver. `wait_for` checks the current
+  value first, then each later one, marking each seen as it reads it,
+  so an answer sent before the waiter looked is still found and none
+  sent after is missed: there is no lost wake-up, and no baseline to
+  read. At least its own round, not exactly it: the `watch` keeps only
+  the latest value, so a later answer can replace its own before it
+  looks, and any later round was taken after its own was released, so
+  that fetch began after the waiter was admitted. A waiter looks at
+  the snapshot after its answer, not at the answer's kind, so an
+  answer replaced before it looked costs it nothing.
+  `Notify::notify_waiters` would not do for the answer. It wakes only
+  the `Notified` futures that exist when it is called, so a waiter that
+  has read the claim as held but not yet created its future sleeps to
+  its deadline. Closing that gap needs a generation counter read after
+  `Notified::enable`, which is the `watch` built by hand.
+
+  The round and the order are both needed. The owner clears, then
+  sends. In that gap the word reads free at r: a request finds no
+  refresh due, since round r's ring is already taken, or takes round
+  r + 1, and round r's answer, sent next, is too old for it. Without
+  the round, that request took round r's answer: a failed periodic
+  fetch could then refuse a new unknown-`kid` token with 401 before
+  any read looked for its key (Ari's second read). Were the answer
+  sent first, the gap would read held at r: a request would join round
+  r and take its answer at once, an answer published before it was
+  admitted, and the round check could not tell.
 - **Answers are a `watch` of outcome and status** (Ari). The owner
-  sends one value per wake. It holds a count of answers, whether a
+  sends one value per wake. It holds the round it answers, whether a
   fetch is in flight, the last answer, and the owner's state. The
   answer is one of: the ring was taken (with its generation); the ring
   had the snapshot's generation (age refreshed or kept, as each `take`
   does today); the ring was older than the snapshot and ignored; the
-  load failed; the load panicked; no fetch, because none was due or
-  spaced. The generation alone cannot carry this: an unchanged reread
-  and a failed load both leave it as it was, and the waiter must tell
-  them apart. The waiter takes the first answer counted after its
-  baseline. Then `/jwks` serves the snapshot, and `fresh` and `refresh`
-  look at the copy, exactly as after today's load. If the answer
-  channel closes (the owner stopped or panicked), `changed()` returns
-  an error at once, and the waiter answers from the snapshot as it is.
-  No request can wait on an owner that is not running.
+  load failed; the load timed out (below), which every rule here
+  treats as a failed load; the load panicked; no fetch, because none
+  was due or spaced. The generation alone cannot carry this: an
+  unchanged reread and a failed load both leave it as it was, and the
+  waiter must tell them apart. Every waiter takes the first answer it
+  sees whose round is at least its own. Then `/jwks` serves the
+  snapshot, and `fresh` and `refresh` look at the copy, exactly as
+  after today's load. If the answer channel closes (the owner stopped
+  or panicked), `wait_for` returns an error at once, and the waiter
+  answers from the
+  snapshot as it is. No request can wait on an owner that is not
+  running.
+- **No request waits past its deadline.** A request's deadline is the
+  moment it starts to wait plus the key set's limit: for
+  `PublishedKeys`, the serve limit (`max_served_age`, the lesser of
+  `key_ring_deadline` and `key_publish_lead`); for `OwnKeys`, the
+  deadline (`key_ring_deadline`, D28). These are the ages past which
+  each snapshot is not served, 5 minutes for both at the defaults. Each
+  waiter bounds its own wait (`tokio::time::timeout_at(deadline,
+  wait_for(..))`), whatever the owner does. If the deadline comes first,
+  the request answers as after a failed load: `/jwks` serves the
+  snapshot if it is younger than the serve limit, else 500; `fresh`
+  verifies against the copy if it is younger than the deadline, else
+  401; `refresh` verifies if the copy holds the `kid`, else 401. A wait
+  is counted on tokio's clock, not the host's `Clock`: only a tokio
+  timer can wake a waiter, and `ManualClock` cannot. Snapshot ages stay
+  on the host's `Clock`, as today.
 - **The interval is the owner's, stamped before the fetch.** On a wake,
   the owner rereads the snapshot's age, checks spacing with today's
   rules (the monotonic reading for `PublishedKeys`; the host clock for
   `OwnKeys`, a step back counting as elapsed), stamps, then loads. The
   stamp is what requests read before they ask. Stamping before
   the load stays (ADR-0008; AGENTS.md section 7). The stamp is now safe
-  against cancellation, because only stop cancels the owner. Each
+  against cancellation, because only stop cancels the owner, and the
+  load's timer, which ends only the load, fires after the stamp. Each
   snapshot's age keeps today's origin: for `PublishedKeys`, the reading
   taken before the load; for `OwnKeys`, the reading `take` makes once
   the load has returned (`loaded_at` in `OwnKeys::take`). Moving
-  `OwnKeys` to the earlier reading would change slow-load behaviour:
-  with a 60-second deadline and a load that takes 70 seconds, today's
-  copy arrives with age 0, and a copy aged from before the load would
-  arrive expired and refuse valid own tokens (Ari, review 2835). The two `OwnKeys` stamps stay separate, so forged unknown-`kid` tokens
+  `OwnKeys` to the earlier reading would change slow-load behaviour
+  (Ari, review 2835). Ari's case, a 60-second deadline and a load that
+  takes 70 seconds, no longer arrives: the load is cut at the deadline
+  (below). It holds for a shorter one: with a load that takes 50
+  seconds, the copy arrives with age 0, where a copy aged from before
+  the load would arrive 10 seconds from refusing valid own tokens, and
+  already due again. The two `OwnKeys` stamps stay separate, so forged unknown-`kid` tokens
   cannot hold back the periodic reload.
 - **The older-generation guard stays in `take`.** The owner hands every
   ring it loads to the same `take` the signer and the rotation call:
@@ -182,15 +269,32 @@ from the code shape this decision:
   not change. A store that returns an older ring than the signer
   already published (a lagging replica) gives the answer "older", and
   the snapshot stays.
-- **Fetch deadlines.** The owner puts no deadline on the load. The
-  bound is the store's, as `SigningKeyStore::load` documents; the
-  provider timeouts do not apply, since no HTTP is made. What changes
-  for a hung load: the owner is stuck in it, so no refresh runs, as
-  today; one request waits for it, as today, and a cancelled waiter is
-  replaced by the next claim, one at a time; and stop can now end it.
-  A deadline would be a timeout on each load. It adds no feature and
-  no host requirement: `time` is declared, and #71's refresher already
-  needs the host runtime's time driver (see Open).
+- **Fetch deadlines: janiform times each load.** The owner awaits each
+  `self.store.load()` inside `tokio::time::timeout_at`, at the claim
+  holder's deadline, which the owner reads from beside the claim when it
+  wakes. That is never more than the key set's limit after the load
+  starts, and never after the deadline of any request waiting on it:
+  the others found the claim held, so they began to wait no earlier.
+  (A request that read its clock just before the holder and lost the
+  race may be a few instants earlier; its own timer covers that.)
+  `start_key_owners` writes its own deadline, the start plus the limit,
+  with the claim it takes for the first ask. A wake with no claim
+  held, from a permit left over, fetches only if due and spaced, and
+  times that load to the limit. When the timer fires, the
+  load future is dropped, as when a request is dropped today, so the
+  store needs no new guarantee. The answer is "timed out", logged at
+  `warn` ("key set load timed out"), and it is a failed load for every
+  rule here: the stamp stays spent, nothing is taken, the snapshot and
+  its age stay as they were. So a hung store holds the owner, and its
+  waiters, for at most the limit; the next spaced ask loads again. The
+  store's own bound, which `SigningKeyStore::load` still asks for,
+  is no longer what janiform relies on. The provider timeouts do not
+  apply, since no HTTP is made. A timer cannot interrupt a store that
+  blocks its thread inside `load`; that holds the owner as it holds
+  stop (below), and the waiters' own timers still fire, if the runtime
+  has another worker to run them. This uses `time`, declared since
+  #71, and needs the host runtime's timer (`enable_time`), as #71's
+  refresher does; a host that runs no refresher must now enable it.
 - **Parsing stays inline.** Serializing the ring (`published().to_string()`)
   and building the JSON Web Key set happen synchronously in the owner,
   after the load returns, inside `take`. The work grows with the
@@ -210,10 +314,12 @@ from the code shape this decision:
   `OwnKeys::refresh` (reached through `token::jwks` and
   `Bearer::verify`). Each is after its stamp, so each spends an
   interval and loads nothing. After this change:
-  - the claim holder's `changed().await` drops only its receiver and
-    its claim; the owner's fetch goes on and its result is taken;
-  - the owner's `notified().await` and its await of the load are
-    cancelled only by stop, below;
+  - a waiter's timed `wait_for(..).await`, the claim holder's included,
+    drops only its receiver and its timer; the claim stays with the
+    owner, the fetch goes on, its result is taken, and the other
+    waiters get the answer;
+  - the owner's `notified().await` is cancelled only by stop, below,
+    and its await of the load by stop or by its timeout;
   - `load_now` from `Janiform::resource_server` stays a direct load
     with no stamp, so a cancelled `resource_server` spends nothing, as
     today. It is the one load outside an owner: it runs at the host's
@@ -233,11 +339,13 @@ from the code shape this decision:
   (`tokio::runtime::Handle::try_current()`), installs a fresh answer
   channel in each shared part (before the first start, the shared
   receiver's channel has no sender, so a waiter is answered at once),
-  and asks each owner once. That starts warm-up; `start_key_owners`
-  does not wait for it, and returns while the first load may still be
-  running. Until it completes, the request that wins the claim waits
-  for it, and a request that loses the claim finds no snapshot and is
-  refused (500 on `/jwks`, 401 for an own token), as on a cold
+  takes a new round on each claim with a deadline (below), and asks each owner
+  once. That
+  starts warm-up; `start_key_owners` does not wait for it, and returns
+  while the first load may still be running. Until it completes, every
+  request that needs the keys finds the claim held and waits for it, up
+  to its deadline; one whose deadline comes first finds no snapshot and
+  is refused (500 on `/jwks`, 401 for an own token), as on a cold
   instance today. A readiness contract, a start that awaits the first
   load within a bound, is open.
   `KeyOwnersError` is a new type: `NotConfigured` with no authorization
@@ -261,9 +369,11 @@ from the code shape this decision:
     part, so a restarted owner spaces its next attempt from it;
   - taking a ring: `take` has no await, so abort cannot land inside
     it; the publish completes, and the owner ends at its next await;
-  - a request waiting: the `watch::Sender` is dropped with the owner,
-    so the waiter's `changed()` errors and it answers from the
-    snapshot;
+  - requests waiting: the `watch::Sender` is dropped with the owner,
+    so every waiter's `wait_for` errors and it answers from the
+    snapshot; a claim left held stays held until the next start takes
+    a new round, and a request that finds it held meets the closed channel and
+    is answered at once;
   - after a panic: the owner has already ended, and stop returns its
     status.
 
@@ -316,12 +426,12 @@ from the code shape this decision:
 - **`rt` alone suffices for this shape.** `rt` gives `Handle::try_current`,
   `Handle::spawn`, `JoinHandle::abort` and `JoinHandle::is_finished`.
   `sync` already gives `Notify` and `watch`. Stop by abort needs no
-  `select!`, so no `macros`. No deadline, so nothing here uses `time`,
-  which is declared for #71's refresher; a deadline on the load would
-  use it.
+  `select!`, so no `macros`. The two timers, on each wait and on each
+  load, use `time`'s `timeout_at`; `time` is declared since #71, so no
+  feature is added for them.
 - **Tests first.** These are tier 1 (ADR-0003: token validation, expiry,
   concurrency). Tests 1 to 3 run against today's API and fail on
-  `main`; 4 and 6 need the new API, so they are written against its
+  `main`; 4, 6 and 7 need the new API, so they are written against its
   signatures before its body:
   1. `a_cancelled_jwks_request_still_refreshes_the_snapshot`: a hanging
      store; the request that triggers the refresh is dropped mid-load;
@@ -334,19 +444,18 @@ from the code shape this decision:
      the issue's attack, repeated over several periods on a healthy
      store; `/jwks` never answers 500. And the same for own tokens and
      401.
-  4. Stop at each state (idle, load in flight on a hung store, a
-     request waiting), each bounded by a timeout: stop returns, the
-     waiter is answered from the snapshot, other requests are answered
+  4. Stop at each state (idle, load in flight on a hung store,
+     requests waiting), each bounded by a timeout: stop returns, every
+     waiter is answered from the snapshot, later requests are answered
      at once, and the last good snapshot is still served. Then the same
      states again, with the `KeyOwners` dropped instead of stopped, and
      with the `stop` future dropped before it completes: within a
      timeout, the store's load future is destroyed (a drop guard in the
      test store), the owner task has ended (`is_finished` through a
-     test hook), and the answer channel is closed (`changed()` errors).
+     test hook), and the answer channel is closed (`wait_for` errors).
      These catch a `Drop` that only drops the `JoinHandle`s, which
      detaches a hung owner instead of ending it.
-  5. Kept green throughout: `requests_during_a_refresh_neither_read_the_store_nor_wait`,
-     `tests/own_keys_hung_store.rs`, the generation tests
+  5. Kept green throughout: the generation tests
      (`a_take_moves_forward_in_generation_and_reading`,
      `a_late_take_of_an_older_ring_never_replaces_a_newer_copy`), and
      the two models (`the_key_set_snapshot_matches_the_model`,
@@ -362,17 +471,91 @@ from the code shape this decision:
      or stopped, never wait (timeout-bounded) and log one `warn`; a
      second start answers `AlreadyRunning`, and a start after stop
      runs.
+  7. Replaced, since they pin the old choice that no request waits:
+     `requests_during_a_refresh_neither_read_the_store_nor_wait` (and
+     its mutant K14), `a_request_during_a_refresh_under_the_serve_limit_is_served`,
+     and the tests in `tests/own_keys_hung_store.rs` that have a
+     request answered at once while another's reload hangs (its
+     controls stay). The new tests, on tokio's paused clock, pin:
+     - every concurrent request that needs fresh keys waits, and all
+       get the one answer: on `/jwks`, for `fresh`, and for an unknown
+       `kid`, including a valid token signed by a key the copy lacks,
+       which now verifies once the fetch brings it in;
+     - one store read per key set however many wait (the store counts
+       its loads);
+     - no request waits past its deadline: on a hung store, with
+       arrivals staggered across one round, each is answered at the
+       earlier of the round's answer (the owner's cut at the holder's
+       deadline) and its own deadline, so a later joiner is answered
+       at the holder's cut, before its own deadline; each answers as
+       after a failed load (served within the limit, else 500 or 401);
+       and none is answered before the owner's answer when the store
+       answers in time;
+     - a waiter's own timer, not only the owner's: a request reads its
+       deadline and is paused by a test hook before it reads the
+       claim; a later request takes the round, with a later deadline;
+       the first resumes and joins that round. On a hung store it must
+       be answered at its own, earlier deadline, before the owner's
+       cut;
+     - the clear/publish gap: a test hook pauses the owner between its
+       two steps at the end of round r, releasing the claim and sending
+       r's answer, whichever order they run in, with r's periodic load
+       failed and the key now in the store. An unknown-`kid` request
+       admitted in the gap takes round r + 1, does not take r's
+       answer, and its own read brings the key in, so the token
+       verifies; the store was read once for each round;
+     - a waiter on round r, held unpolled by a test hook while rounds r
+       and r + 1 are both answered, takes r + 1's answer at once;
+     - a hung load is cut by janiform's own timeout, at or before the
+       claim holder's deadline: the load future is dropped (the drop
+       guard), the answer is "timed out", the stamp stays spent and the
+       snapshot unchanged, and the next spaced ask loads again;
+     - a cancelled waiter frees nothing others need: drop the claim
+       holder, then the others still get the answer, and the store was
+       read once;
+     - a request that finds the refresh due but not spaced, with no
+       fetch asked for, does not wait;
+     - a leftover wake reads no stale deadline: stop an idle owner so a
+       permit is left, start again, and pause the start between its
+       compare-and-swap and its deadline write; the restarted owner,
+       woken by the permit, finds the round held and the deadline not
+       yet tagged with it, waits, and on the ask cuts its load at the
+       new deadline, not the old one.
 
   Mutants to record in the model tests' module docs: the stamp moved
-  after the load; `notify_waiters` in place of `notify_one` (the
-  waiter's test times out); the baseline read after the ask; the claim
-  not released on drop; every claim loser waiting; the owner's load
-  left running after stop (a detached task, as a dropped `JoinHandle`
-  detaches); the aborts removed from `Drop`; `OwnKeys` aged from
-  before the load; the guard in `take` removed.
+  after the load; `notify_waiters` in place of `notify_one` for the ask
+  (the waiters' test times out); the round check removed, a waiter
+  taking any answer it sees (the clear/publish-gap test answers 401);
+  the round compared with `==` in place of `>=` (a waiter whose
+  answer was replaced by a later round's waits to its deadline: the
+  unpolled-waiter test); the claim cleared after the answer is sent (the gap
+  test answers 401: the request joins round r and takes its answer); a claim loser not waiting; the waiter's timer
+  removed (the paused-requester test: answered at the owner's cut,
+  after its own deadline); the load's timer removed; a timed-out
+  load answered as "taken"; the
+  owner's load left running after stop (a detached task, as a dropped
+  `JoinHandle` detaches); the aborts removed from `Drop`; `OwnKeys`
+  aged from before the load; the guard in `take` removed; the deadline's
+  round tag not checked (the leftover-wake test: the load is cut at the
+  stale deadline).
+- **Decided, by the maintainer.** Two entries were open here (Ari,
+  review 2835, for the first); the maintainer chose A for both,
+  2026-11-12, answering one question each in her do-list thread on
+  Lacuna:
+  - Waiting. A: every request that needs fresh keys waits for the
+    owner's answer, up to a time limit, as the agreed wording says;
+    not B, which waited for nothing and served the old keys if still
+    good, or refused, as the earlier draft did. Built as above: one
+    claim, one fetch, every waiter on the `watch`, each bounded by its
+    deadline.
+  - The fetch deadline. A: janiform times each read itself, so a stuck
+    read cannot run past the time limit; not B, which would have
+    trusted the store's own bound and written that into the
+    requirement. Built as above: a `timeout_at` on each load, at the
+    claim holder's deadline.
 - **Open, for the maintainer.** One per line:
-  - The waiting requirement is not met by this draft. One indefinite waiter per key set is not bounded waiting. Whether every request that needs a refresh should wait, as the agreed wording says, with a deadline (a timeout on each load; `time` and the host's time driver are already needed by #71's refresher), or one waiter per key set with no deadline, as drafted, is the maintainer's choice (Ari, review 2835).
-  - The fetch-deadline requirement in the maintainer's acceptance is not met either. `SigningKeyStore::load`'s documented no-timeout contract does not satisfy or waive it. Whether janiform puts a deadline on the load (a timeout on each load, no new feature), or the requirement is changed to rest on the store's own bound, is the maintainer's choice.
+  - Whether a request's wait should be bounded more tightly than the key set's limit (5 minutes at the defaults), as drafted. A request whose snapshot is still good waits too (option A). So on a hung store every request from half the limit on is held, and for `PublishedKeys` the holds run back to back, since spacing there is under the limit; the earlier draft served those requests at once until the limit. As drafted, a request's wait and the load's cut-off are one number, so a shorter wait would also cut slow but healthy loads. Split them (the load cut at the limit, each request's wait shorter) and A still holds: every request that needs fresh keys waits, for less.
+  - Whether `start_key_owners` should refuse a runtime without its timer (`enable_time`), now that every wait and load is timed; without it a timer panics where it is made. This ADR found no public tokio check for the timer, so the start would have to probe.
   - Whether janiform caps Retired keys in a ring and refuses a ring over the cap, or the ring's size stays a host precondition, as drafted.
   - Whether `start_key_owners` should wait for the first load, within a bound, so a started instance is ready, or start only warm-up, as drafted.
   - Whether a forgotten `start_key_owners` should be caught: `compose` or `resource_server` refusing without running owners (a new error variant, a Break), or only the `warn` and the status.
@@ -418,6 +601,22 @@ from the code shape this decision:
 - **Drain the fetch on stop.** A drain is bounded only by the store, so
   a hung store would hang stop. The result would serve a process that
   is stopping.
+- **One waiter per key set, with no deadline** (the earlier draft).
+  The claim holder alone waited; a request that found the claim held
+  served the snapshot as it was, or was refused, as today when
+  `try_lock` fails. It kept exposure to a hung store at one request
+  per key set with no timer. Declined: it did not meet the wording the
+  maintainer accepted, that every request that needs a refresh waits,
+  up to a deadline, and one indefinite waiter is not a bounded wait.
+- **Trust the store's own bound for the fetch deadline.** No timer in
+  janiform; the requirement would rest on `SigningKeyStore::load`'s
+  documented "should fail rather than hang". Declined by the
+  maintainer: a stuck read could then hold the owner, and every
+  refresh, past the time limit. That doc changes with the code, since
+  janiform now sets a timeout on `load`.
+- **`Notify::notify_waiters` for the answer.** It wakes only waiters
+  already registered, so it needs a generation counter and
+  `Notified::enable` to avoid a lost wake-up; the `watch` has both.
 - **An `mpsc` of asks.** A queue a flood can fill, and FIFO for
   admission rather than fair across kinds (Ari). Coalescing needs no
   queue.
@@ -428,9 +627,22 @@ from the code shape this decision:
 - A cancelled request no longer spends an interval for nothing. The
   load it asked for completes and is taken, so the attack in #50 no
   longer ages a snapshot on a healthy store.
-- Exposure to a hung store is as today: one request waits per key set
-  at a time, the rest are answered from the snapshot or refused. The
-  owner sits in the hung load until it returns or the host stops it.
+- Exposure to a hung store is wider than today, and bounded: every
+  request that needs fresh keys waits, for up to the key set's limit (5
+  minutes at the defaults), and forged unknown-`kid` tokens can add
+  waiters while a fetch is asked for or in flight. They cost a receiver
+  and a timer each, not a store read; the host's own connection and
+  request limits bound how many it holds. The owner sits in a hung load
+  only until its timer fires. On a healthy store, requests that arrive
+  during a refresh now wait for it, for as long as the load takes,
+  where today they are answered at once; and a request during warm-up
+  waits for the first load instead of being refused.
+- The module docs that state the old choice change with the code:
+  `src/published_keys.rs` and `src/own_keys.rs` (that no request waits
+  behind another's load, and that a bounded wait would need a timer
+  the crate lacks), `SigningKeyStore::load` in
+  `src/keys.rs`, and the own validator's entry in
+  `docs/authorization-server.md`.
 - A host with an authorization server calls `start_key_owners` and
   keeps the handle. Tests that build one, in `tests/` and in
   `src/issuer/`, start the owners in their harness.
