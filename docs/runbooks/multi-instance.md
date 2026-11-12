@@ -68,7 +68,10 @@ composed.
    schema not migrated yet or one whose floor is above it. An ordinary
    version keeps the floor, so the previous release still runs on it:
    roll back the application, not the schema. A breaking version
-   raises the floor, and its changelog entry says so. `migrate` never
+   raises the floor, and its changelog entry says so. A store reads the
+   floor when it connects, not after: an instance already running does
+   not see a floor raised under it, so stop every instance before a
+   breaking version's `migrate`. `migrate` never
    drops data. Set the same caps on every instance's grant store. A host that keeps its signing keys in
    `PostgresSigningKeyStore` has the private seeds, unencrypted, in that
    database and in every backup of it: protect both, or keep the keys
