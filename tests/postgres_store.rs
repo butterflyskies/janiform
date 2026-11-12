@@ -9,9 +9,12 @@
 //!   depends on them (56);
 //! - `PostgresSigningKeyStore` passes `signing_key_store_contract`, the
 //!   restart case included (10, 52);
-//! - `migrate` makes the schema once and a second call changes nothing and
-//!   drops nothing; a store refuses a schema never migrated, and one at a
-//!   version it does not know, which `migrate` leaves as it is (O4);
+//! - `migrate` makes the schema once, recording its version and floor, and
+//!   a second call changes nothing and drops nothing; a store refuses a
+//!   schema never migrated, one behind it until `migrate` brings it up,
+//!   and one whose floor is above it, which `migrate` leaves as it is; and
+//!   runs on a newer schema whose floor it is not below (O4; ADR-0021
+//!   D91);
 //! - a statement that fails, a dropped table or a lock held past the lock
 //!   timeout, is an error naming the operation and the SQLSTATE, never an
 //!   answer, and carries no value of the call (53, 54).
@@ -196,18 +199,124 @@ async fn a_store_refuses_a_schema_never_migrated() {
     assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
 }
 
-/// A schema at a version this janiform does not know is refused by every
-/// store and by `migrate`, which leaves it as it is (O4).
+/// Sets the version and floor `schema`'s `schema_version` records, as a
+/// later janiform's `migrate` would.
+async fn set_version(conn: &mut sqlx::PgConnection, schema: &str, version: i32, floor: i32) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".schema_version SET version = {version}, floor = {floor}"
+    )))
+    .execute(conn)
+    .await
+    .unwrap();
+}
+
+/// The version and floor `schema`'s `schema_version` records.
+async fn recorded(conn: &mut sqlx::PgConnection, schema: &str) -> (i32, i32) {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT version, floor FROM \"{schema}\".schema_version"
+    )))
+    .fetch_one(conn)
+    .await
+    .unwrap()
+}
+
+/// A newer schema whose floor this janiform is not below is one it runs
+/// on: an ordinary version 2 keeps the floor at 1, so a version-1 store
+/// connects and keeps working, and `migrate` leaves the schema as it is
+/// (ADR-0021 D91). This is the case the floor exists for: rolling the
+/// application back, not the schema.
 #[tokio::test]
-async fn a_schema_at_an_unknown_version_is_refused_and_left_alone() {
+async fn an_older_store_runs_on_a_newer_schema_above_its_floor() {
     use sqlx::Connection as _;
     let url = url();
     let schema = fresh_schema();
     let config = PostgresConfig::new(&url).with_schema(&schema);
     config.migrate().await.unwrap();
     let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    let code = janiform::POSTGRES_SCHEMA_VERSION;
+    set_version(&mut conn, &schema, code + 1, code).await;
+    let store = config.grant_store().await.unwrap();
+    config.signing_key_store().await.unwrap();
+    let (issuer, subject, client) = (
+        IssuerId::new("https://idp.test"),
+        SubjectId::new("alice"),
+        ClientId::new("c"),
+    );
+    let scope = vec!["notes:read".to_string()];
+    store
+        .put_consent(&issuer, &subject, &client, "https://app.test/mcp", &scope)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .consent(&issuer, &subject, &client, "https://app.test/mcp")
+            .await
+            .unwrap(),
+        Some(scope)
+    );
+    config.migrate().await.unwrap();
+    assert_eq!(
+        recorded(&mut conn, &schema).await,
+        (code + 1, code),
+        "migrate leaves a newer schema as it is"
+    );
+}
+
+/// A schema whose floor is above this janiform's version, after a
+/// breaking version, is refused by every store and by `migrate`, which
+/// leaves it as it is; the refusal names the floor (ADR-0021 D91).
+#[tokio::test]
+async fn a_schema_whose_floor_is_above_the_store_is_refused_and_left_alone() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    config.migrate().await.unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    let code = janiform::POSTGRES_SCHEMA_VERSION;
+    set_version(&mut conn, &schema, code + 1, code + 1).await;
+    for got in [
+        config.grant_store().await.map(|_| ()).unwrap_err(),
+        config.signing_key_store().await.map(|_| ()).unwrap_err(),
+        config.migrate().await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(got, PostgresError::BelowFloor { version, floor, .. }
+                if version == code + 1 && floor == code + 1),
+            "{got:?}"
+        );
+        assert!(
+            got.to_string().contains(&format!("floor {}", code + 1)),
+            "{got}"
+        );
+    }
+    assert_eq!(
+        recorded(&mut conn, &schema).await,
+        (code + 1, code + 1),
+        "migrate left the schema as it was"
+    );
+}
+
+/// A schema at a version older than the store's is not migrated yet: a
+/// store refuses it and says to run `migrate`, which brings it up, and
+/// then the store connects (ADR-0021 D91). With version 1 the only one,
+/// the older schema is a row at version 0 over an empty schema, which is
+/// where a fresh schema starts.
+#[tokio::test]
+async fn a_schema_behind_the_store_is_refused_until_migrate_brings_it_up() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "UPDATE \"{schema}\".schema_version SET version = 2"
+        "CREATE SCHEMA \"{schema}\";
+         CREATE TABLE \"{schema}\".schema_version (
+             id integer PRIMARY KEY CHECK (id = 1),
+             version integer NOT NULL,
+             floor integer NOT NULL
+         );
+         INSERT INTO \"{schema}\".schema_version (id, version, floor) VALUES (1, 0, 0)"
     )))
     .execute(&mut conn)
     .await
@@ -215,20 +324,37 @@ async fn a_schema_at_an_unknown_version_is_refused_and_left_alone() {
     for got in [
         config.grant_store().await.map(|_| ()).unwrap_err(),
         config.signing_key_store().await.map(|_| ()).unwrap_err(),
-        config.migrate().await.unwrap_err(),
     ] {
         assert!(
-            matches!(got, PostgresError::UnknownVersion { found: 2, .. }),
+            matches!(got, PostgresError::Behind { version: 0, .. }),
             "{got:?}"
         );
+        assert!(got.to_string().contains("run migrate()"), "{got}");
     }
-    let version: i32 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT version FROM \"{schema}\".schema_version"
-    )))
-    .fetch_one(&mut conn)
-    .await
-    .unwrap();
-    assert_eq!(version, 2, "migrate left the unknown version as it was");
+    config.migrate().await.unwrap();
+    let code = janiform::POSTGRES_SCHEMA_VERSION;
+    assert_eq!(recorded(&mut conn, &schema).await, (code, 1));
+    config.grant_store().await.unwrap();
+    config.signing_key_store().await.unwrap();
+}
+
+/// A fresh schema is migrated through every version and records the last
+/// one and its floor.
+#[tokio::test]
+async fn migrate_records_the_version_and_the_floor() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    PostgresConfig::new(&url)
+        .with_schema(&schema)
+        .migrate()
+        .await
+        .unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    assert_eq!(
+        recorded(&mut conn, &schema).await,
+        (janiform::POSTGRES_SCHEMA_VERSION, 1)
+    );
 }
 
 /// A statement that fails is an error, never an answer (53), and the

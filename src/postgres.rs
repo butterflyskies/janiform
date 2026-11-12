@@ -4,8 +4,9 @@
 //! The host gives a URL; janiform builds and owns the connection pool and
 //! its TLS ([`PostgresConfig`]; the maintainer's O2). The schema is
 //! janiform's own: the host calls [`PostgresConfig::migrate`] once at
-//! deploy, never at connect, and a store refuses a schema at a version it
-//! does not know (O4). The stores answer only from the poll: a change
+//! deploy, never at connect. The schema records its version and its floor,
+//! and a store runs on it when floor ≤ the store's version ≤ the schema's
+//! (O4; ADR-0021 D91). The stores answer only from the poll: a change
 //! notice (`LISTEN/NOTIFY`) is a later change (O3), and invariant 47 is
 //! unchanged.
 //!
@@ -38,8 +39,13 @@ pub use grants::PostgresGrantStore;
 pub use keys::PostgresSigningKeyStore;
 
 /// The version of the schema this janiform's Postgres stores read and
-/// write, recorded by [`PostgresConfig::migrate`] in the schema's
-/// `schema_version` table. A store refuses a schema at any other.
+/// write. [`PostgresConfig::migrate`] records in the schema's
+/// `schema_version` table its version and its floor, the oldest janiform
+/// version that can run on it. A store runs on a schema when floor ≤ this
+/// version ≤ the schema's version: a newer schema an older janiform can
+/// still use is accepted, so the application can be rolled back. An
+/// ordinary version only adds and keeps the floor; a breaking version
+/// raises it (ADR-0021 D91).
 pub const POSTGRES_SCHEMA_VERSION: i32 = 1;
 
 /// The schema janiform's tables live in unless the host names another
@@ -145,18 +151,57 @@ pub enum PostgresError {
         /// The schema name.
         schema: String,
     },
-    /// The schema is at a version this janiform does not know, written by
-    /// a later janiform, or by something else.
+    /// The schema's floor is above [`POSTGRES_SCHEMA_VERSION`]: a later
+    /// janiform made a breaking change, and this one is too old to run on
+    /// it. Refused by the stores and by `migrate`, which leaves it as it
+    /// is.
     #[error(
-        "postgres store: schema {schema} is at version {found}; this janiform knows version {}",
+        "postgres store: schema {schema} is at version {version} with floor {floor}; \
+         this janiform is at version {}, too old for the floor",
         POSTGRES_SCHEMA_VERSION
     )]
-    UnknownVersion {
+    BelowFloor {
         /// The schema name.
         schema: String,
         /// The version the schema records.
-        found: i64,
+        version: i32,
+        /// The floor the schema records.
+        floor: i32,
     },
+    /// The schema is at a version older than [`POSTGRES_SCHEMA_VERSION`]:
+    /// it has not been migrated to this janiform yet, and a store never
+    /// migrates at connect.
+    #[error(
+        "postgres store: schema {schema} is at version {version}; this janiform is at \
+         version {}, so the schema is not migrated yet; run migrate() at deploy",
+        POSTGRES_SCHEMA_VERSION
+    )]
+    Behind {
+        /// The schema name.
+        schema: String,
+        /// The version the schema records.
+        version: i32,
+    },
+}
+
+/// Whether a store at [`POSTGRES_SCHEMA_VERSION`] may run on a schema
+/// that records `version` and `floor`: floor ≤ the store's version ≤ the
+/// schema's (ADR-0021 D91).
+fn admits(name: &str, version: i32, floor: i32) -> Result<(), PostgresError> {
+    if POSTGRES_SCHEMA_VERSION < floor {
+        return Err(PostgresError::BelowFloor {
+            schema: name.to_string(),
+            version,
+            floor,
+        });
+    }
+    if POSTGRES_SCHEMA_VERSION > version {
+        return Err(PostgresError::Behind {
+            schema: name.to_string(),
+            version,
+        });
+    }
+    Ok(())
 }
 
 impl PostgresConfig {
@@ -211,95 +256,107 @@ impl PostgresConfig {
     }
 
     /// Creates janiform's schema and tables, or brings them to
-    /// [`POSTGRES_SCHEMA_VERSION`], in one transaction; the host calls it
-    /// once at deploy, with a role that may create them, never at connect.
-    /// A schema already at this version is left as it is, so a second call
-    /// changes nothing. It never drops or rewrites data. Concurrent calls
-    /// are serialized by an advisory lock.
+    /// [`POSTGRES_SCHEMA_VERSION`]; the host calls it once at deploy, with
+    /// a role that may create them, never at connect. Each version the
+    /// schema has not recorded runs in order, in a transaction of its own
+    /// that also records the new version and floor; a fresh schema runs
+    /// every one. A schema at this version or a later one is left as it
+    /// is, so a second call changes nothing. It never drops or rewrites
+    /// data. Concurrent calls are serialized by an advisory lock.
     ///
     /// # Errors
     ///
     /// [`PostgresError::SchemaName`], [`PostgresError::Url`],
-    /// [`PostgresError::UnknownVersion`] for a schema at a version this
-    /// janiform does not know (it is left untouched), or
+    /// [`PostgresError::BelowFloor`] for a schema whose floor is above this
+    /// janiform's version (it is left untouched), or
     /// [`PostgresError::Backend`].
     pub async fn migrate(&self) -> Result<(), PostgresError> {
         let schema = Schema::new(&self.schema)?;
         let options = self.options()?;
         let fail = |e| backend("migrate", Fail::Sql(e));
         let mut conn = PgConnection::connect_with(&options).await.map_err(fail)?;
-        let mut tx = conn
-            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE")
-            .await
-            .map_err(fail)?;
-        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
-            .bind(millis(self.lock_timeout))
-            .execute(&mut *tx)
-            .await
-            .map_err(fail)?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(schema.lock(b"migrate"))
-            .execute(&mut *tx)
-            .await
-            .map_err(fail)?;
-        sqlx::raw_sql(schema.sql("CREATE SCHEMA IF NOT EXISTS $S"))
-            .execute(&mut *tx)
-            .await
-            .map_err(fail)?;
-        sqlx::raw_sql(schema.sql(schema::VERSION_TABLE))
-            .execute(&mut *tx)
-            .await
-            .map_err(fail)?;
-        let found: Option<i32> =
-            sqlx::query_scalar(schema.sql("SELECT version FROM $S.schema_version WHERE id = 1"))
-                .fetch_optional(&mut *tx)
+        loop {
+            let mut tx = conn
+                .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE")
                 .await
                 .map_err(fail)?;
-        match found {
-            None => {
-                for statement in schema::V1 {
-                    sqlx::raw_sql(schema.sql(statement))
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(fail)?;
-                }
-                sqlx::query(
-                    schema.sql("INSERT INTO $S.schema_version (id, version) VALUES (1, $1)"),
-                )
-                .bind(POSTGRES_SCHEMA_VERSION)
+            sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+                .bind(millis(self.lock_timeout))
                 .execute(&mut *tx)
                 .await
                 .map_err(fail)?;
-            }
-            Some(POSTGRES_SCHEMA_VERSION) => {}
-            Some(found) => {
-                return Err(PostgresError::UnknownVersion {
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(schema.lock(b"migrate"))
+                .execute(&mut *tx)
+                .await
+                .map_err(fail)?;
+            sqlx::raw_sql(schema.sql("CREATE SCHEMA IF NOT EXISTS $S"))
+                .execute(&mut *tx)
+                .await
+                .map_err(fail)?;
+            sqlx::raw_sql(schema.sql(schema::VERSION_TABLE))
+                .execute(&mut *tx)
+                .await
+                .map_err(fail)?;
+            let found: Option<(i32, i32)> = sqlx::query_as(
+                schema.sql("SELECT version, floor FROM $S.schema_version WHERE id = 1"),
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(fail)?;
+            // A schema with no row is at version 0, and every version runs.
+            let (version, floor) = found.unwrap_or((0, 0));
+            if POSTGRES_SCHEMA_VERSION < floor {
+                return Err(PostgresError::BelowFloor {
                     schema: self.schema.clone(),
-                    found: found.into(),
-                })
+                    version,
+                    floor,
+                });
             }
+            let Some(next) = schema::VERSIONS.iter().find(|v| v.version > version) else {
+                tx.commit().await.map_err(fail)?;
+                break;
+            };
+            for statement in next.statements {
+                sqlx::raw_sql(schema.sql(statement))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(fail)?;
+            }
+            sqlx::query(schema.sql(
+                "INSERT INTO $S.schema_version (id, version, floor) VALUES (1, $1, $2)
+                 ON CONFLICT (id) DO UPDATE SET version = $1, floor = $2",
+            ))
+            .bind(next.version)
+            .bind(floor.max(next.floor))
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
+            tx.commit().await.map_err(fail)?;
         }
-        tx.commit().await.map_err(fail)?;
         conn.close().await.map_err(fail)?;
         Ok(())
     }
 
     /// Connects a grant store: a pool of its own, onto a schema that
-    /// [`PostgresConfig::migrate`] brought to [`POSTGRES_SCHEMA_VERSION`].
+    /// [`PostgresConfig::migrate`] brought to [`POSTGRES_SCHEMA_VERSION`]
+    /// or later, with a floor no higher than it.
     /// Its admission caps are the memory store's defaults until set
     /// ([`PostgresGrantStore::with_caps`] and the others).
     ///
     /// # Errors
     ///
     /// [`PostgresError::SchemaName`], [`PostgresError::Url`],
-    /// [`PostgresError::NotMigrated`], [`PostgresError::UnknownVersion`],
-    /// or [`PostgresError::Backend`] when the database cannot be reached.
+    /// [`PostgresError::NotMigrated`], [`PostgresError::Behind`],
+    /// [`PostgresError::BelowFloor`], or [`PostgresError::Backend`] when
+    /// the database cannot be reached.
     pub async fn grant_store(&self) -> Result<PostgresGrantStore, PostgresError> {
         Ok(PostgresGrantStore::new(self.connect().await?))
     }
 
     /// Connects a key store: a pool of its own, onto a schema that
-    /// [`PostgresConfig::migrate`] brought to [`POSTGRES_SCHEMA_VERSION`].
+    /// [`PostgresConfig::migrate`] brought to [`POSTGRES_SCHEMA_VERSION`]
+    /// or later, with a floor no higher than it.
     /// The ring it holds carries the private seeds, unencrypted: a host
     /// that keeps its keys here has them in this database and in every
     /// backup of it (ADR-0012).
@@ -556,11 +613,12 @@ impl Db {
         }
     }
 
-    /// Fails unless the schema is at [`POSTGRES_SCHEMA_VERSION`].
+    /// Fails unless the schema's floor ≤ [`POSTGRES_SCHEMA_VERSION`] ≤ its
+    /// version ([`admits`]).
     async fn check_version(&self, name: &str) -> Result<(), PostgresError> {
         let found = self
             .transact("connect", Mode::Write, move |mut tx| async move {
-                let found: Result<Option<i32>, Fail> = async {
+                let found: Result<Option<(i32, i32)>, Fail> = async {
                     let table: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
                         .bind(format!("{}.schema_version", self.schema.quoted))
                         .fetch_one(&mut *tx)
@@ -568,26 +626,22 @@ impl Db {
                     if table.is_none() {
                         return Ok(None);
                     }
-                    let version: Option<i32> = sqlx::query_scalar(
-                        self.sql("SELECT version FROM $S.schema_version WHERE id = 1"),
+                    let found: Option<(i32, i32)> = sqlx::query_as(
+                        self.sql("SELECT version, floor FROM $S.schema_version WHERE id = 1"),
                     )
                     .fetch_optional(&mut *tx)
                     .await?;
-                    Ok(version)
+                    Ok(found)
                 }
                 .await;
                 (tx, found)
             })
             .await?;
         match found {
-            Some(POSTGRES_SCHEMA_VERSION) => Ok(()),
             None => Err(PostgresError::NotMigrated {
                 schema: name.to_string(),
             }),
-            Some(found) => Err(PostgresError::UnknownVersion {
-                schema: name.to_string(),
-                found: found.into(),
-            }),
+            Some((version, floor)) => admits(name, version, floor),
         }
     }
 }
@@ -639,6 +693,39 @@ mod tests {
         assert_eq!(
             s.sql("SELECT 1 FROM $S.codes, $S.grants").0,
             "SELECT 1 FROM \"jf\".codes, \"jf\".grants"
+        );
+    }
+
+    /// A store runs on a schema when floor ≤ its version ≤ the schema's,
+    /// and the refusal names which bound and both numbers (ADR-0021 D91).
+    #[test]
+    fn a_store_runs_between_the_floor_and_the_schema_s_version() {
+        let code = POSTGRES_SCHEMA_VERSION;
+        assert!(admits("jf", code, code).is_ok());
+        assert!(admits("jf", code + 1, code).is_ok(), "an older janiform");
+        let e = admits("jf", code + 1, code + 1).unwrap_err();
+        assert!(
+            matches!(e, PostgresError::BelowFloor { version, floor, .. }
+                if version == code + 1 && floor == code + 1),
+            "{e:?}"
+        );
+        let shown = e.to_string();
+        assert!(
+            shown.contains(&format!("floor {}", code + 1))
+                && shown.contains(&format!("version {code}")),
+            "{shown}"
+        );
+        let e = admits("jf", code - 1, code - 1).unwrap_err();
+        assert!(
+            matches!(e, PostgresError::Behind { version, .. } if version == code - 1),
+            "{e:?}"
+        );
+        let shown = e.to_string();
+        assert!(
+            shown.contains(&format!("version {}", code - 1))
+                && shown.contains(&format!("version {code}"))
+                && shown.contains("run migrate()"),
+            "{shown}"
         );
     }
 

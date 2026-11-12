@@ -1,7 +1,8 @@
 //! Janiform's schema, version 1 (#25 increment 6; the maintainer's O4).
-//! `$S` is the quoted schema name. [`super::PostgresConfig::migrate`]
-//! runs [`V1`] once, in one transaction, on a schema that has no version
-//! recorded; it never drops or rewrites what is there.
+//! `$S` is the quoted schema name. [`VERSIONS`] lists every version with
+//! its floor and its statements; [`super::PostgresConfig::migrate`] runs
+//! each version the schema has not recorded, in order, each in one
+//! transaction, and never drops or rewrites what is there (ADR-0021 D91).
 //!
 //! The logical shape, which a later SQLite store can keep in its own
 //! dialect:
@@ -22,11 +23,55 @@
 //! least `bigint` for a revoked one. A list entry's `kind` is 0 a token's,
 //! 1 a grant's, 2 a subject's; a token's and a subject's are one per key.
 
-/// The table that records the version, made before it is read.
+/// The table that records the schema's version and its floor, the oldest
+/// janiform version that can run on it (ADR-0021 D91); made before it is
+/// read.
 pub(super) const VERSION_TABLE: &str = "CREATE TABLE IF NOT EXISTS $S.schema_version (
     id integer PRIMARY KEY CHECK (id = 1),
-    version integer NOT NULL
+    version integer NOT NULL,
+    floor integer NOT NULL
 )";
+
+/// One version of the schema: its number, its floor, and the statements
+/// that bring the version before it to this one.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SchemaVersion {
+    pub(super) version: i32,
+    /// The oldest janiform version that can run on this one. An ordinary
+    /// version only adds, and keeps the floor of the one before; a
+    /// breaking version raises it to itself.
+    pub(super) floor: i32,
+    pub(super) statements: &'static [&'static str],
+}
+
+/// Every version, oldest first. The last is [`super::POSTGRES_SCHEMA_VERSION`].
+pub(super) const VERSIONS: &[SchemaVersion] = &[SchemaVersion {
+    version: 1,
+    floor: 1,
+    statements: V1,
+}];
+
+/// Whether `list` starts at 1, goes up by one, keeps each floor at most
+/// its version and never lowers a floor, and ends at `code`.
+pub(super) const fn well_formed(list: &[SchemaVersion], code: i32) -> bool {
+    if list.is_empty() || list[list.len() - 1].version != code {
+        return false;
+    }
+    let mut i = 0;
+    while i < list.len() {
+        let v = list[i];
+        if v.version != i as i32 + 1 || v.floor < 1 || v.floor > v.version {
+            return false;
+        }
+        if i > 0 && v.floor < list[i - 1].floor {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(well_formed(VERSIONS, super::POSTGRES_SCHEMA_VERSION));
 
 /// Version 1, statement by statement.
 pub(super) const V1: &[&str] = &[
@@ -137,3 +182,42 @@ pub(super) const V1: &[&str] = &[
     )",
     "INSERT INTO $S.key_ring (id, generation) VALUES (1, 0)",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn v(version: i32, floor: i32) -> SchemaVersion {
+        SchemaVersion {
+            version,
+            floor,
+            statements: &[],
+        }
+    }
+
+    /// The list starts at 1, is in order, keeps each floor at most its
+    /// version, never lowers a floor, and ends at the code's version
+    /// (ADR-0021 D91).
+    #[test]
+    fn the_versions_are_in_order_and_end_at_the_code_s_version() {
+        assert!(well_formed(VERSIONS, super::super::POSTGRES_SCHEMA_VERSION));
+        assert_eq!(
+            VERSIONS.last().map(|v| v.version),
+            Some(super::super::POSTGRES_SCHEMA_VERSION)
+        );
+        // An ordinary version keeps the floor, a breaking one raises it.
+        assert!(well_formed(&[v(1, 1), v(2, 1), v(3, 3), v(4, 3)], 4));
+        for (bad, code) in [
+            (&[][..], 0),
+            (&[v(1, 1)][..], 2),
+            (&[v(2, 1)][..], 2),
+            (&[v(1, 1), v(3, 1)][..], 3),
+            (&[v(1, 1), v(2, 1), v(1, 1)][..], 1),
+            (&[v(1, 0)][..], 1),
+            (&[v(1, 2)][..], 1),
+            (&[v(1, 1), v(2, 2), v(3, 1)][..], 3),
+        ] {
+            assert!(!well_formed(bad, code), "{bad:?}");
+        }
+    }
+}
