@@ -39,13 +39,18 @@ enforcement of each decision and its audit pipeline.
   login.
 - **Issuing tokens** (in progress, #25). With an authorization server
   configured and mounted by `compose`, janiform issues its own access
-  tokens to pre-registered service accounts that authenticate with a
-  signed JWT (`private_key_jwt`), and its own `resource_server` accepts
-  them.
-- **Audit.** Every login, callback, logout, check and token request emits a `tracing`
+  tokens: to pre-registered service accounts that authenticate with a
+  signed JWT (`private_key_jwt`), and, by the authorization code flow
+  with PKCE, to clients acting for a person who signs in at the upstream
+  provider and consents. A client is pre-registered or named by its
+  client ID metadata document. Refresh tokens rotate, and grants can be
+  revoked. Its own `resource_server` accepts these tokens.
+- **Audit.** Every login, callback, logout, check, token request, consent
+  answer and revocation emits a `tracing`
   event. A host that needs durable records can require each one to be
   written to its own `AuditSink`, and decide what a failed write means at
-  login, callback and logout. At a check, an Allow whose record was not
+  login, callback, logout, the token endpoint, the consent answer and a
+  revocation made over HTTP. At a check, an Allow whose record was not
   acknowledged is returned as an error, never as a decision.
 
 No OpenID Connect type appears in the application-facing API, and no host
@@ -151,10 +156,14 @@ performed: whether it happened is the host's to record.
 Early, and not yet published to crates.io (version `0.0.0`). Identity,
 sessions, the OpenID Connect routes, bearer access tokens for a resource
 server with its protected resource metadata, Cedar policy checks and
-both audit modes are built and tested. Still open: more than one scope
-for a resource, storage for tokens, retrying and buffering in the audit
-sink, and a management API, whose shape is not yet
-designed.
+both audit modes are built and tested, and so are increments 1 to 5 of
+janiform's own authorization server (#25). Still open: more than one
+scope for a resource; a durable store shipped with janiform (the
+sessions, policies, grants and signing keys sit behind traits, and
+janiform ships only in-process stores for them; a Postgres store is in
+review, janiform#88, and an embedded SQLite store is proposed,
+janiform#72); retrying and buffering in the audit sink; and a management
+API, whose shape is not yet designed (janiform#90).
 
 The repository is to be public, at
 [github.com/butterflyskies/janiform](https://github.com/butterflyskies/janiform).
@@ -163,7 +172,8 @@ The repository is to be public, at
 
 - [`docs/design.md`](docs/design.md): what janiform is for, how the work
   divides between janiform and its host, and where it is headed.
-- [`docs/adr/`](docs/adr/): the design decisions that have been built.
+- [`docs/adr/`](docs/adr/): the design decisions, each with its status:
+  accepted, or proposed with what of it is built so far.
   Where the design page and an ADR disagree, the ADR is right.
 - [`CHANGELOG.md`](CHANGELOG.md): what changed, release by release.
 

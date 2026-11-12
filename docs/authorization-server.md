@@ -1,9 +1,11 @@
 # janiform as an authorization server
 
 This page is the design for janiform issue #25: janiform issues its own
-OAuth 2.1 access tokens for its host's MCP resources. It is a proposal.
-Nothing on it is built, and like [the design page](design.md) it is design
-direction, not a record. The decisions it rests on are proposed as
+OAuth 2.1 access tokens for its host's MCP resources. It began as a
+proposal. Increments 1 to 5 of the [increment plan](#increment-plan) are
+built on `main`, and the backend-neutral store contract of increment 6
+(#73); the Postgres store (janiform#88) and increment 7 are not. Like
+[the design page](design.md) it is design direction, not a record. The decisions it rests on are proposed as
 [ADR-0012](adr/0012-host-supplied-authorization-server-stores.md) to
 [ADR-0017](adr/0017-principal-of-an-issued-token.md). Where this page and
 an ADR disagree, the ADR is right.
@@ -18,10 +20,10 @@ It builds on what `main` has: the OpenID Connect client (`src/oidc.rs`,
 ADR-0002, ADR-0005), the host clock (`src/clock.rs`, ADR-0004), required
 audit delivery (`src/audit.rs`, ADR-0006), key refresh on an unknown `kid`
 (`src/jwks.rs`, ADR-0008) and the bearer validator (`src/bearer.rs`,
-ADR-0010). It also builds on #24 part 2, which is in review as janiform#29:
-protected resource metadata and the bearer challenge, ADR-0011 (in review,
-janiform#29), with `Janiform::resource_server`, `ProtectedResource` and
-`ResourceServer`. Names from #29 are not on `main` yet.
+ADR-0010). It also builds on #24 part 2, merged as janiform#29
+(`70a7c38`): protected resource metadata and the bearer challenge,
+ADR-0011, with `Janiform::resource_server`, `ProtectedResource` and
+`ResourceServer`.
 
 Every type, trait and method on this page that is not in `src/` today is
 new, and its name is provisional.

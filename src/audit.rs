@@ -214,9 +214,12 @@ pub trait AuditSink: Send + Sync + 'static {
 }
 
 /// Host-supplied decision for a failed required audit write at login,
-/// callback, logout, the token endpoint ([`AuditPoint::Token`]) or the
+/// callback, logout, the token endpoint ([`AuditPoint::Token`]), the
 /// consent answer ([`AuditPoint::Authorize`], where `Proceed` on an
-/// allowed consent issues the code though its record was not written). The
+/// allowed consent issues the code though its record was not written), or a
+/// revocation made over HTTP ([`AuditPoint::Revoke`]: `POST /revoke`, and
+/// `GET /authorize` revoking a client's grants). A host's own
+/// `revoke_subject` is not an HTTP route and does not consult it. The
 /// principal layer only reads an existing session and is not an audit
 /// point. A check does not consult it: an Allow whose write failed is an
 /// error, and a Deny is returned with the failed write.

@@ -65,7 +65,8 @@ Connect. Toward the host application it offers a small Rust surface:
 
 The host supplies the things only it can know or own:
 
-- **Storage.** Sessions and policies sit behind traits; tokens will later.
+- **Storage.** Sessions, policies, and the authorization server's grants
+  and signing keys sit behind traits.
   The host brings its own backend.
 - **Domain facts.** Resource ownership, tenant membership and other facts
   about the application's data come from the host. The host does not
@@ -181,15 +182,17 @@ change it records, is in [ADR-0006](adr/0006-required-audit-delivery.md).
 - **Policy changes.** A change takes effect on the next check, without a
   new login: a session does not freeze permissions.
 
-## Authorization server (planned)
+## Authorization server (in progress)
 
-janiform is planned to issue its own OAuth 2.1 access tokens for its
+janiform issues its own OAuth 2.1 access tokens for its
 host's MCP resources (#25), with the company's identity provider still
 the only place a person signs in. The design, with the decisions still
 open for review, is on its own page,
 [janiform as an authorization server](authorization-server.md), and the
-decisions it rests on are proposed as ADR-0012 to ADR-0017. None of it is
-built.
+decisions it rests on are proposed as ADR-0012 to ADR-0017. Increments 1
+to 5 of its plan are built, and the backend-neutral store contract of
+increment 6 (#73); the Postgres store (janiform#88) and increment 7 are
+not.
 
 ## How work is scoped
 

@@ -9,7 +9,9 @@
 //! Connect login, callback and logout routes ([`Janiform::routes`]), whose
 //! outcomes are audited through `tracing` and, with [`AuditMode::Required`],
 //! the host's [`AuditSink`], and Cedar policy checks ([`Janiform::check`]),
-//! audited the same way.
+//! audited the same way. With [`Janiform::with_authorization_server`] and
+//! [`Janiform::compose`] it also issues its own access tokens (#25, in
+//! progress).
 
 use std::future::Future;
 use std::pin::Pin;

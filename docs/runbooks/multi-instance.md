@@ -1,8 +1,11 @@
 # Runbook: several instances on a shared store
 
-**Status: design, not built, and not yet supported for production:** a
+**Status: not yet supported for production:** the authorization server
+this page deploys is built through increment 5 of #25, but a
 multi-instance deployment is claimed only once the Postgres store's
-contract tests pass in CI, increment 6 (D30). This runbook describes deploying janiform's
+contract tests pass in CI, increment 6 (D30), and that store is still in
+review (janiform#88). `main` ships only in-process stores, which cannot
+be shared between instances. This runbook describes deploying janiform's
 authorization server ([the #25 design](../authorization-server.md)) as
 merged to `main` with #30 (`9f435eb`). Every type and setting name is provisional. Where this page
 and the design page or an ADR disagree, they are right and this page is
@@ -192,8 +195,14 @@ A new sign-in after the revocation passes.
 
 ### Revoke one session
 
-`revoke_grant(grant)`: the same, for one grant. A client signing out
-through `/revoke` with its refresh token does this itself.
+The handle has no `revoke_grant` yet: `Janiform` has `revoke_subject`
+and nothing for one grant (janiform#90, card P3). A client signing out
+through `/revoke` with its refresh token revokes its own grant. A host
+can call `GrantStore::revoke_grant(grant, now)` on the store it gave
+`with_authorization_server`, if it knows the `GrantId` (the store has no
+lookup by person), but that call writes no `Revoke` audit record, and
+every instance, this one included, refuses the grant's live access
+tokens only from its refresher's next poll.
 
 ### A signing key is compromised
 
@@ -297,11 +306,13 @@ entry is always written while it has live tokens.
 Each of these is a number or a choice the design does not give yet:
 
 1. Defaults for the admission caps on codes and grants (ADR-0012).
-2. Whether the access token lifetime should be a setting at all. It moves
+2. Whether the access token lifetime should stay a setting. It is one
+   today (`AuthorizationServerConfig::with_access_token_ttl`, default
+   5 minutes, D6). It moves
    the revocation fallback window, the list's size bound and `/token`
    load together.
-3. The accepted client assertion algorithms and the assertion's maximum
-   lifetime (D21; settled in increment 2).
+3. The client assertion's maximum lifetime: increment 2 built 5 minutes,
+   not a setting, still proposed (D34).
 4. Whether `LOGIN_TTL` and `MAX_PENDING_LOGINS`, constants today, become
    settings once a deployment has several instances. Under D18b a shorter
    `LOGIN_TTL` is also how a host tightens the freshness bound.
