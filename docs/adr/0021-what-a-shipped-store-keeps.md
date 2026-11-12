@@ -134,7 +134,10 @@ Proposed, for both SQL backends:
   by adding: changing what a key's digest hashes re-keys every row.
   Such a version raises the floor to itself, and its procedure is the
   blunt one: stop every instance, back up, migrate, and rolling back
-  means restoring the backup. Its changelog entry says so.
+  means restoring the backup. Its changelog entry says so. Stopping
+  comes first because a store reads the floor when it connects: an
+  instance already running does not see a floor raised under it, so
+  the floor only keeps an old release from starting again.
 
 How each backend runs it differs, because who else might be running
 differs:
