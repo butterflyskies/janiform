@@ -63,10 +63,13 @@ composed.
    `PostgresConfig::migrate()` once per deploy, before the new
    instances start, with a role that may create the schema (default
    `janiform`, `with_schema` to rename it); the instances' own role
-   needs no DDL rights, and a store refuses a schema not migrated, or at
-   a version its janiform does not know, so roll back the application,
-   not the schema. `migrate` never drops data. Set the same caps on
-   every instance's grant store. A host that keeps its signing keys in
+   needs no DDL rights. The schema records its version and its floor:
+   a store runs when floor ≤ its version ≤ the schema's, and refuses a
+   schema not migrated yet or one whose floor is above it. An ordinary
+   version keeps the floor, so the previous release still runs on it:
+   roll back the application, not the schema. A breaking version
+   raises the floor, and its changelog entry says so. `migrate` never
+   drops data. Set the same caps on every instance's grant store. A host that keeps its signing keys in
    `PostgresSigningKeyStore` has the private seeds, unencrypted, in that
    database and in every backup of it: protect both, or keep the keys
    in a store of its own (D2). Every `GrantStore` and

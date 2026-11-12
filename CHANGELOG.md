@@ -17,9 +17,15 @@ release has to change.
   do: the one place janiform reads the environment or a file, and only
   with this feature. The schema is janiform's own: the host calls
   `PostgresConfig::migrate()` once at deploy, with a role that may create
-  tables, and `grant_store()` and `signing_key_store()` refuse a schema
-  not migrated (`PostgresError::NotMigrated`) or at a version they do
-  not know (`PostgresError::UnknownVersion`); `migrate` never drops data.
+  tables. The schema records its version and its floor, the oldest
+  janiform version that can run on it (ADR-0021 D91): `grant_store()`
+  and `signing_key_store()` run when floor ≤ their version ≤ the
+  schema's, and refuse a schema not migrated
+  (`PostgresError::NotMigrated`), one behind them
+  (`PostgresError::Behind`; run `migrate`) or one whose floor is above
+  them (`PostgresError::BelowFloor`). A breaking version raises the
+  floor; an ordinary one does not, so the previous release still runs
+  on it. `migrate` never drops data.
   The tables live in the schema `janiform` unless `with_schema` names
   another. `with_max_connections`, `with_statement_timeout`,
   `with_lock_timeout` and `with_acquire_timeout` bound each store; the

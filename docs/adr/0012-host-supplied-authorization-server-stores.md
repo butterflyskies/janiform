@@ -121,9 +121,12 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     `PostgresConfig::migrate()` once at deploy, with a role that may
     create tables, never at connect, so the runtime role needs no DDL
     rights. The tables live in a schema named `janiform` unless the host
-    names another. The version is recorded; a store refuses a schema not
-    migrated or at a version it does not know, and `migrate` never drops
-    data. From its first release the schema is a compatibility promise.
+    names another. The schema records its version and its floor, the
+    oldest janiform version that can run on it; a store runs when
+    floor ≤ its version ≤ the schema's, and refuses a schema not
+    migrated, behind it, or with a floor above it. A breaking version
+    raises the floor (ADR-0021 D91). `migrate` never drops data. From
+    its first release the schema is a compatibility promise.
   - **Poll only** (O3). The revocation list is read by each instance's
     poll; a change notice (`LISTEN/NOTIFY`) is its own later change, and
     invariant 47 is unchanged.
