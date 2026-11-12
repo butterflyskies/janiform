@@ -119,8 +119,12 @@ Proposed, for both SQL backends:
   readers in release N and written from release N+1.
 - **The schema records two numbers:** its version, and the oldest
   version whose code can run on it. A store refuses when its own
-  version is older than that floor, or newer than the schema (not
-  migrated yet). An ordinary version leaves the floor where it is.
+  version is older than that floor. One that is newer than the
+  schema finds it not migrated yet: on Postgres it refuses, and on
+  SQLite it applies an ordinary version itself (below). An ordinary
+  version leaves the floor where it is. The floor of each version is
+  also in the code's own list of versions, since a file not yet
+  migrated cannot say what the next version will require.
   This replaces janiform#88's exact match, under which a version-1
   instance fails at connect as soon as version 2 exists, so no
   rollback and no rolling deploy is possible. Version 1's behaviour
@@ -141,9 +145,13 @@ differs:
   change the older release cannot survive.
 - **SQLite:** an ordinary version at open. ADR-0019's lock means
   nobody else has the file, so there is no one to coordinate with.
-  A breaking version is never run at open: the store refuses and
-  names the explicit call, because after it the previous release
-  cannot open the file.
+  A breaking version is never run at open: if any pending version
+  raises the floor, the store refuses and names the explicit call,
+  because after it the previous release cannot open the file. That
+  call is janiform's own, a function that opens the file itself with
+  every instance stopped: under ADR-0019's lock nothing can migrate
+  the file beside a running janiform, as a Postgres migration runs
+  beside the live service.
 
 **Open, for the maintainer (2):** SQLite migrates itself at open and
 Postgres only when asked, as proposed. Its cost: starting the new
@@ -173,11 +181,10 @@ trait. If the trait hands out ids, both hand out working cookies
 whatever the table holds. A digest revokes a session and signs nobody
 in.
 
-**Open, for the maintainer (4):** the digest in the trait, as
-proposed. Its cost: `SessionStore` changes for every host that wrote
-its own, a breaking change. The other choice hashes inside the SQL
-stores and leaves the trait alone; then P2 can revoke all of a
-person's sessions but not one of them, and P5 cannot export sessions.
+The hash is public API, `SessionDigest::of(&SessionId)` or its like:
+hosts and tests seed a session by saving a record and setting the
+cookie themselves (janiform's own `src/cimd/flow.rs` does), and
+without the function nothing outside janiform could.
 
 Why: a read of the table, a backup, or an export (card P5) must not
 be a set of working cookies. The signing ring's private keys are
@@ -185,15 +192,25 @@ already in the store unencrypted, and janiform#88's runbook says so;
 that is not a reason to add every user's session to what a leaked
 backup gives away.
 
-What it costs: nothing at run time worth measuring, and a session can
-no longer be looked up from the database by eye. Lookup by person
-(D90) is how an operator finds one.
+What it costs: nothing at run time worth measuring; a session can no
+longer be looked up from the database by eye (lookup by person, D90,
+is how an operator finds one); and one breaking change to the trait,
+below.
 
 janiform#88 already does this for the secrets it holds: its `codes`
 and `refresh` tables have `digest bytea PRIMARY KEY`
 (`src/postgres/schema.rs`), so an authorization code or a refresh
 token is not readable from the database either. Sessions would be the
 one bearer secret stored whole; this makes them like the rest.
+
+**Open, for the maintainer (4):** the digest in the trait, as
+proposed. Its cost: `SessionStore` changes for every host that wrote
+its own, a breaking change, and a host whose own store is durable
+signs every person out once at that upgrade, because the sessions it
+holds are keyed by the raw id. The other choice hashes inside the SQL
+stores and leaves the trait alone; then P2 can revoke all of a
+person's sessions but not one of them, and a P5 export either leaves
+sessions out or carries working cookies.
 
 ### D93. What is lost on restart, on purpose
 Proposed: these stay in process memory in every backend, and this
@@ -287,5 +304,7 @@ Each has a cost, named where the choice is made.
    sticky routing stays), or move into the stores (a store write on
    two unauthenticated routes).
 4. A session store is handed a digest, never the cookie (recommended;
-   a breaking change to `SessionStore`), or the SQL stores hash
-   inside and one session cannot be revoked by an operator.
+   a breaking change to `SessionStore`, and a host with its own
+   durable session store signs everyone out once at that upgrade), or
+   the SQL stores hash inside and one session cannot be revoked by an
+   operator.
