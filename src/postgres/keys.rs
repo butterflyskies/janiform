@@ -2,9 +2,10 @@
 //! ADR-0014; #25 increment 6).
 
 use crate::keys::{CompareAndSet, KeyRing, KeyStoreError, SigningKeyStore};
+use crate::sql_encode as encode;
 use crate::BoxFut;
 
-use super::{col, encode, Db, Fail, Mode, PostgresError};
+use super::{col, Db, Fail, Mode, PostgresError};
 
 /// A [`SigningKeyStore`] on Postgres (#25 increment 6), made by
 /// [`super::PostgresConfig::signing_key_store`]. The ring is one row: its

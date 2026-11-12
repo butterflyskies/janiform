@@ -42,6 +42,10 @@ mod resource;
 mod revocations;
 mod scopes;
 mod session;
+// The value shapes the SQL stores share: compiled with each SQL store's
+// feature as it arrives.
+#[cfg(feature = "postgres")]
+mod sql_encode;
 mod token;
 
 pub use audit::{

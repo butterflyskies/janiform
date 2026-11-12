@@ -30,7 +30,6 @@ use sha2::Digest as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, PgConnection, PgPool, Row as _};
 
-mod encode;
 mod grants;
 mod keys;
 mod schema;
@@ -420,6 +419,12 @@ pub(crate) enum Fail {
 impl From<sqlx::Error> for Fail {
     fn from(e: sqlx::Error) -> Self {
         Fail::Sql(e)
+    }
+}
+
+impl From<crate::sql_encode::Undecodable> for Fail {
+    fn from(e: crate::sql_encode::Undecodable) -> Self {
+        Fail::Decode(e.0)
     }
 }
 

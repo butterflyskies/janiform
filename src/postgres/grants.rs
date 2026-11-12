@@ -23,9 +23,9 @@ use crate::grants::{
     DEFAULT_PRINCIPAL_TOTAL_CODE_CAP,
 };
 use crate::principal::{ClientId, IssuerId, SubjectId};
+use crate::sql_encode::{self as encode, key, split, split_opt, Kind};
 use crate::BoxFut;
 
-use super::encode::{self, key, split, split_opt, Kind};
 use super::{col, Db, Fail, Mode, PostgresError};
 
 /// A [`GrantStore`] on Postgres (#25 increment 6), made by
@@ -131,7 +131,7 @@ const AT_ONCE: (i64, i32) = (i64::MIN, 0);
 fn forget_columns(forget: Forget) -> Result<(Option<i64>, Option<i32>), Fail> {
     match forget {
         Forget::Now => Ok((Some(AT_ONCE.0), Some(AT_ONCE.1))),
-        Forget::At(at) => split(at).map(|(s, n)| (Some(s), Some(n))),
+        Forget::At(at) => Ok(split(at).map(|(s, n)| (Some(s), Some(n)))?),
         Forget::Never => Ok((None, None)),
     }
 }
@@ -1063,7 +1063,7 @@ async fn issue_service(
     .bind(lns)
     .execute(&mut *c)
     .await?;
-    encode::uncount(generation)
+    Ok(encode::uncount(generation)?)
 }
 
 async fn revoke_subject(
@@ -1191,7 +1191,7 @@ async fn consent(c: &mut PgConnection, db: &Db, k: &[u8]) -> Result<Option<Vec<S
             .bind(k)
             .fetch_optional(&mut *c)
             .await?;
-    scope.as_deref().map(encode::scope_parse).transpose()
+    Ok(scope.as_deref().map(encode::scope_parse).transpose()?)
 }
 
 #[allow(clippy::too_many_arguments)]

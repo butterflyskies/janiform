@@ -1,15 +1,24 @@
-//! How the Postgres stores keep values (invariant 55): instants as two
+//! How the SQL stores keep values (invariant 55): instants as two
 //! columns, whole seconds and nanoseconds since the epoch, with `NULL` for
 //! never; long keys as SHA-256 digests, so a 2,048-byte client id beside an
 //! issuer and a subject stays far under the btree's row limit; scopes as
 //! JSON text, in the order given. Nothing here is Postgres's own, so a
 //! later SQLite store can keep the same shapes.
+//!
+//! Shared by the SQL stores, so it lives beside them rather than inside
+//! one: `lib.rs` compiles it under each SQL store's feature as that store
+//! arrives, `postgres` for now. It needs no driver; a store turns
+//! [`Undecodable`] into its own error.
 
 use std::time::{Duration, SystemTime};
 
 use sha2::Digest as _;
 
-use super::Fail;
+/// A stored value could not be read back as what it should be, or a value
+/// could not be put in the shape a column holds. It names the value's
+/// kind, never the value (invariant 54).
+#[derive(Debug)]
+pub(crate) struct Undecodable(pub(crate) &'static str);
 
 /// The kinds of key, so two ids of different kinds that are the same
 /// string are never one key: a client's share and a principal's (D57)
@@ -43,8 +52,8 @@ pub(crate) fn key(kind: Kind, parts: &[&str]) -> Vec<u8> {
 /// `t` as whole seconds since the epoch, rounded down, and the
 /// nanoseconds past them, `0..1_000_000_000`, so the pair compares as the
 /// instant does. An instant before the epoch has negative seconds.
-pub(crate) fn split(t: SystemTime) -> Result<(i64, i32), Fail> {
-    let too_far = || Fail::Decode("an instant past what a bigint of seconds holds");
+pub(crate) fn split(t: SystemTime) -> Result<(i64, i32), Undecodable> {
+    let too_far = || Undecodable("an instant past what a bigint of seconds holds");
     match t.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(d) => Ok((
             i64::try_from(d.as_secs()).map_err(|_| too_far())?,
@@ -63,8 +72,8 @@ pub(crate) fn split(t: SystemTime) -> Result<(i64, i32), Fail> {
 }
 
 /// The instant [`split`] made `(secs, nanos)` of.
-pub(crate) fn join(secs: i64, nanos: i32) -> Result<SystemTime, Fail> {
-    let bad = || Fail::Decode("an instant");
+pub(crate) fn join(secs: i64, nanos: i32) -> Result<SystemTime, Undecodable> {
+    let bad = || Undecodable("an instant");
     let nanos = u32::try_from(nanos)
         .ok()
         .filter(|n| *n < 1_000_000_000)
@@ -80,7 +89,7 @@ pub(crate) fn join(secs: i64, nanos: i32) -> Result<SystemTime, Fail> {
 }
 
 /// An instant that may be never (`None`), as two nullable columns.
-pub(crate) fn split_opt(t: Option<SystemTime>) -> Result<(Option<i64>, Option<i32>), Fail> {
+pub(crate) fn split_opt(t: Option<SystemTime>) -> Result<(Option<i64>, Option<i32>), Undecodable> {
     match t {
         None => Ok((None, None)),
         Some(t) => split(t).map(|(s, n)| (Some(s), Some(n))),
@@ -88,11 +97,14 @@ pub(crate) fn split_opt(t: Option<SystemTime>) -> Result<(Option<i64>, Option<i3
 }
 
 /// The instant [`split_opt`] made of it.
-pub(crate) fn join_opt(secs: Option<i64>, nanos: Option<i32>) -> Result<Option<SystemTime>, Fail> {
+pub(crate) fn join_opt(
+    secs: Option<i64>,
+    nanos: Option<i32>,
+) -> Result<Option<SystemTime>, Undecodable> {
     match (secs, nanos) {
         (None, None) => Ok(None),
         (Some(s), Some(n)) => join(s, n).map(Some),
-        _ => Err(Fail::Decode("an instant half written")),
+        _ => Err(Undecodable("an instant half written")),
     }
 }
 
@@ -103,18 +115,18 @@ pub(crate) fn scope_text(scope: &[String]) -> String {
 }
 
 /// The scope list [`scope_text`] wrote.
-pub(crate) fn scope_parse(text: &str) -> Result<Vec<String>, Fail> {
-    serde_json::from_str(text).map_err(|_| Fail::Decode("a scope list"))
+pub(crate) fn scope_parse(text: &str) -> Result<Vec<String>, Undecodable> {
+    serde_json::from_str(text).map_err(|_| Undecodable("a scope list"))
 }
 
 /// A `u64` count kept in a `bigint`.
-pub(crate) fn count(n: u64) -> Result<i64, Fail> {
-    i64::try_from(n).map_err(|_| Fail::Decode("a count past what a bigint holds"))
+pub(crate) fn count(n: u64) -> Result<i64, Undecodable> {
+    i64::try_from(n).map_err(|_| Undecodable("a count past what a bigint holds"))
 }
 
 /// The `u64` [`count`] kept.
-pub(crate) fn uncount(n: i64) -> Result<u64, Fail> {
-    u64::try_from(n).map_err(|_| Fail::Decode("a negative count"))
+pub(crate) fn uncount(n: i64) -> Result<u64, Undecodable> {
+    u64::try_from(n).map_err(|_| Undecodable("a negative count"))
 }
 
 /// A cap as a SQL `LIMIT`: one past it would do, but the cap itself
