@@ -205,9 +205,10 @@ protected handler in a small host application, built in two increments:
 identity and sessions first, then policy and enforcement with one
 policy-protected operation. Kept out of that slice: SAML, a generic console
 framework, tracking of application transactions, and an empty management
-API. janiform is planned to have a management API of its own; its shape is
-not designed yet, and each management endpoint is meant to arrive with the
-capability it administers.
+API. janiform is planned to have a management API of its own. Its shape is
+ADR-0020's: each capability arrives with its administrative methods on the
+handle, and an admin router over those methods follows as its own
+increment, before janiform is integrated with pali.
 
 A host example for the policy increment looks like this in outline: a
 handler takes the verified `Principal`, never claims or tokens; it loads
@@ -248,4 +249,5 @@ and a new guarantee needs new acceptance cases.
 
 - Audit delivery beyond the contract above: retrying and buffering in the
   sink.
-- The shape of the management API.
+- The admin router's endpoints, and the write side of the policy store
+  (ADR-0020; janiform#90, card P1).
