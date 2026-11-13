@@ -5,7 +5,8 @@ Proposed (janiform#90, card F1). Not built. The maintainer asked for
 the missing base functionality to be organized (Lacuna message
 1570356651427635292), and this is the first of the two foundations the
 other cards rest on. It asked her three choices, and she made them on
-2026-11-12 (janiform#91, comments 17574, 17576 and 17577). They are
+2026-11-12 (janiform#91, comments 17574, 17576 and 17577), and a
+fourth on 2026-11-13 (Lacuna message 1570617353983762575). They are
 marked **Decided by the maintainer** and gathered at the end;
 everything else here is still proposed. The number 0020 and the
 decision numbers D84 to D89 are provisional (ADR-0019 is janiform#87,
@@ -247,15 +248,16 @@ supplies would be simpler, and would leave janiform's own
 administration as the one thing janiform's policies do not cover; a
 host that wants its own rules replaces the surface.
 
-Proposed, from the maintainer's question whether janiform can supply
-defaults for the reserved actions and a safeguard against lockout
-(Lacuna message 1570527202007584839): the host names its
+From the maintainer's question whether janiform can supply defaults
+for the reserved actions and a safeguard against lockout (Lacuna
+message 1570527202007584839). Proposed: the host names its
 administrators, a person or a group, when it builds janiform. From
 that one value janiform supplies the policy text that grants them the
 reserved actions, and registers the lockout probe for them itself, so
 the guard in the second consequence above is on by default and not
-something a host has to remember. The grant lives in the host's
-policy set, where it can be read and edited and the probe guards it.
+something a host has to remember. **Decided by the maintainer:** the
+grant lives in the host's policy set, where it can be read and edited
+and the probe guards it.
 A grant built in outside the policies could not be removed at all,
 and the policies a host reads would then not be the whole account of
 who may administer. A group is the better value to name: the probe
@@ -309,11 +311,14 @@ This ADR builds nothing, so its proof is in the parts:
   plainly, with the methods to call. The router is owed before
   integration with pali.
 
-## The three choices, as decided
-Decided by the maintainer, 2026-11-12:
+## The four choices, as decided
+Decided by the maintainer, the first three on 2026-11-12 and the
+fourth on 2026-11-13:
 
 1. The actor is required on every act.
 2. Handle methods now. The router is a later increment, committed,
    built before integration with pali, and replaceable by a host.
 3. The router is authorized by janiform's own `check` under reserved
    actions.
+4. The default grant of the reserved actions lives in the host's
+   policy set, not built in outside the policies.
