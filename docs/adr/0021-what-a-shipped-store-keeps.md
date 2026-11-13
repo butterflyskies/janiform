@@ -233,8 +233,8 @@ backup gives away.
 
 What it costs: nothing at run time worth measuring; a session can no
 longer be looked up from the database by eye (lookup by person, D90,
-is how an operator finds one); and one breaking change to the trait,
-below.
+is how an operator finds one); and one change to the trait's shape,
+which breaks nobody today (below).
 
 janiform#88 already does this for the secrets it holds: its `codes`
 and `refresh` tables have `digest bytea PRIMARY KEY`
