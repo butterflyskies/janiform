@@ -136,6 +136,15 @@ Proposed, for both SQL backends:
   (found by Ari at `8dbbe3c`, Lacuna message 1570724462104678425,
   and independently by Janus at `c6fbc6c`, message
   1570726309250732078).
+- **A version that raises the floor says who stops first.** The
+  floor is read at connect: it refuses an old release that starts,
+  and does nothing about one already running. So before `migrate`
+  runs a version that raises the floor, every instance older than
+  the new floor is stopped. Instances at or above it stay live, so
+  an ordinary raise is still a rolling deploy, and nothing has to
+  know who is running: the changelog entry for the version names
+  the releases to stop. Proposed (found by Ari at `f002097`, review
+  3077 on janiform#92).
 - **The same for values.** A grant's `state`, a revocation's `kind`
   and a key's state are decoded strictly (janiform#88,
   `src/postgres/grants.rs:139-145`; `KeyState` in `src/keys.rs`): a
@@ -186,7 +195,8 @@ running differs:
 
 - **Postgres:** under the advisory lock janiform#88 already takes.
   Other instances are live while it runs, which is why an ordinary
-  version may not make a change the older release cannot survive.
+  version may not make a change the release before cannot survive,
+  and why anything older is stopped before a floor rises (above).
   Backups stay the host's own tooling.
 - **SQLite:** janiform's own function, which opens the file itself
   with every instance stopped: under ADR-0019's lock nothing can
@@ -339,6 +349,10 @@ has the rest.
   this fails at connect; it is the test the floor exists to pass.
 - A store older than the floor is refused, and so is one newer than
   the schema.
+- The reader the floor cannot stop, by test: a store connected at
+  version 1 stays connected while version 3 drops what it reads, and
+  its next read fails. The test pins that the connect check does not
+  cover it, so stopping it first is the only guard.
 - A test that no session store is called with, or returns, a value
   that works as a cookie.
 
