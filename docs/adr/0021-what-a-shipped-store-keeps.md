@@ -271,8 +271,10 @@ table in process "until the store exists", and ADR-0012 says of
 pending authorizations in the store, "It can come later, with the
 login-state store ADR-0005 defers". The cost is the one ADR-0012
 names, "a store write for every `/authorize`, an unauthenticated
-route", and the same for every `/login`. So the design that builds
-this owes three answers, as D90 binds P1's:
+route", and the same for every `/login`.
+
+**Proposed, and not part of what the maintainer decided:** the
+design that builds this owes three answers, as D90 binds P1's:
 
 - **A bound on pending rows:** how many, and what `/login` and
   `/authorize` answer at the bound, since anyone can ask.
@@ -282,7 +284,8 @@ this owes three answers, as D90 binds P1's:
 - **What the two routes do when the store cannot be written.** No
   login starts on a state that was not saved.
 
-A pending authorization is not written once: the login callback binds
+Also proposed, as what the decision means in the code as it is: a
+pending authorization is not written once. The login callback binds
 the signed-in person to it, and the consent page marks a stale
 refusal as recorded (`src/consent.rs`). Both become store writes, and
 taking a pending row to finish it is single use: of two instances
