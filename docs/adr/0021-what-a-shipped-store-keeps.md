@@ -217,17 +217,32 @@ running differs:
   - it needs room for a second copy of the file, and a full disk
     stops the upgrade. That is the right failure.
 
-Proposed, as what the rule means for a store that does not exist
-yet: an empty database or a missing file is an older schema like any
-other, and `migrate` creates version 1. So the first start of a new
-host is two steps on SQLite as it is on Postgres. The other reading
-lets a store create its own first version, since there is nothing in
-it to protect; it costs the rule its one-line form.
+The explicit-`migrate` rule's cost, which was taken: one more step
+after every upgrade for exactly the host that chose SQLite to have
+nothing to operate. The other choice migrated SQLite at open and
+Postgres only when asked.
 
-Its cost, which the maintainer took: one more step after every
-upgrade for exactly the host that chose SQLite to have nothing to
-operate. The other choice migrated SQLite at open and Postgres only
-when asked.
+**A store that does not exist yet creates itself at first start.**
+An empty database, or a SQLite file that is not there, is given
+version 1 by the store when it first connects, so the first start of
+a new host is one step on every backend. `migrate` only ever means
+an upgrade: a store on an older schema still refuses to start and
+names the call. This is the one exception to the rule above. The
+case put for it was that an empty store holds nothing to protect.
+Its cost, taken with it: a store pointed at the wrong place by a
+mistyped name or path starts on a fresh, empty store and does not
+refuse. The other reading, which this ADR had proposed, was that an
+empty store is an older schema like any other and `migrate` creates
+version 1. The history is janiform#92, comment 17677.
+
+Proposed, as what "empty" means: no janiform table at all. A schema
+or file that holds some janiform tables and no recorded version is
+neither new nor migrated, and the store refuses it.
+
+Proposed, to narrow that cost without adding a step: the SQLite
+store creates the file only when its parent directory already
+exists, and refuses otherwise; and every store that creates itself
+logs one line naming the path or database and the version it made.
 
 ### D92. A stored session is keyed by a digest, not by its cookie
 Proposed: no session store is ever handed the session id. janiform
@@ -402,9 +417,9 @@ has the rest.
   and janiform#88's each gain them.
 - The multi-instance runbook loses its sticky-routing rule when D93
   is built, and not before.
-- Every upgrade has one explicit step, `migrate`, on every backend,
-  and the first start of a new host has it too if D91's proposal for
-  an empty store stands.
+- Every upgrade has one explicit step, `migrate`, on every backend.
+  The first start of a new host has none: an empty store creates
+  itself (D91).
 - Every later table (audit, if it goes in the store; a client store
   with DCR) has a rule to arrive by.
 
