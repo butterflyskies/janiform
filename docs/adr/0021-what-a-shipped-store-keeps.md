@@ -114,13 +114,26 @@ Proposed, for both SQL backends:
 - A version is a list of statements, as `schema::V1` is in
   janiform#88. Moving up runs each missing version's list in order,
   each in one transaction that also writes the new number.
-- **An ordinary version only adds.** Its migration may create tables
-  and columns and fill them from old ones. It does not change or
-  remove anything the previous release reads or writes. What a
-  release stops using, the next release's migration may drop. So the
-  release before can still run on the newer schema, which is what
-  makes janiform#88's runbook rule hold for more than one version:
-  "roll back the application, not the schema".
+- **An ordinary version never takes anything from the release
+  before it.** Its migration may create tables and columns and fill
+  them from old ones. It does not change or remove anything the
+  previous release reads or writes. What a release stops using, the
+  next release's migration may drop. So the release before can
+  still run on the newer schema, which is what makes janiform#88's
+  runbook rule hold for more than one version: "roll back the
+  application, not the schema".
+- **The supported window is one release back, and the floor says
+  so.** The rule above protects the release before and no older one:
+  a drop in version N removes what release N-2 still used, and a
+  value first written by release N (next point) is one release N-2
+  never learned. So a version that drops anything, or whose release
+  begins writing a new value, raises the floor to the version before
+  it. A release that begins writing a new value therefore carries a
+  version, if only for that. Only a version that does nothing but
+  add leaves the floor where it was. The floor is then never more permissive than the
+  schema: no release that passes it meets a table it needs and
+  cannot find, or a value it cannot decode (Janus's read of
+  `c6fbc6c`, Lacuna message 1570726309250732078).
 - **The same for values.** A grant's `state`, a revocation's `kind`
   and a key's state are decoded strictly (janiform#88,
   `src/postgres/grants.rs:139-145`; `KeyState` in `src/keys.rs`): a
@@ -131,9 +144,10 @@ Proposed, for both SQL backends:
   version whose code can run on it. A store refuses when its own
   version is older than that floor. One that is newer than the
   schema finds it not migrated yet and refuses, on every backend
-  (below). An ordinary version leaves the floor where it is. The floor of each version is
-  also in the code's own list of versions, since a file not yet
-  migrated cannot say what the next version will require.
+  (below). The floor moves as the window point above says, and a
+  breaking version (below) raises it to itself. The floor of each
+  version is also in the code's own list of versions, since a file
+  not yet migrated cannot say what the next version will require.
   This replaces janiform#88's exact match, under which a version-1
   instance fails at connect as soon as version 2 exists, so no
   rollback and no rolling deploy is possible. Version 1's behaviour
