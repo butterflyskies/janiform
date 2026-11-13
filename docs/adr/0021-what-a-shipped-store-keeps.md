@@ -320,11 +320,12 @@ list is the record that someone chose it.
 
 ### D94. Stale claims this makes true or false
 When D90 is built, three sentences on main change meaning and are
-changed with it: `docs/design.md`, "Sessions and policies sit behind
-traits; tokens will later"; ADR-0012 on main, "Janiform ships no
-database driver" (amended in janiform#88); and the README's list of
-what is still open, which names "storage for tokens". Card D1 has the
-rest.
+changed with it (read at `82f2c4c`): `docs/design.md`, "The host
+brings its own backend", said of sessions, policies, grants and
+signing keys; ADR-0012 on main, "Janiform ships no database driver"
+(amended in janiform#88); and the README's list of what is still
+open, where janiform "ships only in-process stores for them". Card D1
+has the rest.
 
 ### What proves it
 - Each new store passes its contract suite on all three backends,
