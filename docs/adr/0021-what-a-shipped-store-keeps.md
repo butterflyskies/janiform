@@ -150,11 +150,12 @@ Proposed, for both SQL backends:
 
 **Decided by the maintainer** (question 5 of 7, 2026-11-13;
 janiform#92 comment 17607): **a store never migrates by itself, on any
-backend.** Start serves; `migrate` changes the schema. Her criterion
-is the operator's: what happens at an upgrade is the same on every
-backend janiform ships or will ship, and that comes before saving a
-deployment step. The rule as Janus put it and she chose (Lacuna
-messages 1570618957293944934 and 1570619062302548119):
+backend.** Start serves; `migrate` changes the schema. The criterion
+is the operator's, in Janus's words, which she chose ("This is what I
+value for this feature"): what happens at an upgrade is the same on
+every backend janiform ships or will ship, and that comes before
+saving a deployment step. The rule as Janus put it (Lacuna messages
+1570618957293944934 and 1570619062302548119):
 
 - **A store that finds an older schema refuses to start.** The
   refusal names the schema's version, the version this release needs,
@@ -174,10 +175,11 @@ running differs:
 - **SQLite:** janiform's own function, which opens the file itself
   with every instance stopped: under ADR-0019's lock nothing can
   migrate the file beside a running janiform, as a Postgres migration
-  runs beside the live service. **Before it changes anything it
-  writes a snapshot of the file with `VACUUM INTO`** (Vesper, Lacuna
-  messages 1570527514151882794 and 1570619109211644026), so the
-  explicit step carries its own backup. Probed on SQLite 3.47.2 with
+  runs beside the live service. **Proposed, and not part of what
+  the maintainer decided: before it changes anything it writes a
+  snapshot of the file with `VACUUM INTO`** (Vesper, Lacuna messages
+  1570527514151882794 and 1570619109211644026), so the explicit step
+  carries its own backup. Probed on SQLite 3.47.2 with
   the lock ADR-0019 proposes: the holder's own connection can take
   it, and an outside one cannot. Three things follow from how
   `VACUUM INTO` behaves:
@@ -381,8 +383,9 @@ two choices for the second and the third.
    durable policies are promised before P1 designs them.
 2. No store migrates by itself. `migrate` is the host's explicit
    call on every backend, and a store on an older schema refuses to
-   start and names the call. Her criterion: predictable for the
-   operator, on every backend now and later, before one step saved.
+   start and names the call. The criterion she chose, in Janus's
+   words: predictable for the operator, on every backend now and
+   later, before one step saved.
 3. Pending logins and authorizations move into the stores, and
    sticky routing goes. The cost taken: a store write on two
    unauthenticated routes, which the design must bound.
