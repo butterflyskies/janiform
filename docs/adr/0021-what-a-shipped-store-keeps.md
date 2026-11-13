@@ -130,10 +130,12 @@ Proposed, for both SQL backends:
   begins writing a new value, raises the floor to the version before
   it. A release that begins writing a new value therefore carries a
   version, if only for that. Only a version that does nothing but
-  add leaves the floor where it was. The floor is then never more permissive than the
-  schema: no release that passes it meets a table it needs and
-  cannot find, or a value it cannot decode (Janus's read of
-  `c6fbc6c`, Lacuna message 1570726309250732078).
+  add leaves the floor where it was. The floor is then never more
+  permissive than the schema: no release that passes it meets a
+  table it needs and cannot find, or a value it cannot decode
+  (found by Ari at `8dbbe3c`, Lacuna message 1570724462104678425,
+  and independently by Janus at `c6fbc6c`, message
+  1570726309250732078).
 - **The same for values.** A grant's `state`, a revocation's `kind`
   and a key's state are decoded strictly (janiform#88,
   `src/postgres/grants.rs:139-145`; `KeyState` in `src/keys.rs`): a
