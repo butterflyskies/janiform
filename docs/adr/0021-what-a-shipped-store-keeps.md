@@ -1,20 +1,20 @@
 # ADR-0021: What a shipped store keeps: all four stores from one backend, one schema that moves forward, and a named list of what is lost on purpose
 
 ## Status
-Proposed (janiform#90, card F2). Not built. The maintainer counted
-"most of" janiform#90's gaps as base functionality (Lacuna message
-1570356651427635292); this ADR turned that into four choices, and she
-made them on 2026-11-12 and 2026-11-13 (janiform#92, comments 17578,
-17607, 17633 and 17634). Two went as recommended and two did not.
-They are marked **Decided by the maintainer** and gathered at the
-end; everything else here is still proposed. The number 0021 and the
+Proposed (janiform#90, card F2). Not built. Most of
+janiform#90's gaps count as base functionality; this ADR turned that
+into four choices, and they were made on 2026-11-12 and 2026-11-13
+(janiform#92, comments 17578, 17607, 17633 and 17634). Two went as
+recommended and two did not. They are marked **Decided** and gathered
+at the end, with a fifth decided since (D91, a store that does not
+exist yet); everything else here is still proposed. Who decided and
+who found what is janiform#92, comment 17698. The number 0021 and the
 decision numbers D90 to D94 are provisional (ADR-0019 is janiform#87,
 not merged).
 
-One rule of hers runs under all of it (Lacuna message
-1570716472165138483): "until some future date upon which we announce
-and record that janiform is live, we break nothing for anyone. We
-haven't released or published it and there are no users". So a change
+One rule runs under all of it: until janiform is announced and
+recorded as live, a change breaks nothing for anyone, because
+janiform is not released or published and has no users. So a change
 that breaks a trait or a schema is not a cost today, and nothing here
 picks a weaker design to avoid one.
 
@@ -36,8 +36,7 @@ and consents are intact and their browser session is gone
 (`MemorySessionStore`: "Sessions do not survive a restart and are not
 shared between processes"). The policies are gone as well, until the
 host's own code parses and loads them again; the October plan left
-that to the host on purpose, when every store was the host's (Lain's
-summary, Lacuna message 1570354319314788504). It stopped being enough
+that to the host on purpose, when every store was the host's. It stopped being enough
 when janiform began to ship stores, and ADR-0019 proposes a SQLite
 store for the host that brings no database at all.
 
@@ -98,9 +97,9 @@ does when the store cannot be read; and whose probes gate a
 replacement that every instance will load, since probes are run in
 the process that replaces.
 
-**Decided by the maintainer** (question 4 of 7; janiform#92 comment
+**Decided** (question 4 of 7; janiform#92 comment
 17578): sessions and policies join every shipped store, as proposed.
-Its cost is the paragraph above, and she took it: durable policies
+Its cost is the paragraph above, and it was taken: durable policies
 are promised before their design exists. The other choice kept them
 the host's and said so loudly in the runbooks.
 
@@ -133,9 +132,8 @@ Proposed, for both SQL backends:
   add leaves the floor where it was. The floor is then never more
   permissive than the schema: no release that passes it meets a
   table it needs and cannot find, or a value it cannot decode
-  (found by Ari at `8dbbe3c`, Lacuna message 1570724462104678425,
-  and independently by Janus at `c6fbc6c`, message
-  1570726309250732078).
+  (found twice in review, independently, at `8dbbe3c` and at
+  `c6fbc6c`).
 - **A version that raises the floor says who stops first.** The
   floor is read at connect: it refuses an old release that starts,
   and does nothing about one already running. So before `migrate`
@@ -143,8 +141,8 @@ Proposed, for both SQL backends:
   the new floor is stopped. Instances at or above it stay live, so
   an ordinary raise is still a rolling deploy, and nothing has to
   know who is running: the changelog entry for the version names
-  the releases to stop. Proposed (found by Ari at `f002097`, review
-  3077 on janiform#92).
+  the releases to stop. Proposed (found at `f002097`; janiform#92, review
+  3077).
 - **The same for values.** A grant's `state`, a revocation's `kind`
   and a key's state are decoded strictly (janiform#88,
   `src/postgres/grants.rs:139-145`; `KeyState` in `src/keys.rs`): a
@@ -173,14 +171,12 @@ Proposed, for both SQL backends:
   instance already running does not see a floor raised under it, so
   the floor only keeps an old release from starting again.
 
-**Decided by the maintainer** (question 5 of 7, 2026-11-13;
+**Decided** (question 5 of 7, 2026-11-13;
 janiform#92 comment 17607): **a store never migrates by itself, on any
 backend.** Start serves; `migrate` changes the schema. The criterion
-is the operator's, in Janus's words, which she chose ("This is what I
-value for this feature"): what happens at an upgrade is the same on
-every backend janiform ships or will ship, and that comes before
-saving a deployment step. The rule as Janus put it (Lacuna messages
-1570618957293944934 and 1570619062302548119):
+is the operator's: what happens at an upgrade is the same on every
+backend janiform ships or will ship, and that comes before saving a
+deployment step. The rule:
 
 - **A store that finds an older schema refuses to start.** The
   refusal names the schema's version, the version this release needs,
@@ -202,9 +198,8 @@ running differs:
   with every instance stopped: under ADR-0019's lock nothing can
   migrate the file beside a running janiform, as a Postgres migration
   runs beside the live service. **Proposed, and not part of what
-  the maintainer decided: before it changes anything it writes a
-  snapshot of the file with `VACUUM INTO`** (Vesper, Lacuna messages
-  1570527514151882794 and 1570619109211644026), so the explicit step
+  was decided: before it changes anything it writes a snapshot of
+  the file with `VACUUM INTO`**, so the explicit step
   carries its own backup. Probed on SQLite 3.47.2 with
   the lock ADR-0019 proposes: the holder's own connection can take
   it, and an outside one cannot. Three things follow from how
@@ -222,8 +217,9 @@ after every upgrade for exactly the host that chose SQLite to have
 nothing to operate. The other choice migrated SQLite at open and
 Postgres only when asked.
 
-**A store that does not exist yet creates itself at first start.**
-An empty database, or a SQLite file that is not there, is given
+**Decided** (2026-11-13, after the four choices; janiform#92 comment
+17677): **a store that does not exist yet creates itself at first
+start.** An empty database, or a SQLite file that is not there, is given
 version 1 by the store when it first connects, so the first start of
 a new host is one step on every backend. `migrate` only ever means
 an upgrade: a store on an older schema still refuses to start and
@@ -233,7 +229,7 @@ Its cost, taken with it: a store pointed at the wrong place by a
 mistyped name or path starts on a fresh, empty store and does not
 refuse. The other reading, which this ADR had proposed, was that an
 empty store is an older schema like any other and `migrate` creates
-version 1. The history is janiform#92, comment 17677.
+version 1.
 
 Proposed, as what "empty" means: no janiform table at all. A schema
 or file that holds some janiform tables and no recorded version is
@@ -283,9 +279,9 @@ and `refresh` tables have `digest bytea PRIMARY KEY`
 token is not readable from the database either. Sessions would be the
 one bearer secret stored whole; this makes them like the rest.
 
-**Decided by the maintainer** (question 7 of 7; janiform#92 comment
+**Decided** (question 7 of 7; janiform#92 comment
 17634): the digest in the trait, as proposed. `SessionStore` changes
-shape, and by her rule in the Status that breaks nobody: janiform is
+shape, and by the rule in the Status that breaks nobody: janiform is
 not released and no host has written a session store against it.
 After janiform is announced live the same change would sign every
 person out once at a host whose own store is durable, which is the
@@ -295,13 +291,12 @@ sessions but not one of them, and a P5 export would either leave
 sessions out or carry working cookies.
 
 ### D93. What is lost on restart, on purpose, and what no longer is
-**Decided by the maintainer** (question 6 of 7; janiform#92 comment
+**Decided** (question 6 of 7; janiform#92 comment
 17633): **pending logins and pending authorizations move into the
 stores.** Any instance can finish what another started, and the
 sticky-routing rule in the multi-instance runbook goes. This ADR
-recommended leaving both in memory, and she chose otherwise after
-reading what that does today (Lacuna messages 1570715522704740485 and
-1570715832244375604): a callback that reaches an instance that did
+recommended leaving both in memory; the choice went the other way,
+given what that does today: a callback that reaches an instance that did
 not start the login answers a bare 400 (`unknown_state`,
 `src/oidc.rs`) and clears the login cookie, nobody is sent back to
 the start, and with two instances it happens to some logins and not
@@ -314,7 +309,7 @@ login-state store ADR-0005 defers". The cost is the one ADR-0012
 names, "a store write for every `/authorize`, an unauthenticated
 route", and the same for every `/login`.
 
-**Proposed, and not part of what the maintainer decided:** the
+**Proposed, and not part of what was decided:** the
 design that builds this owes three answers, as D90 binds P1's:
 
 - **A bound on pending rows:** how many, and what `/login` and
@@ -383,21 +378,21 @@ has the rest.
 - **Encrypting the session table.** The key would sit beside the
   database, as ADR-0019 says of the file. A digest needs no key.
 - **Pending logins and authorizations in an encrypted, signed
-  cookie** (Vesper, Lacuna message 1570635004474564612). Any instance
+  cookie.** Any instance
   holding the key finishes the flow, with no sticky routing and no
   write on an unauthenticated route. A pending login would fit: a
   nonce, the PKCE verifier and a start time, and the provider's
   single-use code catches a replay. A pending authorization does
   not: it is changed after it is created, it can carry a client's
   whole metadata document, and matching `state` does not make a
-  cookie single use (Janus, 1570635076298080341), so consuming it
+  cookie single use, so consuming it
   once needs server state anyway. ADR-0005 set the same idea aside
   for the same reason. It also needs a key every instance shares.
-  The maintainer liked it "if it can be done securely"; it may come
-  back for the login half.
+  It is welcome if it can be done securely, and may come back
+  for the login half.
 - **Each backend migrating in its own way,** SQLite at open and
   Postgres on the call. This ADR's first recommendation; D91 says
-  why the maintainer chose one rule.
+  why one rule was chosen.
 
 ## Consequences
 - "janiform on SQLite" and "janiform on Postgres" each mean one thing.
@@ -424,7 +419,7 @@ has the rest.
   with DCR) has a rule to arrive by.
 
 ## The four choices, as decided
-Decided by the maintainer, 2026-11-12 and 2026-11-13. This ADR
+Decided, 2026-11-12 and 2026-11-13. This ADR
 recommended the first and the fourth as chosen, and the other of the
 two choices for the second and the third.
 
@@ -432,11 +427,16 @@ two choices for the second and the third.
    durable policies are promised before P1 designs them.
 2. No store migrates by itself. `migrate` is the host's explicit
    call on every backend, and a store on an older schema refuses to
-   start and names the call. The criterion she chose, in Janus's
-   words: predictable for the operator, on every backend now and
+   start and names the call. The criterion chosen:
+   predictable for the operator, on every backend now and
    later, before one step saved.
 3. Pending logins and authorizations move into the stores, and
    sticky routing goes. The cost taken: a store write on two
    unauthenticated routes, which the design must bound.
 4. A session store is handed a digest, never the cookie. It breaks
    nobody: janiform is not live.
+
+Decided since, 2026-11-13, under the second (D91): a store that does
+not exist yet creates itself at first start, so `migrate` only ever
+means an upgrade. The cost taken: a mistyped name or path starts on
+a fresh, empty store and does not refuse.

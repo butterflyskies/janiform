@@ -2,17 +2,13 @@
 
 ## Status
 Proposed (janiform#50, part of #25). Not built. The shape was agreed on
-#50 (Tal's comment 15228, at the maintainer's yes), with Ari's
-corrections taken whole (Lacuna message 1566541963698639030). The
-maintainer accepted the `rt` feature (Lacuna message
-1566540469415190701): "i'm okay with `rt` being added to scope for what
-it buys us". The rest of that message asks for the design implications,
-which this ADR sets out; the entries marked **Open, for the
-maintainer** are not decided. Two that were open are now decided: the
-maintainer chose A for both, 2026-11-12 (Lacuna messages
-1570354256941158522 and 1570354765274292336: every request that needs
-fresh keys waits, up to a deadline; janiform times each key-store read
-itself). See **Decided, by the maintainer**. When built, it changes who runs the
+#50 (comment 15228), with the review's corrections taken whole.
+tokio's `rt` feature is accepted into scope for what it buys;
+its design implications are what this ADR sets out. The entries
+marked **Open** are not decided. Two that were open are now decided,
+A for both, 2026-11-12: every request that needs fresh keys waits, up
+to a deadline; janiform times each key-store read itself. See
+**Decided**. The history is janiform#62, comment 17693. When built, it changes who runs the
 refreshes ADR-0014 describes for `/jwks` (janiform#45) and for the own
 validator (D28), and it bears on ADR-0014's D5 clause "there is no
 background task" (see Open). AGENTS.md section 5.5 is amended with it;
@@ -40,7 +36,7 @@ repeated cancellations cannot buy unlimited loads (ADR-0008,
 Alternatives; AGENTS.md section 7). But the load runs inside the
 request's future. When that future is dropped (an h2 reset, a timeout
 layer, a client that goes away), the load is dropped with it, nothing
-is taken, and the interval is spent. Lain found it in review 2786; the
+is taken, and the interval is spent. Review 2786 found it; the
 issue states the attack: "An anonymous client that keeps winning the
 first request after expiry and cancelling it can age a non-issuing
 instance's snapshot to the deadline, after which /jwks answers 500.
@@ -68,8 +64,8 @@ from the code shape this decision:
   copy lacks, "which any sender can arrange" (`OwnKeys::refresh` doc).
   Today exactly one request is exposed to a hung load: the one running
   it. Tests pin this (`requests_during_a_refresh_neither_read_the_store_nor_wait`,
-  mutant K14; `tests/own_keys_hung_store.rs`). This ADR reverses it, at
-  the maintainer's choice: every request that needs fresh keys waits,
+  mutant K14; `tests/own_keys_hung_store.rs`). This ADR reverses it (see
+  **Decided**): every request that needs fresh keys waits,
   and the wait is bounded, because janiform times both the wait and
   each load (Decision).
 - **The snapshots have other writers.** The signer and the host's
@@ -122,7 +118,7 @@ from the code shape this decision:
   or a refresh period old; `fresh` with the copy half its deadline old
   or more; `refresh` for an unknown `kid` the copy lacks. This includes
   a request whose snapshot is still within its limit: serving it
-  without waiting was option B, which the maintainer declined.
+  without waiting was option B, which was declined.
 
   Each claim is a round. The claim word holds the number of the latest
   round and whether it is still held; rounds only count up, across
@@ -171,7 +167,7 @@ from the code shape this decision:
   So there is no queue a flood can grow: one claim, one stored permit,
   one owner fetch in flight per key set (`resource_server`'s own load
   is the one other, below), however many wait. A waiter costs a clone
-  of the receiver and a timer. No `mpsc` is used (Ari: coalescing
+  of the receiver and a timer. No `mpsc` is used (coalescing
   removes the queue, and a bounded `mpsc` is FIFO for admission, not
   fair across kinds of message). The ask stays `notify_one`: it has
   one listener, the owner, and keeps one permit when the owner is not
@@ -202,11 +198,11 @@ from the code shape this decision:
   r + 1, and round r's answer, sent next, is too old for it. Without
   the round, that request took round r's answer: a failed periodic
   fetch could then refuse a new unknown-`kid` token with 401 before
-  any read looked for its key (Ari's second read). Were the answer
+  any read looked for its key. Were the answer
   sent first, the gap would read held at r: a request would join round
   r and take its answer at once, an answer published before it was
   admitted, and the round check could not tell.
-- **Answers are a `watch` of outcome and status** (Ari). The owner
+- **Answers are a `watch` of outcome and status.** The owner
   sends one value per wake. It holds the round it answers, whether a
   fetch is in flight, the last answer, and the owner's state. The
   answer is one of: the ring was taken (with its generation); the ring
@@ -251,7 +247,7 @@ from the code shape this decision:
   taken before the load; for `OwnKeys`, the reading `take` makes once
   the load has returned (`loaded_at` in `OwnKeys::take`). Moving
   `OwnKeys` to the earlier reading would change slow-load behaviour
-  (Ari, review 2835). Ari's case, a 60-second deadline and a load that
+  (review 2835). The case raised there, a 60-second deadline and a load that
   takes 70 seconds, no longer arrives: the load is cut at the deadline
   (below). It holds for a shorter one: with a load that takes 50
   seconds, the copy arrives with age 0, where a copy aged from before
@@ -356,8 +352,8 @@ from the code shape this decision:
   calls `JoinHandle::abort()` on both owners, awaits both handles, and
   returns the final status. Abort drops each owner's future at the
   await it is parked in, so stop races the in-flight fetch itself, not
-  only the loop, with no `select!` and no `macros` feature. Ari's
-  correction was that a `biased;` receive loop cannot interrupt a
+  only the loop, with no `select!` and no `macros` feature. A
+  `biased;` receive loop cannot interrupt a
   separate `load().await`; abort can, because the load is polled inside
   the owner's own future. By state:
   - idle (parked in `notified()`): the owner ends; a stored permit
@@ -420,8 +416,8 @@ from the code shape this decision:
   its deadline. The host has to change something, so the CHANGELOG
   entry goes under **Breaks** as well as **Added**. These types are
   plain, not `#[non_exhaustive]` (AGENTS.md 3.1), so a later field or
-  variant is a Break. The maintainer's call is needed on how the start
-  is made hard to forget (see Open), and her acceptance of this ADR is
+  variant is a Break. A decision is needed on how the start
+  is made hard to forget (see Open), and acceptance of this ADR is
   needed in any case: it changes refresh behaviour under D28.
 - **`rt` alone suffices for this shape.** `rt` gives `Handle::try_current`,
   `Handle::spawn`, `JoinHandle::abort` and `JoinHandle::is_finished`.
@@ -538,10 +534,8 @@ from the code shape this decision:
   aged from before the load; the guard in `take` removed; the deadline's
   round tag not checked (the leftover-wake test: the load is cut at the
   stale deadline).
-- **Decided, by the maintainer.** Two entries were open here (Ari,
-  review 2835, for the first); the maintainer chose A for both,
-  2026-11-12, answering one question each in her do-list thread on
-  Lacuna:
+- **Decided.** Two entries were open here (review 2835, for the
+  first); A was chosen for both, 2026-11-12, one question each:
   - Waiting. A: every request that needs fresh keys waits for the
     owner's answer, up to a time limit, as the agreed wording says;
     not B, which waited for nothing and served the old keys if still
@@ -553,7 +547,7 @@ from the code shape this decision:
     trusted the store's own bound and written that into the
     requirement. Built as above: a `timeout_at` on each load, at the
     claim holder's deadline.
-- **Open, for the maintainer.** One per line:
+- **Open.** One per line:
   - Whether a request's wait should be bounded more tightly than the key set's limit (5 minutes at the defaults), as drafted. A request whose snapshot is still good waits too (option A). So on a hung store every request from half the limit on is held, and for `PublishedKeys` the holds run back to back, since spacing there is under the limit; the earlier draft served those requests at once until the limit. As drafted, a request's wait and the load's cut-off are one number, so a shorter wait would also cut slow but healthy loads. Split them (the load cut at the limit, each request's wait shorter) and A still holds: every request that needs fresh keys waits, for less.
   - Whether `start_key_owners` should refuse a runtime without its timer (`enable_time`), now that every wait and load is timed; without it a timer panics where it is made. This ADR found no public tokio check for the timer, so the start would have to probe.
   - Whether janiform caps Retired keys in a ring and refuses a ring over the cap, or the ring's size stays a host precondition, as drafted.
@@ -577,7 +571,7 @@ from the code shape this decision:
   spawns a task that stamps, loads and takes, and awaits its
   `JoinHandle`; a dropped request detaches the task, so the load
   completes. It is the smallest change and needs no start or stop. It
-  loses on what the maintainer asked for: janiform spawns from the
+  loses on what was asked for: janiform spawns from the
   request path, which the host never agreed to (ADR-0008's objection to
   a background task); nothing can stop a hung load, which keeps the
   guard and blocks refreshes until it returns; and a panic lands in a
@@ -596,7 +590,7 @@ from the code shape this decision:
 - **The host spawns janiform's owner future.** `start` would return a
   future for the host to run, and janiform would need no `rt`. Stop
   would then be the host's abort, and a panic its `JoinHandle`'s, so
-  janiform could not report either. The maintainer accepted `rt` for
+  janiform could not report either. `rt` was accepted for
   supervision.
 - **Drain the fetch on stop.** A drain is bounded only by the store, so
   a hung store would hang stop. The result would serve a process that
@@ -605,20 +599,20 @@ from the code shape this decision:
   The claim holder alone waited; a request that found the claim held
   served the snapshot as it was, or was refused, as today when
   `try_lock` fails. It kept exposure to a hung store at one request
-  per key set with no timer. Declined: it did not meet the wording the
-  maintainer accepted, that every request that needs a refresh waits,
+  per key set with no timer. Declined: it did not meet the wording
+  accepted, that every request that needs a refresh waits,
   up to a deadline, and one indefinite waiter is not a bounded wait.
 - **Trust the store's own bound for the fetch deadline.** No timer in
   janiform; the requirement would rest on `SigningKeyStore::load`'s
-  documented "should fail rather than hang". Declined by the
-  maintainer: a stuck read could then hold the owner, and every
+  documented "should fail rather than hang". Declined:
+  a stuck read could then hold the owner, and every
   refresh, past the time limit. That doc changes with the code, since
   janiform now sets a timeout on `load`.
 - **`Notify::notify_waiters` for the answer.** It wakes only waiters
   already registered, so it needs a generation counter and
   `Notified::enable` to avoid a lost wake-up; the `watch` has both.
 - **An `mpsc` of asks.** A queue a flood can fill, and FIFO for
-  admission rather than fair across kinds (Ari). Coalescing needs no
+  admission rather than fair across kinds. Coalescing needs no
   queue.
 - **`spawn_blocking` for the parse.** Not heavy, and not abortable once
   started.

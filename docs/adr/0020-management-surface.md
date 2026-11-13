@@ -1,13 +1,12 @@
 # ADR-0020: The management surface: every administrative act goes through the handle, names its actor, and is audited
 
 ## Status
-Proposed (janiform#90, card F1). Not built. The maintainer asked for
-the missing base functionality to be organized (Lacuna message
-1570356651427635292), and this is the first of the two foundations the
-other cards rest on. It asked her three choices, and she made them on
-2026-11-12 (janiform#91, comments 17574, 17576 and 17577), and a
-fourth on 2026-11-13 (Lacuna message 1570617353983762575). They are
-marked **Decided by the maintainer** and gathered at the end;
+Proposed (janiform#90, card F1). Not built. janiform#90 organizes the
+missing base functionality, and this is the first of the two
+foundations the other cards rest on. It put four choices, and they
+are made: three on 2026-11-12 (janiform#91, comments 17574, 17576 and
+17577) and the fourth on 2026-11-13 (recorded in janiform#91, comment
+17696). They are marked **Decided** and gathered at the end;
 everything else here is still proposed. The number 0020 and the
 decision numbers D84 to D89 are provisional (ADR-0019 is janiform#87,
 not merged).
@@ -81,7 +80,7 @@ the handle. `revoke_subject` already is.
 ### D85. What every act does, in this order
 Proposed, as the contract each act's own ADR or pull request is held
 to. Points 2 and 3 are the shape `revoke_subject` has today; the
-others extend it (Tal's read, comment 17454 on janiform#91).
+others extend it (janiform#91, comment 17454).
 
 1. **The store is written first, in one atomic step.** Which kind
    depends on the act: a compare-and-set, as the key ring's `replace`
@@ -116,7 +115,7 @@ others extend it (Tal's read, comment 17454 on janiform#91).
    generation" (`Revocation::Subject { below }`, `src/grants.rs`), and
    the store answers with the generation it advanced to. A form that
    takes the target generation and advances only while the subject is
-   under it changes nothing on a repeat (card P3; Tal's re-read,
+   under it changes nothing on a repeat (card P3; janiform#91,
    comment 17493). Where none exists, the act's
    documentation says in so many words that it must not be retried
    after `AuditUnacknowledged`. Point 3's result in the error is what
@@ -125,7 +124,7 @@ others extend it (Tal's read, comment 17454 on janiform#91).
 
 A lookup (list a person's grants, read the policies in force) writes
 nothing to the store, so points 1 to 4 are not its contract. It has
-three points of its own (Ari's read, review 3068 on janiform#91):
+three points of its own (janiform#91, review 3068):
 
 - **It reads the store once, as one consistent read:** one statement
   or one transaction, never an answer put together from two reads
@@ -170,7 +169,7 @@ What it costs: `revoke_subject` and `rotate_signing_key` change
 signature. janiform is at version 0.0.0 and unpublished, so this
 is the cheap moment.
 
-**Decided by the maintainer (1):** the actor is required on every
+**Decided (1):** the actor is required on every
 act. Required does not buy attribution by itself, since a host can
 pass the same label every time. What it buys is that leaving the actor
 out is a constant someone wrote and a reviewer can see, not an
@@ -188,10 +187,9 @@ Authorization belongs to the layer a person outside that boundary can
 reach, which is D88's.
 
 ### D88. An admin router, later, one endpoint per capability
-The maintainer's intent: janiform offers a management surface for
-operators, so that a host does not have to ship its own, and a host
-that wants its own can replace it (Lacuna message
-1570526262089224354). So the router is a committed part of janiform.
+The intent: janiform offers a management surface for operators, so
+that a host does not have to ship its own, and a host that wants its
+own can replace it. So the router is a committed part of janiform.
 What is optional is the mounting: whether, and where.
 
 **The router uses only the public methods of the handle,** nothing a
@@ -215,8 +213,7 @@ Three consequences worth seeing before choosing it:
 
 - **The host's policies must grant the reserved actions,** or the
   router is locked from its first day. janiform already reserves the
-  `Janiform` namespace in Cedar (`src/policy.rs`; Tal's reference, not
-  re-read here).
+  `Janiform` namespace in Cedar (`src/policy.rs`).
 - **janiform's policies then govern who may change janiform's
   policies.** A replacement that removes the last administrator's
   right would lock the router. The probe gate is the guard that
@@ -233,29 +230,30 @@ router. Against a running embedded store it could not be anything
 else, because the file is closed to it; with janiform stopped, a tool
 can open the file, and nothing it does there is audited.
 
-**Decided by the maintainer (2):** the handle methods are base, and
+**Decided (2):** the handle methods are base, and
 each part (policies, sessions, grants, keys, backup) ships its methods
-first. The router follows as its own increment, endpoint by endpoint,
+first. The router is a committed part of janiform, and a host that
+wants its own can replace it. It follows as its own increment, endpoint by endpoint,
 after the parts and before janiform is integrated with pali: a host
 that integrates before the router exists has to ship a surface of its
 own. design.md said "each management endpoint is meant to arrive with
 the capability it administers"; this ADR's change rewrites that
 sentence to match.
 
-**Decided by the maintainer (3):** the router's authorization is
+**Decided (3):** the router's authorization is
 janiform's own `check` under reserved actions. A function the host
 supplies would be simpler, and would leave janiform's own
 administration as the one thing janiform's policies do not cover; a
 host that wants its own rules replaces the surface.
 
-From the maintainer's question whether janiform can supply defaults
-for the reserved actions and a safeguard against lockout (Lacuna
-message 1570527202007584839). Proposed: the host names its
+The question that follows is whether janiform can supply defaults
+for the reserved actions and a safeguard against lockout. Proposed:
+the host names its
 administrators, a person or a group, when it builds janiform. From
 that one value janiform supplies the policy text that grants them the
 reserved actions, and registers the lockout probe for them itself, so
 the guard in the second consequence above is on by default and not
-something a host has to remember. **Decided by the maintainer:** the
+something a host has to remember. **Decided (4):** the
 grant lives in the host's policy set, where it can be read and edited
 and the probe guards it.
 A grant built in outside the policies could not be removed at all,
@@ -312,7 +310,7 @@ This ADR builds nothing, so its proof is in the parts:
   integration with pali.
 
 ## The four choices, as decided
-Decided by the maintainer, the first three on 2026-11-12 and the
+Decided, the first three on 2026-11-12 and the
 fourth on 2026-11-13:
 
 1. The actor is required on every act.
