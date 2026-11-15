@@ -135,9 +135,9 @@ has to carry. Getting this wrong opens a known set of attacks:
   `layer()`. Handlers see only a `Principal`, never tokens or claims.
 - Each numbered check, the provider-error check's place in the order, the
   cookie attributes, the logout guards and the table bound has a test that
-  fails when that piece is removed or moved. One part of step 6 has no
-  test of its own: ID token expiry. It relies on the openidconnect
-  verifier's defaults. Positive flows run against a
+  fails when that piece is removed or moved. ID token expiry has a dedicated
+  callback test before, at and after expiry on the host clock, with no
+  session or usable cookie on refusal (`tests/oidc_negative.rs`). Positive flows run against a
   real provider, a pinned Dex binary started as a local process. Negative
   tokens (wrong issuer, audience or nonce, unpublished key, symmetric
   signature) and a hung token endpoint come from a small provider
