@@ -126,7 +126,6 @@ impl std::fmt::Debug for PostgresConfig {
 /// call, the URL, or the server's message, which can echo values
 /// (invariant 54).
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum PostgresError {
     /// A statement, the connection or the pool failed. `code` is the
     /// SQLSTATE for an error the server reported (`SQLSTATE 40001`), or
