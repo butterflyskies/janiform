@@ -174,7 +174,9 @@ pub(super) const V1: &[&str] = &[
         scope text NOT NULL
     )",
     // The key ring (ADR-0014), seeds included, as `KeyRing`'s serde form;
-    // `NULL` before the first write, read as the empty ring.
+    // `NULL` before the first write, read as the empty ring. The
+    // generation is the `u64`'s 64 bits (`sql_encode::bits`), compared
+    // only for equality, so 0 is 0 and one past `i64::MAX` is negative.
     "CREATE TABLE $S.key_ring (
         id integer PRIMARY KEY CHECK (id = 1),
         generation bigint NOT NULL,

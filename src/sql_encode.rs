@@ -2,7 +2,8 @@
 //! columns, whole seconds and nanoseconds since the epoch, with `NULL` for
 //! never; long keys as SHA-256 digests, so a 2,048-byte client id beside an
 //! issuer and a subject stays far under the btree's row limit; scopes as
-//! JSON text, in the order given. Nothing here is Postgres's own, so a
+//! JSON text, in the order given; a `u64` compared only for equality as
+//! its 64 bits. Nothing here is Postgres's own, so a
 //! later SQLite store can keep the same shapes.
 //!
 //! Shared by the SQL stores, so it lives beside them rather than inside
@@ -129,6 +130,16 @@ pub(crate) fn uncount(n: i64) -> Result<u64, Undecodable> {
     u64::try_from(n).map_err(|_| Undecodable("a negative count"))
 }
 
+/// A `u64` that SQL only compares for equality, the key ring's
+/// generation (D5), kept in a `bigint` as its 64 bits: every `u64` has a
+/// `bigint` of its own, `0..=i64::MAX` as itself and the rest as the
+/// negatives, so a host's ring at any generation is stored and a compare
+/// and set at any generation is answered. Not for a value SQL orders,
+/// adds to or compares by size, which [`count`] keeps.
+pub(crate) fn bits(n: u64) -> i64 {
+    n as i64
+}
+
 /// A cap as a SQL `LIMIT`: one past it would do, but the cap itself
 /// suffices, since a count that reaches it refuses.
 pub(crate) fn limit(cap: usize) -> i64 {
@@ -220,6 +231,23 @@ mod tests {
             key(Kind::Consent, &["a", "bc"])
         );
         assert_eq!(key(Kind::Client, &["c"]).len(), 32);
+    }
+
+    /// Every `u64` keeps a `bigint` of its own, the ones past what a
+    /// `bigint` holds as a count included, and a value below that is
+    /// kept as itself, so a ring written as a count reads the same.
+    #[test]
+    fn a_generation_has_a_bigint_of_its_own() {
+        let held = i64::MAX as u64;
+        let cases = [0, 1, 2, held, held + 1, u64::MAX - 1, u64::MAX];
+        for a in cases {
+            assert_eq!(bits(a) as u64, a, "{a}");
+            for b in cases {
+                assert_eq!(bits(a) == bits(b), a == b, "{a} against {b}");
+            }
+        }
+        assert_eq!(bits(7), 7);
+        assert!(count(u64::MAX).is_err());
     }
 
     #[test]

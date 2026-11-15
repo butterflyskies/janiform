@@ -74,9 +74,9 @@ impl SigningKeyStore for PostgresSigningKeyStore {
                         "UPDATE $S.key_ring SET generation = $1, ring = $2 \
                          WHERE id = 1 AND generation = $3",
                     ))
-                    .bind(encode::count(ring.generation())?)
+                    .bind(encode::bits(ring.generation()))
                     .bind(text)
-                    .bind(encode::count(expected_generation)?)
+                    .bind(encode::bits(expected_generation))
                     .execute(&mut *tx)
                     .await?
                     .rows_affected();

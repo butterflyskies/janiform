@@ -425,7 +425,8 @@ src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   and the version-1 schema (ADR-0012)
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   instants as seconds and nanoseconds, keys as SHA-256 digests,
-                  scopes as JSON text; Undecodable. Compiled under each SQL
+                  scopes as JSON text, the key ring's generation as its 64
+                  bits; Undecodable. Compiled under each SQL
                   store's feature, `postgres` for now
 src/token.rs      the authorization server's routes for compose(), built through
                   a route table of cookie-free and cookie routes (D45): /token
