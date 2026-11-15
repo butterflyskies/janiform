@@ -53,7 +53,9 @@ checked_by = ""            # who checked the quote and verdict against the sourc
   found or not looked for, not "none exists".
 - `decisions` and the **Rests on** column of the decision log in
   [authorization-server.md](../authorization-server.md#decisions-for-review)
-  name the same links from either end.
+  name the same links from either end, for a `D` id. An `ADR-` id has
+  one end only: the decision log has no ADR rows, so no **Rests on** cell
+  names it back.
 
 ## The source copies are not committed
 
