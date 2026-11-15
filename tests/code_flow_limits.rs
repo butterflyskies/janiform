@@ -28,7 +28,8 @@
 //! - D49, a refusal after the take answered with `Retry-After`, over the
 //!   limit (`d49-spent-retry-after`) or disputed
 //!   (`d49-spent-clock-retry-after`), or recorded under the tag of one
-//!   before the take (`d49-spent-tag`);
+//!   before the take (`d49-spent-tag`), or leaving the grant the take
+//!   reserved unrevoked (`d49-spent-grant-kept`, #63);
 //! - the code cap's refusal recorded with another tag
 //!   (`code-capacity-tag`), and the grant cap's (`grant-capacity-tag`).
 
@@ -689,5 +690,46 @@ async fn a_clock_dispute_after_the_take_does_not_invite_a_retry() {
     assert_eq!(
         tags(&sink, AuditPoint::Token),
         vec![(AuditOutcome::Rejected, Some("issuance_clock_code_spent"))]
+    );
+}
+
+/// A public client's charge refused after the take revokes the grant the
+/// take reserved (D48), so it stops counting toward the grant cap at once,
+/// not at its code's expiry plus 60 s (D47). The grant issued nothing, so
+/// no refresh token or revocation entry names it; the cap is where its
+/// revocation shows. With Alice's cap of live grants 2, a deployment of 3
+/// and each share 1, the web client's first code redeems and its second is
+/// refused over the share; once the share has refilled, its third
+/// redeems. Had the refusal left its grant `Pending`, Alice would hold two
+/// live grants, and the third take would be over the cap: `invalid_grant`,
+/// audited `grant_capacity`.
+#[tokio::test]
+async fn a_public_redemption_refused_after_the_take_revokes_its_grant() {
+    let sink = Sink::acking();
+    let (_idp, h, mut b) = setup(Opts {
+        audit: required(&sink, &Decide::new(OnFail::Proceed)),
+        grants: Some(Arc::new(MemoryGrantStore::default().with_caps(100, 2))),
+        ..issuance(3, 3, (1, 3))
+    })
+    .await;
+    let mut codes = Vec::new();
+    for seed in 1..=3 {
+        let (r, v) = req(seed);
+        codes.push((code_for(&h, &mut b, &r).await, v));
+    }
+    ok(&redeem(&h, &codes[0].0, &codes[0].1).await);
+    let a = redeem(&h, &codes[1].0, &codes[1].1).await;
+    assert_eq!(a.status, 503, "web's share is spent: {}", a.text());
+    // The share regains one charge a second; the refused grant's code
+    // expires in minutes, so had it not been revoked it would count still.
+    h.clock.advance(Duration::from_secs(3));
+    ok(&redeem(&h, &codes[2].0, &codes[2].1).await);
+    assert_eq!(
+        tags(&sink, AuditPoint::Token),
+        vec![
+            (AuditOutcome::Ok, None),
+            (AuditOutcome::Rejected, Some("issuance_limit_code_spent")),
+            (AuditOutcome::Ok, None),
+        ]
     );
 }
