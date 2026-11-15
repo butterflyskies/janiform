@@ -12,9 +12,10 @@
 //!   both `NULL` is never;
 //! - a key built from ids a host or a client chose (a client id of up to
 //!   2,048 bytes, a `jti`, an issuer and subject) is their SHA-256 digest
-//!   (`_h`, or `key`), and the ids are kept beside it as text when a call
-//!   answers them; a consent's four ids, which no call answers, are kept
-//!   as their UTF-8 bytes (`bytea`), so an id holding a NUL is kept;
+//!   (`_h`, or `key`), and the ids are kept beside it as their UTF-8
+//!   bytes (`bytea`, `sql_encode::id_text`), not as text, which refuses a
+//!   NUL (SQLSTATE 22021) that a `String` holds: a client id, an issuer,
+//!   a subject, a resource, a grant id and a `jti` alike;
 //! - single rows (`id = 1`) hold the issuance clock and the deployment's
 //!   bucket, the revocation list's counter and the key ring, each locked
 //!   by the calls that change it.
@@ -107,11 +108,11 @@ pub(super) const V1: &[&str] = &[
     "CREATE TABLE $S.codes (
         digest bytea PRIMARY KEY,
         redeemed boolean NOT NULL,
-        grant_id text,
-        client_id text NOT NULL, client_h bytea NOT NULL,
-        issuer text NOT NULL, subject text NOT NULL, principal_h bytea NOT NULL,
+        grant_id bytea,
+        client_id bytea NOT NULL, client_h bytea NOT NULL,
+        issuer bytea NOT NULL, subject bytea NOT NULL, principal_h bytea NOT NULL,
         redirect_uri text NOT NULL, code_challenge text NOT NULL,
-        scope text NOT NULL, resource text NOT NULL,
+        scope text NOT NULL, resource bytea NOT NULL,
         expires_s bigint NOT NULL, expires_ns integer NOT NULL,
         keep_s bigint, keep_ns integer,
         refresh_token boolean NOT NULL
@@ -122,14 +123,14 @@ pub(super) const V1: &[&str] = &[
     // Grants.
     "CREATE TABLE $S.grants (
         id_h bytea PRIMARY KEY,
-        id text NOT NULL,
-        client_id text NOT NULL, client_h bytea NOT NULL,
-        issuer text NOT NULL, subject text NOT NULL, principal_h bytea NOT NULL,
+        id bytea NOT NULL,
+        client_id bytea NOT NULL, client_h bytea NOT NULL,
+        issuer bytea NOT NULL, subject bytea NOT NULL, principal_h bytea NOT NULL,
         state smallint NOT NULL,
         until_s bigint, until_ns integer,
         ends_s bigint, ends_ns integer,
         forget_s bigint, forget_ns integer,
-        scope text NOT NULL, resource text NOT NULL,
+        scope text NOT NULL, resource bytea NOT NULL,
         generation bigint NOT NULL
     )",
     "CREATE INDEX grants_principal ON $S.grants (principal_h)",
@@ -146,7 +147,7 @@ pub(super) const V1: &[&str] = &[
     // Subjects' generation records (D12, D12a), kept for good.
     "CREATE TABLE $S.subjects (
         principal_h bytea PRIMARY KEY,
-        issuer text NOT NULL, subject text NOT NULL,
+        issuer bytea NOT NULL, subject bytea NOT NULL,
         generation bigint NOT NULL,
         live_until_s bigint, live_until_ns integer
     )",
@@ -160,15 +161,14 @@ pub(super) const V1: &[&str] = &[
         seq bigint PRIMARY KEY,
         kind smallint NOT NULL,
         key bytea NOT NULL,
-        issuer text, subject text, jti text, grant_id text, below bigint,
+        issuer bytea, subject bytea, jti bytea, grant_id bytea, below bigint,
         until_s bigint NOT NULL, until_ns integer NOT NULL
     )",
     "CREATE UNIQUE INDEX revocations_one_per_key ON $S.revocations (kind, key)
         WHERE kind <> 1",
     "CREATE INDEX revocations_key ON $S.revocations (kind, key)",
     "CREATE INDEX revocations_until ON $S.revocations (until_s, until_ns)",
-    // Remembered consents (D13). The four ids are their UTF-8 bytes, not
-    // text, which refuses a NUL (SQLSTATE 22021) that a `String` holds.
+    // Remembered consents (D13).
     "CREATE TABLE $S.consents (
         key bytea PRIMARY KEY,
         issuer bytea NOT NULL, subject bytea NOT NULL,

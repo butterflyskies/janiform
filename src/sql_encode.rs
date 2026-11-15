@@ -1,7 +1,8 @@
 //! How the SQL stores keep values (invariant 55): instants as two
 //! columns, whole seconds and nanoseconds since the epoch, with `NULL` for
 //! never; long keys as SHA-256 digests, so a 2,048-byte client id beside an
-//! issuer and a subject stays far under the btree's row limit; scopes as
+//! issuer and a subject stays far under the btree's row limit; ids as
+//! their UTF-8 bytes, so one holding a NUL is kept; scopes as
 //! JSON text, in the order given; a `u64` compared only for equality as
 //! its 64 bits. Nothing here is Postgres's own, so a
 //! later SQLite store can keep the same shapes.
@@ -118,6 +119,13 @@ pub(crate) fn scope_text(scope: &[String]) -> String {
 /// The scope list [`scope_text`] wrote.
 pub(crate) fn scope_parse(text: &str) -> Result<Vec<String>, Undecodable> {
     serde_json::from_str(text).map_err(|_| Undecodable("a scope list"))
+}
+
+/// An id kept as its UTF-8 bytes (`bytea`), not as text, which refuses a
+/// NUL (SQLSTATE 22021) that a `String` holds; a store binds
+/// `id.as_bytes()` and reads it back with this.
+pub(crate) fn id_text(bytes: Vec<u8>) -> Result<String, Undecodable> {
+    String::from_utf8(bytes).map_err(|_| Undecodable("an id that is not UTF-8"))
 }
 
 /// A `u64` count kept in a `bigint`.
@@ -248,6 +256,16 @@ mod tests {
         }
         assert_eq!(bits(7), 7);
         assert!(count(u64::MAX).is_err());
+    }
+
+    /// An id's bytes come back as the id, a NUL included; bytes that are
+    /// not UTF-8 are refused.
+    #[test]
+    fn an_id_comes_back_from_its_bytes() {
+        for id in ["", "alice", "al\0ice", "ålice ☃ 名前", "\0"] {
+            assert_eq!(id_text(id.as_bytes().to_vec()).unwrap(), id);
+        }
+        assert!(id_text(vec![0xff]).is_err());
     }
 
     #[test]

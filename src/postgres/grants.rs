@@ -156,6 +156,11 @@ async fn lock(c: &mut PgConnection, db: &Db, kind: Kind, key: &[u8]) -> Result<(
     Ok(())
 }
 
+/// The id column `i` of `row`, kept as its UTF-8 bytes.
+fn id_col(row: &PgRow, i: usize) -> Result<String, Fail> {
+    Ok(encode::id_text(col::<Vec<u8>>(row, i)?)?)
+}
+
 fn client_key(client: &str) -> Vec<u8> {
     key(Kind::Client, &[client])
 }
@@ -280,10 +285,10 @@ async fn write(c: &mut PgConnection, db: &Db, entries: &[Revocation]) -> Result<
         .bind(seq)
         .bind(kind)
         .bind(&k)
-        .bind(issuer)
-        .bind(subject)
-        .bind(jti)
-        .bind(grant)
+        .bind(issuer.map(str::as_bytes))
+        .bind(subject.map(str::as_bytes))
+        .bind(jti.map(str::as_bytes))
+        .bind(grant.map(str::as_bytes))
         .bind(below)
         .bind(us)
         .bind(uns)
@@ -298,7 +303,8 @@ fn entry_of_row(row: &PgRow) -> Result<Revocation, Fail> {
     let kind: i16 = col(row, 0)?;
     let until = encode::join(col(row, 6)?, col(row, 7)?)?;
     let text = |i: usize, what: &'static str| -> Result<String, Fail> {
-        col::<Option<String>>(row, i)?.ok_or(Fail::Decode(what))
+        let bytes = col::<Option<Vec<u8>>>(row, i)?.ok_or(Fail::Decode(what))?;
+        Ok(encode::id_text(bytes)?)
     };
     match kind {
         0 => Ok(Revocation::Token {
@@ -335,7 +341,7 @@ async fn entry_of(
          AND (until_s, until_ns) > ($3, $4) ORDER BY seq DESC LIMIT 1",
     ))
     .bind(grant_key(grant.as_str()))
-    .bind(grant.as_str())
+    .bind(grant.as_str().as_bytes())
     .bind(now.0)
     .bind(now.1)
     .fetch_optional(&mut *c)
@@ -408,7 +414,7 @@ async fn revoke_all(
     .await?;
     let mut entries = Vec::new();
     for row in &rows {
-        let id = GrantId::new(col::<String>(row, 0)?);
+        let id = GrantId::new(id_col(row, 0)?);
         let state = state_of(col(row, 1)?)?;
         let until = encode::join_opt(col(row, 2)?, col(row, 3)?)?;
         entries.extend(grant_entry(state, until, &id, now));
@@ -692,15 +698,15 @@ async fn put_code(
          ON CONFLICT (digest) DO NOTHING",
     ))
     .bind(code.digest.as_bytes().as_slice())
-    .bind(code.client_id.as_str())
+    .bind(code.client_id.as_str().as_bytes())
     .bind(&client_h)
-    .bind(code.issuer.as_str())
-    .bind(code.subject.as_str())
+    .bind(code.issuer.as_str().as_bytes())
+    .bind(code.subject.as_str().as_bytes())
     .bind(&principal_h)
     .bind(&code.redirect_uri)
     .bind(&code.code_challenge)
     .bind(encode::scope_text(&code.scope))
-    .bind(&code.resource)
+    .bind(code.resource.as_bytes())
     .bind(es)
     .bind(ens)
     .bind(ks)
@@ -759,20 +765,20 @@ async fn take_code(
         return Ok(CodeTake::Unknown);
     };
     if col::<bool>(&row, 0)? {
-        let first = col::<Option<String>>(&row, 1)?.ok_or(Fail::Decode("a tombstone's grant"))?;
+        let first = col::<Option<Vec<u8>>>(&row, 1)?.ok_or(Fail::Decode("a tombstone's grant"))?;
         return Ok(CodeTake::Redeemed {
-            grant: GrantId::new(first),
+            grant: GrantId::new(encode::id_text(first)?),
         });
     }
     let rec = CodeRecord {
         digest: *digest,
-        client_id: ClientId::new(col::<String>(&row, 2)?),
-        issuer: IssuerId::new(col::<String>(&row, 3)?),
-        subject: SubjectId::new(col::<String>(&row, 4)?),
+        client_id: ClientId::new(id_col(&row, 2)?),
+        issuer: IssuerId::new(id_col(&row, 3)?),
+        subject: SubjectId::new(id_col(&row, 4)?),
         redirect_uri: col(&row, 5)?,
         code_challenge: col(&row, 6)?,
         scope: encode::scope_parse(&col::<String>(&row, 7)?)?,
-        resource: col(&row, 8)?,
+        resource: id_col(&row, 8)?,
         expires_at: encode::join(col(&row, 9)?, col(&row, 10)?)?,
         refresh_token: col(&row, 11)?,
     };
@@ -813,18 +819,18 @@ async fn take_code(
          ON CONFLICT (id_h) DO NOTHING",
     ))
     .bind(grant_key(grant.as_str()))
-    .bind(grant.as_str())
-    .bind(rec.client_id.as_str())
+    .bind(grant.as_str().as_bytes())
+    .bind(rec.client_id.as_str().as_bytes())
     .bind(&client_h)
-    .bind(rec.issuer.as_str())
-    .bind(rec.subject.as_str())
+    .bind(rec.issuer.as_str().as_bytes())
+    .bind(rec.subject.as_str().as_bytes())
     .bind(&principal_h)
     .bind(us)
     .bind(uns)
     .bind(fs)
     .bind(fns)
     .bind(encode::scope_text(&rec.scope))
-    .bind(&rec.resource)
+    .bind(rec.resource.as_bytes())
     .bind(encode::count(generation)?)
     .execute(&mut *c)
     .await?
@@ -836,7 +842,7 @@ async fn take_code(
     }
     sqlx::query(db.sql("UPDATE $S.codes SET redeemed = true, grant_id = $2 WHERE digest = $1"))
         .bind(d)
-        .bind(grant.as_str())
+        .bind(grant.as_str().as_bytes())
         .execute(&mut *c)
         .await?;
     Ok(CodeTake::Fresh {
@@ -931,12 +937,12 @@ async fn refresh(
     };
     let expires = encode::join(col(&row, 7)?, col(&row, 8)?)?;
     Ok(Some(RefreshView {
-        grant: GrantId::new(col::<String>(&row, 0)?),
-        client_id: ClientId::new(col::<String>(&row, 1)?),
-        subject: SubjectId::new(col::<String>(&row, 2)?),
-        issuer: IssuerId::new(col::<String>(&row, 3)?),
+        grant: GrantId::new(id_col(&row, 0)?),
+        client_id: ClientId::new(id_col(&row, 1)?),
+        subject: SubjectId::new(id_col(&row, 2)?),
+        issuer: IssuerId::new(id_col(&row, 3)?),
         scope: encode::scope_parse(&col::<String>(&row, 4)?)?,
-        resource: col(&row, 5)?,
+        resource: id_col(&row, 5)?,
         generation: encode::uncount(col(&row, 6)?)?,
         expires_at: expires.min(ends),
         grant_ends_at: ends,
@@ -968,7 +974,7 @@ async fn rotate_refresh(
     };
     let expires = encode::join(col(&row, 0)?, col(&row, 1)?)?;
     let used: bool = col(&row, 2)?;
-    let id = GrantId::new(col::<String>(&row, 3)?);
+    let id = GrantId::new(id_col(&row, 3)?);
     let state = state_of(col(&row, 4)?)?;
     let until = encode::join_opt(col(&row, 5)?, col(&row, 6)?)?;
     let ends = encode::join_opt(col(&row, 7)?, col(&row, 8)?)?;
@@ -1056,8 +1062,8 @@ async fn issue_service(
          SET live_until_s = EXCLUDED.live_until_s, live_until_ns = EXCLUDED.live_until_ns",
     ))
     .bind(&principal_h)
-    .bind(issuer.as_str())
-    .bind(subject.as_str())
+    .bind(issuer.as_str().as_bytes())
+    .bind(subject.as_str().as_bytes())
     .bind(generation)
     .bind(ls)
     .bind(lns)
@@ -1084,8 +1090,8 @@ async fn revoke_subject(
          RETURNING generation, live_until_s, live_until_ns",
     ))
     .bind(&principal_h)
-    .bind(issuer.as_str())
-    .bind(subject.as_str())
+    .bind(issuer.as_str().as_bytes())
+    .bind(subject.as_str().as_bytes())
     .fetch_one(&mut *c)
     .await?;
     let generation = encode::uncount(col(&row, 0)?)?;
