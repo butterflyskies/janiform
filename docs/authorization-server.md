@@ -2412,10 +2412,14 @@ registered method.
 
 Each has a recommendation, or, once the maintainer has decided it, the
 decision, marked **Decided**. The ADR or section named holds the
-reasoning.
+reasoning. **Rests on** names the rows of
+[`spec-matrix/`](spec-matrix/README.md) the decision rests on, then,
+after a semicolon, the decisions it depends on
+([spec-validation.md](spec-validation.md)). A blank cell has not been
+mapped yet.
 
-| # | Question | Recommendation | Where |
-|---|---|---|---|
+| # | Question | Recommendation | Where | Rests on |
+|---|---|---|---|---|
 | D1 | Which principal does an issued token name? | **Decided:** the same principal as the person's session (upstream subject and issuer, via a signed `jf_idp` claim naming a configured upstream); for service accounts `sub` = `client_id`, no `jf_idp`, no `client:` prefix; `jf_idp` ignored in external mode | ADR-0017 |
 | D2 | One store trait or two? | **Decided:** two, `GrantStore` and `SigningKeyStore`, with one compare-and-set vocabulary across both | ADR-0012 |
 | D3 | Where does the browser leg's state live? | **Decided:** in process, bounded, cookie-bound, like pending logins; codes and grants in the store, under admission caps | ADR-0012 |
@@ -2437,15 +2441,15 @@ reasoning.
 | D18 | Reuse a live session at `/authorize` | **Decided:** yes, the session's person goes straight to consent | Request flows |
 | D18a | Freshness for sensitive grants | **Decided:** an optional host maximum authentication age, by OIDC `max_age` with the signed `auth_time` verified (missing or old refused); no `prompt=login` alone; checked before remembered consent; the session records `auth_time`; increment 3 | Request flows |
 | D18b | When freshness is measured | **Decided:** against the authorization request's creation time; consent within the request lifetime (`LOGIN_TTL`); not re-evaluated on refresh; bound at initial grant: `max_age` + request lifetime | Request flows |
-| D19 | Mounting and URLs | **Decided:** endpoints fixed under the issuer (an issuer with a path advised); metadata at the root; issuer origin equals the redirect URL's; janiform owns its whole issuer prefix, so a colliding app route is shadowed, never served (how: D19a) | Components |
-| D19a | How janiform keeps its paths | **Decided:** `compose(app)`: janiform's routes first, the app as fallback; the whole issuer prefix is reserved; no startup probe | Components |
+| D19 | Mounting and URLs | **Decided:** endpoints fixed under the issuer (an issuer with a path advised); metadata at the root; issuer origin equals the redirect URL's; janiform owns its whole issuer prefix, so a colliding app route is shadowed, never served (how: D19a) | Components | `RFC8414-2-issuer`, `RFC8414-2-jwks-uri-https`, `RFC8414-3-wellknown`, `RFC8414-3-https`, `RFC8414-3.1-trailing-slash`, `RFC8414-3.3-issuer-identical` |
+| D19a | How janiform keeps its paths | **Decided:** `compose(app)`: janiform's routes first, the app as fallback; the whole issuer prefix is reserved; no startup probe | Components | `RFC8414-3-wellknown`; D19 |
 | D19b | A root issuer | **Decided:** `compose(app)` refuses an issuer with no path with a named `ConfigError`, before axum's panic; janiform alone on its own origin is supported | Components |
 | D20 | CORS for browser-based clients | **Decided:** token, revocation, key set and metadata answer CORS for any origin without credentials; never the consent routes; `WWW-Authenticate` exposed on janiform's challenges; `/mcp` CORS is the host's. ADR-0011's metadata gets the same CORS in a follow-up after #29 | Request flows, Cross-origin requests |
 | D21 | Client authentication | **Decided:** `private_key_jwt` (RFC 7523) only, in increment 2: public keys registered inline with the client, `aud` the issuer alone, `jti` single-use until `exp` through `GrantStore::use_assertion`; no fallback between methods; clients built by constructors, the method enum private, no `#[non_exhaustive]`. Shared secrets not planned unless a named client needs them. mTLS and certificate-bound tokens (RFC 8705) in increment 7 | ADR-0016; Request flows |
 | D22 | How a host validates janiform's tokens | **Decided:** `resource_server` switches to the in-process issuer when one is configured; metadata names it; upstream IdP tokens are refused from then on (clients reauthorize); a second issuer per resource not planned | Host-facing surface |
 | D23 | `resource` at client credentials | **Decided:** required, exactly one configured resource, as at the code grant; none, several or unknown is `invalid_target`; no default audience | ADR-0013 |
 | D24 | Store read per bearer request | **Decided:** none; the revocation list is read by each instance's poll or notice, not per request (D12). (Issuance reads the key store once per token, at `/token`, not per bearer request) | Request flows |
-| D25 | OpenID Connect discovery document | **Decided:** not published; janiform is not an OpenID Provider; RFC 8414 metadata only (the MCP specification, 2026-07-28, requires servers to offer at least one and clients to support both) | (this row) |
+| D25 | OpenID Connect discovery document | **Decided:** not published; janiform is not an OpenID Provider; RFC 8414 metadata only (the MCP specification, 2026-07-28, requires servers to offer at least one and clients to support both) | (this row) | `RFC8414-3-wellknown`, `RFC8414-3-registered-suffix`, `RFC8414-3-multiple-locations`, `OIDCDisc-4-publish`, `OIDCDisc-4-json`, `OIDCDisc-4-cors` |
 | D26 | Public mint function | **Decided:** none; every token comes through `/token`; internal jobs use a service account (D21) | Host-facing surface |
 | D27 | New audit points and fields | **Decided:** `Authorize`, `Token`, `Revoke` (also the host's `revoke_grant` and `revoke_subject`); `client_id`, `grant_type`, `scope`, `resource`; refusal tag `auth_stale` for D18a; each addition a listed break | Audit |
 | D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring: hard deadline 5 min; an external key set refreshed at 5 min with a 15-min hard deadline; all host-configurable, alike for both key sources; never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
@@ -2453,7 +2457,7 @@ reasoning.
 | D30 | A real store proven before release | **Decided:** Postgres, as increment 6; its contract tests in CI are a release criterion, not a gate on increments 1 to 5 | Increments |
 | D31 | What each increment proves | **Decided:** only what it builds; a test lives in the increment whose code it exercises; cross-increment contracts as their pieces land | Increments |
 | D32 | `verify_strict` scope | **Decided:** janiform's own tokens in increment 1; upstream stays on openidconnect's plain `verify` until its Core types have a built-in strictness switch (issue upstream) or a custom key type is built | Increments |
-| D33 | Client assertion algorithms | Proposed (increment 2): `EdDSA` (Ed25519) only, with `verify_strict`; registered keys are Ed25519 public keys | Request flows |
+| D33 | Client assertion algorithms | Proposed (increment 2): `EdDSA` (Ed25519) only, with `verify_strict`; registered keys are Ed25519 public keys | Request flows | `RFC8414-2-token-auth-signing-algs`, `RFC8414-2-token-auth-signing-rs256` (not met: a SHOULD) |
 | D34 | Maximum client assertion lifetime | Proposed (increment 2): `exp − now` ≤ 5 minutes, the boundary accepted; not a host setting | Request flows |
 | D35 | Where the `/token` bucket is charged | **Decided** (janiform#43): once per request that authenticates as a client, after the assertion verifies and before `use_assertion`, except a public client's code redemption, charged nothing before `take_code` and to both buckets together after a fresh take and steps 3 to 7 (D49); bounds both issued tokens and `jti` entries (≤ `I × (L + 60 s) + B`). The bucket is in the grant store (`charge_issuance`), one for the deployment; a client's share is one fixed fraction of `B` and `I` for every client; defaults 100 a second, 1,000, a tenth; over it 503 with `Retry-After` | The stores |
 | D36 | Client assertion `typ` | Proposed (increment 2): absent, `JWT` or `client-authentication+jwt`; anything else, `at+jwt` included, refused; `crit` refused | Request flows |
@@ -2472,7 +2476,7 @@ reasoning.
 | D49 | A public client's issuance charge | **Decided:** nothing before `take_code`; the deployment's bucket and the client's own share together, as every charge is, only after a fresh take and steps 3 to 7, so junk codes spend no allowance, and limiting their flood falls to the host's rate limit in front of janiform; refused there, 503 with no `Retry-After`, the code spent. Changed from "the deployment's bucket before `take_code`" by the maintainer's answer to Decision 3 (option A, Lacuna 1566628216351887361); D35's one exception | Request flows; The stores |
 | D50 | Remembered consent for a public client | **Decided:** never; a fresh authorization by a public client always shows the page (RFC 8252 section 8.6); refresh tokens unchanged; amends D13 | Request flows |
 | D51 | The authorization code's lifetime | **Decided:** 120 s, so the 60 s instance skew leaves a code at least a minute; amends D6 | Access tokens; Threats considered |
-| D52 | A provider whose `claims_supported` lacks `auth_time` under `max_age` | **Decided:** start, and warn at discovery that compatibility is unconfirmed (the list may not be exhaustive); no list, an `info` line; every sign-in still refuses a missing or stale `auth_time` | Request flows |
+| D52 | A provider whose `claims_supported` lacks `auth_time` under `max_age` | **Decided:** start, and warn at discovery that compatibility is unconfirmed (the list may not be exhaustive); no list, an `info` line; every sign-in still refuses a missing or stale `auth_time` | Request flows | `OIDCDisc-3-claims`; D18a |
 | D53 | A stale authentication at `GET /consent` | **Decided:** audited `Rejected` `auth_stale`, once per pending authorization; a refresh adds no record once one is written, and writes it again after a failed write | Request flows; Audit |
 | D54 | What the per-person code cap counts | **Decided:** a person's live codes per (person, client), not across all clients; a second, larger cap across all clients is D57's | The stores |
 | D55 | What a CIMD client may have | Proposed (increment 4), question for the maintainer: under D37 a CIMD client would have no scope and no resource, so D43 would refuse every request. The host states one ceiling for every CIMD client on the policy, `scopes([...])` and `resources([...])`, with no default, so enabling CIMD is a deliberate choice, as D9 made the default scope; the document's `scope` is ignored, and the request's is bounded by the ceiling (invariant 39) | Security invariants; ADR-0016 |
