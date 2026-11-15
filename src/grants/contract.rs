@@ -392,6 +392,11 @@ impl ContractRun {
 /// catches an add that reads, awaits and writes; a pass does not prove an
 /// add is one step (the doc of `GrantStore::add_consent_scopes`).
 ///
+/// From the review of the Postgres store: ids holding a NUL, which is
+/// UTF-8, come back unchanged through every call that keeps an id, each
+/// apart from the id it is cut to at its NUL
+/// (`ids_holding_a_nul_round_trip`; 55).
+///
 /// # Running it
 ///
 /// `open` makes a fresh,
@@ -642,6 +647,9 @@ fn cases() -> Vec<(&'static str, Case)> {
         }),
         ("values_round_trip", |s, _| {
             Box::pin(values::values_round_trip(s))
+        }),
+        ("ids_holding_a_nul_round_trip", |s, _| {
+            Box::pin(values::ids_holding_a_nul_round_trip(s))
         }),
         ("consent_remembered_across_handles", |s, _| {
             Box::pin(consent::consent_remembered_across_handles(s))
