@@ -26,7 +26,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-1.1-quotes"
@@ -40,7 +40,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 2 OpenID Provider Issuer Discovery (WebFinger) -----
 
@@ -56,7 +56,7 @@ code = ["src/oidc.rs::issuer_url"]
 test = []
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-2-csrf"
@@ -70,7 +70,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-2-rel"
@@ -84,7 +84,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-2-tls"
@@ -98,7 +98,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-2-cors"
@@ -112,7 +112,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-2-href"
@@ -126,7 +126,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-2-issuer-uri"
@@ -140,7 +140,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 2.1 Identifier Normalization -----
 
@@ -156,7 +156,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-2.1-authority"
@@ -170,7 +170,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-2.1-extension"
@@ -184,7 +184,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-2.1.1-uri-forms"
@@ -198,7 +198,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-2.1.1-userinfo-host"
@@ -212,7 +212,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-2.1.2-fragment"
@@ -226,7 +226,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-2.2.4-nested-acct"
@@ -240,7 +240,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 3 OpenID Provider Metadata -----
 
@@ -256,7 +256,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-issuer-webfinger"
@@ -270,7 +270,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-issuer-iss"
@@ -284,7 +284,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-authorization-endpoint"
@@ -298,7 +298,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-authorization-endpoint-https"
@@ -312,7 +312,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-token-endpoint"
@@ -326,7 +326,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-token-endpoint-https"
@@ -340,7 +340,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-userinfo-endpoint"
@@ -354,7 +354,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-userinfo-endpoint-https"
@@ -368,7 +368,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-jwks-uri"
@@ -382,7 +382,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-jwks-encryption"
@@ -396,7 +396,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-jwks-use"
@@ -410,7 +410,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-jwks-shared-key"
@@ -424,7 +424,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-jwks-x5c"
@@ -438,7 +438,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-jwks-x5c-match"
@@ -452,7 +452,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-jwks-no-private"
@@ -466,7 +466,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-registration-endpoint"
@@ -480,7 +480,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-scopes-supported"
@@ -494,7 +494,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-scopes-openid"
@@ -508,7 +508,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-scopes-unadvertised"
@@ -522,7 +522,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-response-types"
@@ -536,7 +536,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-response-types-dynamic"
@@ -550,7 +550,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-response-modes"
@@ -564,7 +564,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-grant-types"
@@ -578,7 +578,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-grant-types-dynamic"
@@ -592,7 +592,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-acr-values"
@@ -606,7 +606,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-subject-types"
@@ -620,7 +620,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-id-token-signing-algs"
@@ -634,7 +634,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-id-token-rs256"
@@ -648,7 +648,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-id-token-none"
@@ -662,7 +662,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-id-token-encryption-alg"
@@ -676,7 +676,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-id-token-encryption-enc"
@@ -690,7 +690,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-userinfo-signing-algs"
@@ -704,7 +704,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-userinfo-none"
@@ -718,7 +718,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-userinfo-encryption-alg"
@@ -732,7 +732,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-userinfo-encryption-enc"
@@ -746,7 +746,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-request-object-signing-algs"
@@ -760,7 +760,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-request-object-none-rs256"
@@ -774,7 +774,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-request-object-encryption-alg"
@@ -788,7 +788,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-request-object-encryption-enc"
@@ -802,7 +802,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-token-auth-methods"
@@ -816,7 +816,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-token-auth-extensions"
@@ -830,7 +830,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-token-auth-signing-algs"
@@ -844,7 +844,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-token-auth-signing-rs256"
@@ -858,7 +858,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-token-auth-signing-none"
@@ -872,7 +872,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-display-values"
@@ -886,7 +886,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-claim-types"
@@ -900,7 +900,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-claims"
@@ -914,7 +914,7 @@ code = ["src/oidc.rs::AuthTimeClaim::of", "src/oidc.rs::log_auth_time_claim"]
 test = ["tests/discovery_auth_time.rs::a_claims_supported_without_auth_time_is_a_warning_and_discovery_succeeds", "tests/discovery_auth_time.rs::no_claims_supported_is_an_info_line", "tests/discovery_auth_time.rs::a_claims_supported_with_auth_time_logs_nothing", "tests/discovery_auth_time.rs::without_a_freshness_requirement_nothing_is_logged"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-service-documentation"
@@ -928,7 +928,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-claims-locales"
@@ -942,7 +942,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-ui-locales"
@@ -956,7 +956,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-claims-parameter"
@@ -970,7 +970,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-request-parameter"
@@ -984,7 +984,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-request-uri-parameter"
@@ -998,7 +998,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-require-request-uri-registration"
@@ -1012,7 +1012,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-require-request-uri-registration-true"
@@ -1026,7 +1026,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-op-policy-uri"
@@ -1040,7 +1040,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-op-policy-uri-display"
@@ -1054,7 +1054,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-op-tos-uri"
@@ -1068,7 +1068,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-op-tos-uri-display"
@@ -1082,7 +1082,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-cors-endpoints"
@@ -1096,7 +1096,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-cors-authorization-endpoint"
@@ -1110,7 +1110,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-3-additional"
@@ -1124,7 +1124,7 @@ code = ["src/oidc.rs::supports_s256", "src/oidc.rs::Oidc::discover"]
 test = ["src/oidc.rs::s256_is_required_only_when_methods_are_listed"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 4 Obtaining OpenID Provider Configuration Information -----
 
@@ -1140,7 +1140,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-4-json"
@@ -1154,7 +1154,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-4-cors"
@@ -1168,7 +1168,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 4.1 OpenID Provider Configuration Request -----
 
@@ -1184,7 +1184,7 @@ code = ["src/oidc.rs::discover"]
 test = []
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-4.1-trailing-slash"
@@ -1198,7 +1198,7 @@ code = ["src/oidc.rs::discover"]
 test = []
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 4.2 OpenID Provider Configuration Response -----
 
@@ -1214,7 +1214,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-4.2-other-claims"
@@ -1228,7 +1228,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-4.2-zero-elements"
@@ -1242,7 +1242,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 4.3 OpenID Provider Configuration Validation -----
 
@@ -1258,7 +1258,7 @@ code = ["src/oidc.rs::discover", "src/oidc.rs::Oidc::discover"]
 test = []
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-4.3-issuer"
@@ -1272,7 +1272,7 @@ code = ["src/oidc.rs::discover"]
 test = []
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-4.3-iss"
@@ -1282,11 +1282,11 @@ requirement = "An ID token whose iss is not the discovered issuer is refused"
 level = "MUST"
 applies = "yes"
 decisions = []
-code = ["src/oidc.rs::Oidc::discover"]
+code = ["src/oidc.rs::Oidc::discover", "src/jwks.rs::Keys::verifier", "src/jwks.rs::Keys::verify"]
 test = ["tests/oidc_negative.rs::a_token_from_another_issuer_is_refused"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 5 String Operations -----
 
@@ -1298,11 +1298,13 @@ requirement = "The RP compares configuration strings by the steps that follow"
 level = "MUST"
 applies = "yes"
 decisions = []
-code = []
+code = ["src/oidc.rs::discover"]
 test = []
-status = "open"
+# openidconnect 4.0.1 compares issuers by plain string equality (macros.rs:423,
+# discovery/mod.rs:383); nothing in src normalises.
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-5-no-normalization"
@@ -1312,11 +1314,12 @@ requirement = "No Unicode normalisation before comparing"
 level = "MUST NOT"
 applies = "yes"
 decisions = []
-code = []
+code = ["src/oidc.rs::discover"]
 test = []
-status = "open"
+# No Unicode normalisation in src or Cargo.toml; openidconnect 4.0.1 compares the strings as given.
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-5-code-point-equality"
@@ -1326,11 +1329,12 @@ requirement = "Strings are equal only code point for code point"
 level = "MUST"
 applies = "yes"
 decisions = []
-code = []
+code = ["src/oidc.rs::discover"]
 test = []
-status = "open"
+# openidconnect 4.0.1's PartialEq on its URL newtypes is String equality (macros.rs:423).
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 6 Implementation Considerations -----
 
@@ -1344,9 +1348,10 @@ applies = "yes"
 decisions = []
 code = []
 test = []
-status = "open"
+# Not met while OIDCDisc-7.1-confidentiality is.
+status = "not met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 7 Security Considerations -----
 
@@ -1362,7 +1367,7 @@ code = ["src/oidc.rs::provider_client"]
 test = []
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-7.1-bcp195"
@@ -1374,9 +1379,10 @@ applies = "yes"
 decisions = []
 code = ["src/oidc.rs::provider_client"]
 test = []
+# Open: rustls's defaults have not been audited against BCP 195.
 status = "open"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-7.1-confidentiality"
@@ -1386,11 +1392,14 @@ requirement = "Discovery runs over TLS with an authenticated-encryption ciphersu
 level = "MUST"
 applies = "yes"
 decisions = []
-code = ["src/oidc.rs::provider_client"]
+code = ["src/oidc.rs::issuer_url", "src/oidc.rs::provider_client"]
 test = []
-status = "open"
+# An http upstream issuer is accepted: issuer_url has no scheme check and provider_client
+# sets no https_only, unlike src/issuer.rs::check_issuer and the CIMD transport. The tests
+# discover over plain http, so a fix wants CIMD's loopback allowance.
+status = "not met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-7.1-cert-check"
@@ -1402,9 +1411,10 @@ applies = "yes"
 decisions = []
 code = ["src/oidc.rs::provider_client"]
 test = []
-status = "open"
+# Nothing in src turns verification off (no danger_accept_invalid_certs); reqwest with rustls verifies by default.
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-7.2-cert-check"
@@ -1416,9 +1426,10 @@ applies = "yes"
 decisions = []
 code = ["src/oidc.rs::provider_client"]
 test = []
-status = "open"
+# As OIDCDisc-7.1-cert-check: discovery goes through provider_client.
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-7.2-issuer-match"
@@ -1432,7 +1443,7 @@ code = ["src/oidc.rs::discover", "src/oidc.rs::Oidc::discover"]
 test = ["tests/oidc_negative.rs::a_token_from_another_issuer_is_refused"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 8.2.1 OAuth Authorization Server Metadata Registry Contents -----
 
@@ -1448,4 +1459,4 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"

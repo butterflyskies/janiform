@@ -22,7 +22,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 2 Authorization Server Metadata -----
 
@@ -38,7 +38,7 @@ code = ["src/issuer.rs::check_issuer", "src/issuer.rs::AuthorizationServer::meta
 test = ["src/issuer.rs::the_issuer_is_https_on_the_redirect_urls_origin_and_not_the_upstream", "tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-authorization-endpoint"
@@ -52,7 +52,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = ["tests/authorize_endpoint.rs::the_metadata_advertises_the_authorization_endpoint_and_public_clients", "tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-token-endpoint"
@@ -66,7 +66,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-jwks-uri"
@@ -80,7 +80,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-jwks-uri-https"
@@ -94,7 +94,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata", "src/issuer.rs::check_is
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set", "src/issuer.rs::the_issuer_is_https_on_the_redirect_urls_origin_and_not_the_upstream"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-jwks-encryption"
@@ -108,7 +108,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-jwks-use"
@@ -122,7 +122,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-registration-endpoint"
@@ -136,7 +136,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-scopes-supported"
@@ -145,12 +145,12 @@ text = "RECOMMENDED. JSON array containing a list of the OAuth 2.0 [RFC6749] \"s
 requirement = "The metadata lists the scopes the server supports"
 level = "RECOMMENDED"
 applies = "yes"
-decisions = []
+decisions = ["ADR-0015"]
 code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-scopes-unadvertised"
@@ -164,7 +164,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-response-types"
@@ -178,7 +178,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set", "tests/authorize_endpoint.rs::the_metadata_advertises_the_authorization_endpoint_and_public_clients"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-response-modes"
@@ -188,11 +188,13 @@ requirement = "The metadata may list response modes; omitted, the clause's next 
 level = "OPTIONAL"
 applies = "yes"
 decisions = []
-code = ["src/issuer.rs::AuthorizationServer::metadata"]
+code = ["src/issuer.rs::AuthorizationServer::metadata", "src/consent.rs::to_client"]
 test = []
-status = "open"
+# Omitted, the default is query and fragment; every redirect to the client goes out in the
+# query (src/consent.rs::to_client). Publishing ["query"] would meet it.
+status = "not met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-grant-types"
@@ -201,12 +203,14 @@ text = "OPTIONAL. JSON array containing a list of the OAuth 2.0 grant type value
 requirement = "The metadata may list the grant types the server supports"
 level = "OPTIONAL"
 applies = "yes"
-decisions = []
+decisions = ["D11"]
 code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::check"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set", "tests/authorize_endpoint.rs::the_metadata_advertises_the_authorization_endpoint_and_public_clients"]
+# The cited tests assert today's list, which leaves out refresh_token (served at
+# src/token.rs::check); they pin the gap, not the requirement.
 status = "partly"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-token-auth-methods"
@@ -215,12 +219,12 @@ text = "OPTIONAL. JSON array containing a list of client authentication methods 
 requirement = "The metadata may list the token endpoint's client authentication methods; omitted, the default is client_secret_basic"
 level = "OPTIONAL"
 applies = "yes"
-decisions = []
+decisions = ["D21"]
 code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set", "tests/authorize_endpoint.rs::the_metadata_advertises_the_authorization_endpoint_and_public_clients"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-token-auth-signing-algs"
@@ -229,12 +233,12 @@ text = "OPTIONAL. JSON array containing a list of the JWS signing algorithms (\"
 requirement = "The metadata may list the algorithms accepted for client assertions at the token endpoint"
 level = "OPTIONAL"
 applies = "yes"
-decisions = ["D33"]
+decisions = ["D21", "D33"]
 code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-token-auth-signing-present"
@@ -248,7 +252,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-token-auth-signing-rs256"
@@ -258,11 +262,11 @@ requirement = "The token endpoint accepts RS256 client assertions"
 level = "SHOULD"
 applies = "yes"
 decisions = ["D33"]
-code = []
+code = ["src/token.rs::authenticate"]
 test = []
 status = "not met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-token-auth-signing-none"
@@ -276,7 +280,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-service-documentation"
@@ -290,7 +294,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-ui-locales"
@@ -304,7 +308,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-op-policy-uri"
@@ -318,7 +322,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-op-policy-uri-display"
@@ -332,7 +336,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-op-tos-uri"
@@ -346,7 +350,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-op-tos-uri-display"
@@ -360,21 +364,25 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-revocation-endpoint"
 clause = "§2, `revocation_endpoint`"
 text = "OPTIONAL. URL of the authorization server's OAuth 2.0 revocation endpoint [RFC7009]."
-requirement = "The metadata may name the revocation endpoint"
+requirement = "The metadata names the revocation endpoint janiform serves; /revoke is routed but not advertised"
 level = "OPTIONAL"
 applies = "yes"
-decisions = []
+decisions = ["D12"]
 code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::issuer_router"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
-status = "open"
+# If revocation_endpoint is advertised, RFC8414-2-revocation-auth-methods and
+# -revocation-auth-signing-algs become not met as they stand: omitted, the methods default
+# to client_secret_basic, which /revoke refuses (src/token.rs::authenticate), and no
+# algorithm list says EdDSA. tests/token_endpoint.rs asserts the absence today.
+status = "not met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-revocation-auth-methods"
@@ -384,11 +392,13 @@ requirement = "The metadata may list the revocation endpoint's client authentica
 level = "OPTIONAL"
 applies = "yes"
 decisions = []
-code = []
+code = ["src/token.rs::revocation", "src/token.rs::authenticate"]
 test = []
-status = "open"
+# Met only while revocation_endpoint is unadvertised: then no client reads the default.
+# See RFC8414-2-revocation-endpoint.
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-revocation-auth-signing-algs"
@@ -398,11 +408,12 @@ requirement = "The metadata may list the algorithms accepted for client assertio
 level = "OPTIONAL"
 applies = "yes"
 decisions = []
-code = []
+code = ["src/token.rs::revocation", "src/token.rs::authenticate"]
 test = []
-status = "open"
+# Met only while revocation_endpoint is unadvertised. See RFC8414-2-revocation-endpoint.
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-revocation-auth-signing-present"
@@ -412,11 +423,12 @@ requirement = "With private_key_jwt listed for revocation, its assertion algorit
 level = "MUST"
 applies = "yes"
 decisions = []
-code = []
+code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = []
-status = "open"
+# Vacuous today: no revocation methods are listed, so the condition never holds.
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-revocation-auth-signing-none"
@@ -426,11 +438,12 @@ requirement = "The revocation assertion algorithm list never holds none"
 level = "MUST NOT"
 applies = "yes"
 decisions = []
-code = []
+code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::authenticate"]
 test = []
-status = "open"
+# No list is published; /revoke refuses any assertion algorithm but EdDSA.
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-introspection-endpoint"
@@ -444,7 +457,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-introspection-auth-methods"
@@ -458,7 +471,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-introspection-auth-methods-omitted"
@@ -472,7 +485,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-introspection-auth-signing-algs"
@@ -486,7 +499,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-introspection-auth-signing-present"
@@ -500,7 +513,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-introspection-auth-signing-none"
@@ -514,7 +527,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-code-challenge-methods"
@@ -526,9 +539,11 @@ applies = "yes"
 decisions = ["ADR-0002"]
 code = ["src/issuer.rs::AuthorizationServer::metadata", "src/oidc.rs::supports_s256"]
 test = ["tests/authorize_endpoint.rs::the_metadata_advertises_the_authorization_endpoint_and_public_clients", "src/oidc.rs::s256_is_required_only_when_methods_are_listed"]
+# src/oidc.rs::s256_is_required_only_when_methods_are_listed asserts ADR-0002's reading
+# (an omitted list passes), the gap, not the requirement's reading.
 status = "partly"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-additional"
@@ -537,12 +552,12 @@ text = "Additional authorization server metadata parameters MAY also be used."
 requirement = "The metadata may carry parameters defined elsewhere"
 level = "MAY"
 applies = "yes"
-decisions = []
+decisions = ["D58"]
 code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::metadata"]
 test = ["tests/authorize_endpoint.rs::the_metadata_advertises_the_authorization_endpoint_and_public_clients"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 2.1 Signed Authorization Server Metadata -----
 
@@ -558,7 +573,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2.1-signed-jws-iss"
@@ -572,7 +587,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2.1-signed-ignore"
@@ -586,7 +601,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2.1-signed-precedence"
@@ -600,7 +615,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2.1-signed-member"
@@ -614,7 +629,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2.1-signed-not-nested"
@@ -628,7 +643,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 3 Obtaining Authorization Server Metadata -----
 
@@ -644,7 +659,7 @@ code = ["src/lib.rs::Janiform::compose", "src/token.rs::metadata_router", "src/t
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set", "tests/token_endpoint.rs::the_issuer_prefix_is_janiforms_whatever_the_app_routes"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-3-https"
@@ -658,7 +673,7 @@ code = ["src/issuer.rs::check_issuer", "src/lib.rs::Janiform::compose"]
 test = ["src/issuer.rs::the_issuer_is_https_on_the_redirect_urls_origin_and_not_the_upstream"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-3-registered-suffix"
@@ -672,7 +687,7 @@ code = ["src/token.rs::AUTHORIZATION_SERVER_METADATA_PATH"]
 test = []
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-3-app-suffix"
@@ -686,7 +701,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-3-multiple-locations"
@@ -700,7 +715,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 3.1 Authorization Server Metadata Request -----
 
@@ -716,7 +731,7 @@ code = ["src/token.rs::metadata_router"]
 test = ["tests/token_endpoint.rs::methods_and_preflights_on_the_endpoints", "tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-3.1-trailing-slash"
@@ -730,7 +745,7 @@ code = ["src/lib.rs::Janiform::compose"]
 test = ["tests/token_endpoint.rs::compose_refuses_an_issuer_it_cannot_route", "tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 3.2 Authorization Server Metadata Response -----
 
@@ -746,7 +761,7 @@ code = ["src/token.rs::metadata", "src/token.rs::json_text"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-3.2-other-claims"
@@ -755,12 +770,12 @@ text = "Other claims MAY also be returned."
 requirement = "The response may hold members beyond §2's"
 level = "MAY"
 applies = "yes"
-decisions = []
+decisions = ["D58"]
 code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::metadata"]
 test = ["tests/authorize_endpoint.rs::the_metadata_advertises_the_authorization_endpoint_and_public_clients"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-3.2-zero-elements"
@@ -769,12 +784,12 @@ text = "Claims with zero elements MUST be omitted from the response."
 requirement = "An empty array is left out of the metadata, not sent as []"
 level = "MUST"
 applies = "yes"
-decisions = []
+decisions = ["ADR-0015"]
 code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = []
 status = "not met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 3.3 Authorization Server Metadata Validation -----
 
@@ -790,7 +805,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata", "src/lib.rs::Janiform::c
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set", "tests/token_endpoint.rs::the_issuer_prefix_is_janiforms_whatever_the_app_routes"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-3.3-mismatch-unused"
@@ -804,7 +819,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 4 String Operations -----
 
@@ -820,7 +835,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-4-no-normalization"
@@ -834,7 +849,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-4-code-point-equality"
@@ -848,7 +863,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 6 Security Considerations -----
 
@@ -862,9 +877,10 @@ applies = "yes"
 decisions = []
 code = ["src/issuer.rs::check_issuer"]
 test = []
+# Open: TLS is terminated by the host, outside janiform.
 status = "open"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-6.1-tls12"
@@ -876,9 +892,10 @@ applies = "yes"
 decisions = []
 code = []
 test = []
+# Open: TLS is terminated by the host, outside janiform.
 status = "open"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-6.1-client-cert-check"
@@ -892,7 +909,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-6.1-confidentiality"
@@ -904,9 +921,10 @@ applies = "yes"
 decisions = []
 code = []
 test = []
+# Open: TLS is terminated by the host, outside janiform.
 status = "open"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-6.2-client-cert-check"
@@ -920,7 +938,7 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-6.2-client-issuer-match"
@@ -934,4 +952,4 @@ code = []
 test = []
 status = ""
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
