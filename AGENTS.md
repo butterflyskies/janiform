@@ -618,10 +618,10 @@ cargo deny check                                      # advisories, bans, licens
   isolated from real identities and production credentials"
   (`docs/design.md`, "Acceptance cases"). `APP_SECRET` in `tests/common/dex.rs` is a throwaway
   that only the test Dex sees. Never put a real credential in a test.
-- **Known gaps:** one part of ADR-0005 step 6, ID-token expiry, has no
-  test of its own. It relies on openidconnect's defaults (ADR-0005). A PR
-  that adds that test is welcome. Do not claim coverage that does not
-  exist. The audience check is covered: `bad_claims_with_a_known_kid_are_not_fetched`
+- **ID-token expiry:** `id_token_expiry_is_enforced_on_the_host_clock` in
+  `tests/oidc_negative.rs` tests a correctly signed token before, at and
+  after expiry, including refusal without a saved session or usable cookie.
+  The audience check is covered: `bad_claims_with_a_known_kid_are_not_fetched`
   (`tests/oidc_jwks_refresh.rs`) sends a wrong audience, a wrong issuer and
   a wrong nonce through the controlled provider's callback, and expects
   each refused by the verifier. Its unknown-kid twin checks only that such
