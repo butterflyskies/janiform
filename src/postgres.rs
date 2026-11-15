@@ -80,18 +80,28 @@ const ATTEMPTS: usize = 3;
 ///
 /// The URL is libpq's form, `postgres://user:password@host:port/database`
 /// with query parameters such as `sslmode`. Janiform builds the pool and
-/// the TLS from it, with sqlx. Where the URL leaves a field out, sqlx fills
-/// it as libpq clients do, from the `PG*` environment variables (`PGHOST`,
-/// `PGUSER`, `PGPASSWORD`, `PGSSLROOTCERT`, `PGOPTIONS` and the others)
-/// and, with no password set, from `PGPASSFILE` or `~/.pgpass`: the one
-/// place janiform reads the environment or a file, and only with this
-/// feature (the multi-instance runbook). A URL that names every field it
-/// needs reads neither.
+/// the TLS from it, with sqlx: the one place janiform reads the
+/// environment or a file, and only with this feature (the multi-instance
+/// runbook).
+///
+/// sqlx starts every URL from the `PG*` environment variables (`PGHOST`,
+/// `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSWORD`,
+/// `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME`,
+/// `PGOPTIONS`), whatever the URL names, and then sets each field the URL
+/// names in place of its variable, with two differences: the URL's
+/// `options` are added after `PGOPTIONS`, not put in its place, and a
+/// variable whose field the URL leaves out stays, so `PGSSLCERT` and
+/// `PGSSLKEY` give a client certificate the URL never named. With no
+/// password from the URL or `PGPASSWORD`, sqlx reads it from
+/// `PGPASSFILE` or `~/.pgpass`. So no URL keeps the environment out; a
+/// URL with a password reads no password file.
 ///
 /// TLS: a URL that names no `sslmode` is connected with `verify-full`,
-/// the server's certificate checked against the platform's roots and the
-/// host name, whatever `PGSSLMODE` says; a Unix socket is connected as it
-/// is. A URL that names `sslmode` gets what it names, `disable` included.
+/// whatever `PGSSLMODE` says: the server's certificate is checked against
+/// the platform's roots, and any root the URL's `sslrootcert` or
+/// `PGSSLROOTCERT` names, and against the host name. A Unix socket gets
+/// `PGSSLMODE`'s mode, or `prefer`. A URL that names `sslmode` gets what
+/// it names, `disable` included.
 ///
 /// A query parameter sqlx does not read (libpq's `sslpassword`, say) is
 /// refused, [`PostgresError::UrlParameter`]: sqlx would log its value.

@@ -22,14 +22,22 @@ Janiform is a library. It reads no file, environment variable or flag:
 every setting below is a builder call in the host's code
 (`AuthorizationServerConfig::with_*`, `ProviderConfig::with_*`), with
 one exception. With the `postgres` feature, the stores connect with
-sqlx, which fills each field the URL given to `PostgresConfig::new`
-leaves out from the `PG*` environment variables (`PGHOST`, `PGUSER`,
-`PGPASSWORD`, `PGSSLROOTCERT`, `PGOPTIONS` and the others) and, with no
-password set, from `PGPASSFILE` or `~/.pgpass`, as libpq clients do.
-The maintainer accepted this for that feature only (ADR-0012, as
-amended). A URL that names every field it needs reads neither; `sslmode`
-is never taken from the environment (a URL naming none is connected
-`verify-full`). A host
+sqlx, which starts the URL given to `PostgresConfig::new` from the
+`PG*` environment variables (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`,
+`PGDATABASE`, `PGPASSWORD`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`,
+`PGSSLKEY`, `PGAPPNAME`, `PGOPTIONS`) and sets each field the URL names
+in place of its variable, as libpq clients do. The maintainer accepted
+this for that feature only (ADR-0012, as amended). No URL keeps the
+environment out: the URL's `options` are added after `PGOPTIONS`, not
+put in its place; a variable whose field the URL leaves out stays, so
+`PGSSLCERT` and `PGSSLKEY` give a client certificate the URL never
+named, and `PGSSLROOTCERT` a root trusted beside the platform's; and
+with no password from the URL or `PGPASSWORD`, sqlx reads one from
+`PGPASSFILE` or `~/.pgpass`; a URL with a password reads neither. A URL
+naming no `sslmode` is connected `verify-full`, whatever `PGSSLMODE`
+says, except over a Unix socket, which takes `PGSSLMODE`'s mode, or
+`prefer`. An operator who wants none of this unsets the `PG*` variables
+in the host's environment. A host
 that layers configuration from files, env and args (for example with
 Figment) maps its keys to those calls. Which settings reach the operator
 is the integrator's choice; the "Who" column below gives a recommendation.
