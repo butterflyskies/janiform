@@ -242,7 +242,14 @@ fail-closed refusals are 503 and not an invalid token (D12).
 The issuance limit (D12a) is reached: `/token` over the deployment's
 bucket or its client's share, or `/revoke` with an access token over
 its client's share. The audit record is `Rejected`, tagged
-`issuance_limit`. A `/token` client retries after `Retry-After`. One
+`issuance_limit`. A `/token` client retries after `Retry-After`. The
+exception is a public client's code redemption, charged only once its
+code is taken and checked (D49): refused there, the code is spent and
+its grant revoked, so the 503 has no `Retry-After` and no body, and is
+tagged `issuance_limit_code_spent` (`issuance_clock_code_spent` when
+the clock is disputed, below). The same request sent again is
+`invalid_grant`, audited `code_reused`; the client starts the
+authorization again. One
 client answered 503 while others are issued tokens is over its share:
 a client misbehaving, or a captured assertion being replayed until its
 `exp` (D35). While the replays go on they can keep its share empty;
@@ -251,7 +258,8 @@ when its share has regained a charge. An instance whose clock is behind
 another's by up to 60 s can also wait up to that much longer for a
 bucket the other emptied; `Retry-After` counts it.
 
-If one instance's requests all answer 503 audited `issuance_clock`,
+If one instance's requests all answer 503 audited `issuance_clock`
+(`issuance_clock_code_spent` for a public client's code redemption),
 and it logs "issuance clock disputed" with `behind_secs`, the grant
 store's clock and that instance's disagree by more than 60 s (D35).
 Either that instance is behind, or another instance is far ahead and
@@ -269,7 +277,7 @@ If every instance is behind the store's clock and each restarts faster
 than every 60 s (a crash loop), none is ever given way to: each
 restart is a new instance id, so its dispute begins again. The
 deployment fails closed, every `/token` request answering 503
-`issuance_clock`, until one instance stays up for a minute of dispute
+`issuance_clock` (or `issuance_clock_code_spent`), until one instance stays up for a minute of dispute
 or a clock is fixed. Stop the crash loop first. (A crash-looping
 instance whose clock also flaps by 60 s to 120 s while disputed is the
 exception: each new process starts with no cooldown, so it can be given
@@ -285,7 +293,7 @@ entry is always written while it has live tokens.
 
 - Clock drift between instances (above 60 s, fresh tokens are refused
   elsewhere, and `/token` on one side answers 503 `issuance_clock`
-  while the issuance limit's bound loosens by up to `B` each time the
+  or `issuance_clock_code_spent` while the issuance limit's bound loosens by up to `B` each time the
   store gives way: at most once a minute per instance far off, on its
   own clock, so up to `N` × `B` a minute for `N` such instances, each
   restart counting as a new one).
