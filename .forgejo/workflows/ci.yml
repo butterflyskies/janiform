@@ -14,13 +14,7 @@ permissions: {}
 
 jobs:
   linux:
-    # TEMPORARY pin, to be put back to `docker`. Two runners carry `docker`;
-    # on 60776f82 Dex takes 26 s and more to start and the helper's 30 s
-    # startup deadline fails the run (CI runs 291 and 293), while 6f21bb94
-    # passes (290 and 292). `docs-release` is a label only 6f21bb94 carries,
-    # with the same job image. Remove this when 60776f82's slowness is
-    # explained or fixed; the deadline stays at 30 s so it keeps reporting.
-    runs-on: docs-release
+    runs-on: docker
     permissions:
       contents: read
     steps:
