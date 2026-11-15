@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -97,6 +97,7 @@ pub const KIDS: [&str; KEYS] = [KID, "rotated-1", "rotated-2"];
 struct Inner {
     issuer: String,
     mode: Mutex<Mode>,
+    token_time: Mutex<Option<SystemTime>>,
     /// The nonce each issued code was sent with.
     nonces: Mutex<HashMap<String, String>>,
     codes: AtomicUsize,
@@ -158,6 +159,7 @@ impl FakeIdp {
         let inner = Arc::new(Inner {
             issuer: issuer.clone(),
             mode: Mutex::new(Mode::Good),
+            token_time: Mutex::new(None),
             nonces: Mutex::new(HashMap::new()),
             codes: AtomicUsize::new(0),
             keys: KIDS.iter().map(|kid| key(kid)).collect(),
@@ -194,6 +196,12 @@ impl FakeIdp {
 
     pub fn set_mode(&self, mode: Mode) {
         *self.inner.mode.lock().unwrap() = mode;
+    }
+
+    /// Pins ID-token issuance time; expiry remains five minutes later.
+    /// Unset providers keep using real time, as Dex does.
+    pub fn set_token_time(&self, at: SystemTime) {
+        *self.inner.token_time.lock().unwrap() = Some(at);
     }
 
     /// Makes ID tokens carry `auth_time` (seconds after the epoch), or
@@ -448,7 +456,12 @@ async fn token(State(idp): State<Arc<Inner>>, body: String) -> axum::response::R
         Mode::WrongAudience => "another-client".to_string(),
         _ => CLIENT_ID.to_string(),
     };
-    let now = Utc::now();
+    let now = idp
+        .token_time
+        .lock()
+        .unwrap()
+        .map(chrono::DateTime::<Utc>::from)
+        .unwrap_or_else(Utc::now);
     let claims = CoreIdTokenClaims::new(
         IssuerUrl::new(issuer).unwrap(),
         vec![Audience::new(audience)],

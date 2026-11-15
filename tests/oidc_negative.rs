@@ -1,6 +1,9 @@
 //! ID tokens a real provider will not produce, from a controlled provider:
 //! each must be refused at the callback, while the same provider's correct
 //! token signs the user in.
+//!
+//! Expiry mutant: move the full verifier's time back one second. The
+//! at-expiry case must fail by signing in instead of refusing the token.
 
 mod common;
 
@@ -30,6 +33,55 @@ async fn control_a_correct_token_signs_in() {
     let mut b = Browser::default();
     assert_eq!(login(&idp, &app, &mut b).await, StatusCode::SEE_OTHER);
     assert_eq!(b.whoami(&app).await, Ok(SUBJECT.to_string()));
+}
+
+#[tokio::test]
+async fn id_token_expiry_is_enforced_on_the_host_clock() {
+    use janiform::{LOGIN_COOKIE, LOGIN_TTL, SESSION_COOKIE};
+    use std::time::{Duration, SystemTime};
+
+    // Far from real time: a verifier that ignores the host clock cannot
+    // pass the positive control by luck. Only callback time varies; every
+    // token has the provider's published signature, issuer, audience and
+    // this login's nonce, with iat=t0 and exp=t0+300s.
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    for seconds in [299, 300, 301] {
+        let (idp, app) = setup().await;
+        idp.set_token_time(t0);
+        app.clock.set(t0);
+        let mut b = Browser::default();
+        let authorize = b.start_login(&app).await;
+        assert!(b.cookies.contains_key(LOGIN_COOKIE));
+        let callback = idp.sign_in(&authorize).await;
+        let elapsed = Duration::from_secs(seconds);
+        assert!(elapsed < LOGIN_TTL, "the pending login must still be live");
+        app.clock.advance(elapsed);
+        let response = b.get(&app, &callback).await;
+        let set_cookies: Vec<_> = response
+            .headers()
+            .get_all(http::header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert!(set_cookies.iter().any(|value| {
+            value.starts_with(&format!("{LOGIN_COOKIE}=;")) && value.contains("Max-Age=0")
+        }));
+        assert!(!b.cookies.contains_key(LOGIN_COOKIE));
+        if seconds < 300 {
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(app.store.saves(), 1);
+            assert!(b.cookies.contains_key(SESSION_COOKIE));
+            assert_eq!(b.whoami(&app).await, Ok(SUBJECT.to_string()));
+        } else {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(app.store.saves(), 0);
+            assert!(!set_cookies
+                .iter()
+                .any(|value| value.starts_with(&format!("{SESSION_COOKIE}="))));
+            assert!(!b.cookies.contains_key(SESSION_COOKIE));
+            assert_eq!(b.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
+        }
+    }
 }
 
 #[tokio::test]
