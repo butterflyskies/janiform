@@ -30,7 +30,12 @@ release has to change.
   on it. `migrate` never drops data.
   The tables live in the schema `janiform` unless `with_schema` names
   another. `with_max_connections`, `with_statement_timeout`,
-  `with_lock_timeout` and `with_acquire_timeout` bound each store; the
+  `with_lock_timeout`, `with_acquire_timeout` and `with_call_timeout`
+  bound each store. The call timeout (`DEFAULT_POSTGRES_CALL_TIMEOUT`,
+  10 s) bounds each attempt of a call from the wait for a connection to
+  its commit, so a connection whose server stops answering fails the
+  call (`PostgresError::Backend`, `timed out`) and is closed, not
+  returned to the pool; a timed-out attempt is never run again. The
   grant store's caps are set as `MemoryGrantStore`'s
   (`with_caps` and the others). A host that keeps its signing keys in the
   Postgres key store has the private seeds, unencrypted, in that

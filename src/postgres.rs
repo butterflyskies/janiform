@@ -27,6 +27,7 @@
 use std::time::Duration;
 
 use sha2::Digest as _;
+use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, PgConnection, PgPool, Row as _};
 
@@ -70,6 +71,14 @@ pub const DEFAULT_POSTGRES_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// the host sets it ([`PostgresConfig::with_acquire_timeout`]).
 pub const DEFAULT_POSTGRES_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long one attempt of a store's call may take, from waiting for its
+/// connection to its commit or rollback, unless the host sets it
+/// ([`PostgresConfig::with_call_timeout`]). Janiform sets no timeout on a
+/// store's call, and the `GrantStore` trait leaves the bound to a store
+/// that can stall (ADR-0012); the statement and lock timeouts are the
+/// server's, and do not end a call whose connection stops answering.
+pub const DEFAULT_POSTGRES_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How many times a call runs its transaction when Postgres answers a
 /// serialization failure (`40001`) or a deadlock (`40P01`), before it
 /// answers the error.
@@ -106,6 +115,17 @@ const ATTEMPTS: usize = 3;
 /// A query parameter sqlx does not read (libpq's `sslpassword`, say) is
 /// refused, [`PostgresError::UrlParameter`]: sqlx would log its value.
 ///
+/// Each attempt of a store's call, from waiting for its connection to its
+/// commit or rollback, is bounded by the call timeout
+/// ([`DEFAULT_POSTGRES_CALL_TIMEOUT`], [`PostgresConfig::with_call_timeout`]).
+/// The `GrantStore` trait puts the bound on a store that can stall, and a
+/// connection whose server stops answering is one: the server's statement
+/// and lock timeouts do not end that wait (ADR-0012). An attempt past the
+/// bound is [`PostgresError::Backend`] with the code `timed out`, never an
+/// answer of the contract and never run again, since its commit may have
+/// reached the server; its connection is closed, not returned to the
+/// pool.
+///
 /// `Debug` shows the schema and the settings, never the URL, which can
 /// carry a password.
 #[derive(Clone)]
@@ -116,6 +136,7 @@ pub struct PostgresConfig {
     statement_timeout: Duration,
     lock_timeout: Duration,
     acquire_timeout: Duration,
+    call_timeout: Duration,
 }
 
 impl std::fmt::Debug for PostgresConfig {
@@ -127,6 +148,7 @@ impl std::fmt::Debug for PostgresConfig {
             .field("statement_timeout", &self.statement_timeout)
             .field("lock_timeout", &self.lock_timeout)
             .field("acquire_timeout", &self.acquire_timeout)
+            .field("call_timeout", &self.call_timeout)
             .finish()
     }
 }
@@ -235,6 +257,7 @@ impl PostgresConfig {
             statement_timeout: DEFAULT_POSTGRES_STATEMENT_TIMEOUT,
             lock_timeout: DEFAULT_POSTGRES_LOCK_TIMEOUT,
             acquire_timeout: DEFAULT_POSTGRES_ACQUIRE_TIMEOUT,
+            call_timeout: DEFAULT_POSTGRES_CALL_TIMEOUT,
         }
     }
 
@@ -272,6 +295,15 @@ impl PostgresConfig {
     /// of [`DEFAULT_POSTGRES_ACQUIRE_TIMEOUT`].
     pub fn with_acquire_timeout(mut self, timeout: Duration) -> Self {
         self.acquire_timeout = timeout;
+        self
+    }
+
+    /// Each attempt of a store's call, from waiting for its connection to
+    /// its commit or rollback, bounded by `timeout`, in place of
+    /// [`DEFAULT_POSTGRES_CALL_TIMEOUT`]. An attempt past it fails, is not
+    /// run again, and closes its connection.
+    pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
         self
     }
 
@@ -410,21 +442,33 @@ impl PostgresConfig {
         Ok(options.disable_statement_logging())
     }
 
-    async fn connect(&self) -> Result<Db, PostgresError> {
-        let schema = Schema::new(&self.schema)?;
-        let options = self.options()?;
-        let pool = PgPoolOptions::new()
+    /// A store's pool, as this config bounds it.
+    fn pool_options(&self) -> PgPoolOptions {
+        PgPoolOptions::new()
             .max_connections(self.max_connections)
             .acquire_timeout(self.acquire_timeout)
-            .connect_with(options)
-            .await
-            .map_err(|e| backend("connect", Fail::Sql(e)))?;
-        let db = Db {
+    }
+
+    /// A store's `Db` on `pool`, with this config's timeouts.
+    fn db(&self, schema: Schema, pool: PgPool) -> Db {
+        Db {
             pool,
             schema,
             statement_timeout: millis(self.statement_timeout),
             lock_timeout: millis(self.lock_timeout),
-        };
+            call_timeout: self.call_timeout,
+        }
+    }
+
+    async fn connect(&self) -> Result<Db, PostgresError> {
+        let schema = Schema::new(&self.schema)?;
+        let options = self.options()?;
+        let pool = self
+            .pool_options()
+            .connect_with(options)
+            .await
+            .map_err(|e| backend("connect", Fail::Sql(e)))?;
+        let db = self.db(schema, pool);
         db.check_version(&self.schema).await?;
         Ok(db)
     }
@@ -526,6 +570,8 @@ pub(crate) enum Fail {
     Sql(sqlx::Error),
     /// A stored value could not be read back as what it should be.
     Decode(&'static str),
+    /// The attempt ran past the call timeout.
+    TimedOut,
 }
 
 impl From<sqlx::Error> for Fail {
@@ -558,6 +604,7 @@ impl Fail {
 fn backend(operation: &'static str, fail: Fail) -> PostgresError {
     let code = match fail {
         Fail::Decode(what) => format!("decode {what}"),
+        Fail::TimedOut => "timed out".to_string(),
         Fail::Sql(e) => match e {
             sqlx::Error::Database(e) => match e.code() {
                 Some(code) => format!("SQLSTATE {code}"),
@@ -587,10 +634,51 @@ pub(crate) struct Db {
     pub(crate) schema: Schema,
     statement_timeout: String,
     lock_timeout: String,
+    call_timeout: Duration,
 }
 
-/// One call's transaction, handed to its body and back.
-pub(crate) type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
+/// One call's transaction, handed to its body and back: a pooled
+/// connection on which [`Db::transact`] has sent `BEGIN`. It derefs to
+/// the connection. Dropped while its transaction may still be open (a
+/// call past its timeout, a `COMMIT` or `ROLLBACK` that failed, a caller
+/// that stopped waiting), it detaches the connection from the pool and
+/// closes it: a connection in an unknown state, or whose server stopped
+/// answering, is never handed to another call.
+pub(crate) struct Tx {
+    conn: Option<PoolConnection<sqlx::Postgres>>,
+    /// Whether the transaction may still be open on the server.
+    open: bool,
+}
+
+impl std::ops::Deref for Tx {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &PgConnection {
+        self.conn
+            .as_ref()
+            .expect("a Tx holds its connection until dropped")
+    }
+}
+
+impl std::ops::DerefMut for Tx {
+    fn deref_mut(&mut self) -> &mut PgConnection {
+        self.conn
+            .as_mut()
+            .expect("a Tx holds its connection until dropped")
+    }
+}
+
+impl Drop for Tx {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if self.open {
+                // Out of the pool, its slot freed; dropping it closes
+                // the socket.
+                drop(conn.detach());
+            }
+        }
+    }
+}
 
 /// How a call's transaction begins.
 #[derive(Debug, Clone, Copy)]
@@ -615,6 +703,12 @@ impl Db {
     /// deadlock runs it again, [`ATTEMPTS`] times at most; every other
     /// failure, and the last of those, is [`PostgresError::Backend`] for
     /// `operation`. A body that fails leaves its transaction rolled back.
+    ///
+    /// Each attempt, from the wait for a connection to the commit or the
+    /// rollback, is bounded by the call timeout. An attempt past it is
+    /// `timed out` and is never run again: its `COMMIT` may have reached
+    /// the server. Its [`Tx`] is dropped open, so its connection is
+    /// closed, not returned to the pool.
     pub(crate) async fn transact<T, F, Fut>(
         &self,
         operation: &'static str,
@@ -632,8 +726,12 @@ impl Db {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let outcome: Result<T, Fail> = async {
-                let mut tx = self.pool.begin_with(begin).await?;
+            let attempt_once = async {
+                let mut tx = Tx {
+                    conn: Some(self.pool.acquire().await?),
+                    open: true,
+                };
+                sqlx::raw_sql(begin).execute(&mut *tx).await?;
                 sqlx::query(
                     "SELECT set_config('statement_timeout', $1, true), \
                      set_config('lock_timeout', $2, true), \
@@ -643,23 +741,32 @@ impl Db {
                 .bind(&self.lock_timeout)
                 .execute(&mut *tx)
                 .await?;
-                let (tx, answered) = body(tx).await;
+                let (mut tx, answered) = body(tx).await;
                 match answered {
                     Ok(value) => {
-                        tx.commit().await?;
+                        // A COMMIT that fails leaves `open` set, and its
+                        // connection is closed; one the server refused
+                        // (40001, 40P01) rolled back, and runs again.
+                        sqlx::raw_sql("COMMIT").execute(&mut *tx).await?;
+                        tx.open = false;
                         Ok(value)
                     }
                     Err(fail) => {
-                        // Dropping it would roll back too, later; this
-                        // hands the connection back clean. A failed
+                        // This hands the connection back clean. A failed
                         // rollback closes the connection, and the body's
                         // failure is the one to answer.
-                        let _ = tx.rollback().await;
+                        if sqlx::raw_sql("ROLLBACK").execute(&mut *tx).await.is_ok() {
+                            tx.open = false;
+                        }
                         Err(fail)
                     }
                 }
-            }
-            .await;
+            };
+            let Ok(outcome): Result<Result<T, Fail>, _> =
+                tokio::time::timeout(self.call_timeout, attempt_once).await
+            else {
+                return Err(backend(operation, Fail::TimedOut));
+            };
             match outcome {
                 Ok(value) => return Ok(value),
                 Err(fail) if fail.retryable() && attempt < ATTEMPTS => continue,
@@ -951,6 +1058,120 @@ mod tests {
             e.to_string(),
             "postgres store: load failed: decode the key ring"
         );
+    }
+
+    /// Reads what `stream` has, into `buf`; 0 once the peer has closed it.
+    async fn read_some(stream: &tokio::net::TcpStream, buf: &mut Vec<u8>) -> usize {
+        let mut chunk = [0u8; 4096];
+        loop {
+            stream.readable().await.unwrap();
+            match stream.try_read(&mut chunk) {
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    return n;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => return 0,
+            }
+        }
+    }
+
+    /// A Postgres on the loopback that answers one connection's startup
+    /// and then reads and never answers. sqlx's `establish` waits for the
+    /// startup to be answered by an `AuthenticationOk` (`R`, 0, for a
+    /// server that asks no password), takes a `BackendKeyData` (`K`), and
+    /// stops at the first `ReadyForQuery` (`Z`, idle); it needs no
+    /// `ParameterStatus`. Answers its port, a receiver told once the
+    /// startup is answered, and one told when the client closes the
+    /// socket.
+    async fn stalls_after_startup() -> (
+        u16,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_tx, ready) = tokio::sync::oneshot::channel();
+        let (closed_tx, closed) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // The startup message: its length, itself included, then the
+            // rest (`sslmode=disable`, so no SSLRequest comes first).
+            let mut buf = Vec::new();
+            while buf.len() < 4
+                || buf.len() < u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize
+            {
+                if read_some(&stream, &mut buf).await == 0 {
+                    return;
+                }
+            }
+            let mut reply: &[u8] =
+                b"R\0\0\0\x08\0\0\0\0K\0\0\0\x0c\0\0\0\x01\0\0\0\x02Z\0\0\0\x05I";
+            while !reply.is_empty() {
+                stream.writable().await.unwrap();
+                match stream.try_write(reply) {
+                    Ok(n) => reply = &reply[n..],
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            let _ = ready_tx.send(());
+            let mut rest = Vec::new();
+            while read_some(&stream, &mut rest).await > 0 {}
+            let _ = closed_tx.send(());
+        });
+        (port, ready, closed)
+    }
+
+    /// A call whose server stops answering on an open connection is
+    /// bounded by the call timeout: it answers the backend error, `timed
+    /// out`, not a contract answer, and its connection is closed, not
+    /// returned to the pool (ADR-0012; invariant 53). The store is built
+    /// on a lazy pool, since `grant_store()` reads the schema's version
+    /// at connect, which this server never answers: the call's is the
+    /// first query. The pool's acquire timeout is a minute, so only the
+    /// call timeout can end it.
+    #[tokio::test]
+    async fn a_call_whose_server_stops_answering_times_out_and_its_connection_is_closed() {
+        use crate::GrantStore as _;
+        let (port, ready, closed) = stalls_after_startup().await;
+        let config =
+            PostgresConfig::new(format!("postgres://u@127.0.0.1:{port}/jf?sslmode=disable"))
+                .with_acquire_timeout(Duration::from_secs(60))
+                .with_call_timeout(Duration::from_millis(200));
+        let pool = config
+            .pool_options()
+            .connect_lazy_with(config.options().unwrap());
+        let store = PostgresGrantStore::new(config.db(Schema::new("jf").unwrap(), pool.clone()));
+        let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let started = std::time::Instant::now();
+        let got = store
+            .use_assertion(
+                &crate::ClientId::new("c"),
+                "j",
+                t + Duration::from_secs(60),
+                t,
+            )
+            .await;
+        let took = started.elapsed();
+        let e = got.expect_err("a stalled call is an error, not Fresh or Replayed");
+        assert!(
+            e.to_string().contains("use_assertion failed: timed out"),
+            "{e}"
+        );
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        ready
+            .await
+            .expect("the startup was answered, so the call stalled on an open connection");
+        assert_eq!(
+            (pool.size(), pool.num_idle()),
+            (0, 0),
+            "the stalled connection is not in the pool"
+        );
+        tokio::time::timeout(Duration::from_secs(1), closed)
+            .await
+            .expect("the client closed the socket within a second")
+            .expect("the server saw it close");
     }
 
     /// A connect that fails names neither the URL's password nor its host
