@@ -1,0 +1,1462 @@
+# OpenID Connect Discovery 1.0: one row per sentence that carries a BCP 14
+# keyword. The shape is in README.md beside this file; the fields are
+# docs/spec-validation.md's.
+#
+# Janiform is not an OpenID Provider (D25), so every requirement on an OP
+# says so in `applies`. It is a Relying Party of its upstream provider
+# (src/oidc.rs), so the RP's duties apply.
+
+[source]
+title = "OpenID Connect Discovery 1.0 incorporating errata set 2"
+url = "https://openid.net/specs/openid-connect-discovery-1_0.html"
+sha256 = "0401a07b35de50e914e195aa2c3c64cc4f6542464381c885d24a2623fbf75ec2"
+fetched = 2026-11-15
+
+# ----- 1.1 Requirements Notation and Conventions -----
+
+[[row]]
+id = "OIDCDisc-1.1-keywords"
+clause = "§1.1"
+text = "The key words \"MUST\", \"MUST NOT\", \"REQUIRED\", \"SHALL\", \"SHALL NOT\", \"SHOULD\", \"SHOULD NOT\", \"RECOMMENDED\", \"NOT RECOMMENDED\", \"MAY\", and \"OPTIONAL\" in this document are to be interpreted as described in RFC 2119 [RFC2119]."
+requirement = "The capitalised key words carry RFC 2119 meanings"
+level = "none (notation)"
+applies = "no: the notation of the document, not a requirement on an implementation"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-1.1-quotes"
+clause = "§1.1"
+text = "When using these values in protocol messages, the quotes MUST NOT be used as part of the value."
+requirement = "Quote marks around literal values in the .txt version are not part of the value"
+level = "MUST NOT"
+applies = "no: a reading rule for the document's .txt version, not a requirement on an implementation"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+# ----- 2 OpenID Provider Issuer Discovery (WebFinger) -----
+
+[[row]]
+id = "OIDCDisc-2-optional"
+clause = "§2"
+text = "Issuer discovery is OPTIONAL; if a Relying Party knows the OP's Issuer location through an out-of-band mechanism, it can skip this step and proceed to Section 4."
+requirement = "An RP that knows its provider's issuer may skip WebFinger; janiform's upstream issuer is configured"
+level = "OPTIONAL"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::issuer_url"]
+test = []
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-2-csrf"
+clause = "§2"
+text = "Any Web input form MUST employ Cross-Site Request Forgery (CSRF) prevention [OWASP.CSRF]."
+requirement = "A form taking the End-User's identifier for discovery is CSRF-protected"
+level = "MUST"
+applies = "no: janiform does no issuer discovery and has no identifier form; the upstream issuer is configured"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-2-rel"
+clause = "§2"
+text = "Use of the rel parameter in the request with a value of http://openid.net/specs/connect/1.0/issuer is also RECOMMENDED to narrow the response to the specific link relation type needed."
+requirement = "A WebFinger request names the issuer rel"
+level = "RECOMMENDED"
+applies = "no: janiform does no WebFinger issuer discovery"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-2-tls"
+clause = "§2"
+text = "All WebFinger communication MUST utilize TLS in the manner described in Section 7.1."
+requirement = "WebFinger runs over TLS"
+level = "MUST"
+applies = "no: janiform does no WebFinger issuer discovery"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-2-cors"
+clause = "§2"
+text = "The WebFinger endpoint SHOULD support the use of Cross-Origin Resource Sharing (CORS) [CORS] and/or other methods as appropriate to enable JavaScript Clients and other Browser-Based Clients to access it."
+requirement = "A WebFinger endpoint answers CORS"
+level = "SHOULD"
+applies = "no: janiform serves no WebFinger endpoint"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-2-href"
+clause = "§2"
+text = "The Issuer location MUST be returned in the WebFinger response as the value of the href member of a links array element with rel member value http://openid.net/specs/connect/1.0/issuer."
+requirement = "WebFinger returns the issuer as the href of the issuer link"
+level = "MUST"
+applies = "no: janiform serves and reads no WebFinger response"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-2-issuer-uri"
+clause = "§2"
+text = "The returned Issuer location MUST be a URI RFC 3986 [RFC3986] with a scheme component that MUST be https, a host component, and optionally, port and path components and no query or fragment components."
+requirement = "A WebFinger issuer is an https URI with a host and no query or fragment"
+level = "MUST"
+applies = "no: janiform serves and reads no WebFinger response"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+# ----- 2.1 Identifier Normalization -----
+
+[[row]]
+id = "OIDCDisc-2.1-identifier-uri"
+clause = "§2.1"
+text = "The user input Identifier SHOULD be a URL or URI relative reference defined in RFC 3986 [RFC3986]."
+requirement = "The End-User's identifier is a URL or relative reference"
+level = "SHOULD"
+applies = "no: janiform does no issuer discovery from user input"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-2.1-authority"
+clause = "§2.1"
+text = "The user input Identifier MUST include the authority component."
+requirement = "The End-User's identifier has an authority"
+level = "MUST"
+applies = "no: janiform does no issuer discovery from user input"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-2.1-extension"
+clause = "§2.1"
+text = "The Identifier normalization rules MAY be extended by additional specifications to enable other identifier types such as telephone numbers or XRIs [XRI_Syntax_2.0] to also be used."
+requirement = "Other specifications may add identifier types"
+level = "MAY"
+applies = "no: janiform does no issuer discovery from user input"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-2.1.1-uri-forms"
+clause = "§2.1.1"
+text = "All other user input Identifiers MUST be treated as a URI in one of the forms scheme \"://\" authority path-abempty [ \"?\" query ] [ \"#\" fragment ] or authority path-abempty [ \"?\" query ] [ \"#\" fragment ] or scheme \":\" path-rootless, per RFC 3986 [RFC3986]."
+requirement = "A non-XRI identifier is read as one of the listed URI forms"
+level = "MUST"
+applies = "no: janiform does no issuer discovery from user input"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-2.1.1-userinfo-host"
+clause = "§2.1.1"
+text = "The user input Identifier MAY be in the form of userinfo@host."
+requirement = "An identifier may look like an e-mail address"
+level = "MAY"
+applies = "no: janiform does no issuer discovery from user input"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-2.1.2-fragment"
+clause = "§2.1.2"
+text = "If the resulting URI contains a fragment component, it MUST be stripped off, together with the fragment delimiter character \"#\"."
+requirement = "Normalisation drops a fragment"
+level = "MUST"
+applies = "no: janiform does no issuer discovery from user input"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-2.2.4-nested-acct"
+clause = "§2.2.4 (a NOTE in the non-normative examples)"
+text = "End-Users MAY input values like joe@example.com@example.org to initiate discovery on such accounts."
+requirement = "An identifier may hold two at-signs, for a local account named by an e-mail address"
+level = "MAY"
+applies = "no: janiform does no issuer discovery from user input"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+# ----- 3 OpenID Provider Metadata -----
+
+[[row]]
+id = "OIDCDisc-3-issuer"
+clause = "§3, `issuer`"
+text = "REQUIRED. URL using the https scheme with no query or fragment components that the OP asserts as its Issuer Identifier."
+requirement = "An OP's metadata names its https issuer"
+level = "REQUIRED"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-issuer-webfinger"
+clause = "§3, `issuer`"
+text = "If Issuer discovery is supported (see Section 2), this value MUST be identical to the issuer value returned by WebFinger."
+requirement = "An OP's issuer is the one WebFinger returns"
+level = "MUST"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-issuer-iss"
+clause = "§3, `issuer`"
+text = "This also MUST be identical to the iss Claim value in ID Tokens issued from this Issuer."
+requirement = "An OP's issuer is the iss of its ID tokens; the RP's check of this is OIDCDisc-4.3-iss"
+level = "MUST"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-authorization-endpoint"
+clause = "§3, `authorization_endpoint`"
+text = "REQUIRED. URL of the OP's OAuth 2.0 Authorization Endpoint [OpenID.Core]."
+requirement = "An OP's metadata names its authorization endpoint"
+level = "REQUIRED"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-authorization-endpoint-https"
+clause = "§3, `authorization_endpoint`"
+text = "This URL MUST use the https scheme and MAY contain port, path, and query parameter components."
+requirement = "An OP's authorization endpoint is https"
+level = "MUST, MAY"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-token-endpoint"
+clause = "§3, `token_endpoint`"
+text = "This is REQUIRED unless only the Implicit Flow is used."
+requirement = "An OP's metadata names its token endpoint"
+level = "REQUIRED (conditional)"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-token-endpoint-https"
+clause = "§3, `token_endpoint`"
+text = "This URL MUST use the https scheme and MAY contain port, path, and query parameter components."
+requirement = "An OP's token endpoint is https"
+level = "MUST, MAY"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-userinfo-endpoint"
+clause = "§3, `userinfo_endpoint`"
+text = "RECOMMENDED. URL of the OP's UserInfo Endpoint [OpenID.Core]."
+requirement = "An OP's metadata names its UserInfo endpoint"
+level = "RECOMMENDED"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-userinfo-endpoint-https"
+clause = "§3, `userinfo_endpoint`"
+text = "This URL MUST use the https scheme and MAY contain port, path, and query parameter components."
+requirement = "An OP's UserInfo endpoint is https"
+level = "MUST, MAY"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-jwks-uri"
+clause = "§3, `jwks_uri`"
+text = "REQUIRED. URL of the OP's JWK Set [JWK] document, which MUST use the https scheme."
+requirement = "An OP's metadata names its https key set"
+level = "REQUIRED, MUST"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-jwks-encryption"
+clause = "§3, `jwks_uri`"
+text = "The JWK Set MAY also contain the Server's encryption key(s), which are used by RPs to encrypt requests to the Server."
+requirement = "An OP's key set may hold encryption keys"
+level = "MAY"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-jwks-use"
+clause = "§3, `jwks_uri`"
+text = "When both signing and encryption keys are made available, a use (public key use) parameter value is REQUIRED for all keys in the referenced JWK Set to indicate each key's intended usage."
+requirement = "An OP's mixed key set marks every key's use"
+level = "REQUIRED (conditional)"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-jwks-shared-key"
+clause = "§3, `jwks_uri`"
+text = "Although some algorithms allow the same key to be used for both signatures and encryption, doing so is NOT RECOMMENDED, as it is less secure."
+requirement = "An OP does not use one key for signing and encryption"
+level = "NOT RECOMMENDED"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-jwks-x5c"
+clause = "§3, `jwks_uri`"
+text = "The JWK x5c parameter MAY be used to provide X.509 representations of keys provided."
+requirement = "An OP's keys may carry X.509 certificates"
+level = "MAY"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-jwks-x5c-match"
+clause = "§3, `jwks_uri`"
+text = "When used, the bare key values MUST still be present and MUST match those in the certificate."
+requirement = "With x5c, the bare key is still given and matches the certificate"
+level = "MUST"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-jwks-no-private"
+clause = "§3, `jwks_uri`"
+text = "The JWK Set MUST NOT contain private or symmetric key values."
+requirement = "An OP's key set holds no private or symmetric key"
+level = "MUST NOT"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-registration-endpoint"
+clause = "§3, `registration_endpoint`"
+text = "RECOMMENDED. URL of the OP's Dynamic Client Registration Endpoint [OpenID.Registration], which MUST use the https scheme."
+requirement = "An OP's metadata names its https registration endpoint"
+level = "RECOMMENDED, MUST"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-scopes-supported"
+clause = "§3, `scopes_supported`"
+text = "RECOMMENDED. JSON array containing a list of the OAuth 2.0 [RFC6749] scope values that this server supports."
+requirement = "An OP's metadata lists its scopes"
+level = "RECOMMENDED"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-scopes-openid"
+clause = "§3, `scopes_supported`"
+text = "The server MUST support the openid scope value."
+requirement = "An OP supports the openid scope"
+level = "MUST"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-scopes-unadvertised"
+clause = "§3, `scopes_supported`"
+text = "Servers MAY choose not to advertise some supported scope values even when this parameter is used, although those defined in [OpenID.Core] SHOULD be listed, if supported."
+requirement = "An OP may leave scopes out, but lists the Core scopes it supports"
+level = "MAY, SHOULD"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-response-types"
+clause = "§3, `response_types_supported`"
+text = "REQUIRED. JSON array containing a list of the OAuth 2.0 response_type values that this OP supports."
+requirement = "An OP's metadata lists its response types"
+level = "REQUIRED"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-response-types-dynamic"
+clause = "§3, `response_types_supported`"
+text = "Dynamic OpenID Providers MUST support the code, id_token, and the id_token token Response Type values."
+requirement = "A dynamic OP supports code, id_token and id_token token"
+level = "MUST"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-response-modes"
+clause = "§3, `response_modes_supported`"
+text = "OPTIONAL. JSON array containing a list of the OAuth 2.0 response_mode values that this OP supports, as specified in OAuth 2.0 Multiple Response Type Encoding Practices [OAuth.Responses]."
+requirement = "An OP's metadata may list its response modes"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-grant-types"
+clause = "§3, `grant_types_supported`"
+text = "OPTIONAL. JSON array containing a list of the OAuth 2.0 Grant Type values that this OP supports."
+requirement = "An OP's metadata may list its grant types"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-grant-types-dynamic"
+clause = "§3, `grant_types_supported`"
+text = "Dynamic OpenID Providers MUST support the authorization_code and implicit Grant Type values and MAY support other Grant Types."
+requirement = "A dynamic OP supports the code and implicit grants"
+level = "MUST, MAY"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-acr-values"
+clause = "§3, `acr_values_supported`"
+text = "OPTIONAL. JSON array containing a list of the Authentication Context Class References that this OP supports."
+requirement = "An OP's metadata may list its ACR values"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-subject-types"
+clause = "§3, `subject_types_supported`"
+text = "REQUIRED. JSON array containing a list of the Subject Identifier types that this OP supports."
+requirement = "An OP's metadata lists its subject identifier types"
+level = "REQUIRED"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-id-token-signing-algs"
+clause = "§3, `id_token_signing_alg_values_supported`"
+text = "REQUIRED. JSON array containing a list of the JWS signing algorithms (alg values) supported by the OP for the ID Token to encode the Claims in a JWT [JWT]."
+requirement = "An OP's metadata lists its ID token signing algorithms"
+level = "REQUIRED"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-id-token-rs256"
+clause = "§3, `id_token_signing_alg_values_supported`"
+text = "The algorithm RS256 MUST be included."
+requirement = "An OP lists RS256 for ID tokens"
+level = "MUST"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-id-token-none"
+clause = "§3, `id_token_signing_alg_values_supported`"
+text = "The value none MAY be supported but MUST NOT be used unless the Response Type used returns no ID Token from the Authorization Endpoint (such as when using the Authorization Code Flow)."
+requirement = "An OP signs every ID token sent from the authorization endpoint"
+level = "MAY, MUST NOT"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-id-token-encryption-alg"
+clause = "§3, `id_token_encryption_alg_values_supported`"
+text = "OPTIONAL. JSON array containing a list of the JWE encryption algorithms (alg values) supported by the OP for the ID Token to encode the Claims in a JWT [JWT]."
+requirement = "An OP's metadata may list its ID token encryption alg values"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-id-token-encryption-enc"
+clause = "§3, `id_token_encryption_enc_values_supported`"
+text = "OPTIONAL. JSON array containing a list of the JWE encryption algorithms (enc values) supported by the OP for the ID Token to encode the Claims in a JWT [JWT]."
+requirement = "An OP's metadata may list its ID token encryption enc values"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-userinfo-signing-algs"
+clause = "§3, `userinfo_signing_alg_values_supported`"
+text = "OPTIONAL. JSON array containing a list of the JWS [JWS] signing algorithms (alg values) [JWA] supported by the UserInfo Endpoint to encode the Claims in a JWT [JWT]."
+requirement = "An OP's metadata may list its UserInfo signing algorithms"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-userinfo-none"
+clause = "§3, `userinfo_signing_alg_values_supported`"
+text = "The value none MAY be included."
+requirement = "An OP may list none for UserInfo"
+level = "MAY"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-userinfo-encryption-alg"
+clause = "§3, `userinfo_encryption_alg_values_supported`"
+text = "OPTIONAL. JSON array containing a list of the JWE [JWE] encryption algorithms (alg values) [JWA] supported by the UserInfo Endpoint to encode the Claims in a JWT [JWT]."
+requirement = "An OP's metadata may list its UserInfo encryption alg values"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-userinfo-encryption-enc"
+clause = "§3, `userinfo_encryption_enc_values_supported`"
+text = "OPTIONAL. JSON array containing a list of the JWE encryption algorithms (enc values) [JWA] supported by the UserInfo Endpoint to encode the Claims in a JWT [JWT]."
+requirement = "An OP's metadata may list its UserInfo encryption enc values"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-request-object-signing-algs"
+clause = "§3, `request_object_signing_alg_values_supported`"
+text = "OPTIONAL. JSON array containing a list of the JWS signing algorithms (alg values) supported by the OP for Request Objects, which are described in Section 6.1 of OpenID Connect Core 1.0 [OpenID.Core]."
+requirement = "An OP's metadata may list its request object signing algorithms"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-request-object-none-rs256"
+clause = "§3, `request_object_signing_alg_values_supported`"
+text = "Servers SHOULD support none and RS256."
+requirement = "An OP accepts none and RS256 request objects"
+level = "SHOULD"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-request-object-encryption-alg"
+clause = "§3, `request_object_encryption_alg_values_supported`"
+text = "OPTIONAL. JSON array containing a list of the JWE encryption algorithms (alg values) supported by the OP for Request Objects."
+requirement = "An OP's metadata may list its request object encryption alg values"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-request-object-encryption-enc"
+clause = "§3, `request_object_encryption_enc_values_supported`"
+text = "OPTIONAL. JSON array containing a list of the JWE encryption algorithms (enc values) supported by the OP for Request Objects."
+requirement = "An OP's metadata may list its request object encryption enc values"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-token-auth-methods"
+clause = "§3, `token_endpoint_auth_methods_supported`"
+text = "OPTIONAL. JSON array containing a list of Client Authentication methods supported by this Token Endpoint."
+requirement = "An OP's metadata may list its token endpoint authentication methods"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-token-auth-extensions"
+clause = "§3, `token_endpoint_auth_methods_supported`"
+text = "Other authentication methods MAY be defined by extensions."
+requirement = "Extensions may define further client authentication methods"
+level = "MAY"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-token-auth-signing-algs"
+clause = "§3, `token_endpoint_auth_signing_alg_values_supported`"
+text = "OPTIONAL. JSON array containing a list of the JWS signing algorithms (alg values) supported by the Token Endpoint for the signature on the JWT [JWT] used to authenticate the Client at the Token Endpoint for the private_key_jwt and client_secret_jwt authentication methods."
+requirement = "An OP's metadata may list its client assertion algorithms"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25); its authorization server's counterpart is RFC8414-2-token-auth-signing-algs"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-token-auth-signing-rs256"
+clause = "§3, `token_endpoint_auth_signing_alg_values_supported`"
+text = "Servers SHOULD support RS256."
+requirement = "An OP accepts RS256 client assertions"
+level = "SHOULD"
+applies = "no: janiform is not an OpenID Provider (D25); its authorization server's counterpart is RFC8414-2-token-auth-signing-rs256"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-token-auth-signing-none"
+clause = "§3, `token_endpoint_auth_signing_alg_values_supported`"
+text = "The value none MUST NOT be used."
+requirement = "An OP never lists none for client assertions"
+level = "MUST NOT"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-display-values"
+clause = "§3, `display_values_supported`"
+text = "OPTIONAL. JSON array containing a list of the display parameter values that the OpenID Provider supports."
+requirement = "An OP's metadata may list its display values"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-claim-types"
+clause = "§3, `claim_types_supported`"
+text = "OPTIONAL. JSON array containing a list of the Claim Types that the OpenID Provider supports."
+requirement = "An OP's metadata may list its claim types"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-claims"
+clause = "§3, `claims_supported`"
+text = "RECOMMENDED. JSON array containing a list of the Claim Names of the Claims that the OpenID Provider MAY be able to supply values for. Note that for privacy or other reasons, this might not be an exhaustive list."
+requirement = "A consumer of an issuer's metadata may not treat `claims_supported` as complete"
+level = "MAY (what the list holds; publishing it is RECOMMENDED)"
+applies = "yes"
+decisions = ["D52"]
+code = ["src/oidc.rs::AuthTimeClaim::of", "src/oidc.rs::log_auth_time_claim"]
+test = ["tests/discovery_auth_time.rs::a_claims_supported_without_auth_time_is_a_warning_and_discovery_succeeds", "tests/discovery_auth_time.rs::no_claims_supported_is_an_info_line", "tests/discovery_auth_time.rs::a_claims_supported_with_auth_time_logs_nothing", "tests/discovery_auth_time.rs::without_a_freshness_requirement_nothing_is_logged"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-service-documentation"
+clause = "§3, `service_documentation`"
+text = "OPTIONAL. URL of a page containing human-readable information that developers might want or need to know when using the OpenID Provider."
+requirement = "An OP's metadata may name a developer documentation page"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-claims-locales"
+clause = "§3, `claims_locales_supported`"
+text = "OPTIONAL. Languages and scripts supported for values in Claims being returned, represented as a JSON array of BCP47 [RFC5646] language tag values."
+requirement = "An OP's metadata may list claim value languages"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-ui-locales"
+clause = "§3, `ui_locales_supported`"
+text = "OPTIONAL. Languages and scripts supported for the user interface, represented as a JSON array of BCP47 [RFC5646] language tag values."
+requirement = "An OP's metadata may list user interface languages"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-claims-parameter"
+clause = "§3, `claims_parameter_supported`"
+text = "OPTIONAL. Boolean value specifying whether the OP supports use of the claims parameter, with true indicating support."
+requirement = "An OP's metadata may say whether it takes the claims parameter"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-request-parameter"
+clause = "§3, `request_parameter_supported`"
+text = "OPTIONAL. Boolean value specifying whether the OP supports use of the request parameter, with true indicating support."
+requirement = "An OP's metadata may say whether it takes the request parameter"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-request-uri-parameter"
+clause = "§3, `request_uri_parameter_supported`"
+text = "OPTIONAL. Boolean value specifying whether the OP supports use of the request_uri parameter, with true indicating support."
+requirement = "An OP's metadata may say whether it takes the request_uri parameter"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-require-request-uri-registration"
+clause = "§3, `require_request_uri_registration`"
+text = "OPTIONAL. Boolean value specifying whether the OP requires any request_uri values used to be pre-registered using the request_uris registration parameter."
+requirement = "An OP's metadata may say whether request_uri values must be pre-registered"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-require-request-uri-registration-true"
+clause = "§3, `require_request_uri_registration`"
+text = "Pre-registration is REQUIRED when the value is true."
+requirement = "With the flag true, request_uri values are pre-registered"
+level = "REQUIRED (conditional)"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-op-policy-uri"
+clause = "§3, `op_policy_uri`"
+text = "OPTIONAL. URL that the OpenID Provider provides to the person registering the Client to read about the OP's requirements on how the Relying Party can use the data provided by the OP."
+requirement = "An OP's metadata may name a data-use policy page"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-op-policy-uri-display"
+clause = "§3, `op_policy_uri`"
+text = "The registration process SHOULD display this URL to the person registering the Client if it is given."
+requirement = "Registration at an OP shows the policy URL"
+level = "SHOULD"
+applies = "no: janiform is not an OpenID Provider (D25), and registers with its upstream by configuration, not through a registration process"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-op-tos-uri"
+clause = "§3, `op_tos_uri`"
+text = "OPTIONAL. URL that the OpenID Provider provides to the person registering the Client to read about the OpenID Provider's terms of service."
+requirement = "An OP's metadata may name a terms-of-service page"
+level = "OPTIONAL"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-op-tos-uri-display"
+clause = "§3, `op_tos_uri`"
+text = "The registration process SHOULD display this URL to the person registering the Client if it is given."
+requirement = "Registration at an OP shows the terms URL"
+level = "SHOULD"
+applies = "no: janiform is not an OpenID Provider (D25), and registers with its upstream by configuration, not through a registration process"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-cors-endpoints"
+clause = "§3"
+text = "The Token Endpoint, UserInfo Endpoint, jwks_uri endpoint, Dynamic Client Registration Endpoint, and any other endpoints directly accessed by Clients SHOULD support the use of Cross-Origin Resource Sharing (CORS) [CORS] and/or other methods as appropriate to enable JavaScript Clients and other Browser-Based Clients to access them."
+requirement = "An OP's directly accessed endpoints answer CORS"
+level = "SHOULD"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-cors-authorization-endpoint"
+clause = "§3"
+text = "The use of CORS at the Authorization Endpoint is NOT RECOMMENDED as it is redirected to by the client and not directly accessed."
+requirement = "An OP's authorization endpoint does not answer CORS"
+level = "NOT RECOMMENDED"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-3-additional"
+clause = "§3"
+text = "Additional OpenID Provider Metadata parameters MAY also be used."
+requirement = "An OP's metadata may carry parameters defined elsewhere; janiform, as RP, reads one, code_challenge_methods_supported (RFC 8414)"
+level = "MAY"
+applies = "yes"
+decisions = ["ADR-0002"]
+code = ["src/oidc.rs::supports_s256", "src/oidc.rs::Oidc::discover"]
+test = ["src/oidc.rs::s256_is_required_only_when_methods_are_listed"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+# ----- 4 Obtaining OpenID Provider Configuration Information -----
+
+[[row]]
+id = "OIDCDisc-4-publish"
+clause = "§4"
+text = "OpenID Providers supporting Discovery MUST make a JSON document available at the path formed by concatenating the string /.well-known/openid-configuration to the Issuer."
+requirement = "An OP publishes its configuration at {issuer}/.well-known/openid-configuration"
+level = "MUST"
+applies = "no: janiform is not an OpenID Provider and publishes no openid-configuration (D25)"
+decisions = ["D25"]
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-4-json"
+clause = "§4"
+text = "openid-configuration MUST point to a JSON document compliant with this specification and MUST be returned using the application/json content type."
+requirement = "An OP's openid-configuration is JSON, served as application/json"
+level = "MUST"
+applies = "no: janiform is not an OpenID Provider and publishes no openid-configuration (D25)"
+decisions = ["D25"]
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-4-cors"
+clause = "§4"
+text = "The openid-configuration endpoint SHOULD support the use of Cross-Origin Resource Sharing (CORS) [CORS] and/or other methods as appropriate to enable JavaScript Clients and other Browser-Based Clients to access it."
+requirement = "An OP's openid-configuration answers CORS"
+level = "SHOULD"
+applies = "no: janiform is not an OpenID Provider and publishes no openid-configuration (D25)"
+decisions = ["D25"]
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+# ----- 4.1 OpenID Provider Configuration Request -----
+
+[[row]]
+id = "OIDCDisc-4.1-get"
+clause = "§4.1"
+text = "An OpenID Provider's configuration information MUST be retrieved using an HTTP GET request at the previously specified path."
+requirement = "The RP fetches the provider's configuration by GET; janiform does, through openidconnect 4.0.1's discovery"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::discover"]
+test = []
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-4.1-trailing-slash"
+clause = "§4.1"
+text = "If the Issuer value contains a path component, any terminating / MUST be removed before appending /.well-known/openid-configuration."
+requirement = "The RP's discovery URL never holds a doubled slash; openidconnect 4.0.1's IssuerUrl::join appends without one"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::discover"]
+test = []
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+# ----- 4.2 OpenID Provider Configuration Response -----
+
+[[row]]
+id = "OIDCDisc-4.2-200-json"
+clause = "§4.2"
+text = "A successful response MUST use the 200 OK HTTP status code and return a JSON object using the application/json content type that contains a set of Claims as its members that are a subset of the Metadata values defined in Section 3."
+requirement = "An OP answers 200 with an application/json object"
+level = "MUST"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-4.2-other-claims"
+clause = "§4.2"
+text = "Other Claims MAY also be returned."
+requirement = "An OP's response may hold members beyond §3's"
+level = "MAY"
+applies = "no: janiform is not an OpenID Provider (D25)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-4.2-zero-elements"
+clause = "§4.2"
+text = "Claims with zero elements MUST be omitted from the response."
+requirement = "An OP leaves out empty arrays"
+level = "MUST"
+applies = "no: janiform is not an OpenID Provider (D25); its authorization server's counterpart is RFC8414-3.2-zero-elements"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+# ----- 4.3 OpenID Provider Configuration Validation -----
+
+[[row]]
+id = "OIDCDisc-4.3-abort"
+clause = "§4.3"
+text = "If any of the validation procedures defined in this specification fail, any operations requiring the information that failed to correctly validate MUST be aborted and the information that failed to validate MUST NOT be used."
+requirement = "A configuration that fails validation is not used; janiform's discovery returns an error and builds no client"
+level = "MUST, MUST NOT"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::discover", "src/oidc.rs::Oidc::discover"]
+test = []
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-4.3-issuer"
+clause = "§4.3"
+text = "The issuer value returned MUST be identical to the Issuer URL that was used as the prefix to /.well-known/openid-configuration to retrieve the configuration information."
+requirement = "The configuration's issuer is the configured issuer, exactly; openidconnect 4.0.1 refuses another (discovery/mod.rs:383)"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::discover"]
+test = []
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-4.3-iss"
+clause = "§4.3"
+text = "This MUST also be identical to the iss Claim value in ID Tokens issued from this Issuer."
+requirement = "An ID token whose iss is not the discovered issuer is refused"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::Oidc::discover", "src/jwks.rs::Keys::verifier", "src/jwks.rs::Keys::verify"]
+test = ["tests/oidc_negative.rs::a_token_from_another_issuer_is_refused"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+# ----- 5 String Operations -----
+
+[[row]]
+id = "OIDCDisc-5-comparison"
+clause = "§5"
+text = "Therefore, comparisons between JSON strings and other Unicode strings MUST be performed as specified below:"
+requirement = "The RP compares configuration strings by the steps that follow"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::discover"]
+test = []
+# openidconnect 4.0.1 compares issuers by plain string equality (macros.rs:423,
+# discovery/mod.rs:383); nothing in src normalises.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-5-no-normalization"
+clause = "§5, step 2"
+text = "Unicode Normalization [USA15] MUST NOT be applied at any point to either the JSON string or to the string it is to be compared against."
+requirement = "No Unicode normalisation before comparing"
+level = "MUST NOT"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::discover"]
+test = []
+# No Unicode normalisation in src or Cargo.toml; openidconnect 4.0.1 compares the strings as given.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-5-code-point-equality"
+clause = "§5, step 3"
+text = "Comparisons between the two strings MUST be performed as a Unicode code point to code point equality comparison."
+requirement = "Strings are equal only code point for code point"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::discover"]
+test = []
+# openidconnect 4.0.1's PartialEq on its URL newtypes is String equality (macros.rs:423).
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+# ----- 6 Implementation Considerations -----
+
+[[row]]
+id = "OIDCDisc-6-implement-required"
+clause = "§6"
+text = "All of these Relying Parties and OpenID Providers MUST implement the features that are listed in this specification as being \"REQUIRED\" or are described with a \"MUST\"."
+requirement = "An RP implementing discovery meets every REQUIRED and MUST of an RP; this row is the sum of the RP rows here"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = []
+test = []
+# Not met while OIDCDisc-7.1-confidentiality is.
+status = "not met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+# ----- 7 Security Considerations -----
+
+[[row]]
+id = "OIDCDisc-7.1-tls"
+clause = "§7.1"
+text = "Implementations MUST support TLS."
+requirement = "The RP's HTTP client speaks TLS; janiform's is reqwest with rustls (Cargo.toml, rustls-tls-native-roots)"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::provider_client"]
+test = []
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-7.1-bcp195"
+clause = "§7.1"
+text = "Implementations SHOULD follow the guidance in BCP 195 [RFC8996] [RFC9325], which provides recommendations and requirements for improving the security of deployed services that use TLS."
+requirement = "The RP's TLS follows BCP 195"
+level = "SHOULD"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::provider_client"]
+test = []
+# Open: rustls's defaults have not been audited against BCP 195.
+status = "open"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-7.1-confidentiality"
+clause = "§7.1"
+text = "To protect against information disclosure and tampering, confidentiality protection MUST be applied using TLS with a ciphersuite that provides confidentiality and integrity protection."
+requirement = "Discovery runs over TLS with an authenticated-encryption ciphersuite"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::issuer_url", "src/oidc.rs::provider_client"]
+test = []
+# An http upstream issuer is accepted: issuer_url has no scheme check and provider_client
+# sets no https_only, unlike src/issuer.rs::check_issuer and the CIMD transport. The tests
+# discover over plain http, so a fix wants CIMD's loopback allowance.
+status = "not met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-7.1-cert-check"
+clause = "§7.1"
+text = "Whenever TLS is used, a TLS server certificate check MUST be performed, per RFC 6125 [RFC6125]."
+requirement = "The RP checks the provider's certificate"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::provider_client"]
+test = []
+# Nothing in src turns verification off (no danger_accept_invalid_certs); reqwest with rustls verifies by default.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-7.2-cert-check"
+clause = "§7.2"
+text = "TLS certificate checking MUST be performed by the RP, as described in Section 7.1, when making an OpenID Provider Configuration Request."
+requirement = "The RP checks the provider's certificate on the discovery request"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::provider_client"]
+test = []
+# As OIDCDisc-7.1-cert-check: discovery goes through provider_client.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+[[row]]
+id = "OIDCDisc-7.2-issuer-match"
+clause = "§7.2"
+text = "To prevent this, RPs MUST ensure that the Issuer URL they are using for the Configuration Request exactly matches the value of the issuer Claim in the OP Metadata document received by the RP and that this also exactly matches the iss Claim value in ID Tokens that are supposed to be from that Issuer."
+requirement = "The configured issuer, the configuration's issuer and the ID token's iss are one string"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::discover", "src/oidc.rs::Oidc::discover"]
+test = ["tests/oidc_negative.rs::a_token_from_another_issuer_is_refused"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
+
+# ----- 8.2.1 OAuth Authorization Server Metadata Registry Contents -----
+
+[[row]]
+id = "OIDCDisc-8.2.1-claims-description"
+clause = "§8.2.1, `claims_supported` entry"
+text = "JSON array containing a list of the Claim Names of the Claims that the OpenID Provider MAY be able to supply values for"
+requirement = "The registry's description of claims_supported, repeating §3"
+level = "MAY"
+applies = "no: an IANA registry entry restating OIDCDisc-3-claims, not a requirement of its own"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = "Lain"
