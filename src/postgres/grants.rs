@@ -1210,10 +1210,10 @@ async fn put_consent(
          VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (key) {update}"
     )))
     .bind(consent_key(issuer, subject, client, resource))
-    .bind(issuer.as_str())
-    .bind(subject.as_str())
-    .bind(client.as_str())
-    .bind(resource)
+    .bind(issuer.as_str().as_bytes())
+    .bind(subject.as_str().as_bytes())
+    .bind(client.as_str().as_bytes())
+    .bind(resource.as_bytes())
     .bind(encode::scope_text(scope))
     .execute(&mut *c)
     .await?;
@@ -1241,10 +1241,10 @@ async fn add_consent_scopes(
          ON CONFLICT (key) DO UPDATE SET scope = h.scope RETURNING scope",
     ))
     .bind(&k)
-    .bind(issuer.as_str())
-    .bind(subject.as_str())
-    .bind(client.as_str())
-    .bind(resource)
+    .bind(issuer.as_str().as_bytes())
+    .bind(subject.as_str().as_bytes())
+    .bind(client.as_str().as_bytes())
+    .bind(resource.as_bytes())
     .fetch_one(&mut *c)
     .await?;
     let mut names = encode::scope_parse(&held)?;

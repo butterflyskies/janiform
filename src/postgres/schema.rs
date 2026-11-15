@@ -13,7 +13,8 @@
 //! - a key built from ids a host or a client chose (a client id of up to
 //!   2,048 bytes, a `jti`, an issuer and subject) is their SHA-256 digest
 //!   (`_h`, or `key`), and the ids are kept beside it as text when a call
-//!   answers them;
+//!   answers them; a consent's four ids, which no call answers, are kept
+//!   as their UTF-8 bytes (`bytea`), so an id holding a NUL is kept;
 //! - single rows (`id = 1`) hold the issuance clock and the deployment's
 //!   bucket, the revocation list's counter and the key ring, each locked
 //!   by the calls that change it.
@@ -166,11 +167,12 @@ pub(super) const V1: &[&str] = &[
         WHERE kind <> 1",
     "CREATE INDEX revocations_key ON $S.revocations (kind, key)",
     "CREATE INDEX revocations_until ON $S.revocations (until_s, until_ns)",
-    // Remembered consents (D13).
+    // Remembered consents (D13). The four ids are their UTF-8 bytes, not
+    // text, which refuses a NUL (SQLSTATE 22021) that a `String` holds.
     "CREATE TABLE $S.consents (
         key bytea PRIMARY KEY,
-        issuer text NOT NULL, subject text NOT NULL,
-        client_id text NOT NULL, resource text NOT NULL,
+        issuer bytea NOT NULL, subject bytea NOT NULL,
+        client_id bytea NOT NULL, resource bytea NOT NULL,
         scope text NOT NULL
     )",
     // The key ring (ADR-0014), seeds included, as `KeyRing`'s serde form;
