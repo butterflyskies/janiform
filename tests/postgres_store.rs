@@ -17,7 +17,10 @@
 //!   D91);
 //! - a statement that fails, a dropped table or a lock held past the lock
 //!   timeout, is an error naming the operation and the SQLSTATE, never an
-//!   answer, and carries no value of the call (53, 54).
+//!   answer, and carries no value of the call (53, 54);
+//! - a step that fails after its first write leaves the state as it was
+//!   before the step, and the same call succeeds once nothing refuses it
+//!   (53).
 //!
 //! Each case gets a schema of its own, `jf_test_` and 16 random hex
 //! digits, made by `migrate`; the schemas are left behind, for a
@@ -33,9 +36,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use janiform::{
-    grant_store_contract, signing_key_store_contract, ClientId, ContractCaps, ContractRun,
-    ContractStores, GrantStore, InstanceId, IssuanceBucket, IssuanceLimit, IssuanceShare, IssuerId,
-    PostgresConfig, PostgresError, SigningKeyStore, SubjectId,
+    grant_store_contract, signing_key_store_contract, ClientId, CodePut, CodeRecord, CodeTake,
+    ContractCaps, ContractRun, ContractStores, GrantActivation, GrantId, GrantStore, InstanceId,
+    IssuanceBucket, IssuanceLimit, IssuanceShare, IssuerId, PostgresConfig, PostgresError,
+    RefreshIssue, RefreshRotation, SigningKeyStore, SubjectId, TokenDigest,
 };
 
 /// The caps the contract runs the grant store with: small, so filling one
@@ -448,4 +452,116 @@ async fn a_lock_held_past_the_timeout_is_an_error() {
         .await
         .unwrap();
     assert_eq!(got, janiform::IssuanceCharge::Charged);
+}
+
+/// A step that fails after its first write leaves the state as it was
+/// before the step, never part of the way (53): the rotation's successor
+/// token is inserted, and then the predecessor's update is refused, by a
+/// trigger the test adds. The call is an error naming the operation and
+/// the SQLSTATE, not the trigger's text; read through the other handle,
+/// the predecessor is current and unused and the successor is not held;
+/// and once the trigger is dropped the same rotation succeeds.
+#[tokio::test]
+async fn a_step_failing_after_its_first_write_leaves_the_state_before_it() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    config.migrate().await.unwrap();
+    let (a, b) = (
+        config.grant_store().await.unwrap(),
+        config.grant_store().await.unwrap(),
+    );
+    let t0 = 2_000_000_000;
+    let day = 86_400;
+    let issue = |token: &str| RefreshIssue {
+        digest: TokenDigest::of(token),
+        expires_at: at(t0 + 7 * day),
+        grant_ends_at: at(t0 + 30 * day),
+    };
+    let code = CodeRecord {
+        digest: TokenDigest::of("atomic-code"),
+        client_id: ClientId::new("c"),
+        redirect_uri: "https://client.test/cb".into(),
+        code_challenge: "c".repeat(43),
+        subject: SubjectId::new("alice"),
+        issuer: IssuerId::new("https://idp.test"),
+        scope: vec!["read".into()],
+        resource: "https://app.test/mcp".into(),
+        expires_at: at(t0 + 120),
+        refresh_token: true,
+    };
+    let digest = code.digest;
+    assert_eq!(a.put_code(code, at(t0)).await.unwrap(), CodePut::Stored);
+    let grant = GrantId::new("atomic-grant");
+    let took = a.take_code(&digest, &grant, at(t0)).await.unwrap();
+    assert!(matches!(took, CodeTake::Fresh { .. }), "{took:?}");
+    let activated = a
+        .activate_grant(&grant, Some(issue("atomic-r0")), at(t0 + 400))
+        .await
+        .unwrap();
+    assert_eq!(activated, GrantActivation::Activated);
+    let (r0, r1) = (TokenDigest::of("atomic-r0"), TokenDigest::of("atomic-r1"));
+    let before = (b.refresh(&r0).await.unwrap(), b.refresh(&r1).await.unwrap());
+    assert!(
+        before.0.as_ref().is_some_and(|v| !v.used && !v.revoked) && before.1.is_none(),
+        "{before:?}"
+    );
+
+    // The successor's INSERT is the step's first write; the predecessor's
+    // UPDATE, its second, is refused.
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION \"{schema}\".refuse() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'injected-after-the-first-write'; END $$;
+         CREATE TRIGGER refuse BEFORE UPDATE ON \"{schema}\".refresh \
+         FOR EACH ROW EXECUTE FUNCTION \"{schema}\".refuse()"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let got = a
+        .rotate_refresh(&r0, issue("atomic-r1"), at(t0 + 1), at(t0 + 401))
+        .await;
+    let e = got.expect_err("a refused write is an error, not a rotation or Unknown");
+    let shown = format!(
+        "{e} {:?}",
+        std::error::Error::source(&e).map(|s| s.to_string())
+    );
+    assert!(shown.contains("rotate_refresh"), "{shown}");
+    assert!(shown.contains("SQLSTATE P0001"), "{shown}");
+    assert!(!shown.contains("injected"), "the server's text: {shown}");
+
+    let after = (b.refresh(&r0).await.unwrap(), b.refresh(&r1).await.unwrap());
+    assert_eq!(
+        after, before,
+        "the state before the step, through the other handle"
+    );
+    let held: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"{schema}\".refresh"
+    )))
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(held, 1, "the successor's row was not kept");
+
+    // The same rotation, with the trigger gone, succeeds.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER refuse ON \"{schema}\".refresh"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let again = a
+        .rotate_refresh(&r0, issue("atomic-r1"), at(t0 + 1), at(t0 + 401))
+        .await
+        .unwrap();
+    assert_eq!(again, RefreshRotation::Rotated(grant));
+    let used = b.refresh(&r0).await.unwrap();
+    assert!(used.as_ref().is_some_and(|v| v.used), "{used:?}");
+    let current = b.refresh(&r1).await.unwrap();
+    assert!(
+        current.as_ref().is_some_and(|v| !v.used && !v.revoked),
+        "{current:?}"
+    );
 }
