@@ -24,7 +24,6 @@
 //! not return (invariant 51): every writer of the list takes its numbers
 //! from it, and holds its lock until commit, so numbers commit in order.
 
-use std::str::FromStr as _;
 use std::time::Duration;
 
 use sha2::Digest as _;
@@ -370,8 +369,12 @@ impl PostgresConfig {
 
     /// The connect options from the URL, with janiform's TLS default.
     fn options(&self) -> Result<PgConnectOptions, PostgresError> {
-        let options = PgConnectOptions::from_str(&self.url).map_err(|_| PostgresError::Url)?;
-        let options = if names_sslmode(&self.url) || options.get_socket().is_some() {
+        // Parsed once, and the one parse handed to sqlx: janiform reads
+        // the query sqlx reads, its keys decoded, and a fragment is no
+        // part of it.
+        let url = url::Url::parse(&self.url).map_err(|_| PostgresError::Url)?;
+        let options = PgConnectOptions::from_url(&url).map_err(|_| PostgresError::Url)?;
+        let options = if names_sslmode(&url) || options.get_socket().is_some() {
             options
         } else {
             options.ssl_mode(PgSslMode::VerifyFull)
@@ -401,15 +404,11 @@ impl PostgresConfig {
     }
 }
 
-/// Whether `url`'s query names `sslmode` (or sqlx's `ssl-mode`).
-fn names_sslmode(url: &str) -> bool {
-    let Some((_, query)) = url.split_once('?') else {
-        return false;
-    };
-    query
-        .split('&')
-        .map(|pair| pair.split_once('=').map_or(pair, |(key, _)| key))
-        .any(|key| key == "sslmode" || key == "ssl-mode")
+/// Whether `url`'s query names `sslmode` (or sqlx's `ssl-mode`), read as
+/// sqlx reads it: the decoded pairs of the query, not the fragment.
+fn names_sslmode(url: &url::Url) -> bool {
+    url.query_pairs()
+        .any(|(key, _)| key == "sslmode" || key == "ssl-mode")
 }
 
 /// A `set_config` value in milliseconds, at least 1 (0 would turn the
@@ -739,11 +738,15 @@ mod tests {
 
     #[test]
     fn an_sslmode_named_in_the_url_is_seen_and_one_left_out_is_not() {
-        assert!(names_sslmode("postgres://h/db?sslmode=disable"));
-        assert!(names_sslmode("postgres://h/db?a=1&ssl-mode=require"));
-        assert!(!names_sslmode("postgres://h/db"));
-        assert!(!names_sslmode("postgres://h/db?application_name=sslmode"));
-        assert!(!names_sslmode("postgres://h/db?xsslmode=disable"));
+        let names = |u: &str| names_sslmode(&url::Url::parse(u).unwrap());
+        assert!(names("postgres://h/db?sslmode=disable"));
+        assert!(names("postgres://h/db?a=1&ssl-mode=require"));
+        assert!(names("postgres://h/db?ssl%6Dode=disable"), "decoded");
+        assert!(!names("postgres://h/db"));
+        assert!(!names("postgres://h/db?application_name=sslmode"));
+        assert!(!names("postgres://h/db?xsslmode=disable"));
+        assert!(!names("postgres://h/db?a=1#&sslmode=disable"), "fragment");
+        assert!(!names("postgres://h/db#?sslmode=disable"), "fragment");
     }
 
     #[test]
@@ -761,6 +764,33 @@ mod tests {
             .unwrap();
         assert!(socket.get_socket().is_some());
         assert!(!matches!(socket.get_ssl_mode(), PgSslMode::VerifyFull));
+    }
+
+    /// The query janiform reads for `sslmode` is the one sqlx reads: an
+    /// `sslmode` in the fragment names none, so the URL is verified in
+    /// full, and one whose key is percent-encoded is named.
+    #[test]
+    fn an_sslmode_in_the_fragment_names_none_and_an_encoded_one_is_named() {
+        for url in [
+            "postgres://u@db.test/jf?application_name=jf#&sslmode=verify-full",
+            "postgres://u@db.test/jf?application_name=jf#&sslmode=disable",
+            "postgres://u@db.test/jf#?sslmode=disable",
+        ] {
+            let options = PostgresConfig::new(url).options().unwrap();
+            assert!(
+                matches!(options.get_ssl_mode(), PgSslMode::VerifyFull),
+                "{url}: {:?}",
+                options.get_ssl_mode()
+            );
+        }
+        let encoded = PostgresConfig::new("postgres://u@db.test/jf?ssl%6Dode=disable")
+            .options()
+            .unwrap();
+        assert!(
+            matches!(encoded.get_ssl_mode(), PgSslMode::Disable),
+            "{:?}",
+            encoded.get_ssl_mode()
+        );
     }
 
     #[test]
