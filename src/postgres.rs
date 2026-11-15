@@ -93,6 +93,9 @@ const ATTEMPTS: usize = 3;
 /// host name, whatever `PGSSLMODE` says; a Unix socket is connected as it
 /// is. A URL that names `sslmode` gets what it names, `disable` included.
 ///
+/// A query parameter sqlx does not read (libpq's `sslpassword`, say) is
+/// refused, [`PostgresError::UrlParameter`]: sqlx would log its value.
+///
 /// `Debug` shows the schema and the settings, never the URL, which can
 /// carry a password.
 #[derive(Clone)]
@@ -139,6 +142,15 @@ pub enum PostgresError {
     /// The URL is not a Postgres connection URL sqlx can read.
     #[error("postgres store: the connection URL could not be read")]
     Url,
+    /// The URL's query names a parameter sqlx does not read, libpq's
+    /// `sslpassword` for one. sqlx would log it, with its value, at
+    /// `warn`, so it is refused before sqlx reads the URL. It carries the
+    /// parameter's name, never its value.
+    #[error("postgres store: the connection URL names {key:?}, a parameter sqlx does not read")]
+    UrlParameter {
+        /// The parameter's name, decoded.
+        key: String,
+    },
     /// The schema name is not a plain identifier: 1 to 63 bytes of `a-z`,
     /// `0-9` and `_`, not starting with a digit or `pg_`.
     #[error("postgres store: the schema name is not a plain lowercase identifier")]
@@ -373,6 +385,11 @@ impl PostgresConfig {
         // the query sqlx reads, its keys decoded, and a fragment is no
         // part of it.
         let url = url::Url::parse(&self.url).map_err(|_| PostgresError::Url)?;
+        if let Some((key, _)) = url.query_pairs().find(|(key, _)| !sqlx_reads(key)) {
+            return Err(PostgresError::UrlParameter {
+                key: key.into_owned(),
+            });
+        }
         let options = PgConnectOptions::from_url(&url).map_err(|_| PostgresError::Url)?;
         let options = if names_sslmode(&url) || options.get_socket().is_some() {
             options
@@ -409,6 +426,36 @@ impl PostgresConfig {
 fn names_sslmode(url: &url::Url) -> bool {
     url.query_pairs()
         .any(|(key, _)| key == "sslmode" || key == "ssl-mode")
+}
+
+/// The query parameters sqlx 0.9 reads, the arms of
+/// `PgConnectOptions::parse_from_url`. It logs any other at `warn` with
+/// its value, and the URL is refused first ([`PostgresError::UrlParameter`]).
+const SQLX_PARAMETERS: &[&str] = &[
+    "sslmode",
+    "ssl-mode",
+    "sslrootcert",
+    "ssl-root-cert",
+    "ssl-ca",
+    "sslcert",
+    "ssl-cert",
+    "sslkey",
+    "ssl-key",
+    "statement-cache-capacity",
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "password",
+    "application_name",
+    "options",
+];
+
+/// Whether sqlx reads the query parameter `key`: one of
+/// [`SQLX_PARAMETERS`], or `options[…]`, one server setting.
+fn sqlx_reads(key: &str) -> bool {
+    SQLX_PARAMETERS.contains(&key) || key.starts_with("options[")
 }
 
 /// A `set_config` value in milliseconds, at least 1 (0 would turn the
@@ -656,6 +703,44 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr as _;
+
+    /// Every field of every event this thread's subscriber sees, as text.
+    #[derive(Clone, Default)]
+    struct Logged(std::sync::Arc<std::sync::Mutex<String>>);
+
+    impl tracing::field::Visit for Logged {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let mut text = self.0.lock().unwrap();
+            text.push_str(&format!("{}={value:?}\n", field.name()));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            event.record(&mut self.clone());
+        }
+    }
+
+    impl Logged {
+        fn text(&self) -> String {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// `logged` as this thread's subscriber, with a global registry set
+    /// too, as `src/revocations.rs` and `src/cimd/flow.rs` set it and for
+    /// their reason: no callsite's interest is cached as never by a thread
+    /// with no subscriber. A second set fails, and is ignored.
+    fn capture(logged: &Logged) -> tracing::subscriber::DefaultGuard {
+        use tracing_subscriber::layer::SubscriberExt;
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(logged.clone()))
+    }
 
     #[test]
     fn a_schema_name_is_a_plain_lowercase_identifier() {
@@ -791,6 +876,43 @@ mod tests {
             "{:?}",
             encoded.get_ssl_mode()
         );
+    }
+
+    /// A parameter sqlx does not read is refused before sqlx reads the
+    /// URL, so sqlx never logs its value; the refusal names the key and
+    /// not the value. The control shows the capture sees sqlx's `warn`.
+    #[test]
+    fn a_url_parameter_sqlx_does_not_read_is_refused_and_its_value_never_shown() {
+        let logged = Logged::default();
+        let _guard = capture(&logged);
+        let secret = "SYNTHETIC-SECRET";
+        let url = format!("postgres://u@db.test/jf?sslmode=verify-full&sslpassword={secret}");
+        let e = match PostgresConfig::new(url).options() {
+            Ok(_) => panic!("a URL naming sslpassword was accepted"),
+            Err(e) => e,
+        };
+        let shown = format!("{e} {e:?}");
+        assert!(shown.contains("sslpassword"), "{shown}");
+        assert!(!shown.contains(secret), "{shown}");
+        let text = logged.text();
+        assert!(!text.contains(secret), "{text}");
+        // The control: sqlx itself, given such a URL, logs the value.
+        let _ = PgConnectOptions::from_str("postgres://u@db.test/jf?jf-control=CONTROL-VALUE");
+        let text = logged.text();
+        assert!(text.contains("CONTROL-VALUE"), "{text}");
+    }
+
+    /// Every parameter sqlx reads is accepted.
+    #[test]
+    fn every_parameter_sqlx_reads_is_accepted() {
+        let url = "postgres://u@db.test/jf?sslmode=disable&ssl-mode=disable\
+                   &sslrootcert=/r.pem&ssl-root-cert=/r.pem&ssl-ca=/r.pem\
+                   &sslcert=/c.pem&ssl-cert=/c.pem&sslkey=/k.pem&ssl-key=/k.pem\
+                   &statement-cache-capacity=10&host=db.test&hostaddr=127.0.0.1\
+                   &port=5432&dbname=jf&user=u&password=p&application_name=jf\
+                   &options=-c%20geqo%3Doff&options%5Bgeqo%5D=off";
+        let got = PostgresConfig::new(url).options();
+        assert!(got.is_ok(), "{:?}", got.err());
     }
 
     #[test]

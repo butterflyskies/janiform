@@ -12,9 +12,11 @@ release has to change.
   `GrantStore` and a `SigningKeyStore` on Postgres, built on sqlx. A host
   gives a URL to `PostgresConfig::new(url)`, and janiform builds and owns
   each store's pool and its TLS: a URL that names no `sslmode` is
-  connected `verify-full`. Where the URL leaves a field out, sqlx fills it
-  from the `PG*` environment variables and `~/.pgpass`, as libpq clients
-  do: the one place janiform reads the environment or a file, and only
+  connected `verify-full`, and one whose query names a parameter sqlx
+  does not read is refused (`PostgresError::UrlParameter`, naming the
+  parameter, never its value). Where the URL leaves a field out, sqlx
+  fills it from the `PG*` environment variables and `~/.pgpass`, as libpq
+  clients do: the one place janiform reads the environment or a file, and only
   with this feature. The schema is janiform's own: the host calls
   `PostgresConfig::migrate()` once at deploy, with a role that may create
   tables. The schema records its version and its floor, the oldest
