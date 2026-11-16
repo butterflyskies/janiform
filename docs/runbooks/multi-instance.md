@@ -263,7 +263,17 @@ the cursor of its last poll of the revocation list, which may be ahead
 of the restored list's counter; until it restarts, it would skip the
 entries numbered between the two. A restored store also forgets every
 revocation made after the backup: plan it as you would a store outage
-(below), and revoke again what was revoked since.
+(below), and revoke again what was revoked since. It also brings back
+every consent withdrawn since: each `GrantStore::revoke_consent` the
+host made (janiform has no route that withdraws one), and each
+`put_consent` that narrowed one. Until they are made again, an
+authorization asking for the scopes a person withdrew is answered from
+the remembered consent, with no page for them to refuse (D13, D42). So
+replay, after the restore and before the instances serve again:
+
+- every revocation made since the backup;
+- every `revoke_consent`, and every narrowing `put_consent`, made since
+  the backup.
 
 ### Revoke a person
 
