@@ -22,7 +22,10 @@
 //!   answer, and carries no value of the call (53, 54);
 //! - a step that fails after its first write leaves the state as it was
 //!   before the step, and the same call succeeds once nothing refuses it
-//!   (53).
+//!   (53); so does a call whose backend is terminated, or whose future is
+//!   dropped, after its first write (53);
+//! - a call that is a deadlock's victim is run again, and succeeds;
+//! - `subjects` and `consents` keep no person's id in the clear.
 //!
 //! Each case gets a schema of its own, `jf_test_` and 16 random hex
 //! digits, made by `migrate`; the schemas are left behind, for a
@@ -803,4 +806,102 @@ async fn a_call_ended_by_a_deadlock_is_run_again_and_succeeds() {
         .expect("the call was run again after its deadlock, and succeeded");
     assert_eq!(revoked.generation, 1);
     assert_eq!(subject_state(&mut watch, &schema).await, (1, 1, 1));
+}
+
+/// Waits, for at most 5 s, until no backend has the process id `pid`.
+async fn gone(conn: &mut sqlx::PgConnection, pid: i32) {
+    for _ in 0..250 {
+        let alive: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid = $1)",
+        )
+        .bind(pid)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        if !alive {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("backend {pid} was still there after 5 s");
+}
+
+/// A call whose backend is terminated mid-transaction, after its first
+/// write, is an error, never an answer, and leaves the state as it was
+/// (invariant 53, review 3129, P2-7). `revoke_subject` has upserted the
+/// subject's row and waits on the counter's, which a side connection
+/// holds; the backend is ended with `pg_terminate_backend`. Then the
+/// subject's generation, the list and the counter are as before, and
+/// the same call succeeds on a fresh connection.
+#[tokio::test]
+async fn a_call_whose_backend_is_terminated_is_an_error_and_writes_nothing() {
+    use sqlx::Connection as _;
+    let (store, schema, issuer, subject) = a_subject_to_revoke().await;
+    let mut watch = sqlx::PgConnection::connect(&url()).await.unwrap();
+    let before = subject_state(&mut watch, &schema).await;
+    assert_eq!(before, (0, 0, 0));
+    let mut side = sqlx::PgConnection::connect(&url()).await.unwrap();
+    let held = hold_the_counter(&mut side, &schema).await;
+    let call = tokio::spawn({
+        let store = store.clone();
+        let (issuer, subject) = (issuer.clone(), subject.clone());
+        async move {
+            store
+                .revoke_subject(&issuer, &subject, at(2_000_000_000))
+                .await
+        }
+    });
+    let pid = waiting_on(&mut watch, &format!("\"{schema}\".revocation_counter")).await;
+    let ended: bool = sqlx::query_scalar("SELECT pg_catalog.pg_terminate_backend($1)")
+        .bind(pid)
+        .fetch_one(&mut watch)
+        .await
+        .unwrap();
+    assert!(ended, "backend {pid}");
+    let e = call
+        .await
+        .unwrap()
+        .expect_err("a terminated backend is an error, not a revocation");
+    assert!(e.to_string().contains("revoke_subject failed"), "{e}");
+    held.rollback().await.unwrap();
+    gone(&mut watch, pid).await;
+    assert_eq!(subject_state(&mut watch, &schema).await, before);
+    let revoked = store
+        .revoke_subject(&issuer, &subject, at(2_000_000_000))
+        .await
+        .unwrap();
+    assert_eq!(revoked.generation, 1);
+    assert_eq!(subject_state(&mut watch, &schema).await, (1, 1, 1));
+}
+
+/// A caller that stops waiting mid-transaction, its future dropped after
+/// the call's first write, leaves the state as it was (invariant 53,
+/// review 3129, P2-7). `revoke_subject` waits on the counter's row, which
+/// a side connection holds, past a `tokio::time::timeout`; the side
+/// releases it, and once the call's backend has gone, nothing was
+/// revoked and no list entry was written.
+#[tokio::test]
+async fn a_call_dropped_mid_transaction_writes_nothing() {
+    use sqlx::Connection as _;
+    let (store, schema, issuer, subject) = a_subject_to_revoke().await;
+    let mut watch = sqlx::PgConnection::connect(&url()).await.unwrap();
+    let before = subject_state(&mut watch, &schema).await;
+    assert_eq!(before, (0, 0, 0));
+    let mut side = sqlx::PgConnection::connect(&url()).await.unwrap();
+    let held = hold_the_counter(&mut side, &schema).await;
+    let needle = format!("\"{schema}\".revocation_counter");
+    let (dropped, pid) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            store.revoke_subject(&issuer, &subject, at(2_000_000_000)),
+        ),
+        waiting_on(&mut watch, &needle),
+    );
+    assert!(
+        dropped.is_err(),
+        "the call answered while the counter was held: {dropped:?}"
+    );
+    held.rollback().await.unwrap();
+    gone(&mut watch, pid).await;
+    assert_eq!(subject_state(&mut watch, &schema).await, before);
 }
