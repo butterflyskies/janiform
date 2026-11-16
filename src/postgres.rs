@@ -1241,6 +1241,70 @@ mod tests {
         assert_eq!(millis(Duration::MAX), i32::MAX.to_string());
     }
 
+    /// A database error with `code`, or none, as sqlx reports one from
+    /// the server.
+    #[derive(Debug)]
+    struct Coded(Option<&'static str>);
+
+    impl std::fmt::Display for Coded {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "coded {:?}", self.0)
+        }
+    }
+
+    impl std::error::Error for Coded {}
+
+    impl sqlx::error::DatabaseError for Coded {
+        fn message(&self) -> &str {
+            "coded"
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            self.0.map(std::borrow::Cow::Borrowed)
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn coded(code: Option<&'static str>) -> Fail {
+        Fail::Sql(sqlx::Error::Database(Box::new(Coded(code))))
+    }
+
+    /// A serialization failure (40001) and a deadlock (40P01) are run
+    /// again, and nothing else is: not another code of their classes, a
+    /// lock timeout, a session the server ended, a database error with no
+    /// code, nor a failure of the client's (review 3129, P2-6).
+    #[test]
+    fn only_a_serialization_failure_or_a_deadlock_is_run_again() {
+        assert!(coded(Some("40001")).retryable());
+        assert!(coded(Some("40P01")).retryable());
+        for code in [
+            "40000", "40002", "40003", "4000", "400011", "40p01", "55P03", "25P03", "57P01",
+            "23505",
+        ] {
+            assert!(!coded(Some(code)).retryable(), "{code}");
+        }
+        assert!(!coded(None).retryable());
+        assert!(!Fail::TimedOut.retryable());
+        assert!(!Fail::Decode("x").retryable());
+        assert!(!Fail::Sql(sqlx::Error::PoolTimedOut).retryable());
+        assert!(!Fail::Sql(sqlx::Error::Protocol("40001".into())).retryable());
+    }
+
     /// The server's bounds on a call's transaction are the call timeout.
     /// A lazy pool still spawns its maintenance task, so this needs a runtime.
     #[tokio::test]
@@ -1340,6 +1404,50 @@ mod tests {
         let e = got.expect_err("a session the server ended is an error");
         assert!(e.to_string().contains("SQLSTATE 25P03"), "{e}");
         assert_eq!((pool.size(), pool.num_idle()), (0, 0));
+    }
+
+    /// A body answering a serialization failure is run again, each time
+    /// in a transaction of its own, up to [`ATTEMPTS`], 3, times: twice
+    /// and then an answer is that answer, and every attempt failing is
+    /// the last failure, after exactly 3 (review 3129, P2-6). A
+    /// failure of another kind is not run again.
+    #[tokio::test]
+    async fn pg_a_serialization_failure_is_run_again_up_to_the_attempts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (db, _pool) = pg_db().await;
+        let run = |fails: usize, code: &'static str| {
+            let db = &db;
+            async move {
+                let tries = AtomicUsize::new(0);
+                let tries = &tries;
+                let got = db
+                    .transact("retry", Mode::Write, |mut tx| async move {
+                        let n = tries.fetch_add(1, Ordering::SeqCst) + 1;
+                        let r: Result<i32, Fail> = async {
+                            let one: i32 =
+                                sqlx::query_scalar("SELECT 1").fetch_one(&mut *tx).await?;
+                            if n <= fails {
+                                return Err(coded(Some(code)));
+                            }
+                            Ok(one)
+                        }
+                        .await;
+                        (tx, r)
+                    })
+                    .await;
+                (got, tries.load(Ordering::SeqCst))
+            }
+        };
+        // Three, written out: a mutant of `ATTEMPTS` is to fail here.
+        let (got, tries) = run(2, "40001").await;
+        assert_eq!((got.ok(), tries), (Some(1), 3));
+        let (got, tries) = run(3, "40P01").await;
+        let e = got.expect_err("every attempt failed");
+        assert!(e.to_string().contains("SQLSTATE 40P01"), "{e}");
+        assert_eq!(tries, 3);
+        let (got, tries) = run(1, "23505").await;
+        assert!(got.is_err());
+        assert_eq!(tries, 1, "a failure of another kind is not run again");
     }
 
     /// The `transaction_timeout` a call sets for its own transaction ends

@@ -687,3 +687,120 @@ async fn subjects_and_consents_keep_no_id_in_the_clear() {
         }
     }
 }
+
+/// The process id of a backend waiting on a lock whose statement names
+/// `needle`, once one is, polled every 20 ms for at most 5 s.
+async fn waiting_on(conn: &mut sqlx::PgConnection, needle: &str) -> i32 {
+    for _ in 0..250 {
+        let pid: Option<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_catalog.pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND pg_catalog.strpos(query, $1) > 0 LIMIT 1",
+        )
+        .bind(needle)
+        .fetch_optional(&mut *conn)
+        .await
+        .unwrap();
+        if let Some(pid) = pid {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no backend waited on a lock in a statement naming {needle} within 5 s");
+}
+
+/// `(generation, list entries, the counter's last number)` as `schema`
+/// holds them, read on `conn`, for the one subject a case wrote.
+async fn subject_state(conn: &mut sqlx::PgConnection, schema: &str) -> (i64, i64, i64) {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT (SELECT generation FROM \"{schema}\".subjects), \
+         (SELECT count(*) FROM \"{schema}\".revocations), \
+         (SELECT last FROM \"{schema}\".revocation_counter)"
+    )))
+    .fetch_one(conn)
+    .await
+    .unwrap()
+}
+
+/// A fresh schema with a grant store on it, and one service subject
+/// whose `live_until` is ahead, so `revoke_subject` writes its entry,
+/// taking the counter's row lock after it has upserted the subject's
+/// row. Answers the store, the schema, the issuer and the subject.
+async fn a_subject_to_revoke() -> (
+    Arc<janiform::PostgresGrantStore>,
+    String,
+    IssuerId,
+    SubjectId,
+) {
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(url()).with_schema(&schema);
+    config.migrate().await.unwrap();
+    let store = Arc::new(config.grant_store().await.unwrap());
+    let (issuer, subject) = (IssuerId::new("https://idp.test"), SubjectId::new("dora"));
+    store
+        .issue_service(&issuer, &subject, at(2_000_000_400))
+        .await
+        .unwrap();
+    (store, schema, issuer, subject)
+}
+
+/// Locks the revocation counter's row in `schema` on `conn`, in a
+/// transaction left open.
+async fn hold_the_counter<'c>(
+    conn: &'c mut sqlx::PgConnection,
+    schema: &str,
+) -> sqlx::Transaction<'c, sqlx::Postgres> {
+    use sqlx::Connection as _;
+    let mut held = conn.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".revocation_counter SET last = last WHERE id = 1"
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    held
+}
+
+/// A call that is a deadlock's victim (40P01) is run again, and succeeds
+/// (review 3129, P2-6). A side connection holds the revocation counter's
+/// row; `revoke_subject` upserts the subject's row and waits on the
+/// counter; the side then asks for the subject's row, which closes the
+/// cycle. The store's backend waited first, so its deadlock check runs
+/// first and its transaction is the one Postgres ends; the side's request
+/// is then granted, which the test checks, so a pass shows the call
+/// survived its own 40P01 by running again. A forced deadlock, not a
+/// serialization failure: the writers run at Read Committed, which raises
+/// none.
+#[tokio::test]
+async fn a_call_ended_by_a_deadlock_is_run_again_and_succeeds() {
+    use sqlx::Connection as _;
+    let (store, schema, issuer, subject) = a_subject_to_revoke().await;
+    let mut side = sqlx::PgConnection::connect(&url()).await.unwrap();
+    let mut held = hold_the_counter(&mut side, &schema).await;
+    let call = tokio::spawn({
+        let store = store.clone();
+        let (issuer, subject) = (issuer.clone(), subject.clone());
+        async move {
+            store
+                .revoke_subject(&issuer, &subject, at(2_000_000_000))
+                .await
+        }
+    });
+    let mut watch = sqlx::PgConnection::connect(&url()).await.unwrap();
+    waiting_on(&mut watch, &format!("\"{schema}\".revocation_counter")).await;
+    let side_got = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM \"{schema}\".subjects FOR UPDATE"
+    )))
+    .execute(&mut *held)
+    .await;
+    assert!(
+        side_got.is_ok(),
+        "the side connection, not the store's call, was the deadlock's victim: {side_got:?}"
+    );
+    held.rollback().await.unwrap();
+    let revoked = call
+        .await
+        .unwrap()
+        .expect("the call was run again after its deadlock, and succeeded");
+    assert_eq!(revoked.generation, 1);
+    assert_eq!(subject_state(&mut watch, &schema).await, (1, 1, 1));
+}
