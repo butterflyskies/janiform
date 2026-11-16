@@ -83,7 +83,9 @@ composed.
    drops data. Set the same caps on every instance's grant store. A host that keeps its signing keys in
    `PostgresSigningKeyStore` has the private seeds, unencrypted, in that
    database and in every backup of it: protect both, or keep the keys
-   in a store of its own (D2). Every `GrantStore` and
+   in a store of its own (D2). The grant store holds people's ids too:
+   see [What the store holds, and where it ends up](#what-the-store-holds-and-where-it-ends-up).
+   Every `GrantStore` and
    `SigningKeyStore` operation is linearizable (ADR-0012): a SQL backend
    uses a conditional `UPDATE … WHERE` and checks the row count. The
    store also enforces the admission caps on live codes and grants, per
@@ -122,6 +124,53 @@ composed.
 5. **Session storage.** Cookie sessions live in the host's
    `SessionStore`. With sticky routing a per-instance store works; without
    it, the session store must be shared too.
+
+## What the store holds, and where it ends up
+
+For the Postgres stores, schema version 1. "In the clear" means the
+value itself; "digest" means only its SHA-256, which keys the row.
+
+| What | Table | Kept in the clear | Kept until |
+|---|---|---|---|
+| Authorization codes, live and taken | `codes` | client id, issuer, subject, redirect URI, PKCE challenge, scope, resource; a taken code's grant id | its expiry plus 60 s, then deleted by the next `put_code` or `take_code` |
+| Grants | `grants` | grant id, client id, issuer, subject, scope, resource | an unrevoked grant: the later of its access tokens' end and, if it has a refresh token, the grant's absolute end (D47); a revoked one: at once. Either is then deleted by the next `take_code` on any instance |
+| Refresh tokens | `refresh` | nothing (the token's digest, its grant's digest) | deleted with its grant |
+| Subjects (generation records) | `subjects` | nothing (digest of issuer and subject) | for good |
+| Remembered consents | `consents` | the scopes approved (digest of issuer, subject, client and resource) | `revoke_consent` |
+| Revocation list entries | `revocations` | issuer, subject, a token's `jti`, a grant id | the revoked tokens' `exp` plus 60 s, then deleted by the next revocation, or refresh token reuse, on any instance |
+| Client assertions used | `assertions` | nothing (digest of client id and `jti`) | their `exp` plus 60 s, then deleted by the next `use_assertion` |
+| Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: for good |
+| Signing keys | `key_ring` | the private Ed25519 seeds, unencrypted | the next rotation that drops them |
+
+Every row, and every value a call sent, also ends up in places a
+`DELETE` does not reach:
+
+- **WAL, replicas and backups.** A deleted row stays in the
+  write-ahead log, in archived WAL, on every streaming replica until it
+  replays the delete, and in every base backup or dump taken while it
+  was there, until those age out under your retention.
+- **The server log.** Postgres logs a statement with its bound
+  parameters by several roads: `log_statement` at `mod` or `all`,
+  `log_min_duration_statement`, and the sampling settings
+  (`log_min_duration_sample` with `log_statement_sample_rate`, and
+  `log_transaction_sample_rate`), unless `log_parameter_max_length` is 0.
+  Those parameters are ids, scopes and, from the key store, the
+  private seeds. So for the role the stores connect as,
+  `log_parameter_max_length` must be 0 (a superuser runs
+  `ALTER ROLE <role> SET log_parameter_max_length = 0`), whatever the
+  other settings are, and `log_parameter_max_length_on_error` stays at
+  its default, 0. Turning the logging settings off one by one is not a
+  substitute: the cap covers every road at once. Janiform's own client
+  log carries no statement (sqlx's is turned off).
+
+**Revoking a person is not erasure.** `revoke_subject` revokes their
+grants and forgets their codes not yet taken, but the revoked grants
+stay until the next `take_code`, a taken code's tombstone until its
+expiry plus 60 s, the list entry with their issuer and subject until
+their tokens' `exp` plus 60 s, their generation record for good, and
+their remembered consents until `revoke_consent`. Janiform has no call
+that erases a person; WAL, replicas, backups and logs keep what they
+hold whatever the store does.
 
 ## Settings
 
