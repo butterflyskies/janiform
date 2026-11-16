@@ -2412,6 +2412,21 @@ criterion before production multi-instance support is claimed, not a
 gate on increments 1 to 5. `MemoryGrantStore` stays for fast local
 checks, and other adapters pass the same contract tests.
 
+**6b. An embedded store** (**Decided (D78, D81, D83)**: there is one and
+its engine is SQLite; it is on by default; a second janiform cannot
+touch its file; backup is supported. The rest is **Proposed**, ADR-0019,
+D77 to D83). An adapter on one local SQLite file, in process, for a
+deployment of one instance on one host with no outside service. It keeps
+what ADR-0021 D90 puts in every shipped store; whether its first build
+ships grants and keys alone or all four stores is open with the
+maintainer. It is behind a default cargo feature, so a host that turns
+it off does not compile it, and CI builds that way once. Compare-and-set
+is a conditional write in one transaction on the store's single
+connection; a second janiform on the same file is refused at open. It
+passes the increment 5 contract tests with nothing left unrun, the
+restart case against the same file included, in CI with no service
+container. It makes no claim about many instances: that is increment 6.
+
 **7. mTLS and certificate-bound tokens** (**Decided (D21)**: planned,
 not yet designed). Mutual-TLS client authentication and
 certificate-bound access tokens (RFC 8705). With TLS passthrough the host
@@ -2514,6 +2529,13 @@ mapped yet.
 | D74 | A CIMD client's document changes after sign-in | Proposed (increment 5), a question for the maintainer: no fetch at `/token`, for a refresh as for a code (D63 stands). A refresh token only where the document validated at `/authorize` listed `refresh_token` in `grant_types`; D65's filter keeps it beside `authorization_code`, which is still required. A later `/authorize` whose fetch is refused because the document's `client_id` is not the id fetched revokes every grant of that id, through a new store operation, `revoke_client(client, now) -> Vec<Revocation>`, which writes and answers a grant entry for each grant whose `live_until` is ahead (invariant 49). Revisits D63 and D65, both still Proposed. Its spec rows are pending the janiform#60 strategy (Lina's question (b) there) | Request flows; ADR-0016 |
 | D75 | Charging a public client's refresh | Proposed (increment 5), a question for the maintainer: as D49 does for a code, nothing until steps 2, 4 and 5 pass, then the deployment's bucket and the client's share together, or a CIMD client's principal's share (D57). Over either, 503 with `Retry-After`, the token unspent: unlike D49's spent code, rotation has not run, so the same request can succeed later. A reuse is never charged. A public client's `/revoke` with an access token is charged the same way, once the token is found to be janiform's, live and this client's, and over the limit revokes nothing (D12a). A confidential client is charged at authentication (D35) (invariant 48). Its spec rows are pending the janiform#60 strategy (Lina's question (b) there) | Request flows; The stores |
 | D76 | A refresh after the host narrows a client's allowance or the declaration | Proposed (increment 5), a question for the maintainer: refresh step 5 also checks invariant 6 against the configuration of the instance that answers. The scope narrows silently to the names still declared and still allowed the client, to nothing if none is left (the refresh is then issued with an empty scope); an asked name outside the grant is still `invalid_scope`. Narrowing is not stored on the grant, which keeps the scope it was granted: an allowance the host restores widens the refreshed scope again at the next refresh, up to the grant's and never past it. A resource the client may no longer have, or no longer configured, is `invalid_target`. A client no longer registered is `invalid_client` at step 1 (invariant 50), and a pre-registered one no longer registered for the refresh grant `unauthorized_client`. Its spec rows are pending the janiform#60 strategy (Lina's question (b) there) | Request flows; ADR-0015 |
+| D77 | The embedded store's crate | Proposed (increment 6b), a question for the maintainer: `sqlx` with `sqlite`, the driver family increment 6 brings. With `sqlx` in the tree for Postgres it adds 6 packages where `rusqlite` adds 9 and a second `hashlink`; for a host on SQLite alone it is 22 against 9. `sqlx` 0.9.0 cannot take the `libsqlite3-sys` that fixes RUSTSEC-2026-0459 and `rusqlite` 0.41.1 has it: 6b waits for a `sqlx` that can, and if none exists when it is ready the choice returns to her: `rusqlite`, no `sqlite` feature yet, or a reasoned ignore entry | ADR-0019 |
+| D78 | Bundled SQLite, and the default | **Decided:** `sqlite` is a default feature. It amends ADR-0012's "none in the default build" (increment 6). Proposed (increment 6b): the feature compiles the bundled source; no feature for the system's library until a host asks; CI builds once with `--no-default-features` | ADR-0019 |
+| D79 | How a synchronous engine meets async traits | Proposed (increment 6b): one connection from one `open(path)` that serves every store, held behind an async mutex with no pool, on the thread `sqlx`'s SQLite driver starts for it. A deadline on the wait for it, an error type that keeps SQLite's result code and no message text, a rollback after any error or dropped call, and an awaited `close` | ADR-0019 |
+| D80 | Compare-and-set over SQLite | Proposed (increment 6b): `BEGIN IMMEDIATE` (asked for by name through `sqlx`'s `begin_with`), a write whose `WHERE` names the expected state, the changed-row count as the answer, `COMMIT`. The ring's generation is bound as a value; SQL never computes on that column | ADR-0019 |
+| D81 | A second janiform on the same file | **Decided:** it cannot touch the file, by construction. Proposed (increment 6b), for how: SQLite's exclusive locking mode, taken at open inside `BEGIN IMMEDIATE` with a busy timeout of zero, so the second janiform fails at its start. The lock also refuses backups and the `sqlite3` shell while janiform runs, and one `close()` on the file inside janiform's own process drops it: nothing there opens the file but the store | ADR-0019 |
+| D82 | Durability and the file | Proposed (increment 6b): `locking_mode = EXCLUSIVE`, then `journal_mode = WAL`, and `synchronous = FULL`. The adapter creates the file itself at mode 0600 and refuses, by `stat`, a database or `-wal` readable by group or world; the file holds the signing ring unencrypted | ADR-0019 |
+| D83 | Backup of the embedded store | **Decided:** supported, and probably not by direct `sqlite3` access. Its shape is open: a logical export and import at the level of the store traits is the proposed direction, not designed here | ADR-0019 |
 
 D20 and D25 have no ADR yet. For D25: the MCP specification lets an
 authorization server provide either discovery mechanism and requires
