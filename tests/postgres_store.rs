@@ -5,10 +5,12 @@
 //!   46, 51, 52 and 55, the store halves), each handle on a pool of its
 //!   own, as two instances of a host hold it; and passes it again on
 //!   connections whose session defaults are hostile (serializable,
-//!   read-only, an empty `search_path`, a 1 ms lock timeout), so no answer
+//!   read-only, a `search_path` whose first schema shadows the catalog
+//!   functions janiform calls, a 1 ms lock timeout), so no answer
 //!   depends on them (56);
 //! - `PostgresSigningKeyStore` passes `signing_key_store_contract`, the
-//!   restart case included (10, 52);
+//!   restart case included (10, 52), and again with those functions
+//!   shadowed;
 //! - `migrate` makes the schema once, recording its version and floor, and
 //!   a second call changes nothing and drops nothing; a store refuses a
 //!   schema never migrated, one behind it until `migrate` brings it up,
@@ -137,19 +139,62 @@ async fn the_postgres_grant_store_passes_the_host_contract() {
     assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
 }
 
+/// A schema of its own, `jf_shadow_` and 16 random hex digits, holding a
+/// function of each name and signature janiform calls from `pg_catalog`,
+/// each of which raises: put ahead of `pg_catalog` in a role's
+/// `search_path`, it shadows them (the CVE-2018-1058 class). Answers its
+/// name.
+async fn shadowing_schema(url: &str) -> String {
+    use sqlx::Connection as _;
+    let name = format!("jf_shadow_{:016x}", rand::random::<u64>());
+    let mut conn = sqlx::PgConnection::connect(url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA \"{name}\";
+         CREATE FUNCTION \"{name}\".set_config(text, text, boolean) RETURNS text \
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed set_config'; END $$;
+         CREATE FUNCTION \"{name}\".pg_advisory_xact_lock(bigint) RETURNS void \
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed pg_advisory_xact_lock'; END $$;
+         CREATE FUNCTION \"{name}\".to_regclass(text) RETURNS regclass \
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed to_regclass'; END $$;"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    name
+}
+
 /// No answer depends on the connections' session defaults (invariant 56):
 /// each call sets its isolation level, read-write, its timeouts and its
 /// `search_path` for its own transaction. Without that, read-only would
 /// fail every write, and serializable would answer races with
-/// serialization failures.
+/// serialization failures. The `search_path` puts first a schema whose
+/// `set_config`, `pg_advisory_xact_lock` and `to_regclass` raise
+/// ([`shadowing_schema`]), so a call, or `migrate`, that resolved one of
+/// them through it would fail.
 #[tokio::test]
 async fn the_contract_passes_whatever_the_connections_session_defaults() {
+    let plain = url();
+    let shadow = shadowing_schema(&plain).await;
     let url = with_options(
-        &url(),
-        "-c default_transaction_isolation=serializable -c default_transaction_read_only=on \
-         -c search_path=nowhere -c lock_timeout=1",
+        &plain,
+        &format!(
+            "-c default_transaction_isolation=serializable -c default_transaction_read_only=on \
+             -c search_path={shadow},pg_catalog -c lock_timeout=1"
+        ),
     );
     let got = grant_store_contract(|| open_grants(url.clone()), CAPS).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+/// The key store, and `migrate`, run with a schema ahead of `pg_catalog`
+/// that shadows every catalog function janiform calls
+/// ([`shadowing_schema`]): each call is resolved in `pg_catalog`.
+#[tokio::test]
+async fn the_key_store_passes_with_catalog_functions_shadowed() {
+    let plain = url();
+    let shadow = shadowing_schema(&plain).await;
+    let url = with_options(&plain, &format!("-c search_path={shadow},pg_catalog"));
+    let got = signing_key_store_contract(|| open_keys(url.clone())).await;
     assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
 }
 

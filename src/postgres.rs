@@ -332,12 +332,21 @@ impl PostgresConfig {
                 .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE")
                 .await
                 .map_err(fail)?;
-            sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            // First, so no later statement resolves a function or an
+            // operator through the role's `search_path`, where a schema
+            // others may write could shadow `pg_catalog`'s (CVE-2018-1058).
+            // `SET` calls no function; the calls after it are qualified
+            // too.
+            sqlx::raw_sql("SET LOCAL search_path = pg_catalog")
+                .execute(&mut *tx)
+                .await
+                .map_err(fail)?;
+            sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
                 .bind(millis(self.lock_timeout))
                 .execute(&mut *tx)
                 .await
                 .map_err(fail)?;
-            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
                 .bind(schema.lock(b"migrate"))
                 .execute(&mut *tx)
                 .await
@@ -732,10 +741,14 @@ impl Db {
                     open: true,
                 };
                 sqlx::raw_sql(begin).execute(&mut *tx).await?;
+                // Qualified: this statement is resolved through the
+                // role's `search_path`, before it pins its own, and a
+                // schema ahead of `pg_catalog` there could shadow
+                // `set_config` (CVE-2018-1058).
                 sqlx::query(
-                    "SELECT set_config('statement_timeout', $1, true), \
-                     set_config('lock_timeout', $2, true), \
-                     set_config('search_path', 'pg_catalog', true)",
+                    "SELECT pg_catalog.set_config('search_path', 'pg_catalog', true), \
+                     pg_catalog.set_config('statement_timeout', $1, true), \
+                     pg_catalog.set_config('lock_timeout', $2, true)",
                 )
                 .bind(&self.statement_timeout)
                 .bind(&self.lock_timeout)
@@ -781,10 +794,11 @@ impl Db {
         let found = self
             .transact("connect", Mode::Write, move |mut tx| async move {
                 let found: Result<Option<(i32, i32)>, Fail> = async {
-                    let table: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
-                        .bind(format!("{}.schema_version", self.schema.quoted))
-                        .fetch_one(&mut *tx)
-                        .await?;
+                    let table: Option<String> =
+                        sqlx::query_scalar("SELECT pg_catalog.to_regclass($1)::text")
+                            .bind(format!("{}.schema_version", self.schema.quoted))
+                            .fetch_one(&mut *tx)
+                            .await?;
                     if table.is_none() {
                         return Ok(None);
                     }

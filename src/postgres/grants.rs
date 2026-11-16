@@ -149,7 +149,7 @@ fn state_of(n: i16) -> Result<GrantState, Fail> {
 async fn lock(c: &mut PgConnection, db: &Db, kind: Kind, key: &[u8]) -> Result<(), Fail> {
     let mut what = vec![kind as u8];
     what.extend_from_slice(key);
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+    sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
         .bind(db.schema.lock(&what))
         .execute(&mut *c)
         .await?;
@@ -632,19 +632,19 @@ async fn charge_issuance(
 /// stopped at its cap: of the principal at the client, of the principal
 /// across clients, and of the client.
 const LIVE_CODES: &str = "SELECT \
-     (SELECT count(*) FROM (SELECT 1 FROM $S.codes WHERE principal_h = $1 AND client_h = $2 \
+     (SELECT pg_catalog.count(*) FROM (SELECT 1 FROM $S.codes WHERE principal_h = $1 AND client_h = $2 \
       AND NOT redeemed AND (expires_s, expires_ns) > ($3, $4) LIMIT $5) a), \
-     (SELECT count(*) FROM (SELECT 1 FROM $S.codes WHERE principal_h = $1 \
+     (SELECT pg_catalog.count(*) FROM (SELECT 1 FROM $S.codes WHERE principal_h = $1 \
       AND NOT redeemed AND (expires_s, expires_ns) > ($3, $4) LIMIT $6) b), \
-     (SELECT count(*) FROM (SELECT 1 FROM $S.codes WHERE client_h = $2 \
+     (SELECT pg_catalog.count(*) FROM (SELECT 1 FROM $S.codes WHERE client_h = $2 \
       AND NOT redeemed AND (expires_s, expires_ns) > ($3, $4) LIMIT $7) c)";
 
 /// The live grants at `now` (D38, D47), of the principal and of the
 /// client, each count stopped at its cap.
 const LIVE_GRANTS: &str = "SELECT \
-     (SELECT count(*) FROM (SELECT 1 FROM $S.grants WHERE principal_h = $1 AND state <> 2 \
+     (SELECT pg_catalog.count(*) FROM (SELECT 1 FROM $S.grants WHERE principal_h = $1 AND state <> 2 \
       AND (until_s IS NULL OR (until_s, until_ns) > ($3, $4)) LIMIT $5) a), \
-     (SELECT count(*) FROM (SELECT 1 FROM $S.grants WHERE client_h = $2 AND state <> 2 \
+     (SELECT pg_catalog.count(*) FROM (SELECT 1 FROM $S.grants WHERE client_h = $2 AND state <> 2 \
       AND (until_s IS NULL OR (until_s, until_ns) > ($3, $4)) LIMIT $6) b)";
 
 async fn put_code(
