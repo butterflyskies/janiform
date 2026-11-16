@@ -16,7 +16,7 @@
 //!   schema never migrated, one behind it until `migrate` brings it up,
 //!   and one whose floor is above it, which `migrate` leaves as it is; and
 //!   runs on a newer schema whose floor it is not below (O4; ADR-0021
-//!   D91);
+//!   D91); concurrent `migrate` calls all succeed and record one version;
 //! - a statement that fails, a dropped table or a lock held past the lock
 //!   timeout, is an error naming the operation and the SQLSTATE, never an
 //!   answer, and carries no value of the call (53, 54);
@@ -904,4 +904,39 @@ async fn a_call_dropped_mid_transaction_writes_nothing() {
     held.rollback().await.unwrap();
     gone(&mut watch, pid).await;
     assert_eq!(subject_state(&mut watch, &schema).await, before);
+}
+
+/// Concurrent `migrate` calls on a fresh schema all succeed, and leave
+/// one schema, one version row and the tables once (O4; review 3129,
+/// P2-9): the advisory lock serializes them. Without it they race on
+/// `CREATE SCHEMA IF NOT EXISTS` and the tables, and one fails.
+#[tokio::test]
+async fn concurrent_migrates_all_succeed_and_record_one_version() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    let (a, b, c, d) = tokio::join!(
+        config.migrate(),
+        config.migrate(),
+        config.migrate(),
+        config.migrate()
+    );
+    for (i, got) in [a, b, c, d].into_iter().enumerate() {
+        assert!(got.is_ok(), "migrate {i}: {got:?}");
+    }
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"{schema}\".schema_version"
+    )))
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(
+        recorded(&mut conn, &schema).await,
+        (janiform::POSTGRES_SCHEMA_VERSION, 1)
+    );
+    config.grant_store().await.unwrap();
+    config.signing_key_store().await.unwrap();
 }
