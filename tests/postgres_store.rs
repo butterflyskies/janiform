@@ -610,3 +610,80 @@ async fn a_step_failing_after_its_first_write_leaves_the_state_before_it() {
         "{current:?}"
     );
 }
+
+/// The columns of `table` in `schema`, in order.
+async fn columns(conn: &mut sqlx::PgConnection, schema: &str, table: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+         WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position",
+    )
+    .bind(schema)
+    .bind(table)
+    .fetch_all(conn)
+    .await
+    .unwrap()
+}
+
+/// `subjects` and `consents` keep a person's ids only as the digest that
+/// keys them: no call reads them back, so they are not kept in the clear
+/// (review 3129, P2-4). The calls that write them still work, and a
+/// subject's and a consent's own row holds none of the ids written.
+#[tokio::test]
+async fn subjects_and_consents_keep_no_id_in_the_clear() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    config.migrate().await.unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    assert_eq!(
+        columns(&mut conn, &schema, "subjects").await,
+        ["principal_h", "generation", "live_until_s", "live_until_ns"]
+    );
+    assert_eq!(
+        columns(&mut conn, &schema, "consents").await,
+        ["key", "scope"]
+    );
+
+    let store = config.grant_store().await.unwrap();
+    let (issuer, subject, client, resource) = (
+        IssuerId::new("https://idp.clear.test"),
+        SubjectId::new("carol-in-the-clear"),
+        ClientId::new("client-in-the-clear"),
+        "https://resource-in-the-clear.test/mcp",
+    );
+    let scope = vec!["notes:read".to_string()];
+    store
+        .issue_service(&issuer, &subject, at(2_000_000_400))
+        .await
+        .unwrap();
+    store
+        .revoke_subject(&issuer, &subject, at(2_000_000_000))
+        .await
+        .unwrap();
+    store
+        .put_consent(&issuer, &subject, &client, resource, &scope)
+        .await
+        .unwrap();
+    store
+        .add_consent_scopes(&issuer, &subject, &client, resource, &["x".to_string()])
+        .await
+        .unwrap();
+    for table in ["subjects", "consents"] {
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT t::text FROM \"{schema}\".{table} t"
+        )))
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "{table}: {rows:?}");
+        for id in ["idp.clear", "carol", "client-in", "resource-in"] {
+            let hex: String = id.bytes().map(|b| format!("{b:02x}")).collect();
+            assert!(
+                !rows[0].contains(id) && !rows[0].contains(&hex),
+                "{table} holds {id}: {}",
+                rows[0]
+            );
+        }
+    }
+}

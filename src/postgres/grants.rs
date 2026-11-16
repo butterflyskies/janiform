@@ -1057,13 +1057,11 @@ async fn issue_service(
     let raised = held.map_or(live_until, |u| u.max(live_until));
     let (ls, lns) = split(raised)?;
     sqlx::query(db.sql(
-        "INSERT INTO $S.subjects (principal_h, issuer, subject, generation, live_until_s, \
-         live_until_ns) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (principal_h) DO UPDATE \
+        "INSERT INTO $S.subjects (principal_h, generation, live_until_s, live_until_ns) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT (principal_h) DO UPDATE \
          SET live_until_s = EXCLUDED.live_until_s, live_until_ns = EXCLUDED.live_until_ns",
     ))
     .bind(&principal_h)
-    .bind(issuer.as_str().as_bytes())
-    .bind(subject.as_str().as_bytes())
     .bind(generation)
     .bind(ls)
     .bind(lns)
@@ -1084,14 +1082,12 @@ async fn revoke_subject(
     forget_dead_entries(c, db, split(now)?).await?;
     let mut entries = revoke_all(c, db, "principal_h", &principal_h, now).await?;
     let row = sqlx::query(db.sql(
-        "INSERT INTO $S.subjects AS s (principal_h, issuer, subject, generation) \
-         VALUES ($1, $2, $3, 1) ON CONFLICT (principal_h) DO UPDATE \
+        "INSERT INTO $S.subjects AS s (principal_h, generation) \
+         VALUES ($1, 1) ON CONFLICT (principal_h) DO UPDATE \
          SET generation = s.generation + 1 \
          RETURNING generation, live_until_s, live_until_ns",
     ))
     .bind(&principal_h)
-    .bind(issuer.as_str().as_bytes())
-    .bind(subject.as_str().as_bytes())
     .fetch_one(&mut *c)
     .await?;
     let generation = encode::uncount(col(&row, 0)?)?;
@@ -1212,14 +1208,9 @@ async fn put_consent(
     update: &str,
 ) -> Result<(), Fail> {
     sqlx::query(db.sql(&format!(
-        "INSERT INTO $S.consents (key, issuer, subject, client_id, resource, scope) \
-         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (key) {update}"
+        "INSERT INTO $S.consents (key, scope) VALUES ($1, $2) ON CONFLICT (key) {update}"
     )))
     .bind(consent_key(issuer, subject, client, resource))
-    .bind(issuer.as_str().as_bytes())
-    .bind(subject.as_str().as_bytes())
-    .bind(client.as_str().as_bytes())
-    .bind(resource.as_bytes())
     .bind(encode::scope_text(scope))
     .execute(&mut *c)
     .await?;
@@ -1242,15 +1233,10 @@ async fn add_consent_scopes(
     // ordered wholly before or after (#74).
     let k = consent_key(issuer, subject, client, resource);
     let held: String = sqlx::query_scalar(db.sql(
-        "INSERT INTO $S.consents AS h (key, issuer, subject, client_id, resource, scope) \
-         VALUES ($1, $2, $3, $4, $5, '[]') \
+        "INSERT INTO $S.consents AS h (key, scope) VALUES ($1, '[]') \
          ON CONFLICT (key) DO UPDATE SET scope = h.scope RETURNING scope",
     ))
     .bind(&k)
-    .bind(issuer.as_str().as_bytes())
-    .bind(subject.as_str().as_bytes())
-    .bind(client.as_str().as_bytes())
-    .bind(resource.as_bytes())
     .fetch_one(&mut *c)
     .await?;
     let mut names = encode::scope_parse(&held)?;

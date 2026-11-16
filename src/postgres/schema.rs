@@ -12,10 +12,12 @@
 //!   both `NULL` is never;
 //! - a key built from ids a host or a client chose (a client id of up to
 //!   2,048 bytes, a `jti`, an issuer and subject) is their SHA-256 digest
-//!   (`_h`, or `key`), and the ids are kept beside it as their UTF-8
-//!   bytes (`bytea`, `sql_encode::id_text`), not as text, which refuses a
-//!   NUL (SQLSTATE 22021) that a `String` holds: a client id, an issuer,
-//!   a subject, a resource, a grant id and a `jti` alike;
+//!   (`_h`, or `key`), and the ids a call reads back are kept beside it
+//!   as their UTF-8 bytes (`bytea`, `sql_encode::id_text`), not as text,
+//!   which refuses a NUL (SQLSTATE 22021) that a `String` holds: a client
+//!   id, an issuer, a subject, a resource, a grant id and a `jti` alike.
+//!   `subjects` and `consents` keep the digest alone: no call reads their
+//!   ids back, so a person's ids are not kept there in the clear;
 //! - single rows (`id = 1`) hold the issuance clock and the deployment's
 //!   bucket, the revocation list's counter and the key ring, each locked
 //!   by the calls that change it.
@@ -144,10 +146,10 @@ pub(super) const V1: &[&str] = &[
         used boolean NOT NULL
     )",
     "CREATE INDEX refresh_grant ON $S.refresh (grant_h)",
-    // Subjects' generation records (D12, D12a), kept for good.
+    // Subjects' generation records (D12, D12a), kept for good, by the
+    // digest of the issuer and subject alone: nothing reads them back.
     "CREATE TABLE $S.subjects (
         principal_h bytea PRIMARY KEY,
-        issuer bytea NOT NULL, subject bytea NOT NULL,
         generation bigint NOT NULL,
         live_until_s bigint, live_until_ns integer
     )",
@@ -168,11 +170,10 @@ pub(super) const V1: &[&str] = &[
         WHERE kind <> 1",
     "CREATE INDEX revocations_key ON $S.revocations (kind, key)",
     "CREATE INDEX revocations_until ON $S.revocations (until_s, until_ns)",
-    // Remembered consents (D13).
+    // Remembered consents (D13), by the digest of the issuer, subject,
+    // client and resource alone: nothing reads them back.
     "CREATE TABLE $S.consents (
         key bytea PRIMARY KEY,
-        issuer bytea NOT NULL, subject bytea NOT NULL,
-        client_id bytea NOT NULL, resource bytea NOT NULL,
         scope text NOT NULL
     )",
     // The key ring (ADR-0014), seeds included, as `KeyRing`'s serde form;
