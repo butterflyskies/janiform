@@ -577,6 +577,13 @@ mutant d49-spent-tag token.rs \
     's#Failure::Spent("issuance_limit_code_spent")#Failure::Spent("issuance_limit")#' \
     code_flow_limits
 
+# D48, a public client's charge refused after the take leaving the grant
+# the take reserved unrevoked (#63; review 2843, M3): it counts toward
+# the grant cap until its code's expiry plus 60 s.
+mutant d49-spent-grant-kept token.rs \
+    '/^            abandon(e, &grant)\.await;$/d' \
+    code_flow_limits
+
 # 12, the verifier's length clause dropped (RFC 7636, section 4.1).
 mutant pkce-length token.rs \
     's#(43\.\.=128)\.contains(&v\.len())#true#' \

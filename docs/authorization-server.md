@@ -1447,7 +1447,10 @@ What follows, in each direction:
 `warn`, at most once a minute of real time (kept on the monotonic
 reading, not the wall clock in dispute), "issuance clock disputed", with
 `behind_secs`, the skew; its token requests answer 503 with
-`Retry-After` and are audited `issuance_clock`. When an instance far
+`Retry-After` and are audited `issuance_clock`, except a public
+client's code redemption, disputed only after its code is taken (D49):
+503 with no `Retry-After`, the code spent and its grant revoked,
+audited `issuance_clock_code_spent`. When an instance far
 ahead is the cause, the warnings come from the *correct* instances, so
 compare clocks across instances before fixing the one that warns (the
 runbook, "What to watch").
@@ -2078,6 +2081,16 @@ that bear on it. A row with no test yet is marked open.
   registered key spends nothing. Forged unknown-`kid` tokens are
   bounded by ADR-0008's interval. CIMD fetches are bounded in time, size
   and rate (increment 4).
+- **Denial of service, junk at `/token`.** A public client authenticates
+  by its `client_id` alone, which anyone can name, and its code
+  redemption is charged nothing until its code is taken fresh and checks
+  3 to 7 pass (D49); a public client's refresh token is likewise read
+  from the grant store before anything is charged. So a flood of junk
+  codes or tokens needs no key, spends no allowance, and costs a grant
+  store call (`take_code` or `refresh`) per request. Janiform does not
+  bound it: the defence is rate limiting at the host's edge, in front of
+  `/token` as in front of `/authorize`, which a host serving public
+  clients to the internet has in place before the server faces it.
 - **Server-side request forgery** through CIMD: increment 4 (ADR-0016).
 - **Subject collision** between a service account's `client_id` and an
   upstream subject: janiform's validator tells them apart by `jf_idp`
