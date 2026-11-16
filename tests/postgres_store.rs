@@ -173,9 +173,11 @@ async fn shadowing_schema(url: &str) -> String {
 /// serialization failures. The `search_path` puts first a schema whose
 /// `set_config`, `pg_advisory_xact_lock` and `to_regclass` raise
 /// ([`shadowing_schema`]), so a call, or `migrate`, that resolved one of
-/// them through it would fail.
+/// them through it would fail. A raw connection on the same URL shows
+/// first that each default reached the server.
 #[tokio::test]
 async fn the_contract_passes_whatever_the_connections_session_defaults() {
+    use sqlx::Connection as _;
     let plain = url();
     let shadow = shadowing_schema(&plain).await;
     let url = with_options(
@@ -184,6 +186,29 @@ async fn the_contract_passes_whatever_the_connections_session_defaults() {
             "-c default_transaction_isolation=serializable -c default_transaction_read_only=on \
              -c search_path={shadow},pg_catalog -c lock_timeout=1"
         ),
+    );
+    // The defaults reach the server: a raw connection on the same URL
+    // starts with each.
+    let mut raw = sqlx::PgConnection::connect(&url).await.unwrap();
+    let shown: (String, String, String, String) = sqlx::query_as(
+        "SELECT pg_catalog.current_setting('default_transaction_isolation'), \
+         pg_catalog.current_setting('default_transaction_read_only'), \
+         pg_catalog.current_setting('search_path'), \
+         pg_catalog.current_setting('lock_timeout')",
+    )
+    .fetch_one(&mut raw)
+    .await
+    .unwrap();
+    let path: Vec<&str> = shown.2.split(',').map(str::trim).collect();
+    assert_eq!(
+        (shown.0.as_str(), shown.1.as_str(), path, shown.3.as_str()),
+        (
+            "serializable",
+            "on",
+            vec![shadow.as_str(), "pg_catalog"],
+            "1ms"
+        ),
+        "{shown:?}"
     );
     let got = grant_store_contract(|| open_grants(url.clone()), CAPS).await;
     assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
