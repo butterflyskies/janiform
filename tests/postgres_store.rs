@@ -1,0 +1,967 @@
+//! The Postgres stores (#25 increment 6; D30), against a real database:
+//!
+//! - `PostgresGrantStore` passes `grant_store_contract`, every case, the
+//!   restart case included (invariants 10, 11, 20, 21, 23, 30, 31, 43, 45,
+//!   46, 51, 52 and 55, the store halves), each handle on a pool of its
+//!   own, as two instances of a host hold it; and passes it again on
+//!   connections whose session defaults are hostile (serializable,
+//!   read-only, a `search_path` whose first schema shadows the catalog
+//!   functions janiform calls, a 1 ms lock timeout), so no answer
+//!   depends on them (56);
+//! - `PostgresSigningKeyStore` passes `signing_key_store_contract`, the
+//!   restart case included (10, 52), and again with those functions
+//!   shadowed;
+//! - `migrate` makes the schema once, recording its version and floor, and
+//!   a second call changes nothing and drops nothing; a store refuses a
+//!   schema never migrated, one behind it until `migrate` brings it up,
+//!   and one whose floor is above it, which `migrate` leaves as it is; and
+//!   runs on a newer schema whose floor it is not below (O4; ADR-0021
+//!   D91); concurrent `migrate` calls all succeed and record one version;
+//! - a statement that fails, a dropped table or a lock held past the lock
+//!   timeout, is an error naming the operation and the SQLSTATE, never an
+//!   answer, and carries no value of the call (53, 54);
+//! - a step that fails after its first write leaves the state as it was
+//!   before the step, and the same call succeeds once nothing refuses it
+//!   (53); so does a call whose backend is terminated, or whose future is
+//!   dropped, after its first write (53);
+//! - a call that is a deadlock's victim is run again, and succeeds;
+//! - `subjects` and `consents` keep no person's id in the clear.
+//!
+//! Each case gets a schema of its own, `jf_test_` and 16 random hex
+//! digits, made by `migrate`; the schemas are left behind, for a
+//! disposable database. These tests need `JANIFORM_POSTGRES_URL`, a URL
+//! of a database the role may create schemas in. With the `postgres`
+//! feature on and the variable unset they fail, and say so: they are
+//! never skipped, as the Dex tests are not. A nextest test group
+//! (`.config/nextest.toml`) runs at most two of them at once.
+
+#![cfg(feature = "postgres")]
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use janiform::{
+    grant_store_contract, signing_key_store_contract, ClientId, CodePut, CodeRecord, CodeTake,
+    ContractCaps, ContractRun, ContractStores, GrantActivation, GrantId, GrantStore, InstanceId,
+    IssuanceBucket, IssuanceLimit, IssuanceShare, IssuerId, PostgresConfig, PostgresError,
+    RefreshIssue, RefreshRotation, SigningKeyStore, SubjectId, TokenDigest,
+};
+
+/// The caps the contract runs the grant store with: small, so filling one
+/// is a few round trips.
+const CAPS: ContractCaps = ContractCaps {
+    codes_per_client: 6,
+    codes_per_principal: 3,
+    codes_per_principal_total: 4,
+    grants: 5,
+};
+
+fn url() -> String {
+    std::env::var("JANIFORM_POSTGRES_URL").expect(
+        "JANIFORM_POSTGRES_URL is not set. The Postgres tests need a database the role may \
+         create schemas in, for example \
+         postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable; with the \
+         `postgres` feature on they fail without one, rather than skip",
+    )
+}
+
+/// A schema name no other case uses.
+fn fresh_schema() -> String {
+    format!("jf_test_{:016x}", rand::random::<u64>())
+}
+
+/// `url` with `options` added to its query: session defaults every
+/// connection starts with.
+fn with_options(url: &str, options: &str) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let encoded: String = options
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("{url}{sep}options={encoded}")
+}
+
+/// A fresh schema at `url`, migrated.
+async fn migrated(url: &str) -> Result<PostgresConfig, PostgresError> {
+    let config = PostgresConfig::new(url)
+        .with_schema(fresh_schema())
+        .with_max_connections(2);
+    config.migrate().await?;
+    Ok(config)
+}
+
+/// Two grant stores on `config`, each its own pool, with [`CAPS`].
+async fn two_grant_stores(
+    config: &PostgresConfig,
+) -> Result<[Arc<dyn GrantStore>; 2], PostgresError> {
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let store = config
+            .grant_store()
+            .await?
+            .with_caps(CAPS.codes_per_client, CAPS.grants)
+            .with_principal_code_cap(CAPS.codes_per_principal)
+            .with_principal_total_code_cap(CAPS.codes_per_principal_total);
+        handles.push(Arc::new(store) as Arc<dyn GrantStore>);
+    }
+    let [a, b]: [Arc<dyn GrantStore>; 2] = handles.try_into().ok().expect("two handles");
+    Ok([a, b])
+}
+
+async fn open_grants(url: String) -> Result<ContractStores<dyn GrantStore>, PostgresError> {
+    let config = migrated(&url).await?;
+    let handles = two_grant_stores(&config).await?;
+    Ok(ContractStores::new(handles)
+        .with_reopen(move || async move { two_grant_stores(&config).await }))
+}
+
+async fn two_key_stores(
+    config: &PostgresConfig,
+) -> Result<[Arc<dyn SigningKeyStore>; 2], PostgresError> {
+    let a: Arc<dyn SigningKeyStore> = Arc::new(config.signing_key_store().await?);
+    let b: Arc<dyn SigningKeyStore> = Arc::new(config.signing_key_store().await?);
+    Ok([a, b])
+}
+
+async fn open_keys(url: String) -> Result<ContractStores<dyn SigningKeyStore>, PostgresError> {
+    let config = migrated(&url).await?;
+    let handles = two_key_stores(&config).await?;
+    Ok(ContractStores::new(handles)
+        .with_reopen(move || async move { two_key_stores(&config).await }))
+}
+
+/// The grant store passes every case of the contract, the restart case
+/// included.
+#[tokio::test]
+async fn the_postgres_grant_store_passes_the_host_contract() {
+    let url = url();
+    let got = grant_store_contract(|| open_grants(url.clone()), CAPS).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+/// A schema of its own, `jf_shadow_` and 16 random hex digits, holding a
+/// function of each name and signature janiform calls from `pg_catalog`,
+/// each of which raises: put ahead of `pg_catalog` in a role's
+/// `search_path`, it shadows them (the CVE-2018-1058 class). Answers its
+/// name.
+async fn shadowing_schema(url: &str) -> String {
+    use sqlx::Connection as _;
+    let name = format!("jf_shadow_{:016x}", rand::random::<u64>());
+    let mut conn = sqlx::PgConnection::connect(url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA \"{name}\";
+         CREATE FUNCTION \"{name}\".set_config(text, text, boolean) RETURNS text \
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed set_config'; END $$;
+         CREATE FUNCTION \"{name}\".pg_advisory_xact_lock(bigint) RETURNS void \
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed pg_advisory_xact_lock'; END $$;
+         CREATE FUNCTION \"{name}\".to_regclass(text) RETURNS regclass \
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed to_regclass'; END $$;"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    name
+}
+
+/// No answer depends on the connections' session defaults (invariant 56):
+/// each call sets its isolation level, read-write, its timeouts and its
+/// `search_path` for its own transaction. Without that, read-only would
+/// fail every write, and serializable would answer races with
+/// serialization failures. The `search_path` puts first a schema whose
+/// `set_config`, `pg_advisory_xact_lock` and `to_regclass` raise
+/// ([`shadowing_schema`]), so a call, or `migrate`, that resolved one of
+/// them through it would fail. A raw connection on the same URL shows
+/// first that each default reached the server.
+#[tokio::test]
+async fn the_contract_passes_whatever_the_connections_session_defaults() {
+    use sqlx::Connection as _;
+    let plain = url();
+    let shadow = shadowing_schema(&plain).await;
+    let url = with_options(
+        &plain,
+        &format!(
+            "-c default_transaction_isolation=serializable -c default_transaction_read_only=on \
+             -c search_path={shadow},pg_catalog -c lock_timeout=1"
+        ),
+    );
+    // The defaults reach the server: a raw connection on the same URL
+    // starts with each.
+    let mut raw = sqlx::PgConnection::connect(&url).await.unwrap();
+    let shown: (String, String, String, String) = sqlx::query_as(
+        "SELECT pg_catalog.current_setting('default_transaction_isolation'), \
+         pg_catalog.current_setting('default_transaction_read_only'), \
+         pg_catalog.current_setting('search_path'), \
+         pg_catalog.current_setting('lock_timeout')",
+    )
+    .fetch_one(&mut raw)
+    .await
+    .unwrap();
+    let path: Vec<&str> = shown.2.split(',').map(str::trim).collect();
+    assert_eq!(
+        (shown.0.as_str(), shown.1.as_str(), path, shown.3.as_str()),
+        (
+            "serializable",
+            "on",
+            vec![shadow.as_str(), "pg_catalog"],
+            "1ms"
+        ),
+        "{shown:?}"
+    );
+    let got = grant_store_contract(|| open_grants(url.clone()), CAPS).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+/// The key store, and `migrate`, run with a schema ahead of `pg_catalog`
+/// that shadows every catalog function janiform calls
+/// ([`shadowing_schema`]): each call is resolved in `pg_catalog`.
+#[tokio::test]
+async fn the_key_store_passes_with_catalog_functions_shadowed() {
+    let plain = url();
+    let shadow = shadowing_schema(&plain).await;
+    let url = with_options(&plain, &format!("-c search_path={shadow},pg_catalog"));
+    let got = signing_key_store_contract(|| open_keys(url.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+/// The key store passes every case of its contract, the restart case
+/// included.
+#[tokio::test]
+async fn the_postgres_key_store_passes_the_key_store_contract() {
+    let url = url();
+    let got = signing_key_store_contract(|| open_keys(url.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+fn at(secs: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+/// A second `migrate` changes nothing and drops nothing (O4).
+#[tokio::test]
+async fn migrate_again_keeps_what_the_store_holds() {
+    let config = migrated(&url()).await.unwrap();
+    let store = config.grant_store().await.unwrap();
+    let (issuer, subject, client) = (
+        IssuerId::new("https://idp.test"),
+        SubjectId::new("alice"),
+        ClientId::new("c"),
+    );
+    let scope = vec!["notes:read".to_string()];
+    store
+        .put_consent(&issuer, &subject, &client, "https://app.test/mcp", &scope)
+        .await
+        .unwrap();
+    config.migrate().await.unwrap();
+    let again = config.grant_store().await.unwrap();
+    assert_eq!(
+        again
+            .consent(&issuer, &subject, &client, "https://app.test/mcp")
+            .await
+            .unwrap(),
+        Some(scope)
+    );
+}
+
+/// A store never connects to a schema `migrate` has not made (O4): the
+/// host runs it at deploy, and connect never does.
+#[tokio::test]
+async fn a_store_refuses_a_schema_never_migrated() {
+    let config = PostgresConfig::new(url()).with_schema(fresh_schema());
+    let got = config.grant_store().await.unwrap_err();
+    assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
+    let got = config.signing_key_store().await.unwrap_err();
+    assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
+}
+
+/// Sets the version and floor `schema`'s `schema_version` records, as a
+/// later janiform's `migrate` would.
+async fn set_version(conn: &mut sqlx::PgConnection, schema: &str, version: i32, floor: i32) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".schema_version SET version = {version}, floor = {floor}"
+    )))
+    .execute(conn)
+    .await
+    .unwrap();
+}
+
+/// The version and floor `schema`'s `schema_version` records.
+async fn recorded(conn: &mut sqlx::PgConnection, schema: &str) -> (i32, i32) {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT version, floor FROM \"{schema}\".schema_version"
+    )))
+    .fetch_one(conn)
+    .await
+    .unwrap()
+}
+
+/// A newer schema whose floor this janiform is not below is one it runs
+/// on: an ordinary version 2 keeps the floor at 1, so a version-1 store
+/// connects and keeps working, and `migrate` leaves the schema as it is
+/// (ADR-0021 D91). This is the case the floor exists for: rolling the
+/// application back, not the schema.
+#[tokio::test]
+async fn an_older_store_runs_on_a_newer_schema_above_its_floor() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    config.migrate().await.unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    let code = janiform::POSTGRES_SCHEMA_VERSION;
+    set_version(&mut conn, &schema, code + 1, code).await;
+    let store = config.grant_store().await.unwrap();
+    config.signing_key_store().await.unwrap();
+    let (issuer, subject, client) = (
+        IssuerId::new("https://idp.test"),
+        SubjectId::new("alice"),
+        ClientId::new("c"),
+    );
+    let scope = vec!["notes:read".to_string()];
+    store
+        .put_consent(&issuer, &subject, &client, "https://app.test/mcp", &scope)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .consent(&issuer, &subject, &client, "https://app.test/mcp")
+            .await
+            .unwrap(),
+        Some(scope)
+    );
+    config.migrate().await.unwrap();
+    assert_eq!(
+        recorded(&mut conn, &schema).await,
+        (code + 1, code),
+        "migrate leaves a newer schema as it is"
+    );
+}
+
+/// A schema whose floor is above this janiform's version, after a
+/// breaking version, is refused by every store and by `migrate`, which
+/// leaves it as it is; the refusal names the floor (ADR-0021 D91).
+#[tokio::test]
+async fn a_schema_whose_floor_is_above_the_store_is_refused_and_left_alone() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    config.migrate().await.unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    let code = janiform::POSTGRES_SCHEMA_VERSION;
+    set_version(&mut conn, &schema, code + 1, code + 1).await;
+    for got in [
+        config.grant_store().await.map(|_| ()).unwrap_err(),
+        config.signing_key_store().await.map(|_| ()).unwrap_err(),
+        config.migrate().await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(got, PostgresError::BelowFloor { version, floor, .. }
+                if version == code + 1 && floor == code + 1),
+            "{got:?}"
+        );
+        assert!(
+            got.to_string().contains(&format!("floor {}", code + 1)),
+            "{got}"
+        );
+    }
+    assert_eq!(
+        recorded(&mut conn, &schema).await,
+        (code + 1, code + 1),
+        "migrate left the schema as it was"
+    );
+}
+
+/// A schema at a version older than the store's is not migrated yet: a
+/// store refuses it and says to run `migrate`, which brings it up, and
+/// then the store connects (ADR-0021 D91). With version 1 the only one,
+/// the older schema is a row at version 0 over an empty schema, which is
+/// where a fresh schema starts.
+#[tokio::test]
+async fn a_schema_behind_the_store_is_refused_until_migrate_brings_it_up() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA \"{schema}\";
+         CREATE TABLE \"{schema}\".schema_version (
+             id integer PRIMARY KEY CHECK (id = 1),
+             version integer NOT NULL,
+             floor integer NOT NULL
+         );
+         INSERT INTO \"{schema}\".schema_version (id, version, floor) VALUES (1, 0, 0)"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for got in [
+        config.grant_store().await.map(|_| ()).unwrap_err(),
+        config.signing_key_store().await.map(|_| ()).unwrap_err(),
+    ] {
+        assert!(
+            matches!(got, PostgresError::Behind { version: 0, .. }),
+            "{got:?}"
+        );
+        assert!(got.to_string().contains("run migrate()"), "{got}");
+    }
+    config.migrate().await.unwrap();
+    let code = janiform::POSTGRES_SCHEMA_VERSION;
+    assert_eq!(recorded(&mut conn, &schema).await, (code, 1));
+    config.grant_store().await.unwrap();
+    config.signing_key_store().await.unwrap();
+}
+
+/// A fresh schema is migrated through every version and records the last
+/// one and its floor.
+#[tokio::test]
+async fn migrate_records_the_version_and_the_floor() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    PostgresConfig::new(&url)
+        .with_schema(&schema)
+        .migrate()
+        .await
+        .unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    assert_eq!(
+        recorded(&mut conn, &schema).await,
+        (janiform::POSTGRES_SCHEMA_VERSION, 1)
+    );
+}
+
+/// A statement that fails is an error, never an answer (53), and the
+/// error names the operation and the SQLSTATE, not the call's values or
+/// the server's text (54).
+#[tokio::test]
+async fn a_failed_statement_is_an_error_carrying_no_value() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    config.migrate().await.unwrap();
+    let store = config.grant_store().await.unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE \"{schema}\".assertions"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let jti = "jti-that-must-not-be-logged";
+    let got = store
+        .use_assertion(
+            &ClientId::new("client-x"),
+            jti,
+            at(2_000_000_060),
+            at(2_000_000_000),
+        )
+        .await;
+    let e = got.expect_err("a dropped table is an error, not Fresh or Replayed");
+    let shown = format!(
+        "{e} {:?}",
+        std::error::Error::source(&e).map(|s| s.to_string())
+    );
+    assert!(shown.contains("use_assertion"), "{shown}");
+    assert!(shown.contains("SQLSTATE 42P01"), "{shown}");
+    assert!(
+        !shown.contains(jti) && !shown.contains("client-x"),
+        "{shown}"
+    );
+    assert!(!shown.contains("assertions"), "the server's text: {shown}");
+}
+
+/// A call that waits on a lock past the lock timeout fails, and is not
+/// answered as a charge or a refusal (53).
+#[tokio::test]
+async fn a_lock_held_past_the_timeout_is_an_error() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url)
+        .with_schema(&schema)
+        .with_lock_timeout(Duration::from_millis(200));
+    config.migrate().await.unwrap();
+    let store = config.grant_store().await.unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    let mut held = conn.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM \"{schema}\".issuance WHERE id = 1 FOR UPDATE"
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let b = IssuanceBucket {
+        capacity: 4,
+        interval: Duration::from_secs(1),
+    };
+    let limit = IssuanceLimit {
+        deployment: b,
+        client: b,
+    };
+    let got = store
+        .charge_issuance(
+            &IssuanceShare::Client(ClientId::new("c")),
+            &limit,
+            &InstanceId::new("i"),
+            at(2_000_000_000),
+        )
+        .await;
+    let e = got.expect_err("a lock timeout is an error, not Charged or Exhausted");
+    assert!(e.to_string().contains("SQLSTATE 55P03"), "{e}");
+    held.rollback().await.unwrap();
+    // And the store answers once the lock is free.
+    let got = store
+        .charge_issuance(
+            &IssuanceShare::Client(ClientId::new("c")),
+            &limit,
+            &InstanceId::new("i"),
+            at(2_000_000_000),
+        )
+        .await
+        .unwrap();
+    assert_eq!(got, janiform::IssuanceCharge::Charged);
+}
+
+/// A step that fails after its first write leaves the state as it was
+/// before the step, never part of the way (53): the rotation's successor
+/// token is inserted, and then the predecessor's update is refused, by a
+/// trigger the test adds. The call is an error naming the operation and
+/// the SQLSTATE, not the trigger's text; read through the other handle,
+/// the predecessor is current and unused and the successor is not held;
+/// and once the trigger is dropped the same rotation succeeds.
+#[tokio::test]
+async fn a_step_failing_after_its_first_write_leaves_the_state_before_it() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    config.migrate().await.unwrap();
+    let (a, b) = (
+        config.grant_store().await.unwrap(),
+        config.grant_store().await.unwrap(),
+    );
+    let t0 = 2_000_000_000;
+    let day = 86_400;
+    let issue = |token: &str| RefreshIssue {
+        digest: TokenDigest::of(token),
+        expires_at: at(t0 + 7 * day),
+        grant_ends_at: at(t0 + 30 * day),
+    };
+    let code = CodeRecord {
+        digest: TokenDigest::of("atomic-code"),
+        client_id: ClientId::new("c"),
+        redirect_uri: "https://client.test/cb".into(),
+        code_challenge: "c".repeat(43),
+        subject: SubjectId::new("alice"),
+        issuer: IssuerId::new("https://idp.test"),
+        scope: vec!["read".into()],
+        resource: "https://app.test/mcp".into(),
+        expires_at: at(t0 + 120),
+        refresh_token: true,
+    };
+    let digest = code.digest;
+    assert_eq!(a.put_code(code, at(t0)).await.unwrap(), CodePut::Stored);
+    let grant = GrantId::new("atomic-grant");
+    let took = a.take_code(&digest, &grant, at(t0)).await.unwrap();
+    assert!(matches!(took, CodeTake::Fresh { .. }), "{took:?}");
+    let activated = a
+        .activate_grant(&grant, Some(issue("atomic-r0")), at(t0 + 400))
+        .await
+        .unwrap();
+    assert_eq!(activated, GrantActivation::Activated);
+    let (r0, r1) = (TokenDigest::of("atomic-r0"), TokenDigest::of("atomic-r1"));
+    let before = (b.refresh(&r0).await.unwrap(), b.refresh(&r1).await.unwrap());
+    assert!(
+        before.0.as_ref().is_some_and(|v| !v.used && !v.revoked) && before.1.is_none(),
+        "{before:?}"
+    );
+
+    // The successor's INSERT is the step's first write; the predecessor's
+    // UPDATE, its second, is refused.
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION \"{schema}\".refuse() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'injected-after-the-first-write'; END $$;
+         CREATE TRIGGER refuse BEFORE UPDATE ON \"{schema}\".refresh \
+         FOR EACH ROW EXECUTE FUNCTION \"{schema}\".refuse()"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let got = a
+        .rotate_refresh(&r0, issue("atomic-r1"), at(t0 + 1), at(t0 + 401))
+        .await;
+    let e = got.expect_err("a refused write is an error, not a rotation or Unknown");
+    let shown = format!(
+        "{e} {:?}",
+        std::error::Error::source(&e).map(|s| s.to_string())
+    );
+    assert!(shown.contains("rotate_refresh"), "{shown}");
+    assert!(shown.contains("SQLSTATE P0001"), "{shown}");
+    assert!(!shown.contains("injected"), "the server's text: {shown}");
+
+    let after = (b.refresh(&r0).await.unwrap(), b.refresh(&r1).await.unwrap());
+    assert_eq!(
+        after, before,
+        "the state before the step, through the other handle"
+    );
+    let held: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"{schema}\".refresh"
+    )))
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(held, 1, "the successor's row was not kept");
+
+    // The same rotation, with the trigger gone, succeeds.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER refuse ON \"{schema}\".refresh"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let again = a
+        .rotate_refresh(&r0, issue("atomic-r1"), at(t0 + 1), at(t0 + 401))
+        .await
+        .unwrap();
+    assert_eq!(again, RefreshRotation::Rotated(grant));
+    let used = b.refresh(&r0).await.unwrap();
+    assert!(used.as_ref().is_some_and(|v| v.used), "{used:?}");
+    let current = b.refresh(&r1).await.unwrap();
+    assert!(
+        current.as_ref().is_some_and(|v| !v.used && !v.revoked),
+        "{current:?}"
+    );
+}
+
+/// The columns of `table` in `schema`, in order.
+async fn columns(conn: &mut sqlx::PgConnection, schema: &str, table: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+         WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position",
+    )
+    .bind(schema)
+    .bind(table)
+    .fetch_all(conn)
+    .await
+    .unwrap()
+}
+
+/// `subjects` and `consents` keep a person's ids only as the digest that
+/// keys them: no call reads them back, so they are not kept in the clear
+/// (review 3129, P2-4). The calls that write them still work, and a
+/// subject's and a consent's own row holds none of the ids written.
+#[tokio::test]
+async fn subjects_and_consents_keep_no_id_in_the_clear() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    config.migrate().await.unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    assert_eq!(
+        columns(&mut conn, &schema, "subjects").await,
+        ["principal_h", "generation", "live_until_s", "live_until_ns"]
+    );
+    assert_eq!(
+        columns(&mut conn, &schema, "consents").await,
+        ["key", "scope"]
+    );
+
+    let store = config.grant_store().await.unwrap();
+    let (issuer, subject, client, resource) = (
+        IssuerId::new("https://idp.clear.test"),
+        SubjectId::new("carol-in-the-clear"),
+        ClientId::new("client-in-the-clear"),
+        "https://resource-in-the-clear.test/mcp",
+    );
+    let scope = vec!["notes:read".to_string()];
+    store
+        .issue_service(&issuer, &subject, at(2_000_000_400))
+        .await
+        .unwrap();
+    store
+        .revoke_subject(&issuer, &subject, at(2_000_000_000))
+        .await
+        .unwrap();
+    store
+        .put_consent(&issuer, &subject, &client, resource, &scope)
+        .await
+        .unwrap();
+    store
+        .add_consent_scopes(&issuer, &subject, &client, resource, &["x".to_string()])
+        .await
+        .unwrap();
+    for table in ["subjects", "consents"] {
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT t::text FROM \"{schema}\".{table} t"
+        )))
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "{table}: {rows:?}");
+        for id in ["idp.clear", "carol", "client-in", "resource-in"] {
+            let hex: String = id.bytes().map(|b| format!("{b:02x}")).collect();
+            assert!(
+                !rows[0].contains(id) && !rows[0].contains(&hex),
+                "{table} holds {id}: {}",
+                rows[0]
+            );
+        }
+    }
+}
+
+/// The process id of a backend waiting on a lock whose statement names
+/// `needle`, once one is, polled every 20 ms for at most 5 s.
+async fn waiting_on(conn: &mut sqlx::PgConnection, needle: &str) -> i32 {
+    for _ in 0..250 {
+        let pid: Option<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_catalog.pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND pg_catalog.strpos(query, $1) > 0 LIMIT 1",
+        )
+        .bind(needle)
+        .fetch_optional(&mut *conn)
+        .await
+        .unwrap();
+        if let Some(pid) = pid {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no backend waited on a lock in a statement naming {needle} within 5 s");
+}
+
+/// `(generation, list entries, the counter's last number)` as `schema`
+/// holds them, read on `conn`, for the one subject a case wrote.
+async fn subject_state(conn: &mut sqlx::PgConnection, schema: &str) -> (i64, i64, i64) {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT (SELECT generation FROM \"{schema}\".subjects), \
+         (SELECT count(*) FROM \"{schema}\".revocations), \
+         (SELECT last FROM \"{schema}\".revocation_counter)"
+    )))
+    .fetch_one(conn)
+    .await
+    .unwrap()
+}
+
+/// A fresh schema with a grant store on it, and one service subject
+/// whose `live_until` is ahead, so `revoke_subject` writes its entry,
+/// taking the counter's row lock after it has upserted the subject's
+/// row. Answers the store, the schema, the issuer and the subject.
+async fn a_subject_to_revoke() -> (
+    Arc<janiform::PostgresGrantStore>,
+    String,
+    IssuerId,
+    SubjectId,
+) {
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(url()).with_schema(&schema);
+    config.migrate().await.unwrap();
+    let store = Arc::new(config.grant_store().await.unwrap());
+    let (issuer, subject) = (IssuerId::new("https://idp.test"), SubjectId::new("dora"));
+    store
+        .issue_service(&issuer, &subject, at(2_000_000_400))
+        .await
+        .unwrap();
+    (store, schema, issuer, subject)
+}
+
+/// Locks the revocation counter's row in `schema` on `conn`, in a
+/// transaction left open.
+async fn hold_the_counter<'c>(
+    conn: &'c mut sqlx::PgConnection,
+    schema: &str,
+) -> sqlx::Transaction<'c, sqlx::Postgres> {
+    use sqlx::Connection as _;
+    let mut held = conn.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".revocation_counter SET last = last WHERE id = 1"
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    held
+}
+
+/// A call that is a deadlock's victim (40P01) is run again, and succeeds
+/// (review 3129, P2-6). A side connection holds the revocation counter's
+/// row; `revoke_subject` upserts the subject's row and waits on the
+/// counter; the side then asks for the subject's row, which closes the
+/// cycle. The store's backend waited first, so its deadlock check runs
+/// first and its transaction is the one Postgres ends; the side's request
+/// is then granted, which the test checks, so a pass shows the call
+/// survived its own 40P01 by running again. A forced deadlock, not a
+/// serialization failure: the writers run at Read Committed, which raises
+/// none.
+#[tokio::test]
+async fn a_call_ended_by_a_deadlock_is_run_again_and_succeeds() {
+    use sqlx::Connection as _;
+    let (store, schema, issuer, subject) = a_subject_to_revoke().await;
+    let mut side = sqlx::PgConnection::connect(&url()).await.unwrap();
+    let mut held = hold_the_counter(&mut side, &schema).await;
+    let call = tokio::spawn({
+        let store = store.clone();
+        let (issuer, subject) = (issuer.clone(), subject.clone());
+        async move {
+            store
+                .revoke_subject(&issuer, &subject, at(2_000_000_000))
+                .await
+        }
+    });
+    let mut watch = sqlx::PgConnection::connect(&url()).await.unwrap();
+    waiting_on(&mut watch, &format!("\"{schema}\".revocation_counter")).await;
+    let side_got = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM \"{schema}\".subjects FOR UPDATE"
+    )))
+    .execute(&mut *held)
+    .await;
+    assert!(
+        side_got.is_ok(),
+        "the side connection, not the store's call, was the deadlock's victim: {side_got:?}"
+    );
+    held.rollback().await.unwrap();
+    let revoked = call
+        .await
+        .unwrap()
+        .expect("the call was run again after its deadlock, and succeeded");
+    assert_eq!(revoked.generation, 1);
+    assert_eq!(subject_state(&mut watch, &schema).await, (1, 1, 1));
+}
+
+/// Waits, for at most 5 s, until no backend has the process id `pid`.
+async fn gone(conn: &mut sqlx::PgConnection, pid: i32) {
+    for _ in 0..250 {
+        let alive: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid = $1)",
+        )
+        .bind(pid)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        if !alive {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("backend {pid} was still there after 5 s");
+}
+
+/// A call whose backend is terminated mid-transaction, after its first
+/// write, is an error, never an answer, and leaves the state as it was
+/// (invariant 53, review 3129, P2-7). `revoke_subject` has upserted the
+/// subject's row and waits on the counter's, which a side connection
+/// holds; the backend is ended with `pg_terminate_backend`. Then the
+/// subject's generation, the list and the counter are as before, and
+/// the same call succeeds on a fresh connection.
+#[tokio::test]
+async fn a_call_whose_backend_is_terminated_is_an_error_and_writes_nothing() {
+    use sqlx::Connection as _;
+    let (store, schema, issuer, subject) = a_subject_to_revoke().await;
+    let mut watch = sqlx::PgConnection::connect(&url()).await.unwrap();
+    let before = subject_state(&mut watch, &schema).await;
+    assert_eq!(before, (0, 0, 0));
+    let mut side = sqlx::PgConnection::connect(&url()).await.unwrap();
+    let held = hold_the_counter(&mut side, &schema).await;
+    let call = tokio::spawn({
+        let store = store.clone();
+        let (issuer, subject) = (issuer.clone(), subject.clone());
+        async move {
+            store
+                .revoke_subject(&issuer, &subject, at(2_000_000_000))
+                .await
+        }
+    });
+    let pid = waiting_on(&mut watch, &format!("\"{schema}\".revocation_counter")).await;
+    let ended: bool = sqlx::query_scalar("SELECT pg_catalog.pg_terminate_backend($1)")
+        .bind(pid)
+        .fetch_one(&mut watch)
+        .await
+        .unwrap();
+    assert!(ended, "backend {pid}");
+    let e = call
+        .await
+        .unwrap()
+        .expect_err("a terminated backend is an error, not a revocation");
+    assert!(e.to_string().contains("revoke_subject failed"), "{e}");
+    held.rollback().await.unwrap();
+    gone(&mut watch, pid).await;
+    assert_eq!(subject_state(&mut watch, &schema).await, before);
+    let revoked = store
+        .revoke_subject(&issuer, &subject, at(2_000_000_000))
+        .await
+        .unwrap();
+    assert_eq!(revoked.generation, 1);
+    assert_eq!(subject_state(&mut watch, &schema).await, (1, 1, 1));
+}
+
+/// A caller that stops waiting mid-transaction, its future dropped after
+/// the call's first write, leaves the state as it was (invariant 53,
+/// review 3129, P2-7). `revoke_subject` waits on the counter's row, which
+/// a side connection holds, past a `tokio::time::timeout`; the side
+/// releases it, and once the call's backend has gone, nothing was
+/// revoked and no list entry was written.
+#[tokio::test]
+async fn a_call_dropped_mid_transaction_writes_nothing() {
+    use sqlx::Connection as _;
+    let (store, schema, issuer, subject) = a_subject_to_revoke().await;
+    let mut watch = sqlx::PgConnection::connect(&url()).await.unwrap();
+    let before = subject_state(&mut watch, &schema).await;
+    assert_eq!(before, (0, 0, 0));
+    let mut side = sqlx::PgConnection::connect(&url()).await.unwrap();
+    let held = hold_the_counter(&mut side, &schema).await;
+    let needle = format!("\"{schema}\".revocation_counter");
+    let (dropped, pid) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            store.revoke_subject(&issuer, &subject, at(2_000_000_000)),
+        ),
+        waiting_on(&mut watch, &needle),
+    );
+    assert!(
+        dropped.is_err(),
+        "the call answered while the counter was held: {dropped:?}"
+    );
+    held.rollback().await.unwrap();
+    gone(&mut watch, pid).await;
+    assert_eq!(subject_state(&mut watch, &schema).await, before);
+}
+
+/// Concurrent `migrate` calls on a fresh schema all succeed, and leave
+/// one schema, one version row and the tables once (O4; review 3129,
+/// P2-9): the advisory lock serializes them. Without it they race on
+/// `CREATE SCHEMA IF NOT EXISTS` and the tables, and one fails.
+#[tokio::test]
+async fn concurrent_migrates_all_succeed_and_record_one_version() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    let (a, b, c, d) = tokio::join!(
+        config.migrate(),
+        config.migrate(),
+        config.migrate(),
+        config.migrate()
+    );
+    for (i, got) in [a, b, c, d].into_iter().enumerate() {
+        assert!(got.is_ok(), "migrate {i}: {got:?}");
+    }
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"{schema}\".schema_version"
+    )))
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(
+        recorded(&mut conn, &schema).await,
+        (janiform::POSTGRES_SCHEMA_VERSION, 1)
+    );
+    config.grant_store().await.unwrap();
+    config.signing_key_store().await.unwrap();
+}

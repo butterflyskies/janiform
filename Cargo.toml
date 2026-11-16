@@ -37,6 +37,22 @@ ed25519-dalek = { version = "2.2", default-features = false }
 # and with its compiled data: General_Category, so a CIMD client name made
 # only of marks, which shows as nothing, is refused (D67).
 icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
+# The Postgres grant and key stores, behind the `postgres` feature (#25
+# increment 6; ADR-0012, amended). Runtime queries only: no macros, so no
+# database is needed to build. rustls with the platform's roots, the TLS
+# the tree already carries through reqwest.
+sqlx = { version = "0.9", optional = true, default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"] }
+# Already in the tree through sqlx and openidconnect, at this version: the
+# Postgres URL is parsed once, and janiform reads the same query sqlx
+# does.
+url = { version = "2.5.8", optional = true }
+
+[features]
+default = []
+# `PostgresConfig`, `PostgresGrantStore` and `PostgresSigningKeyStore`
+# (#25 increment 6). Off by default: a host that leaves it off builds no
+# database driver.
+postgres = ["dep:sqlx", "dep:url"]
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["query", "json", "tokio", "http1"] }

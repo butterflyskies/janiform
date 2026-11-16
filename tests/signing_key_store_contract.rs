@@ -7,7 +7,11 @@
 //!   restart case too, and one whose reopen loses the ring, or hands back
 //!   the handles it was given, fails it;
 //! - a store whose `replace` ignores the generation fails the conflict
-//!   case and both races (D5, invariant 10);
+//!   case, both races and the case that writes a ring at another
+//!   generation (D5, invariant 10);
+//! - a store that keeps the generation one past the one expected, not
+//!   the ring's own, fails that last case and no other (D5; review 3129,
+//!   P2-9);
 //! - a store whose handle keeps the first ring it loaded fails the case
 //!   that loads again after the other handle replaces, and one whose
 //!   first write checks the store is empty and stores after an await
@@ -174,10 +178,61 @@ async fn the_contract_fails_a_store_that_ignores_the_generation() {
         [
             "key_ring_conflict_at_another_generation",
             "key_ring_first_write_race",
-            "key_ring_replace_race"
+            "key_ring_replace_race",
+            "key_ring_generation_is_the_ring_s"
         ],
         "{failures:?}"
     );
+}
+
+/// A key store that compares on the generation, and on a match keeps
+/// the ring with the generation one past the one expected, not the
+/// ring's own.
+#[derive(Default)]
+struct StoresExpectedPlusOne(Mutex<(u64, KeyRing)>);
+
+impl SigningKeyStore for StoresExpectedPlusOne {
+    fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
+        let (generation, ring) = self.0.lock().unwrap().clone();
+        // As a SQL store reads its ring back: the stored generation, the
+        // stored keys.
+        let ring = serde_json::from_value(serde_json::json!({
+            "generation": generation,
+            "keys": serde_json::to_value(&ring).unwrap()["keys"],
+        }))
+        .unwrap();
+        Box::pin(async move { Ok(ring) })
+    }
+
+    fn replace(
+        &self,
+        expected_generation: u64,
+        ring: KeyRing,
+    ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
+        let out = {
+            let mut held = self.0.lock().unwrap();
+            if held.0 == expected_generation {
+                *held = (expected_generation.wrapping_add(1), ring);
+                CompareAndSet::Replaced
+            } else {
+                CompareAndSet::Conflict
+            }
+        };
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+/// A store that keeps the generation one past the one expected, not the
+/// ring's, fails the case that writes a ring at another generation, and
+/// no other (review 3129, P2-9).
+#[tokio::test]
+async fn the_contract_fails_a_store_that_keeps_the_expected_generation_plus_one() {
+    let failures =
+        signing_key_store_contract(|| async { opened(Arc::new(StoresExpectedPlusOne::default())) })
+            .await
+            .expect_err("a store keeping the expected generation plus one passed");
+    let cases: Vec<_> = failures.iter().map(|f| f.case).collect();
+    assert_eq!(cases, ["key_ring_generation_is_the_ring_s"], "{failures:?}");
 }
 
 /// One instance's handle over a shared store: its first load is cached

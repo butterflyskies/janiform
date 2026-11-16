@@ -17,6 +17,28 @@ jobs:
     runs-on: docker
     permissions:
       contents: read
+    # The Postgres store's contract tests (#25 increment 6; D30), against
+    # one pinned Postgres major, 18, the only one janiform claims until a
+    # second is tested. Digest of `18.6-alpine3.24` as Docker Hub listed it
+    # on 2026-11-10. Disposable: the data directory is a tmpfs, and fsync
+    # is off. The memory limit is a guess, not yet sized from a smoke run
+    # on the runner as the design asks; Forgejo allows no CPU limit on a
+    # service, so Postgres's own settings and the nextest test group
+    # (`.config/nextest.toml`) bound it. The service's host name is its
+    # key, `postgres`.
+    services:
+      postgres:
+        image: postgres:18.6-alpine3.24@sha256:123b17998ccaf47e53b502e8c6a1e79afd8f579c6f3eec83c563da026f957395
+        env:
+          POSTGRES_PASSWORD: janiform-ci
+        cmd: ["postgres", "-c", "max_connections=50", "-c", "shared_buffers=64MB", "-c", "fsync=off"]
+        options: >-
+          --memory=512m
+          --tmpfs /var/lib/postgresql
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - name: Check out repository
         uses: https://data.forgejo.org/actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -33,6 +55,9 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Lint with the Postgres stores
+        run: cargo clippy --workspace --all-targets --features postgres -- -D warnings
+
       - name: Install cargo-nextest
         run: |
           curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.136/cargo-nextest-0.9.136-x86_64-unknown-linux-gnu.tar.gz" \
@@ -45,8 +70,40 @@ jobs:
           dex="$(scripts/fetch-dex.sh /tmp/janiform-dex)"
           echo "JANIFORM_DEX_BIN=$dex" >> "$GITHUB_ENV"
 
+      - name: Show whether the Postgres service is reachable
+        # Prints only: it never fails the job. If `postgres` does not
+        # resolve, the job and the service are not on a network with
+        # name resolution (Docker's default `bridge` has none), and the
+        # Postgres tests below fail at connect with `io Uncategorized`.
+        run: |
+          if getent hosts postgres; then
+            echo "postgres: resolves"
+          else
+            echo "postgres: does not resolve (getent exit $?)"
+          fi
+          if timeout 5 bash -c 'exec 3<>/dev/tcp/postgres/5432' 2>/dev/null; then
+            echo "postgres:5432: accepts a connection"
+          else
+            echo "postgres:5432: no connection (exit $?)"
+          fi
+
       - name: Test
-        run: cargo nextest run --workspace --no-fail-fast
+        # With the `postgres` feature, so the Postgres tests run; without
+        # the URL they would fail, not skip. Without the feature
+        # tests/postgres_store.rs compiles to nothing and the run is
+        # still green, so the step also fails unless the output shows
+        # the grant store's contract test passed.
+        env:
+          JANIFORM_POSTGRES_URL: postgres://postgres:janiform-ci@postgres:5432/postgres?sslmode=disable
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo nextest run --workspace --no-fail-fast --features postgres 2>&1 | tee /tmp/nextest.log
+          # nextest colours its lines, so the codes are taken out before the match.
+          if ! sed -E 's/\x1b\[[0-9;]*m//g' /tmp/nextest.log | grep -E 'PASS .*janiform::postgres_store the_postgres_grant_store_passes_the_host_contract' > /dev/null; then
+            echo "the Postgres store's contract test did not run and pass"
+            exit 1
+          fi
 
       - name: Audit dependencies
         uses: https://github.com/EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1

@@ -1,0 +1,228 @@
+//! Janiform's schema, version 1 (#25 increment 6; the maintainer's O4).
+//! `$S` is the quoted schema name. [`VERSIONS`] lists every version with
+//! its floor and its statements; [`super::PostgresConfig::migrate`] runs
+//! each version the schema has not recorded, in order, each in one
+//! transaction, and never drops or rewrites what is there (ADR-0021 D91).
+//!
+//! The logical shape, which a later SQLite store can keep in its own
+//! dialect:
+//!
+//! - every instant is two columns, `_s` (`bigint` seconds since the
+//!   epoch, rounded down) and `_ns` (`integer` nanoseconds past them);
+//!   both `NULL` is never;
+//! - a key built from ids a host or a client chose (a client id of up to
+//!   2,048 bytes, a `jti`, an issuer and subject) is their SHA-256 digest
+//!   (`_h`, or `key`), and the ids a call reads back are kept beside it
+//!   as their UTF-8 bytes (`bytea`, `sql_encode::id_text`), not as text,
+//!   which refuses a NUL (SQLSTATE 22021) that a `String` holds: a client
+//!   id, an issuer, a subject, a resource, a grant id and a `jti` alike.
+//!   `subjects` and `consents` keep the digest alone: no call reads their
+//!   ids back, so a person's ids are not kept there in the clear;
+//! - single rows (`id = 1`) hold the issuance clock and the deployment's
+//!   bucket, the revocation list's counter and the key ring, each locked
+//!   by the calls that change it.
+//!
+//! A grant's `state` is 0 `Pending`, 1 `Active`, 2 `Revoked`; its
+//! `forget` is the instant from which a store may forget it (D47), the
+//! least `bigint` for a revoked one. A list entry's `kind` is 0 a token's,
+//! 1 a grant's, 2 a subject's; a token's and a subject's are one per key.
+
+/// The table that records the schema's version and its floor, the oldest
+/// janiform version that can run on it (ADR-0021 D91); made before it is
+/// read.
+pub(super) const VERSION_TABLE: &str = "CREATE TABLE IF NOT EXISTS $S.schema_version (
+    id integer PRIMARY KEY CHECK (id = 1),
+    version integer NOT NULL,
+    floor integer NOT NULL
+)";
+
+/// One version of the schema: its number, its floor, and the statements
+/// that bring the version before it to this one.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SchemaVersion {
+    pub(super) version: i32,
+    /// The oldest janiform version that can run on this one. An ordinary
+    /// version only adds, and keeps the floor of the one before; a
+    /// breaking version raises it to itself.
+    pub(super) floor: i32,
+    pub(super) statements: &'static [&'static str],
+}
+
+/// Every version, oldest first. The last is [`super::POSTGRES_SCHEMA_VERSION`].
+pub(super) const VERSIONS: &[SchemaVersion] = &[SchemaVersion {
+    version: 1,
+    floor: 1,
+    statements: V1,
+}];
+
+/// Whether `list` starts at 1, goes up by one, keeps each floor at most
+/// its version and never lowers a floor, and ends at `code`.
+pub(super) const fn well_formed(list: &[SchemaVersion], code: i32) -> bool {
+    if list.is_empty() || list[list.len() - 1].version != code {
+        return false;
+    }
+    let mut i = 0;
+    while i < list.len() {
+        let v = list[i];
+        if v.version != i as i32 + 1 || v.floor < 1 || v.floor > v.version {
+            return false;
+        }
+        if i > 0 && v.floor < list[i - 1].floor {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(well_formed(VERSIONS, super::POSTGRES_SCHEMA_VERSION));
+
+/// Version 1, statement by statement.
+pub(super) const V1: &[&str] = &[
+    // Used client assertions (D21): until `exp`, kept until `keep`.
+    "CREATE TABLE $S.assertions (
+        key bytea PRIMARY KEY,
+        exp_s bigint NOT NULL, exp_ns integer NOT NULL,
+        keep_s bigint, keep_ns integer
+    )",
+    "CREATE INDEX assertions_keep ON $S.assertions (keep_s, keep_ns)",
+    // The issuance limit (D12a, D35): the store's clock and the
+    // deployment's bucket in one row, which serializes every charge.
+    "CREATE TABLE $S.issuance (
+        id integer PRIMARY KEY CHECK (id = 1),
+        clock_s bigint, clock_ns integer,
+        deployment_s bigint, deployment_ns integer
+    )",
+    "INSERT INTO $S.issuance (id) VALUES (1)",
+    "CREATE TABLE $S.issuance_shares (
+        key bytea PRIMARY KEY,
+        full_s bigint NOT NULL, full_ns integer NOT NULL
+    )",
+    "CREATE INDEX issuance_shares_full ON $S.issuance_shares (full_s, full_ns)",
+    "CREATE TABLE $S.issuance_instances (
+        key bytea PRIMARY KEY,
+        since_s bigint, since_ns integer,
+        gave_way_s bigint, gave_way_ns integer
+    )",
+    "CREATE INDEX issuance_instances_since ON $S.issuance_instances (since_s)
+        WHERE since_s IS NOT NULL",
+    // Codes, live or the tombstone of a taken one.
+    "CREATE TABLE $S.codes (
+        digest bytea PRIMARY KEY,
+        redeemed boolean NOT NULL,
+        grant_id bytea,
+        client_id bytea NOT NULL, client_h bytea NOT NULL,
+        issuer bytea NOT NULL, subject bytea NOT NULL, principal_h bytea NOT NULL,
+        redirect_uri text NOT NULL, code_challenge text NOT NULL,
+        scope text NOT NULL, resource bytea NOT NULL,
+        expires_s bigint NOT NULL, expires_ns integer NOT NULL,
+        keep_s bigint, keep_ns integer,
+        refresh_token boolean NOT NULL
+    )",
+    "CREATE INDEX codes_principal_client ON $S.codes (principal_h, client_h)",
+    "CREATE INDEX codes_client ON $S.codes (client_h)",
+    "CREATE INDEX codes_keep ON $S.codes (keep_s, keep_ns)",
+    // Grants.
+    "CREATE TABLE $S.grants (
+        id_h bytea PRIMARY KEY,
+        id bytea NOT NULL,
+        client_id bytea NOT NULL, client_h bytea NOT NULL,
+        issuer bytea NOT NULL, subject bytea NOT NULL, principal_h bytea NOT NULL,
+        state smallint NOT NULL,
+        until_s bigint, until_ns integer,
+        ends_s bigint, ends_ns integer,
+        forget_s bigint, forget_ns integer,
+        scope text NOT NULL, resource bytea NOT NULL,
+        generation bigint NOT NULL
+    )",
+    "CREATE INDEX grants_principal ON $S.grants (principal_h)",
+    "CREATE INDEX grants_client ON $S.grants (client_h)",
+    "CREATE INDEX grants_forget ON $S.grants (forget_s, forget_ns)",
+    // Refresh tokens, current and used, gone with their grant.
+    "CREATE TABLE $S.refresh (
+        digest bytea PRIMARY KEY,
+        grant_h bytea NOT NULL REFERENCES $S.grants (id_h) ON DELETE CASCADE,
+        expires_s bigint NOT NULL, expires_ns integer NOT NULL,
+        used boolean NOT NULL
+    )",
+    "CREATE INDEX refresh_grant ON $S.refresh (grant_h)",
+    // Subjects' generation records (D12, D12a), kept for good, by the
+    // digest of the issuer and subject alone: nothing reads them back.
+    "CREATE TABLE $S.subjects (
+        principal_h bytea PRIMARY KEY,
+        generation bigint NOT NULL,
+        live_until_s bigint, live_until_ns integer
+    )",
+    // The revocation list (D12) and its counter (invariant 51).
+    "CREATE TABLE $S.revocation_counter (
+        id integer PRIMARY KEY CHECK (id = 1),
+        last bigint NOT NULL
+    )",
+    "INSERT INTO $S.revocation_counter (id, last) VALUES (1, 0)",
+    "CREATE TABLE $S.revocations (
+        seq bigint PRIMARY KEY,
+        kind smallint NOT NULL,
+        key bytea NOT NULL,
+        issuer bytea, subject bytea, jti bytea, grant_id bytea, below bigint,
+        until_s bigint NOT NULL, until_ns integer NOT NULL
+    )",
+    "CREATE UNIQUE INDEX revocations_one_per_key ON $S.revocations (kind, key)
+        WHERE kind <> 1",
+    "CREATE INDEX revocations_key ON $S.revocations (kind, key)",
+    "CREATE INDEX revocations_until ON $S.revocations (until_s, until_ns)",
+    // Remembered consents (D13), by the digest of the issuer, subject,
+    // client and resource alone: nothing reads them back.
+    "CREATE TABLE $S.consents (
+        key bytea PRIMARY KEY,
+        scope text NOT NULL
+    )",
+    // The key ring (ADR-0014), seeds included, as `KeyRing`'s serde form;
+    // `NULL` before the first write, read as the empty ring. The
+    // generation is the `u64`'s 64 bits (`sql_encode::bits`), compared
+    // only for equality, so 0 is 0 and one past `i64::MAX` is negative.
+    "CREATE TABLE $S.key_ring (
+        id integer PRIMARY KEY CHECK (id = 1),
+        generation bigint NOT NULL,
+        ring text
+    )",
+    "INSERT INTO $S.key_ring (id, generation) VALUES (1, 0)",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn v(version: i32, floor: i32) -> SchemaVersion {
+        SchemaVersion {
+            version,
+            floor,
+            statements: &[],
+        }
+    }
+
+    /// The list starts at 1, is in order, keeps each floor at most its
+    /// version, never lowers a floor, and ends at the code's version
+    /// (ADR-0021 D91).
+    #[test]
+    fn the_versions_are_in_order_and_end_at_the_code_s_version() {
+        assert!(well_formed(VERSIONS, super::super::POSTGRES_SCHEMA_VERSION));
+        assert_eq!(
+            VERSIONS.last().map(|v| v.version),
+            Some(super::super::POSTGRES_SCHEMA_VERSION)
+        );
+        // An ordinary version keeps the floor, a breaking one raises it.
+        assert!(well_formed(&[v(1, 1), v(2, 1), v(3, 3), v(4, 3)], 4));
+        for (bad, code) in [
+            (&[][..], 0),
+            (&[v(1, 1)][..], 2),
+            (&[v(2, 1)][..], 2),
+            (&[v(1, 1), v(3, 1)][..], 3),
+            (&[v(1, 1), v(2, 1), v(1, 1)][..], 1),
+            (&[v(1, 0)][..], 1),
+            (&[v(1, 2)][..], 1),
+            (&[v(1, 1), v(2, 2), v(3, 1)][..], 3),
+        ] {
+            assert!(!well_formed(bad, code), "{bad:?}");
+        }
+    }
+}

@@ -297,6 +297,12 @@ mutant key-load-empty keys.rs \
     's#let ring = self\.ring()\.clone();#let ring = { drop(self.ring()); KeyRing::default() };#' \
     signing_key_store_contract
 
+# replace keeps the generation one past the one expected, not the ring's
+# own (review 3129, P2-9).
+mutant key-generation-expected keys.rs \
+    's#^                \*stored = ring;$#                *stored = KeyRing { generation: expected_generation.wrapping_add(1), ..ring };#' \
+    signing_key_store_contract
+
 # replace compares under the lock and stores after an await, so racing
 # writes at one generation all succeed.
 pmutant key-split signing_key_store_contract

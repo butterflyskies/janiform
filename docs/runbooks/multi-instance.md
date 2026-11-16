@@ -20,7 +20,24 @@ It is written for two readers:
 
 Janiform is a library. It reads no file, environment variable or flag:
 every setting below is a builder call in the host's code
-(`AuthorizationServerConfig::with_*`, `ProviderConfig::with_*`). A host
+(`AuthorizationServerConfig::with_*`, `ProviderConfig::with_*`), with
+one exception. With the `postgres` feature, the stores connect with
+sqlx, which starts the URL given to `PostgresConfig::new` from the
+`PG*` environment variables (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`,
+`PGDATABASE`, `PGPASSWORD`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`,
+`PGSSLKEY`, `PGAPPNAME`, `PGOPTIONS`) and sets each field the URL names
+in place of its variable, as libpq clients do. The maintainer accepted
+this for that feature only (ADR-0012, as amended). No URL keeps the
+environment out: the URL's `options` are added after `PGOPTIONS`, not
+put in its place; a variable whose field the URL leaves out stays, so
+`PGSSLCERT` and `PGSSLKEY` give a client certificate the URL never
+named, and `PGSSLROOTCERT` a root trusted beside the platform's; and
+with no password from the URL or `PGPASSWORD`, sqlx reads one from
+`PGPASSFILE` or `~/.pgpass`; a URL with a password reads neither. A URL
+naming no `sslmode` is connected `verify-full`, whatever `PGSSLMODE`
+says, except over a Unix socket, which takes `PGSSLMODE`'s mode, or
+`prefer`. An operator who wants none of this unsets the `PG*` variables
+in the host's environment. A host
 that layers configuration from files, env and args (for example with
 Figment) maps its keys to those calls. Which settings reach the operator
 is the integrator's choice; the "Who" column below gives a recommendation.
@@ -47,8 +64,28 @@ composed.
    `/jwks`, the metadata documents and the protected resource need no
    stickiness.
 2. **A store that keeps the contract.** The reference backend is
-   Postgres, planned as increment 6, with its contract tests in CI as a
-   release criterion (D30). Every `GrantStore` and
+   Postgres, built in increment 6 behind the `postgres` feature
+   (`PostgresConfig`, `PostgresGrantStore`, `PostgresSigningKeyStore`),
+   with its contract tests in CI against Postgres 18 as a release
+   criterion (D30); no other major is claimed. Run
+   `PostgresConfig::migrate()` once per deploy, before the new
+   instances start, with a role that may create the schema (default
+   `janiform`, `with_schema` to rename it); the instances' own role
+   needs no DDL rights. The schema records its version and its floor:
+   a store runs when floor ≤ its version ≤ the schema's, and refuses a
+   schema not migrated yet or one whose floor is above it. An ordinary
+   version keeps the floor, so the previous release still runs on it:
+   roll back the application, not the schema. A breaking version
+   raises the floor, and its changelog entry says so. A store reads the
+   floor when it connects, not after: an instance already running does
+   not see a floor raised under it, so stop every instance before a
+   breaking version's `migrate`. `migrate` never
+   drops data. Set the same caps on every instance's grant store. A host that keeps its signing keys in
+   `PostgresSigningKeyStore` has the private seeds, unencrypted, in that
+   database and in every backup of it: protect both, or keep the keys
+   in a store of its own (D2). The grant store holds people's ids too:
+   see [What the store holds, and where it ends up](#what-the-store-holds-and-where-it-ends-up).
+   Every `GrantStore` and
    `SigningKeyStore` operation is linearizable (ADR-0012): a SQL backend
    uses a conditional `UPDATE … WHERE` and checks the row count. The
    store also enforces the admission caps on live codes and grants, per
@@ -87,6 +124,53 @@ composed.
 5. **Session storage.** Cookie sessions live in the host's
    `SessionStore`. With sticky routing a per-instance store works; without
    it, the session store must be shared too.
+
+## What the store holds, and where it ends up
+
+For the Postgres stores, schema version 1. "In the clear" means the
+value itself; "digest" means only its SHA-256, which keys the row.
+
+| What | Table | Kept in the clear | Kept until |
+|---|---|---|---|
+| Authorization codes, live and taken | `codes` | client id, issuer, subject, redirect URI, PKCE challenge, scope, resource; a taken code's grant id | its expiry plus 60 s, then deleted by the next `put_code` or `take_code` |
+| Grants | `grants` | grant id, client id, issuer, subject, scope, resource | an unrevoked grant: the later of its access tokens' end and, if it has a refresh token, the grant's absolute end (D47); a revoked one: at once. Either is then deleted by the next `take_code` on any instance |
+| Refresh tokens | `refresh` | nothing (the token's digest, its grant's digest) | deleted with its grant |
+| Subjects (generation records) | `subjects` | nothing (digest of issuer and subject) | for good |
+| Remembered consents | `consents` | the scopes approved (digest of issuer, subject, client and resource) | `revoke_consent` |
+| Revocation list entries | `revocations` | issuer, subject, a token's `jti`, a grant id | the revoked tokens' `exp` plus 60 s, then deleted by the next revocation, or refresh token reuse, on any instance |
+| Client assertions used | `assertions` | nothing (digest of client id and `jti`) | their `exp` plus 60 s, then deleted by the next `use_assertion` |
+| Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: for good |
+| Signing keys | `key_ring` | the private Ed25519 seeds, unencrypted | the next rotation that drops them |
+
+Every row, and every value a call sent, also ends up in places a
+`DELETE` does not reach:
+
+- **WAL, replicas and backups.** A deleted row stays in the
+  write-ahead log, in archived WAL, on every streaming replica until it
+  replays the delete, and in every base backup or dump taken while it
+  was there, until those age out under your retention.
+- **The server log.** Postgres logs a statement with its bound
+  parameters by several roads: `log_statement` at `mod` or `all`,
+  `log_min_duration_statement`, and the sampling settings
+  (`log_min_duration_sample` with `log_statement_sample_rate`, and
+  `log_transaction_sample_rate`), unless `log_parameter_max_length` is 0.
+  Those parameters are ids, scopes and, from the key store, the
+  private seeds. So for the role the stores connect as,
+  `log_parameter_max_length` must be 0 (a superuser runs
+  `ALTER ROLE <role> SET log_parameter_max_length = 0`), whatever the
+  other settings are, and `log_parameter_max_length_on_error` stays at
+  its default, 0. Turning the logging settings off one by one is not a
+  substitute: the cap covers every road at once. Janiform's own client
+  log carries no statement (sqlx's is turned off).
+
+**Revoking a person is not erasure.** `revoke_subject` revokes their
+grants and forgets their codes not yet taken, but the revoked grants
+stay until the next `take_code`, a taken code's tombstone until its
+expiry plus 60 s, the list entry with their issuer and subject until
+their tokens' `exp` plus 60 s, their generation record for good, and
+their remembered consents until `revoke_consent`. Janiform has no call
+that erases a person; WAL, replicas, backups and logs keep what they
+hold whatever the store does.
 
 ## Settings
 
@@ -171,6 +255,25 @@ middle of a login or consent on an instance that is drained loses its
 pending state, and its callback fails. **Drain an instance for at least
 `LOGIN_TTL` (10 minutes)** before stopping it, with the load balancer
 sending it no new browser legs. `/token` traffic can move at once.
+
+### Restoring the grant store from a backup
+
+Restart every instance after the grant store is restored. Each holds
+the cursor of its last poll of the revocation list, which may be ahead
+of the restored list's counter; until it restarts, it would skip the
+entries numbered between the two. A restored store also forgets every
+revocation made after the backup: plan it as you would a store outage
+(below), and revoke again what was revoked since. It also brings back
+every consent withdrawn since: each `GrantStore::revoke_consent` the
+host made (janiform has no route that withdraws one), and each
+`put_consent` that narrowed one. Until they are made again, an
+authorization asking for the scopes a person withdrew is answered from
+the remembered consent, with no page for them to refuse (D13, D42). So
+replay, after the restore and before the instances serve again:
+
+- every revocation made since the backup;
+- every `revoke_consent`, and every narrowing `put_consent`, made since
+  the backup.
 
 ### Revoke a person
 

@@ -989,7 +989,7 @@ pub trait GrantStore: Send + Sync + 'static {
 
 /// The time a bucket takes from empty to full, `C × T`; a window longer
 /// than a `Duration` holds is never filled.
-fn window(bucket: &IssuanceBucket) -> Duration {
+pub(crate) fn window(bucket: &IssuanceBucket) -> Duration {
     bucket
         .interval
         .checked_mul(bucket.capacity)
@@ -999,7 +999,7 @@ fn window(bucket: &IssuanceBucket) -> Duration {
 /// A bucket's `full_at` lowered to at most `t + C × T`, empty at `t`
 /// (giving way, step 1 of the contract of
 /// [`GrantStore::charge_issuance`]).
-fn at_most_empty(
+pub(crate) fn at_most_empty(
     full_at: Option<SystemTime>,
     bucket: &IssuanceBucket,
     t: SystemTime,
@@ -1032,6 +1032,153 @@ fn fit(
     } else {
         Err(ahead - window)
     }
+}
+
+/// What one [`GrantStore::charge_issuance`] reads of a store's issuance
+/// state, for the calling instance and the share charged, and, once
+/// [`charge_step`] has run, what it leaves there. The step is the one every
+/// backend janiform ships runs, so the memory store and the SQL stores
+/// decide alike (D35; #25 increment 6).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Charge {
+    /// The store's clock: the `t` of its last charge, or `now` at its last
+    /// give-way.
+    pub(crate) clock: Option<SystemTime>,
+    /// The calling instance's `since`, while it is disputing.
+    pub(crate) since: Option<SystemTime>,
+    /// The calling instance's last give-way.
+    pub(crate) gave_way: Option<SystemTime>,
+    /// The deployment bucket's `full_at` (`None`: full).
+    pub(crate) deployment: Option<SystemTime>,
+    /// The share's `full_at` (`None`: full, or not held).
+    pub(crate) share: Option<SystemTime>,
+}
+
+/// What [`charge_step`] did beyond the new [`Charge`]: what the store
+/// writes besides the calling instance's and the share's rows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChargeStep {
+    /// The answer.
+    pub(crate) answer: IssuanceCharge,
+    /// The calling instance's dispute began again: its `since` is `now`.
+    pub(crate) began: bool,
+    /// The store gave way at `now`: the calling instance's `gave_way` is
+    /// `now`, and every other share's bucket is lowered to at most empty
+    /// at `now` too ([`at_most_empty`] with `limit.client`).
+    pub(crate) gave_way: bool,
+    /// The call was trusted, or given way to: every instance's `since` is
+    /// unset (step 2).
+    pub(crate) trusted: bool,
+    /// When trusted, the store's clock at step 2: a share's bucket whose
+    /// `full_at` is at or before it is full, and may be forgotten.
+    pub(crate) forget_full_at: Option<SystemTime>,
+    /// Both buckets were charged: [`Charge::share`] is the share's new
+    /// `full_at`, to be stored.
+    pub(crate) charged: bool,
+}
+
+/// One call of [`GrantStore::charge_issuance`] at `now`, decided on what
+/// `held` read, as the contract's steps 1 to 4 say; `held` is left as the
+/// store is to hold it after the call. Pure: a store reads `held` and
+/// writes back what it and the [`ChargeStep`] say, in one step of its own.
+pub(crate) fn charge_step(held: &mut Charge, limit: &IssuanceLimit, now: SystemTime) -> ChargeStep {
+    let mut step = ChargeStep {
+        answer: IssuanceCharge::Charged,
+        began: false,
+        gave_way: false,
+        trusted: false,
+        forget_full_at: None,
+        charged: false,
+    };
+    // Step 1: a caller more than the skew behind the store's clock is
+    // disputed, and moves nothing until the dispute has lasted the skew
+    // with no trusted call.
+    let behind = held
+        .clock
+        .and_then(|clock| clock.duration_since(now).ok())
+        .filter(|behind| *behind > MAX_CLOCK_SKEW);
+    if let Some(behind) = behind {
+        // This instance's own dispute, measured on its own clock, is kept
+        // while `now` is within the window after its `since`; otherwise it
+        // begins again at `now`.
+        let lasted = held
+            .since
+            .and_then(|since| now.duration_since(since).ok())
+            .filter(|lasted| *lasted <= DISPUTE_WINDOW);
+        let lasted = match lasted {
+            Some(lasted) => lasted,
+            None => {
+                held.since = Some(now);
+                step.began = true;
+                Duration::ZERO
+            }
+        };
+        // And no second give-way to this instance until its clock has
+        // passed its last give-way by the skew: a cooldown that no trusted
+        // call ends.
+        let cooling = held
+            .gave_way
+            .and_then(|at| at.checked_add(MAX_CLOCK_SKEW))
+            .and_then(|end| end.duration_since(now).ok())
+            .unwrap_or_default();
+        // The wait it is told counts at most the skew of the cooldown: a
+        // clock stepped far back after a give-way is told to come back in
+        // 60 s, not in however long its clock takes to pass its last
+        // give-way (a day, for a clock a day back). Only a zero cooldown
+        // lets the store give way.
+        let wait = MAX_CLOCK_SKEW
+            .saturating_sub(lasted)
+            .max(cooling.min(MAX_CLOCK_SKEW));
+        if !wait.is_zero() {
+            step.answer = IssuanceCharge::ClockDisputed {
+                behind,
+                retry_after: wait,
+            };
+            return step;
+        }
+        // The store gives way: its clock goes to `now`, and every bucket
+        // is at most empty there.
+        held.gave_way = Some(now);
+        step.gave_way = true;
+        held.clock = Some(now);
+        held.deployment = at_most_empty(held.deployment, &limit.deployment, now);
+        held.share = at_most_empty(held.share, &limit.client, now);
+    }
+    // Step 2: a trusted call, or one the store gave way to, ends every
+    // dispute, charged or refused. Give-ways' cooldowns stay.
+    held.since = None;
+    step.trusted = true;
+    // A share's bucket full at the store's clock reads as one never
+    // charged, so it may be forgotten (D57).
+    if let Some(clock) = held.clock {
+        held.share = held.share.filter(|full_at| *full_at > clock);
+    }
+    step.forget_full_at = held.clock;
+    // Step 3.
+    let t = held.clock.map_or(now, |clock| clock.max(now));
+    let deployment = fit(held.deployment, &limit.deployment, t);
+    let own = fit(held.share, &limit.client, t);
+    step.answer = match (deployment, own) {
+        (Ok(deployment), Ok(own)) => {
+            held.clock = Some(t);
+            held.deployment = Some(deployment);
+            held.share = Some(own);
+            step.charged = true;
+            IssuanceCharge::Charged
+        }
+        // Neither bucket is charged: a refused charge takes nothing, from
+        // the deployment or the client. The wait is counted from `t`; the
+        // caller's clock is `t − now` behind it, and waits that much
+        // longer.
+        (deployment, own) => IssuanceCharge::Exhausted {
+            retry_after: deployment
+                .err()
+                .unwrap_or_default()
+                .max(own.err().unwrap_or_default())
+                .saturating_add(t.duration_since(now).unwrap_or_default()),
+        },
+    };
+    step
 }
 
 /// The issuance limit's state in [`MemoryGrantStore`]: the store's clock,
@@ -1245,25 +1392,71 @@ impl Grant {
     /// the cap, and, once its access tokens are dead, while an unrevoked
     /// grant can still be refreshed, until its absolute end.
     fn is_kept_at(&self, now: SystemTime) -> bool {
-        self.is_live_at(now)
-            || (self.state == GrantState::Active && self.ends_at.is_some_and(|end| now < end))
+        match grant_forget(self.state, self.until, self.ends_at) {
+            Forget::Now => false,
+            Forget::At(at) => now < at,
+            Forget::Never => true,
+        }
     }
 
     /// The grant entry revoking it at `now` writes: one while its
     /// `live_until` is ahead (D12a). A `Pending` grant has issued nothing.
     fn entry_at(&self, id: &GrantId, now: SystemTime) -> Option<Revocation> {
-        match (self.state, self.until) {
-            (GrantState::Active, Some(until)) if now < until => Some(Revocation::Grant {
-                grant: id.clone(),
-                until,
-            }),
-            _ => None,
-        }
+        grant_entry(self.state, self.until, id, now)
     }
 }
 
+/// When a store may forget a grant (D47): an unrevoked one once it no
+/// longer counts toward the caps and, if it is `Active`, once its absolute
+/// end has passed too, since a refresh reads it until then; a revoked one
+/// at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GrantState {
+pub(crate) enum Forget {
+    /// It may be forgotten now.
+    Now,
+    /// It may be forgotten at and after this instant.
+    At(SystemTime),
+    /// Never by time: its bound is past what a `SystemTime` holds.
+    Never,
+}
+
+/// When a grant in `state`, dead at `until` (`None`: never) and ending at
+/// `ends_at` (its absolute end, once activated with a refresh token), may
+/// be forgotten: the rule [`MemoryGrantStore`] and the SQL stores share.
+pub(crate) fn grant_forget(
+    state: GrantState,
+    until: Option<SystemTime>,
+    ends_at: Option<SystemTime>,
+) -> Forget {
+    match (state, until) {
+        (GrantState::Revoked, _) => Forget::Now,
+        (_, None) => Forget::Never,
+        (GrantState::Pending, Some(until)) => Forget::At(until),
+        (GrantState::Active, Some(until)) => Forget::At(ends_at.map_or(until, |e| e.max(until))),
+    }
+}
+
+/// The grant entry a revocation at `now` of the grant `id`, in `state` and
+/// dead at `until`, writes: one while an `Active` grant's `live_until` is
+/// ahead (D12a). A `Pending` grant has issued nothing.
+pub(crate) fn grant_entry(
+    state: GrantState,
+    until: Option<SystemTime>,
+    id: &GrantId,
+    now: SystemTime,
+) -> Option<Revocation> {
+    match (state, until) {
+        (GrantState::Active, Some(until)) if now < until => Some(Revocation::Grant {
+            grant: id.clone(),
+            until,
+        }),
+        _ => None,
+    }
+}
+
+/// Where a grant stands (D38, D47).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrantState {
     Pending,
     Active,
     Revoked,
@@ -1570,96 +1763,42 @@ impl GrantStore for MemoryGrantStore {
     ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
         let outcome = {
             let mut held = self.buckets();
-            // Step 1: a caller more than the skew behind the store's clock
-            // is disputed, and moves nothing until the dispute has lasted
-            // the skew with no trusted call.
-            let behind = held
-                .clock
-                .and_then(|clock| clock.duration_since(now).ok())
-                .filter(|behind| *behind > MAX_CLOCK_SKEW);
-            if let Some(behind) = behind {
-                // This instance's own dispute, measured on its own clock,
-                // is kept while `now` is within the window after its
-                // `since`; otherwise it begins again at `now`.
-                let lasted = held
-                    .disputes
-                    .get(instance.as_str())
-                    .and_then(|since| now.duration_since(*since).ok())
-                    .filter(|lasted| *lasted <= DISPUTE_WINDOW);
-                let lasted = match lasted {
-                    Some(lasted) => lasted,
-                    None => {
-                        insert_capped(&mut held.disputes, instance.as_str(), now);
-                        Duration::ZERO
-                    }
-                };
-                // And no second give-way to this instance until its clock
-                // has passed its last give-way by the skew: a cooldown that
-                // no trusted call ends.
-                let cooling = held
-                    .gave_way
-                    .get(instance.as_str())
-                    .and_then(|at| at.checked_add(MAX_CLOCK_SKEW))
-                    .and_then(|end| end.duration_since(now).ok())
-                    .unwrap_or_default();
-                // The wait it is told counts at most the skew of the
-                // cooldown: a clock stepped far back after a give-way is
-                // told to come back in 60 s, not in however long its clock
-                // takes to pass its last give-way (a day, for a clock a
-                // day back). Only a zero cooldown lets the store give way.
-                let wait = MAX_CLOCK_SKEW
-                    .saturating_sub(lasted)
-                    .max(cooling.min(MAX_CLOCK_SKEW));
-                if !wait.is_zero() {
-                    return Box::pin(async move {
-                        Ok(IssuanceCharge::ClockDisputed {
-                            behind,
-                            retry_after: wait,
-                        })
-                    });
-                }
-                // The store gives way: its clock goes to `now`, and every
-                // bucket is at most empty there.
+            // The shared step decides (D35); this applies what it decided
+            // to the maps, under the one lock.
+            let mut charge = Charge {
+                clock: held.clock,
+                since: held.disputes.get(instance.as_str()).copied(),
+                gave_way: held.gave_way.get(instance.as_str()).copied(),
+                deployment: held.deployment,
+                share: held.shares.get(share).copied(),
+            };
+            let step = charge_step(&mut charge, limit, now);
+            if step.began {
+                insert_capped(&mut held.disputes, instance.as_str(), now);
+            }
+            if step.gave_way {
                 insert_capped(&mut held.gave_way, instance.as_str(), now);
-                held.clock = Some(now);
-                held.deployment = at_most_empty(held.deployment, &limit.deployment, now);
                 for full_at in held.shares.values_mut() {
                     *full_at =
                         at_most_empty(Some(*full_at), &limit.client, now).unwrap_or(*full_at);
                 }
             }
-            // Step 2: a trusted call, or one the store gave way to, ends
-            // every dispute, charged or refused. Give-ways' cooldowns stay.
-            held.disputes.clear();
-            // A share's bucket full at the store's clock reads as one never
-            // charged, so it is forgotten (D57): the map holds only shares
-            // charged within one share window of the clock.
-            if let Some(clock) = held.clock {
-                held.shares.retain(|_, full_at| *full_at > clock);
-            }
-            // Step 3.
-            let t = held.clock.map_or(now, |clock| clock.max(now));
-            let deployment = fit(held.deployment, &limit.deployment, t);
-            let own = fit(held.shares.get(share).copied(), &limit.client, t);
-            match (deployment, own) {
-                (Ok(deployment), Ok(own)) => {
-                    held.clock = Some(t);
-                    held.deployment = Some(deployment);
-                    held.shares.insert(share.clone(), own);
-                    IssuanceCharge::Charged
+            if step.trusted {
+                held.disputes.clear();
+                // A share's bucket full at the store's clock is forgotten
+                // (D57): the map holds only shares charged within one
+                // share window of the clock.
+                if let Some(clock) = step.forget_full_at {
+                    held.shares.retain(|_, full_at| *full_at > clock);
                 }
-                // Neither bucket is charged: a refused charge takes
-                // nothing, from the deployment or the client.
-                // The wait is counted from `t`; the caller's clock is
-                // `t − now` behind it, and waits that much longer.
-                (deployment, own) => IssuanceCharge::Exhausted {
-                    retry_after: deployment
-                        .err()
-                        .unwrap_or_default()
-                        .max(own.err().unwrap_or_default())
-                        .saturating_add(t.duration_since(now).unwrap_or_default()),
-                },
             }
+            held.clock = charge.clock;
+            held.deployment = charge.deployment;
+            if step.charged {
+                let own = charge.share.expect("a charged share has a full_at");
+                held.shares.insert(share.clone(), own);
+            }
+            step.answer
         };
         Box::pin(async move { Ok(outcome) })
     }

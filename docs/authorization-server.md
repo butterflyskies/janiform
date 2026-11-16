@@ -3,8 +3,9 @@
 This page is the design for janiform issue #25: janiform issues its own
 OAuth 2.1 access tokens for its host's MCP resources. It began as a
 proposal. Increments 1 to 5 of the [increment plan](#increment-plan) are
-built on `main`, and the backend-neutral store contract of increment 6
-(#73); the Postgres store (janiform#88) and increment 7 are not. Like
+built on `main`, and of increment 6 the backend-neutral store contract
+(#73) and the Postgres store behind the `postgres` feature
+(janiform#88); increment 7 is not. Like
 [the design page](design.md) it is design direction, not a record. The decisions it rests on are proposed as
 [ADR-0012](adr/0012-host-supplied-authorization-server-stores.md) to
 [ADR-0017](adr/0017-principal-of-an-issued-token.md). Where this page and
@@ -1900,8 +1901,8 @@ increment proves the store halves of 10, 11, 20, 21, 23, 30, 31, 43,
 passes; these are new. 51 and 52 are cases of that contract, so every
 backend that runs it is held to them, the memory store included as far
 as it can be (52 needs a store that can be reopened, which the memory
-store cannot). 53 to 56 are the adapter's own. 56 holds only as the
-driver choice is decided. Tier 1 (ADR-0003) is marked; each tier-1
+store cannot). 53 to 56 are the adapter's own; `tests/postgres_store.rs`
+holds them for the Postgres store, as far as a test can. Tier 1 (ADR-0003) is marked; each tier-1
 invariant records its mutant in its model test's module doc.
 
 51. (tier 1) A poll of the revocation list never answers a cursor past
@@ -1940,11 +1941,12 @@ invariant records its mutant in its model test's module doc.
     (a 2,048-byte CIMD `client_id`, a 256-byte `jti`) and any UTF-8
     come back unchanged. The adapter answers what `MemoryGrantStore`
     answers for the same calls.
-56. (Conditional on the driver choice, open with the maintainer: the
-    host hands the adapter its connections.) No answer depends on the
-    session defaults of a connection the host hands over: its isolation
-    level, `search_path` or timeouts. Each call sets what it relies on
-    for its own transaction.
+56. No answer depends on a connection's session defaults: its
+    isolation level, read-only default, `search_path` or timeouts. The
+    maintainer chose a URL, with janiform owning the pool (O2), so the
+    defaults come from the server, the role and the database, and from
+    `PGOPTIONS` or the URL's `options`, not from the host's code. Each
+    call sets what it relies on for its own transaction.
 
 **RFC 8725, JWT best current practices**
 
@@ -2402,10 +2404,13 @@ harness a host runs against its own store (20, 30, 45, 46).
 
 **6. A Postgres store** (**Decided (D30)**). A `GrantStore` and
 `SigningKeyStore` adapter for Postgres: compare-and-set as conditional
-updates in transactions, the revocation notice by `LISTEN/NOTIFY`. CI
+updates in transactions. The revocation notice by `LISTEN/NOTIFY` is
+the PR straight after the store, which is poll-only (the maintainer's
+O3, 2026-11-08). CI
 runs the increment 5 contract tests against it on one small disposable
-instance (a pinned image, explicit resource limits sized from a smoke
-run on the runner, a small pool), with at least two independent
+instance (a pinned image, explicit resource limits, a small pool; the
+limits are to be sized from a smoke run on the runner, and are a guess
+until then, as `ci.yml` says), with at least two independent
 connections in the races and an adapter restart against the same
 database to show state survives. Passing it is a release
 criterion before production multi-instance support is claimed, not a

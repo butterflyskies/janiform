@@ -7,6 +7,47 @@ release has to change.
 ## Unreleased
 
 ### Added
+- The `postgres` feature, off by default (#25 increment 6; ADR-0012, as
+  amended): `PostgresGrantStore` and `PostgresSigningKeyStore`, a
+  `GrantStore` and a `SigningKeyStore` on Postgres, built on sqlx. A host
+  gives a URL to `PostgresConfig::new(url)`, and janiform builds and owns
+  each store's pool and its TLS: a URL that names no `sslmode` is
+  connected `verify-full`, and one whose query names a parameter sqlx
+  does not read is refused (`PostgresError::UrlParameter`, naming the
+  parameter, never its value). Where the URL leaves a field out, sqlx
+  fills it from the `PG*` environment variables and `~/.pgpass`, as libpq
+  clients do: the one place janiform reads the environment or a file, and only
+  with this feature. The schema is janiform's own: the host calls
+  `PostgresConfig::migrate()` once at deploy, with a role that may create
+  tables. The schema records its version and its floor, the oldest
+  janiform version that can run on it (ADR-0021 D91): `grant_store()`
+  and `signing_key_store()` run when floor ≤ their version ≤ the
+  schema's, and refuse a schema not migrated
+  (`PostgresError::NotMigrated`), one behind them
+  (`PostgresError::Behind`; run `migrate`) or one whose floor is above
+  them (`PostgresError::BelowFloor`). A breaking version raises the
+  floor; an ordinary one does not, so the previous release still runs
+  on it. `migrate` never drops data. Concurrent `migrate` calls wait
+  for each other; once one holds the lock, the server ends its
+  transaction after 10 minutes open or idle, so a `migrate` whose
+  client has gone does not hold the next one off.
+  The tables live in the schema `janiform` unless `with_schema` names
+  another. `with_max_connections`, `with_statement_timeout`,
+  `with_lock_timeout`, `with_acquire_timeout` and `with_call_timeout`
+  bound each store. The call timeout (`DEFAULT_POSTGRES_CALL_TIMEOUT`,
+  10 s) bounds each attempt of a call from the wait for a connection to
+  its commit, so a connection whose server stops answering fails the
+  call (`PostgresError::Backend`, `timed out`) and is closed, not
+  returned to the pool; a timed-out attempt is never run again. Each
+  call also sets its transaction's `idle_in_transaction_session_timeout`
+  and `transaction_timeout` to the call timeout, so the server ends a
+  transaction whose client has gone, and frees its locks; the second
+  needs Postgres 17 or later. The
+  grant store's caps are set as `MemoryGrantStore`'s
+  (`with_caps` and the others). A host that keeps its signing keys in the
+  Postgres key store has the private seeds, unencrypted, in that
+  database and in its backups. The revocation list is read by the poll
+  alone; a change notice is not wired. Provisional.
 - `signing_key_store_contract(open)` (#25 increment 6): the
   `SigningKeyStore` contract a host runs against its own store, as
   `grant_store_contract` is for the grant store. `open` answers a

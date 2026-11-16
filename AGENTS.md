@@ -416,7 +416,18 @@ src/grants.rs     GrantStore (use_assertion, charge_issuance; put_code, take_cod
                   IssuanceLimit, IssuanceBucket, IssuanceCharge,
                   InstanceId, TokenDigest, GrantId, CodeRecord, GrantStoreError,
                   MemoryGrantStore and its admission caps (ADR-0012, D21, D35,
-                  D38, D47, D49, D54)
+                  D38, D47, D49, D54); charge_step, grant_forget and grant_entry,
+                  the crate-internal rules every store janiform ships shares
+src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
+                  PostgresConfig (URL, schema, pool, timeouts; migrate),
+                  PostgresError, one transaction per call (Db::transact);
+                  src/postgres/ holds PostgresGrantStore, PostgresSigningKeyStore
+                  and the version-1 schema (ADR-0012)
+src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
+                  instants as seconds and nanoseconds, keys as SHA-256 digests,
+                  ids as their UTF-8 bytes (id_text), scopes as JSON text,
+                  the key ring's generation as its 64 bits; Undecodable. Compiled under each SQL
+                  store's feature, `postgres` for now
 src/token.rs      the authorization server's routes for compose(), built through
                   a route table of cookie-free and cookie routes (D45): /token
                   (client credentials, private_key_jwt, the issuance charge and
@@ -515,6 +526,13 @@ cargo doc --no-deps                                   # must print no "warning:"
 cargo deny check                                      # advisories, bans, licenses, sources
 ```
 
+- The Postgres stores (#25 increment 6) build only with `--features
+  postgres`. Their tests (`tests/postgres_store.rs`) then need
+  `JANIFORM_POSTGRES_URL`, a disposable database whose role may create
+  schemas, and fail without it, as the Dex tests fail without their
+  binary. CI runs them against a pinned Postgres 18 service. Lint the
+  feature too: `cargo clippy --workspace --all-targets --features
+  postgres -- -D warnings`.
 - Without `JANIFORM_DEX_BIN`, the Dex-backed tests panic, and the message
   tells you how to set it (`tests/common/dex.rs`). `scripts/fetch-dex.sh`
   downloads a linux/amd64 Dex v2.41.1 layer by digest, checks the sha256
@@ -698,7 +716,16 @@ cargo deny check                                      # advisories, bans, licens
   that spawns them). `tokio` already reaches hosts through `reqwest`,
   and axum's `tokio` feature
   stays dev-only (ADR-0008). Do not widen its features in
-  `[dependencies]` beyond these without an ADR.
+  `[dependencies]` beyond these without an ADR. The `postgres` feature's
+  sqlx (`runtime-tokio`) turns on the tokio features its driver needs,
+  in a build with that feature only; janiform's own tokio line is
+  unchanged (ADR-0012, as amended for #25 increment 6).
+- `sqlx` is optional, behind the `postgres` feature, with
+  `default-features = false`: no macros (so no database at build
+  time), no `migrate` (janiform writes its own schema), no `json`. A
+  query string names the schema through `$S`, filled with the checked,
+  quoted name (`src/postgres.rs`); every value is bound, never
+  formatted into SQL.
 - Duplicate versions are a warning, not an error (`multiple-versions =
   "warn"`). Do not add to them without reason.
 - Advisory ignores need a written reason and a review date, both in
