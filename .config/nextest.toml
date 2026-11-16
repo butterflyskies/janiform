@@ -9,10 +9,11 @@ success-output = "final"
 
 # The Postgres tests (#25 increment 6) share one small database: each case
 # opens two pools of two connections, and its reopen two more, so at most
-# two of these tests run at once, whatever the machine's thread count.
+# two of these tests run at once, whatever the machine's thread count. The
+# lib's own (`postgres::tests::pg_`) are in the group too.
 [test-groups]
 postgres = { max-threads = 2 }
 
 [[profile.default.overrides]]
-filter = 'binary_id(janiform::postgres_store)'
+filter = 'binary_id(janiform::postgres_store) | (binary_id(janiform) & test(/^postgres::tests::pg_/))'
 test-group = 'postgres'

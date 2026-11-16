@@ -124,7 +124,11 @@ const ATTEMPTS: usize = 3;
 /// bound is [`PostgresError::Backend`] with the code `timed out`, never an
 /// answer of the contract and never run again, since its commit may have
 /// reached the server; its connection is closed, not returned to the
-/// pool.
+/// pool. The server bounds the transaction too: each call sets its
+/// `idle_in_transaction_session_timeout` and `transaction_timeout` to the
+/// call timeout, so the server ends a session whose client has gone,
+/// and releases its locks, at most that long after, rather than when TCP
+/// notices. `transaction_timeout` needs Postgres 17 or later.
 ///
 /// `Debug` shows the schema and the settings, never the URL, which can
 /// carry a password.
@@ -301,7 +305,8 @@ impl PostgresConfig {
     /// Each attempt of a store's call, from waiting for its connection to
     /// its commit or rollback, bounded by `timeout`, in place of
     /// [`DEFAULT_POSTGRES_CALL_TIMEOUT`]. An attempt past it fails, is not
-    /// run again, and closes its connection.
+    /// run again, and closes its connection; the server ends a
+    /// transaction left idle, or open, that long.
     pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
         self.call_timeout = timeout;
         self
@@ -465,6 +470,8 @@ impl PostgresConfig {
             schema,
             statement_timeout: millis(self.statement_timeout),
             lock_timeout: millis(self.lock_timeout),
+            idle_timeout: millis(self.call_timeout),
+            transaction_timeout: millis(self.call_timeout),
             call_timeout: self.call_timeout,
         }
     }
@@ -643,6 +650,10 @@ pub(crate) struct Db {
     pub(crate) schema: Schema,
     statement_timeout: String,
     lock_timeout: String,
+    /// `idle_in_transaction_session_timeout`, from the call timeout.
+    idle_timeout: String,
+    /// `transaction_timeout`, from the call timeout.
+    transaction_timeout: String,
     call_timeout: Duration,
 }
 
@@ -744,14 +755,24 @@ impl Db {
                 // Qualified: this statement is resolved through the
                 // role's `search_path`, before it pins its own, and a
                 // schema ahead of `pg_catalog` there could shadow
-                // `set_config` (CVE-2018-1058).
+                // `set_config` (CVE-2018-1058). The last two are the
+                // server's own bound on the transaction, so a caller
+                // partitioned away while it holds a row lock does not hold
+                // it until TCP notices: idle between statements, or open
+                // in all, for longer than the call timeout, and the server
+                // ends the session (25P03, 25P04), rolling it back.
+                // `transaction_timeout` is Postgres 17's.
                 sqlx::query(
                     "SELECT pg_catalog.set_config('search_path', 'pg_catalog', true), \
                      pg_catalog.set_config('statement_timeout', $1, true), \
-                     pg_catalog.set_config('lock_timeout', $2, true)",
+                     pg_catalog.set_config('lock_timeout', $2, true), \
+                     pg_catalog.set_config('idle_in_transaction_session_timeout', $3, true), \
+                     pg_catalog.set_config('transaction_timeout', $4, true)",
                 )
                 .bind(&self.statement_timeout)
                 .bind(&self.lock_timeout)
+                .bind(&self.idle_timeout)
+                .bind(&self.transaction_timeout)
                 .execute(&mut *tx)
                 .await?;
                 let (mut tx, answered) = body(tx).await;
@@ -1218,5 +1239,131 @@ mod tests {
         assert_eq!(millis(Duration::ZERO), "1");
         assert_eq!(millis(Duration::from_secs(5)), "5000");
         assert_eq!(millis(Duration::MAX), i32::MAX.to_string());
+    }
+
+    /// The server's bounds on a call's transaction are the call timeout.
+    /// A lazy pool still spawns its maintenance task, so this needs a runtime.
+    #[tokio::test]
+    async fn the_server_s_transaction_bounds_are_the_call_timeout() {
+        let config = PostgresConfig::new("postgres://u@db.test/jf?sslmode=disable")
+            .with_call_timeout(Duration::from_millis(1234));
+        let pool = config
+            .pool_options()
+            .connect_lazy_with(config.options().unwrap());
+        let db = config.db(Schema::new("jf").unwrap(), pool);
+        assert_eq!(
+            (db.idle_timeout.as_str(), db.transaction_timeout.as_str()),
+            ("1234", "1234")
+        );
+    }
+
+    // ----- Against a real database (`pg_`) -----
+    //
+    // These need `JANIFORM_POSTGRES_URL`, as `tests/postgres_store.rs`
+    // does, and fail without it; nextest runs them in that file's test
+    // group (`.config/nextest.toml`). They reach what a test from outside
+    // the crate cannot: a `Db` whose fields are set, and a call's body.
+
+    fn pg_url() -> String {
+        std::env::var("JANIFORM_POSTGRES_URL").expect(
+            "JANIFORM_POSTGRES_URL is not set. The Postgres tests need a database the role may \
+             create schemas in, for example \
+             postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable; with the \
+             `postgres` feature on they fail without one, rather than skip",
+        )
+    }
+
+    /// A `Db` on its own pool at `JANIFORM_POSTGRES_URL`, onto a schema
+    /// name no table needs, with the call timeout at its default.
+    async fn pg_db() -> (Db, PgPool) {
+        let config = PostgresConfig::new(pg_url());
+        let pool = config
+            .pool_options()
+            .connect_with(config.options().unwrap())
+            .await
+            .unwrap();
+        (config.db(Schema::new("jf").unwrap(), pool.clone()), pool)
+    }
+
+    /// A call's transaction runs with the server's bounds at the call
+    /// timeout, as a config sets it, read inside the call's body (review
+    /// 3129, P2-2). Unlike the two below, it sets no field of `Db`, so it
+    /// also builds, and fails, on a store that sets neither bound.
+    #[tokio::test]
+    async fn pg_a_call_s_transaction_carries_the_server_s_bounds() {
+        let config = PostgresConfig::new(pg_url()).with_call_timeout(Duration::from_millis(1234));
+        let pool = config
+            .pool_options()
+            .connect_with(config.options().unwrap())
+            .await
+            .unwrap();
+        let db = config.db(Schema::new("jf").unwrap(), pool);
+        let shown = db
+            .transact("bounds", Mode::Write, |mut tx| async move {
+                let r: Result<(String, String), Fail> = async {
+                    Ok(sqlx::query_as(
+                        "SELECT pg_catalog.current_setting('idle_in_transaction_session_timeout'), \
+                         pg_catalog.current_setting('transaction_timeout')",
+                    )
+                    .fetch_one(&mut *tx)
+                    .await?)
+                }
+                .await;
+                (tx, r)
+            })
+            .await
+            .unwrap();
+        assert_eq!(shown, ("1234ms".to_string(), "1234ms".to_string()));
+    }
+
+    /// The `idle_in_transaction_session_timeout` a call sets for its own
+    /// transaction ends that transaction: a body that sleeps past it, on
+    /// the call's connection, finds the session ended by the server,
+    /// 25P03, and the connection is not returned to the pool (review 3129,
+    /// P2-2). The call timeout stays at its default, 10 s, so only the
+    /// server can have ended it.
+    #[tokio::test]
+    async fn pg_a_transaction_left_idle_is_ended_by_the_server() {
+        let (mut db, pool) = pg_db().await;
+        db.idle_timeout = millis(Duration::from_millis(200));
+        let got = db
+            .transact("idle", Mode::Write, |mut tx| async move {
+                let r: Result<(), Fail> = async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    sqlx::query("SELECT 1").execute(&mut *tx).await?;
+                    Ok(())
+                }
+                .await;
+                (tx, r)
+            })
+            .await;
+        let e = got.expect_err("a session the server ended is an error");
+        assert!(e.to_string().contains("SQLSTATE 25P03"), "{e}");
+        assert_eq!((pool.size(), pool.num_idle()), (0, 0));
+    }
+
+    /// The `transaction_timeout` a call sets for its own transaction ends
+    /// that transaction: a statement running past it, with the statement
+    /// timeout at its default, 5 s, finds the session ended by the
+    /// server, 25P04 (review 3129, P2-2).
+    #[tokio::test]
+    async fn pg_a_transaction_open_too_long_is_ended_by_the_server() {
+        let (mut db, pool) = pg_db().await;
+        db.transaction_timeout = millis(Duration::from_millis(200));
+        let got = db
+            .transact("open", Mode::Write, |mut tx| async move {
+                let r: Result<(), Fail> = async {
+                    sqlx::query("SELECT pg_catalog.pg_sleep(1)")
+                        .execute(&mut *tx)
+                        .await?;
+                    Ok(())
+                }
+                .await;
+                (tx, r)
+            })
+            .await;
+        let e = got.expect_err("a session the server ended is an error");
+        assert!(e.to_string().contains("SQLSTATE 25P04"), "{e}");
+        assert_eq!((pool.size(), pool.num_idle()), (0, 0));
     }
 }

@@ -35,7 +35,11 @@ release has to change.
   10 s) bounds each attempt of a call from the wait for a connection to
   its commit, so a connection whose server stops answering fails the
   call (`PostgresError::Backend`, `timed out`) and is closed, not
-  returned to the pool; a timed-out attempt is never run again. The
+  returned to the pool; a timed-out attempt is never run again. Each
+  call also sets its transaction's `idle_in_transaction_session_timeout`
+  and `transaction_timeout` to the call timeout, so the server ends a
+  transaction whose client has gone, and frees its locks; the second
+  needs Postgres 17 or later. The
   grant store's caps are set as `MemoryGrantStore`'s
   (`with_caps` and the others). A host that keeps its signing keys in the
   Postgres key store has the private seeds, unencrypted, in that
