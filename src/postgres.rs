@@ -79,6 +79,15 @@ pub const DEFAULT_POSTGRES_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// server's, and do not end a call whose connection stops answering.
 pub const DEFAULT_POSTGRES_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long each of `migrate`'s transactions may be open, or idle
+/// between statements, once it holds the migrate lock, before the server
+/// ends it ([`PostgresConfig::migrate`]): generous for a real migration,
+/// and a bound on how long a `migrate` whose client has gone keeps the
+/// next one waiting. Not the call timeout: `migrate` runs on a connection
+/// of its own, outside [`Db::transact`], and no call timeout applies to
+/// it.
+const MIGRATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 /// How many times a call runs its transaction when Postgres answers a
 /// serialization failure (`40001`) or a deadlock (`40P01`), before it
 /// answers the error.
@@ -141,6 +150,8 @@ pub struct PostgresConfig {
     lock_timeout: Duration,
     acquire_timeout: Duration,
     call_timeout: Duration,
+    /// [`MIGRATE_TIMEOUT`]; shortened only by tests.
+    migrate_timeout: Duration,
 }
 
 impl std::fmt::Debug for PostgresConfig {
@@ -153,6 +164,7 @@ impl std::fmt::Debug for PostgresConfig {
             .field("lock_timeout", &self.lock_timeout)
             .field("acquire_timeout", &self.acquire_timeout)
             .field("call_timeout", &self.call_timeout)
+            .field("migrate_timeout", &self.migrate_timeout)
             .finish()
     }
 }
@@ -262,6 +274,7 @@ impl PostgresConfig {
             lock_timeout: DEFAULT_POSTGRES_LOCK_TIMEOUT,
             acquire_timeout: DEFAULT_POSTGRES_ACQUIRE_TIMEOUT,
             call_timeout: DEFAULT_POSTGRES_CALL_TIMEOUT,
+            migrate_timeout: MIGRATE_TIMEOUT,
         }
     }
 
@@ -319,7 +332,13 @@ impl PostgresConfig {
     /// that also records the new version and floor; a fresh schema runs
     /// every one. A schema at this version or a later one is left as it
     /// is, so a second call changes nothing. It never drops or rewrites
-    /// data. Concurrent calls are serialized by an advisory lock.
+    /// data. Concurrent calls are serialized by an advisory lock, which a
+    /// call waits for with no lock timeout: the second waits until the
+    /// first is done. The lock timeout bounds every other lock it takes.
+    /// Once it holds the lock, each transaction is bounded by the server
+    /// at 10 minutes, open or idle between statements
+    /// (`transaction_timeout`, `idle_in_transaction_session_timeout`), so a
+    /// `migrate` whose client has gone frees the lock for the next one.
     ///
     /// # Errors
     ///
@@ -346,8 +365,11 @@ impl PostgresConfig {
                 .execute(&mut *tx)
                 .await
                 .map_err(fail)?;
-            sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
-                .bind(millis(self.lock_timeout))
+            // The advisory lock before the lock timeout, and with none:
+            // a second `migrate` waits for the first however long it
+            // runs, as the doc says, whatever the session's default. Nor
+            // does a session's own `transaction_timeout` end the wait.
+            sqlx::raw_sql("SET LOCAL lock_timeout = 0; SET LOCAL transaction_timeout = 0")
                 .execute(&mut *tx)
                 .await
                 .map_err(fail)?;
@@ -356,6 +378,20 @@ impl PostgresConfig {
                 .execute(&mut *tx)
                 .await
                 .map_err(fail)?;
+            // Holding the lock, the transaction is bounded by the server:
+            // a holder whose client has gone, idle or mid-statement, is
+            // ended, and the next `migrate` gets the lock. Set after the
+            // lock, so the wait for it is not counted.
+            sqlx::query(
+                "SELECT pg_catalog.set_config('lock_timeout', $1, true), \
+                 pg_catalog.set_config('idle_in_transaction_session_timeout', $2, true), \
+                 pg_catalog.set_config('transaction_timeout', $2, true)",
+            )
+            .bind(millis(self.lock_timeout))
+            .bind(millis(self.migrate_timeout))
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
             sqlx::raw_sql(schema.sql("CREATE SCHEMA IF NOT EXISTS $S"))
                 .execute(&mut *tx)
                 .await
@@ -1404,6 +1440,75 @@ mod tests {
         let e = got.expect_err("a session the server ended is an error");
         assert!(e.to_string().contains("SQLSTATE 25P03"), "{e}");
         assert_eq!((pool.size(), pool.num_idle()), (0, 0));
+    }
+
+    /// A `migrate` waits for another holding the migrate lock past its own
+    /// lock timeout, and then runs: the lock is taken before the timeout
+    /// is set (review 3129, P3). A side connection holds the lock for a
+    /// second, five times the 200 ms lock timeout.
+    #[tokio::test]
+    async fn pg_migrate_waits_for_another_past_the_lock_timeout() {
+        let url = pg_url();
+        let name = format!("jf_test_{:016x}", rand::random::<u64>());
+        let config = PostgresConfig::new(&url)
+            .with_schema(&name)
+            .with_lock_timeout(Duration::from_millis(200));
+        let mut side = PgConnection::connect(&url).await.unwrap();
+        let mut held = side.begin().await.unwrap();
+        sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
+            .bind(Schema::new(&name).unwrap().lock(b"migrate"))
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let waiting = tokio::spawn({
+            let config = config.clone();
+            async move { config.migrate().await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished(), "{:?}", waiting.await);
+        held.commit().await.unwrap();
+        waiting
+            .await
+            .unwrap()
+            .expect("the migrate that waited for the lock ran once it was free");
+        config.grant_store().await.unwrap();
+    }
+
+    /// Holding the migrate lock, a `migrate` transaction is ended by the
+    /// server at the migrate timeout, before its lock timeout: a side
+    /// connection holds `schema_version` exclusively, `migrate` waits on
+    /// it with a 10 s lock timeout and a 300 ms migrate timeout, and fails
+    /// with 25P04, not 55P03 (the coordinator's addition to review 3129,
+    /// P3).
+    #[tokio::test]
+    async fn pg_a_migrate_holding_the_lock_is_bounded_by_the_migrate_timeout() {
+        let url = pg_url();
+        let name = format!("jf_test_{:016x}", rand::random::<u64>());
+        let mut config = PostgresConfig::new(&url)
+            .with_schema(&name)
+            .with_lock_timeout(Duration::from_secs(10));
+        config.migrate().await.unwrap();
+        config.migrate_timeout = Duration::from_millis(300);
+        let mut side = PgConnection::connect(&url).await.unwrap();
+        let mut held = side.begin().await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "LOCK TABLE \"{name}\".schema_version IN ACCESS EXCLUSIVE MODE"
+        )))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+        let started = std::time::Instant::now();
+        let e = config
+            .migrate()
+            .await
+            .expect_err("a migrate past its migrate timeout is an error");
+        let took = started.elapsed();
+        assert!(
+            e.to_string().contains("migrate failed: SQLSTATE 25P04"),
+            "{e}"
+        );
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        held.rollback().await.unwrap();
     }
 
     /// A body answering a serialization failure is run again, each time

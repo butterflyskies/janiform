@@ -27,7 +27,10 @@ release has to change.
   (`PostgresError::Behind`; run `migrate`) or one whose floor is above
   them (`PostgresError::BelowFloor`). A breaking version raises the
   floor; an ordinary one does not, so the previous release still runs
-  on it. `migrate` never drops data.
+  on it. `migrate` never drops data. Concurrent `migrate` calls wait
+  for each other; once one holds the lock, the server ends its
+  transaction after 10 minutes open or idle, so a `migrate` whose
+  client has gone does not hold the next one off.
   The tables live in the schema `janiform` unless `with_schema` names
   another. `with_max_connections`, `with_statement_timeout`,
   `with_lock_timeout`, `with_acquire_timeout` and `with_call_timeout`
