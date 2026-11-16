@@ -230,6 +230,14 @@ mutant 23-store-forget-at grants.rs \
     's#\.is_none_or(|end| end > now)#.is_none_or(|end| end >= now)#' \
     lib:a_use_is_forgotten_at_exp_plus_60_s_and_kept_until_then
 
+# D47, an Active grant forgotten at its live_until, not at the later of
+# it and its absolute end: refresh-token users logged out when their
+# access token expires, in both stores, since the SQL stores share
+# grant_forget (review 3129, P2-8). Not yet confirmed by a run.
+mutant d47-active-forget grants.rs \
+    's#(GrantState::Active, Some(until)) => Forget::At(ends_at\.map_or(until, |e| e\.max(until))),#(GrantState::Active, Some(until)) => Forget::At({ let _ = ends_at; until }),#' \
+    grant_store_contract grant_store
+
 # 23, typ: the application/ prefix is not removed.
 mutant 23-typ-prefix token.rs \
     's#let t = t\.strip_prefix("application/")\.unwrap_or(&t);#let t = t.as_str();#' \

@@ -124,6 +124,12 @@
 //!   `20261109T000632Z-taliesin-jf74-r2-mutants-7cf0312d`), which also
 //!   saw the three mutants above still killed.
 //!
+//! Added for review 3129, not yet confirmed by a run of the script:
+//! - D47, an `Active` grant forgotten at its `live_until`, not at the
+//!   later of it and its absolute end (`d47-active-forget`, in
+//!   `scripts/mutants-token.sh`, since it mutates `grant_forget`, which
+//!   the SQL stores share): `active_grant_kept_until_its_end`.
+//!
 //! The moved issuance cases keep their mutants in
 //! `scripts/mutants-token.sh`.
 //!
@@ -397,6 +403,10 @@ impl ContractRun {
 /// apart from the id it is cut to at its NUL
 /// (`ids_holding_a_nul_round_trip`; 55).
 ///
+/// From review 3129: an `Active` grant with a refresh token is kept, and
+/// its token rotates, until the grant's absolute end, past its access
+/// tokens' (`active_grant_kept_until_its_end`; D47).
+///
 /// # Running it
 ///
 /// `open` makes a fresh,
@@ -546,6 +556,9 @@ fn cases() -> Vec<(&'static str, Case)> {
         }),
         ("code_cap_frees_a_dead_code", |s, c| {
             Box::pin(code_cap_frees_a_dead_code(s, c))
+        }),
+        ("active_grant_kept_until_its_end", |s, _| {
+            Box::pin(active_grant_kept_until_its_end(s))
         }),
         ("refresh_single_use", |s, _| Box::pin(refresh_single_use(s))),
         ("refresh_reuse_revokes_even_expired", |s, _| {
@@ -1240,6 +1253,61 @@ async fn grant_cap_frees_a_dead_grant(
     ensure!(
         matches!(at_end, CodeTake::Fresh { .. }),
         "a take at the grants' live_until, T0 + 400: {at_end:?}"
+    );
+    Ok(())
+}
+
+/// An `Active` grant with a refresh token is kept until its absolute end,
+/// though its access tokens died long before (D47): a take two days after
+/// its `live_until`, at which a store forgets every grant it may, leaves
+/// it, and its refresh token reads back and rotates. A store that forgot
+/// an active grant at its `live_until` would log out every refresh-token
+/// user once their access token expired.
+async fn active_grant_kept_until_its_end([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
+    let grant = active(&*a, "kept", "contract-client", "alice", "contract-kept0").await?;
+    let later = T0 + 2 * DAY;
+    let c = CodeRecord {
+        expires_at: at(later + 120),
+        ..code("kept-later", "contract-client-2", "bob")
+    };
+    let digest = c.digest;
+    let put = ok("put_code", a.put_code(c, at(later)).await)?;
+    ensure!(put == CodePut::Stored, "put_code two days on: {put:?}");
+    let took = ok(
+        "take_code",
+        a.take_code(
+            &digest,
+            &GrantId::new("contract-grant-kept-later"),
+            at(later),
+        )
+        .await,
+    )?;
+    ensure!(
+        matches!(took, CodeTake::Fresh { .. }),
+        "take_code two days on: {took:?}"
+    );
+    let token = TokenDigest::of("contract-kept0");
+    let view = ok("refresh", b.refresh(&token).await)?;
+    ensure!(
+        view.as_ref()
+            .is_some_and(|v| v.grant == grant && !v.used && !v.revoked),
+        "the refresh token of a grant whose access tokens died at T0 + 400 and which ends at \
+         T0 + 30 days, read two days on, after a take: {view:?}"
+    );
+    let rotated = ok(
+        "rotate_refresh",
+        b.rotate_refresh(
+            &token,
+            issue("contract-kept1", later + 7 * DAY),
+            at(later + 1),
+            at(later + 401),
+        )
+        .await,
+    )?;
+    ensure_eq!(
+        rotated,
+        RefreshRotation::Rotated(grant),
+        "a rotation two days after the grant's live_until"
     );
     Ok(())
 }
