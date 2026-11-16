@@ -12,7 +12,8 @@
 //! one the other handle replaced it with (invariant 10); of concurrent
 //! replaces at one generation through both handles, exactly one is
 //! `Replaced`, and the ring loaded after is that one's, at generation 0
-//! on a store never written as at a later one (invariant 10); and, for a
+//! on a store never written as at a later one (invariant 10); the
+//! generation kept, and compared on next, is the ring's own (D5); and, for a
 //! store that can be opened again, the ring and its generation survive a
 //! restart (invariant 52).
 //!
@@ -32,6 +33,14 @@
 //! - invariant 10, the first write of a store never written compared
 //!   under the lock and stored after an await (`key-first-write-split`, a
 //!   patch): `key_ring_first_write_race`; `key-split` is to fail it too.
+//!
+//! Added for review 3129, not yet confirmed by a run of the script:
+//! - D5, `replace` storing the generation one past the one expected, not
+//!   the ring's own (`key-generation-expected`):
+//!   `key_ring_generation_is_the_ring_s` alone; it survived every case
+//!   before it, which all write `ring(expected + 1)` (the review's run:
+//!   9 and 27 tests pass). `StoresExpectedPlusOne`, a store in
+//!   `tests/signing_key_store_contract.rs`, fails it and no other case.
 //!
 //! Two stores in `tests/signing_key_store_contract.rs` stand for what
 //! the memory store cannot be made to do: one whose handle keeps the first
@@ -63,7 +72,8 @@ use crate::BoxFut;
 /// (D5); a handle loads the ring again after the other replaces it, and
 /// of racing replaces at one generation, the first write of an empty
 /// store included, exactly one is `Replaced` (invariant 10); the ring
-/// survives a restart (52). As for [`crate::grant_store_contract`], the
+/// survives a restart (52); the generation kept is the ring's own (D5).
+/// As for [`crate::grant_store_contract`], the
 /// races overlap only at await points, and invariants 53, 54 and 56 are
 /// the adapter's own, for its own tests.
 ///
@@ -158,6 +168,9 @@ fn cases() -> Vec<(&'static str, Case)> {
         }),
         ("key_ring_replace_race", |s| {
             Box::pin(key_ring_replace_race(s))
+        }),
+        ("key_ring_generation_is_the_ring_s", |s| {
+            Box::pin(key_ring_generation_is_the_ring_s(s))
         }),
     ]
 }
@@ -394,6 +407,46 @@ async fn key_ring_replace_race([a, b]: [Arc<dyn SigningKeyStore>; 2]) -> Outcome
         read == want,
         "after the race, the ring loaded is not the one write {} stored: {read:?}",
         winners[0]
+    );
+    Ok(())
+}
+
+/// The generation a store keeps, and compares the next `replace` on, is
+/// the ring's own, not one past the generation the caller expected: a
+/// ring at 7 written over generation 0 loads at 7, a write expecting 1 is
+/// `Conflict`, and one expecting 7 is `Replaced` (D5; review 3129, P2-9).
+/// Every other case writes `ring(expected + 1)`, which a store that kept
+/// `expected + 1` passes.
+async fn key_ring_generation_is_the_ring_s([a, b]: [Arc<dyn SigningKeyStore>; 2]) -> Outcome {
+    let seven = ring(7, 41, false);
+    let got = replace(&*a, 0, seven.clone()).await?;
+    ensure!(
+        got == CompareAndSet::Replaced,
+        "a ring at generation 7 written at generation 0: {got:?}"
+    );
+    let read = load(&*a).await?;
+    ensure!(
+        read == seven && read.generation() == 7,
+        "the ring at 7, loaded: generation {}, {read:?}",
+        read.generation()
+    );
+    let got = replace(&*b, 1, ring(2, 43, false)).await?;
+    ensure!(
+        got == CompareAndSet::Conflict,
+        "a write expecting generation 1, one past the 0 the first write expected, the \
+         store at 7: {got:?}"
+    );
+    let nine = ring(9, 47, true);
+    let got = replace(&*b, 7, nine.clone()).await?;
+    ensure!(
+        got == CompareAndSet::Replaced,
+        "a write expecting generation 7, the ring's own: {got:?}"
+    );
+    let read = load(&*b).await?;
+    ensure!(
+        read == nine && read.generation() == 9,
+        "the ring at 9, loaded: generation {}, {read:?}",
+        read.generation()
     );
     Ok(())
 }
