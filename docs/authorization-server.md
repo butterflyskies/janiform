@@ -3,8 +3,9 @@
 This page is the design for janiform issue #25: janiform issues its own
 OAuth 2.1 access tokens for its host's MCP resources. It began as a
 proposal. Increments 1 to 5 of the [increment plan](#increment-plan) are
-built on `main`, and the backend-neutral store contract of increment 6
-(#73); the Postgres store (janiform#88) and increment 7 are not. Like
+built on `main`, and of increment 6 the backend-neutral store contract
+(#73) and the Postgres store behind the `postgres` feature
+(janiform#88); increment 7 is not. Like
 [the design page](design.md) it is design direction, not a record. The decisions it rests on are proposed as
 [ADR-0012](adr/0012-host-supplied-authorization-server-stores.md) to
 [ADR-0017](adr/0017-principal-of-an-issued-token.md). Where this page and
@@ -2407,8 +2408,9 @@ updates in transactions. The revocation notice by `LISTEN/NOTIFY` is
 the PR straight after the store, which is poll-only (the maintainer's
 O3, 2026-11-08). CI
 runs the increment 5 contract tests against it on one small disposable
-instance (a pinned image, explicit resource limits sized from a smoke
-run on the runner, a small pool), with at least two independent
+instance (a pinned image, explicit resource limits, a small pool; the
+limits are to be sized from a smoke run on the runner, and are a guess
+until then, as `ci.yml` says), with at least two independent
 connections in the races and an adapter restart against the same
 database to show state survives. Passing it is a release
 criterion before production multi-instance support is claimed, not a
