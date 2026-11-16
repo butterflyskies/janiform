@@ -17,12 +17,26 @@
 //! contract (53). An error names the operation and the SQLSTATE, never a
 //! value of the call or the server's text (54).
 //!
-//! Locks are taken in one order: the client's, then the principal's
-//! (advisory transaction locks, keyed by a digest of the schema and the
-//! id), then rows, then the revocation list's counter row last. The
-//! counter row is what keeps a poll's cursor from passing an entry it did
-//! not return (invariant 51): every writer of the list takes its numbers
-//! from it, and holds its lock until commit, so numbers commit in order.
+//! Locks: a call that takes both advisory transaction locks (keyed by a
+//! digest of the schema and the id) takes the client's before the
+//! principal's; the rows its decision reads are locked after them; and
+//! every writer of the revocation list takes the list's counter row
+//! last. The counter row is what keeps a poll's cursor from passing an
+//! entry it did not return (invariant 51): every writer of the list takes
+//! its numbers from it, and holds its lock until commit, so numbers
+//! commit in order.
+//!
+//! That order is not total. Forgetting dead rows locks them first:
+//! `take_code` deletes dead codes (skipping a row another call holds) and
+//! dead grants before its advisory locks; `revoke_grant`, `revoke_token`
+//! and a reused refresh token delete dead list entries with no advisory
+//! lock, and `revoke_subject` and `revoke_client` just after theirs.
+//! `revoke_grant` and `rotate_refresh` lock a grant's row with no
+//! advisory lock, and `charge_issuance` locks only the issuance row. So
+//! two calls can deadlock: `take_code`, holding a dead grant's row while
+//! it waits on the principal's lock, against `revoke_subject`, holding
+//! that lock while it waits on the row. Postgres ends one with 40P01, and
+//! that call is run again, as every deadlock's victim is.
 
 use std::time::Duration;
 
