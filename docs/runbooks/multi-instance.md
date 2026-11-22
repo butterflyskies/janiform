@@ -272,9 +272,9 @@ pending state, and its callback fails. **Drain an instance for at least
 `LOGIN_TTL` (10 minutes)** before stopping it, with the load balancer
 sending it no new browser legs. `/token` traffic can move at once.
 
-### Restoring the grant store from a backup
+### Restoring the store from a backup
 
-Restart every instance after the grant store is restored. Each holds
+Restart every instance after the store is restored. Each holds
 the cursor of its last poll of the revocation list, which may be ahead
 of the restored list's counter; until it restarts, it would skip the
 entries numbered between the two. A restored store also forgets every
@@ -289,7 +289,16 @@ replay, after the restore and before the instances serve again:
 
 - every revocation made since the backup;
 - every `revoke_consent`, and every narrowing `put_consent`, made since
-  the backup.
+  the backup;
+- the sessions: a restored `sessions` table brings back every session
+  signed out or revoked since the backup, and a logout cannot be
+  replayed, since the host never holds a session's digest. Delete the
+  `sessions` rows (`DELETE FROM janiform.sessions`, in the schema you
+  named), which signs every person out once;
+- the policies: a restored `policies` row puts back the set in force at
+  the backup. Put the current set in force again
+  (`policy_store().replace(set)`), through a handle with the probes,
+  before the instances serve.
 
 ### Revoke a person
 
@@ -311,6 +320,14 @@ grant of that person and advances their generation (D12):
 - a remote validator that checks only the key set refuses them by `exp`.
 
 A new sign-in after the revocation passes.
+
+It does not end their browser sessions: `revoke_subject` does not touch
+the session store, and on the shipped stores a restart no longer ends
+them either. Until a lookup of a person's sessions exists (ADR-0021,
+card P2), end them in the database:
+`DELETE FROM janiform.sessions WHERE issuer = $1 AND subject = $2`,
+binding the issuer and subject as their UTF-8 bytes (`bytea`), in the
+schema you named.
 
 ### Revoke one session
 
@@ -344,7 +361,9 @@ retiring it (D5). Then:
 | From | What fails |
 |---|---|
 | at once | `/token` answers 500: the signer keeps no ring to fall back to (ADR-0012, ADR-0014). No token is issued or refreshed. |
-| at once | the consent step cannot issue a code (`put_code`). A plain sign-in to the host uses its `SessionStore`, not these stores |
+| at once | the consent step cannot issue a code (`put_code`). |
+| at once | on the shipped session store (`PostgresConfig::session_store`), no cookie session resolves: every request that needs a session gets 401, and no sign-in completes, since its session cannot be saved. A host on its own `SessionStore` keeps it |
+| at once | on the shipped policy store (`PostgresConfig::policy_store`), every check fails with no decision: each check reads the stored generation (ADR-0022 D95, D96) |
 | 30 s | the revocation list is stale: unseen revocations fall back to `exp`, or every bearer token valid in every other way answers 503 if the host chose fail-closed (D12). An instance that starts during the outage has never polled: it answers those tokens 503 from the start, with either choice, until its refresher's first poll succeeds (#71, Decision 1) |
 | 5 min | bearer requests are refused: the own key ring is past its hard deadline (D28, item 2) |
 

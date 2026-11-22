@@ -793,7 +793,8 @@ pub(crate) enum Mode {
     /// no snapshot beyond one statement.
     Write,
     /// Repeatable Read, read-only: the poll of the revocation list, whose
-    /// counter and entries are read in one snapshot.
+    /// counter and entries are read in one snapshot, and a policy store's
+    /// `current`, whose generation and sources are.
     Snapshot,
 }
 

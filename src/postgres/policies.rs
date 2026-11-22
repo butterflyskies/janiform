@@ -75,7 +75,9 @@ impl PolicyStore for PostgresPolicyStore {
                         )
                         .fetch_optional(&mut *tx)
                         .await?
-                        .ok_or(Fail::Decode("the policies' row, which migrate makes"))?;
+                        .ok_or(Fail::Decode(
+                            "the policies' row, which schema version 2 makes",
+                        ))?;
                         if let Some(held) = cache.at(generation) {
                             return Ok(Some(held));
                         }
@@ -111,7 +113,9 @@ impl PolicyStore for PostgresPolicyStore {
                     )
                     .fetch_optional(&mut *tx)
                     .await?
-                    .ok_or(Fail::Decode("the policies' row, which migrate makes"))?;
+                    .ok_or(Fail::Decode(
+                        "the policies' row, which schema version 2 makes",
+                    ))?;
                     let next = encode::next_policy_generation(stored)?;
                     sqlx::query(db.sql(
                         "UPDATE $S.policies SET generation = $1, policy = $2, schema = $3 \

@@ -291,12 +291,17 @@ here weakens what a refusal, a forged logout or a full table may change.
 31. **The probe gate.** `replace` refuses a candidate when a probe's request
     does not fit its schema, a probe raises an evaluation error, or a
     probe's required decision is not met, and the live set is then
-    unchanged. `with_probes` runs the same gate on the set the store already
-    holds. The gate reads Cedar's raw errors before the decision is
+    unchanged. `MemoryPolicyStore::with_probes` runs the same gate on the
+    set the store already holds; `SqlitePolicyStore::with_probes` and
+    `PostgresPolicyStore::with_probes` do not, since reading the stored set
+    is a call on the store, and every store gates only the replacements
+    made through the handle that holds the probes (ADR-0022 D97). The gate reads Cedar's raw errors before the decision is
     normalized, so a candidate that reaches `Deny` only by erroring does not
     pass a probe that expects `Deny` (ADR-0007, "Probe gate"; `gate` in
-    `src/policy.rs`; tests `case_5d_*` to `case_5f_*` and
-    `probes_are_checked_against_the_initial_policies_too`).
+    `src/policy.rs`; tests `case_5d_*` to `case_5f_*`,
+    `probes_are_checked_against_the_initial_policies_too`, and
+    `a_probe_refuses_a_candidate_and_the_set_in_force_stays` in
+    `tests/sqlite_store.rs` and `tests/postgres_store.rs`).
 32. **A check is an audit point, and an unaudited Allow is never
     returned.** Each check emits one `janiform::audit` event with
     `point = "check"`, carrying the caller, the action and resource ids and

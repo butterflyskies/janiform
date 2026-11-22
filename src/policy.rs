@@ -353,9 +353,10 @@ pub(crate) fn gate(candidate: &Policies, probes: &[Probe]) -> Result<(), Replace
     Ok(())
 }
 
-/// A request a candidate policy set must evaluate without error before
-/// [`MemoryPolicyStore::replace`] puts it in force, optionally with the
-/// decision it must keep.
+/// A request a candidate policy set must evaluate without error before a
+/// store's replacement puts it in force, optionally with the decision it
+/// must keep: [`MemoryPolicyStore::replace`], or [`PolicyStore::replace`]
+/// through a handle the probe is registered on (ADR-0022 D97).
 #[derive(Debug, Clone)]
 pub struct Probe {
     name: String,
@@ -394,8 +395,9 @@ impl Probe {
     }
 }
 
-/// [`MemoryPolicyStore::replace`] refused a candidate; the policies in
-/// force are unchanged.
+/// A probe refused a candidate, in [`MemoryPolicyStore::replace`] or,
+/// carried by [`PolicyStoreError::Refused`], in a store's
+/// [`PolicyStore::replace`]; the policies in force are unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReplaceError {
     /// The probe's request does not fit the candidate's schema, or a policy

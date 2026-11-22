@@ -69,7 +69,9 @@ impl PolicyStore for SqlitePolicyStore {
                             sqlx::query_scalar("SELECT generation FROM policies WHERE id = 1")
                                 .fetch_optional(&mut *tx)
                                 .await?
-                                .ok_or(Fail::Decode("the policies' row, which the open makes"))?;
+                                .ok_or(Fail::Decode(
+                                    "the policies' row, which schema version 2 makes",
+                                ))?;
                         if let Some(held) = cache.at(generation) {
                             return Ok(Some(held));
                         }
@@ -98,7 +100,9 @@ impl PolicyStore for SqlitePolicyStore {
                         sqlx::query_scalar("SELECT generation FROM policies WHERE id = 1")
                             .fetch_optional(&mut *tx)
                             .await?
-                            .ok_or(Fail::Decode("the policies' row, which the open makes"))?;
+                            .ok_or(Fail::Decode(
+                                "the policies' row, which schema version 2 makes",
+                            ))?;
                     // Read and written in one `BEGIN IMMEDIATE` transaction
                     // on the one connection; the next generation is added
                     // in Rust and bound (ADR-0019 D80).
