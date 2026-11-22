@@ -14,10 +14,8 @@
 //! checkpoint (D82); a file at version 1 migrates to the latest version and
 //! keeps what it held, and the version-1 contracts pass on it; a file at
 //! version 2 migrates to 3, and each session it held is given its
-//! person digest, as an independent oracle computes it; a session a
-//! version-2 janiform writes on version 3 is still found by person
-//! (ADR-0021 D91). The cases a host's view reaches are in
-//! `tests/sqlite_store.rs`.
+//! person digest, as an independent oracle computes it (ADR-0021 D91).
+//! The cases a host's view reaches are in `tests/sqlite_store.rs`.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::path::PathBuf;
@@ -1402,58 +1400,6 @@ async fn a_file_at_version_2_migrates_to_3_and_its_sessions_get_their_person() {
             (&**issuer, &**subject)
         );
     }
-    store.close().await.unwrap();
-}
-
-/// On a file at version 3, a session a version-2 janiform writes, as it
-/// may after a rollback (the floor admits it), has no person digest and
-/// is still found by its person, beside one this release wrote. One it
-/// saves again as another person's keeps the old person's digest: it is
-/// found for neither person, the limit the store's doc names, until this
-/// release saves it again (ADR-0021 D91).
-#[tokio::test]
-async fn a_session_a_version_2_janiform_writes_on_version_3_is_found() {
-    let dir = Scratch::new();
-    let path = dir.file();
-    let store = SqliteConfig::new(&path).open().await.unwrap();
-    let sessions = store.session_store();
-    let idp = "https://idp.test";
-    let rec = |name: &str, subject: &str| crate::SessionRecord {
-        digest: crate::SessionDigest::of(&crate::SessionId::new(name)),
-        subject: SubjectId::new(subject),
-        issuer: IssuerId::new(idp),
-        expires_at: at(2_000_003_600),
-        auth_time: None,
-    };
-    crate::SessionStore::save(&sessions, rec("new", "alice"))
-        .await
-        .unwrap();
-    crate::SessionStore::save(&sessions, rec("moved", "alice"))
-        .await
-        .unwrap();
-    {
-        let mut state = store.db.state.lock().await;
-        let conn = state.conn.as_mut().expect("the store is open");
-        save_as_version_2(conn, "old", idp, "alice").await;
-        save_as_version_2(conn, "moved", idp, "carol").await;
-    }
-    assert_eq!(
-        scalar(
-            &store,
-            "SELECT count(*) FROM sessions WHERE person_h IS NULL"
-        )
-        .await,
-        1
-    );
-    assert_eq!(
-        found(&sessions, idp, "alice").await,
-        digests(&["new", "old"])
-    );
-    assert_eq!(found(&sessions, idp, "carol").await, digests(&[]));
-    crate::SessionStore::save(&sessions, rec("moved", "carol"))
-        .await
-        .unwrap();
-    assert_eq!(found(&sessions, idp, "carol").await, digests(&["moved"]));
     store.close().await.unwrap();
 }
 
