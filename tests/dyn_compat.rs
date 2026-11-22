@@ -21,7 +21,11 @@ struct NoPolicies;
 
 impl PolicyStore for NoPolicies {
     fn current(&self) -> BoxFut<'_, Result<Arc<Policies>, PolicyStoreError>> {
-        Box::pin(async { Err(PolicyStoreError::Backend("no policies".into())) })
+        Box::pin(async { Err(PolicyStoreError::Empty) })
+    }
+
+    fn replace(&self, _policies: Policies) -> BoxFut<'_, Result<(), PolicyStoreError>> {
+        Box::pin(async { Err(PolicyStoreError::Backend("read-only".into())) })
     }
 }
 
