@@ -28,7 +28,8 @@ replaced set is zero, since every `current` of a SQL policy store reads
 the stored generation; a store that cannot be read fails the check, as
 before; probes gate only the replacements made through the handle that
 holds them, in its process. Lookup by person (P2), the
-export (P5) and D93's pending logins and authorizations are not built.
+export (P5, proposed in [ADR-0023](0023-backup-export.md)) and D93's
+pending logins and authorizations are not built.
 
 One rule runs under all of it: until janiform is announced and
 recorded as live, a change breaks nothing for anyone, because

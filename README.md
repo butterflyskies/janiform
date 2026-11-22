@@ -174,6 +174,7 @@ planned, meaning it is designed or tracked and does not exist on `main`.
 | Durable (SQLite and Postgres) stores for sessions and policies: sessions keyed by the cookie's digest, and the policy store's write side | built | #108, ADR-0021, ADR-0022 |
 | A lookup of a person's sessions, so revoking a person ends them (card P2) | planned | ADR-0021, #90 |
 | Pending logins and pending authorizations in the stores | planned | ADR-0021 D93 |
+| Backup: export and import over the store traits, which also moves an instance between backends | planned | #109, ADR-0023 |
 | An owner task that refreshes each key set | planned | #50, ADR-0018 |
 | Authorization server, increment 7: mTLS and certificate-bound tokens | planned | authorization-server.md |
 | A management API and admin router | planned | #90, ADR-0020 |
@@ -247,6 +248,9 @@ The repository is to be public, at
     store's write side: a replaced set is read at the next check, an
     unreadable store decides nothing, and probes gate the replacements
     made where they are held.
+  - [0023](docs/adr/0023-backup-export.md): backup export and import
+    over the store traits, the same on every backend, with private keys
+    and sessions left out unless asked.
 - [`CHANGELOG.md`](CHANGELOG.md): what changed, release by release.
 
 ## Building and testing

@@ -496,8 +496,9 @@ docs/authorization-server.md  design for #25 (janiform issues access tokens);
                   built through increment 5, increment 6 in progress
 docs/runbooks/    operator and integrator runbooks, one per deployment shape
 docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (proposed, #25);
-                  ADR-0019 to ADR-0022 (proposed: the SQLite store, the management
-                  surface, what a shipped store keeps, the policy store's write side)
+                  ADR-0019 to ADR-0023 (proposed: the SQLite store, the management
+                  surface, what a shipped store keeps, the policy store's write side,
+                  backup export and import)
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI

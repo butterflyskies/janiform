@@ -21,7 +21,8 @@ with grants and signing keys only, as the Postgres store has them;
 sessions and policies (ADR-0021 D90) and backup (D83) are a later
 change. Sessions and policies came in janiform#108, as schema version 2,
 through the same open, lock and `migrate`, on the one connection;
-backup (D83) is still a later change. D77's condition was met by `sqlx` 0.9.1, whose `sqlx-sqlite`
+backup (D83) is still a later change, proposed in
+[ADR-0023](0023-backup-export.md) (janiform#109). D77's condition was met by `sqlx` 0.9.1, whose `sqlx-sqlite`
 takes `libsqlite3-sys` up to 0.40, which bundles SQLite 3.54.1, past
 RUSTSEC-2026-0459. D78 is taken: `default = ["sqlite"]`, CI builds
 and lints once with `--no-default-features` and checks that
@@ -546,7 +547,9 @@ having answered it:
 - **Open:** whether the export is part of this increment, or an ADR
   and increment of its own. It was asked together with keeping
   policies, which ADR-0021 has since answered; the recommendation was
-  that both be their own.
+  that both be their own. Answered since: export has its own ADR,
+  [ADR-0023](0023-backup-export.md), which takes the direction above,
+  and its own increment (janiform#109).
 
 ### What proves it
 - `grant_store_contract` and `signing_key_store_contract`, with
