@@ -269,6 +269,10 @@ pub(super) const PERSON_KEY_SQL: &str = person_key_sql!();
 /// the first statement and the second, in the migration's transaction;
 /// nothing version 2 reads or writes changes.
 pub(super) const V3: &[&str] = &[
+    // `person_h` is the digest the grant stores already key a principal
+    // under (`principal_h`, `sql_encode::key(Kind::Principal, ..)`), so a
+    // person has one digest in every table and the lookup by person reads
+    // one index.
     "ALTER TABLE $S.sessions ADD COLUMN person_h bytea",
     concat!(
         "UPDATE $S.sessions SET person_h = ",

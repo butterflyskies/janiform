@@ -285,6 +285,10 @@ pub(super) const V2: &[&str] = &[
 /// column is `NULL` only until [`Backfill::SessionPersons`] fills it, in
 /// the migration's transaction; nothing version 2 reads or writes changes.
 pub(super) const V3: &[&str] = &[
+    // `person_h` is the digest the grant stores already key a principal
+    // under (`principal_h`, `sql_encode::key(Kind::Principal, ..)`), so a
+    // person has one digest in every table and the lookup by person reads
+    // one index.
     "ALTER TABLE sessions ADD COLUMN person_h BLOB",
     "CREATE INDEX sessions_person ON sessions (person_h)",
 ];
