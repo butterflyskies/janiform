@@ -25,6 +25,14 @@ ignore = [
     # drop this once openidconnect moves to a release built on it. Review
     # again by 2027-04-24 even if nothing has changed.
     { id = "RUSTSEC-2026-0387", reason = "janiform only verifies ECDSA signatures with public keys; no private-key operations" },
+    # `chrono` is unmaintained, all versions (an unmaintained notice, not a
+    # vulnerability). janiform uses it directly, and openidconnect, oauth2,
+    # cedar-policy-core and serde_with pull it in, so it cannot leave the
+    # tree until they move. The way out is lacuna/janiform#110: move
+    # janiform's own use to jiff or time, then drop this once no
+    # dependency pulls chrono in. Review again by 2027-05-21 even if
+    # nothing has changed.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, not vulnerable; transitive via openidconnect, oauth2, cedar-policy-core, serde_with; way out is janiform#110" },
 ]
 
 [licenses]
