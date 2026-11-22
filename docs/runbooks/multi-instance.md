@@ -133,7 +133,7 @@ composed.
    and `policy_store()` share both through the database, beside the
    grant and key stores (ADR-0021 D90). A session is kept under the
    SHA-256 of its id, never the id, which is the cookie (D92), until it
-   is revoked or replaced: nothing forgets an expired one yet, so the
+   is revoked or replaced: nothing forgets an expired one yet (#123), so the
    `sessions` table grows by one row per sign-in. A policy set put in
    force on one instance (`PolicyStore::replace(set).await` on a store
    from `policy_store().await?`) is read by
@@ -162,7 +162,7 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Client assertions used | `assertions` | nothing (digest of client id and `jti`) | their `exp` plus 60 s, then deleted by the next `use_assertion` |
 | Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: for good |
 | Signing keys | `key_ring` | the private Ed25519 seeds, unencrypted | the next rotation that drops them |
-| Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id) | `revoke` (logout) or a save under the same digest; an expired one is not forgotten yet |
+| Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id) | `revoke` (logout) or a save under the same digest; an expired one is not forgotten yet (#123) |
 | Policies in force | `policies` | the Cedar policy and schema sources, as written: a policy that names a subject keeps the name | the next replacement |
 
 Every row, and every value a call sent, also ends up in places a
@@ -195,7 +195,7 @@ their remembered consents until `revoke_consent`. It does not touch the
 person's browser sessions: on the shipped session store each sign-in
 writes a row with their issuer and subject in the clear, kept until
 that session's logout, or for good when they never log out, since
-nothing deletes an expired session yet. To end and erase them, delete
+nothing deletes an expired session yet (#123). To end and erase them, delete
 their rows (`DELETE FROM janiform.sessions WHERE issuer = $1 AND
 subject = $2`, the two bound as their UTF-8 bytes). Policy sources are
 kept as written, so a policy that names a subject keeps that name in

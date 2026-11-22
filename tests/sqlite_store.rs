@@ -256,8 +256,8 @@ fn probe(name: &str) -> Probe {
 
 /// A probe that must hold Allow refuses, through the handle it is
 /// registered on, a candidate that denies it: the refusal is `Refused`,
-/// and the set in force is unchanged on every handle, after a restart
-/// too. A sibling handle on the same open, and so the same connection,
+/// and after a restart the set in force is still the one before it. A
+/// sibling handle on the same open, and so the same connection,
 /// replaces the same candidate: probes gate only the replacements made
 /// through the handle that holds them (ADR-0022 D97).
 #[tokio::test]

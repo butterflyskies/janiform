@@ -286,9 +286,9 @@ here weakens what a refusal, a forged logout or a full table may change.
     on that snapshot of policies and schema. `MemoryPolicyStore::replace`,
     and `PolicyStore::replace` on every store janiform ships, affects the
     next check, never one already reading, on every instance (ADR-0022
-    D95), and needs no new login (ADR-0007, "One snapshot per check" and Consequences;
-    `with_policies` docs in `src/check.rs`; `docs/design.md`, "Policy";
-    tests `case_5_*` and `case_5b_*` in `tests/policy_store.rs`).
+    D95), and needs no new login (ADR-0007, "One snapshot per check" and
+    Consequences; `with_policies` docs in `src/check.rs`; `docs/design.md`,
+    "Policy"; tests `case_5_*` and `case_5b_*` in `tests/policy_store.rs`).
 31. **The probe gate.** `replace` refuses a candidate when a probe's request
     does not fit its schema, a probe raises an evaluation error, or a
     probe's required decision is not met, and the live set is then
@@ -296,9 +296,10 @@ here weakens what a refusal, a forged logout or a full table may change.
     set the store already holds; `SqlitePolicyStore::with_probes` and
     `PostgresPolicyStore::with_probes` do not, since reading the stored set
     is a call on the store, and every store gates only the replacements
-    made through the handle that holds the probes (ADR-0022 D97). The gate reads Cedar's raw errors before the decision is
-    normalized, so a candidate that reaches `Deny` only by erroring does not
-    pass a probe that expects `Deny` (ADR-0007, "Probe gate"; `gate` in
+    made through the handle that holds the probes (ADR-0022 D97). The gate
+    reads Cedar's raw errors before the decision is normalized, so a
+    candidate that reaches `Deny` only by erroring does not pass a probe
+    that expects `Deny` (ADR-0007, "Probe gate"; `gate` in
     `src/policy.rs`; tests `case_5d_*` to `case_5f_*`,
     `probes_are_checked_against_the_initial_policies_too`, and
     `a_probe_refuses_a_candidate_and_the_set_in_force_stays` in
