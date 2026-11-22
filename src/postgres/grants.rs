@@ -165,7 +165,9 @@ fn client_key(client: &str) -> Vec<u8> {
     key(Kind::Client, &[client])
 }
 
-fn principal_key(issuer: &str, subject: &str) -> Vec<u8> {
+/// `pub(super)` so `super::tests` can check that a session's person digest
+/// is this key.
+pub(super) fn principal_key(issuer: &str, subject: &str) -> Vec<u8> {
     key(Kind::Principal, &[issuer, subject])
 }
 

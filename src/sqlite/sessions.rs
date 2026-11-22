@@ -20,6 +20,15 @@ use super::{col, Db, Fail, SqliteError};
 /// A session is kept until it is revoked or replaced: the trait gives a
 /// store no clock, so an expired session is kept, and its load answered,
 /// until then; the caller checks its expiry.
+///
+/// Each row also carries the person digest of its issuer and subject,
+/// the grant store's key of that principal, which
+/// [`SessionStore::sessions_of`] reads through an index (schema version
+/// 3). A row a version-2 janiform wrote, rolled back onto the file, has
+/// none and is still found, by its issuer and subject; one it saved again
+/// as another person's keeps the old digest and is not found for the new
+/// person until this release saves it again. janiform's callback never saves
+/// two records under one digest: each sign-in is a new session id.
 #[derive(Debug)]
 pub struct SqliteSessionStore {
     // `pub(super)` for the structural guard in `super::tests`.
@@ -78,16 +87,19 @@ impl SessionStore for SqliteSessionStore {
                 let got: Result<(), Fail> = async {
                     sqlx::query(
                         "INSERT INTO sessions \
-                         (digest, issuer, subject, expires_s, expires_ns, auth_s, auth_ns) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                         (digest, issuer, subject, person_h, expires_s, expires_ns, auth_s, \
+                         auth_ns) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
                          ON CONFLICT (digest) DO UPDATE SET \
                          issuer = excluded.issuer, subject = excluded.subject, \
+                         person_h = excluded.person_h, \
                          expires_s = excluded.expires_s, expires_ns = excluded.expires_ns, \
                          auth_s = excluded.auth_s, auth_ns = excluded.auth_ns",
                     )
                     .bind(row.digest)
                     .bind(row.issuer)
                     .bind(row.subject)
+                    .bind(row.person.as_slice())
                     .bind(row.expires.0)
                     .bind(row.expires.1)
                     .bind(row.auth.0)
@@ -132,9 +144,19 @@ impl SessionStore for SqliteSessionStore {
         Box::pin(async move {
             db.transact("sessions_of", move |mut tx| async move {
                 let got: Result<Vec<SessionDigest>, Fail> = async {
+                    // By the person digest, through its index; a row a
+                    // version-2 janiform wrote has none, and is read by its
+                    // issuer and subject. Both are matched on every row, so
+                    // the digest only finds candidates (ADR-0021 D91).
                     let rows = sqlx::query(
-                        "SELECT digest FROM sessions WHERE issuer = $1 AND subject = $2",
+                        "SELECT digest FROM sessions \
+                         WHERE (person_h = $1 OR person_h IS NULL) \
+                         AND issuer = $2 AND subject = $3",
                     )
+                    .bind(encode::person_key(
+                        issuer.as_str().as_bytes(),
+                        subject.as_str().as_bytes(),
+                    ))
                     .bind(issuer.as_str().as_bytes())
                     .bind(subject.as_str().as_bytes())
                     .fetch_all(&mut *tx)

@@ -11,7 +11,12 @@
 //! or subject generation that does not decode is an error, never an
 //! answer (53); a replaced
 //! ring and a deleted row leave the `-wal` at its first write after a
-//! checkpoint (D82). The cases a host's view reaches are in
+//! checkpoint (D82); a file at version 1 migrates to the latest version and
+//! keeps what it held, and the version-1 contracts pass on it; a file at
+//! version 2 migrates to 3, and each session it held is given its
+//! person digest, as an independent oracle computes it; a session a
+//! version-2 janiform writes on version 3 is still found by person
+//! (ADR-0021 D91). The cases a host's view reaches are in
 //! `tests/sqlite_store.rs`.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
@@ -1084,11 +1089,13 @@ use base64::Engine as _;
 
 // ----- Version 2: sessions and policies (ADR-0021 D90, D91) -----
 
-/// A file at `path` as version 1's janiform made it: version 1's tables
-/// and rows, recording version 1 and its floor, made on a plain connection
-/// that is closed before the test opens the file.
-async fn made_at_version_1(path: &std::path::Path) {
+/// A file at `path` as the janiform at `version` made it: the tables and
+/// rows of every version up to it, recording it and version 1's floor,
+/// made on a plain connection that is closed before the test opens the
+/// file. Versions 1 and 2 have no Rust step, and are the only ones made.
+async fn made_at(path: &std::path::Path, version: i32) {
     use std::os::unix::fs::OpenOptionsExt as _;
+    assert!((1..=2).contains(&version), "{version}");
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1105,10 +1112,14 @@ async fn made_at_version_1(path: &std::path::Path) {
         .execute(&mut conn)
         .await
         .unwrap();
-    for statement in schema::V1 {
-        sqlx::raw_sql(*statement).execute(&mut conn).await.unwrap();
+    for v in &schema::VERSIONS[..version as usize] {
+        assert_eq!(v.backfill, None);
+        for statement in v.statements {
+            sqlx::raw_sql(*statement).execute(&mut conn).await.unwrap();
+        }
     }
-    sqlx::query("INSERT INTO schema_version (id, version, floor) VALUES (1, 1, 1)")
+    sqlx::query("INSERT INTO schema_version (id, version, floor) VALUES (1, $1, 1)")
+        .bind(version)
         .execute(&mut conn)
         .await
         .unwrap();
@@ -1116,14 +1127,14 @@ async fn made_at_version_1(path: &std::path::Path) {
 }
 
 /// A version-1 file opened, migrated and opened again: the open refuses it
-/// and names `migrate`, which records version 2 with version 1's floor and
-/// keeps what the file held; then the new stores run on it (ADR-0021
-/// D91, "What proves it").
+/// and names `migrate`, which records the latest version with version 1's
+/// floor and keeps what the file held; then the new stores run on it
+/// (ADR-0021 D91, "What proves it").
 #[tokio::test]
-async fn a_file_at_version_1_migrates_to_2_and_keeps_what_it_held() {
+async fn a_file_at_version_1_migrates_to_the_latest_and_keeps_what_it_held() {
     let dir = Scratch::new();
     let path = dir.file();
-    made_at_version_1(&path).await;
+    made_at(&path, 1).await;
     let held = big_ring(7, 2);
     {
         let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
@@ -1149,7 +1160,7 @@ async fn a_file_at_version_1_migrates_to_2_and_keeps_what_it_held() {
             scalar(&store, "SELECT version FROM schema_version").await,
             scalar(&store, "SELECT floor FROM schema_version").await
         ),
-        (2, 1)
+        (i64::from(SQLITE_SCHEMA_VERSION), 1)
     );
     assert_eq!(store.signing_key_store().load().await.unwrap(), held);
     let policies = store.policy_store();
@@ -1161,15 +1172,15 @@ async fn a_file_at_version_1_migrates_to_2_and_keeps_what_it_held() {
 }
 
 /// A grant store and a key store on a file made at version 1 and migrated
-/// to 2 each pass their contract, the restart case included: version 2
-/// takes nothing version 1's stores read or write (ADR-0021 D91, "What
-/// proves it").
+/// to the latest version each pass their contract, the restart case
+/// included: no later version takes anything version 1's stores read or
+/// write (ADR-0021 D91, "What proves it").
 #[tokio::test]
-async fn the_version_1_contracts_pass_on_a_file_migrated_to_2() {
+async fn the_version_1_contracts_pass_on_a_migrated_file() {
     let dir = Scratch::new();
     let migrated = |dir: PathBuf| async move {
         let path = dir.join(format!("{:016x}.db", rand::random::<u64>()));
-        made_at_version_1(&path).await;
+        made_at(&path, 1).await;
         let config = SqliteConfig::new(&path).with_connection_deadline(CONTRACT_DEADLINE);
         config.migrate().await?;
         Ok::<_, SqliteError>(config)
@@ -1213,6 +1224,257 @@ async fn the_version_1_contracts_pass_on_a_file_migrated_to_2() {
                 [
                     Arc::new(store.signing_key_store()),
                     Arc::new(store.signing_key_store()),
+                ]
+            };
+            let first = handles(&store);
+            Ok::<_, SqliteError>(ContractStores::new(first).with_reopen(move || async move {
+                store.close().await?;
+                let again = config.open().await?;
+                Ok::<_, SqliteError>(handles(&again))
+            }))
+        }
+    })
+    .await;
+    assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+}
+
+// ----- Version 3: a person digest on every session (ADR-0021 D90, D91) -----
+
+/// The person digest of `issuer` and `subject`, computed here with
+/// `ring` from the framing written out byte by byte, not by the code
+/// under test: the byte 6, then each id's length as eight big-endian
+/// bytes and its bytes.
+fn person_oracle(issuer: &[u8], subject: &[u8]) -> Vec<u8> {
+    let mut framed = vec![6u8];
+    for part in [issuer, subject] {
+        framed.extend((part.len() as u64).to_be_bytes());
+        framed.extend(part);
+    }
+    ring::digest::digest(&ring::digest::SHA256, &framed)
+        .as_ref()
+        .to_vec()
+}
+
+/// The people the version-3 cases keep sessions for: plain ids, ids that
+/// hold a NUL and non-ASCII text, empty ids, and an issuer longer than
+/// 255 bytes, whose length takes two bytes of the eight.
+fn people() -> Vec<(String, String)> {
+    vec![
+        ("https://idp.test".into(), "alice".into()),
+        ("https://idp.test".into(), "bob".into()),
+        ("https://idp.test/ノート\0x".into(), "ålice\0☃".into()),
+        (String::new(), String::new()),
+        (
+            format!("https://{}.test", "i".repeat(2_040)),
+            "carol".into(),
+        ),
+    ]
+}
+
+/// Writes a session of `issuer` and `subject` under the digest of `name`
+/// as version 2's store writes one, with the statement it runs: no person
+/// digest.
+async fn save_as_version_2(
+    conn: &mut sqlx::SqliteConnection,
+    name: &str,
+    issuer: &str,
+    subject: &str,
+) {
+    sqlx::query(
+        "INSERT INTO sessions \
+         (digest, issuer, subject, expires_s, expires_ns, auth_s, auth_ns) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (digest) DO UPDATE SET \
+         issuer = excluded.issuer, subject = excluded.subject, \
+         expires_s = excluded.expires_s, expires_ns = excluded.expires_ns, \
+         auth_s = excluded.auth_s, auth_ns = excluded.auth_ns",
+    )
+    .bind(
+        crate::SessionDigest::of(&crate::SessionId::new(name))
+            .as_bytes()
+            .as_slice(),
+    )
+    .bind(issuer.as_bytes())
+    .bind(subject.as_bytes())
+    .bind(2_000_003_600i64)
+    .bind(5i32)
+    .bind(None::<i64>)
+    .bind(None::<i32>)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+}
+
+/// The digests of the sessions `sessions_of` answers for a person.
+async fn found(
+    store: &SqliteSessionStore,
+    issuer: &str,
+    subject: &str,
+) -> std::collections::HashSet<crate::SessionDigest> {
+    crate::SessionStore::sessions_of(store, &IssuerId::new(issuer), &SubjectId::new(subject))
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
+fn digests(names: &[&str]) -> std::collections::HashSet<crate::SessionDigest> {
+    names
+        .iter()
+        .map(|n| crate::SessionDigest::of(&crate::SessionId::new(*n)))
+        .collect()
+}
+
+/// A session row's issuer, subject and person digest, as stored.
+type PersonRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+
+/// A file at version 2 holding sessions as version 2 wrote them is
+/// migrated to version 3 with version 1's floor, and every session is
+/// given the person digest of its own issuer and subject, as the
+/// independent oracle computes it, and the digest the grant store keeps
+/// that principal under; the lookup then finds each person's sessions,
+/// and each still loads as it was (ADR-0021 D90, D91).
+#[tokio::test]
+async fn a_file_at_version_2_migrates_to_3_and_its_sessions_get_their_person() {
+    let dir = Scratch::new();
+    let path = dir.file();
+    made_at(&path, 2).await;
+    {
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .connect()
+            .await
+            .unwrap();
+        for (i, (issuer, subject)) in people().iter().enumerate() {
+            for n in 0..2 {
+                save_as_version_2(&mut conn, &format!("p{i}-{n}"), issuer, subject).await;
+            }
+        }
+        conn.close().await.unwrap();
+    }
+    let config = SqliteConfig::new(&path);
+    let e = config.open().await.map(|_| ()).unwrap_err();
+    assert!(matches!(e, SqliteError::Behind { version: 2 }), "{e:?}");
+    config.migrate().await.unwrap();
+    let store = config.open().await.unwrap();
+    assert_eq!(
+        (
+            scalar(&store, "SELECT version FROM schema_version").await,
+            scalar(&store, "SELECT floor FROM schema_version").await
+        ),
+        (3, 1)
+    );
+    {
+        let mut state = store.db.state.lock().await;
+        let conn = state.conn.as_mut().expect("the store is open");
+        let rows: Vec<PersonRow> = sqlx::query_as("SELECT issuer, subject, person_h FROM sessions")
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2 * people().len());
+        for (issuer, subject, person) in rows {
+            let want = person_oracle(&issuer, &subject);
+            assert_eq!(person.as_ref(), Some(&want), "{issuer:?} {subject:?}");
+            let (issuer, subject) = (
+                String::from_utf8(issuer).unwrap(),
+                String::from_utf8(subject).unwrap(),
+            );
+            assert_eq!(grants::principal_key(&issuer, &subject), want);
+        }
+    }
+    let sessions = store.session_store();
+    for (i, (issuer, subject)) in people().iter().enumerate() {
+        let (a, b) = (format!("p{i}-0"), format!("p{i}-1"));
+        assert_eq!(
+            found(&sessions, issuer, subject).await,
+            digests(&[&a, &b]),
+            "{issuer:?} {subject:?}"
+        );
+        let got = crate::SessionStore::load(
+            &sessions,
+            crate::SessionDigest::of(&crate::SessionId::new(a)),
+        )
+        .await
+        .unwrap()
+        .expect("a migrated session loads");
+        assert_eq!(
+            (got.issuer.as_str(), got.subject.as_str()),
+            (&**issuer, &**subject)
+        );
+    }
+    store.close().await.unwrap();
+}
+
+/// On a file at version 3, a session a version-2 janiform writes, as it
+/// may after a rollback (the floor admits it), has no person digest and
+/// is still found by its person, beside one this release wrote. One it
+/// saves again as another person's keeps the old person's digest: it is
+/// found for neither person, the limit the store's doc names, until this
+/// release saves it again (ADR-0021 D91).
+#[tokio::test]
+async fn a_session_a_version_2_janiform_writes_on_version_3_is_found() {
+    let dir = Scratch::new();
+    let path = dir.file();
+    let store = SqliteConfig::new(&path).open().await.unwrap();
+    let sessions = store.session_store();
+    let idp = "https://idp.test";
+    let rec = |name: &str, subject: &str| crate::SessionRecord {
+        digest: crate::SessionDigest::of(&crate::SessionId::new(name)),
+        subject: SubjectId::new(subject),
+        issuer: IssuerId::new(idp),
+        expires_at: at(2_000_003_600),
+        auth_time: None,
+    };
+    crate::SessionStore::save(&sessions, rec("new", "alice"))
+        .await
+        .unwrap();
+    crate::SessionStore::save(&sessions, rec("moved", "alice"))
+        .await
+        .unwrap();
+    {
+        let mut state = store.db.state.lock().await;
+        let conn = state.conn.as_mut().expect("the store is open");
+        save_as_version_2(conn, "old", idp, "alice").await;
+        save_as_version_2(conn, "moved", idp, "carol").await;
+    }
+    assert_eq!(
+        scalar(
+            &store,
+            "SELECT count(*) FROM sessions WHERE person_h IS NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        found(&sessions, idp, "alice").await,
+        digests(&["new", "old"])
+    );
+    assert_eq!(found(&sessions, idp, "carol").await, digests(&[]));
+    crate::SessionStore::save(&sessions, rec("moved", "carol"))
+        .await
+        .unwrap();
+    assert_eq!(found(&sessions, idp, "carol").await, digests(&["moved"]));
+    store.close().await.unwrap();
+}
+
+/// The session store on a file made at version 2 and migrated to 3
+/// passes its contract, the restart case included: a table version 3
+/// altered keeps sessions as a fresh one does (ADR-0021 D91).
+#[tokio::test]
+async fn the_session_contract_passes_on_a_file_migrated_from_version_2() {
+    let dir = Scratch::new();
+    let got = crate::session_store_contract(|| {
+        let dir = dir.0.clone();
+        async move {
+            let path = dir.join(format!("{:016x}.db", rand::random::<u64>()));
+            made_at(&path, 2).await;
+            let config = SqliteConfig::new(&path).with_connection_deadline(CONTRACT_DEADLINE);
+            config.migrate().await?;
+            let store = config.open().await?;
+            let handles = |store: &SqliteStore| -> [Arc<dyn crate::SessionStore>; 2] {
+                [
+                    Arc::new(store.session_store()),
+                    Arc::new(store.session_store()),
                 ]
             };
             let first = handles(&store);

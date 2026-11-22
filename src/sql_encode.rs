@@ -49,13 +49,31 @@ pub(crate) enum Kind {
 /// The SHA-256 of `kind` and each of `parts`, each part preceded by its
 /// length, so no two lists of parts give one key but by a collision.
 pub(crate) fn key(kind: Kind, parts: &[&str]) -> Vec<u8> {
+    let parts: Vec<&[u8]> = parts.iter().map(|part| part.as_bytes()).collect();
+    key_of_bytes(kind, &parts)
+}
+
+/// [`key`] of parts given as bytes: the byte `kind`, then each part as
+/// its length in bytes, eight bytes big-endian, and the part itself, all
+/// hashed with SHA-256. Postgres's version 3 computes the same bytes in
+/// SQL (`src/postgres/schema.rs`, `V3`).
+pub(crate) fn key_of_bytes(kind: Kind, parts: &[&[u8]]) -> Vec<u8> {
     let mut h = sha2::Sha256::new();
     h.update([kind as u8]);
     for part in parts {
         h.update((part.len() as u64).to_be_bytes());
-        h.update(part.as_bytes());
+        h.update(part);
     }
     h.finalize().to_vec()
+}
+
+/// The person digest a session is kept with, from its issuer's and
+/// subject's bytes: the key the grant stores keep a principal's grants,
+/// codes and generation under (`principal_h`), so a person has one digest
+/// in every table (ADR-0021 D90, card P2). The session lookup by person
+/// reads by it, through an index, and never by the ids in the clear.
+pub(crate) fn person_key(issuer: &[u8], subject: &[u8]) -> Vec<u8> {
+    key_of_bytes(Kind::Principal, &[issuer, subject])
 }
 
 /// `t` as whole seconds since the epoch, rounded down, and the
@@ -164,11 +182,13 @@ pub(crate) fn limit(cap: usize) -> i64 {
 
 /// A session's columns, as both SQL stores keep them (ADR-0021 D92): the
 /// digest of its id, never the id, as the key; the issuer and subject as
-/// their bytes; the expiry and the `auth_time` as instants.
+/// their bytes, and the person digest of the two ([`person_key`]); the
+/// expiry and the `auth_time` as instants.
 pub(crate) struct SessionColumns<'a> {
     pub(crate) digest: &'a [u8],
     pub(crate) issuer: &'a [u8],
     pub(crate) subject: &'a [u8],
+    pub(crate) person: Vec<u8>,
     pub(crate) expires: (i64, i32),
     pub(crate) auth: (Option<i64>, Option<i32>),
 }
@@ -179,6 +199,10 @@ pub(crate) fn session_columns(rec: &SessionRecord) -> Result<SessionColumns<'_>,
         digest: rec.digest.as_bytes(),
         issuer: rec.issuer.as_str().as_bytes(),
         subject: rec.subject.as_str().as_bytes(),
+        person: person_key(
+            rec.issuer.as_str().as_bytes(),
+            rec.subject.as_str().as_bytes(),
+        ),
         expires: split(rec.expires_at)?,
         auth: split_opt(rec.auth_time)?,
     })
@@ -358,6 +382,37 @@ mod tests {
             key(Kind::Consent, &["a", "bc"])
         );
         assert_eq!(key(Kind::Client, &["c"]).len(), 32);
+    }
+
+    /// The person digest is SHA-256 of the byte 6, then the issuer and
+    /// the subject, each after its length as eight big-endian bytes,
+    /// computed here with `ring`, not the code under test; it is the grant
+    /// stores' key of the same principal; and an issuer and subject that
+    /// join to one string are two people. The byte 6 is written into
+    /// Postgres's version 3 (`src/postgres/schema.rs`), so `Kind::Principal`
+    /// keeps it.
+    #[test]
+    fn a_person_digest_is_the_grant_stores_principal_key() {
+        assert_eq!(Kind::Principal as u8, 6);
+        for (issuer, subject) in [
+            ("https://idp.test", "alice"),
+            ("", ""),
+            ("https://idp.test/ノート\0x", "ålice\0☃"),
+        ] {
+            let mut framed = vec![6u8];
+            for part in [issuer, subject] {
+                framed.extend((part.len() as u64).to_be_bytes());
+                framed.extend(part.as_bytes());
+            }
+            let want = ring::digest::digest(&ring::digest::SHA256, &framed);
+            let got = person_key(issuer.as_bytes(), subject.as_bytes());
+            assert_eq!(got.as_slice(), want.as_ref(), "{issuer:?} {subject:?}");
+            assert_eq!(got, key(Kind::Principal, &[issuer, subject]));
+        }
+        assert_ne!(
+            person_key(b"https://idp.test", b"alice"),
+            person_key(b"https://idp.testa", b"lice")
+        );
     }
 
     /// Every `u64` keeps a `bigint` of its own, the ones past what a

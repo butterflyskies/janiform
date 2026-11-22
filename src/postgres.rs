@@ -69,9 +69,10 @@ pub use sessions::PostgresSessionStore;
 /// version ≤ the schema's version: a newer schema an older janiform can
 /// still use is accepted, so the application can be rolled back. An
 /// ordinary version only adds and keeps the floor; a breaking version
-/// raises it (ADR-0021 D91). Version 2 adds the session and policy stores
-/// and keeps version 1's floor.
-pub const POSTGRES_SCHEMA_VERSION: i32 = 2;
+/// raises it (ADR-0021 D91). Version 2 adds the session and policy
+/// stores, and version 3 a person digest on every session for the lookup
+/// by person; each keeps version 1's floor.
+pub const POSTGRES_SCHEMA_VERSION: i32 = 3;
 
 /// The schema janiform's tables live in unless the host names another
 /// ([`PostgresConfig::with_schema`]).
@@ -1632,10 +1633,10 @@ mod tests {
         assert_eq!((pool.size(), pool.num_idle()), (0, 0));
     }
 
-    /// A fresh schema at `JANIFORM_POSTGRES_URL` as version 1's janiform
-    /// made it: version 1's tables and rows, recording version 1 and its
-    /// floor. Answers the config onto it.
-    async fn pg_made_at_version_1() -> PostgresConfig {
+    /// A fresh schema at `JANIFORM_POSTGRES_URL` as the janiform at
+    /// `version` made it: the tables and rows of every version up to it,
+    /// recording it and version 1's floor. Answers the config onto it.
+    async fn pg_made_at(version: i32) -> PostgresConfig {
         let url = pg_url();
         let name = format!("jf_test_{:016x}", rand::random::<u64>());
         let schema = Schema::new(&name).unwrap();
@@ -1648,15 +1649,18 @@ mod tests {
             .execute(&mut conn)
             .await
             .unwrap();
-        for statement in schema::V1 {
-            sqlx::raw_sql(schema.sql(statement))
-                .execute(&mut conn)
-                .await
-                .unwrap();
+        for v in &schema::VERSIONS[..usize::try_from(version).unwrap()] {
+            for statement in v.statements {
+                sqlx::raw_sql(schema.sql(statement))
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+            }
         }
-        sqlx::raw_sql(
-            schema.sql("INSERT INTO $S.schema_version (id, version, floor) VALUES (1, 1, 1)"),
+        sqlx::query(
+            schema.sql("INSERT INTO $S.schema_version (id, version, floor) VALUES (1, $1, 1)"),
         )
+        .bind(version)
         .execute(&mut conn)
         .await
         .unwrap();
@@ -1667,14 +1671,14 @@ mod tests {
     }
 
     /// A schema at version 1 is refused by every store and names
-    /// `migrate`, which records version 2 with version 1's floor and keeps
-    /// what the schema held; then the new stores run on it (ADR-0021 D91,
-    /// "What proves it").
+    /// `migrate`, which records the latest version with version 1's floor
+    /// and keeps what the schema held; then the new stores run on it
+    /// (ADR-0021 D91, "What proves it").
     #[tokio::test]
-    async fn pg_a_schema_at_version_1_migrates_to_2_and_keeps_what_it_held() {
+    async fn pg_a_schema_at_version_1_migrates_to_the_latest_and_keeps_what_it_held() {
         use crate::keys::{KeyRing, KeyState, SigningKey};
         use crate::{PolicyStore as _, SigningKeyStore as _};
-        let config = pg_made_at_version_1().await;
+        let config = pg_made_at(1).await;
         // A ring the version-1 schema held, written as version 1's store
         // writes it, so the migration is seen to keep a row and not only
         // the empty one (review 3222).
@@ -1721,7 +1725,7 @@ mod tests {
         .fetch_one(&mut conn)
         .await
         .unwrap();
-        assert_eq!(recorded, (2, 1));
+        assert_eq!(recorded, (POSTGRES_SCHEMA_VERSION, 1));
         assert_eq!(
             config
                 .signing_key_store()
@@ -1741,13 +1745,13 @@ mod tests {
     }
 
     /// The grant and key stores on a schema made at version 1 and migrated
-    /// to 2 each pass their contract, the restart case included: version 2
-    /// takes nothing version 1's stores read or write (ADR-0021 D91, "What
-    /// proves it").
+    /// to the latest version each pass their contract, the restart case
+    /// included: no later version takes anything version 1's stores read or
+    /// write (ADR-0021 D91, "What proves it").
     #[tokio::test]
-    async fn pg_the_version_1_contracts_pass_on_a_schema_migrated_to_2() {
+    async fn pg_the_version_1_contracts_pass_on_a_migrated_schema() {
         async fn migrated() -> Result<PostgresConfig, PostgresError> {
-            let config = pg_made_at_version_1().await;
+            let config = pg_made_at(1).await;
             config.migrate().await?;
             Ok(config)
         }
@@ -1802,5 +1806,244 @@ mod tests {
         })
         .await;
         assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+    }
+
+    // ----- Version 3: a person digest on every session (ADR-0021 D90, D91) -----
+
+    /// The person digest of `issuer` and `subject`, computed here with
+    /// `ring` from the framing written out byte by byte, not by the code
+    /// under test: the byte 6, then each id's length as eight big-endian
+    /// bytes and its bytes.
+    fn person_oracle(issuer: &[u8], subject: &[u8]) -> Vec<u8> {
+        let mut framed = vec![6u8];
+        for part in [issuer, subject] {
+            framed.extend((part.len() as u64).to_be_bytes());
+            framed.extend(part);
+        }
+        ring::digest::digest(&ring::digest::SHA256, &framed)
+            .as_ref()
+            .to_vec()
+    }
+
+    /// The people the version-3 cases keep sessions for: plain ids, ids
+    /// that hold a NUL and non-ASCII text, empty ids, and an issuer longer
+    /// than 255 bytes, whose length takes two bytes of the eight.
+    fn people() -> Vec<(String, String)> {
+        vec![
+            ("https://idp.test".into(), "alice".into()),
+            ("https://idp.test".into(), "bob".into()),
+            ("https://idp.test/ノート\0x".into(), "ålice\0☃".into()),
+            (String::new(), String::new()),
+            (
+                format!("https://{}.test", "i".repeat(2_040)),
+                "carol".into(),
+            ),
+        ]
+    }
+
+    /// The person digest Postgres computes in SQL, with the expression
+    /// version 3 fills the column with, is byte for byte the one Rust
+    /// computes (`sql_encode::person_key`), the grant store's key of the
+    /// same principal, and the independent oracle's, for every id shape
+    /// the version-3 cases use.
+    #[tokio::test]
+    async fn pg_person_key_in_sql_is_the_rust_one() {
+        let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+        for (issuer, subject) in people() {
+            let got: Vec<u8> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT {} FROM (SELECT $1::bytea AS issuer, $2::bytea AS subject) AS t",
+                schema::PERSON_KEY_SQL
+            )))
+            .bind(issuer.as_bytes())
+            .bind(subject.as_bytes())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            let rust = crate::sql_encode::person_key(issuer.as_bytes(), subject.as_bytes());
+            assert_eq!(got, rust, "{issuer:?} {subject:?}");
+            assert_eq!(got, person_oracle(issuer.as_bytes(), subject.as_bytes()));
+            assert_eq!(got, grants::principal_key(&issuer, &subject));
+        }
+        conn.close().await.unwrap();
+    }
+
+    /// Writes a session of `issuer` and `subject` under the digest of
+    /// `name` as version 2's store writes one, with the statement it runs:
+    /// no person digest.
+    async fn pg_save_as_version_2(
+        conn: &mut PgConnection,
+        schema: &Schema,
+        name: &str,
+        issuer: &str,
+        subject: &str,
+    ) {
+        sqlx::query(schema.sql(
+            "INSERT INTO $S.sessions \
+             (digest, issuer, subject, expires_s, expires_ns, auth_s, auth_ns) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (digest) DO UPDATE SET \
+             issuer = EXCLUDED.issuer, subject = EXCLUDED.subject, \
+             expires_s = EXCLUDED.expires_s, expires_ns = EXCLUDED.expires_ns, \
+             auth_s = EXCLUDED.auth_s, auth_ns = EXCLUDED.auth_ns",
+        ))
+        .bind(
+            crate::SessionDigest::of(&crate::SessionId::new(name))
+                .as_bytes()
+                .as_slice(),
+        )
+        .bind(issuer.as_bytes())
+        .bind(subject.as_bytes())
+        .bind(2_000_003_600i64)
+        .bind(5i32)
+        .bind(None::<i64>)
+        .bind(None::<i32>)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+
+    async fn pg_found(
+        store: &PostgresSessionStore,
+        issuer: &str,
+        subject: &str,
+    ) -> std::collections::HashSet<crate::SessionDigest> {
+        crate::SessionStore::sessions_of(
+            store,
+            &crate::IssuerId::new(issuer),
+            &crate::SubjectId::new(subject),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+    }
+
+    fn pg_digests(names: &[&str]) -> std::collections::HashSet<crate::SessionDigest> {
+        names
+            .iter()
+            .map(|n| crate::SessionDigest::of(&crate::SessionId::new(*n)))
+            .collect()
+    }
+
+    /// A session row's issuer, subject and person digest, as stored.
+    type PersonRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+
+    /// A schema at version 2 holding sessions as version 2 wrote them is
+    /// refused by the session store until `migrate` brings it to version 3
+    /// with version 1's floor; the migration's SQL gives every session the
+    /// person digest of its own issuer and subject, as the independent
+    /// oracle and Rust compute it; the lookup then finds each person's
+    /// sessions, and each still loads as it was (ADR-0021 D90, D91).
+    #[tokio::test]
+    async fn pg_a_schema_at_version_2_migrates_to_3_and_its_sessions_get_their_person() {
+        let config = pg_made_at(2).await;
+        let schema = Schema::new(&config.schema).unwrap();
+        let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+        for (i, (issuer, subject)) in people().iter().enumerate() {
+            for n in 0..2 {
+                pg_save_as_version_2(&mut conn, &schema, &format!("p{i}-{n}"), issuer, subject)
+                    .await;
+            }
+        }
+        let e = config.session_store().await.map(|_| ()).unwrap_err();
+        assert!(
+            matches!(e, PostgresError::Behind { version: 2, .. }),
+            "{e:?}"
+        );
+        config.migrate().await.unwrap();
+        let recorded: (i32, i32) =
+            sqlx::query_as(schema.sql("SELECT version, floor FROM $S.schema_version"))
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(recorded, (3, 1));
+        let rows: Vec<PersonRow> =
+            sqlx::query_as(schema.sql("SELECT issuer, subject, person_h FROM $S.sessions"))
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 2 * people().len());
+        for (issuer, subject, person) in rows {
+            let want = person_oracle(&issuer, &subject);
+            assert_eq!(person.as_ref(), Some(&want), "{issuer:?} {subject:?}");
+            assert_eq!(
+                crate::sql_encode::person_key(&issuer, &subject),
+                want,
+                "Rust and the migration's SQL"
+            );
+        }
+        conn.close().await.unwrap();
+        let sessions = config.session_store().await.unwrap();
+        for (i, (issuer, subject)) in people().iter().enumerate() {
+            let (a, b) = (format!("p{i}-0"), format!("p{i}-1"));
+            assert_eq!(
+                pg_found(&sessions, issuer, subject).await,
+                pg_digests(&[&a, &b]),
+                "{issuer:?} {subject:?}"
+            );
+            let got = crate::SessionStore::load(
+                &sessions,
+                crate::SessionDigest::of(&crate::SessionId::new(a)),
+            )
+            .await
+            .unwrap()
+            .expect("a migrated session loads");
+            assert_eq!(
+                (got.issuer.as_str(), got.subject.as_str()),
+                (&**issuer, &**subject)
+            );
+        }
+    }
+
+    /// On a schema at version 3, a session a version-2 janiform writes, as
+    /// one still running in a rolling deploy or rolled back to may (the
+    /// floor admits it), has no person digest and is still found by its
+    /// person, beside one this release wrote. One it saves again as
+    /// another person's keeps the old person's digest: it is found for
+    /// neither person, the limit the store's doc names, until this release
+    /// saves it again (ADR-0021 D91).
+    #[tokio::test]
+    async fn pg_a_session_a_version_2_janiform_writes_on_version_3_is_found() {
+        let config = pg_made_at(1).await;
+        config.migrate().await.unwrap();
+        let schema = Schema::new(&config.schema).unwrap();
+        let sessions = config.session_store().await.unwrap();
+        let idp = "https://idp.test";
+        let rec = |name: &str, subject: &str| crate::SessionRecord {
+            digest: crate::SessionDigest::of(&crate::SessionId::new(name)),
+            subject: crate::SubjectId::new(subject),
+            issuer: crate::IssuerId::new(idp),
+            expires_at: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_003_600),
+            auth_time: None,
+        };
+        crate::SessionStore::save(&sessions, rec("new", "alice"))
+            .await
+            .unwrap();
+        crate::SessionStore::save(&sessions, rec("moved", "alice"))
+            .await
+            .unwrap();
+        let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+        pg_save_as_version_2(&mut conn, &schema, "old", idp, "alice").await;
+        pg_save_as_version_2(&mut conn, &schema, "moved", idp, "carol").await;
+        let unhashed: i64 = sqlx::query_scalar(
+            schema.sql("SELECT count(*) FROM $S.sessions WHERE person_h IS NULL"),
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(unhashed, 1);
+        conn.close().await.unwrap();
+        assert_eq!(
+            pg_found(&sessions, idp, "alice").await,
+            pg_digests(&["new", "old"])
+        );
+        assert_eq!(pg_found(&sessions, idp, "carol").await, pg_digests(&[]));
+        crate::SessionStore::save(&sessions, rec("moved", "carol"))
+            .await
+            .unwrap();
+        assert_eq!(
+            pg_found(&sessions, idp, "carol").await,
+            pg_digests(&["moved"])
+        );
     }
 }

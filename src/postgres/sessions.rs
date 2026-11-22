@@ -18,6 +18,16 @@ use super::{col, Db, Fail, Mode, PostgresError};
 /// A session is kept until it is revoked or replaced: the trait gives a
 /// store no clock, so an expired session is kept, and its load answered,
 /// until then; the caller checks its expiry.
+///
+/// Each row also carries the person digest of its issuer and subject,
+/// the grant store's key of that principal, which
+/// [`SessionStore::sessions_of`] reads through an index (schema version
+/// 3). A row a version-2 janiform wrote, running beside this one in a
+/// rolling deploy or after a rollback, has none and is still found, by its
+/// issuer and subject; one it saved again as another person's keeps the
+/// old digest and is not found for the new person until this release
+/// saves it again. janiform's callback never saves two records under one
+/// digest: each sign-in is a new session id.
 #[derive(Debug)]
 pub struct PostgresSessionStore {
     db: Db,
@@ -75,16 +85,19 @@ impl SessionStore for PostgresSessionStore {
                 let got: Result<(), Fail> = async {
                     sqlx::query(db.sql(
                         "INSERT INTO $S.sessions \
-                         (digest, issuer, subject, expires_s, expires_ns, auth_s, auth_ns) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                         (digest, issuer, subject, person_h, expires_s, expires_ns, auth_s, \
+                         auth_ns) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
                          ON CONFLICT (digest) DO UPDATE SET \
                          issuer = EXCLUDED.issuer, subject = EXCLUDED.subject, \
+                         person_h = EXCLUDED.person_h, \
                          expires_s = EXCLUDED.expires_s, expires_ns = EXCLUDED.expires_ns, \
                          auth_s = EXCLUDED.auth_s, auth_ns = EXCLUDED.auth_ns",
                     ))
                     .bind(row.digest)
                     .bind(row.issuer)
                     .bind(row.subject)
+                    .bind(row.person.as_slice())
                     .bind(row.expires.0)
                     .bind(row.expires.1)
                     .bind(row.auth.0)
@@ -129,9 +142,19 @@ impl SessionStore for PostgresSessionStore {
         Box::pin(async move {
             db.transact("sessions_of", Mode::Write, move |mut tx| async move {
                 let got: Result<Vec<SessionDigest>, Fail> = async {
-                    let rows = sqlx::query(
-                        db.sql("SELECT digest FROM $S.sessions WHERE issuer = $1 AND subject = $2"),
-                    )
+                    // By the person digest, through its index; a row a
+                    // version-2 janiform wrote has none, and is read by its
+                    // issuer and subject. Both are matched on every row, so
+                    // the digest only finds candidates (ADR-0021 D91).
+                    let rows = sqlx::query(db.sql(
+                        "SELECT digest FROM $S.sessions \
+                         WHERE (person_h = $1 OR person_h IS NULL) \
+                         AND issuer = $2 AND subject = $3",
+                    ))
+                    .bind(encode::person_key(
+                        issuer.as_str().as_bytes(),
+                        subject.as_str().as_bytes(),
+                    ))
                     .bind(issuer.as_str().as_bytes())
                     .bind(subject.as_str().as_bytes())
                     .fetch_all(&mut *tx)

@@ -63,8 +63,9 @@ pub use sessions::SqliteSessionStore;
 /// write. The file records its version and its floor, the oldest janiform
 /// version that can run on it, and a store opens a file when floor ≤ this
 /// version ≤ the file's version (ADR-0021 D91). Version 2 adds the session
-/// and policy stores and keeps version 1's floor.
-pub const SQLITE_SCHEMA_VERSION: i32 = 2;
+/// and policy stores, and version 3 a person digest on every session for
+/// the lookup by person; each keeps version 1's floor.
+pub const SQLITE_SCHEMA_VERSION: i32 = 3;
 
 /// How long a store's call waits for the one connection, behind the calls
 /// queued before it, unless the host sets it
@@ -501,7 +502,8 @@ async fn recorded(conn: &mut SqliteConnection) -> Result<Option<(i32, i32)>, Fai
     Ok(Some(found.unwrap_or((0, 0))))
 }
 
-/// Runs `version`'s statements and records it, with `floor`.
+/// Runs `version`'s statements, then its Rust step if it has one, and
+/// records it, with `floor`, all on the caller's transaction.
 async fn apply(
     conn: &mut SqliteConnection,
     version: &schema::SchemaVersion,
@@ -509,6 +511,10 @@ async fn apply(
 ) -> Result<(), Fail> {
     for statement in version.statements {
         raw(conn, statement).await?;
+    }
+    match version.backfill {
+        None => {}
+        Some(schema::Backfill::SessionPersons) => backfill_session_persons(conn).await?,
     }
     sqlx::query(
         "INSERT INTO schema_version (id, version, floor) VALUES (1, $1, $2) \
@@ -518,6 +524,26 @@ async fn apply(
     .bind(floor)
     .execute(&mut *conn)
     .await?;
+    Ok(())
+}
+
+/// Version 3's step: gives every session with no person digest the
+/// digest of its issuer's and subject's bytes as stored
+/// (`sql_encode::person_key`), the bytes Postgres's version 3 hashes in
+/// SQL. It reads the rows before it writes any, and runs in the
+/// migration's transaction, so a failure leaves the file at version 2.
+async fn backfill_session_persons(conn: &mut SqliteConnection) -> Result<(), Fail> {
+    let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> =
+        sqlx::query_as("SELECT digest, issuer, subject FROM sessions WHERE person_h IS NULL")
+            .fetch_all(&mut *conn)
+            .await?;
+    for (digest, issuer, subject) in rows {
+        sqlx::query("UPDATE sessions SET person_h = $1 WHERE digest = $2")
+            .bind(crate::sql_encode::person_key(&issuer, &subject))
+            .bind(digest)
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(())
 }
 
