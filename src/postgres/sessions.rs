@@ -22,12 +22,10 @@ use super::{col, Db, Fail, Mode, PostgresError};
 /// Each row also carries the person digest of its issuer and subject,
 /// the grant store's key of that principal, which
 /// [`SessionStore::sessions_of`] reads through an index (schema version
-/// 3). A row a version-2 janiform wrote, running beside this one in a
-/// rolling deploy or after a rollback, has none and is still found, by its
-/// issuer and subject; one it saved again as another person's keeps the
-/// old digest and is not found for the new person until this release
-/// saves it again. janiform's callback never saves two records under one
-/// digest: each sign-in is a new session id.
+/// 3). Every row has one: the floor is 3, so no older janiform runs on
+/// the schema and writes a row without it, and a save under a stored
+/// digest replaces it with the new record's. janiform's callback never
+/// saves two records under one digest: each sign-in is a new session id.
 #[derive(Debug)]
 pub struct PostgresSessionStore {
     db: Db,
@@ -142,14 +140,13 @@ impl SessionStore for PostgresSessionStore {
         Box::pin(async move {
             db.transact("sessions_of", Mode::Write, move |mut tx| async move {
                 let got: Result<Vec<SessionDigest>, Fail> = async {
-                    // By the person digest, through its index; a row a
-                    // version-2 janiform wrote has none, and is read by its
-                    // issuer and subject. Both are matched on every row, so
-                    // the digest only finds candidates (ADR-0021 D91).
+                    // By the person digest, through its index; every row
+                    // has one, since no janiform below the floor, 3, writes
+                    // here. The issuer and subject are matched too, so the
+                    // digest only finds candidates (ADR-0021 D91).
                     let rows = sqlx::query(db.sql(
                         "SELECT digest FROM $S.sessions \
-                         WHERE (person_h = $1 OR person_h IS NULL) \
-                         AND issuer = $2 AND subject = $3",
+                         WHERE person_h = $1 AND issuer = $2 AND subject = $3",
                     ))
                     .bind(encode::person_key(
                         issuer.as_str().as_bytes(),
