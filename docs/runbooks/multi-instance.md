@@ -73,9 +73,12 @@ composed.
    `janiform`, `with_schema` to rename it); the instances' own role
    needs no DDL rights. The schema records its version and its floor:
    a store runs when floor ≤ its version ≤ the schema's, and refuses a
-   schema not migrated yet or one whose floor is above it. An ordinary
-   version keeps the floor, so the previous release still runs on it:
-   roll back the application, not the schema. A release that rolls back
+   schema not migrated yet or one whose floor is above it. Until
+   janiform is published the floor follows the newest version, so today
+   no rollback below the schema's version runs (below). After
+   publishing, an ordinary version keeps the floor, so the previous
+   release still runs on it: roll back the application, not the
+   schema. A release that rolls back
    past version 2 runs on the version-2 schema but writes no session or
    policy there: a sign-in or logout made during the rollback is not in
    the `sessions` table when the newer release returns, and the
