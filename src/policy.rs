@@ -10,6 +10,8 @@ use crate::check::{evaluate, Action, Decision, Facts, Resource, PRINCIPAL_TYPE};
 use crate::principal::Principal;
 use crate::BoxFut;
 
+pub(crate) mod contract;
+
 /// The namespace janiform's own Cedar types live in. A host schema refers
 /// to the types in it and declares nothing in it or in a namespace nested
 /// under it, so janiform can add types there without colliding with a
@@ -222,7 +224,8 @@ pub enum PolicyStoreError {
 /// check sees was parsed and validated by [`Policies::parse`].
 ///
 /// Janiform ships it in memory ([`MemoryPolicyStore`]), and, behind their
-/// features, in the SQLite and Postgres stores (ADR-0021 D90).
+/// features, in the SQLite and Postgres stores (ADR-0021 D90);
+/// [`crate::policy_store_contract`] is the contract each passes.
 pub trait PolicyStore: Send + Sync + 'static {
     /// The policies in force now. A check reads this once and decides
     /// entirely on the snapshot it returns.

@@ -14,6 +14,8 @@ use std::time::SystemTime;
 use crate::principal::{IssuerId, Principal, SessionId, SubjectId};
 use crate::BoxFut;
 
+pub(crate) mod contract;
+
 /// The SHA-256 digest of a session id: the only form in which a session
 /// id reaches a [`SessionStore`] (ADR-0021 D92). It revokes a session and
 /// signs nobody in.
@@ -96,11 +98,15 @@ pub enum StoreError {
 /// takes or answers a session id (ADR-0021 D92).
 ///
 /// Methods return boxed futures so the trait is dyn-compatible and can be
-/// held as `Arc<dyn SessionStore>`.
+/// held as `Arc<dyn SessionStore>`. Janiform ships it in memory
+/// ([`MemorySessionStore`]) and, behind their features, in the SQLite and
+/// Postgres stores (ADR-0021 D90); [`crate::session_store_contract`] is the
+/// contract each passes.
 pub trait SessionStore: Send + Sync + 'static {
     /// Loads the session stored under `digest`. A revoked or unknown
-    /// session is `Ok(None)`. An expired one is answered as stored: the
-    /// caller checks [`SessionRecord::is_live_at`] against its clock.
+    /// session is `Ok(None)`. An expired one may be answered or not: the
+    /// caller checks [`SessionRecord::is_live_at`] against its own clock,
+    /// and a store may forget a session once it has expired.
     fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>>;
     /// Inserts or replaces the session stored under `rec.digest`.
     fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>>;

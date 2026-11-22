@@ -220,8 +220,10 @@ pub struct ContractFailure {
 /// unless the host chose to skip it.
 ///
 /// For [`grant_store_contract`], `S` is `dyn GrantStore`; for
-/// [`crate::signing_key_store_contract`], `dyn SigningKeyStore`. The name
-/// is provisional.
+/// [`crate::signing_key_store_contract`], `dyn SigningKeyStore`; for
+/// [`crate::session_store_contract`], `dyn SessionStore`; and for
+/// [`crate::policy_store_contract`], `dyn PolicyStore`. The name is
+/// provisional.
 pub struct ContractStores<S: ?Sized> {
     pub(crate) handles: [Arc<S>; 2],
     pub(crate) restart: Restart<S>,
@@ -306,8 +308,9 @@ impl<S: ?Sized> std::fmt::Debug for ContractStores<S> {
 }
 
 /// A contract the store passed: every case it ran held. `not_run` names
-/// the cases it did not run: the restart case (`restart`, or
-/// `key_ring_restart`) for a store opened
+/// the cases it did not run: the restart case (`restart`,
+/// `key_ring_restart`, `session_restart` or `policies_restart`) for a
+/// store opened
 /// [`ContractStores::without_restart`], and a case whose caps leave it
 /// nothing to check (a grant race at a code cap of one, a case that makes
 /// two grants at a grant cap of one). A host that claims its store
