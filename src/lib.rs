@@ -90,25 +90,27 @@ pub use layer::{
     RequirePrincipalService, SESSION_COOKIE,
 };
 pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS};
+pub use policy::contract::policy_store_contract;
 pub use policy::{
     MemoryPolicyStore, Policies, PolicyError, PolicyStore, PolicyStoreError, Probe, ReplaceError,
 };
 #[cfg(feature = "postgres")]
 pub use postgres::{
-    PostgresConfig, PostgresError, PostgresGrantStore, PostgresSigningKeyStore,
-    DEFAULT_POSTGRES_ACQUIRE_TIMEOUT, DEFAULT_POSTGRES_CALL_TIMEOUT, DEFAULT_POSTGRES_LOCK_TIMEOUT,
-    DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA, DEFAULT_POSTGRES_STATEMENT_TIMEOUT,
-    POSTGRES_SCHEMA_VERSION,
+    PostgresConfig, PostgresError, PostgresGrantStore, PostgresPolicyStore, PostgresSessionStore,
+    PostgresSigningKeyStore, DEFAULT_POSTGRES_ACQUIRE_TIMEOUT, DEFAULT_POSTGRES_CALL_TIMEOUT,
+    DEFAULT_POSTGRES_LOCK_TIMEOUT, DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA,
+    DEFAULT_POSTGRES_STATEMENT_TIMEOUT, POSTGRES_SCHEMA_VERSION,
 };
 pub use principal::{ClientId, IssuerId, Principal, SessionId, SubjectId};
 pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH};
 pub use revocations::{RevocationRefresher, RevocationsError};
 pub use scopes::{DefaultScopes, Scope, ScopeError, Scopes};
-pub use session::{MemorySessionStore, SessionRecord, SessionStore, StoreError};
+pub use session::contract::session_store_contract;
+pub use session::{MemorySessionStore, SessionDigest, SessionRecord, SessionStore, StoreError};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
-    SqliteConfig, SqliteError, SqliteGrantStore, SqliteSigningKeyStore, SqliteStore,
-    DEFAULT_SQLITE_CONNECTION_DEADLINE, SQLITE_SCHEMA_VERSION,
+    SqliteConfig, SqliteError, SqliteGrantStore, SqlitePolicyStore, SqliteSessionStore,
+    SqliteSigningKeyStore, SqliteStore, DEFAULT_SQLITE_CONNECTION_DEADLINE, SQLITE_SCHEMA_VERSION,
 };
 
 /// A boxed, sendable future. Trait methods return it so the traits stay

@@ -1,4 +1,11 @@
 //! Host-supplied session storage.
+//!
+//! A session store is never handed the session id, which is the session
+//! cookie's value: janiform hashes the cookie into a [`SessionDigest`]
+//! before it calls the store, and a stored record carries the digest
+//! (ADR-0021 D92). A read of a store, a backup of it or an export of its
+//! records is then no set of working cookies, as ADR-0012 already has it
+//! for codes and refresh tokens ("Secrets are stored only as digests").
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -7,11 +14,43 @@ use std::time::SystemTime;
 use crate::principal::{IssuerId, Principal, SessionId, SubjectId};
 use crate::BoxFut;
 
-/// A stored session: who it authenticates and until when.
+pub(crate) mod contract;
+
+/// The SHA-256 digest of a session id: the only form in which a session
+/// id reaches a [`SessionStore`] (ADR-0021 D92). It revokes a session and
+/// signs nobody in.
+///
+/// [`SessionDigest::of`] is public so that a host or a test can seed a
+/// session: it saves a record under the digest of an id it made, and sets
+/// that id as the cookie itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionDigest([u8; 32]);
+
+impl SessionDigest {
+    /// The digest of `id`, SHA-256 of its bytes.
+    pub fn of(id: &SessionId) -> Self {
+        use sha2::Digest as _;
+        Self(sha2::Sha256::digest(id.as_str().as_bytes()).into())
+    }
+
+    /// Wraps a digest computed elsewhere, as a store reads it back.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The digest's bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// A stored session: who it authenticates and until when, under the digest
+/// of its id, never the id (ADR-0021 D92).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
-    /// The session identifier, also the session cookie's value.
-    pub id: SessionId,
+    /// The digest of the session's id, the session cookie's value
+    /// ([`SessionDigest::of`]).
+    pub digest: SessionDigest,
     /// The authenticated subject.
     pub subject: SubjectId,
     /// The identity provider that authenticated the subject.
@@ -34,12 +73,15 @@ impl SessionRecord {
         now < self.expires_at
     }
 
-    /// The principal this session authenticates.
-    pub fn principal(&self) -> Principal {
+    /// The principal this session authenticates, on a request whose
+    /// cookie carried `id`. The record holds only the id's digest, so the
+    /// id comes from the request; janiform calls this only with the id
+    /// whose digest it loaded the record by.
+    pub fn principal(&self, id: &SessionId) -> Principal {
         Principal {
             subject: self.subject.clone(),
             issuer: self.issuer.clone(),
-            session: Some(self.id.clone()),
+            session: Some(id.clone()),
         }
     }
 }
@@ -52,28 +94,37 @@ pub enum StoreError {
     Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
-/// Host-supplied session storage.
+/// Host-supplied session storage, keyed by [`SessionDigest`]: no method
+/// takes or answers a session id (ADR-0021 D92).
 ///
 /// Methods return boxed futures so the trait is dyn-compatible and can be
-/// held as `Arc<dyn SessionStore>`.
+/// held as `Arc<dyn SessionStore>`. Janiform ships it in memory
+/// ([`MemorySessionStore`]) and, behind their features, in the SQLite and
+/// Postgres stores (ADR-0021 D90); [`crate::session_store_contract`] is the
+/// contract each passes.
 pub trait SessionStore: Send + Sync + 'static {
-    /// Loads a session. A revoked or unknown session is `Ok(None)`.
-    fn load(&self, id: SessionId) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>>;
-    /// Inserts or replaces a session.
+    /// Loads the session stored under `digest`. A revoked or unknown
+    /// session is `Ok(None)`. An expired one may be answered or not: the
+    /// caller checks [`SessionRecord::is_live_at`] against its own clock,
+    /// and a store may forget a session once it has expired.
+    fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>>;
+    /// Inserts or replaces the session stored under `rec.digest`.
     fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>>;
-    /// Revokes a session, so later loads return `Ok(None)`.
-    fn revoke(&self, id: SessionId) -> BoxFut<'_, Result<(), StoreError>>;
+    /// Revokes the session stored under `digest`, so later loads return
+    /// `Ok(None)`. Revoking a session not stored succeeds and changes
+    /// nothing.
+    fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>>;
 }
 
 /// An in-process session store for tests and examples. Sessions do not
 /// survive a restart and are not shared between processes.
 #[derive(Debug, Default)]
 pub struct MemorySessionStore {
-    sessions: Mutex<HashMap<SessionId, SessionRecord>>,
+    sessions: Mutex<HashMap<SessionDigest, SessionRecord>>,
 }
 
 impl MemorySessionStore {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, SessionRecord>> {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<SessionDigest, SessionRecord>> {
         // A panic while holding the lock cannot leave the map half-updated:
         // every critical section is a single HashMap call.
         self.sessions
@@ -83,18 +134,41 @@ impl MemorySessionStore {
 }
 
 impl SessionStore for MemorySessionStore {
-    fn load(&self, id: SessionId) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
-        let rec = self.map().get(&id).cloned();
+    fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
+        let rec = self.map().get(&digest).cloned();
         Box::pin(async move { Ok(rec) })
     }
 
     fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
-        self.map().insert(rec.id.clone(), rec);
+        self.map().insert(rec.digest, rec);
         Box::pin(async { Ok(()) })
     }
 
-    fn revoke(&self, id: SessionId) -> BoxFut<'_, Result<(), StoreError>> {
-        self.map().remove(&id);
+    fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
+        self.map().remove(&digest);
         Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The digest is SHA-256 of the id's bytes, computed here with `ring`,
+    /// not the code under test, and it is not the id (ADR-0021 D92).
+    #[test]
+    fn a_session_digest_is_the_sha_256_of_the_id_and_not_the_id() {
+        let id = SessionId::new("a-session-cookie-value");
+        let want = ring::digest::digest(&ring::digest::SHA256, id.as_str().as_bytes());
+        let got = SessionDigest::of(&id);
+        assert_eq!(got.as_bytes().as_slice(), want.as_ref());
+        assert_eq!(SessionDigest::from_bytes(*got.as_bytes()), got);
+        assert_ne!(
+            SessionDigest::of(&SessionId::new("another")),
+            got,
+            "two ids, two digests"
+        );
+        let shown = format!("{got:?}");
+        assert!(!shown.contains("a-session-cookie-value"), "{shown}");
     }
 }

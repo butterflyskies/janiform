@@ -1,11 +1,17 @@
 //! The embedded SQLite stores (#72, increment 6b of #25; ADR-0019), against
 //! files in a temporary directory, with no outside service:
 //!
-//! - `SqliteGrantStore` passes `grant_store_contract` and
-//!   `SqliteSigningKeyStore` passes `signing_key_store_contract`, every
-//!   case, the restart case included: it closes the store, awaits that,
-//!   and opens the same file again (invariants 10, 11, 20, 21, 23, 30,
-//!   31, 43, 45, 46, 51, 52 and 55, the store halves);
+//! - `SqliteGrantStore` passes `grant_store_contract`,
+//!   `SqliteSigningKeyStore` passes `signing_key_store_contract`,
+//!   `SqliteSessionStore` passes `session_store_contract` and
+//!   `SqlitePolicyStore` passes `policy_store_contract`, every case, the
+//!   restart case included: it closes the store, awaits that, and opens
+//!   the same file again (invariants 8, 10, 11, 20, 21, 23, 30, 31, 43,
+//!   45, 46, 51, 52 and 55, the store halves; ADR-0021 D90);
+//! - a fresh file's policy store answers `Empty`, and its probes refuse a
+//!   candidate and leave the set in force;
+//! - the `sessions` table has the columns it should, and its row is
+//!   keyed by the session's digest (ADR-0021 D92);
 //! - a second opener in a separate process, after the holder has opened,
 //!   written and loaded, is refused at open with `HeldElsewhere`, at once,
 //!   and `migrate` with it; once the holder has gone, the same open reads
@@ -46,9 +52,12 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime};
 
 use janiform::{
-    grant_store_contract, signing_key_store_contract, ClientId, CodePut, CodeRecord, ContractCaps,
-    ContractRun, ContractStores, GrantStore, IssuerId, KeyRing, SigningKeyStore, SqliteConfig,
-    SqliteError, SqliteStore, SubjectId, TokenDigest, SQLITE_SCHEMA_VERSION,
+    grant_store_contract, policy_store_contract, session_store_contract,
+    signing_key_store_contract, Action, ClientId, CodePut, CodeRecord, ContractCaps, ContractRun,
+    ContractStores, Decision, Facts, GrantStore, IssuerId, KeyRing, Policies, PolicyStore,
+    PolicyStoreError, Principal, Probe, ReplaceError, Resource, SessionDigest, SessionId,
+    SessionRecord, SessionStore, SigningKeyStore, SqliteConfig, SqliteError, SqliteStore,
+    SubjectId, TokenDigest, SQLITE_SCHEMA_VERSION,
 };
 use sqlx::ConnectOptions as _;
 
@@ -151,6 +160,152 @@ async fn open_keys(dir: PathBuf) -> Result<ContractStores<dyn SigningKeyStore>, 
         let again = config.open().await?;
         Ok::<_, SqliteError>(handles(&again))
     }))
+}
+
+async fn open_sessions(dir: PathBuf) -> Result<ContractStores<dyn SessionStore>, SqliteError> {
+    let config = SqliteConfig::new(dir.join(format!("{:016x}.db", rand::random::<u64>())))
+        .with_connection_deadline(CONTRACT_DEADLINE);
+    let store = config.open().await?;
+    let handles = |store: &SqliteStore| -> [Arc<dyn SessionStore>; 2] {
+        [
+            Arc::new(store.session_store()),
+            Arc::new(store.session_store()),
+        ]
+    };
+    let first = handles(&store);
+    Ok(ContractStores::new(first).with_reopen(move || async move {
+        store.close().await?;
+        let again = config.open().await?;
+        Ok::<_, SqliteError>(handles(&again))
+    }))
+}
+
+async fn open_policies(dir: PathBuf) -> Result<ContractStores<dyn PolicyStore>, SqliteError> {
+    let config = SqliteConfig::new(dir.join(format!("{:016x}.db", rand::random::<u64>())))
+        .with_connection_deadline(CONTRACT_DEADLINE);
+    let store = config.open().await?;
+    let handles = |store: &SqliteStore| -> [Arc<dyn PolicyStore>; 2] {
+        [
+            Arc::new(store.policy_store()),
+            Arc::new(store.policy_store()),
+        ]
+    };
+    let first = handles(&store);
+    Ok(ContractStores::new(first).with_reopen(move || async move {
+        store.close().await?;
+        let again = config.open().await?;
+        Ok::<_, SqliteError>(handles(&again))
+    }))
+}
+
+/// The session store passes every case of its contract, the restart case
+/// included.
+#[tokio::test]
+async fn the_sqlite_session_store_passes_the_session_store_contract() {
+    let dir = Scratch::new();
+    let got = session_store_contract(|| open_sessions(dir.0.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+/// The policy store passes every case of its contract, the restart case
+/// included.
+#[tokio::test]
+async fn the_sqlite_policy_store_passes_the_policy_store_contract() {
+    let dir = Scratch::new();
+    let got = policy_store_contract(|| open_policies(dir.0.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+const POLICY_SCHEMA: &str =
+    "entity Doc; action read appliesTo { principal: [Janiform::Principal], resource: [Doc] };";
+
+/// A fresh file's policy store holds nothing, and says so, so a check
+/// reading it makes no decision; once a set is put in force it is read.
+#[tokio::test]
+async fn a_fresh_policy_store_is_empty_until_a_set_is_put_in_force() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let policies = store.policy_store();
+    let got = policies.current().await;
+    assert!(matches!(got, Err(PolicyStoreError::Empty)), "{got:?}");
+    let set = Policies::parse("permit(principal, action, resource);", POLICY_SCHEMA).unwrap();
+    policies.replace(set).await.unwrap();
+    assert_eq!(
+        policies.current().await.unwrap().policy_source(),
+        "permit(principal, action, resource);"
+    );
+    store.close().await.unwrap();
+}
+
+/// A probe named `name`: alice reading `Doc::"d1"` must be allowed.
+fn probe(name: &str) -> Probe {
+    let alice = Principal {
+        subject: SubjectId::new("alice"),
+        issuer: IssuerId::new(ISSUER),
+        session: None,
+    };
+    Probe::new(
+        name,
+        alice,
+        Action::new("read"),
+        Resource::new("Doc", "d1"),
+        Facts::new(),
+    )
+    .must_hold(Decision::Allow)
+}
+
+/// A probe that must hold Allow refuses, through the handle it is
+/// registered on, a candidate that denies it: the refusal is `Refused`,
+/// and after a restart the set in force is still the one before it. A
+/// sibling handle on the same open, and so the same connection,
+/// replaces the same candidate: probes gate only the replacements made
+/// through the handle that holds them (ADR-0022 D97).
+#[tokio::test]
+async fn a_probe_refuses_a_candidate_and_the_set_in_force_stays() {
+    let dir = Scratch::new();
+    let config = SqliteConfig::new(dir.file());
+    let store = config.open().await.unwrap();
+    let gated = store.policy_store().with_probes(vec![probe("alice reads")]);
+    let allow = Policies::parse("permit(principal, action, resource);", POLICY_SCHEMA).unwrap();
+    gated.replace(allow).await.unwrap();
+    let deny = Policies::parse("", POLICY_SCHEMA).unwrap();
+    let got = gated.replace(deny).await;
+    assert!(
+        matches!(
+            &got,
+            Err(PolicyStoreError::Refused(ReplaceError::ProbeChanged { probe, .. })) if probe == "alice reads"
+        ),
+        "{got:?}"
+    );
+    store.close().await.unwrap();
+    let again = config.open().await.unwrap();
+    assert_eq!(
+        again
+            .policy_store()
+            .current()
+            .await
+            .unwrap()
+            .policy_source(),
+        "permit(principal, action, resource);"
+    );
+    // A sibling of a probed handle, on the same open and so the same
+    // connection, is not gated by its probes: they are the handle's, not
+    // the file's (review 3222, P2-3).
+    let gated = again.policy_store().with_probes(vec![probe("alice reads")]);
+    let other = again.policy_store();
+    let refused = gated
+        .replace(Policies::parse("", POLICY_SCHEMA).unwrap())
+        .await;
+    assert!(
+        matches!(refused, Err(PolicyStoreError::Refused(_))),
+        "{refused:?}"
+    );
+    other
+        .replace(Policies::parse("", POLICY_SCHEMA).unwrap())
+        .await
+        .expect("a sibling handle without the probe is not gated by it");
+    assert_eq!(gated.current().await.unwrap().policy_source(), "");
+    again.close().await.unwrap();
 }
 
 /// The grant store passes every case of the contract, the restart case
@@ -844,9 +999,10 @@ async fn made_by_hand(path: &Path, sql: &'static str) {
 
 /// A file on an older schema is refused at open, naming the call that
 /// migrates, and the version it is at; `migrate` brings it up, records
-/// the version and floor, and then the store opens. With version 1 the
-/// only one, the older file is a version table at 0 and nothing else
-/// (ADR-0021 D91).
+/// the version and floor, and then the store opens. The older file here
+/// is a version table at 0 and nothing else (ADR-0021 D91); a file at
+/// version 1 is `a_file_at_version_1_migrates_to_2_and_keeps_what_it_held`
+/// (`src/sqlite/tests.rs`).
 #[tokio::test]
 async fn a_file_on_an_older_schema_is_refused_until_migrate_brings_it_up() {
     let dir = Scratch::new();
@@ -1020,5 +1176,75 @@ async fn ids_are_blobs_and_subjects_and_consents_keep_none_in_the_clear() {
             );
         }
     }
+    sqlx::Connection::close(conn).await.unwrap();
+}
+
+/// The `sessions` table's columns are the digest, the issuer and subject
+/// a load reads back, the expiry and the `auth_time`, and its one row is
+/// keyed by the digest of the session id (ADR-0021 D92). That no store
+/// is handed the id is the trait's shape, which takes a `SessionDigest`
+/// only, and `a_session_digest_is_the_sha_256_of_the_id_and_not_the_id`
+/// (`src/session.rs`) pins the digest; a search of the row for the id
+/// could not fail, and is not made (review 3221).
+#[tokio::test]
+async fn the_sessions_table_has_its_columns_and_is_keyed_by_the_digest() {
+    let dir = Scratch::new();
+    let path = dir.file();
+    let store = SqliteConfig::new(&path).open().await.unwrap();
+    let cookie = SessionId::new("cookie-value-in-the-clear");
+    let rec = SessionRecord {
+        digest: SessionDigest::of(&cookie),
+        subject: SubjectId::new("erin"),
+        issuer: IssuerId::new(ISSUER),
+        expires_at: at(2_000_003_600),
+        auth_time: Some(at(2_000_000_000)),
+    };
+    store.session_store().save(rec.clone()).await.unwrap();
+    assert_eq!(
+        store
+            .session_store()
+            .load(SessionDigest::of(&cookie))
+            .await
+            .unwrap(),
+        Some(rec)
+    );
+    store.close().await.unwrap();
+
+    let mut conn = outside(&path).await;
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('sessions') ORDER BY cid")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        names,
+        [
+            "digest",
+            "issuer",
+            "subject",
+            "expires_s",
+            "expires_ns",
+            "auth_s",
+            "auth_ns"
+        ]
+    );
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT quote(digest) || quote(issuer) || quote(subject) || quote(expires_s) \
+         || quote(expires_ns) || quote(auth_s) || quote(auth_ns) FROM sessions",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let digest: String = SessionDigest::of(&cookie)
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    assert!(
+        rows[0].contains(&digest),
+        "the digest is the key: {}",
+        rows[0]
+    );
     sqlx::Connection::close(conn).await.unwrap();
 }

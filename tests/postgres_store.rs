@@ -11,6 +11,15 @@
 //! - `PostgresSigningKeyStore` passes `signing_key_store_contract`, the
 //!   restart case included (10, 52), and again with those functions
 //!   shadowed;
+//! - `PostgresSessionStore` passes `session_store_contract` and
+//!   `PostgresPolicyStore` passes `policy_store_contract`, the restart
+//!   cases included, each handle on a pool of its own (8, 52, 55; ADR-0021
+//!   D90), and again with the catalog functions shadowed; a fresh
+//!   schema's policy store answers `Empty`; the `sessions` table has the
+//!   columns it should and is keyed by the session's digest (D92); a
+//!   probe gates the replacements through its own store only, and four
+//!   replacements held behind the row's lock each move the generation
+//!   (ADR-0022 D97, D98);
 //! - `migrate` makes the schema once, recording its version and floor, and
 //!   a second call changes nothing and drops nothing; a store refuses a
 //!   schema never migrated, one behind it until `migrate` brings it up,
@@ -41,10 +50,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use janiform::{
-    grant_store_contract, signing_key_store_contract, ClientId, CodePut, CodeRecord, CodeTake,
-    ContractCaps, ContractRun, ContractStores, GrantActivation, GrantId, GrantStore, InstanceId,
-    IssuanceBucket, IssuanceLimit, IssuanceShare, IssuerId, PostgresConfig, PostgresError,
-    RefreshIssue, RefreshRotation, SigningKeyStore, SubjectId, TokenDigest,
+    grant_store_contract, policy_store_contract, session_store_contract,
+    signing_key_store_contract, ClientId, CodePut, CodeRecord, CodeTake, ContractCaps, ContractRun,
+    ContractStores, GrantActivation, GrantId, GrantStore, InstanceId, IssuanceBucket,
+    IssuanceLimit, IssuanceShare, IssuerId, Policies, PolicyStore, PolicyStoreError,
+    PostgresConfig, PostgresError, Principal, RefreshIssue, RefreshRotation, ReplaceError,
+    SessionDigest, SessionId, SessionRecord, SessionStore, SigningKeyStore, SubjectId, TokenDigest,
 };
 
 /// The caps the contract runs the grant store with: small, so filling one
@@ -131,6 +142,88 @@ async fn open_keys(url: String) -> Result<ContractStores<dyn SigningKeyStore>, P
     let handles = two_key_stores(&config).await?;
     Ok(ContractStores::new(handles)
         .with_reopen(move || async move { two_key_stores(&config).await }))
+}
+
+async fn two_session_stores(
+    config: &PostgresConfig,
+) -> Result<[Arc<dyn SessionStore>; 2], PostgresError> {
+    let a: Arc<dyn SessionStore> = Arc::new(config.session_store().await?);
+    let b: Arc<dyn SessionStore> = Arc::new(config.session_store().await?);
+    Ok([a, b])
+}
+
+async fn open_sessions(url: String) -> Result<ContractStores<dyn SessionStore>, PostgresError> {
+    let config = migrated(&url).await?;
+    let handles = two_session_stores(&config).await?;
+    Ok(ContractStores::new(handles)
+        .with_reopen(move || async move { two_session_stores(&config).await }))
+}
+
+async fn two_policy_stores(
+    config: &PostgresConfig,
+) -> Result<[Arc<dyn PolicyStore>; 2], PostgresError> {
+    let a: Arc<dyn PolicyStore> = Arc::new(config.policy_store().await?);
+    let b: Arc<dyn PolicyStore> = Arc::new(config.policy_store().await?);
+    Ok([a, b])
+}
+
+async fn open_policies(url: String) -> Result<ContractStores<dyn PolicyStore>, PostgresError> {
+    let config = migrated(&url).await?;
+    let handles = two_policy_stores(&config).await?;
+    Ok(ContractStores::new(handles)
+        .with_reopen(move || async move { two_policy_stores(&config).await }))
+}
+
+/// The session store passes every case of its contract, the restart case
+/// included.
+#[tokio::test]
+async fn the_postgres_session_store_passes_the_session_store_contract() {
+    let url = url();
+    let got = session_store_contract(|| open_sessions(url.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+/// The policy store passes every case of its contract, the restart case
+/// included.
+#[tokio::test]
+async fn the_postgres_policy_store_passes_the_policy_store_contract() {
+    let url = url();
+    let got = policy_store_contract(|| open_policies(url.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+/// The session and policy stores run with a schema ahead of `pg_catalog`
+/// that shadows every catalog function janiform calls
+/// ([`shadowing_schema`]): each call is resolved in `pg_catalog`
+/// (invariant 56).
+#[tokio::test]
+async fn the_session_and_policy_stores_pass_with_catalog_functions_shadowed() {
+    let plain = url();
+    let shadow = shadowing_schema(&plain).await;
+    let url = with_options(&plain, &format!("-c search_path={shadow},pg_catalog"));
+    let got = session_store_contract(|| open_sessions(url.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+    let got = policy_store_contract(|| open_policies(url.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+/// A fresh schema's policy store holds nothing, and says so, so a check
+/// reading it makes no decision; a set put in force through one store is
+/// read through another, on its own pool.
+#[tokio::test]
+async fn a_fresh_policy_store_is_empty_until_a_set_is_put_in_force() {
+    let config = migrated(&url()).await.unwrap();
+    let [a, b] = two_policy_stores(&config).await.unwrap();
+    let got = b.current().await;
+    assert!(matches!(got, Err(PolicyStoreError::Empty)), "{got:?}");
+    let schema =
+        "entity Doc; action read appliesTo { principal: [Janiform::Principal], resource: [Doc] };";
+    let set = Policies::parse("permit(principal, action, resource);", schema).unwrap();
+    a.replace(set).await.unwrap();
+    assert_eq!(
+        b.current().await.unwrap().policy_source(),
+        "permit(principal, action, resource);"
+    );
 }
 
 /// The grant store passes every case of the contract, the restart case
@@ -274,6 +367,10 @@ async fn a_store_refuses_a_schema_never_migrated() {
     assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
     let got = config.signing_key_store().await.unwrap_err();
     assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
+    let got = config.session_store().await.unwrap_err();
+    assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
+    let got = config.policy_store().await.unwrap_err();
+    assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
 }
 
 /// Sets the version and floor `schema`'s `schema_version` records, as a
@@ -376,9 +473,10 @@ async fn a_schema_whose_floor_is_above_the_store_is_refused_and_left_alone() {
 
 /// A schema at a version older than the store's is not migrated yet: a
 /// store refuses it and says to run `migrate`, which brings it up, and
-/// then the store connects (ADR-0021 D91). With version 1 the only one,
-/// the older schema is a row at version 0 over an empty schema, which is
-/// where a fresh schema starts.
+/// then the store connects (ADR-0021 D91). The older schema here is a
+/// row at version 0 over an empty schema, which is where a fresh schema
+/// starts; a schema at version 1 is `pg_a_schema_at_version_1_migrates_to_2_and_keeps_what_it_held`
+/// (`src/postgres.rs`).
 #[tokio::test]
 async fn a_schema_behind_the_store_is_refused_until_migrate_brings_it_up() {
     use sqlx::Connection as _;
@@ -964,4 +1062,196 @@ async fn concurrent_migrates_all_succeed_and_record_one_version() {
     );
     config.grant_store().await.unwrap();
     config.signing_key_store().await.unwrap();
+}
+
+/// The `sessions` table's columns are the digest, the issuer and subject
+/// a load reads back, the expiry and the `auth_time`, and its one row is
+/// keyed by the digest of the session id (ADR-0021 D92). That no store
+/// is handed the id is the trait's shape, which takes a `SessionDigest`
+/// only, and `a_session_digest_is_the_sha_256_of_the_id_and_not_the_id`
+/// (`src/session.rs`) pins the digest; a search of the row for the id
+/// could not fail, and is not made (review 3221).
+#[tokio::test]
+async fn the_sessions_table_has_its_columns_and_is_keyed_by_the_digest() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    config.migrate().await.unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    assert_eq!(
+        columns(&mut conn, &schema, "sessions").await,
+        [
+            "digest",
+            "issuer",
+            "subject",
+            "expires_s",
+            "expires_ns",
+            "auth_s",
+            "auth_ns"
+        ]
+    );
+    let store = config.session_store().await.unwrap();
+    let cookie = SessionId::new("cookie-value-in-the-clear");
+    let rec = SessionRecord {
+        digest: SessionDigest::of(&cookie),
+        subject: SubjectId::new("erin"),
+        issuer: IssuerId::new("https://idp.test"),
+        expires_at: at(2_000_003_600),
+        auth_time: Some(at(2_000_000_000)),
+    };
+    store.save(rec.clone()).await.unwrap();
+    assert_eq!(
+        store.load(SessionDigest::of(&cookie)).await.unwrap(),
+        Some(rec)
+    );
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT t::text FROM \"{schema}\".sessions t"
+    )))
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let digest: String = SessionDigest::of(&cookie)
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(
+        rows[0].contains(&digest),
+        "the digest is the key: {}",
+        rows[0]
+    );
+}
+
+/// The schema the policy cases below validate against.
+const POLICY_SCHEMA: &str =
+    "entity Doc; action read appliesTo { principal: [Janiform::Principal], resource: [Doc] };";
+
+/// A probe that must hold Allow refuses, through the handle it is
+/// registered on, a candidate that denies it: the refusal is `Refused`,
+/// nothing is written, and the set in force is unchanged on another
+/// store on its own pool and after the stores are connected again. A
+/// store without the probe replaces the same candidate: probes gate only
+/// the replacements made through the handle that holds them (ADR-0022
+/// D97).
+#[tokio::test]
+async fn a_probe_refuses_a_candidate_and_the_set_in_force_stays() {
+    let config = migrated(&url()).await.unwrap();
+    let alice = Principal {
+        subject: SubjectId::new("alice"),
+        issuer: IssuerId::new("https://idp.test"),
+        session: None,
+    };
+    let probe = janiform::Probe::new(
+        "alice reads",
+        alice,
+        janiform::Action::new("read"),
+        janiform::Resource::new("Doc", "d1"),
+        janiform::Facts::new(),
+    )
+    .must_hold(janiform::Decision::Allow);
+    let gated = config
+        .policy_store()
+        .await
+        .unwrap()
+        .with_probes(vec![probe]);
+    let allow = Policies::parse("permit(principal, action, resource);", POLICY_SCHEMA).unwrap();
+    gated.replace(allow).await.unwrap();
+    let got = gated
+        .replace(Policies::parse("", POLICY_SCHEMA).unwrap())
+        .await;
+    assert!(
+        matches!(
+            &got,
+            Err(PolicyStoreError::Refused(ReplaceError::ProbeChanged { probe, .. })) if probe == "alice reads"
+        ),
+        "{got:?}"
+    );
+    drop(gated);
+    let [other, unprobed] = two_policy_stores(&config).await.unwrap();
+    assert_eq!(
+        other.current().await.unwrap().policy_source(),
+        "permit(principal, action, resource);"
+    );
+    unprobed
+        .replace(Policies::parse("", POLICY_SCHEMA).unwrap())
+        .await
+        .expect("a store without the probe is not gated by it");
+    assert_eq!(other.current().await.unwrap().policy_source(), "");
+}
+
+/// The generation `schema`'s policies row holds.
+async fn policy_generation(conn: &mut sqlx::PgConnection, schema: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT generation FROM \"{schema}\".policies WHERE id = 1"
+    )))
+    .fetch_one(conn)
+    .await
+    .unwrap()
+}
+
+/// How many backends wait on a lock in a statement naming `needle`.
+async fn waiting(conn: &mut sqlx::PgConnection, needle: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+         WHERE wait_event_type = 'Lock' AND pg_catalog.strpos(query, $1) > 0",
+    )
+    .bind(needle)
+    .fetch_one(conn)
+    .await
+    .unwrap()
+}
+
+/// Replacements from several instances are serialized by the row's lock
+/// and none is lost (ADR-0022 D98, and through it D95): with the
+/// policies row held by another transaction, four replacements on four
+/// pools all wait on it; once it is let go, each takes the generation
+/// the one before wrote, so the stored generation has moved by four. A
+/// replacement that read the generation without the lock would read the
+/// same one as the others, and all four would write one past it, so two
+/// instances could hold one generation with two sets.
+#[tokio::test]
+async fn concurrent_replacements_each_move_the_generation() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url)
+        .with_schema(&schema)
+        .with_max_connections(1)
+        .with_lock_timeout(Duration::from_secs(30))
+        .with_statement_timeout(Duration::from_secs(30))
+        .with_call_timeout(Duration::from_secs(60));
+    config.migrate().await.unwrap();
+    let mut side = sqlx::PgConnection::connect(&url).await.unwrap();
+    let mut watch = sqlx::PgConnection::connect(&url).await.unwrap();
+    let before = policy_generation(&mut watch, &schema).await;
+    let mut held = side.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM \"{schema}\".policies WHERE id = 1 FOR UPDATE"
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let mut racing = Vec::new();
+    for i in 0..4 {
+        let store = config.policy_store().await.unwrap();
+        let set = Policies::parse(&format!("// replacement {i}\n"), POLICY_SCHEMA).unwrap();
+        racing.push(tokio::spawn(async move { store.replace(set).await }));
+    }
+    let needle = format!("\"{schema}\".policies");
+    let mut seen = 0;
+    for _ in 0..250 {
+        seen = waiting(&mut watch, &needle).await;
+        if seen == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen, 4, "the four replacements did not all wait on the row");
+    held.rollback().await.unwrap();
+    for r in racing {
+        r.await.unwrap().unwrap();
+    }
+    assert_eq!(policy_generation(&mut watch, &schema).await, before + 4);
 }

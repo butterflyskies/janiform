@@ -25,8 +25,9 @@ use janiform::{
     Clock, CodePut, CodeRecord, CodeTake, Config, ConsentRenderer, GrantActivation, GrantId,
     GrantStore, GrantStoreError, InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare,
     IssuerId, Janiform, ManualClock, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore,
-    Principal, ProtectedResource, ProviderConfig, SessionId, SessionRecord, SessionStore,
-    SigningKeyStore, StoreError, SubjectId, TokenDigest, AUTHORIZE_COOKIE, SESSION_COOKIE,
+    Principal, ProtectedResource, ProviderConfig, SessionDigest, SessionId, SessionRecord,
+    SessionStore, SigningKeyStore, StoreError, SubjectId, TokenDigest, AUTHORIZE_COOKIE,
+    SESSION_COOKIE,
 };
 use openidconnect::url::{form_urlencoded, Url};
 
@@ -290,8 +291,8 @@ impl Sessions {
 }
 
 impl SessionStore for Sessions {
-    fn load(&self, id: SessionId) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
-        self.inner.load(id)
+    fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
+        self.inner.load(digest)
     }
 
     fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
@@ -299,8 +300,8 @@ impl SessionStore for Sessions {
         self.inner.save(rec)
     }
 
-    fn revoke(&self, id: SessionId) -> BoxFut<'_, Result<(), StoreError>> {
-        self.inner.revoke(id)
+    fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
+        self.inner.revoke(digest)
     }
 }
 
@@ -310,7 +311,7 @@ pub async fn session(h: &AsHost, subject: &str, auth_time: Option<SystemTime>) -
     let id = format!("session-of-{subject}-{}", rand::random::<u64>());
     h.sessions
         .save(SessionRecord {
-            id: SessionId::new(id.clone()),
+            digest: SessionDigest::of(&SessionId::new(id.clone())),
             subject: SubjectId::new(subject),
             issuer: IssuerId::new(&h.upstream),
             expires_at: h.clock.now() + Duration::from_secs(86_400),

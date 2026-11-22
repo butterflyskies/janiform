@@ -1,7 +1,8 @@
 # ADR-0021: What a shipped store keeps: all four stores from one backend, one schema that moves forward, and a named list of what is lost on purpose
 
 ## Status
-Proposed (janiform#90, card F2). Not built. Most of
+Proposed (janiform#90, card F2). Partly built: see the status note
+below. Most of
 janiform#90's gaps count as base functionality; this ADR turned that
 into four choices, and they were made on 2026-11-12 and 2026-11-13
 (janiform#92, comments 17578, 17607, 17633 and 17634). Two went as
@@ -11,6 +12,23 @@ exist yet); everything else here is still proposed. Who decided and
 who found what is janiform#92, comment 17698. The number 0021 and the
 decision numbers D90 to D94 are provisional (ADR-0019 is janiform#87,
 not merged).
+
+**Status note, janiform#108, not an amendment of the decisions below:**
+D90 is built for sessions and policies, in memory, SQLite and Postgres,
+behind `SessionStore` and `PolicyStore`, with `session_store_contract`
+and `policy_store_contract`, each passed by the three backends: the
+SQLite and Postgres stores with the restart case, and the memory stores,
+which cannot be opened again, with it named as not run. D92 is built: `SessionStore` takes a `SessionDigest`, and
+a stored record carries the digest. The two stores came to both SQL
+backends as schema version 2, which only adds and keeps version 1's
+floor (D91): the first version that moves. `PolicyStore` gained
+`replace`, and P1's three answers, which D90 binds it to, are
+[ADR-0022](0022-policy-store-write-side.md): the bound on deciding on a
+replaced set is zero, since every `current` of a SQL policy store reads
+the stored generation; a store that cannot be read fails the check, as
+before; probes gate only the replacements made through the handle that
+holds them, in its process. Lookup by person (P2), the
+export (P5) and D93's pending logins and authorizations are not built.
 
 One rule runs under all of it: until janiform is announced and
 recorded as live, a change breaks nothing for anyone, because

@@ -246,14 +246,15 @@ async fn a_user_token_names_the_sessions_principal_and_never_a_clients() {
         Settings::default(),
     )
     .await;
+    let id = crate::principal::SessionId::new("s-1");
     let session = crate::session::SessionRecord {
-        id: crate::principal::SessionId::new("s-1"),
+        digest: crate::session::SessionDigest::of(&id),
         subject: crate::principal::SubjectId::new("desktop-mcp"),
         issuer: crate::principal::IssuerId::new(UPSTREAM),
         expires_at: t0() + std::time::Duration::from_secs(3600),
         auth_time: None,
     }
-    .principal();
+    .principal(&id);
     let as_user = h
         .issue(&user("desktop-mcp", "desktop-mcp", RESOURCES[1], &[]))
         .await;

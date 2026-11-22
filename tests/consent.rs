@@ -451,9 +451,12 @@ async fn a_revoked_session_cannot_answer() {
     let mut s = setup().await;
     start(&mut s, &req()).await;
     let id = s.b.cookies[SESSION_COOKIE].clone();
-    janiform::SessionStore::revoke(&*s.h.sessions, janiform::SessionId::new(id))
-        .await
-        .unwrap();
+    janiform::SessionStore::revoke(
+        &*s.h.sessions,
+        janiform::SessionDigest::of(&janiform::SessionId::new(id)),
+    )
+    .await
+    .unwrap();
     assert_eq!(s.b.consent(&s.h.router, "allow").await.status, 400);
 }
 

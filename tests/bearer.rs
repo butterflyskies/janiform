@@ -45,7 +45,8 @@ use common::trace::{install_all, CollectAll};
 use http::StatusCode;
 use janiform::{
     AuditMode, Config, IssuerId, Janiform, MemorySessionStore, OidcError, ProtectedResource,
-    ProviderConfig, SessionId, SessionRecord, SessionStore, SubjectId, SESSION_COOKIE,
+    ProviderConfig, SessionDigest, SessionId, SessionRecord, SessionStore, SubjectId,
+    SESSION_COOKIE,
 };
 use serde_json::json;
 
@@ -594,7 +595,7 @@ async fn the_session_cookie_is_not_read() {
     rs.accepted(rs.bearer(&rs.good()).await, USER);
     rs.sessions
         .save(SessionRecord {
-            id: SessionId::new("live-session"),
+            digest: SessionDigest::of(&SessionId::new("live-session")),
             subject: SubjectId::new(USER),
             issuer: IssuerId::new(&rs.idp.issuer),
             expires_at: common::bearer::t0() + Duration::from_secs(3600),

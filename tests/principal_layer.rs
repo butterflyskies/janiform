@@ -12,7 +12,8 @@ use axum::Router;
 use http::{header, Request, StatusCode};
 use janiform::{
     AuditMode, Config, IssuerId, Janiform, ManualClock, MemorySessionStore, Principal,
-    ProviderConfig, SessionId, SessionRecord, SessionStore, SubjectId, SESSION_COOKIE,
+    ProviderConfig, SessionDigest, SessionId, SessionRecord, SessionStore, SubjectId,
+    SESSION_COOKIE,
 };
 use tower::ServiceExt;
 
@@ -55,7 +56,7 @@ fn harness_audited(audit: AuditMode) -> Harness {
 
 fn record(id: &str, subject: &str, expires_at: SystemTime) -> SessionRecord {
     SessionRecord {
-        id: SessionId::new(id),
+        digest: SessionDigest::of(&SessionId::new(id)),
         subject: SubjectId::new(subject),
         issuer: IssuerId::new("https://idp.test"),
         expires_at,
@@ -163,7 +164,10 @@ async fn revoked_session_is_401() {
     let cookie = session_cookie("s-alice");
     assert_eq!(get_protected(&h.app, Some(&cookie)).await, StatusCode::OK);
 
-    h.store.revoke(SessionId::new("s-alice")).await.unwrap();
+    h.store
+        .revoke(SessionDigest::of(&SessionId::new("s-alice")))
+        .await
+        .unwrap();
 
     assert_eq!(
         get_protected(&h.app, Some(&cookie)).await,
@@ -356,4 +360,27 @@ async fn the_principal_layer_never_writes_audit_records() {
     );
     assert!(sink.records().is_empty(), "{:?}", sink.records());
     assert!(on_fail.asked().is_empty());
+}
+
+/// A session's stored digest, as a leaked table or backup shows it, does
+/// not sign anyone in when presented as the cookie: as hex in either case
+/// or as base64url, it is hashed again and names no session (ADR-0021
+/// D92). The control: the session's own id does.
+#[tokio::test]
+async fn a_stored_digest_presented_as_the_cookie_signs_nobody_in() {
+    use base64::Engine as _;
+    let h = harness();
+    let rec = record("s-alice", "alice", in_an_hour());
+    h.store.save(rec.clone()).await.unwrap();
+    let bytes = rec.digest.as_bytes();
+    let lower: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let upper: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    for leaked in [lower, upper, b64] {
+        let status = get_protected(&h.app, Some(&session_cookie(&leaked))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{leaked}");
+    }
+    assert!(h.seen.lock().unwrap().is_empty());
+    let status = get_protected(&h.app, Some(&session_cookie("s-alice"))).await;
+    assert_eq!(status, StatusCode::OK);
 }

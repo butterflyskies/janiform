@@ -31,7 +31,7 @@ use crate::cookie::single_cookie;
 use crate::jwks::Keys;
 use crate::layer::{session_cookie, SESSION_COOKIE};
 use crate::principal::{IssuerId, Principal, SessionId, SubjectId};
-use crate::session::{SessionRecord, SessionStore};
+use crate::session::{SessionDigest, SessionRecord, SessionStore};
 
 /// The cookie that binds a login attempt to the browser that started it.
 /// Host-bound by its `__Host-` prefix, like [`SESSION_COOKIE`]: a sibling
@@ -791,7 +791,7 @@ async fn callback(
 
     let id = SessionId::new(random_token());
     let record = SessionRecord {
-        id: id.clone(),
+        digest: SessionDigest::of(&id),
         subject: SubjectId::new(claims.subject().as_str()),
         issuer: oidc.issuer.clone(),
         expires_at: oidc.clock.now() + oidc.session_ttl,
@@ -803,7 +803,7 @@ async fn callback(
             .and_then(|t| u64::try_from(t.timestamp()).ok())
             .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
     };
-    let principal = record.principal();
+    let principal = record.principal(&id);
     // The record is written before the session exists, so a rejected write
     // leaves no session behind.
     if let OnFail::Reject(status) = oidc
@@ -872,11 +872,14 @@ async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
             .await;
         return overrule(decision, see_other(AFTER_AUTH, &[]));
     };
-    let who = match oidc.sessions.load(id.clone()).await {
-        Ok(rec) => rec.map(|r| r.principal()),
+    // The store is handed the cookie's digest, never the cookie (ADR-0021
+    // D92).
+    let digest = SessionDigest::of(&id);
+    let who = match oidc.sessions.load(digest).await {
+        Ok(rec) => rec.map(|r| r.principal(&id)),
         Err(_) => None,
     };
-    if let Err(err) = oidc.sessions.revoke(id).await {
+    if let Err(err) = oidc.sessions.revoke(digest).await {
         // The session may still be valid server-side, so do not tell the
         // browser it is signed out.
         tracing::warn!(error = %err, "session store revoke failed");

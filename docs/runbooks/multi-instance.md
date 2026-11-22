@@ -75,7 +75,13 @@ composed.
    a store runs when floor ≤ its version ≤ the schema's, and refuses a
    schema not migrated yet or one whose floor is above it. An ordinary
    version keeps the floor, so the previous release still runs on it:
-   roll back the application, not the schema. A breaking version
+   roll back the application, not the schema. A release that rolls back
+   past version 2 runs on the version-2 schema but writes no session or
+   policy there: a sign-in or logout made during the rollback is not in
+   the `sessions` table when the newer release returns, and the
+   policies in force are the ones it left. After rolling forward again,
+   delete the `sessions` rows if the rollback took logouts, and put the
+   current policies in force again. A breaking version
    raises the floor, and its changelog entry says so. A store reads the
    floor when it connects, not after: an instance already running does
    not see a floor raised under it, so stop every instance before a
@@ -121,13 +127,28 @@ composed.
    refused there. Every time decision reads the host clock with no skew
    allowance (ADR-0010), so keep NTP running
    on every instance and alert on drift (design, Threats considered).
-5. **Session storage.** Cookie sessions live in the host's
-   `SessionStore`. With sticky routing a per-instance store works; without
-   it, the session store must be shared too.
+5. **Session and policy storage.** Cookie sessions live in the host's
+   `SessionStore`, and the policies a check reads in its
+   `PolicyStore`. With the `postgres` feature, `PostgresConfig::session_store()`
+   and `policy_store()` share both through the database, beside the
+   grant and key stores (ADR-0021 D90). A session is kept under the
+   SHA-256 of its id, never the id, which is the cookie (D92), until it
+   is revoked or replaced: nothing forgets an expired one yet (#123), so the
+   `sessions` table grows by one row per sign-in. A policy set put in
+   force on one instance (`PolicyStore::replace(set).await` on a store
+   from `policy_store().await?`) is read by
+   every instance at its next check: each check reads the stored
+   generation, so a database that cannot be reached fails every check
+   (no decision), not only every write. A fresh schema holds no
+   policies, and every check makes no decision until a set is put in
+   force. Probes (`with_probes`) gate only the replacements made
+   through the handle they are registered on, in that instance. With
+   sticky routing a per-instance session store works; without it, the
+   session store must be shared too.
 
 ## What the store holds, and where it ends up
 
-For the Postgres stores, schema version 1. "In the clear" means the
+For the Postgres stores, schema version 2. "In the clear" means the
 value itself; "digest" means only its SHA-256, which keys the row.
 
 | What | Table | Kept in the clear | Kept until |
@@ -141,6 +162,8 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Client assertions used | `assertions` | nothing (digest of client id and `jti`) | their `exp` plus 60 s, then deleted by the next `use_assertion` |
 | Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: for good |
 | Signing keys | `key_ring` | the private Ed25519 seeds, unencrypted | the next rotation that drops them |
+| Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id) | `revoke` (logout) or a save under the same digest; an expired one is not forgotten yet (#123) |
+| Policies in force | `policies` | the Cedar policy and schema sources, as written: a policy that names a subject keeps the name | the next replacement |
 
 Every row, and every value a call sent, also ends up in places a
 `DELETE` does not reach:
@@ -168,7 +191,15 @@ grants and forgets their codes not yet taken, but the revoked grants
 stay until the next `take_code`, a taken code's tombstone until its
 expiry plus 60 s, the list entry with their issuer and subject until
 their tokens' `exp` plus 60 s, their generation record for good, and
-their remembered consents until `revoke_consent`. Janiform has no call
+their remembered consents until `revoke_consent`. It does not touch the
+person's browser sessions: on the shipped session store each sign-in
+writes a row with their issuer and subject in the clear, kept until
+that session's logout, or for good when they never log out, since
+nothing deletes an expired session yet (#123). To end and erase them, delete
+their rows (`DELETE FROM janiform.sessions WHERE issuer = $1 AND
+subject = $2`, the two bound as their UTF-8 bytes). Policy sources are
+kept as written, so a policy that names a subject keeps that name in
+the `policies` row until the next replacement. Janiform has no call
 that erases a person; WAL, replicas, backups and logs keep what they
 hold whatever the store does.
 
@@ -256,9 +287,9 @@ pending state, and its callback fails. **Drain an instance for at least
 `LOGIN_TTL` (10 minutes)** before stopping it, with the load balancer
 sending it no new browser legs. `/token` traffic can move at once.
 
-### Restoring the grant store from a backup
+### Restoring the store from a backup
 
-Restart every instance after the grant store is restored. Each holds
+Restart every instance after the store is restored. Each holds
 the cursor of its last poll of the revocation list, which may be ahead
 of the restored list's counter; until it restarts, it would skip the
 entries numbered between the two. A restored store also forgets every
@@ -273,7 +304,17 @@ replay, after the restore and before the instances serve again:
 
 - every revocation made since the backup;
 - every `revoke_consent`, and every narrowing `put_consent`, made since
-  the backup.
+  the backup;
+- the sessions: a restored `sessions` table brings back every session
+  signed out or revoked since the backup, and a logout cannot be
+  replayed, since the host never holds a session's digest. Delete the
+  `sessions` rows (`DELETE FROM janiform.sessions`, in the schema you
+  named), which signs every person out once;
+- the policies: a restored `policies` row puts back the set in force at
+  the backup. Put the current set in force again
+  (`PolicyStore::replace`), through a store handle that holds the
+  probes, since each `policy_store()` call makes a new handle with none,
+  before the instances serve.
 
 ### Revoke a person
 
@@ -295,6 +336,14 @@ grant of that person and advances their generation (D12):
 - a remote validator that checks only the key set refuses them by `exp`.
 
 A new sign-in after the revocation passes.
+
+It does not end their browser sessions: `revoke_subject` does not touch
+the session store, and on the shipped stores a restart no longer ends
+them either. Until a lookup of a person's sessions exists (ADR-0021,
+card P2), end them in the database:
+`DELETE FROM janiform.sessions WHERE issuer = $1 AND subject = $2`,
+binding the issuer and subject as their UTF-8 bytes (`bytea`), in the
+schema you named.
 
 ### Revoke one session
 
@@ -328,7 +377,9 @@ retiring it (D5). Then:
 | From | What fails |
 |---|---|
 | at once | `/token` answers 500: the signer keeps no ring to fall back to (ADR-0012, ADR-0014). No token is issued or refreshed. |
-| at once | the consent step cannot issue a code (`put_code`). A plain sign-in to the host uses its `SessionStore`, not these stores |
+| at once | the consent step cannot issue a code (`put_code`). |
+| at once | on the shipped session store (`PostgresConfig::session_store`), no cookie session resolves: every request that needs a session gets 401, and no sign-in completes, since its session cannot be saved. A host on its own `SessionStore` keeps it |
+| at once | on the shipped policy store (`PostgresConfig::policy_store`), every check fails with no decision: each check reads the stored generation (ADR-0022 D95, D96) |
 | 30 s | the revocation list is stale: unseen revocations fall back to `exp`, or every bearer token valid in every other way answers 503 if the host chose fail-closed (D12). An instance that starts during the outage has never polled: it answers those tokens 503 from the start, with either choice, until its refresher's first poll succeeds (#71, Decision 1) |
 | 5 min | bearer requests are refused: the own key ring is past its hard deadline (D28, item 2) |
 

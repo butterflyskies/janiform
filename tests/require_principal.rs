@@ -69,7 +69,8 @@ use axum::Router;
 use http::{header, Method, Request, StatusCode};
 use janiform::{
     require_principal, AuditMode, Config, IssuerId, Janiform, ManualClock, MemorySessionStore,
-    Principal, ProviderConfig, SessionId, SessionRecord, SessionStore, SubjectId, SESSION_COOKIE,
+    Principal, ProviderConfig, SessionDigest, SessionId, SessionRecord, SessionStore, SubjectId,
+    SESSION_COOKIE,
 };
 use proptest::prelude::*;
 use tower::{service_fn, Layer, ServiceExt};
@@ -196,7 +197,7 @@ fn harness() -> Harness {
 
 fn record(id: &str, subject: &str, expires_at: SystemTime) -> SessionRecord {
     SessionRecord {
-        id: SessionId::new(id),
+        digest: SessionDigest::of(&SessionId::new(id)),
         subject: SubjectId::new(subject),
         issuer: IssuerId::new(ISSUER),
         expires_at,
@@ -484,7 +485,10 @@ async fn the_layer_and_the_extractor_agree_on_every_session_case() {
         .save(record("s-gone", "alice", in_an_hour()))
         .await
         .unwrap();
-    h.store.revoke(SessionId::new("s-gone")).await.unwrap();
+    h.store
+        .revoke(SessionDigest::of(&SessionId::new("s-gone")))
+        .await
+        .unwrap();
     let cases = [
         None,
         Some(session_cookie("s-alice")),
@@ -667,7 +671,7 @@ async fn agree(
                     .save(record(&id, &subject, in_an_hour()))
                     .await
                     .unwrap();
-                h.store.revoke(SessionId::new(id)).await
+                h.store.revoke(SessionDigest::of(&SessionId::new(id))).await
             }
             State::NeverSaved => Ok(()),
         }

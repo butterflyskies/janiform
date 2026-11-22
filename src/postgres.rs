@@ -1,5 +1,6 @@
-//! The Postgres grant and key stores (#25 increment 6; ADR-0012, as
-//! amended), behind the `postgres` feature, which is off by default.
+//! The Postgres stores (#25 increment 6; ADR-0012, as amended): grants,
+//! signing keys, sessions and policies (ADR-0021 D90), behind the
+//! `postgres` feature, which is off by default.
 //!
 //! The host gives a URL; janiform builds and owns the connection pool and
 //! its TLS ([`PostgresConfig`]; the maintainer's O2). The schema is
@@ -37,6 +38,11 @@
 //! it waits on the principal's lock, against `revoke_subject`, holding
 //! that lock while it waits on the row. Postgres ends one with 40P01, and
 //! that call is run again, as every deadlock's victim is.
+//!
+//! The session and policy stores (ADR-0021 D90) take no advisory lock and
+//! share no row with the grant store: a session call touches its own row
+//! alone, and a policy replacement locks the one policies row and nothing
+//! else, so neither joins a cycle above.
 
 use std::time::Duration;
 
@@ -47,10 +53,14 @@ use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, PgConnection, Pg
 
 mod grants;
 mod keys;
+mod policies;
 mod schema;
+mod sessions;
 
 pub use grants::PostgresGrantStore;
 pub use keys::PostgresSigningKeyStore;
+pub use policies::PostgresPolicyStore;
+pub use sessions::PostgresSessionStore;
 
 /// The version of the schema this janiform's Postgres stores read and
 /// write. [`PostgresConfig::migrate`] records in the schema's
@@ -59,8 +69,9 @@ pub use keys::PostgresSigningKeyStore;
 /// version ≤ the schema's version: a newer schema an older janiform can
 /// still use is accepted, so the application can be rolled back. An
 /// ordinary version only adds and keeps the floor; a breaking version
-/// raises it (ADR-0021 D91).
-pub const POSTGRES_SCHEMA_VERSION: i32 = 1;
+/// raises it (ADR-0021 D91). Version 2 adds the session and policy stores
+/// and keeps version 1's floor.
+pub const POSTGRES_SCHEMA_VERSION: i32 = 2;
 
 /// The schema janiform's tables live in unless the host names another
 /// ([`PostgresConfig::with_schema`]).
@@ -484,6 +495,31 @@ impl PostgresConfig {
         Ok(PostgresSigningKeyStore::new(self.connect().await?))
     }
 
+    /// Connects a session store: a pool of its own, onto a schema that
+    /// [`PostgresConfig::migrate`] brought to [`POSTGRES_SCHEMA_VERSION`]
+    /// or later, with a floor no higher than it. It keeps each session
+    /// under the digest of its id, never the id (ADR-0021 D92).
+    ///
+    /// # Errors
+    ///
+    /// As [`PostgresConfig::grant_store`].
+    pub async fn session_store(&self) -> Result<PostgresSessionStore, PostgresError> {
+        Ok(PostgresSessionStore::new(self.connect().await?))
+    }
+
+    /// Connects a policy store: a pool of its own, onto a schema that
+    /// [`PostgresConfig::migrate`] brought to [`POSTGRES_SCHEMA_VERSION`]
+    /// or later, with a floor no higher than it, and with no probes
+    /// ([`PostgresPolicyStore::with_probes`]). It answers
+    /// [`crate::PolicyStoreError::Empty`] until a set is put in force.
+    ///
+    /// # Errors
+    ///
+    /// As [`PostgresConfig::grant_store`].
+    pub async fn policy_store(&self) -> Result<PostgresPolicyStore, PostgresError> {
+        Ok(PostgresPolicyStore::new(self.connect().await?))
+    }
+
     /// The connect options from the URL, with janiform's TLS default.
     fn options(&self) -> Result<PgConnectOptions, PostgresError> {
         // Parsed once, and the one parse handed to sqlx: janiform reads
@@ -757,7 +793,8 @@ pub(crate) enum Mode {
     /// no snapshot beyond one statement.
     Write,
     /// Repeatable Read, read-only: the poll of the revocation list, whose
-    /// counter and entries are read in one snapshot.
+    /// counter and entries are read in one snapshot, and a policy store's
+    /// `current`, whose generation and sources are.
     Snapshot,
 }
 
@@ -905,6 +942,7 @@ where
 mod tests {
     use super::*;
     use std::str::FromStr as _;
+    use std::sync::Arc;
 
     /// Every field of every event this thread's subscriber sees, as text.
     #[derive(Clone, Default)]
@@ -1592,5 +1630,177 @@ mod tests {
         let e = got.expect_err("a session the server ended is an error");
         assert!(e.to_string().contains("SQLSTATE 25P04"), "{e}");
         assert_eq!((pool.size(), pool.num_idle()), (0, 0));
+    }
+
+    /// A fresh schema at `JANIFORM_POSTGRES_URL` as version 1's janiform
+    /// made it: version 1's tables and rows, recording version 1 and its
+    /// floor. Answers the config onto it.
+    async fn pg_made_at_version_1() -> PostgresConfig {
+        let url = pg_url();
+        let name = format!("jf_test_{:016x}", rand::random::<u64>());
+        let schema = Schema::new(&name).unwrap();
+        let mut conn = PgConnection::connect(&url).await.unwrap();
+        sqlx::raw_sql(schema.sql("CREATE SCHEMA $S"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::raw_sql(schema.sql(schema::VERSION_TABLE))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        for statement in schema::V1 {
+            sqlx::raw_sql(schema.sql(statement))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(
+            schema.sql("INSERT INTO $S.schema_version (id, version, floor) VALUES (1, 1, 1)"),
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        PostgresConfig::new(url)
+            .with_schema(name)
+            .with_max_connections(2)
+    }
+
+    /// A schema at version 1 is refused by every store and names
+    /// `migrate`, which records version 2 with version 1's floor and keeps
+    /// what the schema held; then the new stores run on it (ADR-0021 D91,
+    /// "What proves it").
+    #[tokio::test]
+    async fn pg_a_schema_at_version_1_migrates_to_2_and_keeps_what_it_held() {
+        use crate::keys::{KeyRing, KeyState, SigningKey};
+        use crate::{PolicyStore as _, SigningKeyStore as _};
+        let config = pg_made_at_version_1().await;
+        // A ring the version-1 schema held, written as version 1's store
+        // writes it, so the migration is seen to keep a row and not only
+        // the empty one (review 3222).
+        let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let keys = KeyRing::checked(
+            7,
+            vec![
+                SigningKey::new([0xa0; 32], t, KeyState::Current { since: t }),
+                SigningKey::new([0x01; 32], t, KeyState::Retired { at: t }),
+            ],
+        )
+        .expect("one Current, distinct seeds");
+        {
+            let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+            sqlx::query(
+                Schema::new(&config.schema)
+                    .unwrap()
+                    .sql("UPDATE $S.key_ring SET generation = 7, ring = $1 WHERE id = 1"),
+            )
+            .bind(serde_json::to_string(&keys).unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            conn.close().await.unwrap();
+        }
+        for got in [
+            config.grant_store().await.map(|_| ()).unwrap_err(),
+            config.signing_key_store().await.map(|_| ()).unwrap_err(),
+            config.session_store().await.map(|_| ()).unwrap_err(),
+            config.policy_store().await.map(|_| ()).unwrap_err(),
+        ] {
+            assert!(
+                matches!(got, PostgresError::Behind { version: 1, .. }),
+                "{got:?}"
+            );
+        }
+        config.migrate().await.unwrap();
+        let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+        let recorded: (i32, i32) = sqlx::query_as(
+            Schema::new(&config.schema)
+                .unwrap()
+                .sql("SELECT version, floor FROM $S.schema_version"),
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(recorded, (2, 1));
+        assert_eq!(
+            config
+                .signing_key_store()
+                .await
+                .unwrap()
+                .load()
+                .await
+                .unwrap(),
+            keys
+        );
+        let got = config.policy_store().await.unwrap().current().await;
+        assert!(
+            matches!(got, Err(crate::PolicyStoreError::Empty)),
+            "{got:?}"
+        );
+        config.session_store().await.unwrap();
+    }
+
+    /// The grant and key stores on a schema made at version 1 and migrated
+    /// to 2 each pass their contract, the restart case included: version 2
+    /// takes nothing version 1's stores read or write (ADR-0021 D91, "What
+    /// proves it").
+    #[tokio::test]
+    async fn pg_the_version_1_contracts_pass_on_a_schema_migrated_to_2() {
+        async fn migrated() -> Result<PostgresConfig, PostgresError> {
+            let config = pg_made_at_version_1().await;
+            config.migrate().await?;
+            Ok(config)
+        }
+        async fn grants(
+            config: &PostgresConfig,
+        ) -> Result<[Arc<dyn crate::GrantStore>; 2], PostgresError> {
+            let caps = |s: PostgresGrantStore| {
+                Arc::new(
+                    s.with_caps(6, 5)
+                        .with_principal_code_cap(3)
+                        .with_principal_total_code_cap(4),
+                ) as Arc<dyn crate::GrantStore>
+            };
+            Ok([
+                caps(config.grant_store().await?),
+                caps(config.grant_store().await?),
+            ])
+        }
+        async fn keys(
+            config: &PostgresConfig,
+        ) -> Result<[Arc<dyn crate::SigningKeyStore>; 2], PostgresError> {
+            let a: Arc<dyn crate::SigningKeyStore> = Arc::new(config.signing_key_store().await?);
+            let b: Arc<dyn crate::SigningKeyStore> = Arc::new(config.signing_key_store().await?);
+            Ok([a, b])
+        }
+        let caps = crate::ContractCaps {
+            codes_per_client: 6,
+            codes_per_principal: 3,
+            codes_per_principal_total: 4,
+            grants: 5,
+        };
+        let got = crate::grant_store_contract(
+            || async {
+                let config = migrated().await?;
+                let handles = grants(&config).await?;
+                Ok::<_, PostgresError>(
+                    crate::ContractStores::new(handles)
+                        .with_reopen(move || async move { grants(&config).await }),
+                )
+            },
+            caps,
+        )
+        .await;
+        assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+        let got = crate::signing_key_store_contract(|| async {
+            let config = migrated().await?;
+            let handles = keys(&config).await?;
+            Ok::<_, PostgresError>(
+                crate::ContractStores::new(handles)
+                    .with_reopen(move || async move { keys(&config).await }),
+            )
+        })
+        .await;
+        assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
     }
 }

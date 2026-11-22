@@ -23,7 +23,7 @@ use axum::Router;
 use http::{header, Method, Request, Response, StatusCode};
 use janiform::{
     AuditMode, BoxFut, Config, Janiform, ManualClock, MemorySessionStore, Principal,
-    ProviderConfig, SessionId, SessionRecord, SessionStore, StoreError,
+    ProviderConfig, SessionDigest, SessionRecord, SessionStore, StoreError,
 };
 use tower::ServiceExt;
 
@@ -66,8 +66,8 @@ impl Store {
 }
 
 impl SessionStore for Store {
-    fn load(&self, id: SessionId) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
-        self.inner.load(id)
+    fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
+        self.inner.load(digest)
     }
 
     fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
@@ -78,8 +78,8 @@ impl SessionStore for Store {
         self.inner.save(rec)
     }
 
-    fn revoke(&self, id: SessionId) -> BoxFut<'_, Result<(), StoreError>> {
-        self.inner.revoke(id)
+    fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
+        self.inner.revoke(digest)
     }
 }
 

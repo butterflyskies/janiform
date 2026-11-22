@@ -111,4 +111,8 @@ impl PolicyStore for BrokenStore {
     fn current(&self) -> BoxFut<'_, Result<Arc<Policies>, PolicyStoreError>> {
         Box::pin(async { Err(PolicyStoreError::Backend(Box::new(Down))) })
     }
+
+    fn replace(&self, _policies: Policies) -> BoxFut<'_, Result<(), PolicyStoreError>> {
+        Box::pin(async { Err(PolicyStoreError::Backend(Box::new(Down))) })
+    }
 }

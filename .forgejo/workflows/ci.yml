@@ -114,8 +114,8 @@ jobs:
         # tests run; the Postgres ones without the URL would fail, not
         # skip, and the SQLite ones need no service. Without a feature
         # its test file compiles to nothing and the run is still green,
-        # so the step also fails unless the output shows each grant
-        # store's contract test passed.
+        # so the step also fails unless the output shows each store
+        # contract test of each SQL backend passed.
         env:
           JANIFORM_POSTGRES_URL: postgres://postgres:janiform-ci@postgres:5432/postgres?sslmode=disable
         shell: bash
@@ -123,14 +123,21 @@ jobs:
           set -o pipefail
           cargo nextest run --workspace --no-fail-fast --features postgres,sqlite 2>&1 | tee /tmp/nextest.log
           # nextest colours its lines, so the codes are taken out before the match.
-          if ! sed -E 's/\x1b\[[0-9;]*m//g' /tmp/nextest.log | grep -E 'PASS .*janiform::postgres_store the_postgres_grant_store_passes_the_host_contract' > /dev/null; then
-            echo "the Postgres store's contract test did not run and pass"
-            exit 1
-          fi
-          if ! sed -E 's/\x1b\[[0-9;]*m//g' /tmp/nextest.log | grep -E 'PASS .*janiform::sqlite_store the_sqlite_grant_store_passes_the_host_contract' > /dev/null; then
-            echo "the SQLite store's contract test did not run and pass"
-            exit 1
-          fi
+          sed -E 's/\x1b\[[0-9;]*m//g' /tmp/nextest.log > /tmp/nextest.plain
+          for t in \
+            'postgres_store the_postgres_grant_store_passes_the_host_contract' \
+            'postgres_store the_postgres_key_store_passes_the_key_store_contract' \
+            'postgres_store the_postgres_session_store_passes_the_session_store_contract' \
+            'postgres_store the_postgres_policy_store_passes_the_policy_store_contract' \
+            'sqlite_store the_sqlite_grant_store_passes_the_host_contract' \
+            'sqlite_store the_sqlite_key_store_passes_the_key_store_contract' \
+            'sqlite_store the_sqlite_session_store_passes_the_session_store_contract' \
+            'sqlite_store the_sqlite_policy_store_passes_the_policy_store_contract'; do
+            if ! grep -E "PASS .*janiform::${t}" /tmp/nextest.plain > /dev/null; then
+              echo "the contract test ${t} did not run and pass"
+              exit 1
+            fi
+          done
 
       - name: Audit dependencies
         uses: https://github.com/EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1

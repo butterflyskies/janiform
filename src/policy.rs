@@ -10,6 +10,8 @@ use crate::check::{evaluate, Action, Decision, Facts, Resource, PRINCIPAL_TYPE};
 use crate::principal::Principal;
 use crate::BoxFut;
 
+pub(crate) mod contract;
+
 /// The namespace janiform's own Cedar types live in. A host schema refers
 /// to the types in it and declares nothing in it or in a namespace nested
 /// under it, so janiform can add types there without colliding with a
@@ -31,10 +33,16 @@ namespace Janiform {
 /// The only way to build one is [`Policies::parse`], so a set that does not
 /// parse or does not validate never reaches a policy store, and every check
 /// reads a policy set and the schema it was validated against as one value.
+///
+/// It keeps the two sources it was parsed from ([`Policies::policy_source`],
+/// [`Policies::schema_source`]), so a durable store keeps those and parses
+/// them again when it reads them back (ADR-0021 D90).
 #[derive(Clone)]
 pub struct Policies {
     set: PolicySet,
     schema: Schema,
+    policy_src: Arc<str>,
+    schema_src: Arc<str>,
 }
 
 impl Policies {
@@ -75,7 +83,23 @@ impl Policies {
                 .join("; ");
             return Err(PolicyError::Invalid(msg));
         }
-        Ok(Self { set, schema })
+        Ok(Self {
+            set,
+            schema,
+            policy_src: policy_src.into(),
+            schema_src: schema_src.into(),
+        })
+    }
+
+    /// The Cedar policy source this set was parsed from, byte for byte.
+    pub fn policy_source(&self) -> &str {
+        &self.policy_src
+    }
+
+    /// The host's Cedar schema source this set was validated against, byte
+    /// for byte, without janiform's own `Janiform` namespace.
+    pub fn schema_source(&self) -> &str {
+        &self.schema_src
     }
 
     pub(crate) fn set(&self) -> &PolicySet {
@@ -176,22 +200,58 @@ pub enum PolicyError {
     Invalid(String),
 }
 
-/// A policy store backend failed.
+/// A policy store could not answer, or refused a replacement.
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyStoreError {
     /// The backend reported an error.
     #[error("policy store backend error: {0}")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The store holds no policies yet: a durable store that nothing has
+    /// written to. A check reading it makes no decision, as for any store
+    /// error.
+    #[error("policy store holds no policies yet")]
+    Empty,
+    /// [`PolicyStore::replace`] refused the candidate: a probe of the
+    /// store's raised an error under it, or its decision changed. The
+    /// policies in force are unchanged.
+    #[error("policy store refused the candidate: {0}")]
+    Refused(#[source] ReplaceError),
 }
 
 /// Host-supplied policy storage, read on every check.
 ///
 /// It hands out [`Policies`] only, so whatever backs it, every policy set a
 /// check sees was parsed and validated by [`Policies::parse`].
+///
+/// Janiform ships it in memory ([`MemoryPolicyStore`]), and, behind their
+/// features, in the SQLite and Postgres stores (ADR-0021 D90);
+/// [`crate::policy_store_contract`] is the contract each passes. ADR-0022
+/// is what every store janiform ships keeps to, and what a host's own
+/// store keeps to as well.
 pub trait PolicyStore: Send + Sync + 'static {
     /// The policies in force now. A check reads this once and decides
     /// entirely on the snapshot it returns.
+    ///
+    /// A store that cannot read its policies, or finds sources that no
+    /// longer parse, answers an error, never a set it read before and
+    /// never an empty one; one that holds nothing yet answers
+    /// [`PolicyStoreError::Empty`]. The check then makes no decision
+    /// (ADR-0022 D96). A store shared by several instances reads what is
+    /// stored at each call, or bounds how stale its answer may be; the
+    /// stores janiform ships bound it at zero (ADR-0022 D95).
     fn current(&self) -> BoxFut<'_, Result<Arc<Policies>, PolicyStoreError>>;
+
+    /// Puts `policies` in force: every [`PolicyStore::current`] that
+    /// begins after this answers, through any handle onto the same store,
+    /// reads them or a later replacement. A check already reading keeps
+    /// its snapshot. A store with probes runs them against the candidate
+    /// first, in the process that replaces, and refuses it with
+    /// [`PolicyStoreError::Refused`], leaving the policies in force as
+    /// they were (ADR-0022 D97). Replacements are whole sets, and of
+    /// several at once the last to be written is the one in force; none
+    /// is half applied, and none is lost to another's read (ADR-0022
+    /// D98).
+    fn replace(&self, policies: Policies) -> BoxFut<'_, Result<(), PolicyStoreError>>;
 }
 
 /// An in-process policy store whose policies the host replaces at run time.
@@ -261,13 +321,20 @@ impl PolicyStore for MemoryPolicyStore {
         let snapshot = self.live.load_full();
         Box::pin(async move { Ok(snapshot) })
     }
+
+    /// [`MemoryPolicyStore::replace`], its refusal as
+    /// [`PolicyStoreError::Refused`].
+    fn replace(&self, policies: Policies) -> BoxFut<'_, Result<(), PolicyStoreError>> {
+        let done = MemoryPolicyStore::replace(self, policies).map_err(PolicyStoreError::Refused);
+        Box::pin(async move { done })
+    }
 }
 
 /// Evaluates every probe against `candidate`. The raw evaluation errors are
 /// read before the decision is normalized, so a probe whose expected
 /// decision is Deny still refuses a candidate that only reaches Deny by
 /// raising an error.
-fn gate(candidate: &Policies, probes: &[Probe]) -> Result<(), ReplaceError> {
+pub(crate) fn gate(candidate: &Policies, probes: &[Probe]) -> Result<(), ReplaceError> {
     for probe in probes {
         let eval = evaluate(
             candidate,
@@ -299,9 +366,10 @@ fn gate(candidate: &Policies, probes: &[Probe]) -> Result<(), ReplaceError> {
     Ok(())
 }
 
-/// A request a candidate policy set must evaluate without error before
-/// [`MemoryPolicyStore::replace`] puts it in force, optionally with the
-/// decision it must keep.
+/// A request a candidate policy set must evaluate without error before a
+/// store's replacement puts it in force, optionally with the decision it
+/// must keep: [`MemoryPolicyStore::replace`], or [`PolicyStore::replace`]
+/// through a handle the probe is registered on (ADR-0022 D97).
 #[derive(Debug, Clone)]
 pub struct Probe {
     name: String,
@@ -340,8 +408,9 @@ impl Probe {
     }
 }
 
-/// [`MemoryPolicyStore::replace`] refused a candidate; the policies in
-/// force are unchanged.
+/// A probe refused a candidate, in [`MemoryPolicyStore::replace`] or,
+/// carried by [`PolicyStoreError::Refused`], in a store's
+/// [`PolicyStore::replace`]; the policies in force are unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReplaceError {
     /// The probe's request does not fit the candidate's schema, or a policy

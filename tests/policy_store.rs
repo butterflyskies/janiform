@@ -55,6 +55,10 @@ impl PolicyStore for HeldStore {
             snapshot
         })
     }
+
+    fn replace(&self, policies: Policies) -> BoxFut<'_, Result<(), PolicyStoreError>> {
+        PolicyStore::replace(&*self.inner, policies)
+    }
 }
 
 /// The new schema moves `read` onto another resource type, so the old
@@ -239,14 +243,24 @@ fn probes_are_checked_against_the_initial_policies_too() {
     assert!(matches!(err, ReplaceError::ProbeChanged { .. }), "{err:?}");
 }
 
-/// A host's own store. It can only hand out `Policies`, which only
+/// A host's own store, which the host's own code loads, and which
+/// refuses a replacement. It can only hand out `Policies`, which only
 /// `Policies::parse` builds.
 struct HostStore(Arc<Policies>);
+
+/// The host store's refusal of a replacement.
+#[derive(Debug, thiserror::Error)]
+#[error("the host's policies are loaded by the host")]
+struct ReadOnly;
 
 impl PolicyStore for HostStore {
     fn current(&self) -> BoxFut<'_, Result<Arc<Policies>, PolicyStoreError>> {
         let p = self.0.clone();
         Box::pin(async move { Ok(p) })
+    }
+
+    fn replace(&self, _policies: Policies) -> BoxFut<'_, Result<(), PolicyStoreError>> {
+        Box::pin(async { Err(PolicyStoreError::Backend(Box::new(ReadOnly))) })
     }
 }
 
@@ -265,4 +279,84 @@ async fn case_5g_a_host_store_serves_validated_policies() {
         .await
         .unwrap();
     assert_eq!(edit.decision, Deny);
+}
+
+/// A policy set keeps the two sources it was parsed from, byte for byte,
+/// whitespace, comments and non-ASCII text included: they are what a
+/// durable store keeps and parses again (ADR-0021 D90).
+#[test]
+fn a_policy_set_keeps_its_sources_byte_for_byte() {
+    let src = "// ノート\npermit(principal, action == Action::\"read\", resource)\n  when { principal.subject == \"ålice ☃\" };\n";
+    let p = Policies::parse(src, SCHEMA).unwrap();
+    assert_eq!(p.policy_source(), src);
+    assert_eq!(p.schema_source(), SCHEMA);
+}
+
+/// Through the trait, the memory store's `replace` puts a set in force for
+/// the next `current`, and a probe's refusal is `Refused`, carrying the
+/// memory store's own `ReplaceError`, with the policies in force unchanged.
+#[tokio::test]
+async fn the_trait_s_replace_is_the_memory_store_s_and_refuses_as_it_does() {
+    let store: Arc<dyn PolicyStore> = Arc::new(
+        MemoryPolicyStore::new(policies(PERMIT_ALICE))
+            .with_probes(vec![probe("alice reads", "alice").must_hold(Allow)])
+            .unwrap(),
+    );
+    let kept = format!("{PERMIT_ALICE}// kept\n");
+    store.replace(policies(&kept)).await.unwrap();
+    let before = store.current().await.unwrap();
+    assert_eq!(before.policy_source(), kept);
+    let err = store.replace(policies("")).await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            PolicyStoreError::Refused(ReplaceError::ProbeChanged { probe, .. }) if probe == "alice reads"
+        ),
+        "{err:?}"
+    );
+    assert!(Arc::ptr_eq(&before, &store.current().await.unwrap()));
+}
+
+/// A check against the SQLite policy store makes no decision while the
+/// store holds nothing, decides once a set is in force, and makes none
+/// again once the store cannot be read: an unreadable store fails the
+/// check, never falling back to the set it read last (ADR-0022 D96).
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_check_on_an_empty_or_closed_sqlite_policy_store_makes_no_decision() {
+    let dir = std::env::temp_dir().join(format!(
+        "janiform-policy-store-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let file = janiform::SqliteConfig::new(dir.join("policies.db"))
+        .open()
+        .await
+        .unwrap();
+    let store = Arc::new(file.policy_store());
+    let jf = janiform(store.clone());
+    let alice = caller("alice");
+    let err = jf
+        .check(&alice, &read(), &folder("n1"), &Facts::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CheckError::PolicyStore(PolicyStoreError::Empty)),
+        "{err:?}"
+    );
+    PolicyStore::replace(&*store, policies(PERMIT_ALICE))
+        .await
+        .unwrap();
+    assert_eq!(decide(&jf, &alice, "n1").await, Allow);
+    file.close().await.unwrap();
+    let err = jf
+        .check(&alice, &read(), &folder("n1"), &Facts::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CheckError::PolicyStore(PolicyStoreError::Backend(_))),
+        "{err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

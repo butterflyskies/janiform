@@ -283,20 +283,27 @@ here weakens what a refusal, a forged logout or a full table may change.
     `tests/check_facts.rs`).
 30. **One snapshot per check; a change takes effect at the next check.**
     `PolicyStore::current()` is read once per check, and the check decides
-    on that snapshot of policies and schema. `MemoryPolicyStore::replace`
-    affects the next check, never one already reading, and needs no new
-    login (ADR-0007, "One snapshot per check" and Consequences;
-    `with_policies` docs in `src/check.rs`; `docs/design.md`, "Policy";
-    tests `case_5_*` and `case_5b_*` in `tests/policy_store.rs`).
+    on that snapshot of policies and schema. `MemoryPolicyStore::replace`,
+    and `PolicyStore::replace` on every store janiform ships, affects the
+    next check, never one already reading, on every instance (ADR-0022
+    D95), and needs no new login (ADR-0007, "One snapshot per check" and
+    Consequences; `with_policies` docs in `src/check.rs`; `docs/design.md`,
+    "Policy"; tests `case_5_*` and `case_5b_*` in `tests/policy_store.rs`).
 31. **The probe gate.** `replace` refuses a candidate when a probe's request
     does not fit its schema, a probe raises an evaluation error, or a
     probe's required decision is not met, and the live set is then
-    unchanged. `with_probes` runs the same gate on the set the store already
-    holds. The gate reads Cedar's raw errors before the decision is
-    normalized, so a candidate that reaches `Deny` only by erroring does not
-    pass a probe that expects `Deny` (ADR-0007, "Probe gate"; `gate` in
-    `src/policy.rs`; tests `case_5d_*` to `case_5f_*` and
-    `probes_are_checked_against_the_initial_policies_too`).
+    unchanged. `MemoryPolicyStore::with_probes` runs the same gate on the
+    set the store already holds; `SqlitePolicyStore::with_probes` and
+    `PostgresPolicyStore::with_probes` do not, since reading the stored set
+    is a call on the store, and every store gates only the replacements
+    made through the handle that holds the probes (ADR-0022 D97). The gate
+    reads Cedar's raw errors before the decision is normalized, so a
+    candidate that reaches `Deny` only by erroring does not pass a probe
+    that expects `Deny` (ADR-0007, "Probe gate"; `gate` in
+    `src/policy.rs`; tests `case_5d_*` to `case_5f_*`,
+    `probes_are_checked_against_the_initial_policies_too`, and
+    `a_probe_refuses_a_candidate_and_the_set_in_force_stays` in
+    `tests/sqlite_store.rs` and `tests/postgres_store.rs`).
 32. **A check is an audit point, and an unaudited Allow is never
     returned.** Each check emits one `janiform::audit` event with
     `point = "check"`, carrying the caller, the action and resource ids and
@@ -386,8 +393,10 @@ src/lib.rs        Janiform handle: new(), with_clock(), layer(), resource_server
                   BoxFut; re-exports
                   (with_policies() and check() are on the handle, in check.rs)
 src/principal.rs  Principal, SubjectId, IssuerId, SessionId (redacted Debug)
-src/session.rs    SessionStore trait, SessionRecord (is_live_at, principal), StoreError,
-                  MemorySessionStore (in-process; tests and examples)
+src/session.rs    SessionStore trait (keyed by SessionDigest, never the id; ADR-0021
+                  D92), SessionRecord (is_live_at, principal(&id)), StoreError,
+                  MemorySessionStore (in-process; tests and examples);
+                  src/session/contract.rs: session_store_contract
 src/layer.rs      PrincipalLayer/PrincipalService (session or bearer source), SESSION_COOKIE,
                   Principal extractor (PrincipalRejection), require_principal():
                   RequirePrincipalLayer/RequirePrincipalService (ADR-0009)
@@ -421,19 +430,22 @@ src/grants.rs     GrantStore (use_assertion, charge_issuance; put_code, take_cod
 src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   PostgresConfig (URL, schema, pool, timeouts; migrate),
                   PostgresError, one transaction per call (Db::transact);
-                  src/postgres/ holds PostgresGrantStore, PostgresSigningKeyStore
-                  and the version-1 schema (ADR-0012)
+                  src/postgres/ holds PostgresGrantStore, PostgresSigningKeyStore,
+                  PostgresSessionStore, PostgresPolicyStore and the schema,
+                  versions 1 and 2 (ADR-0012, ADR-0021 D90)
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   instants as seconds and nanoseconds, keys as SHA-256 digests,
                   ids as their UTF-8 bytes (id_text), scopes as JSON text,
-                  the key ring's generation as its 64 bits; Undecodable. Compiled under either SQL
-                  store's feature, `postgres` or `sqlite`
+                  the key ring's generation as its 64 bits; a session's columns and
+                  a policy store's parsed copy (PolicyCache); Undecodable. Compiled
+                  under either SQL store's feature, `postgres` or `sqlite`
 src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-0019 D78):
                   SqliteConfig (path, deadline; open, migrate), SqliteStore (one
                   connection, no pool; close), SqliteError, one BEGIN IMMEDIATE
                   transaction per call (Db::transact); src/sqlite/ holds
-                  SqliteGrantStore, SqliteSigningKeyStore, the version-1 schema and
-                  the unit tests that need the crate's insides
+                  SqliteGrantStore, SqliteSigningKeyStore, SqliteSessionStore,
+                  SqlitePolicyStore, the schema, versions 1 and 2, and the unit tests
+                  that need the crate's insides
 src/token.rs      the authorization server's routes for compose(), built through
                   a route table of cookie-free and cookie routes (D45): /token
                   (client credentials, private_key_jwt, the issuance charge and
@@ -466,9 +478,11 @@ src/check.rs      Action, Resource, EntityRef, FactValue, Facts (entity_of), Dec
                   Checked, CheckError; principal-to-Cedar mapping, evaluate (deny on
                   error); Janiform::with_policies(), Janiform::check() and its audit
                   event and record
-src/policy.rs     Policies (parse: strict validation, reserved Janiform namespace),
-                  PolicyError, PolicyStore trait, PolicyStoreError, MemoryPolicyStore
-                  (ArcSwap; replace, with_probes), Probe, ReplaceError, the probe gate
+src/policy.rs     Policies (parse: strict validation, reserved Janiform namespace;
+                  policy_source, schema_source), PolicyError, PolicyStore trait
+                  (current, replace), PolicyStoreError, MemoryPolicyStore (ArcSwap;
+                  replace, with_probes), Probe, ReplaceError, the probe gate;
+                  src/policy/contract.rs: policy_store_contract
 tests/common/     shared harness: mod.rs (host App, Browser, counting Store),
                   dex.rs (pinned Dex process), fake_idp.rs (controlled provider for
                   negatives and key rotation; mints access tokens), bearer.rs (a
@@ -481,7 +495,9 @@ docs/design.md    design direction: concerns, host/janiform split, audit boundar
 docs/authorization-server.md  design for #25 (janiform issues access tokens);
                   built through increment 5, increment 6 in progress
 docs/runbooks/    operator and integrator runbooks, one per deployment shape
-docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (proposed, #25)
+docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (proposed, #25);
+                  ADR-0019 to ADR-0022 (proposed: the SQLite store, the management
+                  surface, what a shipped store keeps, the policy store's write side)
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI

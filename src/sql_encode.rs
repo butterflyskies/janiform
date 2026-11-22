@@ -5,16 +5,23 @@
 //! their UTF-8 bytes, so one holding a NUL is kept; scopes as
 //! JSON text, in the order given; a `u64` compared only for equality as
 //! its 64 bits. Nothing here is Postgres's own: the SQLite store keeps
-//! the same shapes.
+//! the same shapes. A session's columns and a policy store's parsed copy
+//! are here too, so the two session stores and the two policy stores read
+//! and write alike.
 //!
 //! Shared by the SQL stores, so it lives beside them rather than inside
 //! one: `lib.rs` compiles it under either SQL store's feature, `postgres`
 //! or `sqlite`. It needs no driver; a store turns [`Undecodable`] into its
 //! own error.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use sha2::Digest as _;
+
+use crate::policy::Policies;
+use crate::principal::{IssuerId, SubjectId};
+use crate::session::{SessionDigest, SessionRecord};
 
 /// A stored value could not be read back as what it should be, or a value
 /// could not be put in the shape a column holds. It names the value's
@@ -153,6 +160,108 @@ pub(crate) fn bits(n: u64) -> i64 {
 /// suffices, since a count that reaches it refuses.
 pub(crate) fn limit(cap: usize) -> i64 {
     i64::try_from(cap).unwrap_or(i64::MAX)
+}
+
+/// A session's columns, as both SQL stores keep them (ADR-0021 D92): the
+/// digest of its id, never the id, as the key; the issuer and subject as
+/// their bytes; the expiry and the `auth_time` as instants.
+pub(crate) struct SessionColumns<'a> {
+    pub(crate) digest: &'a [u8],
+    pub(crate) issuer: &'a [u8],
+    pub(crate) subject: &'a [u8],
+    pub(crate) expires: (i64, i32),
+    pub(crate) auth: (Option<i64>, Option<i32>),
+}
+
+/// The columns `rec` is kept in.
+pub(crate) fn session_columns(rec: &SessionRecord) -> Result<SessionColumns<'_>, Undecodable> {
+    Ok(SessionColumns {
+        digest: rec.digest.as_bytes(),
+        issuer: rec.issuer.as_str().as_bytes(),
+        subject: rec.subject.as_str().as_bytes(),
+        expires: split(rec.expires_at)?,
+        auth: split_opt(rec.auth_time)?,
+    })
+}
+
+/// The session [`session_columns`] kept under `digest`.
+pub(crate) fn session_record(
+    digest: SessionDigest,
+    issuer: Vec<u8>,
+    subject: Vec<u8>,
+    expires: (i64, i32),
+    auth: (Option<i64>, Option<i32>),
+) -> Result<SessionRecord, Undecodable> {
+    Ok(SessionRecord {
+        digest,
+        issuer: IssuerId::new(id_text(issuer)?),
+        subject: SubjectId::new(id_text(subject)?),
+        expires_at: join(expires.0, expires.1)?,
+        auth_time: join_opt(auth.0, auth.1)?,
+    })
+}
+
+/// The generation a policy replacement writes: one past the stored one,
+/// added here and bound, never computed by SQL (ADR-0019 D80), and refused
+/// past what a `bigint` holds rather than wrapped.
+pub(crate) fn next_policy_generation(stored: i64) -> Result<i64, Undecodable> {
+    stored
+        .checked_add(1)
+        .ok_or(Undecodable("a policy generation past what a bigint holds"))
+}
+
+/// One handle's parsed copy of the stored policies, by the generation it
+/// was read at. A SQL policy store reads the stored generation on every
+/// `current`, so a set another instance put in force is read at the next
+/// one; the sources are read and parsed again only when the generation
+/// has moved (ADR-0022 D95: the bound on deciding on a replaced set is
+/// zero).
+///
+/// It assumes a generation always names the same sources, which holds
+/// while the generation only moves forward. A restore to an older backup,
+/// followed by replacements up to a generation a handle had parsed, would
+/// break it: the runbooks' restart of every instance after a restore
+/// empties every handle's copy (ADR-0022 D95).
+#[derive(Debug, Default)]
+pub(crate) struct PolicyCache(std::sync::Mutex<Option<(i64, Arc<Policies>)>>);
+
+impl PolicyCache {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<(i64, Arc<Policies>)>> {
+        // A panic while holding the lock cannot leave it half-updated:
+        // every critical section is a single read or store.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The set parsed at `generation`, if this handle holds it.
+    pub(crate) fn at(&self, generation: i64) -> Option<Arc<Policies>> {
+        match &*self.held() {
+            Some((g, p)) if *g == generation => Some(p.clone()),
+            _ => None,
+        }
+    }
+
+    /// The set stored at `generation`, parsed from its sources, and kept;
+    /// `None` when nothing is stored. Sources that no longer parse are
+    /// undecodable, never an empty set.
+    pub(crate) fn parse(
+        &self,
+        generation: i64,
+        policy: Option<String>,
+        schema: Option<String>,
+    ) -> Result<Option<Arc<Policies>>, Undecodable> {
+        let (policy, schema) = match (policy, schema) {
+            (None, None) => return Ok(None),
+            (Some(p), Some(s)) => (p, s),
+            _ => return Err(Undecodable("the stored policies, half written")),
+        };
+        let parsed = Arc::new(
+            Policies::parse(&policy, &schema).map_err(|_| Undecodable("the stored policies"))?,
+        );
+        *self.held() = Some((generation, parsed.clone()));
+        Ok(Some(parsed))
+    }
 }
 
 #[cfg(test)]

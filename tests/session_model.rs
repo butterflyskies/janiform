@@ -30,7 +30,8 @@ use axum::Router;
 use http::{header, Request, StatusCode};
 use janiform::{
     AuditMode, Config, IssuerId, Janiform, ManualClock, MemorySessionStore, Principal,
-    ProviderConfig, SessionId, SessionRecord, SessionStore, SubjectId, SESSION_COOKIE,
+    ProviderConfig, SessionDigest, SessionId, SessionRecord, SessionStore, SubjectId,
+    SESSION_COOKIE,
 };
 use proptest::prelude::*;
 use tower::ServiceExt;
@@ -122,7 +123,7 @@ const ISSUER: &str = "https://idp.test";
 /// The session the test stores for caller `i`.
 fn record(i: usize, expires: u64) -> SessionRecord {
     SessionRecord {
-        id: SessionId::new(format!("s-{i}")),
+        digest: SessionDigest::of(&SessionId::new(format!("s-{i}"))),
         subject: SubjectId::new(format!("user-{i}")),
         issuer: IssuerId::new(ISSUER),
         expires_at: at(expires),
@@ -184,7 +185,7 @@ async fn run(expiries: Vec<u64>, steps: Vec<Step>) -> Result<(), TestCaseError> 
             Step::Revoke(i) => {
                 revoked[i] = true;
                 store
-                    .revoke(SessionId::new(format!("s-{i}")))
+                    .revoke(SessionDigest::of(&SessionId::new(format!("s-{i}"))))
                     .await
                     .unwrap();
             }
