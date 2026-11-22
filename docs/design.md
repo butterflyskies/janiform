@@ -69,8 +69,9 @@ The host supplies the things only it can know or own:
   and signing keys sit behind traits.
   The host may bring its own backend for any of them. janiform ships an
   in-process store for each, and SQLite and Postgres stores for all four
-  (built; ADR-0021 D90, ADR-0022 for the policy store's write side); a
-  lookup of a person's sessions is planned (ADR-0021, card P2).
+  (built; ADR-0021 D90, ADR-0022 for the policy store's write side),
+  with a lookup of a person's sessions, `SessionStore::sessions_of`
+  (built, #122; ADR-0021, card P2).
 - **Domain facts.** Resource ownership, tenant membership and other facts
   about the application's data come from the host. The host does not
   implement policy machinery; it hands janiform the facts a decision needs.
@@ -263,6 +264,7 @@ Each item below is planned: none of it exists on `main`.
 - Audit delivery beyond the contract above: retrying and buffering in the
   sink.
 - The admin router's endpoints (ADR-0020; janiform#90). The write side
-  of the policy store, card P1, is built (ADR-0022, #108); a lookup of a
-  person's sessions, card P2, is not.
+  of the policy store, card P1, is built (ADR-0022, #108), and so is a
+  lookup of a person's sessions, card P2 (#122); `revoke_subject`
+  ending those sessions itself is not.
 - More than one required scope for a resource (ADR-0015).

@@ -7,6 +7,27 @@ release has to change.
 ## Unreleased
 
 ### Added
+- `SessionStore::sessions_of(issuer, subject)`, a lookup of a person's
+  sessions (#122; ADR-0021 D90, card P2): the digests of every session
+  stored for that person, in one read, never their ids (D92), so a host
+  ends each with `revoke(digest)`. The memory, SQLite and Postgres
+  stores implement it, and `session_store_contract` gains three cases
+  for it (a person's sessions found and no one else's, by issuer and
+  subject together; each digest answered revokes its session; a record
+  saved again as another person's follows that person), with the
+  restart case reading it after the reopen. `Janiform::revoke_subject`
+  does not call it: revoking a person still leaves their sessions, which
+  a host ends through the store (the runbooks, "Revoke a person"). The
+  call on the store writes no audit record. Provisional.
+- Schema version 3, on both SQL backends (#122; ADR-0021 D90, D91):
+  each session row carries a person digest, `person_h`, the key the
+  grant stores keep the same principal under, with an index the lookup
+  reads; the ids stay beside it, as `load` reads them back. `migrate()`
+  fills it for the sessions already stored, in Rust on SQLite and with
+  `sha256()` in SQL on Postgres, the same bytes. It only adds and keeps
+  version 1's floor: a version-2 janiform still runs on a version-3
+  schema, and a session it writes there, with no person digest, is
+  still found by its issuer and subject.
 - Sessions and policies in both durable stores (#108; ADR-0021 D90):
   `SqliteStore::session_store()` and `policy_store()`, on the file's
   one connection, and `PostgresConfig::session_store()` and
@@ -67,7 +88,7 @@ release has to change.
   `with_connection_deadline`) for the connection
   (`SqliteError::Deadline`). The file records its schema version and
   floor as the Postgres schema does (`SQLITE_SCHEMA_VERSION`, 1 when
-  this entry was written, 2 since #108);
+  this entry was written, 2 since #108, 3 since #122);
   `SqliteConfig::migrate()` is the upgrade, run with janiform stopped,
   and an open refuses a file behind it (`SqliteError::Behind`), one
   whose floor is above it (`SqliteError::BelowFloor`), and one holding
@@ -692,6 +713,19 @@ release has to change.
   `MemoryPolicyStore::replace` is unchanged; the trait's calls it.
   `PolicyStoreError` gains `Empty` and `Refused`: a host that matches it
   exhaustively adds the arms.
+- `SessionStore` gains a required method, `sessions_of(issuer,
+  subject)` (#122; ADR-0021 D90): a host's own session store answers
+  the digests of that person's sessions, matching issuer and subject
+  together, and no session revoked before the call.
+- Schema version 3, on both SQL backends (#122; ADR-0021 D91): a SQLite
+  file or Postgres schema at version 2 is refused (`Behind`) until
+  `migrate()` runs. The floor stays at 1, so no instance needs stopping
+  for Postgres, and a version-2 janiform may run beside the migrated
+  schema; a SQLite file is migrated with janiform stopped, as always.
+  A session a version-2 janiform saves again under the same digest as
+  another person's keeps the old person digest, and the lookup misses
+  it for the new person until a version-3 janiform saves it again;
+  janiform's own callback never saves twice under one digest.
 - Schema version 2, on both SQL backends (#108; ADR-0021 D91): a SQLite
   file or Postgres schema made by an earlier build of this release is
   at version 1, and a store of this one refuses it (`Behind`) until

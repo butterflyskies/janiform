@@ -492,6 +492,12 @@ impl Janiform {
     /// store's record. A `Revoke` record follows the
     /// revocation (D27).
     ///
+    /// It does not end the person's browser sessions: it never calls the
+    /// session store. A host that wants them ended finds them with
+    /// [`SessionStore::sessions_of`] and revokes each digest on the
+    /// session store itself, which writes no audit record (ADR-0021 D90;
+    /// ADR-0020, fact 1).
+    ///
     /// # Errors
     ///
     /// [`RevokeError::NotConfigured`] without

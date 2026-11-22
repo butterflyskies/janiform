@@ -27,8 +27,24 @@ floor (D91): the first version that moves. `PolicyStore` gained
 replaced set is zero, since every `current` of a SQL policy store reads
 the stored generation; a store that cannot be read fails the check, as
 before; probes gate only the replacements made through the handle that
-holds them, in its process. Lookup by person (P2), the
-export (P5) and D93's pending logins and authorizations are not built.
+holds them, in its process. The export (P5) and D93's pending logins
+and authorizations are not built.
+
+**Status note, janiform#122, not an amendment of the decisions below:**
+the lookup by person (D90, card P2) is built as
+`SessionStore::sessions_of(issuer, subject)`, in the three backends,
+with cases in `session_store_contract`. It answers `SessionDigest`s,
+never ids, so each revokes one session and none signs anyone in (D92).
+It came to both SQL backends as schema version 3, which adds a person
+digest to each session row, the grant stores' key of the same
+principal, with an index, and fills it for the rows already there: in
+Rust on SQLite, with `sha256()` in SQL on Postgres. Version 3 only adds
+and keeps version 1's floor (D91); its column may be empty, as a
+version-2 janiform writes a session, and the lookup then reads that
+row by its issuer and subject. `Janiform::revoke_subject` does not call
+the lookup: D90 makes it possible for revoking a person to end their
+sessions, and whether the handle's act does so, and how, is left to
+the act's own design (ADR-0020 D84, D85; janiform#122).
 
 One rule runs under all of it: until janiform is announced and
 recorded as live, a change breaks nothing for anyone, because

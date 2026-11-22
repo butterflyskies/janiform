@@ -172,7 +172,8 @@ planned, meaning it is designed or tracked and does not exist on `main`.
 | Postgres grant and signing-key stores, behind `postgres` | built | #88 |
 | Embedded SQLite grant and signing-key stores, behind `sqlite`, on by default | built | #72, ADR-0019 |
 | Durable (SQLite and Postgres) stores for sessions and policies: sessions keyed by the cookie's digest, and the policy store's write side | built | #108, ADR-0021, ADR-0022 |
-| A lookup of a person's sessions, so revoking a person ends them (card P2) | planned | ADR-0021, #90 |
+| A lookup of a person's sessions by issuer and subject, answering digests a host revokes one by one (card P2) | built | #122, ADR-0021 D90 |
+| Revoking a person ends their sessions too (`revoke_subject`) | planned | ADR-0020, ADR-0021 D90 |
 | Pending logins and pending authorizations in the stores | planned | ADR-0021 D93 |
 | An owner task that refreshes each key set | planned | #50, ADR-0018 |
 | Authorization server, increment 7: mTLS and certificate-bound tokens | planned | authorization-server.md |

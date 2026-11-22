@@ -394,7 +394,8 @@ src/lib.rs        Janiform handle: new(), with_clock(), layer(), resource_server
                   (with_policies() and check() are on the handle, in check.rs)
 src/principal.rs  Principal, SubjectId, IssuerId, SessionId (redacted Debug)
 src/session.rs    SessionStore trait (keyed by SessionDigest, never the id; ADR-0021
-                  D92), SessionRecord (is_live_at, principal(&id)), StoreError,
+                  D92; sessions_of, the lookup by person, D90), SessionRecord
+                  (is_live_at, principal(&id)), StoreError,
                   MemorySessionStore (in-process; tests and examples);
                   src/session/contract.rs: session_store_contract
 src/layer.rs      PrincipalLayer/PrincipalService (session or bearer source), SESSION_COOKIE,
@@ -432,11 +433,12 @@ src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   PostgresError, one transaction per call (Db::transact);
                   src/postgres/ holds PostgresGrantStore, PostgresSigningKeyStore,
                   PostgresSessionStore, PostgresPolicyStore and the schema,
-                  versions 1 and 2 (ADR-0012, ADR-0021 D90)
+                  versions 1 to 3 (ADR-0012, ADR-0021 D90)
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   instants as seconds and nanoseconds, keys as SHA-256 digests,
                   ids as their UTF-8 bytes (id_text), scopes as JSON text,
-                  the key ring's generation as its 64 bits; a session's columns and
+                  the key ring's generation as its 64 bits; a session's columns, its
+                  person digest (person_key, the grant stores' principal key) and
                   a policy store's parsed copy (PolicyCache); Undecodable. Compiled
                   under either SQL store's feature, `postgres` or `sqlite`
 src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-0019 D78):
@@ -444,7 +446,7 @@ src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-00
                   connection, no pool; close), SqliteError, one BEGIN IMMEDIATE
                   transaction per call (Db::transact); src/sqlite/ holds
                   SqliteGrantStore, SqliteSigningKeyStore, SqliteSessionStore,
-                  SqlitePolicyStore, the schema, versions 1 and 2, and the unit tests
+                  SqlitePolicyStore, the schema, versions 1 to 3, and the unit tests
                   that need the crate's insides
 src/token.rs      the authorization server's routes for compose(), built through
                   a route table of cookie-free and cookie routes (D45): /token
