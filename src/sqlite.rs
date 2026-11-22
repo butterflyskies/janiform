@@ -1,11 +1,13 @@
-//! The embedded SQLite grant and key stores (#72, increment 6b of #25;
-//! ADR-0019), behind the `sqlite` feature, which is on by default (D78).
+//! The embedded SQLite stores (#72, increment 6b of #25; ADR-0019): grants,
+//! signing keys, sessions and policies (ADR-0021 D90), behind the
+//! `sqlite` feature, which is on by default (D78).
 //!
 //! The host names a file ([`SqliteConfig::new`]) and nothing else: no URL,
 //! no connect options (invariant 56). [`SqliteConfig::open`] opens it once,
 //! on one connection held for the store's life, and hands out every store
 //! the file holds on that connection ([`SqliteStore::grant_store`],
-//! [`SqliteStore::signing_key_store`]); there is no pool (D79).
+//! [`SqliteStore::signing_key_store`], [`SqliteStore::session_store`],
+//! [`SqliteStore::policy_store`]); there is no pool (D79).
 //!
 //! The file is the host's one instance's alone, by SQLite's own lock: the
 //! connection sets `locking_mode = EXCLUSIVE` before `journal_mode = WAL`,
@@ -48,16 +50,21 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 mod grants;
 mod keys;
+mod policies;
 mod schema;
+mod sessions;
 
 pub use grants::SqliteGrantStore;
 pub use keys::SqliteSigningKeyStore;
+pub use policies::SqlitePolicyStore;
+pub use sessions::SqliteSessionStore;
 
 /// The version of the schema this janiform's SQLite stores read and
 /// write. The file records its version and its floor, the oldest janiform
 /// version that can run on it, and a store opens a file when floor ≤ this
-/// version ≤ the file's version (ADR-0021 D91).
-pub const SQLITE_SCHEMA_VERSION: i32 = 1;
+/// version ≤ the file's version (ADR-0021 D91). Version 2 adds the session
+/// and policy stores and keeps version 1's floor.
+pub const SQLITE_SCHEMA_VERSION: i32 = 2;
 
 /// How long a store's call waits for the one connection, behind the calls
 /// queued before it, unless the host sets it
@@ -599,6 +606,20 @@ impl SqliteStore {
     /// and in every copy of it (ADR-0012).
     pub fn signing_key_store(&self) -> SqliteSigningKeyStore {
         SqliteSigningKeyStore::new(self.db.clone())
+    }
+
+    /// The session store in this file, on its one connection. It keeps
+    /// each session under the digest of its id, never the id (ADR-0021
+    /// D92).
+    pub fn session_store(&self) -> SqliteSessionStore {
+        SqliteSessionStore::new(self.db.clone())
+    }
+
+    /// The policy store in this file, on its one connection, with no
+    /// probes ([`SqlitePolicyStore::with_probes`]). It answers
+    /// [`crate::PolicyStoreError::Empty`] until a set is put in force.
+    pub fn policy_store(&self) -> SqlitePolicyStore {
+        SqlitePolicyStore::new(self.db.clone())
     }
 
     /// Closes the connection, once every call queued before has run, and

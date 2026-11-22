@@ -313,11 +313,23 @@ fn the_store_holds_one_connection_and_no_pool() {
         let _: &bool = open;
         let _: &Option<&'static str> = gone;
     }
-    fn stores(store: &SqliteStore, grants: &SqliteGrantStore, keys: &SqliteSigningKeyStore) {
+    fn stores(
+        store: &SqliteStore,
+        grants: &SqliteGrantStore,
+        keys: &SqliteSigningKeyStore,
+        sessions: &SqliteSessionStore,
+        policies: &SqlitePolicyStore,
+    ) {
         let SqliteStore { db: a } = store;
         let SqliteGrantStore { db: b, caps: _ } = grants;
         let SqliteSigningKeyStore { db: c } = keys;
-        let _: [&Db; 3] = [a, b, c];
+        let SqliteSessionStore { db: d } = sessions;
+        let SqlitePolicyStore {
+            db: e,
+            cache: _,
+            probes: _,
+        } = policies;
+        let _: [&Db; 5] = [a, b, c, d, e];
     }
     let _ = (db, state, stores);
 }
@@ -466,8 +478,54 @@ async fn traced_keys(dir: PathBuf) -> Result<ContractStores<dyn SigningKeyStore>
     }))
 }
 
-/// No bare `BEGIN` is sent: every transaction the store starts while both
-/// contracts run, the restart cases included, is `BEGIN IMMEDIATE`, read
+/// As [`traced_grants`], for the session store.
+async fn traced_sessions(
+    dir: PathBuf,
+) -> Result<ContractStores<dyn crate::SessionStore>, SqliteError> {
+    let config = SqliteConfig::new(dir.join(format!("{:016x}.db", rand::random::<u64>())))
+        .with_connection_deadline(CONTRACT_DEADLINE);
+    let store = config.open().await?;
+    trace(&store).await;
+    let handles = |store: &SqliteStore| -> [Arc<dyn crate::SessionStore>; 2] {
+        [
+            Arc::new(store.session_store()),
+            Arc::new(store.session_store()),
+        ]
+    };
+    let first = handles(&store);
+    Ok(ContractStores::new(first).with_reopen(move || async move {
+        store.close().await?;
+        let again = config.open().await?;
+        trace(&again).await;
+        Ok::<_, SqliteError>(handles(&again))
+    }))
+}
+
+/// As [`traced_grants`], for the policy store.
+async fn traced_policies(
+    dir: PathBuf,
+) -> Result<ContractStores<dyn crate::PolicyStore>, SqliteError> {
+    let config = SqliteConfig::new(dir.join(format!("{:016x}.db", rand::random::<u64>())))
+        .with_connection_deadline(CONTRACT_DEADLINE);
+    let store = config.open().await?;
+    trace(&store).await;
+    let handles = |store: &SqliteStore| -> [Arc<dyn crate::PolicyStore>; 2] {
+        [
+            Arc::new(store.policy_store()),
+            Arc::new(store.policy_store()),
+        ]
+    };
+    let first = handles(&store);
+    Ok(ContractStores::new(first).with_reopen(move || async move {
+        store.close().await?;
+        let again = config.open().await?;
+        trace(&again).await;
+        Ok::<_, SqliteError>(handles(&again))
+    }))
+}
+
+/// No bare `BEGIN` is sent: every transaction the store starts while the
+/// four contracts run, the restart cases included, is `BEGIN IMMEDIATE`, read
 /// from the statements SQLite itself runs (ADR-0019 D80). The control
 /// shows the check sees a bare one: a plain `BEGIN` sent on a traced
 /// connection is caught. The open's own read is not traced (the trace is
@@ -479,6 +537,10 @@ async fn every_transaction_the_store_begins_is_immediate() {
     let got = crate::grant_store_contract(|| traced_grants(dir.0.clone()), CAPS).await;
     assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
     let got = crate::signing_key_store_contract(|| traced_keys(dir.0.clone())).await;
+    assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+    let got = crate::session_store_contract(|| traced_sessions(dir.0.clone())).await;
+    assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+    let got = crate::policy_store_contract(|| traced_policies(dir.0.clone())).await;
     assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
     let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let (bare, begins) = bare_begins(&seen);
@@ -509,6 +571,8 @@ fn the_only_begin_the_store_writes_is_immediate() {
         ("sqlite.rs", include_str!("../sqlite.rs")),
         ("grants.rs", include_str!("grants.rs")),
         ("keys.rs", include_str!("keys.rs")),
+        ("sessions.rs", include_str!("sessions.rs")),
+        ("policies.rs", include_str!("policies.rs")),
         ("schema.rs", include_str!("schema.rs")),
     ] {
         let begins = source.matches("\"BEGIN").count();
@@ -1000,3 +1064,233 @@ async fn a_closed_store_answers_closed_and_its_file_opens_again() {
 }
 
 use base64::Engine as _;
+
+// ----- Version 2: sessions and policies (ADR-0021 D90, D91) -----
+
+/// A file at `path` as version 1's janiform made it: version 1's tables
+/// and rows, recording version 1 and its floor, made on a plain connection
+/// that is closed before the test opens the file.
+async fn made_at_version_1(path: &std::path::Path) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .busy_timeout(Duration::ZERO)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::raw_sql(schema::VERSION_TABLE)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    for statement in schema::V1 {
+        sqlx::raw_sql(*statement).execute(&mut conn).await.unwrap();
+    }
+    sqlx::query("INSERT INTO schema_version (id, version, floor) VALUES (1, 1, 1)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+}
+
+/// A version-1 file opened, migrated and opened again: the open refuses it
+/// and names `migrate`, which records version 2 with version 1's floor and
+/// keeps what the file held; then the new stores run on it (ADR-0021
+/// D91, "What proves it").
+#[tokio::test]
+async fn a_file_at_version_1_migrates_to_2_and_keeps_what_it_held() {
+    let dir = Scratch::new();
+    let path = dir.file();
+    made_at_version_1(&path).await;
+    let held = big_ring(7, 2);
+    {
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("UPDATE key_ring SET generation = 7, ring = $1 WHERE id = 1")
+            .bind(serde_json::to_string(&held).unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
+    let config = SqliteConfig::new(&path);
+    let e = config.open().await.map(|_| ()).unwrap_err();
+    assert!(matches!(e, SqliteError::Behind { version: 1 }), "{e:?}");
+    assert!(e.to_string().contains("SqliteConfig::migrate()"), "{e}");
+    config.migrate().await.unwrap();
+    let store = config.open().await.unwrap();
+    assert_eq!(
+        (
+            scalar(&store, "SELECT version FROM schema_version").await,
+            scalar(&store, "SELECT floor FROM schema_version").await
+        ),
+        (2, 1)
+    );
+    assert_eq!(store.signing_key_store().load().await.unwrap(), held);
+    let policies = store.policy_store();
+    assert!(matches!(
+        crate::PolicyStore::current(&policies).await,
+        Err(crate::PolicyStoreError::Empty)
+    ));
+    store.close().await.unwrap();
+}
+
+/// A grant store and a key store on a file made at version 1 and migrated
+/// to 2 each pass their contract, the restart case included: version 2
+/// takes nothing version 1's stores read or write (ADR-0021 D91, "What
+/// proves it").
+#[tokio::test]
+async fn the_version_1_contracts_pass_on_a_file_migrated_to_2() {
+    let dir = Scratch::new();
+    let migrated = |dir: PathBuf| async move {
+        let path = dir.join(format!("{:016x}.db", rand::random::<u64>()));
+        made_at_version_1(&path).await;
+        let config = SqliteConfig::new(&path).with_connection_deadline(CONTRACT_DEADLINE);
+        config.migrate().await?;
+        Ok::<_, SqliteError>(config)
+    };
+    let got = crate::grant_store_contract(
+        || {
+            let dir = dir.0.clone();
+            async move {
+                let config = migrated(dir).await?;
+                let store = config.open().await?;
+                let handles = |store: &SqliteStore| -> [Arc<dyn GrantStore>; 2] {
+                    let one = || {
+                        Arc::new(
+                            store
+                                .grant_store()
+                                .with_caps(CAPS.codes_per_client, CAPS.grants)
+                                .with_principal_code_cap(CAPS.codes_per_principal)
+                                .with_principal_total_code_cap(CAPS.codes_per_principal_total),
+                        ) as Arc<dyn GrantStore>
+                    };
+                    [one(), one()]
+                };
+                let first = handles(&store);
+                Ok::<_, SqliteError>(ContractStores::new(first).with_reopen(move || async move {
+                    store.close().await?;
+                    let again = config.open().await?;
+                    Ok::<_, SqliteError>(handles(&again))
+                }))
+            }
+        },
+        CAPS,
+    )
+    .await;
+    assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+    let got = crate::signing_key_store_contract(|| {
+        let dir = dir.0.clone();
+        async move {
+            let config = migrated(dir).await?;
+            let store = config.open().await?;
+            let handles = |store: &SqliteStore| -> [Arc<dyn SigningKeyStore>; 2] {
+                [
+                    Arc::new(store.signing_key_store()),
+                    Arc::new(store.signing_key_store()),
+                ]
+            };
+            let first = handles(&store);
+            Ok::<_, SqliteError>(ContractStores::new(first).with_reopen(move || async move {
+                store.close().await?;
+                let again = config.open().await?;
+                Ok::<_, SqliteError>(handles(&again))
+            }))
+        }
+    })
+    .await;
+    assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+}
+
+/// A schema for the policy cases below.
+const POLICY_SCHEMA: &str =
+    "entity Doc; action read appliesTo { principal: [Janiform::Principal], resource: [Doc] };";
+
+/// Stored sources that no longer parse, or a row with one source and not
+/// the other, are the backend error at `current`, never an empty set and
+/// never the set the handle read before (invariant 53).
+#[tokio::test]
+async fn stored_policies_that_do_not_parse_are_an_error_never_a_set() {
+    use crate::PolicyStore as _;
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let policies = store.policy_store();
+    let good =
+        crate::Policies::parse("permit(principal, action, resource);", POLICY_SCHEMA).unwrap();
+    policies.replace(good).await.unwrap();
+    assert!(policies.current().await.is_ok(), "the control reads");
+    for (sql, what) in [
+        (
+            "UPDATE policies SET generation = 41, policy = 'permit(' WHERE id = 1",
+            "decode the stored policies",
+        ),
+        (
+            "UPDATE policies SET generation = 42, schema = NULL WHERE id = 1",
+            "decode the stored policies, half written",
+        ),
+    ] {
+        exec(&store, sql.to_string()).await;
+        let e = policies
+            .current()
+            .await
+            .expect_err("sources that do not parse are an error");
+        let source = std::error::Error::source(&e).map(|s| s.to_string());
+        assert_eq!(
+            source.as_deref(),
+            Some(format!("sqlite store: current failed: {what}").as_str()),
+            "{e}"
+        );
+    }
+    store.close().await.unwrap();
+}
+
+/// A stored policy generation at the most a `bigint` holds refuses the
+/// next replacement with the backend error and changes nothing: the next
+/// generation is added in Rust and checked, never wrapped, and never left
+/// to SQL, which would make it a `REAL` (ADR-0019 D80).
+#[tokio::test]
+async fn a_policy_generation_at_its_maximum_refuses_the_next_replacement() {
+    use crate::PolicyStore as _;
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let policies = store.policy_store();
+    let first = crate::Policies::parse("// first\n", POLICY_SCHEMA).unwrap();
+    policies.replace(first).await.unwrap();
+    exec(
+        &store,
+        format!("UPDATE policies SET generation = {} WHERE id = 1", i64::MAX),
+    )
+    .await;
+    assert_eq!(
+        policies.current().await.unwrap().policy_source(),
+        "// first\n"
+    );
+    let next = crate::Policies::parse("// next\n", POLICY_SCHEMA).unwrap();
+    let e = policies
+        .replace(next)
+        .await
+        .expect_err("a replacement past the last generation is an error");
+    let source = std::error::Error::source(&e).map(|s| s.to_string());
+    assert_eq!(
+        source.as_deref(),
+        Some("sqlite store: replace failed: decode a policy generation past what a bigint holds"),
+        "{e}"
+    );
+    assert_eq!(
+        scalar(&store, "SELECT generation FROM policies WHERE id = 1").await,
+        i64::MAX
+    );
+    assert_eq!(
+        text(&store, "SELECT policy FROM policies WHERE id = 1").await,
+        "// first\n"
+    );
+    store.close().await.unwrap();
+}

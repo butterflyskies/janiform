@@ -316,3 +316,47 @@ async fn the_trait_s_replace_is_the_memory_store_s_and_refuses_as_it_does() {
     );
     assert!(Arc::ptr_eq(&before, &store.current().await.unwrap()));
 }
+
+/// A check against the SQLite policy store makes no decision while the
+/// store holds nothing, decides once a set is in force, and makes none
+/// again once the store cannot be read: an unreadable store fails the
+/// check, never falling back to the set it read last (ADR-0022 D96).
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_check_on_an_empty_or_closed_sqlite_policy_store_makes_no_decision() {
+    let dir = std::env::temp_dir().join(format!(
+        "janiform-policy-store-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let file = janiform::SqliteConfig::new(dir.join("policies.db"))
+        .open()
+        .await
+        .unwrap();
+    let store = Arc::new(file.policy_store());
+    let jf = janiform(store.clone());
+    let alice = caller("alice");
+    let err = jf
+        .check(&alice, &read(), &folder("n1"), &Facts::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CheckError::PolicyStore(PolicyStoreError::Empty)),
+        "{err:?}"
+    );
+    PolicyStore::replace(&*store, policies(PERMIT_ALICE))
+        .await
+        .unwrap();
+    assert_eq!(decide(&jf, &alice, "n1").await, Allow);
+    file.close().await.unwrap();
+    let err = jf
+        .check(&alice, &read(), &folder("n1"), &Facts::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CheckError::PolicyStore(PolicyStoreError::Backend(_))),
+        "{err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
