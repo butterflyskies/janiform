@@ -1,7 +1,8 @@
 # ADR-0019: An embedded SQLite store, for one instance with no outside service
 
 ## Status
-Proposed (janiform#72, increment 6b of #25). Not built. Four things
+Proposed (janiform#72, increment 6b of #25). Built: see the status
+note below. Four things
 were decided before this ADR and are taken as given:
 
 - janiform has an embedded store, and its engine is SQLite;

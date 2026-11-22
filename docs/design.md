@@ -67,7 +67,10 @@ The host supplies the things only it can know or own:
 
 - **Storage.** Sessions, policies, and the authorization server's grants
   and signing keys sit behind traits.
-  The host brings its own backend.
+  The host brings its own backend. janiform ships an in-process store
+  for each (built), and Postgres and SQLite stores for grants and
+  signing keys (built); durable SQLite or Postgres stores for sessions
+  and policies are planned (ADR-0021).
 - **Domain facts.** Resource ownership, tenant membership and other facts
   about the application's data come from the host. The host does not
   implement policy machinery; it hands janiform the facts a decision needs.
@@ -182,17 +185,24 @@ change it records, is in [ADR-0006](adr/0006-required-audit-delivery.md).
 - **Policy changes.** A change takes effect on the next check, without a
   new login: a session does not freeze permissions.
 
-## Authorization server (in progress)
+## Authorization server (built through increment 6; increment 7 planned)
 
 janiform issues its own OAuth 2.1 access tokens for its
 host's MCP resources (#25), with the company's identity provider still
 the only place a person signs in. The design, with the decisions still
 open for review, is on its own page,
 [janiform as an authorization server](authorization-server.md), and the
-decisions it rests on are proposed as ADR-0012 to ADR-0017. Increments 1
-to 5 of its plan are built, and so is increment 6: the backend-neutral
-store contract (#73) and the Postgres grant and signing-key stores behind
-the `postgres` feature (janiform#88). Increment 7 is not.
+decisions it rests on are proposed as ADR-0012 to ADR-0017.
+
+| Increment of the plan | Status |
+|---|---|
+| 1 to 5: issuer core, client credentials, authorization code with consent, Client ID Metadata Documents, refresh and revocation | built |
+| 6: the backend-neutral store contract (#73) and the Postgres grant and signing-key stores behind `postgres` (janiform#88) | built |
+| 6b: the embedded SQLite grant and signing-key stores behind `sqlite`, on by default (janiform#72) | built |
+| 7: mTLS and certificate-bound tokens | planned |
+
+An owner task that refreshes each key set (ADR-0018, janiform#50) is
+planned.
 
 ## How work is scoped
 
@@ -247,7 +257,10 @@ and a new guarantee needs new acceptance cases.
 
 ## Open questions
 
+Each item below is planned: none of it exists on `main`.
+
 - Audit delivery beyond the contract above: retrying and buffering in the
   sink.
 - The admin router's endpoints, and the write side of the policy store
   (ADR-0020; janiform#90, card P1).
+- More than one required scope for a resource (ADR-0015).

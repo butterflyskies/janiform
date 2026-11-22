@@ -2,10 +2,11 @@
 
 This page is the design for janiform issue #25: janiform issues its own
 OAuth 2.1 access tokens for its host's MCP resources. It began as a
-proposal. Increments 1 to 5 of the [increment plan](#increment-plan) are
-built on `main`, and of increment 6 the backend-neutral store contract
+proposal. Increments 1 to 6b of the [increment plan](#increment-plan) are
+built on `main`: increment 6 is the backend-neutral store contract
 (#73) and the Postgres store behind the `postgres` feature
-(janiform#88); increment 7 is not. Like
+(janiform#88), and 6b the SQLite store behind the `sqlite` feature
+(janiform#72). Increment 7 is planned. Like
 [the design page](design.md) it is design direction, not a record. The decisions it rests on are proposed as
 [ADR-0012](adr/0012-host-supplied-authorization-server-stores.md) to
 [ADR-0017](adr/0017-principal-of-an-issued-token.md). Where this page and

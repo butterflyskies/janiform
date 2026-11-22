@@ -37,7 +37,7 @@ enforcement of each decision and its audit pipeline.
   and a missing store or a request outside the schema returns an error,
   never an allow. A policy change applies on the next check, with no new
   login.
-- **Issuing tokens** (in progress, #25). With an authorization server
+- **Issuing tokens** (built through increment 6 of #25; see Status). With an authorization server
   configured and mounted by `compose`, janiform issues its own access
   tokens: to pre-registered service accounts that authenticate with a
   signed JWT (`private_key_jwt`), and, by the authorization code flow
@@ -153,17 +153,30 @@ performed: whether it happened is the host's to record.
 
 ## Status
 
-Early, and not yet published to crates.io (version `0.0.0`). Identity,
-sessions, the OpenID Connect routes, bearer access tokens for a resource
-server with its protected resource metadata, Cedar policy checks and
-both audit modes are built and tested, and so are increments 1 to 5 of
-janiform's own authorization server (#25). Still open: more than one
-scope for a resource; durable sessions and policies shipped with
-janiform (all four stores sit behind traits; janiform ships in-process
-stores for each, and Postgres stores for grants and signing keys behind
-the `postgres` feature, janiform#88, and embedded SQLite stores for
-them behind the `sqlite` feature, on by default, janiform#72); retrying and buffering in the audit sink; and a management
-API, whose shape is not yet designed (janiform#90).
+Early, and not yet published to crates.io (version `0.0.0`). Each part
+below is either built, meaning it is on `main` with its tests, or
+planned, meaning it is designed or tracked and does not exist on `main`.
+
+| Part | Status | Where |
+|---|---|---|
+| OpenID Connect sign-in, callback and logout routes | built | ADR-0005 |
+| Sessions: the principal layer, the extractor, `require_principal()` | built | ADR-0001, ADR-0009 |
+| Bearer access tokens for a resource server, with protected resource metadata | built | ADR-0010, ADR-0011 |
+| More than one required scope for a resource | planned | ADR-0015 |
+| Cedar policy checks, with probes on a policy replacement | built | ADR-0007 |
+| Audit: diagnostic and required delivery | built | ADR-0006 |
+| Audit: retrying and buffering in the sink | planned | design.md, open questions |
+| Authorization server, increments 1 to 5: signing keys, client credentials, authorization code with consent, Client ID Metadata Documents, refresh and revocation | built | #25, authorization-server.md |
+| Authorization server, increment 6: the backend-neutral store contract | built | #73 |
+| Postgres grant and signing-key stores, behind `postgres` | built | #88 |
+| Embedded SQLite grant and signing-key stores, behind `sqlite`, on by default | built | #72, ADR-0019 |
+| Durable (SQLite or Postgres) stores for sessions and policies; the in-process ones are built | planned | ADR-0021 |
+| An owner task that refreshes each key set | planned | #50, ADR-0018 |
+| Authorization server, increment 7: mTLS and certificate-bound tokens | planned | authorization-server.md |
+| A management API and admin router | planned | #90, ADR-0020 |
+
+All four stores (sessions, policies, grants, signing keys) sit behind
+traits, and janiform ships an in-process store for each.
 
 The repository is to be public, at
 [github.com/butterflyskies/janiform](https://github.com/butterflyskies/janiform).
