@@ -10,11 +10,12 @@
 //! a handle that has read a set reads the one the other handle replaced it
 //! with, at its next `current`, so no instance decides on a replaced set
 //! (the bound D90 asks for, here zero); of replacements sent at once
-//! through both handles, the set read after is one of them whole, its
-//! policies and its schema from the same call, and both handles read the
-//! same one; a snapshot taken before a replacement is unchanged by it;
-//! and, for a store that can be opened again, the set in force survives a
-//! restart (invariant 52).
+//! through both handles that have each read the set before, and each
+//! read again as it answers, the set read after is one of them whole, its
+//! policies and its schema from the same call, both handles read the same
+//! one, and both read a ninth replacement made after; and, for a store
+//! that can be opened again, the set in force survives a restart
+//! (invariant 52).
 //!
 //! Probes are not in the contract: they are the replacing handle's, in
 //! its own process (ADR-0021 D90), and each store's tests check its own.
@@ -30,6 +31,12 @@
 //! - `replace` as a no-op: `policies_replaced_are_read_back_exactly`;
 //! - a store that writes the policies and the schema in two steps:
 //!   `policies_replace_race`.
+//!
+//! The race overlaps only at await points, so a store whose replacements
+//! lose the row's lock passes it unless the interleaving happens to show
+//! it; the Postgres store's own
+//! `concurrent_replacements_each_move_the_generation` holds the row and
+//! fails that store every time.
 //!
 //! Names and shape are provisional.
 
@@ -49,8 +56,8 @@ const RESTART: &str = "policies_restart";
 /// (ADR-0003). The cases: a replaced set is read back with its sources
 /// byte for byte; a handle reads the set another handle replaced, at its
 /// next `current`; of replacements at once, the set read after is one of
-/// them whole and both handles read it; a snapshot is unchanged by a later
-/// replacement; and the set in force survives a restart (52). As for
+/// them whole, both handles read it and a replacement after it; and the
+/// set in force survives a restart (52). As for
 /// [`crate::grant_store_contract`], the races overlap only at await
 /// points, and invariants 53, 54 and 56 are the adapter's own.
 ///
@@ -133,9 +140,6 @@ fn cases() -> Vec<(&'static str, Case)> {
         }),
         ("policies_replace_race", |s| {
             Box::pin(policies_replace_race(s))
-        }),
-        ("policies_snapshot_is_unchanged_by_a_replacement", |s| {
-            Box::pin(policies_snapshot_is_unchanged_by_a_replacement(s))
         }),
     ]
 }
@@ -243,20 +247,34 @@ async fn policies_reread_after_another_handle_replaces(
     Ok(())
 }
 
-/// Of eight replacements sent at once through both handles, each answers,
-/// and the set read after, through both handles, is one of them whole: its
-/// policies and its schema from the same call.
+/// Of eight replacements sent at once through both handles, each of which
+/// has read the set before the race and reads again as each replacement
+/// answers, each answers, and the set read after, through both handles,
+/// is one of them whole: its policies and its schema from the same call.
+/// A ninth replacement after the race is read through both: a handle that
+/// held a set from the race does not keep it (review 3221, P2-B).
 async fn policies_replace_race([a, b]: [Arc<dyn PolicyStore>; 2]) -> Outcome {
     replace(&*a, set("0")).await?;
+    for (h, s) in [("first", &a), ("second", &b)] {
+        let read = current(&**s).await?;
+        ensure!(
+            sources(&read) == sources(&set("0")),
+            "before the race, through the {h} handle: {:?}",
+            sources(&read)
+        );
+    }
     let racing: Vec<BoxFut<'static, Result<(), PolicyStoreError>>> = (1..=8u8)
         .map(|i| {
             let s = if i % 2 == 0 { a.clone() } else { b.clone() };
             let candidate = set(&format!("r{i}"));
-            Box::pin(async move { s.replace(candidate).await }) as BoxFut<'static, _>
+            Box::pin(async move {
+                s.replace(candidate).await?;
+                s.current().await.map(|_| ())
+            }) as BoxFut<'static, _>
         })
         .collect();
     for got in join_all(racing).await {
-        ok("replace", got)?;
+        ok("replace and current", got)?;
     }
     let first = sources(&*current(&*a).await?);
     let second = sources(&*current(&*b).await?);
@@ -269,22 +287,15 @@ async fn policies_replace_race([a, b]: [Arc<dyn PolicyStore>; 2]) -> Outcome {
         whole,
         "after the race the set read is none of the eight whole: {first:?}"
     );
-    Ok(())
-}
-
-/// A snapshot `current` answered is the set it was, after a replacement:
-/// a check already reading decides on its own snapshot.
-async fn policies_snapshot_is_unchanged_by_a_replacement(
-    [a, b]: [Arc<dyn PolicyStore>; 2],
-) -> Outcome {
-    replace(&*a, set("1")).await?;
-    let held = current(&*b).await?;
-    replace(&*a, set("2")).await?;
-    ensure!(
-        sources(&held) == sources(&set("1")),
-        "a snapshot taken before a replacement, after it: {:?}",
-        sources(&held)
-    );
+    replace(&*a, set("r9")).await?;
+    for (h, s) in [("first", &a), ("second", &b)] {
+        let read = current(&**s).await?;
+        ensure!(
+            sources(&read) == sources(&set("r9")),
+            "a replacement after the race, through the {h} handle: {:?}",
+            sources(&read)
+        );
+    }
     Ok(())
 }
 

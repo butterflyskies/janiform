@@ -8,8 +8,9 @@
 //!   the restart case too, and one whose reopen loses them fails it, and
 //!   only it;
 //! - a store whose handle keeps the first set it read fails the case that
-//!   reads again after the other handle replaced, and no other: on
-//!   another instance it would go on deciding on a replaced set;
+//!   reads again after the other handle replaced, and the race, whose
+//!   handles read before it, and no other: on another instance it would
+//!   go on deciding on a replaced set;
 //! - an `open` that fails fails every case with its error.
 //!
 //! The SQLite and Postgres policy stores run it in `tests/sqlite_store.rs`
@@ -117,7 +118,8 @@ impl PolicyStore for FirstReadKept {
 }
 
 /// A store whose handle never reads again fails the case that reads after
-/// the other handle replaced the set, and no other.
+/// the other handle replaced the set, and the race, whose handles read
+/// the set before it, and no other.
 #[tokio::test]
 async fn the_contract_fails_a_store_whose_handle_never_reads_again() {
     let failures = policy_store_contract(|| async {
@@ -131,7 +133,10 @@ async fn the_contract_fails_a_store_whose_handle_never_reads_again() {
     let cases: Vec<_> = failures.iter().map(|f| f.case).collect();
     assert_eq!(
         cases,
-        ["policies_reread_after_another_handle_replaces"],
+        [
+            "policies_reread_after_another_handle_replaces",
+            "policies_replace_race"
+        ],
         "{failures:?}"
     );
 }

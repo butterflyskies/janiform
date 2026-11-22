@@ -15,8 +15,11 @@
 //!   `PostgresPolicyStore` passes `policy_store_contract`, the restart
 //!   cases included, each handle on a pool of its own (8, 52, 55; ADR-0021
 //!   D90), and again with the catalog functions shadowed; a fresh
-//!   schema's policy store answers `Empty`; the `sessions` table keeps a
-//!   session's digest and never its id, the cookie (D92);
+//!   schema's policy store answers `Empty`; the `sessions` table has the
+//!   columns it should and is keyed by the session's digest (D92); a
+//!   probe gates the replacements through its own store only, and four
+//!   replacements held behind the row's lock each move the generation
+//!   (ADR-0022 D97, D98);
 //! - `migrate` makes the schema once, recording its version and floor, and
 //!   a second call changes nothing and drops nothing; a store refuses a
 //!   schema never migrated, one behind it until `migrate` brings it up,
@@ -1060,12 +1063,15 @@ async fn concurrent_migrates_all_succeed_and_record_one_version() {
     config.signing_key_store().await.unwrap();
 }
 
-/// The `sessions` table keeps a session under the digest of its id and
-/// holds the id, which is the session cookie, nowhere: not in the clear
-/// and not as hex (ADR-0021 D92). Its columns are the digest, the issuer
-/// and subject a load reads back, the expiry and the `auth_time`.
+/// The `sessions` table's columns are the digest, the issuer and subject
+/// a load reads back, the expiry and the `auth_time`, and its one row is
+/// keyed by the digest of the session id (ADR-0021 D92). That no store
+/// is handed the id is the trait's shape, which takes a `SessionDigest`
+/// only, and `a_session_digest_is_the_sha_256_of_the_id_and_not_the_id`
+/// (`src/session.rs`) pins the digest; a search of the row for the id
+/// could not fail, and is not made (review 3221).
 #[tokio::test]
-async fn the_sessions_table_keeps_the_digest_and_never_the_cookie() {
+async fn the_sessions_table_has_its_columns_and_is_keyed_by_the_digest() {
     use sqlx::Connection as _;
     let url = url();
     let schema = fresh_schema();
@@ -1105,16 +1111,6 @@ async fn the_sessions_table_keeps_the_digest_and_never_the_cookie() {
     .await
     .unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
-    let hex: String = cookie
-        .as_str()
-        .bytes()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    assert!(
-        !rows[0].contains(cookie.as_str()) && !rows[0].contains(&hex),
-        "the sessions table holds the cookie: {}",
-        rows[0]
-    );
     let digest: String = SessionDigest::of(&cookie)
         .as_bytes()
         .iter()
