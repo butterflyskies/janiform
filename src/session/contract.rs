@@ -12,9 +12,13 @@
 //! replaces the first; a revoked session loads nothing through either
 //! handle, revoking one not stored succeeds, and a revocation touches no
 //! other session (invariant 8); sessions saved at once through both
-//! handles are each kept, apart; and, for a store that can be opened
-//! again, a session and a revocation both survive a restart (invariant
-//! 52).
+//! handles are each kept, apart; a lookup by person (`sessions_of`,
+//! ADR-0021 D90, card P2) answers exactly that person's digests, by issuer
+//! and subject together, ids holding a NUL included, each digest it
+//! answers revokes its session, a revoked session is not answered, and a
+//! record saved again as another person's is answered for the new person
+//! alone; and, for a store that can be opened again, a session, a
+//! revocation and the lookup all survive a restart (invariant 52).
 //!
 //! Mutants these cases are to fail under (ADR-0003), not yet confirmed by
 //! a run of `scripts/mutants-contract.sh`, which does not name them, each
@@ -26,10 +30,19 @@
 //!   `session_save_replaces`;
 //! - a store keyed by subject, not digest: `sessions_are_kept_apart`;
 //! - a store that keeps instants to the second:
-//!   `session_saved_is_loaded_exactly`.
+//!   `session_saved_is_loaded_exactly`;
+//! - `sessions_of` matching the subject alone, or the issuer and subject
+//!   joined with no length between them:
+//!   `sessions_of_a_person_are_found` (`LookupIgnoresIssuer` in
+//!   `tests/session_store_contract.rs` fails it and no other);
+//! - `sessions_of` answering a revoked session:
+//!   `sessions_of_a_person_end_when_revoked`;
+//! - a save under a stored digest that keeps the old person for the
+//!   lookup: `sessions_of_follow_a_replaced_record`.
 //!
 //! Names and shape are provisional.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -49,8 +62,10 @@ const RESTART: &str = "session_restart";
 /// record is loaded exactly through the other handle (invariant 55); a
 /// second save under one digest replaces the first; a revoked session
 /// loads nothing and a revocation touches no other (invariant 8);
-/// sessions saved at once are each kept, apart; and a session and a
-/// revocation survive a restart (52). As for
+/// sessions saved at once are each kept, apart; `sessions_of` answers
+/// exactly a person's digests, each of which revokes its session, and
+/// follows a record saved again as another person's (ADR-0021 D90); and a
+/// session, a revocation and the lookup survive a restart (52). As for
 /// [`crate::grant_store_contract`], the races overlap only at await
 /// points, and invariants 53, 54 and 56 are the adapter's own, for its own
 /// tests.
@@ -140,6 +155,15 @@ fn cases() -> Vec<(&'static str, Case)> {
         ("sessions_are_kept_apart", |s| {
             Box::pin(sessions_are_kept_apart(s))
         }),
+        ("sessions_of_a_person_are_found", |s| {
+            Box::pin(sessions_of_a_person_are_found(s))
+        }),
+        ("sessions_of_a_person_end_when_revoked", |s| {
+            Box::pin(sessions_of_a_person_end_when_revoked(s))
+        }),
+        ("sessions_of_follow_a_replaced_record", |s| {
+            Box::pin(sessions_of_follow_a_replaced_record(s))
+        }),
     ]
 }
 
@@ -169,6 +193,28 @@ async fn save(store: &dyn SessionStore, rec: SessionRecord) -> Outcome {
 
 async fn revoke(store: &dyn SessionStore, digest: SessionDigest) -> Outcome {
     ok("revoke", store.revoke(digest).await)
+}
+
+/// The digests `sessions_of` answers for the person `issuer` and
+/// `subject`, as a set; a digest answered twice fails the case.
+async fn sessions_of(
+    store: &dyn SessionStore,
+    issuer: &str,
+    subject: &str,
+) -> Result<HashSet<SessionDigest>, String> {
+    let (issuer, subject) = (IssuerId::new(issuer), SubjectId::new(subject));
+    let got = ok("sessions_of", store.sessions_of(&issuer, &subject).await)?;
+    let set: HashSet<SessionDigest> = got.iter().copied().collect();
+    ensure!(
+        set.len() == got.len(),
+        "sessions_of answered a digest more than once: {got:?}"
+    );
+    Ok(set)
+}
+
+/// The digests of the session ids `names`, as a set.
+fn digests(names: &[&str]) -> HashSet<SessionDigest> {
+    names.iter().map(|n| digest(n)).collect()
 }
 
 /// An instant with nanoseconds, `secs` past 2033-05-18.
@@ -331,9 +377,130 @@ async fn sessions_are_kept_apart([a, b]: [Arc<dyn SessionStore>; 2]) -> Outcome 
     Ok(())
 }
 
+/// `sessions_of` answers exactly the digests of a person's sessions,
+/// through the other handle: every session of `alice` at her issuer, and
+/// none of another subject, of `alice` at another issuer, or of a person
+/// whose issuer and subject join to the same string; ids that hold a NUL
+/// and non-ASCII text are found as given; a person with no session
+/// answers none.
+async fn sessions_of_a_person_are_found([a, b]: [Arc<dyn SessionStore>; 2]) -> Outcome {
+    let idp = "https://idp.test";
+    for rec in [
+        record("alice-1", idp, "alice", None),
+        record("alice-2", idp, "alice", Some(at(1, 2))),
+        record("bob-1", idp, "bob", None),
+        record("alice-elsewhere", "https://other.test", "alice", None),
+        record("joined", "https://idp.testa", "lice", None),
+        record("odd", "https://idp.test/ノート\0x", "ålice\0☃", None),
+    ] {
+        save(&*a, rec).await?;
+    }
+    save(&*b, record("alice-3", idp, "alice", None)).await?;
+    let want = digests(&["alice-1", "alice-2", "alice-3"]);
+    for (h, s) in [("first", &a), ("second", &b)] {
+        let got = sessions_of(&**s, idp, "alice").await?;
+        ensure!(
+            got == want,
+            "alice's sessions, through the {h} handle: {got:?}, not {want:?}"
+        );
+    }
+    let got = sessions_of(&*b, "https://other.test", "alice").await?;
+    ensure!(
+        got == digests(&["alice-elsewhere"]),
+        "alice's sessions at another issuer: {got:?}"
+    );
+    let got = sessions_of(&*b, "https://idp.test/ノート\0x", "ålice\0☃").await?;
+    ensure!(
+        got == digests(&["odd"]),
+        "the sessions of a person whose ids hold a NUL: {got:?}"
+    );
+    let got = sessions_of(&*b, idp, "nobody").await?;
+    ensure!(
+        got.is_empty(),
+        "the sessions of a person with none: {got:?}"
+    );
+    Ok(())
+}
+
+/// Each digest `sessions_of` answers revokes that session: revoking
+/// one leaves it out of the next answer, and revoking every digest
+/// answered ends every session of the person, so none loads and the next
+/// answer is empty, while another person's session is untouched
+/// (invariant 8).
+async fn sessions_of_a_person_end_when_revoked([a, b]: [Arc<dyn SessionStore>; 2]) -> Outcome {
+    let idp = "https://idp.test";
+    let bob = record("bob-1", idp, "bob", None);
+    for rec in [
+        record("alice-1", idp, "alice", None),
+        record("alice-2", idp, "alice", None),
+        record("alice-3", idp, "alice", None),
+        bob.clone(),
+    ] {
+        save(&*a, rec).await?;
+    }
+    revoke(&*b, digest("alice-1")).await?;
+    let got = sessions_of(&*a, idp, "alice").await?;
+    ensure!(
+        got == digests(&["alice-2", "alice-3"]),
+        "alice's sessions after one was revoked: {got:?}"
+    );
+    for found in got {
+        revoke(&*b, found).await?;
+    }
+    for name in ["alice-1", "alice-2", "alice-3"] {
+        let got = load(&*a, digest(name)).await?;
+        ensure!(
+            got.is_none(),
+            "{name}, after every digest answered for alice was revoked: {got:?}"
+        );
+    }
+    let got = sessions_of(&*a, idp, "alice").await?;
+    ensure!(
+        got.is_empty(),
+        "alice's sessions after each was revoked: {got:?}"
+    );
+    let got = load(&*b, bob.digest).await?;
+    ensure!(
+        got.as_ref() == Some(&bob),
+        "another person's session, after alice's were ended: {got:?}"
+    );
+    let got = sessions_of(&*b, idp, "bob").await?;
+    ensure!(
+        got == digests(&["bob-1"]),
+        "another person's sessions, after alice's were ended: {got:?}"
+    );
+    Ok(())
+}
+
+/// A session whose record a second save gave another person is that
+/// person's: `sessions_of` answers it for the new person, through either
+/// handle, and no longer for the old.
+async fn sessions_of_follow_a_replaced_record([a, b]: [Arc<dyn SessionStore>; 2]) -> Outcome {
+    let idp = "https://idp.test";
+    save(&*a, record("s", idp, "alice", None)).await?;
+    save(&*a, record("kept", idp, "alice", None)).await?;
+    save(&*b, record("s", "https://other.test", "carol", None)).await?;
+    for (h, s) in [("first", &a), ("second", &b)] {
+        let got = sessions_of(&**s, idp, "alice").await?;
+        ensure!(
+            got == digests(&["kept"]),
+            "alice's sessions, after one was saved again as carol's, through the {h} handle: \
+             {got:?}"
+        );
+        let got = sessions_of(&**s, "https://other.test", "carol").await?;
+        ensure!(
+            got == digests(&["s"]),
+            "carol's sessions, after alice's was saved again as hers, through the {h} handle: \
+             {got:?}"
+        );
+    }
+    Ok(())
+}
+
 /// After every handle is dropped and the store opened again, on new
-/// handles, it loads the session it held, exactly, and a session revoked
-/// before the restart stays revoked (invariants 8, 52).
+/// handles, it loads the session it held, exactly, a session revoked
+/// before the restart stays revoked, and the person's lookup answers the
+/// one held (invariants 8, 52).
 async fn restart([a, b]: [Arc<dyn SessionStore>; 2], reopen: Reopen<dyn SessionStore>) -> Outcome {
     let held = record("held", "https://idp.test", "alice", Some(at(2, 3)));
     let gone = record("gone", "https://idp.test", "alice", None);
@@ -364,6 +531,11 @@ async fn restart([a, b]: [Arc<dyn SessionStore>; 2], reopen: Reopen<dyn SessionS
     ensure!(
         got.is_none(),
         "a session revoked before the restart, after it: {got:?}"
+    );
+    let got = sessions_of(&*d, "https://idp.test", "alice").await?;
+    ensure!(
+        got == digests(&["held"]),
+        "the person's sessions after the restart: {got:?}, not the one held"
     );
     Ok(())
 }

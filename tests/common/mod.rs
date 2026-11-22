@@ -70,6 +70,14 @@ impl SessionStore for Store {
         self.inner.load(digest)
     }
 
+    fn sessions_of<'a>(
+        &'a self,
+        issuer: &'a janiform::IssuerId,
+        subject: &'a janiform::SubjectId,
+    ) -> BoxFut<'a, Result<Vec<SessionDigest>, StoreError>> {
+        self.inner.sessions_of(issuer, subject)
+    }
+
     fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
         if self.fail_saves.load(Ordering::SeqCst) {
             return Box::pin(async { Err(StoreError::Backend(Box::new(SaveRefused))) });

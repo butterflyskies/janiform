@@ -114,6 +114,23 @@ pub trait SessionStore: Send + Sync + 'static {
     /// `Ok(None)`. Revoking a session not stored succeeds and changes
     /// nothing.
     fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>>;
+    /// The digests of every session stored for the person `issuer` and
+    /// `subject`, in no set order, read as one consistent read: a lookup by
+    /// person, so that a person's sessions can be ended, one
+    /// [`SessionStore::revoke`] per digest (ADR-0021 D90, card P2). It
+    /// answers digests, never ids: a digest revokes a session and signs
+    /// nobody in (D92). A session revoked before the call is not answered,
+    /// and neither is one whose record a later save gave another person.
+    /// An expired session may be answered or not, as [`SessionStore::load`]
+    /// may answer it; revoking it changes nothing a caller can see. A
+    /// person with no session answers an empty list. A subject means
+    /// something only with its issuer, so a session of the same subject at
+    /// another issuer is not answered.
+    fn sessions_of<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+    ) -> BoxFut<'a, Result<Vec<SessionDigest>, StoreError>>;
 }
 
 /// An in-process session store for tests and examples. Sessions do not
@@ -126,7 +143,8 @@ pub struct MemorySessionStore {
 impl MemorySessionStore {
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<SessionDigest, SessionRecord>> {
         // A panic while holding the lock cannot leave the map half-updated:
-        // every critical section is a single HashMap call.
+        // every critical section is a single HashMap call, or a read that
+        // changes nothing.
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -147,6 +165,21 @@ impl SessionStore for MemorySessionStore {
     fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
         self.map().remove(&digest);
         Box::pin(async { Ok(()) })
+    }
+
+    fn sessions_of<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+    ) -> BoxFut<'a, Result<Vec<SessionDigest>, StoreError>> {
+        // One read of the map, under its lock: one consistent read.
+        let found = self
+            .map()
+            .values()
+            .filter(|rec| rec.issuer == *issuer && rec.subject == *subject)
+            .map(|rec| rec.digest)
+            .collect();
+        Box::pin(async move { Ok(found) })
     }
 }
 

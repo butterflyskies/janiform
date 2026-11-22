@@ -201,6 +201,15 @@ pub(crate) fn session_record(
     })
 }
 
+/// A session's digest read back from its key column: refused unless it is
+/// the 32 bytes a SHA-256 digest is.
+pub(crate) fn session_digest(bytes: Vec<u8>) -> Result<SessionDigest, Undecodable> {
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| Undecodable("a session digest"))?;
+    Ok(SessionDigest::from_bytes(bytes))
+}
+
 /// The generation a policy replacement writes: one past the stored one,
 /// added here and bound, never computed by SQL (ADR-0019 D80), and refused
 /// past what a `bigint` holds rather than wrapped.

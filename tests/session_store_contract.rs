@@ -7,8 +7,10 @@
 //! - a store that can be reopened on its sessions, on new handles, passes
 //!   the restart case too, and one whose reopen loses them fails it, and
 //!   only it; so does one that says nothing of a restart;
-//! - a store whose `revoke` does nothing fails the revocation case, and
-//!   no other the memory store's handles reach (invariant 8);
+//! - a store whose `revoke` does nothing fails the two revocation cases,
+//!   and no other the memory store's handles reach (invariant 8);
+//! - a store whose lookup by person matches the subject alone fails the
+//!   lookup's own case, and no other (ADR-0021 D90);
 //! - an `open` that fails fails every case with its error.
 //!
 //! The SQLite and Postgres session stores run it in `tests/sqlite_store.rs`
@@ -52,6 +54,14 @@ struct Handle(Arc<MemorySessionStore>);
 impl SessionStore for Handle {
     fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
         self.0.load(digest)
+    }
+
+    fn sessions_of<'a>(
+        &'a self,
+        issuer: &'a janiform::IssuerId,
+        subject: &'a janiform::SubjectId,
+    ) -> BoxFut<'a, Result<Vec<SessionDigest>, StoreError>> {
+        self.0.sessions_of(issuer, subject)
     }
 
     fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
@@ -120,6 +130,14 @@ impl SessionStore for RevokeDoesNothing {
         self.0.load(digest)
     }
 
+    fn sessions_of<'a>(
+        &'a self,
+        issuer: &'a janiform::IssuerId,
+        subject: &'a janiform::SubjectId,
+    ) -> BoxFut<'a, Result<Vec<SessionDigest>, StoreError>> {
+        self.0.sessions_of(issuer, subject)
+    }
+
     fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
         self.0.save(rec)
     }
@@ -129,8 +147,9 @@ impl SessionStore for RevokeDoesNothing {
     }
 }
 
-/// A store whose revocation does nothing fails the revocation case, and
-/// no other: the harness can fail a host's session store (invariant 8).
+/// A store whose revocation does nothing fails the two revocation cases,
+/// the one by digest and the one by the digests a lookup answered, and no
+/// other: the harness can fail a host's session store (invariant 8).
 #[tokio::test]
 async fn the_contract_fails_a_store_whose_revoke_does_nothing() {
     let failures =
@@ -138,7 +157,60 @@ async fn the_contract_fails_a_store_whose_revoke_does_nothing() {
             .await
             .expect_err("a store whose revoke does nothing passed");
     let cases: Vec<_> = failures.iter().map(|f| f.case).collect();
-    assert_eq!(cases, ["session_revoked_is_gone"], "{failures:?}");
+    assert_eq!(
+        cases,
+        [
+            "session_revoked_is_gone",
+            "sessions_of_a_person_end_when_revoked"
+        ],
+        "{failures:?}"
+    );
+}
+
+/// A session store whose lookup by person matches the subject and not the
+/// issuer.
+#[derive(Default)]
+struct LookupIgnoresIssuer(MemorySessionStore);
+
+impl SessionStore for LookupIgnoresIssuer {
+    fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
+        self.0.load(digest)
+    }
+
+    fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
+        self.0.save(rec)
+    }
+
+    fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
+        self.0.revoke(digest)
+    }
+
+    fn sessions_of<'a>(
+        &'a self,
+        _issuer: &'a janiform::IssuerId,
+        subject: &'a janiform::SubjectId,
+    ) -> BoxFut<'a, Result<Vec<SessionDigest>, StoreError>> {
+        Box::pin(async move {
+            let mut all = Vec::new();
+            for issuer in ["https://idp.test", "https://other.test"] {
+                let issuer = janiform::IssuerId::new(issuer);
+                all.extend(self.0.sessions_of(&issuer, subject).await?);
+            }
+            Ok(all)
+        })
+    }
+}
+
+/// A store whose lookup by person ignores the issuer fails the lookup's
+/// case, and no other: a subject means something only with its issuer.
+#[tokio::test]
+async fn the_contract_fails_a_lookup_that_ignores_the_issuer() {
+    let failures =
+        session_store_contract(|| async { opened(Arc::new(LookupIgnoresIssuer::default())) })
+            .await
+            .expect_err("a lookup that ignores the issuer passed");
+    let cases: Vec<_> = failures.iter().map(|f| f.case).collect();
+    assert_eq!(cases, ["sessions_of_a_person_are_found"], "{failures:?}");
 }
 
 /// An `open` that fails fails every case by name with its error, the

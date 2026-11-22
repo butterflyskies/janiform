@@ -1,6 +1,7 @@
 //! [`PostgresSessionStore`]: sessions on Postgres, by the digest of their
 //! id (ADR-0021 D90, D92; #25 increment 6's pool and transactions).
 
+use crate::principal::{IssuerId, SubjectId};
 use crate::session::{SessionDigest, SessionRecord, SessionStore, StoreError};
 use crate::sql_encode as encode;
 use crate::BoxFut;
@@ -110,6 +111,34 @@ impl SessionStore for PostgresSessionStore {
                         .execute(&mut *tx)
                         .await?;
                     Ok(())
+                }
+                .await;
+                (tx, got)
+            })
+            .await
+            .map_err(session_error)
+        })
+    }
+
+    fn sessions_of<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+    ) -> BoxFut<'a, Result<Vec<SessionDigest>, StoreError>> {
+        let db = &self.db;
+        Box::pin(async move {
+            db.transact("sessions_of", Mode::Write, move |mut tx| async move {
+                let got: Result<Vec<SessionDigest>, Fail> = async {
+                    let rows = sqlx::query(
+                        db.sql("SELECT digest FROM $S.sessions WHERE issuer = $1 AND subject = $2"),
+                    )
+                    .bind(issuer.as_str().as_bytes())
+                    .bind(subject.as_str().as_bytes())
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    rows.iter()
+                        .map(|row| Ok(encode::session_digest(col(row, 0)?)?))
+                        .collect()
                 }
                 .await;
                 (tx, got)
