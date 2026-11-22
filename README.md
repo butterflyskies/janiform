@@ -172,9 +172,60 @@ The repository is to be public, at
 
 - [`docs/design.md`](docs/design.md): what janiform is for, how the work
   divides between janiform and its host, and where it is headed.
+- [`docs/authorization-server.md`](docs/authorization-server.md): the
+  design for janiform issuing its own access tokens (#25), with its
+  increment plan.
+- [`docs/runbooks/`](docs/runbooks/): one runbook per deployment shape,
+  starting with
+  [several instances on a shared store](docs/runbooks/multi-instance.md).
+- [`docs/spec-matrix/`](docs/spec-matrix/): every normative sentence of
+  the specs janiform rests on, one row each, and
+  [`docs/spec-validation.md`](docs/spec-validation.md), the proposal for
+  checking decisions against them.
 - [`docs/adr/`](docs/adr/): the design decisions, each with its status:
   accepted, or proposed with what of it is built so far.
   Where the design page and an ADR disagree, the ADR is right.
+  - [0001](docs/adr/0001-non-rejecting-principal-layer.md): the principal
+    layer never rejects and is not an audit point.
+  - [0002](docs/adr/0002-pkce-s256-only.md): PKCE uses S256 only.
+  - [0003](docs/adr/0003-invariant-led-testing.md): property and
+    model-based tests over stated invariants, led by risk.
+  - [0004](docs/adr/0004-host-supplied-clock.md): session expiry is judged
+    against a host-supplied clock.
+  - [0005](docs/adr/0005-oidc-routes-and-login-state.md): OIDC routes,
+    login state and cookies.
+  - [0006](docs/adr/0006-required-audit-delivery.md): required audit
+    delivery at login, callback and logout.
+  - [0007](docs/adr/0007-check-and-cedar.md): policy checks with Cedar,
+    denying by default and on error.
+  - [0008](docs/adr/0008-jwks-refresh-on-unknown-kid.md): refetch the
+    signing keys for an unknown key id.
+  - [0009](docs/adr/0009-require-principal-for-a-subtree.md): a layer
+    that requires a principal for a whole subtree.
+  - [0010](docs/adr/0010-bearer-resource-server-mode.md): bearer access
+    tokens for a resource server.
+  - [0011](docs/adr/0011-resource-metadata-and-bearer-challenge.md):
+    protected resource metadata and the bearer challenge.
+  - [0012](docs/adr/0012-host-supplied-authorization-server-stores.md):
+    authorization-server state lives behind host-supplied stores.
+  - [0013](docs/adr/0013-access-token-format-and-audience.md): issued
+    access tokens are RFC 9068 JWTs for exactly one resource.
+  - [0014](docs/adr/0014-signing-key-rotation.md): Ed25519 signing keys,
+    rotated through the key store with overlap.
+  - [0015](docs/adr/0015-host-declared-scopes.md): the host declares its
+    scopes; janiform ships none.
+  - [0016](docs/adr/0016-client-registration-order.md): pre-registered
+    clients first, then Client ID Metadata Documents.
+  - [0017](docs/adr/0017-principal-of-an-issued-token.md): an issued
+    token names the same principal its session would.
+  - [0018](docs/adr/0018-key-set-owner-tasks.md): an owner task refreshes
+    each key set.
+  - [0019](docs/adr/0019-embedded-sqlite-store.md): an embedded SQLite
+    store, for one instance.
+  - [0020](docs/adr/0020-management-surface.md): every administrative act
+    goes through the handle, names its actor, and is audited.
+  - [0021](docs/adr/0021-what-a-shipped-store-keeps.md): what a shipped
+    store keeps, and what it loses on purpose.
 - [`CHANGELOG.md`](CHANGELOG.md): what changed, release by release.
 
 ## Building and testing
