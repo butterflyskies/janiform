@@ -7,6 +7,36 @@ release has to change.
 ## Unreleased
 
 ### Added
+- The `sqlite` feature, on by default (#72, #25 increment 6b;
+  ADR-0019, D78; under Breaks): `SqliteGrantStore` and `SqliteSigningKeyStore`, a
+  `GrantStore` and a `SigningKeyStore` in one SQLite file, for one
+  instance with no outside service. SQLite is compiled from the source
+  libsqlite3-sys carries (3.54.1), so the feature needs a C compiler at
+  build time and no system library. A host names a file:
+  `SqliteConfig::new(path).open()` answers a `SqliteStore`, whose
+  `grant_store()` and `signing_key_store()` share its one connection;
+  there is no pool. The open takes SQLite's exclusive lock and holds it
+  until `SqliteStore::close()`, which a host awaits before it opens the
+  file again in the same process; a second janiform, a `sqlite3` shell
+  or a file-level backup is refused at its open, at once
+  (`SqliteError::HeldElsewhere`), so a backup is taken with janiform
+  stopped. A path that begins `file:` is refused (`SqliteError::NotAPath`):
+  SQLite would read it as a URI, and `immutable=1` reads past the lock.
+  A file not there is created at mode 0600, only where its directory
+  exists, and its creation logged once at `info`; an existing file, or
+  its `-wal`, that its group or others may read or write is refused
+  (`SqliteError::Mode`). Every call is one `BEGIN IMMEDIATE`
+  transaction with `synchronous = FULL`; a call waits at most
+  `DEFAULT_SQLITE_CONNECTION_DEADLINE` (5 s,
+  `with_connection_deadline`) for the connection
+  (`SqliteError::Deadline`). The file records its schema version and
+  floor as the Postgres schema does (`SQLITE_SCHEMA_VERSION`, 1);
+  `SqliteConfig::migrate()` is the upgrade, run with janiform stopped,
+  and an open refuses a file behind it (`SqliteError::Behind`), one
+  whose floor is above it (`SqliteError::BelowFloor`), and one holding
+  janiform tables with no version (`SqliteError::NotMigrated`). The
+  file holds the signing keys' private seeds, unencrypted. Sessions and
+  policies are not in it yet (ADR-0021 D90). Provisional.
 - The `postgres` feature, off by default (#25 increment 6; ADR-0012, as
   amended): `PostgresGrantStore` and `PostgresSigningKeyStore`, a
   `GrantStore` and a `SigningKeyStore` on Postgres, built on sqlx. A host
@@ -604,6 +634,10 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- janiform has its first default feature, `sqlite` (#72; ADR-0019
+  D78), so a host's build now compiles sqlx and SQLite's C source
+  unless it depends on janiform with `default-features = false`. The memory stores are still what a host
+  gets when it names no file.
 - `ConfigError` gains `DurationTooLong { setting }` (#84):
   `Janiform::new` refuses a `session_ttl` of more than 2^52 seconds, and
   `with_authorization_server` a `refresh_token_ttl` or `grant_ttl` of

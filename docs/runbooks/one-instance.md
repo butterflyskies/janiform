@@ -1,0 +1,84 @@
+# Runbook: one instance, janiform's own issuer
+
+**Status: only its store section is written.** This page will describe
+one instance of a host application running janiform's authorization
+server. So far it holds what an integrator and an operator need to know
+about the embedded SQLite store (#72; ADR-0019), built behind the
+`sqlite` feature, which is on by default (D78): a host that depends on
+janiform with `default-features = false` does not have it. Every type and setting name is provisional. Where this
+page and an ADR disagree, the ADR is right and this page is stale.
+
+## The SQLite store
+
+**What it is.** `SqliteConfig::new(path).open()` opens one file, and
+the `SqliteStore` it answers hands out a `GrantStore`
+(`grant_store()`) and a `SigningKeyStore` (`signing_key_store()`), both
+on the file's one connection. It is for one instance: a host with more
+than one uses the Postgres store ([multi-instance.md](multi-instance.md)).
+Sessions and policies are not in the file yet (ADR-0021 D90): after a
+restart, grants, refresh tokens, revocations, consents and signing keys
+are kept, and browser sessions and policies are not.
+
+**One holder.** The open takes SQLite's exclusive lock and holds it
+until `close()`. A second janiform on the same file, the `sqlite3`
+shell, or a backup tool that opens the file, is refused at its open
+(`SqliteError::HeldElsewhere`). So:
+
+- start one instance per file; a copy of the file is another store, and
+  two instances on two copies diverge without a sound;
+- keep the file on a local disk of one host. The lock is the operating
+  system's file lock, and SQLite's documentation warns it is unreliable
+  on some network filesystems; that case was not tested;
+- take a backup with janiform stopped: copy the file (and any `-wal`
+  beside it) while nothing holds it;
+- nothing in the host's process may open the file or its `-wal` while
+  the store is open, not even to read a byte: closing any descriptor on
+  the file drops every lock the process holds on it. A health probe
+  asks the store, never the file.
+
+**The path.** Give a path, never a URI: a path that begins `file:` is
+refused (`SqliteError::NotAPath`). A relative path is taken against the
+current directory. A file not there is created at the first open, at
+mode 0600, only if its directory exists; the store logs one line at
+`info` (target `janiform::sqlite`) naming the path and the schema
+version. A mistyped path therefore starts on an empty store: check that
+line on a first deploy.
+
+**The file's mode.** The file holds the signing keys' private seeds,
+unencrypted. An existing file, or a `-wal` beside it, whose group or
+others have any permission is refused (`SqliteError::Mode`); set it to
+0600, owned by the user janiform runs as. The store checks the mode
+only, not the owner: a 0600 file another user owns is opened, so the
+owner is yours to set. Deleted rows are overwritten
+in the file, and a replaced key ring's seeds leave the `-wal` at the
+first write after SQLite's next checkpoint. The store never asks for
+one: SQLite checkpoints by itself once the `-wal` passes
+`wal_autocheckpoint` pages, 1000 in the SQLite janiform builds, which
+on a quiet store can be a long time. Until then they are still
+in the `-wal`: one left beside the file by a crash, and so any backup
+that copies it, can hold every value written or removed since the last
+checkpoint, the seeds of a ring rotated away included. Treat it as the
+file itself.
+
+Beside the seeds, the file, its `-wal` and every backup hold
+person-related data: subject, issuer and client ids, redirect URIs,
+scopes and consent history, and `subjects` rows kept for good, keyed by
+an unsalted digest of the issuer and subject, so a held copy confirms a
+guessed subject; give backups a retention policy, because what the
+store forgets survives in older copies.
+
+**Upgrades.** The file records its schema version and floor. A release
+whose schema is newer refuses the file at open
+(`SqliteError::Behind`); stop the instance, run
+`SqliteConfig::migrate()` once, and start it. `migrate` never creates
+the file and never drops data. A file whose floor is above the release
+is refused (`SqliteError::BelowFloor`) and left as it is.
+
+**Errors at run time.** A call that waits for the connection longer
+than `DEFAULT_SQLITE_CONNECTION_DEADLINE` (5 s,
+`with_connection_deadline`) answers `SqliteError::Deadline`. An I/O or
+corruption error from SQLite, or the driver's thread ending, loses the
+connection: every later call answers `Backend` with `connection lost`,
+and the instance must be restarted. Errors name the operation and
+SQLite's extended result code (`sqlite code 13` is a full disk), never
+a value.

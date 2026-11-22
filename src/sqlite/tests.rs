@@ -1,0 +1,994 @@
+//! The SQLite store's own cases that need the crate's insides (ADR-0019,
+//! "What proves it"): the pragmas read back on the open connection; no
+//! bare `BEGIN`, read from the statements SQLite runs while both contracts
+//! pass; the store's type holds one connection and no pool; the deadline
+//! on the wait for the connection; a step that fails part-way, on a full
+//! disk injected with `max_page_count`, leaves the store as it was and
+//! answers `Backend`, never `Conflict`, with no value of the call in the
+//! error or the log (invariants 53, 54); a call dropped mid-transaction is
+//! rolled back before the next; a call that fails on an I/O code leaves
+//! every later call `connection lost` (D79); a stored ring, grant state
+//! or subject generation that does not decode is an error, never an
+//! answer (53); a replaced
+//! ring and a deleted row leave the `-wal` at its first write after a
+//! checkpoint (D82). The cases a host's view reaches are in
+//! `tests/sqlite_store.rs`.
+
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use std::path::PathBuf;
+use std::sync::{Arc, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use sqlx::AssertSqlSafe;
+
+use super::*;
+use crate::grants::contract::{ContractCaps, ContractStores};
+use crate::keys::{KeyState, SigningKey};
+use crate::{GrantStore, IssuerId, KeyRing, SigningKeyStore, SubjectId};
+
+/// The caps the contract runs the grant store with, as
+/// `tests/postgres_store.rs` does.
+const CAPS: ContractCaps = ContractCaps {
+    codes_per_client: 6,
+    codes_per_principal: 3,
+    codes_per_principal_total: 4,
+    grants: 5,
+};
+
+/// A directory of the test's own under the system's temporary directory,
+/// removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "janiform-sqlite-unit-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    /// A path in it no other case uses.
+    fn file(&self) -> PathBuf {
+        self.0.join(format!("{:016x}.db", rand::random::<u64>()))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn at(secs: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+/// Runs `sql` on `store`'s connection, outside any call: a test's way in.
+async fn exec(store: &SqliteStore, sql: String) {
+    let mut state = store.db.state.lock().await;
+    let conn = state.conn.as_mut().expect("the store is open");
+    sqlx::raw_sql(AssertSqlSafe(sql))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+}
+
+/// One integer `sql` answers on `store`'s connection.
+async fn scalar(store: &SqliteStore, sql: &'static str) -> i64 {
+    let mut state = store.db.state.lock().await;
+    let conn = state.conn.as_mut().expect("the store is open");
+    sqlx::query_scalar(sql).fetch_one(&mut *conn).await.unwrap()
+}
+
+/// One text `sql` answers on `store`'s connection.
+async fn text(store: &SqliteStore, sql: &'static str) -> String {
+    let mut state = store.db.state.lock().await;
+    let conn = state.conn.as_mut().expect("the store is open");
+    sqlx::query_scalar(sql).fetch_one(&mut *conn).await.unwrap()
+}
+
+#[test]
+fn a_store_runs_between_the_floor_and_the_file_s_version() {
+    let code = SQLITE_SCHEMA_VERSION;
+    assert!(admits(code, code).is_ok());
+    assert!(admits(code + 1, code).is_ok(), "an older janiform");
+    assert!(matches!(
+        admits(code + 1, code + 1),
+        Err(SqliteError::BelowFloor { version, floor }) if version == code + 1 && floor == code + 1
+    ));
+    let e = admits(code - 1, code - 1).unwrap_err();
+    assert!(
+        matches!(e, SqliteError::Behind { version } if version == code - 1),
+        "{e:?}"
+    );
+    assert!(e.to_string().contains("SqliteConfig::migrate()"), "{e}");
+}
+
+/// A name that begins `file:`, exactly those five bytes, is refused; one
+/// that begins `FILE:` or `File:` is a plain name, made absolute, as is
+/// every relative path, so `:memory:` and the like reach SQLite as files.
+#[test]
+fn only_a_name_beginning_file_colon_is_not_a_path() {
+    for bad in [
+        "file:x.db",
+        "file:/tmp/x.db?immutable=1",
+        "file:",
+        "file::memory:",
+    ] {
+        assert!(
+            matches!(
+                file_path(Path::new(bad), "open"),
+                Err(SqliteError::NotAPath)
+            ),
+            "{bad}"
+        );
+    }
+    for plain in [
+        "FILE:x.db?immutable=1",
+        "File:x.db",
+        ":memory:",
+        "x.db",
+        "file.db",
+        "./file:x",
+    ] {
+        let got = file_path(Path::new(plain), "open").unwrap();
+        assert!(got.is_absolute(), "{plain}: {got:?}");
+        assert!(!got.as_os_str().as_encoded_bytes().starts_with(b"file:"));
+    }
+    assert!(matches!(
+        file_path(Path::new(""), "open"),
+        Err(SqliteError::File { .. })
+    ));
+}
+
+#[test]
+fn an_error_carries_the_operation_and_the_code_and_nothing_else() {
+    let e = backend(
+        "take_code",
+        Fail::Sql(sqlx::Error::Protocol("digest 0xdead".into())),
+    );
+    assert_eq!(e.to_string(), "sqlite store: take_code failed: protocol");
+    let e = backend("load", Fail::Decode("the key ring"));
+    assert_eq!(
+        e.to_string(),
+        "sqlite store: load failed: decode the key ring"
+    );
+    let e = backend("load", Fail::Gone("closed"));
+    assert_eq!(e.to_string(), "sqlite store: load failed: closed");
+}
+
+/// A database error that carries only an extended result code.
+#[derive(Debug)]
+struct Coded(String);
+
+impl std::fmt::Display for Coded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "coded {}", self.0)
+    }
+}
+
+impl std::error::Error for Coded {}
+
+impl sqlx::error::DatabaseError for Coded {
+    fn message(&self) -> &str {
+        "coded"
+    }
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some(std::borrow::Cow::Borrowed(&self.0))
+    }
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
+    }
+}
+
+/// SQLite's database error with the extended result code `c`.
+fn database(c: i64) -> sqlx::Error {
+    sqlx::Error::Database(Box::new(Coded(c.to_string())))
+}
+
+/// A store's failure with SQLite's extended result code `c`.
+fn coded(c: i64) -> Fail {
+    Fail::Sql(database(c))
+}
+
+/// The connection is lost on the worker's end and on SQLite's I/O and
+/// corruption codes, extended ones included, and on nothing else
+/// (ADR-0019 D79).
+#[test]
+fn the_connection_is_lost_on_io_and_corruption_codes_only() {
+    // The names are SQLite's own numbers (sqlite3.h): a wrong constant fails here.
+    assert_eq!(
+        [SQLITE_BUSY, SQLITE_IOERR, SQLITE_CORRUPT, SQLITE_NOTADB],
+        [5, 10, 11, 26]
+    );
+    // SQLITE_IOERR_WRITE is SQLITE_IOERR | 3 << 8.
+    for code in [
+        SQLITE_IOERR,
+        SQLITE_IOERR | (3 << 8),
+        SQLITE_CORRUPT,
+        SQLITE_NOTADB,
+    ] {
+        assert!(coded(code).loses_connection(), "{code}");
+    }
+    // SQLITE_FULL, SQLITE_BUSY, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR.
+    for code in [13, SQLITE_BUSY, 2067, 1] {
+        assert!(!coded(code).loses_connection(), "{code}");
+    }
+    assert!(Fail::Sql(sqlx::Error::WorkerCrashed).loses_connection());
+    assert!(!Fail::Decode("x").loses_connection());
+    // SQLITE_BUSY_SNAPSHOT is SQLITE_BUSY | 2 << 8; 6 is SQLITE_LOCKED.
+    assert!(busy(&database(SQLITE_BUSY | (2 << 8))));
+    assert!(!busy(&database(6)));
+}
+
+/// A call that fails on an I/O code gives the connection up: it answers
+/// that code, and every later call, of either store, answers `connection
+/// lost` and runs nothing, so no call goes on over a connection SQLite
+/// may no longer write through (ADR-0019 D79). The control is a call that
+/// fails on a code that keeps the connection, after which a call runs.
+#[tokio::test]
+async fn a_call_that_loses_the_connection_leaves_every_later_call_lost() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let keys = store.signing_key_store();
+    let failing = |code| {
+        store.db.transact("failing", move |tx| async move {
+            let r: Result<(), Fail> = Err(coded(code));
+            (tx, r)
+        })
+    };
+    // SQLITE_CONSTRAINT_UNIQUE: the call fails and the connection stays.
+    let e = failing(2067).await.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "sqlite store: failing failed: sqlite code 2067"
+    );
+    assert_eq!(keys.load().await.unwrap(), KeyRing::default());
+
+    // SQLITE_IOERR: the call fails and the connection is given up.
+    let e = failing(SQLITE_IOERR).await.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "sqlite store: failing failed: sqlite code 10"
+    );
+    assert!(store.db.state.lock().await.conn.is_none());
+    for _ in 0..2 {
+        let e = keys
+            .load()
+            .await
+            .expect_err("a lost connection is an error, not a ring");
+        let source = std::error::Error::source(&e).map(|s| s.to_string());
+        assert_eq!(
+            source.as_deref(),
+            Some("sqlite store: load failed: connection lost"),
+            "{e}"
+        );
+    }
+    let e = store
+        .grant_store()
+        .revocations_since(None, at(2_000_000_000))
+        .await
+        .expect_err("a lost connection is an error, not a page");
+    let source = std::error::Error::source(&e).map(|s| s.to_string());
+    assert_eq!(
+        source.as_deref(),
+        Some("sqlite store: revocations_since failed: connection lost"),
+        "{e}"
+    );
+}
+
+/// The store's type holds one `SqliteConnection` and no pool: a
+/// structural guard in place of an idle-time test, since with no pool
+/// nothing closes the connection on a timer (ADR-0019 D79). Each pattern
+/// names every field, so a field added to any of these types (a pool
+/// among them) fails to compile here until this test is read again.
+#[test]
+fn the_store_holds_one_connection_and_no_pool() {
+    fn db(db: &Db) {
+        let Db { state, deadline } = db;
+        let _: &Arc<Mutex<State>> = state;
+        let _: &Duration = deadline;
+    }
+    fn state(state: &State) {
+        let State { conn, open, gone } = state;
+        let _: &Option<SqliteConnection> = conn;
+        let _: &bool = open;
+        let _: &Option<&'static str> = gone;
+    }
+    fn stores(store: &SqliteStore, grants: &SqliteGrantStore, keys: &SqliteSigningKeyStore) {
+        let SqliteStore { db: a } = store;
+        let SqliteGrantStore { db: b, caps: _ } = grants;
+        let SqliteSigningKeyStore { db: c } = keys;
+        let _: [&Db; 3] = [a, b, c];
+    }
+    let _ = (db, state, stores);
+}
+
+/// The settings every answer relies on, read back on the open connection:
+/// `journal_mode` is `wal`, `locking_mode` is `exclusive`, `synchronous`
+/// is 2 (`FULL`), and the store's others: foreign keys on, deleted content
+/// overwritten, the `-wal` truncated at its reset, a busy timeout of zero
+/// (ADR-0019 D79, D81, D82).
+#[tokio::test]
+async fn the_pragmas_read_back_on_the_open_connection() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    assert_eq!(text(&store, "PRAGMA journal_mode").await, "wal");
+    assert_eq!(text(&store, "PRAGMA locking_mode").await, "exclusive");
+    assert_eq!(scalar(&store, "PRAGMA synchronous").await, 2);
+    assert_eq!(scalar(&store, "PRAGMA foreign_keys").await, 1);
+    assert_eq!(scalar(&store, "PRAGMA secure_delete").await, 1);
+    assert_eq!(scalar(&store, "PRAGMA journal_size_limit").await, 0);
+    assert_eq!(scalar(&store, "PRAGMA busy_timeout").await, 0);
+    store.close().await.unwrap();
+}
+
+/// The statements SQLite runs on a traced connection, from every test
+/// that traces, in the order run.
+static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// `SQLITE_TRACE_STMT`: a statement is about to run, and the callback's
+/// last argument is its SQL text.
+const SQLITE_TRACE_STMT: c_uint = 0x01;
+
+extern "C" {
+    /// SQLite's own, from the library libsqlite3-sys builds and sqlx
+    /// links (<https://sqlite.org/c3ref/trace_v2.html>).
+    fn sqlite3_trace_v2(
+        db: *mut c_void,
+        mask: c_uint,
+        callback: Option<
+            unsafe extern "C" fn(c_uint, *mut c_void, *mut c_void, *mut c_void) -> c_int,
+        >,
+        context: *mut c_void,
+    ) -> c_int;
+}
+
+/// Keeps each statement's text in [`SEEN`]. The mutex's one critical
+/// section is a push, so a poisoned one is recovered.
+unsafe extern "C" fn record(
+    kind: c_uint,
+    _context: *mut c_void,
+    _statement: *mut c_void,
+    sql: *mut c_void,
+) -> c_int {
+    if kind == SQLITE_TRACE_STMT && !sql.is_null() {
+        // SAFETY: for SQLITE_TRACE_STMT, SQLite passes the statement's
+        // text, NUL-terminated, valid for the call.
+        let sql = unsafe { CStr::from_ptr(sql.cast::<c_char>()) };
+        SEEN.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(sql.to_string_lossy().into_owned());
+    }
+    0
+}
+
+/// Traces every statement `store`'s connection runs from now on.
+async fn trace(store: &SqliteStore) {
+    let mut state = store.db.state.lock().await;
+    let conn = state.conn.as_mut().expect("the store is open");
+    let mut handle = conn.lock_handle().await.unwrap();
+    let db = handle.as_raw_handle().as_ptr().cast::<c_void>();
+    // SAFETY: the handle is locked out from the worker thread while it is
+    // held, `record` has the signature SQLite calls, and it needs no
+    // context.
+    let rc = unsafe { sqlite3_trace_v2(db, SQLITE_TRACE_STMT, Some(record), std::ptr::null_mut()) };
+    assert_eq!(rc, 0, "sqlite3_trace_v2");
+}
+
+/// A statement's text without the space around it or a final `;`, in
+/// capitals.
+fn normal(sql: &str) -> String {
+    sql.trim().trim_end_matches(';').trim().to_ascii_uppercase()
+}
+
+/// The statements among `seen` that begin a transaction and are not
+/// `BEGIN IMMEDIATE`, and how many begin one.
+fn bare_begins(seen: &[String]) -> (Vec<String>, usize) {
+    let begins: Vec<String> = seen
+        .iter()
+        .map(|s| normal(s))
+        .filter(|s| s.starts_with("BEGIN"))
+        .collect();
+    let count = begins.len();
+    let bare = begins
+        .into_iter()
+        .filter(|s| s != "BEGIN IMMEDIATE")
+        .collect();
+    (bare, count)
+}
+
+/// A fresh file in `dir`, opened and traced, as two grant store handles
+/// on its one connection; its reopen closes it, awaits that, and opens
+/// the file again, traced.
+async fn traced_grants(dir: PathBuf) -> Result<ContractStores<dyn GrantStore>, SqliteError> {
+    let config = SqliteConfig::new(dir.join(format!("{:016x}.db", rand::random::<u64>())));
+    let store = config.open().await?;
+    trace(&store).await;
+    let handles = |store: &SqliteStore| -> [Arc<dyn GrantStore>; 2] {
+        let one = || {
+            Arc::new(
+                store
+                    .grant_store()
+                    .with_caps(CAPS.codes_per_client, CAPS.grants)
+                    .with_principal_code_cap(CAPS.codes_per_principal)
+                    .with_principal_total_code_cap(CAPS.codes_per_principal_total),
+            ) as Arc<dyn GrantStore>
+        };
+        [one(), one()]
+    };
+    let first = handles(&store);
+    Ok(ContractStores::new(first).with_reopen(move || async move {
+        store.close().await?;
+        let again = config.open().await?;
+        trace(&again).await;
+        Ok::<_, SqliteError>(handles(&again))
+    }))
+}
+
+/// As [`traced_grants`], for the key store.
+async fn traced_keys(dir: PathBuf) -> Result<ContractStores<dyn SigningKeyStore>, SqliteError> {
+    let config = SqliteConfig::new(dir.join(format!("{:016x}.db", rand::random::<u64>())));
+    let store = config.open().await?;
+    trace(&store).await;
+    let handles = |store: &SqliteStore| -> [Arc<dyn SigningKeyStore>; 2] {
+        [
+            Arc::new(store.signing_key_store()),
+            Arc::new(store.signing_key_store()),
+        ]
+    };
+    let first = handles(&store);
+    Ok(ContractStores::new(first).with_reopen(move || async move {
+        store.close().await?;
+        let again = config.open().await?;
+        trace(&again).await;
+        Ok::<_, SqliteError>(handles(&again))
+    }))
+}
+
+/// No bare `BEGIN` is sent: every transaction the store starts while both
+/// contracts run, the restart cases included, is `BEGIN IMMEDIATE`, read
+/// from the statements SQLite itself runs (ADR-0019 D80). The control
+/// shows the check sees a bare one: a plain `BEGIN` sent on a traced
+/// connection is caught. The open's own read is not traced (the trace is
+/// set after the open returns); `the_only_begin_the_store_writes_is_immediate`
+/// reads the source for it.
+#[tokio::test]
+async fn every_transaction_the_store_begins_is_immediate() {
+    let dir = Scratch::new();
+    let got = crate::grant_store_contract(|| traced_grants(dir.0.clone()), CAPS).await;
+    assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+    let got = crate::signing_key_store_contract(|| traced_keys(dir.0.clone())).await;
+    assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+    let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let (bare, begins) = bare_begins(&seen);
+    assert!(bare.is_empty(), "bare BEGINs: {bare:?}");
+    assert!(begins > 100, "the trace saw {begins} BEGINs");
+    assert!(
+        seen.iter().any(|s| normal(s) == "COMMIT"),
+        "the trace sees COMMIT"
+    );
+
+    // The control: a bare `BEGIN` on a traced connection is seen as one.
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    trace(&store).await;
+    exec(&store, "BEGIN; ROLLBACK".to_string()).await;
+    let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let (bare, _) = bare_begins(&seen);
+    assert!(bare.iter().any(|s| s == "BEGIN"), "{bare:?}");
+    store.close().await.unwrap();
+}
+
+/// The one statement that begins a transaction in the store's source is
+/// [`BEGIN`], `BEGIN IMMEDIATE`: the open's read and `migrate` send it
+/// too, and no other `BEGIN` is written anywhere in the module.
+#[test]
+fn the_only_begin_the_store_writes_is_immediate() {
+    assert_eq!(BEGIN, "BEGIN IMMEDIATE");
+    for (name, source) in [
+        ("sqlite.rs", include_str!("../sqlite.rs")),
+        ("grants.rs", include_str!("grants.rs")),
+        ("keys.rs", include_str!("keys.rs")),
+        ("schema.rs", include_str!("schema.rs")),
+    ] {
+        let begins = source.matches("\"BEGIN").count();
+        let expected = if name == "sqlite.rs" { 1 } else { 0 };
+        assert_eq!(begins, expected, "{name}");
+        assert!(!source.contains(".begin("), "{name}");
+        assert!(!source.contains("begin_with("), "{name}");
+    }
+}
+
+/// A call not given the connection within the deadline answers the
+/// store's backend error, naming the deadline, and is not run; once the
+/// connection is free the next call runs (ADR-0019 D79; invariant 53).
+#[tokio::test]
+async fn a_call_past_its_deadline_for_the_connection_is_an_error() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file())
+        .with_connection_deadline(Duration::from_millis(200))
+        .open()
+        .await
+        .unwrap();
+    let keys = store.signing_key_store();
+    let held = store.db.state.clone().lock_owned().await;
+    let started = std::time::Instant::now();
+    let e = keys
+        .load()
+        .await
+        .expect_err("a call past its deadline is an error, not a ring");
+    let took = started.elapsed();
+    let source = std::error::Error::source(&e).map(|s| s.to_string());
+    assert_eq!(
+        source.as_deref(),
+        Some("sqlite store: load was not given the connection within its deadline"),
+        "{e}"
+    );
+    assert!(
+        took >= Duration::from_millis(200) && took < Duration::from_secs(2),
+        "{took:?}"
+    );
+    drop(held);
+    assert_eq!(keys.load().await.unwrap(), KeyRing::default());
+    store.close().await.unwrap();
+}
+
+/// A call whose future is dropped after its first write, mid-transaction,
+/// leaves the transaction marked open; the next call rolls it back before
+/// its own `BEGIN`, so nothing it wrote is kept (invariant 53).
+#[tokio::test]
+async fn a_call_dropped_mid_transaction_is_rolled_back_before_the_next() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let db = store.db.clone();
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(200),
+        db.transact("dropped", |mut tx| async move {
+            let r: Result<(), Fail> = async {
+                sqlx::query("INSERT INTO consents (key, scope) VALUES ($1, '[]')")
+                    .bind(&b"dropped-key"[..])
+                    .execute(&mut *tx)
+                    .await?;
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+            .await;
+            (tx, r)
+        }),
+    )
+    .await;
+    assert!(dropped.is_err(), "the call answered: {dropped:?}");
+    assert!(store.db.state.lock().await.open, "left marked open");
+    let rows: i64 = db
+        .transact("count", |mut tx| async move {
+            let r = sqlx::query_scalar("SELECT count(*) FROM consents")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(Fail::Sql);
+            (tx, r)
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "the dropped call's write was kept");
+    assert!(!store.db.state.lock().await.open);
+    store.close().await.unwrap();
+}
+
+/// Every field of every event this thread's subscriber sees, as text.
+#[derive(Clone, Default)]
+struct Logged(Arc<std::sync::Mutex<String>>);
+
+impl tracing::field::Visit for Logged {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let mut text = self.0.lock().unwrap();
+        text.push_str(&format!("{}={value:?}\n", field.name()));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        event.record(&mut self.clone());
+    }
+}
+
+/// `logged` as this thread's subscriber, with a global registry set too,
+/// as `src/postgres.rs`'s tests set it and for their reason.
+fn capture(logged: &Logged) -> tracing::subscriber::DefaultGuard {
+    use tracing_subscriber::layer::SubscriberExt;
+    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+    tracing::subscriber::set_default(tracing_subscriber::registry().with(logged.clone()))
+}
+
+/// A ring with a Current key and `retired` Retired ones, all seeds
+/// distinct: some kilobytes of JSON, so writing it takes new pages.
+fn big_ring(generation: u64, retired: u8) -> KeyRing {
+    let t = at(2_000_000_000);
+    let mut keys = vec![SigningKey::new(
+        [0xa0; 32],
+        t,
+        KeyState::Current { since: t },
+    )];
+    for i in 0..retired {
+        keys.push(SigningKey::new([i; 32], t, KeyState::Retired { at: t }));
+    }
+    KeyRing::checked(generation, keys).expect("one Current, distinct seeds")
+}
+
+/// Holds the file at the size it is: SQLite answers `SQLITE_FULL` to any
+/// write that needs a page more, as on a full disk.
+async fn fill_the_disk(store: &SqliteStore) {
+    let pages = scalar(store, "PRAGMA page_count").await;
+    exec(store, format!("PRAGMA max_page_count = {pages}")).await;
+}
+
+async fn free_the_disk(store: &SqliteStore) {
+    exec(store, "PRAGMA max_page_count = 1073741823".to_string()).await;
+}
+
+/// A key ring written to a full disk is the backend error, `SQLITE_FULL`,
+/// never `Conflict`, and the ring stays as it was; once there is room the
+/// same write is `Replaced` (invariant 53). Neither the error nor any log
+/// line carries a seed (54).
+#[tokio::test]
+async fn a_ring_written_to_a_full_disk_is_an_error_never_a_conflict() {
+    let logged = Logged::default();
+    let _guard = capture(&logged);
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let keys = store.signing_key_store();
+    let ring = big_ring(1, 40);
+    let seed = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]);
+    assert!(serde_json::to_string(&ring).unwrap().contains(&seed));
+    fill_the_disk(&store).await;
+    let e = keys
+        .replace(0, ring.clone())
+        .await
+        .expect_err("a full disk is an error, not Replaced or Conflict");
+    let shown = format!(
+        "{e} {e:?} {:?}",
+        std::error::Error::source(&e).map(|s| s.to_string())
+    );
+    assert!(shown.contains("replace failed: sqlite code 13"), "{shown}");
+    assert!(!shown.contains(&seed) && !shown.contains("seed"), "{shown}");
+    assert_eq!(keys.load().await.unwrap(), KeyRing::default());
+    free_the_disk(&store).await;
+    assert_eq!(
+        keys.replace(0, ring.clone()).await.unwrap(),
+        crate::CompareAndSet::Replaced
+    );
+    assert_eq!(keys.load().await.unwrap(), ring);
+    let text = logged.0.lock().unwrap().clone();
+    assert!(!text.contains(&seed), "{text}");
+    store.close().await.unwrap();
+}
+
+/// A step that fails part-way, on a full disk, leaves the store as it was
+/// before the step (invariant 53). A service subject of six kilobytes has
+/// a `live_until` ahead, so `revoke_subject` advances its generation
+/// record and the list's counter, writes in place that need no new page,
+/// and then writes the subject's list entry, which holds the subject in
+/// the clear and needs new pages. The connection's `total_changes()`
+/// shows those first writes were made; the call is the backend error,
+/// `SQLITE_FULL`; the list is still empty; and once there is room the
+/// same call answers generation 1, not 2, with one entry: nothing of the
+/// failed step was kept, nor committed by the call after it. Neither the
+/// error nor any log line carries the subject (54).
+#[tokio::test]
+async fn a_step_failing_part_way_on_a_full_disk_leaves_the_state_before_it() {
+    let logged = Logged::default();
+    let _guard = capture(&logged);
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let grants = store.grant_store();
+    let t0 = 2_000_000_000;
+    let long = format!("subject-not-to-be-logged-{}", "s".repeat(6000));
+    let (issuer, subject) = (IssuerId::new("https://idp.test"), SubjectId::new(long));
+    let generation = grants
+        .issue_service(&issuer, &subject, at(t0 + 400))
+        .await
+        .unwrap();
+    assert_eq!(generation, 0);
+
+    fill_the_disk(&store).await;
+    let changes = scalar(&store, "SELECT total_changes()").await;
+    let e = grants
+        .revoke_subject(&issuer, &subject, at(t0 + 1))
+        .await
+        .expect_err("a full disk is an error, not a revocation");
+    let wrote = scalar(&store, "SELECT total_changes()").await - changes;
+    assert!(wrote >= 1, "the step wrote {wrote} rows before it failed");
+    let shown = format!(
+        "{e} {e:?} {:?}",
+        std::error::Error::source(&e).map(|s| s.to_string())
+    );
+    assert!(
+        shown.contains("revoke_subject failed: sqlite code 13"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("subject-not") && !shown.contains("sssss"),
+        "{shown}"
+    );
+    let page = grants.revocations_since(None, at(t0 + 1)).await.unwrap();
+    assert!(page.entries.is_empty(), "{page:?}");
+    assert_eq!(page.cursor.0, 0, "the counter is as it was");
+
+    free_the_disk(&store).await;
+    let revoked = grants
+        .revoke_subject(&issuer, &subject, at(t0 + 1))
+        .await
+        .unwrap();
+    assert_eq!(revoked.generation, 1, "the failed step's +1 was not kept");
+    assert_eq!(revoked.entries.len(), 1);
+    let text = logged.0.lock().unwrap().clone();
+    assert!(
+        !text.contains("subject-not") && !text.contains("sssss"),
+        "{text}"
+    );
+    store.close().await.unwrap();
+}
+
+/// A stored ring that does not decode is the backend error, never the
+/// empty ring, which would hand a host no keys over real ones
+/// (invariant 53); the row is left as it was.
+#[tokio::test]
+async fn a_ring_that_does_not_decode_is_an_error_never_the_empty_ring() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let keys = store.signing_key_store();
+    assert_eq!(keys.load().await.unwrap(), KeyRing::default());
+    exec(
+        &store,
+        "UPDATE key_ring SET generation = 1, ring = '{\"not\": \"a ring\"' WHERE id = 1"
+            .to_string(),
+    )
+    .await;
+    let e = keys
+        .load()
+        .await
+        .expect_err("an undecodable ring is an error, not a ring");
+    let source = std::error::Error::source(&e).map(|s| s.to_string());
+    assert_eq!(
+        source.as_deref(),
+        Some("sqlite store: load failed: decode the key ring"),
+        "{e}"
+    );
+    assert_eq!(
+        text(&store, "SELECT ring FROM key_ring WHERE id = 1").await,
+        "{\"not\": \"a ring\""
+    );
+    store.close().await.unwrap();
+}
+
+/// A grant whose stored state is none of the three is the backend error
+/// at the step that reads it, never a `Pending` grant that activates
+/// (invariant 53), and the step changes nothing. The control is the same
+/// grant before its state is changed, which reads as `Pending`.
+#[tokio::test]
+async fn a_grant_state_that_does_not_decode_is_an_error_never_pending() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let grants = store.grant_store();
+    let t = at(2_000_000_000);
+    let code = crate::CodeRecord {
+        digest: crate::TokenDigest::of("state-code"),
+        client_id: crate::ClientId::new("client-s"),
+        redirect_uri: "https://client.test/cb".into(),
+        code_challenge: "c".repeat(43),
+        subject: SubjectId::new("frank"),
+        issuer: IssuerId::new("https://idp.test"),
+        scope: vec!["read".into()],
+        resource: "https://app.test/mcp".into(),
+        expires_at: at(2_000_000_120),
+        refresh_token: false,
+    };
+    assert_eq!(
+        grants.put_code(code.clone(), t).await.unwrap(),
+        crate::CodePut::Stored
+    );
+    let grant = crate::GrantId::new("grant-s");
+    assert!(matches!(
+        grants.take_code(&code.digest, &grant, t).await.unwrap(),
+        crate::CodeTake::Fresh { .. }
+    ));
+    assert_eq!(
+        scalar(&store, "SELECT state FROM grants").await,
+        0,
+        "Pending"
+    );
+    let until = "SELECT coalesce(until_s, -1) FROM grants";
+    let before = scalar(&store, until).await;
+    assert_ne!(before, 2_000_000_060);
+
+    exec(&store, "UPDATE grants SET state = 7".to_string()).await;
+    let e = grants
+        .activate_grant(&grant, None, at(2_000_000_060))
+        .await
+        .expect_err("an undecodable state is an error, not an activation");
+    let source = std::error::Error::source(&e).map(|s| s.to_string());
+    assert_eq!(
+        source.as_deref(),
+        Some("sqlite store: activate_grant failed: decode a grant's state"),
+        "{e}"
+    );
+    assert_eq!(scalar(&store, "SELECT state FROM grants").await, 7);
+    assert_eq!(
+        scalar(&store, until).await,
+        before,
+        "the step wrote nothing"
+    );
+    store.close().await.unwrap();
+}
+
+/// A subject's stored generation below zero is the backend error at
+/// `revoke_subject`, as it is at `issue_service`, never advanced from as
+/// if it were a generation (invariant 53), and neither step changes it.
+/// The control is the same subject before, whose generation is read and
+/// advanced.
+#[tokio::test]
+async fn a_negative_generation_is_an_error_at_issue_and_revoke() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let grants = store.grant_store();
+    let issuer = IssuerId::new("https://idp.test");
+    let subject = SubjectId::new("grace");
+    let t = at(2_000_000_000);
+    let live = at(2_000_000_600);
+    assert_eq!(
+        grants.issue_service(&issuer, &subject, live).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        grants
+            .revoke_subject(&issuer, &subject, t)
+            .await
+            .unwrap()
+            .generation,
+        1
+    );
+
+    exec(&store, "UPDATE subjects SET generation = -1".to_string()).await;
+    let e = grants
+        .issue_service(&issuer, &subject, live)
+        .await
+        .expect_err("a negative generation is an error, not a generation");
+    let source = std::error::Error::source(&e).map(|s| s.to_string());
+    assert_eq!(
+        source.as_deref(),
+        Some("sqlite store: issue_service failed: decode a negative count"),
+        "{e}"
+    );
+    let e = grants
+        .revoke_subject(&issuer, &subject, t)
+        .await
+        .expect_err("a negative generation is an error, not generation 0");
+    let source = std::error::Error::source(&e).map(|s| s.to_string());
+    assert_eq!(
+        source.as_deref(),
+        Some("sqlite store: revoke_subject failed: decode a negative count"),
+        "{e}"
+    );
+    assert_eq!(
+        scalar(&store, "SELECT generation FROM subjects").await,
+        -1,
+        "the steps wrote nothing"
+    );
+    store.close().await.unwrap();
+}
+
+/// Whether `bytes` holds `text` anywhere.
+fn holds(bytes: &[u8], text: &str) -> bool {
+    bytes.windows(text.len()).any(|w| w == text.as_bytes())
+}
+
+/// A replaced ring's seed and a deleted row stay in the `-wal` only until
+/// the next write after a checkpoint, which truncates it to what that
+/// write needs: `secure_delete` zeroes the pages it rewrites, never the
+/// frames already in the `-wal`, and only `journal_size_limit = 0` keeps
+/// SQLite from leaving them past the new frames (ADR-0019 D82). The
+/// control is the same `-wal` read before the checkpoint, where both are
+/// seen. Reading the `-wal` here opens no descriptor on the database file,
+/// whose lock the store holds.
+#[tokio::test]
+async fn a_replaced_ring_and_a_deleted_row_leave_the_wal_at_its_next_write() {
+    let dir = Scratch::new();
+    let path = dir.file();
+    let store = SqliteConfig::new(&path).open().await.unwrap();
+    let (keys, grants) = (store.signing_key_store(), store.grant_store());
+    let t = at(2_000_000_000);
+    let ring = |generation, seed| {
+        KeyRing::checked(
+            generation,
+            vec![SigningKey::new(seed, t, KeyState::Current { since: t })],
+        )
+        .expect("one Current key")
+    };
+    let old_seed = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x5e; 32]);
+    let marker = "https://wal-marker.test/cb";
+    let (issuer, subject) = (IssuerId::new("https://idp.test"), SubjectId::new("erin"));
+    assert_eq!(
+        keys.replace(0, ring(1, [0x5e; 32])).await.unwrap(),
+        crate::CompareAndSet::Replaced
+    );
+    let code = crate::CodeRecord {
+        digest: crate::TokenDigest::of("wal-code"),
+        client_id: crate::ClientId::new("client-w"),
+        redirect_uri: marker.into(),
+        code_challenge: "c".repeat(43),
+        subject: subject.clone(),
+        issuer: issuer.clone(),
+        scope: vec!["read".into()],
+        resource: "https://app.test/mcp".into(),
+        expires_at: at(2_000_000_120),
+        refresh_token: false,
+    };
+    assert_eq!(
+        grants.put_code(code, t).await.unwrap(),
+        crate::CodePut::Stored
+    );
+    // The ring replaced, and the code deleted by the subject's revocation.
+    assert_eq!(
+        keys.replace(1, ring(2, [0x7a; 32])).await.unwrap(),
+        crate::CompareAndSet::Replaced
+    );
+    grants.revoke_subject(&issuer, &subject, t).await.unwrap();
+    let wal = std::fs::read(wal_path(&path)).unwrap();
+    assert!(holds(&wal, &old_seed), "the control: the old seed is seen");
+    assert!(holds(&wal, marker), "the control: the deleted row is seen");
+
+    exec(&store, "PRAGMA wal_checkpoint(PASSIVE)".to_string()).await;
+    grants
+        .put_consent(
+            &issuer,
+            &subject,
+            &crate::ClientId::new("client-w"),
+            "https://app.test/mcp",
+            &["read".to_string()],
+        )
+        .await
+        .unwrap();
+    let wal = std::fs::read(wal_path(&path)).unwrap();
+    assert!(!holds(&wal, &old_seed), "the old seed is in the -wal");
+    assert!(!holds(&wal, marker), "the deleted row is in the -wal");
+    assert_eq!(keys.load().await.unwrap(), ring(2, [0x7a; 32]));
+    store.close().await.unwrap();
+}
+
+/// After `close`, every call answers the backend error `closed`, a second
+/// `close` does nothing, and the file opens again in the same process at
+/// once, since `close` waited for SQLite to let it go.
+#[tokio::test]
+async fn a_closed_store_answers_closed_and_its_file_opens_again() {
+    let dir = Scratch::new();
+    let config = SqliteConfig::new(dir.file());
+    let store = config.open().await.unwrap();
+    let keys = store.signing_key_store();
+    store.close().await.unwrap();
+    store.close().await.unwrap();
+    let e = keys.load().await.expect_err("a closed store is an error");
+    assert!(e.to_string().contains("load failed: closed"), "{e}");
+    let again = config.open().await.unwrap();
+    assert_eq!(
+        again.signing_key_store().load().await.unwrap(),
+        KeyRing::default()
+    );
+    again.close().await.unwrap();
+}
+
+use base64::Engine as _;

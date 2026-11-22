@@ -1,0 +1,256 @@
+//! The SQLite store's schema, version 1 (#72; ADR-0019, ADR-0021 D91).
+//! [`VERSIONS`] lists every version with its floor and its statements; a
+//! file that does not exist yet is given every version when it first
+//! opens, and [`super::SqliteConfig::migrate`] runs each version an older
+//! file has not recorded, in order, each in one transaction, and never
+//! drops or rewrites what is there.
+//!
+//! The logical shape is the Postgres store's (`src/postgres/schema.rs`),
+//! in SQLite's dialect, and every table is `STRICT`, so a value of the
+//! wrong type is refused rather than kept:
+//!
+//! - every instant is two columns, `_s` (seconds since the epoch,
+//!   rounded down) and `_ns` (nanoseconds past them); both `NULL` is
+//!   never;
+//! - a key built from ids a host or a client chose is their SHA-256
+//!   digest (`_h`, or `key`), and the ids a call reads back are kept
+//!   beside it as their UTF-8 bytes, a `BLOB`, never `TEXT`: a `TEXT`
+//!   value never equals a `BLOB`, and SQLite calls a string holding a NUL
+//!   undefined (ADR-0019 D77). Every query binds an id as bytes;
+//!   `subjects` and `consents` keep the digest alone;
+//! - single rows (`id = 1`) hold the issuance clock and the deployment's
+//!   bucket, the revocation list's counter and the key ring.
+//!
+//! A grant's `state` is 0 `Pending`, 1 `Active`, 2 `Revoked`; its
+//! `forget` is the instant from which a store may forget it (D47), the
+//! least integer for a revoked one. A list entry's `kind` is 0 a token's,
+//! 1 a grant's, 2 a subject's; a token's and a subject's are one per key.
+//! A boolean is an `INTEGER`, 0 or 1.
+
+/// The tables of version 1, by name: a file that holds any of them and
+/// records no version is neither new nor migrated (ADR-0021 D91).
+pub(super) const TABLES: &[&str] = &[
+    "schema_version",
+    "assertions",
+    "issuance",
+    "issuance_shares",
+    "issuance_instances",
+    "codes",
+    "grants",
+    "refresh",
+    "subjects",
+    "revocation_counter",
+    "revocations",
+    "consents",
+    "key_ring",
+];
+
+/// The table that records the file's version and its floor, the oldest
+/// janiform version that can run on it (ADR-0021 D91).
+pub(super) const VERSION_TABLE: &str = "CREATE TABLE IF NOT EXISTS schema_version (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    version INTEGER NOT NULL,
+    floor INTEGER NOT NULL
+) STRICT";
+
+/// One version of the schema: its number, its floor, and the statements
+/// that bring the version before it to this one.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SchemaVersion {
+    pub(super) version: i32,
+    /// The oldest janiform version that can run on this one. An ordinary
+    /// version only adds, and keeps the floor of the one before; a
+    /// breaking version raises it to itself.
+    pub(super) floor: i32,
+    pub(super) statements: &'static [&'static str],
+}
+
+/// Every version, oldest first. The last is [`super::SQLITE_SCHEMA_VERSION`].
+pub(super) const VERSIONS: &[SchemaVersion] = &[SchemaVersion {
+    version: 1,
+    floor: 1,
+    statements: V1,
+}];
+
+/// Whether `list` starts at 1, goes up by one, keeps each floor at most
+/// its version and never lowers a floor, and ends at `code`.
+pub(super) const fn well_formed(list: &[SchemaVersion], code: i32) -> bool {
+    if list.is_empty() || list[list.len() - 1].version != code {
+        return false;
+    }
+    let mut i = 0;
+    while i < list.len() {
+        let v = list[i];
+        if v.version != i as i32 + 1 || v.floor < 1 || v.floor > v.version {
+            return false;
+        }
+        if i > 0 && v.floor < list[i - 1].floor {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(well_formed(VERSIONS, super::SQLITE_SCHEMA_VERSION));
+
+/// Version 1, statement by statement.
+pub(super) const V1: &[&str] = &[
+    // Used client assertions (D21): until `exp`, kept until `keep`.
+    "CREATE TABLE assertions (
+        key BLOB PRIMARY KEY,
+        exp_s INTEGER NOT NULL, exp_ns INTEGER NOT NULL,
+        keep_s INTEGER, keep_ns INTEGER
+    ) STRICT",
+    "CREATE INDEX assertions_keep ON assertions (keep_s, keep_ns)",
+    // The issuance limit (D12a, D35): the store's clock and the
+    // deployment's bucket in one row.
+    "CREATE TABLE issuance (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        clock_s INTEGER, clock_ns INTEGER,
+        deployment_s INTEGER, deployment_ns INTEGER
+    ) STRICT",
+    "INSERT INTO issuance (id) VALUES (1)",
+    "CREATE TABLE issuance_shares (
+        key BLOB PRIMARY KEY,
+        full_s INTEGER NOT NULL, full_ns INTEGER NOT NULL
+    ) STRICT",
+    "CREATE INDEX issuance_shares_full ON issuance_shares (full_s, full_ns)",
+    "CREATE TABLE issuance_instances (
+        key BLOB PRIMARY KEY,
+        since_s INTEGER, since_ns INTEGER,
+        gave_way_s INTEGER, gave_way_ns INTEGER
+    ) STRICT",
+    "CREATE INDEX issuance_instances_since ON issuance_instances (since_s)
+        WHERE since_s IS NOT NULL",
+    // Codes, live or the tombstone of a taken one.
+    "CREATE TABLE codes (
+        digest BLOB PRIMARY KEY,
+        redeemed INTEGER NOT NULL,
+        grant_id BLOB,
+        client_id BLOB NOT NULL, client_h BLOB NOT NULL,
+        issuer BLOB NOT NULL, subject BLOB NOT NULL, principal_h BLOB NOT NULL,
+        redirect_uri TEXT NOT NULL, code_challenge TEXT NOT NULL,
+        scope TEXT NOT NULL, resource BLOB NOT NULL,
+        expires_s INTEGER NOT NULL, expires_ns INTEGER NOT NULL,
+        keep_s INTEGER, keep_ns INTEGER,
+        refresh_token INTEGER NOT NULL
+    ) STRICT",
+    "CREATE INDEX codes_principal_client ON codes (principal_h, client_h)",
+    "CREATE INDEX codes_client ON codes (client_h)",
+    "CREATE INDEX codes_keep ON codes (keep_s, keep_ns)",
+    // Grants.
+    "CREATE TABLE grants (
+        id_h BLOB PRIMARY KEY,
+        id BLOB NOT NULL,
+        client_id BLOB NOT NULL, client_h BLOB NOT NULL,
+        issuer BLOB NOT NULL, subject BLOB NOT NULL, principal_h BLOB NOT NULL,
+        state INTEGER NOT NULL,
+        until_s INTEGER, until_ns INTEGER,
+        ends_s INTEGER, ends_ns INTEGER,
+        forget_s INTEGER, forget_ns INTEGER,
+        scope TEXT NOT NULL, resource BLOB NOT NULL,
+        generation INTEGER NOT NULL
+    ) STRICT",
+    "CREATE INDEX grants_principal ON grants (principal_h)",
+    "CREATE INDEX grants_client ON grants (client_h)",
+    "CREATE INDEX grants_forget ON grants (forget_s, forget_ns)",
+    // Refresh tokens, current and used, gone with their grant
+    // (`foreign_keys` is on: the store sets it on its connection).
+    "CREATE TABLE refresh (
+        digest BLOB PRIMARY KEY,
+        grant_h BLOB NOT NULL REFERENCES grants (id_h) ON DELETE CASCADE,
+        expires_s INTEGER NOT NULL, expires_ns INTEGER NOT NULL,
+        used INTEGER NOT NULL
+    ) STRICT",
+    "CREATE INDEX refresh_grant ON refresh (grant_h)",
+    // Subjects' generation records (D12, D12a), kept for good, by the
+    // digest of the issuer and subject alone: nothing reads them back.
+    "CREATE TABLE subjects (
+        principal_h BLOB PRIMARY KEY,
+        generation INTEGER NOT NULL,
+        live_until_s INTEGER, live_until_ns INTEGER
+    ) STRICT",
+    // The revocation list (D12) and its counter (invariant 51).
+    "CREATE TABLE revocation_counter (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last INTEGER NOT NULL
+    ) STRICT",
+    "INSERT INTO revocation_counter (id, last) VALUES (1, 0)",
+    "CREATE TABLE revocations (
+        seq INTEGER PRIMARY KEY,
+        kind INTEGER NOT NULL,
+        key BLOB NOT NULL,
+        issuer BLOB, subject BLOB, jti BLOB, grant_id BLOB, below INTEGER,
+        until_s INTEGER NOT NULL, until_ns INTEGER NOT NULL
+    ) STRICT",
+    "CREATE UNIQUE INDEX revocations_one_per_key ON revocations (kind, key)
+        WHERE kind <> 1",
+    "CREATE INDEX revocations_key ON revocations (kind, key)",
+    "CREATE INDEX revocations_until ON revocations (until_s, until_ns)",
+    // Remembered consents (D13), by the digest of the issuer, subject,
+    // client and resource alone: nothing reads them back.
+    "CREATE TABLE consents (
+        key BLOB PRIMARY KEY,
+        scope TEXT NOT NULL
+    ) STRICT",
+    // The key ring (ADR-0014), seeds included, as `KeyRing`'s serde form;
+    // `NULL` before the first write, read as the empty ring. The
+    // generation is the `u64`'s 64 bits (`sql_encode::bits`), bound as a
+    // value and compared only for equality: SQL never computes on it
+    // (ADR-0019 D80). The generation-0 row exists before the first
+    // `replace`, so that one changes a row.
+    "CREATE TABLE key_ring (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        generation INTEGER NOT NULL,
+        ring TEXT
+    ) STRICT",
+    "INSERT INTO key_ring (id, generation) VALUES (1, 0)",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn v(version: i32, floor: i32) -> SchemaVersion {
+        SchemaVersion {
+            version,
+            floor,
+            statements: &[],
+        }
+    }
+
+    /// The list starts at 1, is in order, keeps each floor at most its
+    /// version, never lowers a floor, and ends at the code's version
+    /// (ADR-0021 D91).
+    #[test]
+    fn the_versions_are_in_order_and_end_at_the_code_s_version() {
+        assert!(well_formed(VERSIONS, super::super::SQLITE_SCHEMA_VERSION));
+        assert!(well_formed(&[v(1, 1), v(2, 1), v(3, 3), v(4, 3)], 4));
+        for (bad, code) in [
+            (&[][..], 0),
+            (&[v(1, 1)][..], 2),
+            (&[v(2, 1)][..], 2),
+            (&[v(1, 1), v(3, 1)][..], 3),
+            (&[v(1, 0)][..], 1),
+            (&[v(1, 2)][..], 1),
+            (&[v(1, 1), v(2, 2), v(3, 1)][..], 3),
+        ] {
+            assert!(!well_formed(bad, code), "{bad:?}");
+        }
+    }
+
+    /// Every table version 1 creates is named in [`TABLES`], which is how
+    /// a file holding some janiform tables and no version is told apart
+    /// from an empty one.
+    #[test]
+    fn every_table_version_1_creates_is_named() {
+        for statement in V1 {
+            if let Some(rest) = statement.strip_prefix("CREATE TABLE ") {
+                let name = rest.split_whitespace().next().unwrap();
+                assert!(TABLES.contains(&name), "{name}");
+            }
+        }
+        assert!(TABLES.contains(&"schema_version"));
+    }
+}

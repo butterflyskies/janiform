@@ -426,8 +426,14 @@ src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   instants as seconds and nanoseconds, keys as SHA-256 digests,
                   ids as their UTF-8 bytes (id_text), scopes as JSON text,
-                  the key ring's generation as its 64 bits; Undecodable. Compiled under each SQL
-                  store's feature, `postgres` for now
+                  the key ring's generation as its 64 bits; Undecodable. Compiled under either SQL
+                  store's feature, `postgres` or `sqlite`
+src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-0019 D78):
+                  SqliteConfig (path, deadline; open, migrate), SqliteStore (one
+                  connection, no pool; close), SqliteError, one BEGIN IMMEDIATE
+                  transaction per call (Db::transact); src/sqlite/ holds
+                  SqliteGrantStore, SqliteSigningKeyStore, the version-1 schema and
+                  the unit tests that need the crate's insides
 src/token.rs      the authorization server's routes for compose(), built through
                   a route table of cookie-free and cookie routes (D45): /token
                   (client credentials, private_key_jwt, the issuance charge and
@@ -533,6 +539,12 @@ cargo deny check                                      # advisories, bans, licens
   binary. CI runs them against a pinned Postgres 18 service. Lint the
   feature too: `cargo clippy --workspace --all-targets --features
   postgres -- -D warnings`.
+- The SQLite store (#72) is the one default feature (ADR-0019 D78), so
+  the commands above build, test and lint it; its tests need no service.
+  Lint without it too, as CI does: `cargo clippy --workspace
+  --all-targets --no-default-features -- -D warnings`, and with
+  `--no-default-features --features postgres` for the Postgres stores
+  alone.
 - Without `JANIFORM_DEX_BIN`, the Dex-backed tests panic, and the message
   tells you how to set it (`tests/common/dex.rs`). `scripts/fetch-dex.sh`
   downloads a linux/amd64 Dex v2.41.1 layer by digest, checks the sha256
@@ -716,11 +728,13 @@ cargo deny check                                      # advisories, bans, licens
   that spawns them). `tokio` already reaches hosts through `reqwest`,
   and axum's `tokio` feature
   stays dev-only (ADR-0008). Do not widen its features in
-  `[dependencies]` beyond these without an ADR. The `postgres` feature's
-  sqlx (`runtime-tokio`) turns on the tokio features its driver needs,
-  in a build with that feature only; janiform's own tokio line is
-  unchanged (ADR-0012, as amended for #25 increment 6).
-- `sqlx` is optional, behind the `postgres` feature, with
+  `[dependencies]` beyond these without an ADR. The SQL features' sqlx
+  (`runtime-tokio`) turns on the tokio features its driver needs, in a
+  build with `postgres` or `sqlite`, and so in the default build;
+  janiform's own tokio line is unchanged (ADR-0012, as amended for #25
+  increment 6).
+- `sqlx` is optional, behind the `postgres` and `sqlite` features (each
+  turns on its own driver; `sqlite` takes `sqlite-bundled`, a C build), with
   `default-features = false`: no macros (so no database at build
   time), no `migrate` (janiform writes its own schema), no `json`. A
   query string names the schema through `$S`, filled with the checked,

@@ -4,13 +4,13 @@
 //! issuer and a subject stays far under the btree's row limit; ids as
 //! their UTF-8 bytes, so one holding a NUL is kept; scopes as
 //! JSON text, in the order given; a `u64` compared only for equality as
-//! its 64 bits. Nothing here is Postgres's own, so a
-//! later SQLite store can keep the same shapes.
+//! its 64 bits. Nothing here is Postgres's own: the SQLite store keeps
+//! the same shapes.
 //!
 //! Shared by the SQL stores, so it lives beside them rather than inside
-//! one: `lib.rs` compiles it under each SQL store's feature as that store
-//! arrives, `postgres` for now. It needs no driver; a store turns
-//! [`Undecodable`] into its own error.
+//! one: `lib.rs` compiles it under either SQL store's feature, `postgres`
+//! or `sqlite`. It needs no driver; a store turns [`Undecodable`] into its
+//! own error.
 
 use std::time::{Duration, SystemTime};
 
@@ -121,8 +121,9 @@ pub(crate) fn scope_parse(text: &str) -> Result<Vec<String>, Undecodable> {
     serde_json::from_str(text).map_err(|_| Undecodable("a scope list"))
 }
 
-/// An id kept as its UTF-8 bytes (`bytea`), not as text, which refuses a
-/// NUL (SQLSTATE 22021) that a `String` holds; a store binds
+/// An id kept as its UTF-8 bytes (`bytea`, SQLite's `BLOB`), not as text,
+/// which Postgres refuses with a NUL (SQLSTATE 22021) that a `String`
+/// holds and SQLite calls undefined; a store binds
 /// `id.as_bytes()` and reads it back with this.
 pub(crate) fn id_text(bytes: Vec<u8>) -> Result<String, Undecodable> {
     String::from_utf8(bytes).map_err(|_| Undecodable("an id that is not UTF-8"))

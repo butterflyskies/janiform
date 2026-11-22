@@ -14,6 +14,17 @@ were decided before this ADR and are taken as given:
 Everything else under Decision is a proposal. `Cargo.toml` and
 `deny.toml` change with the code, not with this page.
 
+**Status note, increment 6b (janiform#72), not an amendment of the
+decisions below:** built as the `sqlite` feature, on by default (D78),
+with grants and signing keys only, as the Postgres store has them;
+sessions and policies (ADR-0021 D90) and backup (D83) are a later
+change. D77's condition was met by `sqlx` 0.9.1, whose `sqlx-sqlite`
+takes `libsqlite3-sys` up to 0.40, which bundles SQLite 3.54.1, past
+RUSTSEC-2026-0459. D78 is taken: `default = ["sqlite"]`, CI builds
+and lints once with `--no-default-features` and checks that
+`libsqlite3-sys` is then not in the build, and ADR-0012's bullet now
+reads "none but the embedded store in the default build".
+
 **D78 amends ADR-0012.** Increment 6 (janiform#88) amends
 ADR-0012 to say "Janiform ships optional SQL backends behind features,
 none in the default build". A default `sqlite` feature reverses the
@@ -480,11 +491,33 @@ gave a `-wal` at 0600. So:
   `stat` on the path before the open, and one readable by group or
   world is refused (`Mode`, D79). Never by opening it: D81.
 
+Beside the ring, the file, its `-wal` and every backup hold
+person-related data: subject, issuer and client ids, redirect URIs,
+scopes and consent history, and `subjects` rows kept for good, keyed by
+an unsalted digest of the issuer and subject, so a held copy confirms a
+guessed subject; backups need a retention policy, because what the
+store forgets survives in older copies.
+
 It does not encrypt the file: the key to do so would sit beside it.
 Rows that are deleted or expired stay in the file's free pages until
 they are overwritten. Proposed: `PRAGMA secure_delete = ON`, which
-overwrites deleted content with zeros; its cost is not measured, and
-what it does for frames already in the `-wal` was not checked.
+overwrites deleted content with zeros; its cost is not measured. It
+does not reach frames already in the `-wal`: a deleted row and a
+replaced key ring stay there, whole, after the commit that removed
+them. Run on SQLite 3.47.2 (Python's `sqlite3`, the store's pragmas):
+after a passive checkpoint and one more write, the `-wal` still held
+both, because SQLite restarts the `-wal` from its start and leaves the
+older frames past the new ones. So `PRAGMA journal_size_limit = 0` as
+well: at the first write after a checkpoint the `-wal` is truncated to
+that write's frames, and neither value is left in it. The store never
+asks for a checkpoint: SQLite runs one by itself once the `-wal` passes
+`wal_autocheckpoint` pages, 1000 in the bundled SQLite
+(`SQLITE_DEFAULT_WAL_AUTOCHECKPOINT`, which the store does not change),
+so on a quiet store that can be a long time. Until that
+write, the old frames are in the `-wal`, and a `-wal` left by a crash
+can hold every value written or removed since the last checkpoint,
+seeds of replaced rings included. It has the database's mode, and a
+copy of it is a copy of those values.
 
 That a file which does not exist yet is created when the store first
 opens, and not by `migrate`, is decided: ADR-0021 D91. `migrate` only
@@ -522,7 +555,10 @@ having answered it:
   process**, after the holder has opened, written and loaded: it fails
   at open with `HeldElsewhere`, at once.
 - A read-back of the pragmas on the open connection: `journal_mode` is
-  `wal`, `locking_mode` is `exclusive`, `synchronous` is 2.
+  `wal`, `locking_mode` is `exclusive`, `synchronous` is 2,
+  `secure_delete` is on and `journal_size_limit` is 0.
+- A replaced ring's seed and a deleted row are read in the `-wal`
+  before a checkpoint, and are not in it after the next write.
 - No bare `BEGIN` is sent: every transaction the adapter starts is
   `BEGIN IMMEDIATE`, checked on the statements it sends.
 - A holder killed with SIGKILL leaves its `-wal`; a reopen then reads

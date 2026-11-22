@@ -52,11 +52,33 @@ jobs:
       - name: Check formatting
         run: cargo fmt -- --check
 
-      - name: Lint
+      # The default features are `sqlite` alone (ADR-0019 D78), so this
+      # also shows the shared SQL code builds without `postgres`.
+      - name: Lint with the default features (the SQLite store)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Lint with the Postgres stores
-        run: cargo clippy --workspace --all-targets --features postgres -- -D warnings
+      # Alone, so the shared SQL code is seen to build without `sqlite`.
+      - name: Lint with the Postgres stores alone
+        run: cargo clippy --workspace --all-targets --no-default-features --features postgres -- -D warnings
+
+      - name: Lint with no features
+        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+
+      # ADR-0019 D78: a host that turns the default off still builds; the
+      # next step checks it does not compile SQLite, not only says so.
+      - name: Build with no default features
+        run: cargo build --workspace --no-default-features
+
+      # The default graph must carry libsqlite3-sys, so the check below
+      # is seen able to find it; without the default it must not.
+      - name: Show that SQLite is not compiled without the default
+        shell: bash
+        run: |
+          cargo tree -e normal,build -i libsqlite3-sys > /dev/null
+          if cargo tree --no-default-features -e normal,build -i libsqlite3-sys > /dev/null 2>&1; then
+            echo "libsqlite3-sys is in the build with no default features"
+            exit 1
+          fi
 
       - name: Install cargo-nextest
         run: |
@@ -88,20 +110,25 @@ jobs:
           fi
 
       - name: Test
-        # With the `postgres` feature, so the Postgres tests run; without
-        # the URL they would fail, not skip. Without the feature
-        # tests/postgres_store.rs compiles to nothing and the run is
-        # still green, so the step also fails unless the output shows
-        # the grant store's contract test passed.
+        # With the `postgres` and `sqlite` features, so both stores'
+        # tests run; the Postgres ones without the URL would fail, not
+        # skip, and the SQLite ones need no service. Without a feature
+        # its test file compiles to nothing and the run is still green,
+        # so the step also fails unless the output shows each grant
+        # store's contract test passed.
         env:
           JANIFORM_POSTGRES_URL: postgres://postgres:janiform-ci@postgres:5432/postgres?sslmode=disable
         shell: bash
         run: |
           set -o pipefail
-          cargo nextest run --workspace --no-fail-fast --features postgres 2>&1 | tee /tmp/nextest.log
+          cargo nextest run --workspace --no-fail-fast --features postgres,sqlite 2>&1 | tee /tmp/nextest.log
           # nextest colours its lines, so the codes are taken out before the match.
           if ! sed -E 's/\x1b\[[0-9;]*m//g' /tmp/nextest.log | grep -E 'PASS .*janiform::postgres_store the_postgres_grant_store_passes_the_host_contract' > /dev/null; then
             echo "the Postgres store's contract test did not run and pass"
+            exit 1
+          fi
+          if ! sed -E 's/\x1b\[[0-9;]*m//g' /tmp/nextest.log | grep -E 'PASS .*janiform::sqlite_store the_sqlite_grant_store_passes_the_host_contract' > /dev/null; then
+            echo "the SQLite store's contract test did not run and pass"
             exit 1
           fi
 

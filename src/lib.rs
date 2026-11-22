@@ -42,10 +42,12 @@ mod resource;
 mod revocations;
 mod scopes;
 mod session;
-// The value shapes the SQL stores share: compiled with each SQL store's
-// feature as it arrives.
-#[cfg(feature = "postgres")]
+// The value shapes the SQL stores share: compiled with either SQL store's
+// feature.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
 mod sql_encode;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 mod token;
 
 pub use audit::{
@@ -103,6 +105,11 @@ pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOUR
 pub use revocations::{RevocationRefresher, RevocationsError};
 pub use scopes::{DefaultScopes, Scope, ScopeError, Scopes};
 pub use session::{MemorySessionStore, SessionRecord, SessionStore, StoreError};
+#[cfg(feature = "sqlite")]
+pub use sqlite::{
+    SqliteConfig, SqliteError, SqliteGrantStore, SqliteSigningKeyStore, SqliteStore,
+    DEFAULT_SQLITE_CONNECTION_DEADLINE, SQLITE_SCHEMA_VERSION,
+};
 
 /// A boxed, sendable future. Trait methods return it so the traits stay
 /// dyn-compatible (`async fn` in a trait is not).

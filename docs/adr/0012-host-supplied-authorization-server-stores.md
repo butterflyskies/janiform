@@ -59,9 +59,12 @@ Increment 6 amends the decision that janiform ships no database driver
 (the maintainer's O1 to O4, janiform#25, 2026-11-08): a `postgres`
 feature, off by default, ships `PostgresGrantStore` and
 `PostgresSigningKeyStore` on sqlx, made from `PostgresConfig`, with
-their contract tests run in CI against one pinned Postgres major. An
-embedded SQLite store is to follow as a feature of its own (#72). The
-two traits stay backend-neutral, and a host picks a backend per store.
+their contract tests run in CI against one pinned Postgres major.
+Increment 6b (#72; ADR-0019) adds the embedded store as a feature of
+its own, `sqlite`, on by default (ADR-0019 D78): `SqliteGrantStore` and
+`SqliteSigningKeyStore` in one file, made from `SqliteConfig`, their
+contract tests run in CI with no service. The two traits stay
+backend-neutral, and a host picks a backend per store.
 
 ## Context
 As an authorization server (see [the design](../authorization-server.md)),
@@ -104,12 +107,17 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
 - **Janiform ships `MemoryGrantStore` and `MemorySigningKeyStore`** for
   tests and examples, as it ships `MemorySessionStore`. They do not
   survive a restart and are not shared between processes.
-- **Janiform ships optional SQL backends behind features, none in the
-  default build** (amended in increment 6, O1; it said "Janiform ships
-  no database driver"). The `postgres` feature holds a Postgres
-  implementation of both traits. A host that leaves it off builds no
-  driver, and a host may still bring its own store for either trait,
-  keys in a secret manager beside grants in Postgres included (D2).
+- **Janiform ships optional SQL backends behind features, none but the
+  embedded store in the default build** (amended in increment 6, O1; it
+  said "Janiform ships no database driver"; amended again in increment
+  6b by ADR-0019 D78; it said "none in the default build"). The
+  `postgres` feature holds a Postgres implementation of both traits,
+  and the `sqlite` feature (increment 6b, #72), on by default, an
+  embedded SQLite one, for one instance with no outside service
+  (ADR-0019). A host that leaves `postgres` off and sets
+  `default-features = false` builds no driver, and
+  a host may still bring its own store for either trait, keys in a
+  secret manager beside grants in Postgres included (D2).
   - **The host gives a URL; janiform owns the pool and its TLS** (O2).
     The driver is sqlx, which fills what the URL leaves out from the
     `PG*` environment variables and `~/.pgpass`, as libpq clients do.
@@ -332,7 +340,9 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
 - With the `postgres` feature, the lockfile and a host's build carry sqlx
   and its dependencies (37 lockfile entries, a second RustCrypto
   generation among them), and the tokio features sqlx's runtime needs.
-  Without it, nothing changes. `deny.toml` checks every feature.
+  Without it, and with `default-features = false`, nothing changes;
+  the default `sqlite` feature (ADR-0019 D78) brings sqlx and a C build
+  of SQLite. `deny.toml` checks every feature.
 - Each atomicity clause gets a concurrency test against
   `MemoryGrantStore` (N concurrent redemptions, exactly one succeeds) and
   a contract test module a host can run against its own store, the

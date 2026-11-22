@@ -17,3 +17,9 @@ postgres = { max-threads = 2 }
 [[profile.default.overrides]]
 filter = 'binary_id(janiform::postgres_store) | (binary_id(janiform) & test(/^postgres::tests::pg_/))'
 test-group = 'postgres'
+
+# Five holder cases hung CI run 414 for over 35 minutes (#72): cap each
+# SQLite test at ~3 minutes, the lib's own (`sqlite::tests::`) included.
+[[profile.default.overrides]]
+filter = 'binary_id(janiform::sqlite_store) | (binary_id(janiform) & test(/^sqlite::tests::/))'
+slow-timeout = { period = "60s", terminate-after = 3 }

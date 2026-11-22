@@ -75,12 +75,16 @@ and runs on every pull request and on pushes to `main`. In order, it:
 
 1. checks formatting with `cargo fmt -- --check`;
 2. lints with `cargo clippy --workspace --all-targets -- -D warnings`,
-   and again with `--features postgres`;
-3. fetches the pinned Dex binary with `scripts/fetch-dex.sh`;
-4. runs the tests with `cargo nextest run --workspace --no-fail-fast
-   --features postgres`, against a Postgres 18 service container
+   whose default features are `sqlite` (ADR-0019 D78), and again with
+   `--no-default-features --features postgres` and with
+   `--no-default-features`;
+3. builds with `--no-default-features`, and checks that
+   `libsqlite3-sys` is then not in the build;
+4. fetches the pinned Dex binary with `scripts/fetch-dex.sh`;
+5. runs the tests with `cargo nextest run --workspace --no-fail-fast
+   --features postgres,sqlite`, against a Postgres 18 service container
    pinned by digest, at `JANIFORM_POSTGRES_URL`;
-5. runs `cargo deny check`.
+6. runs `cargo deny check`.
 
 The Postgres store's tests (`tests/postgres_store.rs`) build only with
 the `postgres` feature, and then need `JANIFORM_POSTGRES_URL`, a

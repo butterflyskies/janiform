@@ -37,22 +37,35 @@ ed25519-dalek = { version = "2.2", default-features = false }
 # and with its compiled data: General_Category, so a CIMD client name made
 # only of marks, which shows as nothing, is refused (D67).
 icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
-# The Postgres grant and key stores, behind the `postgres` feature (#25
-# increment 6; ADR-0012, amended). Runtime queries only: no macros, so no
-# database is needed to build. rustls with the platform's roots, the TLS
-# the tree already carries through reqwest.
-sqlx = { version = "0.9", optional = true, default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"] }
+# The SQL grant and key stores: Postgres behind the `postgres` feature (#25
+# increment 6; ADR-0012, amended), SQLite behind `sqlite` (#72; ADR-0019).
+# Runtime queries only: no macros, so no database is needed to build.
+# Each feature turns on its own driver below; 0.9.1 is the first whose
+# SQLite driver takes a libsqlite3-sys that RUSTSEC-2026-0459 does not
+# reach (ADR-0019 D77).
+sqlx = { version = "0.9.1", optional = true, default-features = false, features = ["runtime-tokio"] }
 # Already in the tree through sqlx and openidconnect, at this version: the
 # Postgres URL is parsed once, and janiform reads the same query sqlx
 # does.
 url = { version = "2.5.8", optional = true }
 
 [features]
-default = []
+# The embedded store is on unless a host sets `default-features = false`
+# (ADR-0019 D78); CI builds once without it.
+default = ["sqlite"]
 # `PostgresConfig`, `PostgresGrantStore` and `PostgresSigningKeyStore`
 # (#25 increment 6). Off by default: a host that leaves it off builds no
-# database driver.
-postgres = ["dep:sqlx", "dep:url"]
+# Postgres driver.
+# rustls with the platform's roots, the TLS the tree already carries
+# through reqwest.
+postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls-ring-native-roots", "dep:url"]
+# `SqliteConfig`, `SqliteStore`, `SqliteGrantStore` and
+# `SqliteSigningKeyStore` (#72; ADR-0019). On by default (D78): a host
+# that turns it off builds no SQLite. `sqlite-bundled` compiles the SQLite
+# source libsqlite3-sys carries, with the `cc` already in the tree, and
+# nothing else: not sqlx's `sqlite`, which adds extension loading,
+# `deserialize` and unlock notification, none of which the store uses.
+sqlite = ["dep:sqlx", "sqlx/sqlite-bundled"]
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["query", "json", "tokio", "http1"] }
