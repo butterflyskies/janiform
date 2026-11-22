@@ -26,6 +26,12 @@ use crate::grants::contract::{ContractCaps, ContractStores};
 use crate::keys::{KeyState, SigningKey};
 use crate::{GrantStore, IssuerId, KeyRing, SigningKeyStore, SubjectId};
 
+/// The connection deadline the contract stores open with. A racing case
+/// waits for the connection behind the other caller, and on a loaded runner
+/// that wait can pass the 5 s default (janiform#117, run 430). The deadline
+/// itself is checked by `a_call_past_its_deadline_for_the_connection_is_an_error`.
+const CONTRACT_DEADLINE: Duration = Duration::from_secs(120);
+
 /// The caps the contract runs the grant store with, as
 /// `tests/postgres_store.rs` does.
 const CAPS: ContractCaps = ContractCaps {
@@ -414,7 +420,8 @@ fn bare_begins(seen: &[String]) -> (Vec<String>, usize) {
 /// on its one connection; its reopen closes it, awaits that, and opens
 /// the file again, traced.
 async fn traced_grants(dir: PathBuf) -> Result<ContractStores<dyn GrantStore>, SqliteError> {
-    let config = SqliteConfig::new(dir.join(format!("{:016x}.db", rand::random::<u64>())));
+    let config = SqliteConfig::new(dir.join(format!("{:016x}.db", rand::random::<u64>())))
+        .with_connection_deadline(CONTRACT_DEADLINE);
     let store = config.open().await?;
     trace(&store).await;
     let handles = |store: &SqliteStore| -> [Arc<dyn GrantStore>; 2] {
@@ -440,7 +447,8 @@ async fn traced_grants(dir: PathBuf) -> Result<ContractStores<dyn GrantStore>, S
 
 /// As [`traced_grants`], for the key store.
 async fn traced_keys(dir: PathBuf) -> Result<ContractStores<dyn SigningKeyStore>, SqliteError> {
-    let config = SqliteConfig::new(dir.join(format!("{:016x}.db", rand::random::<u64>())));
+    let config = SqliteConfig::new(dir.join(format!("{:016x}.db", rand::random::<u64>())))
+        .with_connection_deadline(CONTRACT_DEADLINE);
     let store = config.open().await?;
     trace(&store).await;
     let handles = |store: &SqliteStore| -> [Arc<dyn SigningKeyStore>; 2] {
