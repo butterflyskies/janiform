@@ -165,8 +165,6 @@ pub(crate) fn limit(cap: usize) -> i64 {
 /// A session's columns, as both SQL stores keep them (ADR-0021 D92): the
 /// digest of its id, never the id, as the key; the issuer and subject as
 /// their bytes; the expiry and the `auth_time` as instants.
-// Until the Postgres stores use it too (the next commit).
-#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) struct SessionColumns<'a> {
     pub(crate) digest: &'a [u8],
     pub(crate) issuer: &'a [u8],
@@ -176,8 +174,6 @@ pub(crate) struct SessionColumns<'a> {
 }
 
 /// The columns `rec` is kept in.
-// Until the Postgres stores use it too (the next commit).
-#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) fn session_columns(rec: &SessionRecord) -> Result<SessionColumns<'_>, Undecodable> {
     Ok(SessionColumns {
         digest: rec.digest.as_bytes(),
@@ -189,8 +185,6 @@ pub(crate) fn session_columns(rec: &SessionRecord) -> Result<SessionColumns<'_>,
 }
 
 /// The session [`session_columns`] kept under `digest`.
-// Until the Postgres stores use it too (the next commit).
-#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) fn session_record(
     digest: SessionDigest,
     issuer: Vec<u8>,
@@ -210,8 +204,6 @@ pub(crate) fn session_record(
 /// The generation a policy replacement writes: one past the stored one,
 /// added here and bound, never computed by SQL (ADR-0019 D80), and refused
 /// past what a `bigint` holds rather than wrapped.
-// Until the Postgres stores use it too (the next commit).
-#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) fn next_policy_generation(stored: i64) -> Result<i64, Undecodable> {
     stored
         .checked_add(1)
@@ -224,13 +216,9 @@ pub(crate) fn next_policy_generation(stored: i64) -> Result<i64, Undecodable> {
 /// one; the sources are read and parsed again only when the generation
 /// has moved (ADR-0021 D90: the bound on deciding on a replaced set is
 /// zero).
-// Until the Postgres stores use it too (the next commit).
-#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 #[derive(Debug, Default)]
 pub(crate) struct PolicyCache(std::sync::Mutex<Option<(i64, Arc<Policies>)>>);
 
-// Until the Postgres stores use it too (the next commit).
-#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 impl PolicyCache {
     fn held(&self) -> std::sync::MutexGuard<'_, Option<(i64, Arc<Policies>)>> {
         // A panic while holding the lock cannot leave it half-updated:

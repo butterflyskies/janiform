@@ -1,4 +1,5 @@
-//! Janiform's schema, version 1 (#25 increment 6; the maintainer's O4).
+//! Janiform's schema, versions 1 and 2 (#25 increment 6, the maintainer's
+//! O4; #108, ADR-0021 D90).
 //! `$S` is the quoted schema name. [`VERSIONS`] lists every version with
 //! its floor and its statements; [`super::PostgresConfig::migrate`] runs
 //! each version the schema has not recorded, in order, each in one
@@ -26,6 +27,12 @@
 //! `forget` is the instant from which a store may forget it (D47), the
 //! least `bigint` for a revoked one. A list entry's `kind` is 0 a token's,
 //! 1 a grant's, 2 a subject's; a token's and a subject's are one per key.
+//!
+//! Version 2 adds the session and policy stores (ADR-0021 D90), and only
+//! adds: it keeps version 1's floor, so a version-1 janiform still runs on
+//! a schema at version 2 while it is rolled out or back. A session is kept
+//! under the digest of its id, never the id (D92). The policies are one
+//! row, both sources as text, and a generation each replacement moves.
 
 /// The table that records the schema's version and its floor, the oldest
 /// janiform version that can run on it (ADR-0021 D91); made before it is
@@ -49,11 +56,18 @@ pub(super) struct SchemaVersion {
 }
 
 /// Every version, oldest first. The last is [`super::POSTGRES_SCHEMA_VERSION`].
-pub(super) const VERSIONS: &[SchemaVersion] = &[SchemaVersion {
-    version: 1,
-    floor: 1,
-    statements: V1,
-}];
+pub(super) const VERSIONS: &[SchemaVersion] = &[
+    SchemaVersion {
+        version: 1,
+        floor: 1,
+        statements: V1,
+    },
+    SchemaVersion {
+        version: 2,
+        floor: 1,
+        statements: V2,
+    },
+];
 
 /// Whether `list` starts at 1, goes up by one, keeps each floor at most
 /// its version and never lowers a floor, and ends at `code`.
@@ -188,6 +202,32 @@ pub(super) const V1: &[&str] = &[
     "INSERT INTO $S.key_ring (id, generation) VALUES (1, 0)",
 ];
 
+/// Version 2, statement by statement: the session and policy stores
+/// (ADR-0021 D90). It creates two tables and changes nothing version 1
+/// reads or writes.
+pub(super) const V2: &[&str] = &[
+    // Sessions, by the digest of the id (D92): the issuer and subject a
+    // load reads back, as bytes; the expiry; the provider's `auth_time`,
+    // `NULL` for none.
+    "CREATE TABLE $S.sessions (
+        digest bytea PRIMARY KEY,
+        issuer bytea NOT NULL, subject bytea NOT NULL,
+        expires_s bigint NOT NULL, expires_ns integer NOT NULL,
+        auth_s bigint, auth_ns integer
+    )",
+    // The policies in force: both sources, `NULL` before the first
+    // replacement, read as no policies; the generation moves by one on
+    // each, added in Rust and bound, under the row's lock, so an instance
+    // parses the sources again only when it has moved.
+    "CREATE TABLE $S.policies (
+        id integer PRIMARY KEY CHECK (id = 1),
+        generation bigint NOT NULL,
+        policy text,
+        schema text
+    )",
+    "INSERT INTO $S.policies (id, generation) VALUES (1, 0)",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +263,33 @@ mod tests {
             (&[v(1, 1), v(2, 2), v(3, 1)][..], 3),
         ] {
             assert!(!well_formed(bad, code), "{bad:?}");
+        }
+    }
+
+    /// Version 2 only adds, and so keeps version 1's floor: every
+    /// statement creates a table of its own, or fills a row of a table it
+    /// created, and names no table of version 1 (ADR-0021 D91).
+    #[test]
+    fn version_2_only_adds_and_keeps_the_floor() {
+        assert_eq!((VERSIONS[1].version, VERSIONS[1].floor), (2, 1));
+        let mut made = Vec::new();
+        for statement in V2 {
+            let words: Vec<&str> = statement.split_whitespace().collect();
+            match words[..] {
+                ["CREATE", "TABLE", name, ..] | ["CREATE", "INDEX", _, "ON", name, ..] => {
+                    made.push(name)
+                }
+                ["INSERT", "INTO", name, ..] => {
+                    assert!(made.contains(&name), "{statement}")
+                }
+                _ => panic!("version 2 does more than add: {statement}"),
+            }
+        }
+        for statement in V1 {
+            if let Some(rest) = statement.strip_prefix("CREATE TABLE ") {
+                let name = rest.split_whitespace().next().unwrap();
+                assert!(!made.contains(&name), "version 2 makes {name} again");
+            }
         }
     }
 }

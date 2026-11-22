@@ -96,10 +96,10 @@ pub use policy::{
 };
 #[cfg(feature = "postgres")]
 pub use postgres::{
-    PostgresConfig, PostgresError, PostgresGrantStore, PostgresSigningKeyStore,
-    DEFAULT_POSTGRES_ACQUIRE_TIMEOUT, DEFAULT_POSTGRES_CALL_TIMEOUT, DEFAULT_POSTGRES_LOCK_TIMEOUT,
-    DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA, DEFAULT_POSTGRES_STATEMENT_TIMEOUT,
-    POSTGRES_SCHEMA_VERSION,
+    PostgresConfig, PostgresError, PostgresGrantStore, PostgresPolicyStore, PostgresSessionStore,
+    PostgresSigningKeyStore, DEFAULT_POSTGRES_ACQUIRE_TIMEOUT, DEFAULT_POSTGRES_CALL_TIMEOUT,
+    DEFAULT_POSTGRES_LOCK_TIMEOUT, DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA,
+    DEFAULT_POSTGRES_STATEMENT_TIMEOUT, POSTGRES_SCHEMA_VERSION,
 };
 pub use principal::{ClientId, IssuerId, Principal, SessionId, SubjectId};
 pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH};

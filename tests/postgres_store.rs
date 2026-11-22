@@ -11,6 +11,12 @@
 //! - `PostgresSigningKeyStore` passes `signing_key_store_contract`, the
 //!   restart case included (10, 52), and again with those functions
 //!   shadowed;
+//! - `PostgresSessionStore` passes `session_store_contract` and
+//!   `PostgresPolicyStore` passes `policy_store_contract`, the restart
+//!   cases included, each handle on a pool of its own (8, 52, 55; ADR-0021
+//!   D90), and again with the catalog functions shadowed; a fresh
+//!   schema's policy store answers `Empty`; the `sessions` table keeps a
+//!   session's digest and never its id, the cookie (D92);
 //! - `migrate` makes the schema once, recording its version and floor, and
 //!   a second call changes nothing and drops nothing; a store refuses a
 //!   schema never migrated, one behind it until `migrate` brings it up,
@@ -41,10 +47,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use janiform::{
-    grant_store_contract, signing_key_store_contract, ClientId, CodePut, CodeRecord, CodeTake,
-    ContractCaps, ContractRun, ContractStores, GrantActivation, GrantId, GrantStore, InstanceId,
-    IssuanceBucket, IssuanceLimit, IssuanceShare, IssuerId, PostgresConfig, PostgresError,
-    RefreshIssue, RefreshRotation, SigningKeyStore, SubjectId, TokenDigest,
+    grant_store_contract, policy_store_contract, session_store_contract,
+    signing_key_store_contract, ClientId, CodePut, CodeRecord, CodeTake, ContractCaps, ContractRun,
+    ContractStores, GrantActivation, GrantId, GrantStore, InstanceId, IssuanceBucket,
+    IssuanceLimit, IssuanceShare, IssuerId, Policies, PolicyStore, PolicyStoreError,
+    PostgresConfig, PostgresError, RefreshIssue, RefreshRotation, SessionDigest, SessionId,
+    SessionRecord, SessionStore, SigningKeyStore, SubjectId, TokenDigest,
 };
 
 /// The caps the contract runs the grant store with: small, so filling one
@@ -131,6 +139,88 @@ async fn open_keys(url: String) -> Result<ContractStores<dyn SigningKeyStore>, P
     let handles = two_key_stores(&config).await?;
     Ok(ContractStores::new(handles)
         .with_reopen(move || async move { two_key_stores(&config).await }))
+}
+
+async fn two_session_stores(
+    config: &PostgresConfig,
+) -> Result<[Arc<dyn SessionStore>; 2], PostgresError> {
+    let a: Arc<dyn SessionStore> = Arc::new(config.session_store().await?);
+    let b: Arc<dyn SessionStore> = Arc::new(config.session_store().await?);
+    Ok([a, b])
+}
+
+async fn open_sessions(url: String) -> Result<ContractStores<dyn SessionStore>, PostgresError> {
+    let config = migrated(&url).await?;
+    let handles = two_session_stores(&config).await?;
+    Ok(ContractStores::new(handles)
+        .with_reopen(move || async move { two_session_stores(&config).await }))
+}
+
+async fn two_policy_stores(
+    config: &PostgresConfig,
+) -> Result<[Arc<dyn PolicyStore>; 2], PostgresError> {
+    let a: Arc<dyn PolicyStore> = Arc::new(config.policy_store().await?);
+    let b: Arc<dyn PolicyStore> = Arc::new(config.policy_store().await?);
+    Ok([a, b])
+}
+
+async fn open_policies(url: String) -> Result<ContractStores<dyn PolicyStore>, PostgresError> {
+    let config = migrated(&url).await?;
+    let handles = two_policy_stores(&config).await?;
+    Ok(ContractStores::new(handles)
+        .with_reopen(move || async move { two_policy_stores(&config).await }))
+}
+
+/// The session store passes every case of its contract, the restart case
+/// included.
+#[tokio::test]
+async fn the_postgres_session_store_passes_the_session_store_contract() {
+    let url = url();
+    let got = session_store_contract(|| open_sessions(url.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+/// The policy store passes every case of its contract, the restart case
+/// included.
+#[tokio::test]
+async fn the_postgres_policy_store_passes_the_policy_store_contract() {
+    let url = url();
+    let got = policy_store_contract(|| open_policies(url.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+/// The session and policy stores run with a schema ahead of `pg_catalog`
+/// that shadows every catalog function janiform calls
+/// ([`shadowing_schema`]): each call is resolved in `pg_catalog`
+/// (invariant 56).
+#[tokio::test]
+async fn the_session_and_policy_stores_pass_with_catalog_functions_shadowed() {
+    let plain = url();
+    let shadow = shadowing_schema(&plain).await;
+    let url = with_options(&plain, &format!("-c search_path={shadow},pg_catalog"));
+    let got = session_store_contract(|| open_sessions(url.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+    let got = policy_store_contract(|| open_policies(url.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+/// A fresh schema's policy store holds nothing, and says so, so a check
+/// reading it makes no decision; a set put in force through one store is
+/// read through another, on its own pool.
+#[tokio::test]
+async fn a_fresh_policy_store_is_empty_until_a_set_is_put_in_force() {
+    let config = migrated(&url()).await.unwrap();
+    let [a, b] = two_policy_stores(&config).await.unwrap();
+    let got = b.current().await;
+    assert!(matches!(got, Err(PolicyStoreError::Empty)), "{got:?}");
+    let schema =
+        "entity Doc; action read appliesTo { principal: [Janiform::Principal], resource: [Doc] };";
+    let set = Policies::parse("permit(principal, action, resource);", schema).unwrap();
+    a.replace(set).await.unwrap();
+    assert_eq!(
+        b.current().await.unwrap().policy_source(),
+        "permit(principal, action, resource);"
+    );
 }
 
 /// The grant store passes every case of the contract, the restart case
@@ -273,6 +363,10 @@ async fn a_store_refuses_a_schema_never_migrated() {
     let got = config.grant_store().await.unwrap_err();
     assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
     let got = config.signing_key_store().await.unwrap_err();
+    assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
+    let got = config.session_store().await.unwrap_err();
+    assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
+    let got = config.policy_store().await.unwrap_err();
     assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
 }
 
@@ -964,4 +1058,71 @@ async fn concurrent_migrates_all_succeed_and_record_one_version() {
     );
     config.grant_store().await.unwrap();
     config.signing_key_store().await.unwrap();
+}
+
+/// The `sessions` table keeps a session under the digest of its id and
+/// holds the id, which is the session cookie, nowhere: not in the clear
+/// and not as hex (ADR-0021 D92). Its columns are the digest, the issuer
+/// and subject a load reads back, the expiry and the `auth_time`.
+#[tokio::test]
+async fn the_sessions_table_keeps_the_digest_and_never_the_cookie() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    config.migrate().await.unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    assert_eq!(
+        columns(&mut conn, &schema, "sessions").await,
+        [
+            "digest",
+            "issuer",
+            "subject",
+            "expires_s",
+            "expires_ns",
+            "auth_s",
+            "auth_ns"
+        ]
+    );
+    let store = config.session_store().await.unwrap();
+    let cookie = SessionId::new("cookie-value-in-the-clear");
+    let rec = SessionRecord {
+        digest: SessionDigest::of(&cookie),
+        subject: SubjectId::new("erin"),
+        issuer: IssuerId::new("https://idp.test"),
+        expires_at: at(2_000_003_600),
+        auth_time: Some(at(2_000_000_000)),
+    };
+    store.save(rec.clone()).await.unwrap();
+    assert_eq!(
+        store.load(SessionDigest::of(&cookie)).await.unwrap(),
+        Some(rec)
+    );
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT t::text FROM \"{schema}\".sessions t"
+    )))
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let hex: String = cookie
+        .as_str()
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(
+        !rows[0].contains(cookie.as_str()) && !rows[0].contains(&hex),
+        "the sessions table holds the cookie: {}",
+        rows[0]
+    );
+    let digest: String = SessionDigest::of(&cookie)
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(
+        rows[0].contains(&digest),
+        "the digest is the key: {}",
+        rows[0]
+    );
 }
