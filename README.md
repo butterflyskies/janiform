@@ -239,6 +239,10 @@ The repository is to be public, at
     goes through the handle, names its actor, and is audited.
   - [0021](docs/adr/0021-what-a-shipped-store-keeps.md): what a shipped
     store keeps, and what it loses on purpose.
+  - [0022](docs/adr/0022-policy-store-write-side.md): the policy
+    store's write side: a replaced set is read at the next check, an
+    unreadable store decides nothing, and probes gate the replacements
+    made where they are held.
 - [`CHANGELOG.md`](CHANGELOG.md): what changed, release by release.
 
 ## Building and testing
