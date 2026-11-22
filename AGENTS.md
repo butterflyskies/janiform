@@ -283,9 +283,10 @@ here weakens what a refusal, a forged logout or a full table may change.
     `tests/check_facts.rs`).
 30. **One snapshot per check; a change takes effect at the next check.**
     `PolicyStore::current()` is read once per check, and the check decides
-    on that snapshot of policies and schema. `MemoryPolicyStore::replace`
-    affects the next check, never one already reading, and needs no new
-    login (ADR-0007, "One snapshot per check" and Consequences;
+    on that snapshot of policies and schema. `MemoryPolicyStore::replace`,
+    and `PolicyStore::replace` on every store janiform ships, affects the
+    next check, never one already reading, on every instance (ADR-0022
+    D95), and needs no new login (ADR-0007, "One snapshot per check" and Consequences;
     `with_policies` docs in `src/check.rs`; `docs/design.md`, "Policy";
     tests `case_5_*` and `case_5b_*` in `tests/policy_store.rs`).
 31. **The probe gate.** `replace` refuses a candidate when a probe's request
@@ -493,7 +494,9 @@ docs/design.md    design direction: concerns, host/janiform split, audit boundar
 docs/authorization-server.md  design for #25 (janiform issues access tokens);
                   built through increment 5, increment 6 in progress
 docs/runbooks/    operator and integrator runbooks, one per deployment shape
-docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (proposed, #25)
+docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (proposed, #25);
+                  ADR-0019 to ADR-0022 (proposed: the SQLite store, the management
+                  surface, what a shipped store keeps, the policy store's write side)
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI

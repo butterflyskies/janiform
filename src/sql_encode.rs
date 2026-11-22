@@ -214,8 +214,14 @@ pub(crate) fn next_policy_generation(stored: i64) -> Result<i64, Undecodable> {
 /// was read at. A SQL policy store reads the stored generation on every
 /// `current`, so a set another instance put in force is read at the next
 /// one; the sources are read and parsed again only when the generation
-/// has moved (ADR-0021 D90: the bound on deciding on a replaced set is
+/// has moved (ADR-0022 D95: the bound on deciding on a replaced set is
 /// zero).
+///
+/// It assumes a generation always names the same sources, which holds
+/// while the generation only moves forward. A restore to an older backup,
+/// followed by replacements up to a generation a handle had parsed, would
+/// break it: the runbooks' restart of every instance after a restore
+/// empties every handle's copy (ADR-0022 D95).
 #[derive(Debug, Default)]
 pub(crate) struct PolicyCache(std::sync::Mutex<Option<(i64, Arc<Policies>)>>);
 

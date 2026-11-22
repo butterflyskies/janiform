@@ -9,7 +9,7 @@
 //! both its sources byte for byte, comments and non-ASCII text included;
 //! a handle that has read a set reads the one the other handle replaced it
 //! with, at its next `current`, so no instance decides on a replaced set
-//! (the bound D90 asks for, here zero); of replacements sent at once
+//! (the bound ADR-0021 D90 asks for, zero by ADR-0022 D95); of replacements sent at once
 //! through both handles that have each read the set before, and each
 //! read again as it answers, the set read after is one of them whole, its
 //! policies and its schema from the same call, both handles read the same
@@ -18,7 +18,7 @@
 //! (invariant 52).
 //!
 //! Probes are not in the contract: they are the replacing handle's, in
-//! its own process (ADR-0021 D90), and each store's tests check its own.
+//! its own process (ADR-0022 D97), and each store's tests check its own.
 //! Nor is what a store answers before anything was written: the memory
 //! store is made with a set, and a durable store answers
 //! [`super::PolicyStoreError::Empty`].
@@ -215,7 +215,7 @@ async fn policies_replaced_are_read_back_exactly([a, b]: [Arc<dyn PolicyStore>; 
 
 /// A handle that has read a set reads the one the other handle replaced it
 /// with, at its next `current`: a tightened policy on one instance is in
-/// force on every other from the next check (ADR-0021 D90's bound, zero
+/// force on every other from the next check (ADR-0022 D95's bound, zero
 /// here). A store whose handle kept the first set it read would go on
 /// allowing what the replacement forbids.
 async fn policies_reread_after_another_handle_replaces(

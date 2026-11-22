@@ -1,7 +1,8 @@
 # ADR-0021: What a shipped store keeps: all four stores from one backend, one schema that moves forward, and a named list of what is lost on purpose
 
 ## Status
-Proposed (janiform#90, card F2). Not built. Most of
+Proposed (janiform#90, card F2). Partly built: see the status note
+below. Most of
 janiform#90's gaps count as base functionality; this ADR turned that
 into four choices, and they were made on 2026-11-12 and 2026-11-13
 (janiform#92, comments 17578, 17607, 17633 and 17634). Two went as
@@ -15,8 +16,9 @@ not merged).
 **Status note, janiform#108, not an amendment of the decisions below:**
 D90 is built for sessions and policies, in memory, SQLite and Postgres,
 behind `SessionStore` and `PolicyStore`, with `session_store_contract`
-and `policy_store_contract`, each passed by the three backends with the
-restart case. D92 is built: `SessionStore` takes a `SessionDigest`, and
+and `policy_store_contract`, each passed by the three backends: the
+SQLite and Postgres stores with the restart case, and the memory stores,
+which cannot be opened again, with it named as not run. D92 is built: `SessionStore` takes a `SessionDigest`, and
 a stored record carries the digest. The two stores came to both SQL
 backends as schema version 2, which only adds and keeps version 1's
 floor (D91): the first version that moves. `PolicyStore` gained

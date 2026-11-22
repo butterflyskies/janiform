@@ -473,9 +473,10 @@ async fn a_schema_whose_floor_is_above_the_store_is_refused_and_left_alone() {
 
 /// A schema at a version older than the store's is not migrated yet: a
 /// store refuses it and says to run `migrate`, which brings it up, and
-/// then the store connects (ADR-0021 D91). With version 1 the only one,
-/// the older schema is a row at version 0 over an empty schema, which is
-/// where a fresh schema starts.
+/// then the store connects (ADR-0021 D91). The older schema here is a
+/// row at version 0 over an empty schema, which is where a fresh schema
+/// starts; a schema at version 1 is `pg_a_schema_at_version_1_migrates_to_2_and_keeps_what_it_held`
+/// (`src/postgres.rs`).
 #[tokio::test]
 async fn a_schema_behind_the_store_is_refused_until_migrate_brings_it_up() {
     use sqlx::Connection as _;

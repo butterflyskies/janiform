@@ -72,7 +72,9 @@ to call and no guard against locking itself out. So card P1's ADR has
 to answer two things before D84 is true for policies: whether
 `PolicyStore` gains a write method, and whether the probes move to the
 handle. Until then D84, and D87's "way back in", hold for
-`MemoryPolicyStore` only.
+`MemoryPolicyStore` only. [ADR-0022](0022-policy-store-write-side.md)
+has since answered both: `PolicyStore` gained `replace`, and the probes
+stay with the store handle that replaces (D97, D98).
 
 What it costs: each act is written twice, once on a trait and once on
 the handle. `revoke_subject` already is.

@@ -18,7 +18,7 @@ use super::{col, Db, Fail, Mode, PostgresError};
 /// Every [`PolicyStore::current`] reads the generation, in one read-only
 /// snapshot with the sources it reads, so a replacement committed by any
 /// instance is read by every instance at its next call: no check decides
-/// on a replaced set (ADR-0021 D90). The handle parses the sources again
+/// on a replaced set (ADR-0022 D95). The handle parses the sources again
 /// only when the generation has moved. A call that cannot reach the
 /// database is a store error, and the check makes no decision; that is
 /// the cost of the zero bound, a database outage fails every check that

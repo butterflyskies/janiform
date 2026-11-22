@@ -75,7 +75,13 @@ composed.
    a store runs when floor ≤ its version ≤ the schema's, and refuses a
    schema not migrated yet or one whose floor is above it. An ordinary
    version keeps the floor, so the previous release still runs on it:
-   roll back the application, not the schema. A breaking version
+   roll back the application, not the schema. A release that rolls back
+   past version 2 runs on the version-2 schema but writes no session or
+   policy there: a sign-in or logout made during the rollback is not in
+   the `sessions` table when the newer release returns, and the
+   policies in force are the ones it left. After rolling forward again,
+   delete the `sessions` rows if the rollback took logouts, and put the
+   current policies in force again. A breaking version
    raises the floor, and its changelog entry says so. A store reads the
    floor when it connects, not after: an instance already running does
    not see a floor raised under it, so stop every instance before a
@@ -129,7 +135,8 @@ composed.
    SHA-256 of its id, never the id, which is the cookie (D92), until it
    is revoked or replaced: nothing forgets an expired one yet, so the
    `sessions` table grows by one row per sign-in. A policy set put in
-   force on one instance (`policy_store().replace(set)`) is read by
+   force on one instance (`PolicyStore::replace(set).await` on a store
+   from `policy_store().await?`) is read by
    every instance at its next check: each check reads the stored
    generation, so a database that cannot be reached fails every check
    (no decision), not only every write. A fresh schema holds no
@@ -155,8 +162,8 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Client assertions used | `assertions` | nothing (digest of client id and `jti`) | their `exp` plus 60 s, then deleted by the next `use_assertion` |
 | Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: for good |
 | Signing keys | `key_ring` | the private Ed25519 seeds, unencrypted | the next rotation that drops them |
-| Browser sessions | `sessions` | issuer, subject, expiry, sign-in time (the digest of the session id, never the id) | `revoke` (logout) or a save under the same digest; an expired one is not forgotten yet |
-| Policies in force | `policies` | the Cedar policy and schema sources | the next replacement |
+| Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id) | `revoke` (logout) or a save under the same digest; an expired one is not forgotten yet |
+| Policies in force | `policies` | the Cedar policy and schema sources, as written: a policy that names a subject keeps the name | the next replacement |
 
 Every row, and every value a call sent, also ends up in places a
 `DELETE` does not reach:
@@ -184,7 +191,15 @@ grants and forgets their codes not yet taken, but the revoked grants
 stay until the next `take_code`, a taken code's tombstone until its
 expiry plus 60 s, the list entry with their issuer and subject until
 their tokens' `exp` plus 60 s, their generation record for good, and
-their remembered consents until `revoke_consent`. Janiform has no call
+their remembered consents until `revoke_consent`. It does not touch the
+person's browser sessions: on the shipped session store each sign-in
+writes a row with their issuer and subject in the clear, kept until
+that session's logout, or for good when they never log out, since
+nothing deletes an expired session yet. To end and erase them, delete
+their rows (`DELETE FROM janiform.sessions WHERE issuer = $1 AND
+subject = $2`, the two bound as their UTF-8 bytes). Policy sources are
+kept as written, so a policy that names a subject keeps that name in
+the `policies` row until the next replacement. Janiform has no call
 that erases a person; WAL, replicas, backups and logs keep what they
 hold whatever the store does.
 
@@ -297,7 +312,8 @@ replay, after the restore and before the instances serve again:
   named), which signs every person out once;
 - the policies: a restored `policies` row puts back the set in force at
   the backup. Put the current set in force again
-  (`policy_store().replace(set)`), through a handle with the probes,
+  (`PolicyStore::replace`), through a store handle that holds the
+  probes, since each `policy_store()` call makes a new handle with none,
   before the instances serve.
 
 ### Revoke a person

@@ -17,7 +17,7 @@ use super::{col, Db, Fail, SqliteError};
 ///
 /// Every [`PolicyStore::current`] reads the generation, one transaction
 /// on the connection, so a replacement is read by every handle at its
-/// next call: no check decides on a replaced set (ADR-0021 D90). The
+/// next call: no check decides on a replaced set (ADR-0022 D95). The
 /// handle parses the sources again only when the generation has moved. A
 /// call that cannot read the file is a store error, and the check makes
 /// no decision. Before anything was written, `current` answers

@@ -66,7 +66,8 @@ release has to change.
   `DEFAULT_SQLITE_CONNECTION_DEADLINE` (5 s,
   `with_connection_deadline`) for the connection
   (`SqliteError::Deadline`). The file records its schema version and
-  floor as the Postgres schema does (`SQLITE_SCHEMA_VERSION`, 1);
+  floor as the Postgres schema does (`SQLITE_SCHEMA_VERSION`, 1 when
+  this entry was written, 2 since #108);
   `SqliteConfig::migrate()` is the upgrade, run with janiform stopped,
   and an open refuses a file behind it (`SqliteError::Behind`), one
   whose floor is above it (`SqliteError::BelowFloor`), and one holding
@@ -678,7 +679,11 @@ release has to change.
   session store keys its rows by the digest it is given; a host or test
   that seeds a session writes `digest: SessionDigest::of(&id)` and
   `revoke(SessionDigest::of(&id))`. `load` may now answer `None` for a
-  session that has expired, so a store may forget one.
+  session that has expired, so a store may forget one, and `revoke` of a
+  digest never saved must succeed and change nothing. A host whose own
+  session store is durable and keyed its rows by the id finds none of
+  them under the digest after the upgrade: every person signs in once
+  more, the one-time cost ADR-0021 D92 names.
 - `PolicyStore` gains a required method, `replace(policies)` (#108;
   ADR-0021 D90, ADR-0022): every `current` that begins after it answers reads the
   new set or a later one, through any handle. A store with probes gates

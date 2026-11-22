@@ -177,8 +177,9 @@ change it records, is in [ADR-0006](adr/0006-required-audit-delivery.md).
   `Checked.audit` is `None`. A host that wraps `check` in its own timeout and gives up gets no
   decision, while the record, even an `Allow`, may already be in the sink.
 - **Policy store.** Policies sit behind the host-supplied `PolicyStore`
-  trait, read once on every check. `MemoryPolicyStore` is an in-process
-  store whose `replace()` takes only validated `Policies`. The host may
+  trait, read once on every check. Every store, `MemoryPolicyStore`
+  in-process and the SQLite and Postgres ones, has a `replace()` that
+  takes only validated `Policies` (ADR-0022). The host may
   register probes, requests a candidate set must evaluate without error,
   optionally with a required decision; `replace()` refuses a candidate that
   fails one and leaves the live set unchanged.

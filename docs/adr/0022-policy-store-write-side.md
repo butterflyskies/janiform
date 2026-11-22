@@ -54,6 +54,14 @@ both in one read-only `REPEATABLE READ` transaction, SQLite in one
 instance is decided on by every instance from the next check that
 begins after the replacement answered. No setting loosens it.
 
+It rests on one assumption: a generation always names the same
+sources, which holds while the generation only moves forward. A restore
+to an older backup, followed by replacements up to a generation a
+handle had parsed, would let that handle answer its old copy. The
+runbooks' restart of every instance after a restore empties every
+handle's copy. Keying the copy on a digest of the sources as well is
+the change if that ever stops being enough (review 3222).
+
 Why: a policy replacement is most often a tightening, and the
 revocation list already shows what a bounded window costs: a separate
 setting, a refresher to run, and a period in which an instance allows

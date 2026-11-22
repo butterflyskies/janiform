@@ -37,7 +37,7 @@ ed25519-dalek = { version = "2.2", default-features = false }
 # and with its compiled data: General_Category, so a CIMD client name made
 # only of marks, which shows as nothing, is refused (D67).
 icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
-# The SQL grant and key stores: Postgres behind the `postgres` feature (#25
+# The SQL stores (grants, keys, sessions, policies): Postgres behind the `postgres` feature (#25
 # increment 6; ADR-0012, amended), SQLite behind `sqlite` (#72; ADR-0019).
 # Runtime queries only: no macros, so no database is needed to build.
 # Each feature turns on its own driver below; 0.9.1 is the first whose

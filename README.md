@@ -20,7 +20,8 @@ enforcement of each decision and its audit pipeline.
   that carries a live session, and an extractor hands it to a handler, or
   answers 401 when there is none; a second layer gives the same answer
   for a whole subtree, nested services included. Sessions expire and can be revoked;
-  storage sits behind a `SessionStore` trait the host implements.
+  storage sits behind a `SessionStore` trait, which janiform ships in
+  memory, SQLite and Postgres and a host may implement itself.
 - **Bearer tokens.** For an MCP endpoint or another OAuth resource server,
   `resource_server(resource)` gives a layer that attaches the same `Principal` from an
   `Authorization: Bearer` access token instead of a session: a JWT with

@@ -999,9 +999,10 @@ async fn made_by_hand(path: &Path, sql: &'static str) {
 
 /// A file on an older schema is refused at open, naming the call that
 /// migrates, and the version it is at; `migrate` brings it up, records
-/// the version and floor, and then the store opens. With version 1 the
-/// only one, the older file is a version table at 0 and nothing else
-/// (ADR-0021 D91).
+/// the version and floor, and then the store opens. The older file here
+/// is a version table at 0 and nothing else (ADR-0021 D91); a file at
+/// version 1 is `a_file_at_version_1_migrates_to_2_and_keeps_what_it_held`
+/// (`src/sqlite/tests.rs`).
 #[tokio::test]
 async fn a_file_on_an_older_schema_is_refused_until_migrate_brings_it_up() {
     let dir = Scratch::new();

@@ -31,7 +31,10 @@ request loads its session, and takes its turn on the one connection
 with every other call.
 
 **Policies.** The file holds the two Cedar sources of the set in force,
-and a generation. `policy_store().replace(set)` puts a set in force;
+and a generation. `PolicyStore::replace(set)` on a store from
+`policy_store()` puts a set in force, through a handle that holds the
+probes (`with_probes`), since each `policy_store()` call makes a new
+handle with none;
 until the first one, `current()` answers `PolicyStoreError::Empty` and
 every check makes no decision, so a host puts its set in force at
 first start. Every check reads the generation, one call on the
@@ -82,7 +85,8 @@ file itself.
 Beside the seeds, the file, its `-wal` and every backup hold
 person-related data: subject, issuer and client ids, redirect URIs,
 scopes and consent history, each session's issuer, subject, expiry and
-sign-in time, and `subjects` rows kept for good, keyed by
+the provider's `auth_time` when it sent one, the policy sources as
+written (a policy that names a subject keeps the name), and `subjects` rows kept for good, keyed by
 an unsalted digest of the issuer and subject, so a held copy confirms a
 guessed subject; give backups a retention policy, because what the
 store forgets survives in older copies.

@@ -225,10 +225,20 @@ pub enum PolicyStoreError {
 ///
 /// Janiform ships it in memory ([`MemoryPolicyStore`]), and, behind their
 /// features, in the SQLite and Postgres stores (ADR-0021 D90);
-/// [`crate::policy_store_contract`] is the contract each passes.
+/// [`crate::policy_store_contract`] is the contract each passes. ADR-0022
+/// is what every store janiform ships keeps to, and what a host's own
+/// store keeps to as well.
 pub trait PolicyStore: Send + Sync + 'static {
     /// The policies in force now. A check reads this once and decides
     /// entirely on the snapshot it returns.
+    ///
+    /// A store that cannot read its policies, or finds sources that no
+    /// longer parse, answers an error, never a set it read before and
+    /// never an empty one; one that holds nothing yet answers
+    /// [`PolicyStoreError::Empty`]. The check then makes no decision
+    /// (ADR-0022 D96). A store shared by several instances reads what is
+    /// stored at each call, or bounds how stale its answer may be; the
+    /// stores janiform ships bound it at zero (ADR-0022 D95).
     fn current(&self) -> BoxFut<'_, Result<Arc<Policies>, PolicyStoreError>>;
 
     /// Puts `policies` in force: every [`PolicyStore::current`] that
@@ -237,7 +247,10 @@ pub trait PolicyStore: Send + Sync + 'static {
     /// its snapshot. A store with probes runs them against the candidate
     /// first, in the process that replaces, and refuses it with
     /// [`PolicyStoreError::Refused`], leaving the policies in force as
-    /// they were.
+    /// they were (ADR-0022 D97). Replacements are whole sets, and of
+    /// several at once the last to be written is the one in force; none
+    /// is half applied, and none is lost to another's read (ADR-0022
+    /// D98).
     fn replace(&self, policies: Policies) -> BoxFut<'_, Result<(), PolicyStoreError>>;
 }
 
