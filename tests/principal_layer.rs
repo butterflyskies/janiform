@@ -12,7 +12,8 @@ use axum::Router;
 use http::{header, Request, StatusCode};
 use janiform::{
     AuditMode, Config, IssuerId, Janiform, ManualClock, MemorySessionStore, Principal,
-    ProviderConfig, SessionId, SessionRecord, SessionStore, SubjectId, SESSION_COOKIE,
+    ProviderConfig, SessionDigest, SessionId, SessionRecord, SessionStore, SubjectId,
+    SESSION_COOKIE,
 };
 use tower::ServiceExt;
 
@@ -55,7 +56,7 @@ fn harness_audited(audit: AuditMode) -> Harness {
 
 fn record(id: &str, subject: &str, expires_at: SystemTime) -> SessionRecord {
     SessionRecord {
-        id: SessionId::new(id),
+        digest: SessionDigest::of(&SessionId::new(id)),
         subject: SubjectId::new(subject),
         issuer: IssuerId::new("https://idp.test"),
         expires_at,
@@ -163,7 +164,10 @@ async fn revoked_session_is_401() {
     let cookie = session_cookie("s-alice");
     assert_eq!(get_protected(&h.app, Some(&cookie)).await, StatusCode::OK);
 
-    h.store.revoke(SessionId::new("s-alice")).await.unwrap();
+    h.store
+        .revoke(SessionDigest::of(&SessionId::new("s-alice")))
+        .await
+        .unwrap();
 
     assert_eq!(
         get_protected(&h.app, Some(&cookie)).await,

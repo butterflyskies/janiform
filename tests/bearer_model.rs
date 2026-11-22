@@ -46,7 +46,9 @@ use axum::body::Body;
 use common::bearer::{expected, rs, Observed, Rs, RESOURCE, SERVICE, T0, USER};
 use common::fake_idp::By;
 use http::Request;
-use janiform::{IssuerId, Principal, SessionId, SessionRecord, SessionStore, SubjectId};
+use janiform::{
+    IssuerId, Principal, SessionDigest, SessionId, SessionRecord, SessionStore, SubjectId,
+};
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 use serde_json::{json, Value};
@@ -635,7 +637,7 @@ fn bearer_validation_matches_the_model() {
         // mode it never authenticates.
         rs.sessions
             .save(SessionRecord {
-                id: SessionId::new(SESSION),
+                digest: SessionDigest::of(&SessionId::new(SESSION)),
                 subject: SubjectId::new(USER),
                 issuer: IssuerId::new(&rs.idp.issuer),
                 expires_at: common::bearer::t0() + Duration::from_secs(1 << 30),

@@ -104,7 +104,7 @@ pub use principal::{ClientId, IssuerId, Principal, SessionId, SubjectId};
 pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH};
 pub use revocations::{RevocationRefresher, RevocationsError};
 pub use scopes::{DefaultScopes, Scope, ScopeError, Scopes};
-pub use session::{MemorySessionStore, SessionRecord, SessionStore, StoreError};
+pub use session::{MemorySessionStore, SessionDigest, SessionRecord, SessionStore, StoreError};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
     SqliteConfig, SqliteError, SqliteGrantStore, SqliteSigningKeyStore, SqliteStore,

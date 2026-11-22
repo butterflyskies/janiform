@@ -78,7 +78,7 @@ use crate::grants::{CodePut, CodeRecord, TokenDigest};
 use crate::layer::session_cookie;
 use crate::oidc::{cookie, random_token, Continuation, SignedIn, LOGIN_TTL};
 use crate::principal::{ClientId, IssuerId, Principal, SubjectId};
-use crate::session::SessionRecord;
+use crate::session::SessionDigest;
 use crate::token::Endpoint;
 
 /// The cookie that binds a pending authorization to the browser that
@@ -638,12 +638,23 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+/// A live session the request's cookie names: its principal, and when the
+/// upstream provider authenticated it.
+struct LiveSession {
+    principal: Principal,
+    auth_time: Option<SystemTime>,
+}
+
 /// The live session the request's cookie names, if any. A store error is
-/// no session, as at the principal layer (ADR-0001).
-async fn live_session(e: &Endpoint, headers: &HeaderMap, now: SystemTime) -> Option<SessionRecord> {
+/// no session, as at the principal layer (ADR-0001). The store is handed
+/// the cookie's digest, never the cookie (ADR-0021 D92).
+async fn live_session(e: &Endpoint, headers: &HeaderMap, now: SystemTime) -> Option<LiveSession> {
     let id = session_cookie(headers)?;
-    match e.sessions.load(id).await {
-        Ok(Some(rec)) if rec.is_live_at(now) => Some(rec),
+    match e.sessions.load(SessionDigest::of(&id)).await {
+        Ok(Some(rec)) if rec.is_live_at(now) => Some(LiveSession {
+            principal: rec.principal(&id),
+            auth_time: rec.auth_time,
+        }),
         Ok(_) => None,
         Err(err) => {
             tracing::debug!(error = %err, "session store load failed");
@@ -938,7 +949,7 @@ pub(crate) async fn authorize(
         code_challenge: q.get("code_challenge").unwrap_or_default().to_string(),
         resource: resource.clone(),
         scope: scope.clone(),
-        principal: session.as_ref().map(|s| Who::of(&s.principal())),
+        principal: session.as_ref().map(|s| Who::of(&s.principal)),
         stale_recorded: false,
         document,
     };
@@ -952,7 +963,7 @@ pub(crate) async fn authorize(
     match session {
         // D18, and D18a before D13: a live session fresh enough.
         Some(s) if fresh_enough(max_age, s.auth_time, now) => {
-            if remembered(&e, &s.principal(), client_id, &client, resource, &scope).await {
+            if remembered(&e, &s.principal, client_id, &client, resource, &scope).await {
                 let mut resp = remembered_page(&consent_url, &id);
                 resp.headers_mut().append(header::SET_COOKIE, set);
                 resp
@@ -1046,10 +1057,7 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
         tracing::debug!("consent page: no live session");
         return error_page(StatusCode::BAD_REQUEST);
     };
-    let p = match e
-        .authorizations
-        .show(id, &Who::of(&session.principal()), now)
-    {
+    let p = match e.authorizations.show(id, &Who::of(&session.principal), now) {
         Shown::Live(p) => p,
         Shown::Gone => {
             tracing::debug!("consent page: no live pending authorization");
@@ -1069,7 +1077,7 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
             return error_page(StatusCode::BAD_REQUEST);
         }
         let facts = Facts {
-            who: Some(Who::of(&session.principal())),
+            who: Some(Who::of(&session.principal)),
             client: Some(p.client_id.clone()),
             scope: Some(p.scope.join(" ")),
             audience: Some(p.resource.clone()),
@@ -1336,7 +1344,7 @@ pub(crate) async fn consent_answer(
             .await;
         return overrule(decision, spent(error_page(StatusCode::BAD_REQUEST)));
     };
-    let who = Who::of(&session.principal());
+    let who = Who::of(&session.principal);
     if p.principal.as_ref() != Some(&who) {
         let decision = e
             .authorize_audit(Outcome::Rejected("principal_mismatch"), &facts)

@@ -1119,7 +1119,7 @@ pub async fn session_cookie(sessions: &MemorySessionStore, subject: &str) -> Str
     let id = janiform::SessionId::new(format!("session-of-{subject}"));
     sessions
         .save(janiform::SessionRecord {
-            id: id.clone(),
+            digest: janiform::SessionDigest::of(&id),
             subject: janiform::SubjectId::new(subject),
             issuer: janiform::IssuerId::new(UPSTREAM),
             expires_at: t0() + Duration::from_secs(86_400),

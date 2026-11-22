@@ -15,7 +15,7 @@ use crate::clock::Clock;
 use crate::cookie::single_cookie;
 use crate::principal::{Principal, SessionId};
 use crate::resource::{Challenge, PrincipalRejection};
-use crate::session::SessionStore;
+use crate::session::{SessionDigest, SessionStore};
 use crate::BoxFut;
 
 /// The name of the session cookie the layer reads.
@@ -157,7 +157,9 @@ async fn resolve(
     headers: &HeaderMap,
 ) -> Option<Principal> {
     let id = session_cookie(headers)?;
-    let rec = match sessions.load(id).await {
+    // The store is handed the cookie's digest, never the cookie (ADR-0021
+    // D92).
+    let rec = match sessions.load(SessionDigest::of(&id)).await {
         Ok(Some(rec)) => rec,
         Ok(None) => {
             tracing::debug!("session cookie names no stored session");
@@ -172,7 +174,7 @@ async fn resolve(
         tracing::debug!("stored session expired");
         return None;
     }
-    Some(rec.principal())
+    Some(rec.principal(&id))
 }
 
 /// The session id from the request's cookies, if there is exactly one.

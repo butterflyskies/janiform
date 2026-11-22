@@ -38,7 +38,7 @@ use crate::grants::{GrantStore, MemoryGrantStore};
 use crate::keys::MemorySigningKeyStore;
 use crate::principal::{ClientId, IssuerId, SessionId, SubjectId};
 use crate::scopes::{DefaultScopes, Scope, Scopes};
-use crate::session::{MemorySessionStore, SessionRecord, SessionStore};
+use crate::session::{MemorySessionStore, SessionDigest, SessionRecord, SessionStore};
 use crate::{AuditMode, Janiform, AUTHORIZE_COOKIE, SESSION_COOKIE};
 
 #[path = "../../tests/common/trace.rs"]
@@ -236,7 +236,7 @@ impl Browser {
         let id = format!("session-of-{subject}");
         f.sessions
             .save(SessionRecord {
-                id: SessionId::new(id.clone()),
+                digest: SessionDigest::of(&SessionId::new(id.clone())),
                 subject: SubjectId::new(subject),
                 issuer: IssuerId::new(UPSTREAM),
                 expires_at: f.clock.now() + Duration::from_secs(86_400),
