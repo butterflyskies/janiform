@@ -24,10 +24,11 @@ release has to change.
   grant stores keep the same principal under, with an index the lookup
   reads; the ids stay beside it, as `load` reads them back. `migrate()`
   fills it for the sessions already stored, in Rust on SQLite and with
-  `sha256()` in SQL on Postgres, the same bytes. It only adds and keeps
-  version 1's floor: a version-2 janiform still runs on a version-3
-  schema, and a session it writes there, with no person digest, is
-  still found by its issuer and subject.
+  `sha256()` in SQL on Postgres, the same bytes. It only adds, and
+  raises the floor to 3: until janiform is published the floor follows
+  the newest version, so a version-2 janiform is refused a version-3
+  file or schema (`BelowFloor`), and every session there has its
+  person digest.
 - Sessions and policies in both durable stores (#108; ADR-0021 D90):
   `SqliteStore::session_store()` and `policy_store()`, on the file's
   one connection, and `PostgresConfig::session_store()` and
@@ -719,13 +720,11 @@ release has to change.
   together, and no session revoked before the call.
 - Schema version 3, on both SQL backends (#122; ADR-0021 D91): a SQLite
   file or Postgres schema at version 2 is refused (`Behind`) until
-  `migrate()` runs. The floor stays at 1, so no instance needs stopping
-  for Postgres, and a version-2 janiform may run beside the migrated
-  schema; a SQLite file is migrated with janiform stopped, as always.
-  A session a version-2 janiform saves again under the same digest as
-  another person's keeps the old person digest, and the lookup misses
-  it for the new person until a version-3 janiform saves it again;
-  janiform's own callback never saves twice under one digest.
+  `migrate()` runs. Version 3 raises the floor to 3, as the floor
+  follows the newest version until janiform is published: a version-2
+  janiform is refused a migrated file or schema (`BelowFloor`), so
+  stop every instance before the Postgres `migrate`, as a SQLite file
+  is always migrated with janiform stopped.
 - Schema version 2, on both SQL backends (#108; ADR-0021 D91): a SQLite
   file or Postgres schema made by an earlier build of this release is
   at version 1, and a store of this one refuses it (`Behind`) until

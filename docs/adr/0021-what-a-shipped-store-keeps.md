@@ -38,10 +38,16 @@ never ids, so each revokes one session and none signs anyone in (D92).
 It came to both SQL backends as schema version 3, which adds a person
 digest to each session row, the grant stores' key of the same
 principal, with an index, and fills it for the rows already there: in
-Rust on SQLite, with `sha256()` in SQL on Postgres. Version 3 only adds
-and keeps version 1's floor (D91); its column may be empty, as a
-version-2 janiform writes a session, and the lookup then reads that
-row by its issuer and subject. `Janiform::revoke_subject` does not call
+Rust on SQLite, with `sha256()` in SQL on Postgres. The digest is the
+one the grant stores already key a principal under (`principal_h`,
+`sql_encode::key(Kind::Principal, ..)`), so a person has one digest in
+every table and the lookup by person reads one index. Version 3 only
+adds, and raises the floor to 3 (D91): janiform is not yet published,
+so there is no older release to keep running, and until it is the
+floor follows the newest version. No janiform below 3 runs on a
+version-3 store, so every session row has its digest, and the lookup
+reads by the digest alone, with no path for a row without one.
+`Janiform::revoke_subject` does not call
 the lookup: D90 makes it possible for revoking a person to end their
 sessions, and whether the handle's act does so, and how, is left to
 the act's own design (ADR-0020 D84, D85; janiform#122).

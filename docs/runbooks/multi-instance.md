@@ -81,9 +81,11 @@ composed.
    the `sessions` table when the newer release returns, and the
    policies in force are the ones it left. After rolling forward again,
    delete the `sessions` rows if the rollback took logouts, and put the
-   current policies in force again. A release on version 2 runs on the
-   version-3 schema and writes its sessions without the person digest;
-   the lookup by person still finds them, by their issuer and subject. A breaking version
+   current policies in force again. Until janiform is published the
+   floor follows the newest version: version 3 raises it to 3, so a
+   release before version 3 is refused a version-3 schema
+   (`PostgresError::BelowFloor`), and every instance is stopped before
+   version 3's `migrate`. A breaking version
    raises the floor, and its changelog entry says so. A store reads the
    floor when it connects, not after: an instance already running does
    not see a floor raised under it, so stop every instance before a
