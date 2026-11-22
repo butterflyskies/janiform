@@ -50,8 +50,9 @@ version-3 store, so every session row has its digest, and the lookup
 reads by the digest alone, with no path for a row without one.
 `Janiform::revoke_subject` does not call
 the lookup: D90 makes it possible for revoking a person to end their
-sessions, and whether the handle's act does so, and how, is left to
-the act's own design (ADR-0020 D84, D85; janiform#122).
+sessions, and ending them is an audited act of its own on the handle,
+apart from revoking the person's grants, so each act writes one store
+(ADR-0020 D84, D85; janiform#126, not built).
 
 One rule runs under all of it: until janiform is announced and
 recorded as live, a change breaks nothing for anyone, because
