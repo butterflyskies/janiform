@@ -185,10 +185,16 @@ pub enum SqliteError {
 /// records `version` and `floor`: floor ≤ the store's version ≤ the
 /// file's (ADR-0021 D91).
 fn admits(version: i32, floor: i32) -> Result<(), SqliteError> {
-    if SQLITE_SCHEMA_VERSION < floor {
+    admits_at(SQLITE_SCHEMA_VERSION, version, floor)
+}
+
+/// [`admits`] for a store at `code`, so a case can ask what a store of
+/// another version would be told.
+fn admits_at(code: i32, version: i32, floor: i32) -> Result<(), SqliteError> {
+    if code < floor {
         return Err(SqliteError::BelowFloor { version, floor });
     }
-    if SQLITE_SCHEMA_VERSION > version {
+    if code > version {
         return Err(SqliteError::Behind { version });
     }
     Ok(())

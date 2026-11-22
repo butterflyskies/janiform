@@ -363,12 +363,32 @@ mod tests {
         }
     }
 
-    /// Version 3 only adds, and raises the floor to 3: a column of
-    /// its own on `sessions`, which may be `NULL`, an index on that
-    /// column, and the Rust step that fills it (ADR-0021 D91).
+    /// Version 3's floor is 3: a store at version 3 opens a file at
+    /// version 3, and a store at version 1 or 2 is refused it with
+    /// `BelowFloor`, the floor the file records being the highest of
+    /// the versions' floors. The version is a column of its own on
+    /// `sessions`, an index on that column, and the Rust step that fills
+    /// it (ADR-0021 D91).
     #[test]
-    fn version_3_only_adds_and_keeps_the_floor() {
+    fn version_3_raises_the_floor_to_3() {
+        use super::super::{admits_at, SqliteError};
         assert_eq!((VERSIONS[2].version, VERSIONS[2].floor), (3, 3));
+        let floor = VERSIONS.iter().map(|v| v.floor).max().unwrap();
+        assert_eq!(floor, 3);
+        assert!(admits_at(3, 3, floor).is_ok());
+        for code in [1, 2] {
+            let got = admits_at(code, 3, floor);
+            assert!(
+                matches!(
+                    got,
+                    Err(SqliteError::BelowFloor {
+                        version: 3,
+                        floor: 3
+                    })
+                ),
+                "a store at version {code}: {got:?}"
+            );
+        }
         assert_eq!(VERSIONS[2].backfill, Some(Backfill::SessionPersons));
         for statement in V3 {
             let words: Vec<&str> = statement.split_whitespace().collect();

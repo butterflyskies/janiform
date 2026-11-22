@@ -343,13 +343,34 @@ mod tests {
         }
     }
 
-    /// Version 3 only adds, and raises the floor to 3: a column of
-    /// its own on `sessions`, filled from that row's own issuer and
-    /// subject where it is `NULL`, and an index on it (ADR-0021 D91). Its
-    /// fill is `PERSON_KEY_SQL`, the expression the Rust check runs.
+    /// Version 3's floor is 3: a store at version 3 runs on a schema at
+    /// version 3, and a store at version 1 or 2 is refused it with
+    /// `BelowFloor`, the floor `migrate` records being the highest of the
+    /// versions' floors. The version is a column of its own on
+    /// `sessions`, filled from that row's own issuer and subject, and an
+    /// index on it (ADR-0021 D91). Its fill is `PERSON_KEY_SQL`, the
+    /// expression the Rust check runs.
     #[test]
-    fn version_3_only_adds_and_keeps_the_floor() {
+    fn version_3_raises_the_floor_to_3() {
+        use super::super::{admits_at, PostgresError};
         assert_eq!((VERSIONS[2].version, VERSIONS[2].floor), (3, 3));
+        let floor = VERSIONS.iter().map(|v| v.floor).max().unwrap();
+        assert_eq!(floor, 3);
+        assert!(admits_at(3, "jf", 3, floor).is_ok());
+        for code in [1, 2] {
+            let got = admits_at(code, "jf", 3, floor);
+            assert!(
+                matches!(
+                    got,
+                    Err(PostgresError::BelowFloor {
+                        version: 3,
+                        floor: 3,
+                        ..
+                    })
+                ),
+                "a store at version {code}: {got:?}"
+            );
+        }
         assert_eq!(V3.len(), 3);
         assert_eq!(V3[0], "ALTER TABLE $S.sessions ADD COLUMN person_h bytea");
         assert_eq!(

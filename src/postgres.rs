@@ -274,14 +274,20 @@ pub enum PostgresError {
 /// that records `version` and `floor`: floor ≤ the store's version ≤ the
 /// schema's (ADR-0021 D91).
 fn admits(name: &str, version: i32, floor: i32) -> Result<(), PostgresError> {
-    if POSTGRES_SCHEMA_VERSION < floor {
+    admits_at(POSTGRES_SCHEMA_VERSION, name, version, floor)
+}
+
+/// [`admits`] for a store at `code`, so a case can ask what a store of
+/// another version would be told.
+fn admits_at(code: i32, name: &str, version: i32, floor: i32) -> Result<(), PostgresError> {
+    if code < floor {
         return Err(PostgresError::BelowFloor {
             schema: name.to_string(),
             version,
             floor,
         });
     }
-    if POSTGRES_SCHEMA_VERSION > version {
+    if code > version {
         return Err(PostgresError::Behind {
             schema: name.to_string(),
             version,
