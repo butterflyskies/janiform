@@ -70,8 +70,10 @@ pub use sessions::PostgresSessionStore;
 /// still use is accepted, so the application can be rolled back. An
 /// ordinary version only adds and keeps the floor; a breaking version
 /// raises it (ADR-0021 D91). Version 2 adds the session and policy
-/// stores, and version 3 a person digest on every session for the lookup
-/// by person; each keeps version 1's floor.
+/// stores, keeping version 1's floor, and version 3 a person digest on
+/// every session for the lookup by person, raising the floor to 3: until
+/// janiform is published the floor follows the newest version, so no
+/// older janiform runs on a schema at version 3.
 pub const POSTGRES_SCHEMA_VERSION: i32 = 3;
 
 /// The schema janiform's tables live in unless the host names another
@@ -1671,8 +1673,8 @@ mod tests {
     }
 
     /// A schema at version 1 is refused by every store and names
-    /// `migrate`, which records the latest version with version 1's floor
-    /// and keeps what the schema held; then the new stores run on it
+    /// `migrate`, which records the latest version with its floor, 3, and
+    /// keeps what the schema held; then the new stores run on it
     /// (ADR-0021 D91, "What proves it").
     #[tokio::test]
     async fn pg_a_schema_at_version_1_migrates_to_the_latest_and_keeps_what_it_held() {
@@ -1725,7 +1727,7 @@ mod tests {
         .fetch_one(&mut conn)
         .await
         .unwrap();
-        assert_eq!(recorded, (POSTGRES_SCHEMA_VERSION, 1));
+        assert_eq!(recorded, (POSTGRES_SCHEMA_VERSION, 3));
         assert_eq!(
             config
                 .signing_key_store()
@@ -1930,7 +1932,7 @@ mod tests {
 
     /// A schema at version 2 holding sessions as version 2 wrote them is
     /// refused by the session store until `migrate` brings it to version 3
-    /// with version 1's floor; the migration's SQL gives every session the
+    /// with version 3's floor; the migration's SQL gives every session the
     /// person digest of its own issuer and subject, as the independent
     /// oracle and Rust compute it; the lookup then finds each person's
     /// sessions, and each still loads as it was (ADR-0021 D90, D91).
@@ -1956,7 +1958,7 @@ mod tests {
                 .fetch_one(&mut conn)
                 .await
                 .unwrap();
-        assert_eq!(recorded, (3, 1));
+        assert_eq!(recorded, (3, 3));
         let rows: Vec<PersonRow> =
             sqlx::query_as(schema.sql("SELECT issuer, subject, person_h FROM $S.sessions"))
                 .fetch_all(&mut conn)

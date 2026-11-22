@@ -882,7 +882,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
 
 /// A file not there is created by the open, which logs one line naming
 /// the path and the version it made, and records that version and its
-/// floor, 1, the floor of version 1; a second open of it logs none and
+/// floor, 3, the floor of version 3; a second open of it logs none and
 /// leaves both as they were (ADR-0021 D91).
 #[tokio::test]
 async fn a_new_file_is_created_and_its_creation_logged_once() {
@@ -895,7 +895,7 @@ async fn a_new_file_is_created_and_its_creation_logged_once() {
     let path = dir.file();
     let config = SqliteConfig::new(&path);
     config.open().await.unwrap().close().await.unwrap();
-    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 1));
+    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 3));
     let text = logged.0.lock().unwrap().clone();
     assert_eq!(
         text.matches("created a new SQLite store").count(),
@@ -908,7 +908,7 @@ async fn a_new_file_is_created_and_its_creation_logged_once() {
         "{text}"
     );
     config.open().await.unwrap().close().await.unwrap();
-    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 1));
+    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 3));
     let text = logged.0.lock().unwrap().clone();
     assert_eq!(
         text.matches("created a new SQLite store").count(),
@@ -1023,7 +1023,7 @@ async fn a_file_on_an_older_schema_is_refused_until_migrate_brings_it_up() {
     assert!(matches!(e, SqliteError::Behind { version: 0 }), "{e:?}");
     assert!(e.to_string().contains("SqliteConfig::migrate()"), "{e}");
     config.migrate().await.unwrap();
-    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 1));
+    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 3));
     let store = config.open().await.unwrap();
     assert_eq!(
         store.signing_key_store().load().await.unwrap(),
@@ -1032,7 +1032,7 @@ async fn a_file_on_an_older_schema_is_refused_until_migrate_brings_it_up() {
     store.close().await.unwrap();
     // A second `migrate` changes nothing.
     config.migrate().await.unwrap();
-    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 1));
+    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 3));
 }
 
 /// A file whose floor is above the store's version is refused by the

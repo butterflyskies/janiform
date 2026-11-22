@@ -508,7 +508,7 @@ async fn a_schema_behind_the_store_is_refused_until_migrate_brings_it_up() {
     }
     config.migrate().await.unwrap();
     let code = janiform::POSTGRES_SCHEMA_VERSION;
-    assert_eq!(recorded(&mut conn, &schema).await, (code, 1));
+    assert_eq!(recorded(&mut conn, &schema).await, (code, 3));
     config.grant_store().await.unwrap();
     config.signing_key_store().await.unwrap();
 }
@@ -528,7 +528,7 @@ async fn migrate_records_the_version_and_the_floor() {
     let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
     assert_eq!(
         recorded(&mut conn, &schema).await,
-        (janiform::POSTGRES_SCHEMA_VERSION, 1)
+        (janiform::POSTGRES_SCHEMA_VERSION, 3)
     );
 }
 
@@ -1058,7 +1058,7 @@ async fn concurrent_migrates_all_succeed_and_record_one_version() {
     assert_eq!(rows, 1);
     assert_eq!(
         recorded(&mut conn, &schema).await,
-        (janiform::POSTGRES_SCHEMA_VERSION, 1)
+        (janiform::POSTGRES_SCHEMA_VERSION, 3)
     );
     config.grant_store().await.unwrap();
     config.signing_key_store().await.unwrap();

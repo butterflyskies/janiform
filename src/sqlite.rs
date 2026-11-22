@@ -63,8 +63,10 @@ pub use sessions::SqliteSessionStore;
 /// write. The file records its version and its floor, the oldest janiform
 /// version that can run on it, and a store opens a file when floor ≤ this
 /// version ≤ the file's version (ADR-0021 D91). Version 2 adds the session
-/// and policy stores, and version 3 a person digest on every session for
-/// the lookup by person; each keeps version 1's floor.
+/// and policy stores, keeping version 1's floor, and version 3 a person
+/// digest on every session for the lookup by person, raising the floor to
+/// 3: until janiform is published the floor follows the newest version,
+/// so no older janiform opens a file at version 3.
 pub const SQLITE_SCHEMA_VERSION: i32 = 3;
 
 /// How long a store's call waits for the one connection, behind the calls

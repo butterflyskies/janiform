@@ -1127,8 +1127,8 @@ async fn made_at(path: &std::path::Path, version: i32) {
 }
 
 /// A version-1 file opened, migrated and opened again: the open refuses it
-/// and names `migrate`, which records the latest version with version 1's
-/// floor and keeps what the file held; then the new stores run on it
+/// and names `migrate`, which records the latest version with its floor,
+/// 3, and keeps what the file held; then the new stores run on it
 /// (ADR-0021 D91, "What proves it").
 #[tokio::test]
 async fn a_file_at_version_1_migrates_to_the_latest_and_keeps_what_it_held() {
@@ -1160,7 +1160,7 @@ async fn a_file_at_version_1_migrates_to_the_latest_and_keeps_what_it_held() {
             scalar(&store, "SELECT version FROM schema_version").await,
             scalar(&store, "SELECT floor FROM schema_version").await
         ),
-        (i64::from(SQLITE_SCHEMA_VERSION), 1)
+        (i64::from(SQLITE_SCHEMA_VERSION), 3)
     );
     assert_eq!(store.signing_key_store().load().await.unwrap(), held);
     let policies = store.policy_store();
@@ -1329,7 +1329,7 @@ fn digests(names: &[&str]) -> std::collections::HashSet<crate::SessionDigest> {
 type PersonRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 
 /// A file at version 2 holding sessions as version 2 wrote them is
-/// migrated to version 3 with version 1's floor, and every session is
+/// migrated to version 3 with version 3's floor, and every session is
 /// given the person digest of its own issuer and subject, as the
 /// independent oracle computes it, and the digest the grant store keeps
 /// that principal under; the lookup then finds each person's sessions,
@@ -1362,7 +1362,7 @@ async fn a_file_at_version_2_migrates_to_3_and_its_sessions_get_their_person() {
             scalar(&store, "SELECT version FROM schema_version").await,
             scalar(&store, "SELECT floor FROM schema_version").await
         ),
-        (3, 1)
+        (3, 3)
     );
     {
         let mut state = store.db.state.lock().await;

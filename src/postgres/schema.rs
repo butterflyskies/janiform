@@ -38,10 +38,11 @@
 //! store's key of the same issuer and subject (`sql_encode::person_key`),
 //! and an index on it, for the lookup by person (D90, card P2); its
 //! migration fills it for the sessions already there with `sha256()`, in
-//! SQL, byte for byte what Rust computes. It only adds, and keeps version
-//! 1's floor: the column may be `NULL`, which is how a version-2
-//! janiform still running beside it writes a session, and the lookup
-//! reads such a row by its issuer and subject.
+//! SQL, byte for byte what Rust computes. It only adds, and raises the
+//! floor to 3: janiform is not yet published, so there is no older
+//! release to keep running, and the floor follows the newest version
+//! until it is. No janiform below 3 runs on a schema at version 3, so
+//! every session in it has a person digest.
 
 /// The table that records the schema's version and its floor, the oldest
 /// janiform version that can run on it (ADR-0021 D91); made before it is
@@ -78,7 +79,7 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
     },
     SchemaVersion {
         version: 3,
-        floor: 1,
+        floor: 3,
         statements: V3,
     },
 ];
@@ -264,9 +265,9 @@ pub(super) const PERSON_KEY_SQL: &str = person_key_sql!();
 
 /// Version 3, statement by statement: a person digest on every session,
 /// filled for the sessions already there, and its index, for the lookup
-/// by person (ADR-0021 D90, card P2). The column stays `NULL` for a
-/// session a version-2 janiform writes; nothing version 2 reads or writes
-/// changes.
+/// by person (ADR-0021 D90, card P2). The column is `NULL` only between
+/// the first statement and the second, in the migration's transaction;
+/// nothing version 2 reads or writes changes.
 pub(super) const V3: &[&str] = &[
     "ALTER TABLE $S.sessions ADD COLUMN person_h bytea",
     concat!(
@@ -342,13 +343,13 @@ mod tests {
         }
     }
 
-    /// Version 3 only adds, and so keeps version 1's floor: a column of
+    /// Version 3 only adds, and raises the floor to 3: a column of
     /// its own on `sessions`, filled from that row's own issuer and
     /// subject where it is `NULL`, and an index on it (ADR-0021 D91). Its
     /// fill is `PERSON_KEY_SQL`, the expression the Rust check runs.
     #[test]
     fn version_3_only_adds_and_keeps_the_floor() {
-        assert_eq!((VERSIONS[2].version, VERSIONS[2].floor), (3, 1));
+        assert_eq!((VERSIONS[2].version, VERSIONS[2].floor), (3, 3));
         assert_eq!(V3.len(), 3);
         assert_eq!(V3[0], "ALTER TABLE $S.sessions ADD COLUMN person_h bytea");
         assert_eq!(

@@ -39,9 +39,10 @@
 //! and an index on it, for the lookup by person (D90, card P2); its
 //! migration fills it for the sessions already there, in Rust
 //! ([`Backfill::SessionPersons`]), since SQLite has no SHA-256. It only
-//! adds, and keeps version 1's floor: the column may be `NULL`, which is
-//! how a version-2 janiform, rolled back onto the file, writes a session,
-//! and the lookup reads such a row by its issuer and subject.
+//! adds, and raises the floor to 3: janiform is not yet published, so
+//! there is no older release to keep running, and the floor follows the
+//! newest version until it is. No janiform below 3 opens a file at
+//! version 3, so every session on it has a person digest.
 
 /// The tables of every version, by name: a file that holds any of them
 /// and records no version is neither new nor migrated (ADR-0021 D91).
@@ -111,7 +112,7 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
     },
     SchemaVersion {
         version: 3,
-        floor: 1,
+        floor: 3,
         statements: V3,
         backfill: Some(Backfill::SessionPersons),
     },
@@ -281,9 +282,8 @@ pub(super) const V2: &[&str] = &[
 
 /// Version 3, statement by statement: a person digest on every session,
 /// and its index, for the lookup by person (ADR-0021 D90, card P2). The
-/// column is `NULL` until [`Backfill::SessionPersons`] fills it, and stays
-/// `NULL` for a session a version-2 janiform writes; nothing version 2
-/// reads or writes changes.
+/// column is `NULL` only until [`Backfill::SessionPersons`] fills it, in
+/// the migration's transaction; nothing version 2 reads or writes changes.
 pub(super) const V3: &[&str] = &[
     "ALTER TABLE sessions ADD COLUMN person_h BLOB",
     "CREATE INDEX sessions_person ON sessions (person_h)",
@@ -363,12 +363,12 @@ mod tests {
         }
     }
 
-    /// Version 3 only adds, and so keeps version 1's floor: a column of
+    /// Version 3 only adds, and raises the floor to 3: a column of
     /// its own on `sessions`, which may be `NULL`, an index on that
     /// column, and the Rust step that fills it (ADR-0021 D91).
     #[test]
     fn version_3_only_adds_and_keeps_the_floor() {
-        assert_eq!((VERSIONS[2].version, VERSIONS[2].floor), (3, 1));
+        assert_eq!((VERSIONS[2].version, VERSIONS[2].floor), (3, 3));
         assert_eq!(VERSIONS[2].backfill, Some(Backfill::SessionPersons));
         for statement in V3 {
             let words: Vec<&str> = statement.split_whitespace().collect();
