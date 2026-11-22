@@ -27,8 +27,9 @@ floor (D91): the first version that moves. `PolicyStore` gained
 replaced set is zero, since every `current` of a SQL policy store reads
 the stored generation; a store that cannot be read fails the check, as
 before; probes gate only the replacements made through the handle that
-holds them, in its process. The export (P5) and D93's pending logins
-and authorizations are not built.
+holds them, in its process. The export (P5, proposed in
+[ADR-0023](0023-backup-export.md)) and D93's pending logins and
+authorizations are not built.
 
 **Status note, janiform#122, not an amendment of the decisions below:**
 the lookup by person (D90, card P2) is built as
