@@ -1403,6 +1403,55 @@ async fn a_file_at_version_2_migrates_to_3_and_its_sessions_get_their_person() {
     store.close().await.unwrap();
 }
 
+/// The lookup by person takes the person digest only for candidates: two
+/// rows written straight to the table under the person digest of the
+/// person looked up, one of another issuer with the same subject and one
+/// of the same issuer with another subject, are not answered; only the
+/// row of that issuer and subject is (ADR-0021 D91; review 3233).
+#[tokio::test]
+async fn the_lookup_answers_no_row_that_has_the_person_s_digest_and_not_their_ids() {
+    let dir = Scratch::new();
+    let path = dir.file();
+    let store = SqliteConfig::new(&path).open().await.unwrap();
+    let (issuer, subject) = ("https://idp.test", "alice");
+    let person = person_oracle(issuer.as_bytes(), subject.as_bytes());
+    {
+        let mut state = store.db.state.lock().await;
+        let conn = state.conn.as_mut().expect("the store is open");
+        for (name, row_issuer, row_subject) in [
+            ("genuine", issuer, subject),
+            ("other-issuer", "https://other.test", subject),
+            ("other-subject", issuer, "mallory"),
+        ] {
+            sqlx::query(
+                "INSERT INTO sessions \
+                 (digest, issuer, subject, person_h, expires_s, expires_ns, auth_s, auth_ns) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(
+                crate::SessionDigest::of(&crate::SessionId::new(name))
+                    .as_bytes()
+                    .as_slice(),
+            )
+            .bind(row_issuer.as_bytes())
+            .bind(row_subject.as_bytes())
+            .bind(person.as_slice())
+            .bind(2_000_003_600i64)
+            .bind(5i32)
+            .bind(None::<i64>)
+            .bind(None::<i32>)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        }
+    }
+    assert_eq!(
+        found(&store.session_store(), issuer, subject).await,
+        digests(&["genuine"])
+    );
+    store.close().await.unwrap();
+}
+
 /// The session store on a file made at version 2 and migrated to 3
 /// passes its contract, the restart case included: a table version 3
 /// altered keeps sessions as a fresh one does (ADR-0021 D91).

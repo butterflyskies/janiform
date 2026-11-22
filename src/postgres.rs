@@ -2002,4 +2002,52 @@ mod tests {
             );
         }
     }
+
+    /// The lookup by person takes the person digest only for candidates:
+    /// two rows written straight to the table under the person digest of
+    /// the person looked up, one of another issuer with the same subject
+    /// and one of the same issuer with another subject, are not answered;
+    /// only the row of that issuer and subject is (ADR-0021 D91; review
+    /// 3233).
+    #[tokio::test]
+    async fn pg_the_lookup_answers_no_row_that_has_the_person_s_digest_and_not_their_ids() {
+        let config = pg_made_at(2).await;
+        config.migrate().await.unwrap();
+        let schema = Schema::new(&config.schema).unwrap();
+        let (issuer, subject) = ("https://idp.test", "alice");
+        let person = person_oracle(issuer.as_bytes(), subject.as_bytes());
+        let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+        for (name, row_issuer, row_subject) in [
+            ("genuine", issuer, subject),
+            ("other-issuer", "https://other.test", subject),
+            ("other-subject", issuer, "mallory"),
+        ] {
+            sqlx::query(schema.sql(
+                "INSERT INTO $S.sessions \
+                 (digest, issuer, subject, person_h, expires_s, expires_ns, auth_s, auth_ns) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            ))
+            .bind(
+                crate::SessionDigest::of(&crate::SessionId::new(name))
+                    .as_bytes()
+                    .as_slice(),
+            )
+            .bind(row_issuer.as_bytes())
+            .bind(row_subject.as_bytes())
+            .bind(person.as_slice())
+            .bind(2_000_003_600i64)
+            .bind(5i32)
+            .bind(None::<i64>)
+            .bind(None::<i32>)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        conn.close().await.unwrap();
+        let sessions = config.session_store().await.unwrap();
+        assert_eq!(
+            pg_found(&sessions, issuer, subject).await,
+            pg_digests(&["genuine"])
+        );
+    }
 }
