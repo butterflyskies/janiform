@@ -51,8 +51,8 @@ use janiform::{
     signing_key_store_contract, ClientId, CodePut, CodeRecord, CodeTake, ContractCaps, ContractRun,
     ContractStores, GrantActivation, GrantId, GrantStore, InstanceId, IssuanceBucket,
     IssuanceLimit, IssuanceShare, IssuerId, Policies, PolicyStore, PolicyStoreError,
-    PostgresConfig, PostgresError, RefreshIssue, RefreshRotation, SessionDigest, SessionId,
-    SessionRecord, SessionStore, SigningKeyStore, SubjectId, TokenDigest,
+    PostgresConfig, PostgresError, Principal, RefreshIssue, RefreshRotation, ReplaceError,
+    SessionDigest, SessionId, SessionRecord, SessionStore, SigningKeyStore, SubjectId, TokenDigest,
 };
 
 /// The caps the contract runs the grant store with: small, so filling one
@@ -1125,4 +1125,136 @@ async fn the_sessions_table_keeps_the_digest_and_never_the_cookie() {
         "the digest is the key: {}",
         rows[0]
     );
+}
+
+/// The schema the policy cases below validate against.
+const POLICY_SCHEMA: &str =
+    "entity Doc; action read appliesTo { principal: [Janiform::Principal], resource: [Doc] };";
+
+/// A probe that must hold Allow refuses, through the handle it is
+/// registered on, a candidate that denies it: the refusal is `Refused`,
+/// nothing is written, and the set in force is unchanged on another
+/// store on its own pool and after the stores are connected again. A
+/// store without the probe replaces the same candidate: probes gate only
+/// the replacements made through the handle that holds them (ADR-0022
+/// D97).
+#[tokio::test]
+async fn a_probe_refuses_a_candidate_and_the_set_in_force_stays() {
+    let config = migrated(&url()).await.unwrap();
+    let alice = Principal {
+        subject: SubjectId::new("alice"),
+        issuer: IssuerId::new("https://idp.test"),
+        session: None,
+    };
+    let probe = janiform::Probe::new(
+        "alice reads",
+        alice,
+        janiform::Action::new("read"),
+        janiform::Resource::new("Doc", "d1"),
+        janiform::Facts::new(),
+    )
+    .must_hold(janiform::Decision::Allow);
+    let gated = config
+        .policy_store()
+        .await
+        .unwrap()
+        .with_probes(vec![probe]);
+    let allow = Policies::parse("permit(principal, action, resource);", POLICY_SCHEMA).unwrap();
+    gated.replace(allow).await.unwrap();
+    let got = gated
+        .replace(Policies::parse("", POLICY_SCHEMA).unwrap())
+        .await;
+    assert!(
+        matches!(
+            &got,
+            Err(PolicyStoreError::Refused(ReplaceError::ProbeChanged { probe, .. })) if probe == "alice reads"
+        ),
+        "{got:?}"
+    );
+    drop(gated);
+    let [other, unprobed] = two_policy_stores(&config).await.unwrap();
+    assert_eq!(
+        other.current().await.unwrap().policy_source(),
+        "permit(principal, action, resource);"
+    );
+    unprobed
+        .replace(Policies::parse("", POLICY_SCHEMA).unwrap())
+        .await
+        .expect("a store without the probe is not gated by it");
+    assert_eq!(other.current().await.unwrap().policy_source(), "");
+}
+
+/// The generation `schema`'s policies row holds.
+async fn policy_generation(conn: &mut sqlx::PgConnection, schema: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT generation FROM \"{schema}\".policies WHERE id = 1"
+    )))
+    .fetch_one(conn)
+    .await
+    .unwrap()
+}
+
+/// How many backends wait on a lock in a statement naming `needle`.
+async fn waiting(conn: &mut sqlx::PgConnection, needle: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_catalog.pg_stat_activity \
+         WHERE wait_event_type = 'Lock' AND pg_catalog.strpos(query, $1) > 0",
+    )
+    .bind(needle)
+    .fetch_one(conn)
+    .await
+    .unwrap()
+}
+
+/// Replacements from several instances are serialized by the row's lock
+/// and none is lost (ADR-0022 D98, and through it D95): with the
+/// policies row held by another transaction, four replacements on four
+/// pools all wait on it; once it is let go, each takes the generation
+/// the one before wrote, so the stored generation has moved by four. A
+/// replacement that read the generation without the lock would read the
+/// same one as the others, and all four would write one past it, so two
+/// instances could hold one generation with two sets.
+#[tokio::test]
+async fn concurrent_replacements_each_move_the_generation() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url)
+        .with_schema(&schema)
+        .with_max_connections(1)
+        .with_lock_timeout(Duration::from_secs(30))
+        .with_statement_timeout(Duration::from_secs(30))
+        .with_call_timeout(Duration::from_secs(60));
+    config.migrate().await.unwrap();
+    let mut side = sqlx::PgConnection::connect(&url).await.unwrap();
+    let mut watch = sqlx::PgConnection::connect(&url).await.unwrap();
+    let before = policy_generation(&mut watch, &schema).await;
+    let mut held = side.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM \"{schema}\".policies WHERE id = 1 FOR UPDATE"
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let mut racing = Vec::new();
+    for i in 0..4 {
+        let store = config.policy_store().await.unwrap();
+        let set = Policies::parse(&format!("// replacement {i}\n"), POLICY_SCHEMA).unwrap();
+        racing.push(tokio::spawn(async move { store.replace(set).await }));
+    }
+    let needle = format!("\"{schema}\".policies");
+    let mut seen = 0;
+    for _ in 0..250 {
+        seen = waiting(&mut watch, &needle).await;
+        if seen == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen, 4, "the four replacements did not all wait on the row");
+    held.rollback().await.unwrap();
+    for r in racing {
+        r.await.unwrap().unwrap();
+    }
+    assert_eq!(policy_generation(&mut watch, &schema).await, before + 4);
 }
