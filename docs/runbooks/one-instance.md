@@ -12,12 +12,31 @@ page and an ADR disagree, the ADR is right and this page is stale.
 
 **What it is.** `SqliteConfig::new(path).open()` opens one file, and
 the `SqliteStore` it answers hands out a `GrantStore`
-(`grant_store()`) and a `SigningKeyStore` (`signing_key_store()`), both
-on the file's one connection. It is for one instance: a host with more
-than one uses the Postgres store ([multi-instance.md](multi-instance.md)).
-Sessions and policies are not in the file yet (ADR-0021 D90): after a
-restart, grants, refresh tokens, revocations, consents and signing keys
-are kept, and browser sessions and policies are not.
+(`grant_store()`), a `SigningKeyStore` (`signing_key_store()`), a
+`SessionStore` (`session_store()`) and a `PolicyStore`
+(`policy_store()`), all on the file's one connection. It is for one
+instance: a host with more than one uses the Postgres store
+([multi-instance.md](multi-instance.md)). After a restart, grants,
+refresh tokens, revocations, consents, signing keys, browser sessions
+and the policies in force are all kept (ADR-0021 D90). A host gives
+`Janiform::new` the session store and the check the policy store to
+use them; one that keeps its own session or policy store keeps it.
+
+**Sessions.** A session is kept under the SHA-256 of its id, never the
+id, which is the session cookie: the file and its backups hold no
+working cookie (ADR-0021 D92). A session is kept until it is revoked
+(logout) or replaced; nothing forgets an expired one yet, so the
+`sessions` table grows by one row per sign-in. Every authenticated
+request loads its session, and takes its turn on the one connection
+with every other call.
+
+**Policies.** The file holds the two Cedar sources of the set in force,
+and a generation. `policy_store().replace(set)` puts a set in force;
+until the first one, `current()` answers `PolicyStoreError::Empty` and
+every check makes no decision, so a host puts its set in force at
+first start. Every check reads the generation, one call on the
+connection, and parses the sources again only when it has moved. A
+handle's probes (`with_probes`) gate the replacements made through it.
 
 **One holder.** The open takes SQLite's exclusive lock and holds it
 until `close()`. A second janiform on the same file, the `sqlite3`
@@ -62,7 +81,8 @@ file itself.
 
 Beside the seeds, the file, its `-wal` and every backup hold
 person-related data: subject, issuer and client ids, redirect URIs,
-scopes and consent history, and `subjects` rows kept for good, keyed by
+scopes and consent history, each session's issuer, subject, expiry and
+sign-in time, and `subjects` rows kept for good, keyed by
 an unsalted digest of the issuer and subject, so a held copy confirms a
 guessed subject; give backups a retention policy, because what the
 store forgets survives in older copies.
@@ -72,7 +92,12 @@ whose schema is newer refuses the file at open
 (`SqliteError::Behind`); stop the instance, run
 `SqliteConfig::migrate()` once, and start it. `migrate` never creates
 the file and never drops data. A file whose floor is above the release
-is refused (`SqliteError::BelowFloor`) and left as it is.
+is refused (`SqliteError::BelowFloor`) and left as it is. Version 2
+adds the `sessions` and `policies` tables and keeps the floor at 1: a
+file made at version 1 is refused until `migrate` brings it to 2, and
+the release before still opens a file at version 2. Take a backup of
+the file, with janiform stopped, before `migrate`: it writes no
+snapshot of its own yet.
 
 **Errors at run time.** A call that waits for the connection longer
 than `DEFAULT_SQLITE_CONNECTION_DEADLINE` (5 s,

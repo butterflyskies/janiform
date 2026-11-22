@@ -121,13 +121,27 @@ composed.
    refused there. Every time decision reads the host clock with no skew
    allowance (ADR-0010), so keep NTP running
    on every instance and alert on drift (design, Threats considered).
-5. **Session storage.** Cookie sessions live in the host's
-   `SessionStore`. With sticky routing a per-instance store works; without
-   it, the session store must be shared too.
+5. **Session and policy storage.** Cookie sessions live in the host's
+   `SessionStore`, and the policies a check reads in its
+   `PolicyStore`. With the `postgres` feature, `PostgresConfig::session_store()`
+   and `policy_store()` share both through the database, beside the
+   grant and key stores (ADR-0021 D90). A session is kept under the
+   SHA-256 of its id, never the id, which is the cookie (D92), until it
+   is revoked or replaced: nothing forgets an expired one yet, so the
+   `sessions` table grows by one row per sign-in. A policy set put in
+   force on one instance (`policy_store().replace(set)`) is read by
+   every instance at its next check: each check reads the stored
+   generation, so a database that cannot be reached fails every check
+   (no decision), not only every write. A fresh schema holds no
+   policies, and every check makes no decision until a set is put in
+   force. Probes (`with_probes`) gate only the replacements made
+   through the handle they are registered on, in that instance. With
+   sticky routing a per-instance session store works; without it, the
+   session store must be shared too.
 
 ## What the store holds, and where it ends up
 
-For the Postgres stores, schema version 1. "In the clear" means the
+For the Postgres stores, schema version 2. "In the clear" means the
 value itself; "digest" means only its SHA-256, which keys the row.
 
 | What | Table | Kept in the clear | Kept until |
@@ -141,6 +155,8 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Client assertions used | `assertions` | nothing (digest of client id and `jti`) | their `exp` plus 60 s, then deleted by the next `use_assertion` |
 | Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: for good |
 | Signing keys | `key_ring` | the private Ed25519 seeds, unencrypted | the next rotation that drops them |
+| Browser sessions | `sessions` | issuer, subject, expiry, sign-in time (the digest of the session id, never the id) | `revoke` (logout) or a save under the same digest; an expired one is not forgotten yet |
+| Policies in force | `policies` | the Cedar policy and schema sources | the next replacement |
 
 Every row, and every value a call sent, also ends up in places a
 `DELETE` does not reach:

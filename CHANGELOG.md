@@ -7,6 +7,42 @@ release has to change.
 ## Unreleased
 
 ### Added
+- Sessions and policies in both durable stores (#108; ADR-0021 D90):
+  `SqliteStore::session_store()` and `policy_store()`, on the file's
+  one connection, and `PostgresConfig::session_store()` and
+  `policy_store()`, each on a pool of its own, so a host that names a
+  file or a database keeps its people signed in and its policies across
+  a restart. `SqliteSessionStore` and `PostgresSessionStore` keep a
+  session under the digest of its id, never the cookie (D92); a
+  session is kept until revoked or replaced, since the trait gives a
+  store no clock. `SqlitePolicyStore` and `PostgresPolicyStore` keep
+  the two sources of the set in force and a generation each
+  replacement moves; every `current` reads the generation, so a set
+  replaced on one instance is decided on by every instance from its
+  next check, and a handle parses the sources again only when it has
+  moved. A database or file that cannot be read fails the check (no
+  decision), as any store error does. A fresh store answers
+  `PolicyStoreError::Empty` until a set is put in force.
+  `with_probes` gates a replacement through that handle, in that
+  process (ADR-0022). Both schemas move to version 2 (`SQLITE_SCHEMA_VERSION`,
+  `POSTGRES_SCHEMA_VERSION`): two tables added, nothing of version 1
+  touched, so version 1's floor stays and a version-1 janiform still
+  runs on a version-2 schema. An existing file or schema is refused
+  until `migrate()` brings it up (a SQLite file with every instance
+  stopped; Postgres as a rolling deploy). Provisional.
+- `session_store_contract` and `policy_store_contract` (#108; ADR-0003,
+  ADR-0021 D90): the contracts a host runs against its own session or
+  policy store, with the restart case, as `grant_store_contract` and
+  `signing_key_store_contract` are. The memory, SQLite and Postgres
+  stores each pass them. Names and shape are provisional.
+- `SessionDigest` (`of`, `from_bytes`, `as_bytes`), the SHA-256 of a
+  session id: the only form in which a session id reaches a
+  `SessionStore` (#108; ADR-0021 D92). A host that seeds a session saves
+  a record under `SessionDigest::of(&id)` and sets `id` as the cookie
+  itself.
+- `Policies::policy_source()` and `schema_source()`: the two sources a
+  set was parsed from, byte for byte, which a durable store keeps
+  (#108).
 - The `sqlite` feature, on by default (#72, #25 increment 6b;
   ADR-0019, D78; under Breaks): `SqliteGrantStore` and `SqliteSigningKeyStore`, a
   `GrantStore` and a `SigningKeyStore` in one SQLite file, for one
@@ -36,7 +72,7 @@ release has to change.
   whose floor is above it (`SqliteError::BelowFloor`), and one holding
   janiform tables with no version (`SqliteError::NotMigrated`). The
   file holds the signing keys' private seeds, unencrypted. Sessions and
-  policies are not in it yet (ADR-0021 D90). Provisional.
+  policies joined it later in this release (above). Provisional.
 - The `postgres` feature, off by default (#25 increment 6; ADR-0012, as
   amended): `PostgresGrantStore` and `PostgresSigningKeyStore`, a
   `GrantStore` and a `SigningKeyStore` on Postgres, built on sqlx. A host
@@ -634,6 +670,29 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- `SessionStore` is keyed by `SessionDigest`, never the session id
+  (#108; ADR-0021 D92): `load(digest)`, `save(rec)` and
+  `revoke(digest)`, and `SessionRecord` carries `digest` in place of
+  `id`. `SessionRecord::principal` takes the id the request carried,
+  `principal(&id)`, since the record no longer holds it. A host's own
+  session store keys its rows by the digest it is given; a host or test
+  that seeds a session writes `digest: SessionDigest::of(&id)` and
+  `revoke(SessionDigest::of(&id))`. `load` may now answer `None` for a
+  session that has expired, so a store may forget one.
+- `PolicyStore` gains a required method, `replace(policies)` (#108;
+  ADR-0021 D90, ADR-0022): every `current` that begins after it answers reads the
+  new set or a later one, through any handle. A store with probes gates
+  it and refuses with the new `PolicyStoreError::Refused`. A host store
+  that its own code loads answers a refusal of its own.
+  `MemoryPolicyStore::replace` is unchanged; the trait's calls it.
+  `PolicyStoreError` gains `Empty` and `Refused`: a host that matches it
+  exhaustively adds the arms.
+- Schema version 2, on both SQL backends (#108; ADR-0021 D91): a SQLite
+  file or Postgres schema made by an earlier build of this release is
+  at version 1, and a store of this one refuses it (`Behind`) until
+  `migrate()` runs. The floor stays at 1, so no instance needs stopping
+  for Postgres; a SQLite file is migrated with janiform stopped, as
+  always.
 - janiform has its first default feature, `sqlite` (#72; ADR-0019
   D78), so a host's build now compiles sqlx and SQLite's C source
   unless it depends on janiform with `default-features = false`. The memory stores are still what a host

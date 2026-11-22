@@ -170,13 +170,16 @@ planned, meaning it is designed or tracked and does not exist on `main`.
 | Authorization server, increment 6: the backend-neutral store contract | built | #73 |
 | Postgres grant and signing-key stores, behind `postgres` | built | #88 |
 | Embedded SQLite grant and signing-key stores, behind `sqlite`, on by default | built | #72, ADR-0019 |
-| Durable (SQLite or Postgres) stores for sessions and policies; the in-process ones are built | planned | ADR-0021 |
+| Durable (SQLite and Postgres) stores for sessions and policies: sessions keyed by the cookie's digest, and the policy store's write side | built | #108, ADR-0021, ADR-0022 |
+| A lookup of a person's sessions, so revoking a person ends them (card P2) | planned | ADR-0021, #90 |
+| Pending logins and pending authorizations in the stores | planned | ADR-0021 D93 |
 | An owner task that refreshes each key set | planned | #50, ADR-0018 |
 | Authorization server, increment 7: mTLS and certificate-bound tokens | planned | authorization-server.md |
 | A management API and admin router | planned | #90, ADR-0020 |
 
 All four stores (sessions, policies, grants, signing keys) sit behind
-traits, and janiform ships an in-process store for each.
+traits, and janiform ships each in memory, in an embedded SQLite file
+behind `sqlite`, and on Postgres behind `postgres` (ADR-0021 D90).
 
 The repository is to be public, at
 [github.com/butterflyskies/janiform](https://github.com/butterflyskies/janiform).

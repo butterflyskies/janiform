@@ -19,7 +19,9 @@ Everything else under Decision is a proposal. `Cargo.toml` and
 decisions below:** built as the `sqlite` feature, on by default (D78),
 with grants and signing keys only, as the Postgres store has them;
 sessions and policies (ADR-0021 D90) and backup (D83) are a later
-change. D77's condition was met by `sqlx` 0.9.1, whose `sqlx-sqlite`
+change. Sessions and policies came in janiform#108, as schema version 2,
+through the same open, lock and `migrate`, on the one connection;
+backup (D83) is still a later change. D77's condition was met by `sqlx` 0.9.1, whose `sqlx-sqlite`
 takes `libsqlite3-sys` up to 0.40, which bundles SQLite 3.54.1, past
 RUSTSEC-2026-0459. D78 is taken: `default = ["sqlite"]`, CI builds
 and lints once with `--no-default-features` and checks that

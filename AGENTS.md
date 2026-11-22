@@ -386,8 +386,10 @@ src/lib.rs        Janiform handle: new(), with_clock(), layer(), resource_server
                   BoxFut; re-exports
                   (with_policies() and check() are on the handle, in check.rs)
 src/principal.rs  Principal, SubjectId, IssuerId, SessionId (redacted Debug)
-src/session.rs    SessionStore trait, SessionRecord (is_live_at, principal), StoreError,
-                  MemorySessionStore (in-process; tests and examples)
+src/session.rs    SessionStore trait (keyed by SessionDigest, never the id; ADR-0021
+                  D92), SessionRecord (is_live_at, principal(&id)), StoreError,
+                  MemorySessionStore (in-process; tests and examples);
+                  src/session/contract.rs: session_store_contract
 src/layer.rs      PrincipalLayer/PrincipalService (session or bearer source), SESSION_COOKIE,
                   Principal extractor (PrincipalRejection), require_principal():
                   RequirePrincipalLayer/RequirePrincipalService (ADR-0009)
@@ -421,19 +423,22 @@ src/grants.rs     GrantStore (use_assertion, charge_issuance; put_code, take_cod
 src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   PostgresConfig (URL, schema, pool, timeouts; migrate),
                   PostgresError, one transaction per call (Db::transact);
-                  src/postgres/ holds PostgresGrantStore, PostgresSigningKeyStore
-                  and the version-1 schema (ADR-0012)
+                  src/postgres/ holds PostgresGrantStore, PostgresSigningKeyStore,
+                  PostgresSessionStore, PostgresPolicyStore and the schema,
+                  versions 1 and 2 (ADR-0012, ADR-0021 D90)
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   instants as seconds and nanoseconds, keys as SHA-256 digests,
                   ids as their UTF-8 bytes (id_text), scopes as JSON text,
-                  the key ring's generation as its 64 bits; Undecodable. Compiled under either SQL
-                  store's feature, `postgres` or `sqlite`
+                  the key ring's generation as its 64 bits; a session's columns and
+                  a policy store's parsed copy (PolicyCache); Undecodable. Compiled
+                  under either SQL store's feature, `postgres` or `sqlite`
 src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-0019 D78):
                   SqliteConfig (path, deadline; open, migrate), SqliteStore (one
                   connection, no pool; close), SqliteError, one BEGIN IMMEDIATE
                   transaction per call (Db::transact); src/sqlite/ holds
-                  SqliteGrantStore, SqliteSigningKeyStore, the version-1 schema and
-                  the unit tests that need the crate's insides
+                  SqliteGrantStore, SqliteSigningKeyStore, SqliteSessionStore,
+                  SqlitePolicyStore, the schema, versions 1 and 2, and the unit tests
+                  that need the crate's insides
 src/token.rs      the authorization server's routes for compose(), built through
                   a route table of cookie-free and cookie routes (D45): /token
                   (client credentials, private_key_jwt, the issuance charge and
@@ -466,9 +471,11 @@ src/check.rs      Action, Resource, EntityRef, FactValue, Facts (entity_of), Dec
                   Checked, CheckError; principal-to-Cedar mapping, evaluate (deny on
                   error); Janiform::with_policies(), Janiform::check() and its audit
                   event and record
-src/policy.rs     Policies (parse: strict validation, reserved Janiform namespace),
-                  PolicyError, PolicyStore trait, PolicyStoreError, MemoryPolicyStore
-                  (ArcSwap; replace, with_probes), Probe, ReplaceError, the probe gate
+src/policy.rs     Policies (parse: strict validation, reserved Janiform namespace;
+                  policy_source, schema_source), PolicyError, PolicyStore trait
+                  (current, replace), PolicyStoreError, MemoryPolicyStore (ArcSwap;
+                  replace, with_probes), Probe, ReplaceError, the probe gate;
+                  src/policy/contract.rs: policy_store_contract
 tests/common/     shared harness: mod.rs (host App, Browser, counting Store),
                   dex.rs (pinned Dex process), fake_idp.rs (controlled provider for
                   negatives and key rotation; mints access tokens), bearer.rs (a
