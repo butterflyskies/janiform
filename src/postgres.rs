@@ -1672,9 +1672,34 @@ mod tests {
     /// "What proves it").
     #[tokio::test]
     async fn pg_a_schema_at_version_1_migrates_to_2_and_keeps_what_it_held() {
+        use crate::keys::{KeyRing, KeyState, SigningKey};
         use crate::{PolicyStore as _, SigningKeyStore as _};
         let config = pg_made_at_version_1().await;
-        let keys = crate::keys::KeyRing::default();
+        // A ring the version-1 schema held, written as version 1's store
+        // writes it, so the migration is seen to keep a row and not only
+        // the empty one (review 3222).
+        let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let keys = KeyRing::checked(
+            7,
+            vec![
+                SigningKey::new([0xa0; 32], t, KeyState::Current { since: t }),
+                SigningKey::new([0x01; 32], t, KeyState::Retired { at: t }),
+            ],
+        )
+        .expect("one Current, distinct seeds");
+        {
+            let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+            sqlx::query(
+                Schema::new(&config.schema)
+                    .unwrap()
+                    .sql("UPDATE $S.key_ring SET generation = 7, ring = $1 WHERE id = 1"),
+            )
+            .bind(serde_json::to_string(&keys).unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            conn.close().await.unwrap();
+        }
         for got in [
             config.grant_store().await.map(|_| ()).unwrap_err(),
             config.signing_key_store().await.map(|_| ()).unwrap_err(),

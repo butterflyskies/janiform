@@ -237,31 +237,35 @@ async fn a_fresh_policy_store_is_empty_until_a_set_is_put_in_force() {
     store.close().await.unwrap();
 }
 
-/// A probe that must hold Allow refuses, through the handle it is
-/// registered on, a candidate that denies it: the refusal is `Refused`,
-/// and the set in force is unchanged on every handle, after a restart
-/// too. A handle without the probe replaces the same candidate: probes
-/// gate only the replacements made through the handle that holds them
-/// (ADR-0022 D97).
-#[tokio::test]
-async fn a_probe_refuses_a_candidate_and_the_set_in_force_stays() {
-    let dir = Scratch::new();
-    let config = SqliteConfig::new(dir.file());
-    let store = config.open().await.unwrap();
+/// A probe named `name`: alice reading `Doc::"d1"` must be allowed.
+fn probe(name: &str) -> Probe {
     let alice = Principal {
         subject: SubjectId::new("alice"),
         issuer: IssuerId::new(ISSUER),
         session: None,
     };
-    let probe = Probe::new(
-        "alice reads",
+    Probe::new(
+        name,
         alice,
         Action::new("read"),
         Resource::new("Doc", "d1"),
         Facts::new(),
     )
-    .must_hold(Decision::Allow);
-    let gated = store.policy_store().with_probes(vec![probe]);
+    .must_hold(Decision::Allow)
+}
+
+/// A probe that must hold Allow refuses, through the handle it is
+/// registered on, a candidate that denies it: the refusal is `Refused`,
+/// and the set in force is unchanged on every handle, after a restart
+/// too. A sibling handle on the same open, and so the same connection,
+/// replaces the same candidate: probes gate only the replacements made
+/// through the handle that holds them (ADR-0022 D97).
+#[tokio::test]
+async fn a_probe_refuses_a_candidate_and_the_set_in_force_stays() {
+    let dir = Scratch::new();
+    let config = SqliteConfig::new(dir.file());
+    let store = config.open().await.unwrap();
+    let gated = store.policy_store().with_probes(vec![probe("alice reads")]);
     let allow = Policies::parse("permit(principal, action, resource);", POLICY_SCHEMA).unwrap();
     gated.replace(allow).await.unwrap();
     let deny = Policies::parse("", POLICY_SCHEMA).unwrap();
@@ -272,11 +276,6 @@ async fn a_probe_refuses_a_candidate_and_the_set_in_force_stays() {
             Err(PolicyStoreError::Refused(ReplaceError::ProbeChanged { probe, .. })) if probe == "alice reads"
         ),
         "{got:?}"
-    );
-    let other = store.policy_store();
-    assert_eq!(
-        other.current().await.unwrap().policy_source(),
-        "permit(principal, action, resource);"
     );
     store.close().await.unwrap();
     let again = config.open().await.unwrap();
@@ -289,12 +288,23 @@ async fn a_probe_refuses_a_candidate_and_the_set_in_force_stays() {
             .policy_source(),
         "permit(principal, action, resource);"
     );
-    let unprobed = again.policy_store();
-    unprobed
+    // A sibling of a probed handle, on the same open and so the same
+    // connection, is not gated by its probes: they are the handle's, not
+    // the file's (review 3222, P2-3).
+    let gated = again.policy_store().with_probes(vec![probe("alice reads")]);
+    let other = again.policy_store();
+    let refused = gated
+        .replace(Policies::parse("", POLICY_SCHEMA).unwrap())
+        .await;
+    assert!(
+        matches!(refused, Err(PolicyStoreError::Refused(_))),
+        "{refused:?}"
+    );
+    other
         .replace(Policies::parse("", POLICY_SCHEMA).unwrap())
         .await
-        .expect("a handle without the probe is not gated by it");
-    assert_eq!(unprobed.current().await.unwrap().policy_source(), "");
+        .expect("a sibling handle without the probe is not gated by it");
+    assert_eq!(gated.current().await.unwrap().policy_source(), "");
     again.close().await.unwrap();
 }
 

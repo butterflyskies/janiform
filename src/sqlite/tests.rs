@@ -534,14 +534,31 @@ async fn traced_policies(
 #[tokio::test]
 async fn every_transaction_the_store_begins_is_immediate() {
     let dir = Scratch::new();
+    // Each store's own statements, counted apart, so a store whose calls
+    // were never traced cannot hide behind another's (review 3222).
+    let seen_so_far = || SEEN.lock().unwrap_or_else(PoisonError::into_inner).len();
+    let since = |from: usize, store: &str| {
+        let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let (bare, begins) = bare_begins(&seen[from..]);
+        assert!(bare.is_empty(), "{store}: bare BEGINs: {bare:?}");
+        assert!(begins > 20, "{store}: the trace saw {begins} BEGINs");
+    };
+    let from = seen_so_far();
     let got = crate::grant_store_contract(|| traced_grants(dir.0.clone()), CAPS).await;
     assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+    since(from, "grants");
+    let from = seen_so_far();
     let got = crate::signing_key_store_contract(|| traced_keys(dir.0.clone())).await;
     assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+    since(from, "keys");
+    let from = seen_so_far();
     let got = crate::session_store_contract(|| traced_sessions(dir.0.clone())).await;
     assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+    since(from, "sessions");
+    let from = seen_so_far();
     let got = crate::policy_store_contract(|| traced_policies(dir.0.clone())).await;
     assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+    since(from, "policies");
     let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let (bare, begins) = bare_begins(&seen);
     assert!(bare.is_empty(), "bare BEGINs: {bare:?}");
