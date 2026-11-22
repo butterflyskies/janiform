@@ -158,11 +158,11 @@ sessions, the OpenID Connect routes, bearer access tokens for a resource
 server with its protected resource metadata, Cedar policy checks and
 both audit modes are built and tested, and so are increments 1 to 5 of
 janiform's own authorization server (#25). Still open: more than one
-scope for a resource; a durable store shipped with janiform (the
-sessions, policies, grants and signing keys sit behind traits, and
-janiform ships only in-process stores for them; a Postgres store is in
-review, janiform#88, and an embedded SQLite store is proposed,
-janiform#72); retrying and buffering in the audit sink; and a management
+scope for a resource; durable sessions and policies shipped with
+janiform (all four stores sit behind traits; janiform ships in-process
+stores for each, and Postgres stores for grants and signing keys behind
+the `postgres` feature, janiform#88; an embedded SQLite store is
+proposed, janiform#72); retrying and buffering in the audit sink; and a management
 API, whose shape is not yet designed (janiform#90).
 
 The repository is to be public, at

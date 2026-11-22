@@ -190,9 +190,9 @@ the only place a person signs in. The design, with the decisions still
 open for review, is on its own page,
 [janiform as an authorization server](authorization-server.md), and the
 decisions it rests on are proposed as ADR-0012 to ADR-0017. Increments 1
-to 5 of its plan are built, and the backend-neutral store contract of
-increment 6 (#73); the Postgres store (janiform#88) and increment 7 are
-not.
+to 5 of its plan are built, and so is increment 6: the backend-neutral
+store contract (#73) and the Postgres grant and signing-key stores behind
+the `postgres` feature (janiform#88). Increment 7 is not.
 
 ## How work is scoped
 
