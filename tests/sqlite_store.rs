@@ -882,7 +882,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
 
 /// A file not there is created by the open, which logs one line naming
 /// the path and the version it made, and records that version and its
-/// floor, 1, the floor of version 1; a second open of it logs none and
+/// floor, 3, the floor of version 3; a second open of it logs none and
 /// leaves both as they were (ADR-0021 D91).
 #[tokio::test]
 async fn a_new_file_is_created_and_its_creation_logged_once() {
@@ -895,7 +895,7 @@ async fn a_new_file_is_created_and_its_creation_logged_once() {
     let path = dir.file();
     let config = SqliteConfig::new(&path);
     config.open().await.unwrap().close().await.unwrap();
-    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 1));
+    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 3));
     let text = logged.0.lock().unwrap().clone();
     assert_eq!(
         text.matches("created a new SQLite store").count(),
@@ -908,7 +908,7 @@ async fn a_new_file_is_created_and_its_creation_logged_once() {
         "{text}"
     );
     config.open().await.unwrap().close().await.unwrap();
-    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 1));
+    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 3));
     let text = logged.0.lock().unwrap().clone();
     assert_eq!(
         text.matches("created a new SQLite store").count(),
@@ -1001,7 +1001,7 @@ async fn made_by_hand(path: &Path, sql: &'static str) {
 /// migrates, and the version it is at; `migrate` brings it up, records
 /// the version and floor, and then the store opens. The older file here
 /// is a version table at 0 and nothing else (ADR-0021 D91); a file at
-/// version 1 is `a_file_at_version_1_migrates_to_2_and_keeps_what_it_held`
+/// version 1 is `a_file_at_version_1_migrates_to_the_latest_and_keeps_what_it_held`
 /// (`src/sqlite/tests.rs`).
 #[tokio::test]
 async fn a_file_on_an_older_schema_is_refused_until_migrate_brings_it_up() {
@@ -1023,7 +1023,7 @@ async fn a_file_on_an_older_schema_is_refused_until_migrate_brings_it_up() {
     assert!(matches!(e, SqliteError::Behind { version: 0 }), "{e:?}");
     assert!(e.to_string().contains("SqliteConfig::migrate()"), "{e}");
     config.migrate().await.unwrap();
-    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 1));
+    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 3));
     let store = config.open().await.unwrap();
     assert_eq!(
         store.signing_key_store().load().await.unwrap(),
@@ -1032,7 +1032,7 @@ async fn a_file_on_an_older_schema_is_refused_until_migrate_brings_it_up() {
     store.close().await.unwrap();
     // A second `migrate` changes nothing.
     config.migrate().await.unwrap();
-    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 1));
+    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 3));
 }
 
 /// A file whose floor is above the store's version is refused by the
@@ -1179,9 +1179,25 @@ async fn ids_are_blobs_and_subjects_and_consents_keep_none_in_the_clear() {
     sqlx::Connection::close(conn).await.unwrap();
 }
 
+/// The person digest of `issuer` and `subject`, computed here with `ring`
+/// from the framing written out byte by byte: the byte 6, then each id's
+/// length as eight big-endian bytes and its bytes (ADR-0021 D90).
+fn person_digest(issuer: &[u8], subject: &[u8]) -> Vec<u8> {
+    let mut framed = vec![6u8];
+    for part in [issuer, subject] {
+        framed.extend((part.len() as u64).to_be_bytes());
+        framed.extend(part);
+    }
+    ring::digest::digest(&ring::digest::SHA256, &framed)
+        .as_ref()
+        .to_vec()
+}
+
 /// The `sessions` table's columns are the digest, the issuer and subject
-/// a load reads back, the expiry and the `auth_time`, and its one row is
-/// keyed by the digest of the session id (ADR-0021 D92). That no store
+/// a load reads back, the expiry and the `auth_time`, and the person
+/// digest the lookup by person reads (schema version 3), and its one row is
+/// keyed by the digest of the session id (ADR-0021 D92) and carries the
+/// person digest of its issuer and subject, computed here with `ring`. That no store
 /// is handed the id is the trait's shape, which takes a `SessionDigest`
 /// only, and `a_session_digest_is_the_sha_256_of_the_id_and_not_the_id`
 /// (`src/session.rs`) pins the digest; a search of the row for the id
@@ -1225,12 +1241,14 @@ async fn the_sessions_table_has_its_columns_and_is_keyed_by_the_digest() {
             "expires_s",
             "expires_ns",
             "auth_s",
-            "auth_ns"
+            "auth_ns",
+            "person_h"
         ]
     );
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT quote(digest) || quote(issuer) || quote(subject) || quote(expires_s) \
-         || quote(expires_ns) || quote(auth_s) || quote(auth_ns) FROM sessions",
+         || quote(expires_ns) || quote(auth_s) || quote(auth_ns) || quote(person_h) \
+         FROM sessions",
     )
     .fetch_all(&mut conn)
     .await
@@ -1244,6 +1262,15 @@ async fn the_sessions_table_has_its_columns_and_is_keyed_by_the_digest() {
     assert!(
         rows[0].contains(&digest),
         "the digest is the key: {}",
+        rows[0]
+    );
+    let person: String = person_digest(ISSUER.as_bytes(), b"erin")
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    assert!(
+        rows[0].contains(&person),
+        "the person digest is kept: {}",
         rows[0]
     );
     sqlx::Connection::close(conn).await.unwrap();

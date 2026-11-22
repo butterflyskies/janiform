@@ -20,7 +20,8 @@ decisions below:** built as the `sqlite` feature, on by default (D78),
 with grants and signing keys only, as the Postgres store has them;
 sessions and policies (ADR-0021 D90) and backup (D83) are a later
 change. Sessions and policies came in janiform#108, as schema version 2,
-through the same open, lock and `migrate`, on the one connection;
+through the same open, lock and `migrate`, on the one connection, and
+a person digest on each session in janiform#122, as version 3;
 backup (D83) is still a later change, proposed in
 [ADR-0023](0023-backup-export.md) (janiform#109). D77's condition was met by `sqlx` 0.9.1, whose `sqlx-sqlite`
 takes `libsqlite3-sys` up to 0.40, which bundles SQLite 3.54.1, past

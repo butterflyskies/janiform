@@ -295,6 +295,14 @@ impl SessionStore for Sessions {
         self.inner.load(digest)
     }
 
+    fn sessions_of<'a>(
+        &'a self,
+        issuer: &'a IssuerId,
+        subject: &'a SubjectId,
+    ) -> BoxFut<'a, Result<Vec<SessionDigest>, StoreError>> {
+        self.inner.sessions_of(issuer, subject)
+    }
+
     fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
         self.saved.lock().unwrap().push(rec.clone());
         self.inner.save(rec)

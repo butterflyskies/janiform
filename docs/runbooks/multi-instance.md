@@ -73,15 +73,22 @@ composed.
    `janiform`, `with_schema` to rename it); the instances' own role
    needs no DDL rights. The schema records its version and its floor:
    a store runs when floor ≤ its version ≤ the schema's, and refuses a
-   schema not migrated yet or one whose floor is above it. An ordinary
-   version keeps the floor, so the previous release still runs on it:
-   roll back the application, not the schema. A release that rolls back
+   schema not migrated yet or one whose floor is above it. Until
+   janiform is published the floor follows the newest version, so today
+   no rollback below the schema's version runs (below). After
+   publishing, an ordinary version keeps the floor, so the previous
+   release still runs on it: roll back the application, not the
+   schema. A release that rolls back
    past version 2 runs on the version-2 schema but writes no session or
    policy there: a sign-in or logout made during the rollback is not in
    the `sessions` table when the newer release returns, and the
    policies in force are the ones it left. After rolling forward again,
    delete the `sessions` rows if the rollback took logouts, and put the
-   current policies in force again. A breaking version
+   current policies in force again. Until janiform is published the
+   floor follows the newest version: version 3 raises it to 3, so a
+   release before version 3 is refused a version-3 schema
+   (`PostgresError::BelowFloor`), and every instance is stopped before
+   version 3's `migrate`. A breaking version
    raises the floor, and its changelog entry says so. A store reads the
    floor when it connects, not after: an instance already running does
    not see a floor raised under it, so stop every instance before a
@@ -134,7 +141,10 @@ composed.
    grant and key stores (ADR-0021 D90). A session is kept under the
    SHA-256 of its id, never the id, which is the cookie (D92), until it
    is revoked or replaced: nothing forgets an expired one yet (#123), so the
-   `sessions` table grows by one row per sign-in. A policy set put in
+   `sessions` table grows by one row per sign-in. A person's sessions
+   are found on any instance by `SessionStore::sessions_of(issuer,
+   subject)`, which answers their digests, never their ids, through an
+   index on the person digest (schema version 3). A policy set put in
    force on one instance (`PolicyStore::replace(set).await` on a store
    from `policy_store().await?`) is read by
    every instance at its next check: each check reads the stored
@@ -148,7 +158,7 @@ composed.
 
 ## What the store holds, and where it ends up
 
-For the Postgres stores, schema version 2. "In the clear" means the
+For the Postgres stores, schema version 3. "In the clear" means the
 value itself; "digest" means only its SHA-256, which keys the row.
 
 | What | Table | Kept in the clear | Kept until |
@@ -162,7 +172,7 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Client assertions used | `assertions` | nothing (digest of client id and `jti`) | their `exp` plus 60 s, then deleted by the next `use_assertion` |
 | Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: for good |
 | Signing keys | `key_ring` | the private Ed25519 seeds, unencrypted | the next rotation that drops them |
-| Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id) | `revoke` (logout) or a save under the same digest; an expired one is not forgotten yet (#123) |
+| Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id; the person digest of issuer and subject, the key `grants` and `subjects` keep the person under) | `revoke` (logout, or each digest `sessions_of` answers) or a save under the same digest; an expired one is not forgotten yet (#123) |
 | Policies in force | `policies` | the Cedar policy and schema sources, as written: a policy that names a subject keeps the name | the next replacement |
 
 Every row, and every value a call sent, also ends up in places a
@@ -195,9 +205,10 @@ their remembered consents until `revoke_consent`. It does not touch the
 person's browser sessions: on the shipped session store each sign-in
 writes a row with their issuer and subject in the clear, kept until
 that session's logout, or for good when they never log out, since
-nothing deletes an expired session yet (#123). To end and erase them, delete
-their rows (`DELETE FROM janiform.sessions WHERE issuer = $1 AND
-subject = $2`, the two bound as their UTF-8 bytes). Policy sources are
+nothing deletes an expired session yet (#123). To end and erase them,
+call `sessions_of(issuer, subject)` on the session store and `revoke`
+each digest it answers: on the shipped stores `revoke` deletes the
+row. Policy sources are
 kept as written, so a policy that names a subject keeps that name in
 the `policies` row until the next replacement. Janiform has no call
 that erases a person; WAL, replicas, backups and logs keep what they
@@ -307,7 +318,7 @@ replay, after the restore and before the instances serve again:
   the backup;
 - the sessions: a restored `sessions` table brings back every session
   signed out or revoked since the backup, and a logout cannot be
-  replayed, since the host never holds a session's digest. Delete the
+  replayed, since nothing records which sessions were ended. Delete the
   `sessions` rows (`DELETE FROM janiform.sessions`, in the schema you
   named), which signs every person out once;
 - the policies: a restored `policies` row puts back the set in force at
@@ -339,11 +350,30 @@ A new sign-in after the revocation passes.
 
 It does not end their browser sessions: `revoke_subject` does not touch
 the session store, and on the shipped stores a restart no longer ends
-them either. Until a lookup of a person's sessions exists (ADR-0021,
-card P2), end them in the database:
-`DELETE FROM janiform.sessions WHERE issuer = $1 AND subject = $2`,
-binding the issuer and subject as their UTF-8 bytes (`bytea`), in the
-schema you named.
+them either. End them through the session store the host gave
+`Janiform::new` (`sessions` below), after `revoke_subject`:
+
+```rust
+for digest in sessions.sessions_of(&issuer, &subject).await? {
+    sessions.revoke(digest).await?;
+}
+```
+
+`sessions_of` answers the digests of every session of that person, by
+issuer and subject together, in one read (ADR-0021 D90, card P2), and
+each `revoke` ends one on every instance from its next request, since
+each request loads its session from the store. Three things to know:
+
+- the calls are on the store, not the handle, so they write no `Revoke`
+  audit record: record the act in the host's own trail (ADR-0020,
+  fact 1);
+- they are not one step with `revoke_subject`, nor with each other: a
+  sign-in that lands after the lookup keeps its session, as any sign-in
+  after `revoke_subject` passes (above). To keep a person out, remove
+  them at the provider first;
+- if a `revoke` fails part way, the sessions before it are ended and
+  the rest are not. The loop is safe to run again: a digest already
+  revoked is not answered, and revoking one changes nothing.
 
 ### Revoke one session
 

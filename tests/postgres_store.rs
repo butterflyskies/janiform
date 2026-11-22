@@ -475,7 +475,7 @@ async fn a_schema_whose_floor_is_above_the_store_is_refused_and_left_alone() {
 /// store refuses it and says to run `migrate`, which brings it up, and
 /// then the store connects (ADR-0021 D91). The older schema here is a
 /// row at version 0 over an empty schema, which is where a fresh schema
-/// starts; a schema at version 1 is `pg_a_schema_at_version_1_migrates_to_2_and_keeps_what_it_held`
+/// starts; a schema at version 1 is `pg_a_schema_at_version_1_migrates_to_the_latest_and_keeps_what_it_held`
 /// (`src/postgres.rs`).
 #[tokio::test]
 async fn a_schema_behind_the_store_is_refused_until_migrate_brings_it_up() {
@@ -508,7 +508,7 @@ async fn a_schema_behind_the_store_is_refused_until_migrate_brings_it_up() {
     }
     config.migrate().await.unwrap();
     let code = janiform::POSTGRES_SCHEMA_VERSION;
-    assert_eq!(recorded(&mut conn, &schema).await, (code, 1));
+    assert_eq!(recorded(&mut conn, &schema).await, (code, 3));
     config.grant_store().await.unwrap();
     config.signing_key_store().await.unwrap();
 }
@@ -528,7 +528,7 @@ async fn migrate_records_the_version_and_the_floor() {
     let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
     assert_eq!(
         recorded(&mut conn, &schema).await,
-        (janiform::POSTGRES_SCHEMA_VERSION, 1)
+        (janiform::POSTGRES_SCHEMA_VERSION, 3)
     );
 }
 
@@ -1058,15 +1058,31 @@ async fn concurrent_migrates_all_succeed_and_record_one_version() {
     assert_eq!(rows, 1);
     assert_eq!(
         recorded(&mut conn, &schema).await,
-        (janiform::POSTGRES_SCHEMA_VERSION, 1)
+        (janiform::POSTGRES_SCHEMA_VERSION, 3)
     );
     config.grant_store().await.unwrap();
     config.signing_key_store().await.unwrap();
 }
 
+/// The person digest of `issuer` and `subject`, computed here with `ring`
+/// from the framing written out byte by byte: the byte 6, then each id's
+/// length as eight big-endian bytes and its bytes (ADR-0021 D90).
+fn person_digest(issuer: &[u8], subject: &[u8]) -> Vec<u8> {
+    let mut framed = vec![6u8];
+    for part in [issuer, subject] {
+        framed.extend((part.len() as u64).to_be_bytes());
+        framed.extend(part);
+    }
+    ring::digest::digest(&ring::digest::SHA256, &framed)
+        .as_ref()
+        .to_vec()
+}
+
 /// The `sessions` table's columns are the digest, the issuer and subject
-/// a load reads back, the expiry and the `auth_time`, and its one row is
-/// keyed by the digest of the session id (ADR-0021 D92). That no store
+/// a load reads back, the expiry and the `auth_time`, and the person
+/// digest the lookup by person reads (schema version 3), and its one row is
+/// keyed by the digest of the session id (ADR-0021 D92) and carries the
+/// person digest of its issuer and subject, computed here with `ring`. That no store
 /// is handed the id is the trait's shape, which takes a `SessionDigest`
 /// only, and `a_session_digest_is_the_sha_256_of_the_id_and_not_the_id`
 /// (`src/session.rs`) pins the digest; a search of the row for the id
@@ -1088,7 +1104,8 @@ async fn the_sessions_table_has_its_columns_and_is_keyed_by_the_digest() {
             "expires_s",
             "expires_ns",
             "auth_s",
-            "auth_ns"
+            "auth_ns",
+            "person_h"
         ]
     );
     let store = config.session_store().await.unwrap();
@@ -1120,6 +1137,15 @@ async fn the_sessions_table_has_its_columns_and_is_keyed_by_the_digest() {
     assert!(
         rows[0].contains(&digest),
         "the digest is the key: {}",
+        rows[0]
+    );
+    let person: String = person_digest("https://idp.test".as_bytes(), b"erin")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(
+        rows[0].contains(&person),
+        "the person digest is kept: {}",
         rows[0]
     );
 }

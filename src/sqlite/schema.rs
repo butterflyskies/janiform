@@ -1,4 +1,4 @@
-//! The SQLite store's schema, versions 1 and 2 (#72, #108; ADR-0019,
+//! The SQLite store's schema, versions 1 to 3 (#72, #108, #122; ADR-0019,
 //! ADR-0021 D90, D91).
 //! [`VERSIONS`] lists every version with its floor and its statements; a
 //! file that does not exist yet is given every version when it first
@@ -33,6 +33,16 @@
 //! a file at version 2. A session is kept under the digest of its id,
 //! never the id (D92). The policies are one row, both sources as text,
 //! and a generation the store moves on each replacement.
+//!
+//! Version 3 gives each session a person digest, `person_h`, the grant
+//! stores' key of the same issuer and subject (`sql_encode::person_key`),
+//! and an index on it, for the lookup by person (D90, card P2); its
+//! migration fills it for the sessions already there, in Rust
+//! ([`Backfill::SessionPersons`]), since SQLite has no SHA-256. It only
+//! adds, and raises the floor to 3: janiform is not yet published, so
+//! there is no older release to keep running, and the floor follows the
+//! newest version until it is. No janiform below 3 opens a file at
+//! version 3, so every session on it has a person digest.
 
 /// The tables of every version, by name: a file that holds any of them
 /// and records no version is neither new nor migrated (ADR-0021 D91).
@@ -72,6 +82,18 @@ pub(super) struct SchemaVersion {
     /// breaking version raises it to itself.
     pub(super) floor: i32,
     pub(super) statements: &'static [&'static str],
+    /// What the migration computes in Rust after the statements, in the
+    /// same transaction, for a value SQLite cannot compute itself.
+    pub(super) backfill: Option<Backfill>,
+}
+
+/// A step of a migration written in Rust, not SQL (ADR-0021 D91: a
+/// version may fill new columns from old ones).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Backfill {
+    /// Version 3: every session with no `person_h` is given the person
+    /// digest of its issuer and subject.
+    SessionPersons,
 }
 
 /// Every version, oldest first. The last is [`super::SQLITE_SCHEMA_VERSION`].
@@ -80,11 +102,19 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
         version: 1,
         floor: 1,
         statements: V1,
+        backfill: None,
     },
     SchemaVersion {
         version: 2,
         floor: 1,
         statements: V2,
+        backfill: None,
+    },
+    SchemaVersion {
+        version: 3,
+        floor: 3,
+        statements: V3,
+        backfill: Some(Backfill::SessionPersons),
     },
 ];
 
@@ -250,6 +280,19 @@ pub(super) const V2: &[&str] = &[
     "INSERT INTO policies (id, generation) VALUES (1, 0)",
 ];
 
+/// Version 3, statement by statement: a person digest on every session,
+/// and its index, for the lookup by person (ADR-0021 D90, card P2). The
+/// column is `NULL` only until [`Backfill::SessionPersons`] fills it, in
+/// the migration's transaction; nothing version 2 reads or writes changes.
+pub(super) const V3: &[&str] = &[
+    // `person_h` is the digest the grant stores already key a principal
+    // under (`principal_h`, `sql_encode::key(Kind::Principal, ..)`), so a
+    // person has one digest in every table and the lookup by person reads
+    // one index.
+    "ALTER TABLE sessions ADD COLUMN person_h BLOB",
+    "CREATE INDEX sessions_person ON sessions (person_h)",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +302,7 @@ mod tests {
             version,
             floor,
             statements: &[],
+            backfill: None,
         }
     }
 
@@ -321,5 +365,46 @@ mod tests {
                 assert!(!made.contains(&name), "version 2 makes {name} again");
             }
         }
+    }
+
+    /// Version 3's floor is 3: a store at version 3 opens a file at
+    /// version 3, and a store at version 1 or 2 is refused it with
+    /// `BelowFloor`, the floor the file records being the highest of
+    /// the versions' floors. The version is a column of its own on
+    /// `sessions`, an index on that column, and the Rust step that fills
+    /// it (ADR-0021 D91).
+    #[test]
+    fn version_3_raises_the_floor_to_3() {
+        use super::super::{admits_at, SqliteError};
+        assert_eq!((VERSIONS[2].version, VERSIONS[2].floor), (3, 3));
+        let floor = VERSIONS.iter().map(|v| v.floor).max().unwrap();
+        assert_eq!(floor, 3);
+        assert!(admits_at(3, 3, floor).is_ok());
+        for code in [1, 2] {
+            let got = admits_at(code, 3, floor);
+            assert!(
+                matches!(
+                    got,
+                    Err(SqliteError::BelowFloor {
+                        version: 3,
+                        floor: 3
+                    })
+                ),
+                "a store at version {code}: {got:?}"
+            );
+        }
+        assert_eq!(VERSIONS[2].backfill, Some(Backfill::SessionPersons));
+        for statement in V3 {
+            let words: Vec<&str> = statement.split_whitespace().collect();
+            match words[..] {
+                ["ALTER", "TABLE", "sessions", "ADD", "COLUMN", "person_h", "BLOB"] => {}
+                ["CREATE", "INDEX", "sessions_person", "ON", "sessions", "(person_h)"] => {}
+                _ => panic!("version 3 does more than add: {statement}"),
+            }
+        }
+        assert!(
+            VERSIONS[..2].iter().all(|v| v.backfill.is_none()),
+            "only version 3 computes in Rust"
+        );
     }
 }

@@ -1,5 +1,5 @@
-//! Janiform's schema, versions 1 and 2 (#25 increment 6, the maintainer's
-//! O4; #108, ADR-0021 D90).
+//! Janiform's schema, versions 1 to 3 (#25 increment 6, the maintainer's
+//! O4; #108, #122, ADR-0021 D90).
 //! `$S` is the quoted schema name. [`VERSIONS`] lists every version with
 //! its floor and its statements; [`super::PostgresConfig::migrate`] runs
 //! each version the schema has not recorded, in order, each in one
@@ -33,6 +33,16 @@
 //! a schema at version 2 while it is rolled out or back. A session is kept
 //! under the digest of its id, never the id (D92). The policies are one
 //! row, both sources as text, and a generation each replacement moves.
+//!
+//! Version 3 gives each session a person digest, `person_h`, the grant
+//! store's key of the same issuer and subject (`sql_encode::person_key`),
+//! and an index on it, for the lookup by person (D90, card P2); its
+//! migration fills it for the sessions already there with `sha256()`, in
+//! SQL, byte for byte what Rust computes. It only adds, and raises the
+//! floor to 3: janiform is not yet published, so there is no older
+//! release to keep running, and the floor follows the newest version
+//! until it is. No janiform below 3 runs on a schema at version 3, so
+//! every session in it has a person digest.
 
 /// The table that records the schema's version and its floor, the oldest
 /// janiform version that can run on it (ADR-0021 D91); made before it is
@@ -66,6 +76,11 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
         version: 2,
         floor: 1,
         statements: V2,
+    },
+    SchemaVersion {
+        version: 3,
+        floor: 3,
+        statements: V3,
     },
 ];
 
@@ -228,6 +243,45 @@ pub(super) const V2: &[&str] = &[
     "INSERT INTO $S.policies (id, generation) VALUES (1, 0)",
 ];
 
+/// The person digest of a session's `issuer` and `subject` columns, in
+/// SQL: SHA-256 of the byte 6 (`sql_encode::Kind::Principal`), then each
+/// column's length in bytes as eight big-endian bytes (`int8send`) and its
+/// bytes, which is `sql_encode::person_key`. Every function is
+/// `pg_catalog`'s, named so (`migrate` runs with `search_path =
+/// pg_catalog` as well). A macro, so version 3's statement and the test
+/// that checks it against Rust (`pg_person_key_in_sql_is_the_rust_one`,
+/// `src/postgres.rs`) are one text.
+macro_rules! person_key_sql {
+    () => {
+        "pg_catalog.sha256(pg_catalog.decode('06', 'hex') \
+         || pg_catalog.int8send(pg_catalog.length(issuer)::bigint) || issuer \
+         || pg_catalog.int8send(pg_catalog.length(subject)::bigint) || subject)"
+    };
+}
+
+/// `person_key_sql!` as a value, for the tests that run it.
+#[cfg(test)]
+pub(super) const PERSON_KEY_SQL: &str = person_key_sql!();
+
+/// Version 3, statement by statement: a person digest on every session,
+/// filled for the sessions already there, and its index, for the lookup
+/// by person (ADR-0021 D90, card P2). The column is `NULL` only between
+/// the first statement and the second, in the migration's transaction;
+/// nothing version 2 reads or writes changes.
+pub(super) const V3: &[&str] = &[
+    // `person_h` is the digest the grant stores already key a principal
+    // under (`principal_h`, `sql_encode::key(Kind::Principal, ..)`), so a
+    // person has one digest in every table and the lookup by person reads
+    // one index.
+    "ALTER TABLE $S.sessions ADD COLUMN person_h bytea",
+    concat!(
+        "UPDATE $S.sessions SET person_h = ",
+        person_key_sql!(),
+        " WHERE person_h IS NULL"
+    ),
+    "CREATE INDEX sessions_person ON $S.sessions (person_h)",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +345,45 @@ mod tests {
                 assert!(!made.contains(&name), "version 2 makes {name} again");
             }
         }
+    }
+
+    /// Version 3's floor is 3: a store at version 3 runs on a schema at
+    /// version 3, and a store at version 1 or 2 is refused it with
+    /// `BelowFloor`, the floor `migrate` records being the highest of the
+    /// versions' floors. The version is a column of its own on
+    /// `sessions`, filled from that row's own issuer and subject, and an
+    /// index on it (ADR-0021 D91). Its fill is `PERSON_KEY_SQL`, the
+    /// expression the Rust check runs.
+    #[test]
+    fn version_3_raises_the_floor_to_3() {
+        use super::super::{admits_at, PostgresError};
+        assert_eq!((VERSIONS[2].version, VERSIONS[2].floor), (3, 3));
+        let floor = VERSIONS.iter().map(|v| v.floor).max().unwrap();
+        assert_eq!(floor, 3);
+        assert!(admits_at(3, "jf", 3, floor).is_ok());
+        for code in [1, 2] {
+            let got = admits_at(code, "jf", 3, floor);
+            assert!(
+                matches!(
+                    got,
+                    Err(PostgresError::BelowFloor {
+                        version: 3,
+                        floor: 3,
+                        ..
+                    })
+                ),
+                "a store at version {code}: {got:?}"
+            );
+        }
+        assert_eq!(V3.len(), 3);
+        assert_eq!(V3[0], "ALTER TABLE $S.sessions ADD COLUMN person_h bytea");
+        assert_eq!(
+            V3[1],
+            format!("UPDATE $S.sessions SET person_h = {PERSON_KEY_SQL} WHERE person_h IS NULL")
+        );
+        assert_eq!(
+            V3[2],
+            "CREATE INDEX sessions_person ON $S.sessions (person_h)"
+        );
     }
 }
