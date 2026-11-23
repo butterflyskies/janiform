@@ -51,6 +51,15 @@
 //! (`sqlite.rs`, `postgres.rs`). The README's "In outline" shows a host
 //! wiring this up, and `docs/authorization-server.md` § Request flows walks
 //! each token flow step by step.
+//!
+//! # Decision numbers
+//!
+//! A `Dn` in these docs and in comments (D14, D19a) names a design
+//! decision. D1 to D83 are rows of the table in
+//! `docs/authorization-server.md` § Decisions for review, and ADR-0019
+//! sets out D77 to D83 in full. D84 and later are recorded in the ADRs
+//! under `docs/adr/`, starting with ADR-0020, each under a heading
+//! `### Dn.`.
 
 use std::future::Future;
 use std::pin::Pin;

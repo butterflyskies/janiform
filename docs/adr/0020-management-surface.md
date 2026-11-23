@@ -7,9 +7,7 @@ foundations the other cards rest on. It put four choices, and they
 are made: three on 2026-11-12 (janiform#91, comments 17574, 17576 and
 17577) and the fourth on 2026-11-13 (recorded in janiform#91, comment
 17696). They are marked **Decided** and gathered at the end;
-everything else here is still proposed. The number 0020 and the
-decision numbers D84 to D89 are provisional (ADR-0019 is janiform#87,
-not merged).
+everything else here is still proposed.
 
 ## Context
 `docs/design.md` said, until this change: "janiform is planned to have a management API of
