@@ -32,8 +32,10 @@
 //!
 //! 1. `/authorize` (`consent.rs`) checks the client (`clients.rs`,
 //!    `cimd.rs`).
-//! 2. Without a session it sends the person to `/login` (`oidc.rs`), whose
-//!    callback returns them to `/consent`.
+//! 2. Without a live session it starts the upstream login itself
+//!    (`Oidc::start` in `oidc.rs`, the same code path as `/login`) and
+//!    redirects to the provider, whose answer comes back to `/callback`
+//!    (`oidc.rs`); that sends the person on to `/consent`.
 //! 3. `/consent` (`consent.rs`) records the person's answer and stores a
 //!    one-time code (`grants.rs`).
 //! 4. `/token` (`token.rs`) redeems the code with PKCE, which creates the
@@ -41,6 +43,9 @@
 //!    refreshes; it signs the access token (`issuer.rs`, with scopes from
 //!    `scopes.rs` and keys from `keys.rs` and `own_keys.rs`), and also routes
 //!    `/revoke`, `/jwks` (`published_keys.rs`) and the server metadata.
+//!    `token.rs` also holds the route tables for these endpoints
+//!    (`issuer_router`, and `metadata_router` for the metadata),
+//!    `/authorize` and `/consent` included.
 //!
 //! Each store is a trait with a memory, SQLite and Postgres version
 //! (`sqlite.rs`, `postgres.rs`). The README's "In outline" shows a host
