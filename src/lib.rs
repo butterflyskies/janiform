@@ -12,6 +12,40 @@
 //! audited the same way. With [`Janiform::with_authorization_server`] and
 //! [`Janiform::compose`] it also issues its own access tokens (#25, in
 //! progress).
+//!
+//! # How a request moves
+//!
+//! A guarded request is identified one of two ways, then checked:
+//!
+//! - `layer.rs`: the principal layer reads the session cookie
+//!   (`session.rs`, `cookie.rs`) and builds a [`Principal`]
+//!   (`principal.rs`); `require_principal` answers 401 without one.
+//! - `bearer.rs`: on a resource-server route, a bearer token is verified
+//!   against the issuer's key set (`jwks.rs`) and the revocation list
+//!   (`revocations.rs`), and also becomes a [`Principal`]; `resource.rs`
+//!   serves the protected-resource metadata.
+//!
+//! Then `check.rs`: [`Janiform::check`] evaluates the Cedar policies
+//! (`policy.rs`) for the principal, action, resource and host facts.
+//!
+//! Authorization-code sign-in, when janiform issues tokens:
+//!
+//! 1. `/authorize` (`consent.rs`) checks the client (`clients.rs`,
+//!    `cimd.rs`).
+//! 2. Without a session it sends the person to `/login` (`oidc.rs`), whose
+//!    callback returns them to `/consent`.
+//! 3. `/consent` (`consent.rs`) records the person's answer and stores a
+//!    one-time code (`grants.rs`).
+//! 4. `/token` (`token.rs`) redeems the code with PKCE, which creates the
+//!    grant and activates it with its first refresh token (`grants.rs`), or
+//!    refreshes; it signs the access token (`issuer.rs`, with scopes from
+//!    `scopes.rs` and keys from `keys.rs` and `own_keys.rs`), and also routes
+//!    `/revoke`, `/jwks` (`published_keys.rs`) and the server metadata.
+//!
+//! Each store is a trait with a memory, SQLite and Postgres version
+//! (`sqlite.rs`, `postgres.rs`). The README's "In outline" shows a host
+//! wiring this up, and `docs/authorization-server.md` § Request flows walks
+//! each token flow step by step.
 
 use std::future::Future;
 use std::pin::Pin;
