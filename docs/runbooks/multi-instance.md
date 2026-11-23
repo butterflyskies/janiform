@@ -3,9 +3,9 @@
 **Status: not yet supported for production:** the authorization server
 this page deploys is built through increment 5 of #25, but a
 multi-instance deployment is claimed only once the Postgres store's
-contract tests pass in CI, increment 6 (D30), and that store is still in
-review (janiform#88). `main` ships only in-process stores, which cannot
-be shared between instances. This runbook describes deploying janiform's
+contract tests pass in CI, increment 6 (D30). `main` ships the Postgres
+store (janiform#88) and runs those tests in CI against Postgres 18; the
+production claim itself is not yet made. This runbook describes deploying janiform's
 authorization server ([the #25 design](../authorization-server.md)) as
 merged to `main` with #30 (`9f435eb`). Every type and setting name is provisional. Where this page
 and the design page or an ADR disagree, they are right and this page is
