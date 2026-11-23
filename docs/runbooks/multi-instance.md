@@ -293,10 +293,12 @@ switch as a sign-in event for every client of that resource.
 ### Rolling deploy
 
 Old and new instances run side by side (janiform#31). A browser in the
-middle of a login or consent on an instance that is drained loses its
-pending state, and its callback fails. **Drain an instance for at least
-`LOGIN_TTL` (10 minutes)** before stopping it, with the load balancer
-sending it no new browser legs. `/token` traffic can move at once.
+middle of a login or consent loses its pending state if its originating
+instance stops. Stop admitting **new flows** on the draining instance,
+but preserve sticky routing for callbacks and consent submissions of
+flows already admitted. Allow those continuations for at least
+`LOGIN_TTL` (10 minutes) after the last new flow before stopping the
+instance. `/token` traffic can move at once.
 
 ### Restoring the store from a backup
 
@@ -346,7 +348,9 @@ grant of that person and advances their generation (D12):
   choice;
 - a remote validator that checks only the key set refuses them by `exp`.
 
-A new sign-in after the revocation passes.
+A new sign-in after the revocation passes, and nothing the upstream
+provider issued them is revoked: keeping a person out takes the
+provider's own controls (below).
 
 It does not end their browser sessions: `revoke_subject` does not touch
 the session store, and on the shipped stores a restart no longer ends
@@ -375,7 +379,7 @@ each request loads its session from the store. Three things to know:
   the rest are not. The loop is safe to run again: a digest already
   revoked is not answered, and revoking one changes nothing.
 
-### Revoke one session
+### Revoke one OAuth grant
 
 The handle has no `revoke_grant` yet: `Janiform` has `revoke_subject`
 and nothing for one grant (janiform#90, card P3). A client signing out
@@ -385,6 +389,9 @@ can call `GrantStore::revoke_grant(grant, now)` on the store it gave
 lookup by person), but that call writes no `Revoke` audit record, and
 every instance, this one included, refuses the grant's live access
 tokens only from its refresher's next poll.
+
+This is not browser-session logout: the grant's revocation ends no
+browser session.
 
 ### A signing key is compromised
 
@@ -418,8 +425,11 @@ bearer validation 5 minutes after the last good key load, whatever the
 stale-list setting: the `exp` fallback does not override the key deadline
 (D12, D28).
 
-Recovery is a complete reload, not a new sign-in, which is why the
-fail-closed refusals are 503 and not an invalid token (D12).
+Successful store reload can restore validation without a new sign-in.
+Revocation readiness and fail-closed staleness refusals are 503s;
+an own-key copy past its hard deadline instead refuses tokens with 401
+(D28, ADR-0014). Do not diagnose every such 401 as an expired user
+credential.
 
 ### `/token` or `/revoke` answers 503
 

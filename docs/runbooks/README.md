@@ -4,6 +4,11 @@ Operator and integrator runbooks for janiform, one per deployment shape.
 They follow the design as it is decided, so each states the commit of the
 design it describes, and the ADRs and design pages win where they differ.
 
+[Operator stories](../operator-stories.md) collect the tasks and failure
+outcomes these runbooks need to explain. Their status labels distinguish
+today's contract from decided but unbuilt behaviour, proposals and open
+design questions.
+
 | Shape | Runbook |
 |---|---|
 | One instance, an external issuer (Dex, Authelia) | not yet written |

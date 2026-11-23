@@ -127,7 +127,8 @@ Two facts shaped the choices below.
   not and however its name is escaped, makes the token malformed, because
   a parser that keeps the first copy and one that keeps the last would
   read different tokens.
-  Other claims (`scope`, email, name) are not read. No clock skew is
+  `scope` is read only on a route that requires one; other claims
+  (email, name) are not read. No clock skew is
   allowed: the host clock is the one source of time (ADR-0004), and a
   host whose clock drifts from its provider's fixes the clock.
 - **The principal.** `subject` is `sub`, verbatim. `issuer` is the
@@ -227,10 +228,6 @@ Two facts shaped the choices below.
   check 5 meets 3.9; the duplicate-member rule meets section 2.6. The
   design for #25 (`docs/authorization-server.md`, Security invariants)
   holds the full table.
-- Only `iss`, `aud`, `exp`, `nbf`, `sub` and, when a scope is required,
-  `scope` are read today, so a token
-  without `iat`, `jti` or `client_id` is accepted. janiform#32 requires all seven claims of RFC 9068 section 2.2 and amends
-  this entry and "Other claims ... are not read" above.
 - Tests. Each refusal in `tests/bearer.rs` runs beside an accepted token
   in the same test; `tests/bearer_keys.rs` pins key selection with RSA
   (RS256, PS256), P-256 (ES256) and Ed25519 keys; `tests/bearer_trace.rs`

@@ -698,8 +698,8 @@ goes `Active → Revoked` or a token is revoked by name:
 | `/revoke` with a refresh token (a client signing out) | client | grant |
 | A used refresh token presented again (theft, D11) | `/token` | grant |
 | A code redeemed twice (replay) | `/token` | grant |
-| `revoke_grant` (end one session) | host | grant |
-| `revoke_subject` (deprovision a person) | host | subject cutoff |
+| `GrantStore::revoke_grant` (end one OAuth grant; store-direct, not a handle method) | host | grant |
+| `revoke_subject` (revoke a subject's existing grants and tokens, not block future sign-in) | host | subject cutoff |
 | `/revoke` with an access token (rare: a service token, which has no refresh token) | client | `(iss, jti)` |
 | A grant reaching its absolute end | none | none; its tokens end by `exp` |
 
@@ -1521,11 +1521,15 @@ login. Write order, so that `Reject` can always prevent what it rejects
 - **Token, refresh**: validate, write, then rotate. If the rotation finds
   reuse, a second record follows.
 - **Revoke**: revoke, then write, as logout does: a failing sink cannot
-  keep a grant alive. `Revoke` also records the host's own
-  `revoke_grant` and `revoke_subject` calls, not only `/revoke`, so a
-  deprovisioning leaves a record (D27). These are not HTTP routes, so the
+  keep a grant alive. `Revoke` records `/revoke` and the handle's
+  `revoke_subject` call (D27). The latter is not an HTTP route: its
   write follows the revocation and a failed write is returned to the
-  host, never undoing it.
+  host, never undoing it. The handle has no `revoke_grant`: a direct
+  `GrantStore::revoke_grant` call writes no audit record and reaches
+  this instance's validator only on its next poll (the runbook,
+  [Revoke one OAuth grant](runbooks/multi-instance.md#revoke-one-oauth-grant)).
+  An audited `revoke_grant` on the handle is ADR-0020's, proposed (D84,
+  D85; card P3), and not built.
 
 Refusals are audited with stable reason tags (`invalid_client`,
 `invalid_grant`, `invalid_scope`, `invalid_target`, `code_reused`,
@@ -2485,7 +2489,7 @@ mapped yet.
 | D24 | Store read per bearer request | **Decided:** none; the revocation list is read by each instance's poll or notice, not per request (D12). (Issuance reads the key store once per token, at `/token`, not per bearer request) | Request flows |
 | D25 | OpenID Connect discovery document | **Decided:** not published; janiform is not an OpenID Provider; RFC 8414 metadata only (the MCP specification, 2026-07-28, requires servers to offer at least one and clients to support both) | (this row) | `RFC8414-3-wellknown`, `RFC8414-3-registered-suffix`, `RFC8414-3-multiple-locations`, `OIDCDisc-4-publish`, `OIDCDisc-4-json`, `OIDCDisc-4-cors` |
 | D26 | Public mint function | **Decided:** none; every token comes through `/token`; internal jobs use a service account (D21) | Host-facing surface |
-| D27 | New audit points and fields | **Decided:** `Authorize`, `Token`, `Revoke` (also the host's `revoke_grant` and `revoke_subject`); `client_id`, `grant_type`, `scope`, `resource`; refusal tag `auth_stale` for D18a; each addition a listed break | Audit |
+| D27 | New audit points and fields | **Decided:** `Authorize`, `Token`, `Revoke` (also `revoke_subject`; a direct `GrantStore::revoke_grant` writes no record, since a store has no audit sink); `client_id`, `grant_type`, `scope`, `resource`; refusal tag `auth_stale` for D18a; each addition a listed break | Audit |
 | D28 | A compromised key at another instance's validator | **Decided:** key ages measured on a monotonic reading (own ring: hard deadline 5 min; an external key set refreshed at 5 min with a 15-min hard deadline; all host-configurable, alike for both key sources; never raised by the provider); fail closed past the deadline; `iat` required with the RFC 9068 claim set; `exp − now` ≤ access lifetime + 60 s | Signing keys and rotation; ADR-0014, Consequences |
 | D29 | A resource URI whose path ends in `/` | **Decided:** kept exactly, not refused; its metadata is at `/.well-known/oauth-protected-resource` followed by the path, slash included (RFC 9728 section 3.1 removes only a slash straight after the host). Lifts the refusal of `058e453`; tracked on #24 | ADR-0011 |
 | D30 | A real store proven before release | **Decided:** Postgres, as increment 6; its contract tests in CI are a release criterion, not a gate on increments 1 to 5 | Increments |

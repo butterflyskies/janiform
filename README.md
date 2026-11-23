@@ -252,6 +252,9 @@ The repository is to be public, at
   - [0023](docs/adr/0023-backup-export.md): backup export and import
     over the store traits, the same on every backend, with private keys
     and sessions left out unless asked.
+- [`docs/operator-stories.md`](docs/operator-stories.md): operator tasks,
+  failure and recovery outcomes, and the decisions still needed before
+  those outcomes can be promised.
 - [`CHANGELOG.md`](CHANGELOG.md): what changed, release by release.
 
 ## Building and testing
