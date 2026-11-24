@@ -1076,7 +1076,7 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
         if !e.authorizations.first_stale(id) {
             return error_page(StatusCode::BAD_REQUEST);
         }
-        let facts = Facts {
+        let facts = RecordFacts {
             who: Some(Who::of(&session.principal)),
             client: Some(p.client_id.clone()),
             scope: Some(p.scope.join(" ")),
@@ -1156,7 +1156,7 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
 
 /// What a consent answer's record carries.
 #[derive(Default)]
-struct Facts {
+struct RecordFacts {
     who: Option<Who>,
     client: Option<String>,
     scope: Option<String>,
@@ -1174,7 +1174,7 @@ impl Endpoint {
     /// The `Authorize` audit point (D27): the `tracing` event, and with
     /// [`AuditMode::Required`] the record, whose failed write the host's
     /// [`crate::OnAuditFailure`] decides.
-    async fn authorize_audit(&self, outcome: Outcome, facts: &Facts) -> OnFail {
+    async fn authorize_audit(&self, outcome: Outcome, facts: &RecordFacts) -> OnFail {
         authorize_trace(outcome, facts);
         self.authorize_write(outcome, facts)
             .await
@@ -1184,7 +1184,7 @@ impl Endpoint {
     /// The record of [`Endpoint::authorize_audit`] alone: `None` when it
     /// was written, or when there is no sink to write it to; after a failed
     /// write, the host's [`crate::OnAuditFailure`] decision.
-    async fn authorize_write(&self, outcome: Outcome, facts: &Facts) -> Option<OnFail> {
+    async fn authorize_write(&self, outcome: Outcome, facts: &RecordFacts) -> Option<OnFail> {
         let AuditMode::Required { sink, on_fail } = &self.audit else {
             return None;
         };
@@ -1212,7 +1212,7 @@ impl Endpoint {
 
 /// The `janiform::audit` event for one consent answer, the client id cut
 /// and escaped (invariant 42); the audit record keeps it whole.
-fn authorize_trace(outcome: Outcome, facts: &Facts) {
+fn authorize_trace(outcome: Outcome, facts: &RecordFacts) {
     let subject = facts.who.as_ref().map(|w| w.subject.as_str());
     let issuer = facts.who.as_ref().map(|w| w.issuer.as_str());
     let client = facts.client.as_deref().map(crate::cimd::loggable);
@@ -1280,7 +1280,7 @@ pub(crate) async fn consent_answer(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let mut facts = Facts::default();
+    let mut facts = RecordFacts::default();
     // 1. A foreign `Origin` changes nothing (as logout, ADR-0005).
     let origin = e.server.issuer_url.origin().ascii_serialization();
     if headers
