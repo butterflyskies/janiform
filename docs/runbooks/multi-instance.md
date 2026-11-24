@@ -1,13 +1,15 @@
 # Runbook: several instances on a shared store
 
 **Status: not yet supported for production:** the authorization server
-this page deploys is built through increment 5 of #25, but a
-multi-instance deployment is claimed only once the Postgres store's
-contract tests pass in CI, increment 6 (D30). `main` ships the Postgres
-store (janiform#88) and runs those tests in CI against Postgres 18; the
-production claim itself is not yet made. This runbook describes deploying janiform's
-authorization server ([the #25 design](../authorization-server.md)) as
-merged to `main` with #30 (`9f435eb`). Every type and setting name is provisional. Where this page
+this page deploys is built through increment 6b of #25, and CI runs the
+Postgres store's contract tests against Postgres 18 (increment 6, D30).
+A multi-instance deployment still waits on ADR-0021 D93, decided and not
+built: pending logins and pending authorizations live in the memory of
+the instance that started them, so a callback or consent submission must
+reach that instance and sticky routing is required. This runbook
+describes deploying janiform's authorization server ([the #25
+design](../authorization-server.md)) as merged to `main` with #30
+(`9f435eb`). Every type and setting name is provisional. Where this page
 and the design page or an ADR disagree, they are right and this page is
 stale. It is the first of four runbooks ([index](README.md)).
 
