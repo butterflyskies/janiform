@@ -3,8 +3,9 @@
 //! client credentials, authorization code and refresh token grants (RFC
 //! 6749, sections 4.4, 4.1 and 6), token revocation (RFC 7009), the
 //! published key set, and the authorization server metadata (RFC 8414).
-//! [`Endpoint`] holds the state these routes share with `/authorize` and
-//! the consent routes. A confidential client authenticates with
+//! [`issuer_router`] also mounts `/authorize` and the consent routes,
+//! whose handlers live in [`crate::consent`]; [`Endpoint`] holds the state
+//! they all share. A confidential client authenticates with
 //! `private_key_jwt` (RFC 7523, D21).
 //!
 //! A token request is checked in this order, and the first failure answers:
