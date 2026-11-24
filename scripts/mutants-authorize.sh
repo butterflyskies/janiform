@@ -215,7 +215,7 @@ mutant 11-revoked-ignored token.rs \
 # 11, the grant activated at the take, before the checks that follow it
 # (one step instead of reserve, then activate).
 mutant 11-activate-early token.rs \
-    's#Ok(CodeTake::Fresh { code, generation }) => (code, generation),#Ok(CodeTake::Fresh { code, generation }) => { let _ = grants.activate_grant(\&grant, None, now).await; (code, generation) }#; /^        Then::Activate { grant, refresh } => {$/,/^                \.await$/{s#^            match e$#            match if true { Ok(GrantActivation::Activated) } else { e#;s#^                \.await$#                .await }#;}' \
+    's#Ok(CodeTake::Fresh { code, generation }) => (code, generation),#Ok(CodeTake::Fresh { code, generation }) => { let _ = grants.activate_grant(\&grant, None, now).await; (code, generation) }#; /^        AfterAudit::Activate { grant, refresh } => {$/,/^                \.await$/{s#^            match e$#            match if true { Ok(GrantActivation::Activated) } else { e#;s#^                \.await$#                .await }#;}' \
     code_replay token_code authorize_audit
 
 # 11, store half: activate_grant answers Activated for a revoked grant.

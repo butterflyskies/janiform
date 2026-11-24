@@ -521,7 +521,7 @@ async fn token(
     // rotation has not run (invariants 28 and 44).
     if let OnFail::Reject(status) = e.write(Outcome::Ok, &facts).await {
         trace(Outcome::Rejected("audit_write"), &facts);
-        if let Then::Activate { grant, .. } = &then {
+        if let AfterAudit::Activate { grant, .. } = &then {
             abandon(&e, grant).await;
         }
         return finish(status.into_response());
@@ -544,7 +544,7 @@ async fn token(
         // orders the issuance against `revoke_subject` ("Two boundaries";
         // D12, D12a). Its subject is the client id at janiform's own
         // issuer (ADR-0017).
-        Then::Sign => {
+        AfterAudit::Sign => {
             let issuer = IssuerId::new(e.server.config.issuer());
             let subject = SubjectId::new(req.client_id.as_str());
             match e
@@ -565,7 +565,7 @@ async fn token(
         // is signed, storing the first refresh token in the same step
         // (design page, check 8). A replay that revoked the grant since
         // the take wins: no token (invariant 11).
-        Then::Activate { grant, refresh } => {
+        AfterAudit::Activate { grant, refresh } => {
             let first = refresh.then(|| {
                 let ends = now + e.server.config.grant_ttl();
                 new_refresh(now + e.server.config.refresh_token_ttl(), ends)
@@ -595,7 +595,7 @@ async fn token(
         }
         // A refresh: `rotate_refresh` after the write (design page, step
         // 6). Its next token ends no later than the grant (D6).
-        Then::Rotate {
+        AfterAudit::Rotate {
             presented,
             grant,
             ends_at,
@@ -709,11 +709,11 @@ impl From<Refused> for Failure {
 /// and what the store does after the write and before it is signed.
 struct Granted {
     req: TokenRequest,
-    then: Then,
+    then: AfterAudit,
 }
 
 /// The store step between the audit write and the signing.
-enum Then {
+enum AfterAudit {
     /// None: client credentials.
     Sign,
     /// Activate the grant the code reserved, with a first refresh token
@@ -756,7 +756,7 @@ async fn check(
             let req = client_credentials(e, headers, &p, facts).await?;
             Ok(Granted {
                 req,
-                then: Then::Sign,
+                then: AfterAudit::Sign,
             })
         }
         Some("authorization_code") => {
@@ -930,7 +930,7 @@ async fn refresh_token(
             // The generation the grant's take recorded (D12).
             generation: view.generation,
         },
-        then: Then::Rotate {
+        then: AfterAudit::Rotate {
             presented: digest,
             grant: view.grant,
             ends_at: view.grant_ends_at,
@@ -1239,7 +1239,7 @@ async fn authorization_code(
             // The generation the take read in its own step (D12).
             generation,
         },
-        then: Then::Activate { grant, refresh },
+        then: AfterAudit::Activate { grant, refresh },
     })
 }
 
