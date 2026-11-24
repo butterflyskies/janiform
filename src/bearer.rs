@@ -215,7 +215,7 @@ enum Upstream {
 }
 
 /// Where the validator's keys come from.
-enum Source {
+enum KeySource {
     /// The provider's published key set, fetched over HTTP (ADR-0008).
     Remote { keys: KeySet, http: reqwest::Client },
     /// Janiform's own key ring, read in process (ADR-0014, D28).
@@ -262,7 +262,7 @@ struct Jws<'t> {
 
 /// The bearer token validator for one resource.
 pub(crate) struct Bearer {
-    keys: Source,
+    keys: KeySource,
     mode: Mode,
     /// The configured issuer, verbatim: `iss` must equal it. In external
     /// mode the principal's issuer is it, and so is a client's in own mode.
@@ -287,7 +287,7 @@ impl Bearer {
         let http = provider_client(provider)?;
         let metadata = discover(issuer, &http).await?;
         Ok(Self {
-            keys: Source::Remote {
+            keys: KeySource::Remote {
                 keys: KeySet::new(
                     metadata.jwks_uri().clone(),
                     metadata.jwks().clone(),
@@ -319,7 +319,7 @@ impl Bearer {
         challenges: Challenges,
     ) -> Self {
         Self {
-            keys: Source::Own(keys),
+            keys: KeySource::Own(keys),
             mode: Mode::Own {
                 upstreams,
                 scopes,
@@ -379,9 +379,9 @@ impl Bearer {
     ) -> Result<Principal, Refusal> {
         let jws = parse(token)?;
         let cached = match &self.keys {
-            Source::Remote { keys, .. } => keys.load(),
+            KeySource::Remote { keys, .. } => keys.load(),
             // Past its deadline the copy refuses every token (D28).
-            Source::Own(own) => own.fresh(clock).await.ok_or(Refusal::StaleKeys)?,
+            KeySource::Own(own) => own.fresh(clock).await.ok_or(Refusal::StaleKeys)?,
         };
         let key = match signing_key(&cached, &jws) {
             Ok(key) => key.clone(),
@@ -397,10 +397,10 @@ impl Bearer {
                 }
                 tracing::debug!("unknown signing key id; refreshing the key set");
                 let reloaded = match &self.keys {
-                    Source::Remote { keys, http } => {
+                    KeySource::Remote { keys, http } => {
                         keys.refresh(kid, http, clock).await.then(|| keys.load())
                     }
-                    Source::Own(own) => {
+                    KeySource::Own(own) => {
                         if own.refresh(kid, clock).await {
                             own.current()
                         } else {
@@ -417,11 +417,11 @@ impl Bearer {
         match &self.keys {
             // An external authorization server's token: openidconnect's
             // check, whose EdDSA is ed25519-dalek's plain `verify` (D32).
-            Source::Remote { .. } => key
+            KeySource::Remote { .. } => key
                 .verify_signature(&jws.alg, jws.signing_input.as_bytes(), &jws.signature)
                 .map_err(|_| Refusal::Signature)?,
             // Janiform's own: `verify_strict` (D32; RFC 8725, section 3.4).
-            Source::Own(_) => verify_strict(&key, &jws)?,
+            KeySource::Own(_) => verify_strict(&key, &jws)?,
         }
         let valid = self.claims(&jws.payload, clock.now())?;
         // The revocation list, read in memory, never the store (D24): after

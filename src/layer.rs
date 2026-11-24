@@ -43,13 +43,13 @@ pub const SESSION_COOKIE: &str = "__Host-janiform_session";
 ///   this resource (ADR-0010, ADR-0011). The session cookie is not read.
 #[derive(Clone)]
 pub struct PrincipalLayer {
-    source: Source,
+    source: PrincipalSource,
     clock: Arc<dyn Clock>,
 }
 
 /// Where a layer's principals come from.
 #[derive(Clone)]
-enum Source {
+enum PrincipalSource {
     /// The session cookie, looked up in the host's store.
     Sessions(Arc<dyn SessionStore>),
     /// The bearer access token, verified against the issuer's keys.
@@ -59,14 +59,14 @@ enum Source {
 impl PrincipalLayer {
     pub(crate) fn new(sessions: Arc<dyn SessionStore>, clock: Arc<dyn Clock>) -> Self {
         Self {
-            source: Source::Sessions(sessions),
+            source: PrincipalSource::Sessions(sessions),
             clock,
         }
     }
 
     pub(crate) fn bearer(bearer: Bearer, clock: Arc<dyn Clock>) -> Self {
         Self {
-            source: Source::Bearer(Arc::new(bearer)),
+            source: PrincipalSource::Bearer(Arc::new(bearer)),
             clock,
         }
     }
@@ -75,8 +75,8 @@ impl PrincipalLayer {
     #[cfg(test)]
     pub(crate) fn validator(&self) -> Option<Arc<Bearer>> {
         match &self.source {
-            Source::Bearer(b) => Some(b.clone()),
-            Source::Sessions(_) => None,
+            PrincipalSource::Bearer(b) => Some(b.clone()),
+            PrincipalSource::Sessions(_) => None,
         }
     }
 }
@@ -97,7 +97,7 @@ impl<S> Layer<S> for PrincipalLayer {
 #[derive(Clone)]
 pub struct PrincipalService<S> {
     inner: S,
-    source: Source,
+    source: PrincipalSource,
     clock: Arc<dyn Clock>,
 }
 
@@ -128,8 +128,10 @@ where
             req.extensions_mut().remove::<Principal>();
             req.extensions_mut().remove::<Challenge>();
             let principal = match &source {
-                Source::Sessions(sessions) => resolve(&**sessions, &*clock, req.headers()).await,
-                Source::Bearer(bearer) => {
+                PrincipalSource::Sessions(sessions) => {
+                    resolve(&**sessions, &*clock, req.headers()).await
+                }
+                PrincipalSource::Bearer(bearer) => {
                     let outcome = bearer.principal(req.headers(), &clock).await;
                     // The token is janiform's to read and no one's to pass
                     // on: the inner service gets the Principal instead.
