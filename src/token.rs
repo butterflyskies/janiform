@@ -1,8 +1,11 @@
-//! The authorization server's routes (#25 increment 2): the token endpoint
-//! for the client credentials grant (RFC 6749, section 4.4) with
-//! `private_key_jwt` client authentication (RFC 7523, D21), the published
-//! key set, and the authorization server metadata (RFC 8414), mounted in
-//! front of the host's app by [`crate::Janiform::compose`] (D19a).
+//! The authorization server's token routes, mounted in front of the host's
+//! app by [`crate::Janiform::compose`] (D19a): the token endpoint for the
+//! client credentials, authorization code and refresh token grants (RFC
+//! 6749, sections 4.4, 4.1 and 6), token revocation (RFC 7009), the
+//! published key set, and the authorization server metadata (RFC 8414).
+//! [`Endpoint`] holds the state these routes share with `/authorize` and
+//! the consent routes. A confidential client authenticates with
+//! `private_key_jwt` (RFC 7523, D21).
 //!
 //! A token request is checked in this order, and the first failure answers:
 //!
