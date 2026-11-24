@@ -44,9 +44,30 @@
 //! until it is. No janiform below 3 runs on a schema at version 3, so
 //! every session in it has a person digest.
 
+/// The tables of every version, by name: a schema that holds a relation
+/// of any of these names and records no version is neither new nor
+/// migrated, and one that holds none is empty, and a store gives it the
+/// schema at its first connect (ADR-0021 D91).
+pub(super) const TABLES: &[&str] = &[
+    "schema_version",
+    "assertions",
+    "issuance",
+    "issuance_shares",
+    "issuance_instances",
+    "codes",
+    "grants",
+    "refresh",
+    "subjects",
+    "revocation_counter",
+    "revocations",
+    "consents",
+    "key_ring",
+    "sessions",
+    "policies",
+];
+
 /// The table that records the schema's version and its floor, the oldest
-/// janiform version that can run on it (ADR-0021 D91); made before it is
-/// read.
+/// janiform version that can run on it (ADR-0021 D91).
 pub(super) const VERSION_TABLE: &str = "CREATE TABLE IF NOT EXISTS $S.schema_version (
     id integer PRIMARY KEY CHECK (id = 1),
     version integer NOT NULL,
@@ -318,6 +339,21 @@ mod tests {
         ] {
             assert!(!well_formed(bad, code), "{bad:?}");
         }
+    }
+
+    /// Every table every version creates is named in [`TABLES`], which is
+    /// how a schema holding some janiform tables and no version is told
+    /// apart from an empty one.
+    #[test]
+    fn every_table_every_version_creates_is_named() {
+        for statement in VERSIONS.iter().flat_map(|v| v.statements) {
+            if let Some(rest) = statement.strip_prefix("CREATE TABLE $S.") {
+                let name = rest.split_whitespace().next().unwrap();
+                assert!(TABLES.contains(&name), "{name}");
+            }
+        }
+        assert!(VERSION_TABLE.starts_with("CREATE TABLE IF NOT EXISTS $S.schema_version "));
+        assert!(TABLES.contains(&"schema_version"));
     }
 
     /// Version 2 only adds, and so keeps version 1's floor: every

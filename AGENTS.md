@@ -554,7 +554,7 @@ cargo deny check                                      # advisories, bans, licens
 - The Postgres stores (#25 increment 6) build only with `--features
   postgres`. Their tests (`tests/postgres_store.rs`) then need
   `JANIFORM_POSTGRES_URL`, a disposable database whose role may create
-  schemas, and fail without it, as the Dex tests fail without their
+  schemas and roles, and fail without it, as the Dex tests fail without their
   binary. CI runs them against a pinned Postgres 18 service. Lint the
   feature too: `cargo clippy --workspace --all-targets --features
   postgres -- -D warnings`.

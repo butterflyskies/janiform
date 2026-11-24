@@ -69,13 +69,21 @@ composed.
    Postgres, built in increment 6 behind the `postgres` feature
    (`PostgresConfig`, `PostgresGrantStore`, `PostgresSigningKeyStore`),
    with its contract tests in CI against Postgres 18 as a release
-   criterion (D30); no other major is claimed. Run
-   `PostgresConfig::migrate()` once per deploy, before the new
-   instances start, with a role that may create the schema (default
-   `janiform`, `with_schema` to rename it); the instances' own role
-   needs no DDL rights. The schema records its version and its floor:
-   a store runs when floor ≤ its version ≤ the schema's, and refuses a
-   schema not migrated yet or one whose floor is above it. Until
+   criterion (D30); no other major is claimed. The schema (default
+   `janiform`, `with_schema` to rename it) is created by the first
+   store that connects to it while it holds no janiform table, and the
+   store logs one line naming the database, the schema and the
+   version; instances starting at once make it once. Check the schema
+   name: a mistyped one starts on a fresh, empty store. If the
+   instances' own role has no DDL rights, run
+   `PostgresConfig::migrate()` once with a role that may create the
+   schema before the first start; otherwise their first connect
+   answers `PostgresError::CannotCreate`. At each upgrade, run
+   `migrate()` once per deploy, before the new instances start, with
+   a role that may change the schema; a store never migrates by
+   itself. The schema records its version and its floor: a store runs
+   when floor ≤ its version ≤ the schema's, and refuses a schema not
+   migrated yet or one whose floor is above it. Until
    janiform is published the floor follows the newest version, so today
    no rollback below the schema's version runs (below). After
    publishing, an ordinary version keeps the floor, so the previous

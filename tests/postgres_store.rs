@@ -20,12 +20,19 @@
 //!   probe gates the replacements through its own store only, and four
 //!   replacements held behind the row's lock each move the generation
 //!   (ADR-0022 D97, D98);
+//! - a schema that holds no janiform table, or is not there, is given the
+//!   schema at this version by the first store that connects, which logs
+//!   it once, and a schema of the host's own tables keeps them; stores
+//!   connecting at once, beside a `migrate`, all succeed and make it once;
+//!   a role that may not create the tables is told so and nothing is made;
+//!   a schema holding janiform tables and no version is refused by every
+//!   store and by `migrate` (ADR-0021 D91);
 //! - `migrate` makes the schema once, recording its version and floor, and
 //!   a second call changes nothing and drops nothing; a store refuses a
-//!   schema never migrated, one behind it until `migrate` brings it up,
-//!   and one whose floor is above it, which `migrate` leaves as it is; and
-//!   runs on a newer schema whose floor it is not below (O4; ADR-0021
-//!   D91); concurrent `migrate` calls all succeed and record one version;
+//!   schema behind it until `migrate` brings it up, and one whose floor is
+//!   above it, which `migrate` leaves as it is; and runs on a newer schema
+//!   whose floor it is not below (O4; ADR-0021 D91); concurrent `migrate`
+//!   calls all succeed and record one version;
 //! - a statement that fails, a dropped table or a lock held past the lock
 //!   timeout, is an error naming the operation and the SQLSTATE, never an
 //!   answer, and carries no value of the call (53, 54);
@@ -37,9 +44,11 @@
 //! - `subjects` and `consents` keep no person's id in the clear.
 //!
 //! Each case gets a schema of its own, `jf_test_` and 16 random hex
-//! digits, made by `migrate`; the schemas are left behind, for a
-//! disposable database. These tests need `JANIFORM_POSTGRES_URL`, a URL
-//! of a database the role may create schemas in. With the `postgres`
+//! digits, made by `migrate` or a store's first connect; the schemas are
+//! left behind, for a disposable database. These tests need
+//! `JANIFORM_POSTGRES_URL`, a URL of a database the role may create
+//! schemas in, as a role that may also create roles: the case of a role
+//! that may not create the tables makes one, and drops it. With the `postgres`
 //! feature on and the variable unset they fail, and say so: they are
 //! never skipped, as the Dex tests are not. A nextest test group
 //! (`.config/nextest.toml`) runs at most two of them at once.
@@ -358,19 +367,309 @@ async fn migrate_again_keeps_what_the_store_holds() {
     );
 }
 
-/// A store never connects to a schema `migrate` has not made (O4): the
-/// host runs it at deploy, and connect never does.
+/// Every field of every event this thread's subscriber sees, as text.
+#[derive(Clone, Default)]
+struct Logged(Arc<std::sync::Mutex<String>>);
+
+impl tracing::field::Visit for Logged {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let mut text = self.0.lock().unwrap();
+        text.push_str(&format!("{}={value:?}\n", field.name()));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        event.record(&mut self.clone());
+    }
+}
+
+impl Logged {
+    /// How many times the store logged that it created itself.
+    fn creations(&self) -> usize {
+        self.text().matches("created a new Postgres store").count()
+    }
+
+    fn text(&self) -> String {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// `logged` as this thread's subscriber, with a global registry set too,
+/// so no callsite's interest is cached as never by a thread with no
+/// subscriber. A second global set fails, and is ignored.
+fn capture(logged: &Logged) -> tracing::subscriber::DefaultGuard {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+    tracing::subscriber::set_default(tracing_subscriber::registry().with(logged.clone()))
+}
+
+/// Whether `schema` holds a table named `table`.
+async fn has_table(conn: &mut sqlx::PgConnection, schema: &str, table: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_tables \
+         WHERE schemaname = $1 AND tablename = $2)",
+    )
+    .bind(schema)
+    .bind(table)
+    .fetch_one(conn)
+    .await
+    .unwrap()
+}
+
+/// A schema that does not exist yet is created by the first store that
+/// connects to it, at this janiform's version and its floor, 3, and the
+/// store logs one line naming the schema and the version it made; the
+/// store then works, every other store connects onto the same schema
+/// without making it again or logging, and `migrate` finds nothing to do
+/// (ADR-0021 D91).
 #[tokio::test]
-async fn a_store_refuses_a_schema_never_migrated() {
-    let config = PostgresConfig::new(url()).with_schema(fresh_schema());
-    let got = config.grant_store().await.unwrap_err();
-    assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
-    let got = config.signing_key_store().await.unwrap_err();
-    assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
-    let got = config.session_store().await.unwrap_err();
-    assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
-    let got = config.policy_store().await.unwrap_err();
-    assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
+async fn a_schema_not_there_is_created_at_first_connect_and_logged_once() {
+    use sqlx::Connection as _;
+    let logged = Logged::default();
+    let _guard = capture(&logged);
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    let store = config.grant_store().await.unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    let code = janiform::POSTGRES_SCHEMA_VERSION;
+    assert_eq!(recorded(&mut conn, &schema).await, (code, 3));
+    let text = logged.text();
+    assert_eq!(logged.creations(), 1, "{text}");
+    assert!(text.contains(&schema), "{text}");
+    assert!(text.contains(&format!("version={code}")), "{text}");
+    let (issuer, subject, client) = (
+        IssuerId::new("https://idp.test"),
+        SubjectId::new("alice"),
+        ClientId::new("c"),
+    );
+    let scope = vec!["notes:read".to_string()];
+    store
+        .put_consent(&issuer, &subject, &client, "https://app.test/mcp", &scope)
+        .await
+        .unwrap();
+    config.signing_key_store().await.unwrap();
+    config.session_store().await.unwrap();
+    let got = config.policy_store().await.unwrap().current().await;
+    assert!(matches!(got, Err(PolicyStoreError::Empty)), "{got:?}");
+    config.migrate().await.unwrap();
+    assert_eq!(recorded(&mut conn, &schema).await, (code, 3));
+    assert_eq!(
+        config
+            .grant_store()
+            .await
+            .unwrap()
+            .consent(&issuer, &subject, &client, "https://app.test/mcp")
+            .await
+            .unwrap(),
+        Some(scope)
+    );
+    assert_eq!(logged.creations(), 1, "{}", logged.text());
+}
+
+/// A schema that exists and holds no janiform table, only a table of the
+/// host's own, is empty for janiform: the first store that connects
+/// gives it janiform's tables at this version, and the host's table and
+/// its row stay as they were (ADR-0021 D91).
+#[tokio::test]
+async fn a_schema_holding_no_janiform_table_is_given_the_tables_and_keeps_its_own() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA \"{schema}\";
+         CREATE TABLE \"{schema}\".notes (id integer PRIMARY KEY, body text NOT NULL);
+         INSERT INTO \"{schema}\".notes (id, body) VALUES (1, 'kept')"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    config.signing_key_store().await.unwrap();
+    assert_eq!(
+        recorded(&mut conn, &schema).await,
+        (janiform::POSTGRES_SCHEMA_VERSION, 3)
+    );
+    let kept: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT body FROM \"{schema}\".notes WHERE id = 1"
+    )))
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(kept, "kept");
+    config.grant_store().await.unwrap();
+}
+
+/// A schema holding some of janiform's tables and no recorded version is
+/// neither new nor migrated: every store refuses it, and so does
+/// `migrate`, and neither makes anything in it (ADR-0021 D91).
+#[tokio::test]
+async fn a_schema_with_janiform_tables_and_no_version_is_refused() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA \"{schema}\";
+         CREATE TABLE \"{schema}\".consents (key bytea PRIMARY KEY, scope text NOT NULL)"
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    for got in [
+        config.grant_store().await.map(|_| ()).unwrap_err(),
+        config.signing_key_store().await.map(|_| ()).unwrap_err(),
+        config.session_store().await.map(|_| ()).unwrap_err(),
+        config.policy_store().await.map(|_| ()).unwrap_err(),
+        config.migrate().await.unwrap_err(),
+    ] {
+        assert!(matches!(got, PostgresError::NotMigrated { .. }), "{got:?}");
+        assert!(got.to_string().contains(&schema), "{got}");
+    }
+    assert!(!has_table(&mut conn, &schema, "schema_version").await);
+    assert!(!has_table(&mut conn, &schema, "grants").await);
+}
+
+/// `url` with its user and password replaced.
+fn as_role(url: &str, role: &str, password: &str) -> String {
+    let mut url = url::Url::parse(url).unwrap();
+    url.set_username(role).unwrap();
+    url.set_password(Some(password)).unwrap();
+    url.into()
+}
+
+/// A role that may not create janiform's tables is told so at first
+/// connect, naming the schema and the call to run with a role that may,
+/// and nothing is made: not the schema, where the role may not create
+/// one in the database, and not a table, in a schema made for it that it
+/// may use but not create in. Once it is granted `CREATE` on that schema,
+/// the same role's first connect creates the tables there, though it
+/// still may not create a schema (ADR-0021 D91).
+#[tokio::test]
+async fn a_role_that_may_not_create_the_tables_is_told_so_and_nothing_is_made() {
+    use sqlx::Connection as _;
+    let url = url();
+    let role = format!("jf_role_{:016x}", rand::random::<u64>());
+    let password = "synthetic-test-password";
+    let mut admin = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE \"{role}\" LOGIN PASSWORD '{password}'"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let role_url = as_role(&url, &role, password);
+
+    let missing = fresh_schema();
+    let got = PostgresConfig::new(&role_url)
+        .with_schema(&missing)
+        .grant_store()
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(&got, PostgresError::CannotCreate { schema } if *schema == missing),
+        "{got:?}"
+    );
+    let shown = got.to_string();
+    assert!(
+        shown.contains(&missing) && shown.contains("migrate()"),
+        "{shown}"
+    );
+    let made: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
+    )
+    .bind(&missing)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert!(!made, "the schema was not made");
+
+    let given = fresh_schema();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA \"{given}\"; GRANT USAGE ON SCHEMA \"{given}\" TO \"{role}\""
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let config = PostgresConfig::new(&role_url).with_schema(&given);
+    let got = config.signing_key_store().await.map(|_| ()).unwrap_err();
+    assert!(
+        matches!(&got, PostgresError::CannotCreate { schema } if *schema == given),
+        "{got:?}"
+    );
+    assert!(!has_table(&mut admin, &given, "schema_version").await);
+    assert!(!has_table(&mut admin, &given, "key_ring").await);
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "GRANT CREATE ON SCHEMA \"{given}\" TO \"{role}\""
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    config.signing_key_store().await.unwrap();
+    assert_eq!(
+        recorded(&mut admin, &given).await,
+        (janiform::POSTGRES_SCHEMA_VERSION, 3)
+    );
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA \"{given}\" CASCADE; DROP OWNED BY \"{role}\"; DROP ROLE \"{role}\""
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+}
+
+/// Stores of several instances connecting at once to a schema that does
+/// not exist yet, with a `migrate` beside them, all succeed: the schema
+/// is made once, records one version, and its creation is logged once
+/// (ADR-0021 D91). Without the migrate lock the creators race on the
+/// schema and the tables, and some fail.
+#[tokio::test]
+async fn concurrent_first_connects_all_succeed_and_create_the_schema_once() {
+    use sqlx::Connection as _;
+    let logged = Logged::default();
+    let _guard = capture(&logged);
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url)
+        .with_schema(&schema)
+        .with_max_connections(1);
+    let (a, b, c, d, e, f) = tokio::join!(
+        config.grant_store(),
+        config.grant_store(),
+        config.signing_key_store(),
+        config.session_store(),
+        config.policy_store(),
+        config.migrate(),
+    );
+    assert!(a.is_ok(), "{:?}", a.err());
+    assert!(b.is_ok(), "{:?}", b.err());
+    assert!(c.is_ok(), "{:?}", c.err());
+    assert!(d.is_ok(), "{:?}", d.err());
+    assert!(e.is_ok(), "{:?}", e.err());
+    assert!(f.is_ok(), "{:?}", f.err());
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"{schema}\".schema_version"
+    )))
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(
+        recorded(&mut conn, &schema).await,
+        (janiform::POSTGRES_SCHEMA_VERSION, 3)
+    );
+    assert!(logged.creations() <= 1, "{}", logged.text());
 }
 
 /// Sets the version and floor `schema`'s `schema_version` records, as a

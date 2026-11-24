@@ -54,6 +54,22 @@ sessions, and ending them is an audited act of its own on the handle,
 apart from revoking the person's grants, so each act writes one store
 (ADR-0020 D84, D85; janiform#126, not built).
 
+**Status note, janiform#132, not an amendment of the decisions below:**
+D91's creation at first start is built on both SQL backends. The
+Postgres store, as the SQLite store already did, gives a schema that
+holds no janiform table, or is not there, the schema at its current
+version when a store first connects, every version in one transaction
+under `migrate`'s advisory lock, and logs one line naming the database,
+the schema and the version. "Empty" is read as proposed below: no
+janiform table at all, so a schema of the host's own tables is given
+janiform's beside them, and one holding tables with janiform's names and
+no recorded version is refused (`NotMigrated`) by every store and by
+`migrate`. A role that may not create the tables is refused with
+`CannotCreate`, naming `migrate` with a role that may. The backends
+differ on one state nothing in janiform produces: a version table with
+no row is refused as `NotMigrated` on Postgres and answered
+`Behind { 0 }` on SQLite.
+
 One rule runs under all of it: until janiform is announced and
 recorded as live, a change breaks nothing for anyone, because
 janiform is not released or published and has no users. So a change

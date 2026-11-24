@@ -230,7 +230,7 @@ async fn write(c: &mut PgConnection, db: &Db, entries: &[Revocation]) -> Result<
     .fetch_optional(&mut *c)
     .await?
     .ok_or(Fail::Decode(
-        "the revocation counter's row, which migrate makes",
+        "the revocation counter's row, which schema version 1 makes",
     ))?;
     for (i, entry) in entries.iter().enumerate() {
         let seq = last - n + 1 + i as i64;
@@ -508,7 +508,9 @@ async fn charge_issuance(
     ))
     .fetch_optional(&mut *c)
     .await?
-    .ok_or(Fail::Decode("the issuance row, which migrate makes"))?;
+    .ok_or(Fail::Decode(
+        "the issuance row, which schema version 1 makes",
+    ))?;
     let clock = encode::join_opt(col(&row, 0)?, col(&row, 1)?)?;
     let deployment = encode::join_opt(col(&row, 2)?, col(&row, 3)?)?;
     let held_share =
@@ -1159,7 +1161,7 @@ async fn revocations_since(
             .fetch_optional(&mut *c)
             .await?
             .ok_or(Fail::Decode(
-                "the revocation counter's row, which migrate makes",
+                "the revocation counter's row, which schema version 1 makes",
             ))?;
     let rows = sqlx::query(db.sql(
         "SELECT kind, issuer, subject, jti, grant_id, below, until_s, until_ns \

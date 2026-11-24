@@ -125,15 +125,21 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
     feature only, to the rule that janiform reads no file, environment
     variable or flag (the multi-instance runbook). A URL that names no
     `sslmode` is connected `verify-full`.
-  - **The schema is janiform's** (O4). The host calls
-    `PostgresConfig::migrate()` once at deploy, with a role that may
-    create tables, never at connect, so the runtime role needs no DDL
-    rights. The tables live in a schema named `janiform` unless the host
-    names another. The schema records its version and its floor, the
-    oldest janiform version that can run on it; a store runs when
-    floor ≤ its version ≤ the schema's, and refuses a schema not
-    migrated, behind it, or with a floor above it. A breaking version
-    raises the floor (ADR-0021 D91). `migrate` never drops data. From
+  - **The schema is janiform's** (O4). A schema that holds no janiform
+    table, or is not there, is given the schema by the first store that
+    connects to it, under `migrate`'s advisory lock, and the store logs
+    one line naming it (ADR-0021 D91). After that the host calls
+    `PostgresConfig::migrate()` at each upgrade, at deploy, with a role
+    that may change the schema; a store never migrates by itself. A
+    host whose runtime role has no DDL rights runs `migrate()` once
+    with a role that has them before the first start; a store whose
+    role may not create the tables answers `CannotCreate`. The tables
+    live in a schema named `janiform` unless the host names another.
+    The schema records its version and its floor, the oldest janiform
+    version that can run on it; a store runs when floor ≤ its version ≤
+    the schema's, and refuses a schema holding janiform tables and no
+    version, one behind it, or one with a floor above it. A breaking
+    version raises the floor (ADR-0021 D91). `migrate` never drops data. From
     its first release the schema is a compatibility promise.
   - **Poll only** (O3). The revocation list is read by each instance's
     poll; a change notice (`LISTEN/NOTIFY`) is its own later change, and

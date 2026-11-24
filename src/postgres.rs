@@ -4,8 +4,11 @@
 //!
 //! The host gives a URL; janiform builds and owns the connection pool and
 //! its TLS ([`PostgresConfig`]; the maintainer's O2). The schema is
-//! janiform's own: the host calls [`PostgresConfig::migrate`] once at
-//! deploy, never at connect. The schema records its version and its floor,
+//! janiform's own. A schema that holds no janiform table is given the
+//! schema at [`POSTGRES_SCHEMA_VERSION`] by the first store that connects
+//! to it, which logs one line naming it (ADR-0021 D91); after that the
+//! host calls [`PostgresConfig::migrate`] at each upgrade, and a store
+//! never migrates by itself. The schema records its version and its floor,
 //! and a store runs on it when floor ≤ the store's version ≤ the schema's
 //! (O4; ADR-0021 D91). The stores answer only from the poll: a change
 //! notice (`LISTEN/NOTIFY`) is a later change (O3), and invariant 47 is
@@ -63,9 +66,10 @@ pub use policies::PostgresPolicyStore;
 pub use sessions::PostgresSessionStore;
 
 /// The version of the schema this janiform's Postgres stores read and
-/// write. [`PostgresConfig::migrate`] records in the schema's
-/// `schema_version` table its version and its floor, the oldest janiform
-/// version that can run on it. A store runs on a schema when floor ≤ this
+/// write. A store that creates an empty schema, and
+/// [`PostgresConfig::migrate`], record in the schema's `schema_version`
+/// table its version and its floor, the oldest janiform version that can
+/// run on it. A store runs on a schema when floor ≤ this
 /// version ≤ the schema's version: a newer schema an older janiform can
 /// still use is accepted, so the application can be rolled back. An
 /// ordinary version only adds and keeps the floor; a breaking version
@@ -230,10 +234,28 @@ pub enum PostgresError {
     /// `0-9` and `_`, not starting with a digit or `pg_`.
     #[error("postgres store: the schema name is not a plain lowercase identifier")]
     SchemaName,
-    /// The schema holds no janiform tables: the host runs
-    /// [`PostgresConfig::migrate`] at deploy first.
-    #[error("postgres store: schema {schema} has not been migrated; run migrate() at deploy")]
+    /// The schema holds tables with janiform's table names and records no
+    /// version: it is neither new nor migrated, and the stores and
+    /// `migrate` refuse it (ADR-0021 D91). The tables may be the host's
+    /// own, in a schema shared with janiform.
+    #[error(
+        "postgres store: schema {schema} holds tables with janiform's names but records no \
+         schema version"
+    )]
     NotMigrated {
+        /// The schema name.
+        schema: String,
+    },
+    /// The schema holds no janiform table, and the role the URL names may
+    /// not create the schema or its tables, so the store could not give
+    /// it the schema at [`POSTGRES_SCHEMA_VERSION`] (ADR-0021 D91). The
+    /// host runs [`PostgresConfig::migrate`] once with a role that may, or
+    /// grants this one `CREATE`.
+    #[error(
+        "postgres store: schema {schema} holds no janiform tables and this role may not \
+         create them; run migrate() with a role that may, or grant this one CREATE"
+    )]
+    CannotCreate {
         /// The schema name.
         schema: String,
     },
@@ -316,6 +338,13 @@ impl PostgresConfig {
     /// [`DEFAULT_POSTGRES_SCHEMA`]. The name is checked when the stores
     /// connect or migrate: 1 to 63 bytes of `a-z`, `0-9` and `_`, not
     /// starting with a digit or `pg_` ([`PostgresError::SchemaName`]).
+    ///
+    /// The schema should be janiform's own. A table there with one of
+    /// janiform's table names, such as a host's own `sessions`, makes the
+    /// stores refuse it ([`PostgresError::NotMigrated`]), and a schema with
+    /// none of them is given janiform's tables beside whatever else it
+    /// holds, so `public` or a schema the host's application shares is a
+    /// poor choice.
     pub fn with_schema(mut self, name: impl Into<String>) -> Self {
         self.schema = name.into();
         self
@@ -359,16 +388,21 @@ impl PostgresConfig {
         self
     }
 
-    /// Creates janiform's schema and tables, or brings them to
-    /// [`POSTGRES_SCHEMA_VERSION`]; the host calls it once at deploy, with
-    /// a role that may create them, never at connect. Each version the
-    /// schema has not recorded runs in order, in a transaction of its own
-    /// that also records the new version and floor; a fresh schema runs
-    /// every one. A schema at this version or a later one is left as it
-    /// is, so a second call changes nothing. It never drops or rewrites
-    /// data. Concurrent calls are serialized by an advisory lock, which a
-    /// call waits for with no lock timeout: the second waits until the
-    /// first is done. The lock timeout bounds every other lock it takes.
+    /// Brings janiform's schema to [`POSTGRES_SCHEMA_VERSION`]; the host
+    /// calls it at each upgrade, with a role that may change the schema
+    /// (ADR-0021 D91). A store never migrates by itself: one on an older
+    /// schema refuses to connect ([`PostgresError::Behind`]). Each version
+    /// the schema has not recorded runs in order, in a transaction of its
+    /// own that also records the new version and floor. A schema that
+    /// holds no janiform table is given every version at once, in one
+    /// transaction, as a store's first connect gives it: a host whose
+    /// stores' role may not create tables runs it once before their first
+    /// start. A schema at this version or a later one is left as it is,
+    /// so a second call changes nothing. It never drops or rewrites data.
+    /// Concurrent calls, and a store creating an empty schema, are
+    /// serialized by an advisory lock, which a call waits for with no lock
+    /// timeout: the second waits until the first is done. The lock timeout
+    /// bounds every other lock it takes.
     /// Once it holds the lock, each transaction is bounded by the server
     /// at 10 minutes, open or idle between statements
     /// (`transaction_timeout`, `idle_in_transaction_session_timeout`), so a
@@ -378,7 +412,9 @@ impl PostgresConfig {
     ///
     /// [`PostgresError::SchemaName`], [`PostgresError::Url`],
     /// [`PostgresError::BelowFloor`] for a schema whose floor is above this
-    /// janiform's version (it is left untouched), or
+    /// janiform's version (it is left untouched),
+    /// [`PostgresError::NotMigrated`] for one that holds tables with
+    /// janiform's names and no version, [`PostgresError::CannotCreate`], or
     /// [`PostgresError::Backend`].
     pub async fn migrate(&self) -> Result<(), PostgresError> {
         let schema = Schema::new(&self.schema)?;
@@ -426,22 +462,24 @@ impl PostgresConfig {
             .execute(&mut *tx)
             .await
             .map_err(fail)?;
-            sqlx::raw_sql(schema.sql("CREATE SCHEMA IF NOT EXISTS $S"))
-                .execute(&mut *tx)
-                .await
-                .map_err(fail)?;
-            sqlx::raw_sql(schema.sql(schema::VERSION_TABLE))
-                .execute(&mut *tx)
-                .await
-                .map_err(fail)?;
-            let found: Option<(i32, i32)> = sqlx::query_as(
-                schema.sql("SELECT version, floor FROM $S.schema_version WHERE id = 1"),
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(fail)?;
-            // A schema with no row is at version 0, and every version runs.
-            let (version, floor) = found.unwrap_or((0, 0));
+            let (version, floor) = match found(&mut tx, &schema).await.map_err(fail)? {
+                Found::At { version, floor } => (version, floor),
+                Found::Unversioned => {
+                    return Err(PostgresError::NotMigrated {
+                        schema: self.schema.clone(),
+                    })
+                }
+                Found::Empty => {
+                    // Every version at once, as a store's first connect
+                    // gives it, so a store connecting beside this call
+                    // never finds the schema part way up.
+                    create(&mut tx, &schema)
+                        .await
+                        .map_err(|f| backend("migrate", f))?;
+                    tx.commit().await.map_err(fail)?;
+                    break;
+                }
+            };
             if POSTGRES_SCHEMA_VERSION < floor {
                 return Err(PostgresError::BelowFloor {
                     schema: self.schema.clone(),
@@ -474,25 +512,31 @@ impl PostgresConfig {
         Ok(())
     }
 
-    /// Connects a grant store: a pool of its own, onto a schema that
-    /// [`PostgresConfig::migrate`] brought to [`POSTGRES_SCHEMA_VERSION`]
-    /// or later, with a floor no higher than it.
+    /// Connects a grant store: a pool of its own, onto a schema at
+    /// [`POSTGRES_SCHEMA_VERSION`] or later, with a floor no higher than
+    /// it. A schema that holds no janiform table, or is not there, is
+    /// given the schema at this version first, and the store logs one
+    /// line at `info` naming the database, the schema and the version
+    /// (ADR-0021 D91); so a mistyped schema name starts on a fresh, empty
+    /// store. A schema at an older version is refused until
+    /// [`PostgresConfig::migrate`] brings it up.
     /// Its admission caps are the memory store's defaults until set
     /// ([`PostgresGrantStore::with_caps`] and the others).
     ///
     /// # Errors
     ///
     /// [`PostgresError::SchemaName`], [`PostgresError::Url`],
-    /// [`PostgresError::NotMigrated`], [`PostgresError::Behind`],
+    /// [`PostgresError::NotMigrated`], [`PostgresError::CannotCreate`] for
+    /// an empty schema the role may not create in,
+    /// [`PostgresError::Behind`] (run [`PostgresConfig::migrate`]),
     /// [`PostgresError::BelowFloor`], or [`PostgresError::Backend`] when
     /// the database cannot be reached.
     pub async fn grant_store(&self) -> Result<PostgresGrantStore, PostgresError> {
         Ok(PostgresGrantStore::new(self.connect().await?))
     }
 
-    /// Connects a key store: a pool of its own, onto a schema that
-    /// [`PostgresConfig::migrate`] brought to [`POSTGRES_SCHEMA_VERSION`]
-    /// or later, with a floor no higher than it.
+    /// Connects a key store: a pool of its own, onto a schema as
+    /// [`PostgresConfig::grant_store`] says.
     /// The ring it holds carries the private seeds, unencrypted: a host
     /// that keeps its keys here has them in this database and in every
     /// backup of it (ADR-0012).
@@ -504,9 +548,8 @@ impl PostgresConfig {
         Ok(PostgresSigningKeyStore::new(self.connect().await?))
     }
 
-    /// Connects a session store: a pool of its own, onto a schema that
-    /// [`PostgresConfig::migrate`] brought to [`POSTGRES_SCHEMA_VERSION`]
-    /// or later, with a floor no higher than it. It keeps each session
+    /// Connects a session store: a pool of its own, onto a schema as
+    /// [`PostgresConfig::grant_store`] says. It keeps each session
     /// under the digest of its id, never the id (ADR-0021 D92).
     ///
     /// # Errors
@@ -516,9 +559,8 @@ impl PostgresConfig {
         Ok(PostgresSessionStore::new(self.connect().await?))
     }
 
-    /// Connects a policy store: a pool of its own, onto a schema that
-    /// [`PostgresConfig::migrate`] brought to [`POSTGRES_SCHEMA_VERSION`]
-    /// or later, with a floor no higher than it, and with no probes
+    /// Connects a policy store: a pool of its own, onto a schema as
+    /// [`PostgresConfig::grant_store`] says, and with no probes
     /// ([`PostgresPolicyStore::with_probes`]). It answers
     /// [`crate::PolicyStoreError::Empty`] until a set is put in force.
     ///
@@ -683,6 +725,8 @@ pub(crate) enum Fail {
     Decode(&'static str),
     /// The attempt ran past the call timeout.
     TimedOut,
+    /// The store refused the schema, with the error the host is answered.
+    Refused(PostgresError),
 }
 
 impl From<sqlx::Error> for Fail {
@@ -714,6 +758,7 @@ impl Fail {
 /// (invariant 54).
 fn backend(operation: &'static str, fail: Fail) -> PostgresError {
     let code = match fail {
+        Fail::Refused(e) => return e,
         Fail::Decode(what) => format!("decode {what}"),
         Fail::TimedOut => "timed out".to_string(),
         Fail::Sql(e) => match e {
@@ -736,6 +781,123 @@ fn backend(operation: &'static str, fail: Fail) -> PostgresError {
         },
     };
     PostgresError::Backend { operation, code }
+}
+
+/// What a schema holds of janiform's, read before a store runs on it or
+/// `migrate` changes it (ADR-0021 D91).
+#[derive(Debug)]
+enum Found {
+    /// No relation of any of janiform's table names ([`schema::TABLES`]),
+    /// or no schema of that name: a store that does not exist yet.
+    Empty,
+    /// Some of janiform's tables and no recorded version.
+    Unversioned,
+    /// The version and floor the schema records.
+    At {
+        /// The version the schema records.
+        version: i32,
+        /// The floor the schema records.
+        floor: i32,
+    },
+}
+
+/// Reads what `schema` holds of janiform's ([`Found`]), on the caller's
+/// transaction. A version table with no row is a janiform table and no
+/// recorded version.
+///
+/// Whether the tables are there is read from the catalogs by a query,
+/// which sees what was committed before it began, and not by resolving
+/// the name (`to_regclass`): a schema looked up and not found is cached
+/// as missing by the backend until it next takes in the catalog's
+/// changes, which waiting on an advisory lock does not make it do, so a
+/// store that found the schema empty, and then waited on the migrate lock
+/// while another made it, would still not find it.
+async fn found(conn: &mut PgConnection, schema: &Schema) -> Result<Found, sqlx::Error> {
+    let (versioned, any): (bool, bool) = sqlx::query_as(
+        "SELECT \
+         EXISTS (SELECT 1 FROM pg_catalog.pg_class AS c \
+                 JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = 'schema_version'), \
+         EXISTS (SELECT 1 FROM pg_catalog.pg_class AS c \
+                 JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = ANY($2))",
+    )
+    .bind(&schema.name)
+    .bind(schema::TABLES)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !versioned {
+        return Ok(if any {
+            Found::Unversioned
+        } else {
+            Found::Empty
+        });
+    }
+    let row: Option<(i32, i32)> =
+        sqlx::query_as(schema.sql("SELECT version, floor FROM $S.schema_version WHERE id = 1"))
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(match row {
+        Some((version, floor)) => Found::At { version, floor },
+        None => Found::Unversioned,
+    })
+}
+
+/// Gives an empty schema ([`Found::Empty`]) janiform's tables at
+/// [`POSTGRES_SCHEMA_VERSION`], on the caller's transaction, which holds
+/// the migrate lock: the schema, unless it is there, then every version's
+/// statements in order, then the last version and the highest floor,
+/// which it answers (ADR-0021 D91). A role that may not create the schema
+/// or a table in it is [`PostgresError::CannotCreate`].
+async fn create(conn: &mut PgConnection, schema: &Schema) -> Result<(i32, i32), Fail> {
+    let refused = |e: sqlx::Error| match &e {
+        sqlx::Error::Database(d) if d.code().as_deref() == Some("42501") => {
+            Fail::Refused(PostgresError::CannotCreate {
+                schema: schema.name.clone(),
+            })
+        }
+        _ => Fail::Sql(e),
+    };
+    let there: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
+    )
+    .bind(&schema.name)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !there {
+        // Only when it is not there: Postgres checks the right to create
+        // a schema in the database before it looks for one, so `IF NOT
+        // EXISTS` would refuse a role that may create in a schema made
+        // for it.
+        sqlx::raw_sql(schema.sql("CREATE SCHEMA $S"))
+            .execute(&mut *conn)
+            .await
+            .map_err(refused)?;
+    }
+    sqlx::raw_sql(schema.sql(schema::VERSION_TABLE))
+        .execute(&mut *conn)
+        .await
+        .map_err(refused)?;
+    let (mut version, mut floor) = (0, 0);
+    for v in schema::VERSIONS {
+        for statement in v.statements {
+            sqlx::raw_sql(schema.sql(statement))
+                .execute(&mut *conn)
+                .await
+                .map_err(refused)?;
+        }
+        version = v.version;
+        floor = floor.max(v.floor);
+    }
+    sqlx::query(
+        schema.sql("INSERT INTO $S.schema_version (id, version, floor) VALUES (1, $1, $2)"),
+    )
+    .bind(version)
+    .bind(floor)
+    .execute(&mut *conn)
+    .await
+    .map_err(refused)?;
+    Ok((version, floor))
 }
 
 /// One store's pool, onto one checked schema, with its timeouts.
@@ -906,36 +1068,62 @@ impl Db {
     }
 
     /// Fails unless the schema's floor ≤ [`POSTGRES_SCHEMA_VERSION`] ≤ its
-    /// version ([`admits`]).
+    /// version ([`admits`]). An empty schema ([`Found::Empty`]) is given
+    /// the schema at this version first, under the migrate lock, and the
+    /// store logs one line at `info` naming the database, the schema and
+    /// the version (ADR-0021 D91). The lock is taken only for an empty
+    /// schema, and what it holds is read again once the lock is held, so
+    /// of several stores that find it empty at once, one creates it and
+    /// the others run on what it made.
     async fn check_version(&self, name: &str) -> Result<(), PostgresError> {
-        let found = self
+        let refuse = || {
+            Fail::Refused(PostgresError::NotMigrated {
+                schema: name.to_string(),
+            })
+        };
+        let (version, floor, created) = self
             .transact("connect", Mode::Write, move |mut tx| async move {
-                let found: Result<Option<(i32, i32)>, Fail> = async {
-                    let table: Option<String> =
-                        sqlx::query_scalar("SELECT pg_catalog.to_regclass($1)::text")
-                            .bind(format!("{}.schema_version", self.schema.quoted))
-                            .fetch_one(&mut *tx)
-                            .await?;
-                    if table.is_none() {
-                        return Ok(None);
+                let opened: Result<(i32, i32, Option<String>), Fail> = async {
+                    match found(&mut tx, &self.schema).await? {
+                        Found::At { version, floor } => return Ok((version, floor, None)),
+                        Found::Unversioned => return Err(refuse()),
+                        Found::Empty => {}
                     }
-                    let found: Option<(i32, i32)> = sqlx::query_as(
-                        self.sql("SELECT version, floor FROM $S.schema_version WHERE id = 1"),
-                    )
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    Ok(found)
+                    // The re-check below sees a schema another transaction
+                    // committed while this one waited on the lock only
+                    // because `Mode::Write` is READ COMMITTED; under a
+                    // snapshot it would still read the schema as empty.
+                    sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
+                        .bind(self.schema.lock(b"migrate"))
+                        .execute(&mut *tx)
+                        .await?;
+                    match found(&mut tx, &self.schema).await? {
+                        Found::At { version, floor } => Ok((version, floor, None)),
+                        Found::Unversioned => Err(refuse()),
+                        Found::Empty => {
+                            let (version, floor) = create(&mut tx, &self.schema).await?;
+                            let database: String =
+                                sqlx::query_scalar("SELECT pg_catalog.current_database()::text")
+                                    .fetch_one(&mut *tx)
+                                    .await?;
+                            Ok((version, floor, Some(database)))
+                        }
+                    }
                 }
                 .await;
-                (tx, found)
+                (tx, opened)
             })
             .await?;
-        match found {
-            None => Err(PostgresError::NotMigrated {
-                schema: name.to_string(),
-            }),
-            Some((version, floor)) => admits(name, version, floor),
+        if let Some(database) = created {
+            tracing::info!(
+                target: "janiform::postgres",
+                database = %database,
+                schema = %name,
+                version,
+                "created a new Postgres store",
+            );
         }
+        admits(name, version, floor)
     }
 }
 

@@ -97,17 +97,19 @@ naming the schema's version, its own and the call that migrates
 (`SqliteError::Behind`, `PostgresError::Behind`); one too old for the
 schema's floor refuses and changes nothing (`BelowFloor`). `migrate` is the
 host's explicit call: on SQLite with every instance stopped, on Postgres
-under its advisory lock beside live instances. A SQLite file that is not
+under its advisory lock beside live instances. A store that does not exist
+yet creates itself at first start (D91, decided): a SQLite file that is not
 there is created at its first open, where its parent directory exists, and
-the store logs the path and version it made. Until janiform is published
-the floor follows the newest version, so schema version 3 (#125) raised it
-to 3 and no release older than the schema runs on it: today no binary
-below the schema's version can return.
-
-**Decided, unbuilt:** on Postgres, an empty database creates itself at
-first start as SQLite's does (D91, decided 2026-11-13); today a schema with
-no janiform tables is refused (`PostgresError::NotMigrated`) until
-`migrate` runs.
+a Postgres schema that holds no janiform table, or is not there, is given
+the schema by the first store that connects, under the same advisory lock.
+Each logs one line naming what it made and the version. A Postgres role
+that may not create the tables is refused (`PostgresError::CannotCreate`),
+and `migrate` run once with a role that may creates them; a schema holding
+tables with janiform's names and no version is refused (`NotMigrated`),
+so the schema is janiform's own, not `public`. Until
+janiform is published the floor follows the newest version, so schema
+version 3 (#125) raised it to 3 and no release older than the schema runs
+on it: today no binary below the schema's version can return.
 
 **Proposed:** once janiform is published, the supported window is one
 release back: an ordinary version only adds and keeps the floor, a version

@@ -106,13 +106,16 @@ release has to change.
   parameter, never its value). Where the URL leaves a field out, sqlx
   fills it from the `PG*` environment variables and `~/.pgpass`, as libpq
   clients do: the one place janiform reads the environment or a file, and only
-  with this feature. The schema is janiform's own: the host calls
-  `PostgresConfig::migrate()` once at deploy, with a role that may create
-  tables. The schema records its version and its floor, the oldest
-  janiform version that can run on it (ADR-0021 D91): `grant_store()`
-  and `signing_key_store()` run when floor ≤ their version ≤ the
-  schema's, and refuse a schema not migrated
-  (`PostgresError::NotMigrated`), one behind them
+  with this feature. The schema is janiform's own: a schema that holds
+  no janiform table, or is not there, is given it by the first store
+  that connects, which logs one line at `info` naming the database, the
+  schema and the version (since #132, under Breaks); after that,
+  `PostgresConfig::migrate()` is the upgrade, at deploy, with a role
+  that may change the schema. The schema records its version and its
+  floor, the oldest janiform version that can run on it (ADR-0021 D91):
+  `grant_store()` and `signing_key_store()` run when floor ≤ their
+  version ≤ the schema's, and refuse a schema holding tables with
+  janiform's names and no version (`PostgresError::NotMigrated`), one behind them
   (`PostgresError::Behind`; run `migrate`) or one whose floor is above
   them (`PostgresError::BelowFloor`). A breaking version raises the
   floor; an ordinary one does not, so the previous release still runs
@@ -693,6 +696,26 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+- A Postgres store creates an empty schema at its first connect (#132;
+  ADR-0021 D91), as the SQLite store creates a file that is not there.
+  `grant_store()`, `signing_key_store()`, `session_store()` and
+  `policy_store()` on a schema that holds no janiform table, or is not
+  there, give it the schema at `POSTGRES_SCHEMA_VERSION` under
+  `migrate`'s advisory lock, so stores of several instances starting at
+  once make it once, and log one line at `info`, "created a new Postgres
+  store", naming the database, the schema and the version. They used to
+  refuse it with `PostgresError::NotMigrated` until `migrate()` ran. So
+  the first start of a new host is one step, and a mistyped schema name
+  starts on a fresh, empty store instead of refusing; `migrate()` is the
+  upgrade, and a store on an older schema still refuses (`Behind`). A
+  host whose stores connect with a role that may not create the schema
+  or its tables gets the new `PostgresError::CannotCreate { schema }`
+  and runs `migrate()` once with a role that may before the first
+  start; a host that matches `PostgresError` exhaustively adds the arm.
+  `NotMigrated` now means a schema that holds tables with janiform's
+  names and no recorded version (they may be the host's own, in a
+  shared schema: use a schema of janiform's own), which every store and `migrate()` refuse, as
+  `SqliteError::NotMigrated` does.
 - `SessionStore` is keyed by `SessionDigest`, never the session id
   (#108; ADR-0021 D92): `load(digest)`, `save(rec)` and
   `revoke(digest)`, and `SessionRecord` carries `digest` in place of

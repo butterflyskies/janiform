@@ -15,6 +15,7 @@ fn a_host_matches_postgres_error_with_no_wildcard() {
             PostgresError::UrlParameter { .. } => "url parameter",
             PostgresError::SchemaName => "schema name",
             PostgresError::NotMigrated { .. } => "not migrated",
+            PostgresError::CannotCreate { .. } => "cannot create",
             PostgresError::BelowFloor { .. } => "below floor",
             PostgresError::Behind { .. } => "behind",
         }

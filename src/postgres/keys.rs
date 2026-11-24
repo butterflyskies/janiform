@@ -41,7 +41,9 @@ impl SigningKeyStore for PostgresSigningKeyStore {
                     let row = sqlx::query(db.sql("SELECT ring FROM $S.key_ring WHERE id = 1"))
                         .fetch_optional(&mut *tx)
                         .await?
-                        .ok_or(Fail::Decode("the key ring's row, which migrate makes"))?;
+                        .ok_or(Fail::Decode(
+                            "the key ring's row, which schema version 1 makes",
+                        ))?;
                     match col::<Option<String>>(&row, 0)? {
                         None => Ok(KeyRing::default()),
                         Some(text) => {
