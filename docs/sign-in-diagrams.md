@@ -1,0 +1,314 @@
+# Janiform sign-in, at three altitudes
+
+Source: `lacuna/janiform` at `140ef09`. Every path below is relative to the
+repository root, and every `file:line` was read at that commit. Where the
+code does not show something, the page says "not found in code".
+
+Words used throughout:
+
+- **person**: whoever is signing in, using a browser.
+- **client**: the app the person is signing in to (an MCP client, say).
+- **janiform**: the authorization server, serving routes under its issuer path.
+- **IdP**: the upstream identity provider (Dex, Google, and so on) janiform
+  asks to say who the person is.
+- **operator**: whoever runs janiform; they see audit records and log lines,
+  never the person's screen.
+
+---
+
+## Altitude 1: what happens, end to end
+
+Read top to bottom. Each box is one step; each arrow label says which way
+the step went. Box numbers match the footnotes.
+
+```mermaid
+flowchart TD
+    B1["1. Person asks the client to sign in.<br/>The client sends the browser to janiform's /authorize."]
+    B2{"2. Janiform checks the client and its request:<br/>known client, registered return address,<br/>PKCE challenge, one resource, declared scopes."}
+    B3{"3. Is the person already signed in to janiform,<br/>recently enough?"}
+    B4["4. Janiform sends the browser to the IdP.<br/>The person signs in there."]
+    B5["5. The IdP sends the browser back to janiform's /callback.<br/>Janiform checks the answer and starts a session."]
+    B6["6. Janiform shows a consent page:<br/>which client, which resource, which scopes."]
+    B7{"7. Person clicks Allow or Deny."}
+    B8["8. Janiform makes a one-time code, alive 2 minutes,<br/>and sends the browser back to the client with it."]
+    B9["9. The client trades the code at janiform's /token<br/>for an access token, and maybe a refresh token.<br/>If the trade succeeds, the person is signed in to the client."]
+    B10["10. Stopped. Janiform's own error page,<br/>a bare status with no page,<br/>or back to the client carrying an error word."]
+
+    B1 --> B2
+    B2 -- "unknown client or return address: error page" --> B10
+    B2 -- "other fault: back to client with an error" --> B10
+    B2 -- "pending table full: bare 503" --> B10
+    B2 -- "request accepted" --> B3
+    B3 -- "no, or too long ago" --> B4
+    B4 -- "IdP start fails: bare status" --> B10
+    B4 --> B5
+    B5 -- "checks fail: error status" --> B10
+    B5 -- "session made" --> B6
+    B3 -- "yes" --> B6
+    B3 -- "yes, and this person already allowed these scopes for this client: page submits Allow itself" --> B7
+    B6 -- "refused, auth_stale among them: error page" --> B10
+    B6 --> B7
+    B7 -- "Deny: access_denied" --> B10
+    B7 -- "Allow, but a code cap is reached: temporarily_unavailable" --> B10
+    B7 -- "checks fail: error page" --> B10
+    B7 -- "store fails: server_error" --> B10
+    B7 -- "audit write rejected: host's status" --> B10
+    B7 -- "Allow" --> B8
+    B8 --> B9
+    B9 -- "code wrong, reused, expired, or limit reached" --> B10
+```
+
+**What the person sees, and what the operator sees, at each box**
+
+Every audit record named in this table is written only when the host runs
+janiform with audit required; otherwise there is no record and no host
+decision at those points (`src/consent.rs:847`, `1188`; `src/oidc.rs:448`).
+
+| Box | Person sees | Operator sees |
+|---|---|---|
+| 1-2 | A redirect, janiform's bare error page (400, or 503 when a client metadata document cannot be fetched now), or a bare 503 with no page when the pending table is full | A `debug` or `warn` log line, except a CIMD document naming another id, which also writes a `Revoke` record (D74) [A2, A10] |
+| 3-5 | The IdP's own sign-in page, then a redirect; or a bare status with no page if the IdP start fails | Audit records at the `Login` and `Callback` points [A4, A5, A11] |
+| 6 | The consent page, or a 400 error page | Nothing on success; an `Authorize` record tagged `auth_stale` if the sign-in is too old [A6] |
+| 7-8 | A redirect back to the client, a 400 or 403 error page, or the host's status | An `Authorize` record for every answer, allow or deny, with its tag; two when the code is then refused, the `Ok` record and the refusal [A7, A8, A11, S12] |
+| 9 | Whatever the client shows | A `Token` record for every request, granted or refused [A9, A11] |
+
+Footnotes (Altitude 1):
+
+- **A1** (box 1): `/authorize` is a route of the issuer router, `src/token.rs:225`, handled by `consent::authorize`, `src/consent.rs:865`. The router is nested at the issuer's path in `compose`, `src/lib.rs:402`.
+- **A2** (box 2): the client and redirect URI checks answer janiform's error page, `src/consent.rs:872-888`, its status 400 or, for a client metadata document, `err.status()`, `src/consent.rs:788` (503 for a transient fetch, a throttle or overload, `src/cimd/cache.rs:66-72`); an over-long `state` too, `src/consent.rs:890-901`. A repeated `client_id` or `redirect_uri` reads as missing, `src/consent.rs:440-443` and `458-460`, so it gets the error page too. Later faults redirect to the client: `invalid_request` (other repeated parameters, bad PKCE challenge or method), `src/consent.rs:906-920`; `unsupported_response_type`, `src/consent.rs:911`; `invalid_target`, `src/consent.rs:924`, `927`, `935`; `invalid_scope`, `src/consent.rs:932`, `938`. A full pending table answers a bare 503, no page and no redirect, `src/consent.rs:956-959`.
+- **A3** (box 3): the live-session read, `src/consent.rs:942`; "recently enough" is `fresh_enough` against the host's `max_auth_age`, `src/consent.rs:965`, defined at `src/consent.rs:677`. With no `max_auth_age` set, any live session counts, `src/consent.rs:678-680`; with one set, a missing `auth_time` is never fresh, `src/consent.rs:682`.
+- **A3, remembered consent**: `remembered`, `src/consent.rs:1012-1041`, never for a public client, `src/consent.rs:1020-1022`; the self-submitting page, `src/consent.rs:967`, built at `src/consent.rs:612`, whose script is `SUBMIT_SCRIPT`, `src/consent.rs:114`. Its form carries only `decision=allow`, `src/consent.rs:622`.
+- **A4** (box 4): `oidc.start`, called from `src/consent.rs:991`, defined `src/oidc.rs:640-681`: PKCE to the IdP, `src/oidc.rs:653`, `max_age` when the host requires freshness, `src/oidc.rs:655`, redirect with the login cookie, `src/oidc.rs:680`. If the start fails, the person gets a bare status, no page and no redirect: discovery failure answers 503, `src/consent.rs:978-984`; a full login table, `src/oidc.rs:664-668`, or a host `Reject` at the `Login` audit write, `src/oidc.rs:672-676`, returns `start`'s own non-303 answer, and the pending authorization is dropped, `src/consent.rs:991-998`.
+- **A5** (box 5): `callback`, `src/oidc.rs:722-851`; it continues to `{issuer}/consent` when the login was started by `/authorize`, `src/oidc.rs:837-843`, and sets the session cookie, `src/oidc.rs:847`.
+- **A6** (box 6): `consent_page`, `src/consent.rs:1051-1155`; its refusals are a 400 error page (no authorize cookie, no live session, pending gone or discarded, unknown client), `src/consent.rs:1053-1069` and `1113-1115`; the stale-sign-in refusal and its record, `src/consent.rs:1071-1095`, where a host `Reject` at the write gives the host's status instead, `src/consent.rs:1094` and `1253-1264`; the page itself, `src/consent.rs:1152-1153`.
+- **A7** (box 7): `consent_answer`, `src/consent.rs:1278`. Refusals before the decision is acted on are an error page: 403 for a foreign Origin, `src/consent.rs:1286-1295`; 400 for a forged form token, a bad decision, an unknown or expired pending authorization, no session, another person, or a stale sign-in, `src/consent.rs:1305-1353` and `1372-1377`. Deny, `src/consent.rs:1357-1370`. A host `Reject` at the `Ok` record's write answers the host's status, `src/consent.rs:1380-1383`, as it does at any refusal's record, `src/consent.rs:1253-1264`. The code-cap refusal, `src/consent.rs:1409-1423`, is any of three caps, the person's at this client, the person's across clients, or the client's across everyone, `src/grants.rs:1825-1830`; a store failure redirects with `server_error`, `src/consent.rs:1424-1430`.
+- **A8** (box 8): the code, `src/consent.rs:1385`, alive `CODE_TTL`, `src/consent.rs:103` (120 s), expiry set `src/consent.rs:1395`; the redirect back with `code`, `state` and `iss`, `src/consent.rs:1434-1438` and `src/consent.rs:466-474`.
+- **A9** (box 9): `/token`, `src/token.rs:222`, handler `src/token.rs:479`, the code grant at `src/token.rs:766-768` and `src/token.rs:1150-1248`; the answer body, `src/token.rs:641-652`.
+- **A10** (box 2, operator): a CIMD document that names another `client_id` makes `authorize` revoke every grant of that id before it answers the error page, `src/consent.rs:785-786`, in `revoke_changed_client`, `src/consent.rs:805-862`, which writes a `Revoke` record, `src/consent.rs:850-852` (the point's doc, `src/audit.rs:59-63`). A store failure there answers a 500 error page, `src/consent.rs:828`, and a host `Reject` at the write its own status, `src/consent.rs:858`.
+- **A11** (operator): audit points `Login`, `Callback`, `Token`, `Authorize`, `src/audit.rs:44-65`. `/token` writes at `Token`, `src/token.rs:1708-1714`; the consent answer at `Authorize`, `src/consent.rs:1177-1207`.
+
+---
+
+## Altitude 2: the authorization-code flow, as janiform implements it
+
+Four parties. Arrows run left to right in time order, top to bottom. Each
+message names the real route and the handler function in janiform that
+answers it. Numbers in square brackets are footnotes.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client app
+    participant B as Browser
+    participant J as janiform
+    participant I as Upstream IdP
+
+    C->>B: Redirect to /authorize with client_id, redirect_uri, S256 challenge, resource, scope, state [S1]
+    B->>J: GET {issuer}/authorize, handler consent::authorize [S1]
+    Note over J: Checks client, redirect_uri, state length, response_type=code, PKCE, one resource, scopes [S2]
+    Note over J: Holds a pending authorization, sets cookie __Host-janiform_authorize, lifetime LOGIN_TTL [S3]
+
+    alt No live session, or sign-in too old
+        J->>B: 303 to the IdP authorization URL, sets cookie __Host-janiform_login, handler Oidc::start [S4]
+        B->>I: Person signs in at the IdP
+        I->>B: IdP redirects to janiform's callback with code and state. Not janiform code
+        B->>J: GET /callback, handler oidc::callback [S5]
+        Note over J: Checks login cookie equals state, takes pending login, checks LOGIN_TTL [S5]
+        J->>I: Back-channel code exchange with janiform's own PKCE verifier [S6]
+        I-->>J: ID token
+        Note over J: Verifies ID token against the IdP keys and nonce, writes Callback audit, saves session with auth_time [S7]
+        J->>B: 303 to {issuer}/consent, sets __Host-janiform_session, clears login cookie [S8]
+    else Live session, fresh enough
+        J->>B: 303 to {issuer}/consent, or the self-submitting page if consent is remembered [S9]
+    end
+
+    opt Consent not remembered
+        B->>J: GET {issuer}/consent, handler consent::consent_page [S10]
+        J->>B: 200 consent page, form posts decision and token [S10]
+    end
+    Note over B,J: A remembered consent's page posts straight to POST /consent [S9]
+    B->>J: POST {issuer}/consent, decision=allow or deny, handler consent::consent_answer [S11]
+    Note over J: Origin, form token equals cookie, pending taken once, under LOGIN_TTL, same person, fresh enough [S11]
+    Note over J: Authorize audit written, then code made and stored by put_code, which may refuse at the caps [S12]
+    J->>B: 303 to redirect_uri with code, state, iss [S13]
+    B->>C: Client receives code at its redirect_uri
+
+    C->>J: POST {issuer}/token, grant_type=authorization_code, code, code_verifier, redirect_uri, client auth, handler token then authorization_code [S14]
+    Note over J: take_code reserves a Pending grant. Then client, redirect_uri, expiry, PKCE verifier, resource are checked [S15]
+    Note over J: Public client charged to issuance limit only now [S16]
+    Note over J: Token audit written, then activate_grant Pending to Active [S17]
+    J-->>C: 200 JSON access_token, token_type Bearer, expires_in, scope, maybe refresh_token [S18]
+```
+
+Footnotes (Altitude 2):
+
+- **S1**: route table, `src/token.rs:220-231`, `/authorize` at `src/token.rs:225`; handler `src/consent.rs:865-1003`. What the client puts in the URL is the client's business; the parameters named are the ones the handler reads, `src/consent.rs:872`, `880`, `889`, `910`, `914-919`, `923`, `930`.
+- **S2**: `src/consent.rs:872-938`. Redirect URI matching (exact, except a loopback IP literal's port), `src/consent.rs:392-404`.
+- **S3**: `Pending` built `src/consent.rs:944-955`, inserted `src/consent.rs:956`; cookie `src/consent.rs:960`; cookie name `src/consent.rs:87`; `LOGIN_TTL` `src/oidc.rs:42`.
+- **S4**: `src/consent.rs:976-1002` calls `Oidc::start`, `src/oidc.rs:640-681`; login cookie name `src/oidc.rs:39`. The IdP authorization URL comes from discovery (`src/oidc.rs:221`); no fixed IdP path is in janiform's code.
+- **S5**: route `/callback`, `src/oidc.rs:405`; handler `src/oidc.rs:722`; state-cookie check `src/oidc.rs:732`; single-use take `src/oidc.rs:736`; expiry `src/oidc.rs:739`, rule `src/oidc.rs:508-510`; IdP error `src/oidc.rs:742`.
+- **S6**: `src/oidc.rs:749-760`. The IdP's token endpoint is from discovery; not named in code.
+- **S7**: ID token verification `src/oidc.rs:780-790`; session record with `auth_time` `src/oidc.rs:793-806`; `Callback` audit write `src/oidc.rs:810`; session save `src/oidc.rs:820`.
+- **S8**: pending authorization bound to the person, `src/oidc.rs:839` and `src/consent.rs:364-386`; redirect and cookies `src/oidc.rs:837-850`.
+- **S9**: `src/consent.rs:964-972`.
+- **S10**: route `src/token.rs:226-229`; handler `src/consent.rs:1051`; page `src/consent.rs:1152-1153`; form fields `decision` and `token`, `src/consent.rs:181-183` (`ConsentView`) and `src/consent.rs:1148-1149`.
+- **S11**: `src/consent.rs:1278-1377`: Origin `1286-1295`, form token `1306-1313`, decision `1314-1323`, take `1325`, expiry `1334`, session `1341`, same person `1348-1353`, freshness `1372-1377`.
+- **S12**: audit write before the code, `src/consent.rs:1380`; `CodeRecord` `src/consent.rs:1386-1406`; `put_code` `src/consent.rs:1407`. If `put_code` then refuses, the `Ok` record stands and a second record follows, `code_capacity` or `grant_store`, `src/consent.rs:1409-1431`. So counting `Ok` `Authorize` records overcounts the codes issued.
+- **S13**: `src/consent.rs:1434-1438`; `iss` added in `to_client`, `src/consent.rs:471`.
+- **S14**: route `/token`, `src/token.rs:222`; `token` `src/token.rs:479`; dispatch `src/token.rs:766-768`; `authorization_code` `src/token.rs:1150`; public or confidential client, `src/token.rs:1157-1162`.
+- **S15**: `take_code` `src/token.rs:1175`; checks 3 to 7 `after_take`, `src/token.rs:1252-1287`; a refused check revokes the reserved grant, `src/token.rs:1192-1194`.
+- **S16**: `src/token.rs:1205-1222`. A confidential client was charged at authentication instead, `src/token.rs:1637`.
+- **S17**: `Token` audit `src/token.rs:526`; `activate_grant` `src/token.rs:577-598`.
+- **S18**: `src/token.rs:641-652`.
+
+---
+
+## Altitude 3: the states a sign-in passes through
+
+Four things have states: the **pending authorization** (janiform's memory
+of the `/authorize` request), the **pending login** (janiform's memory of a
+trip to the IdP), the **code**, and the **grant** (the lasting permission a
+redeemed code creates). Each is drawn as its own box below. Every state
+is a condition in the code; where its name is not an enum variant, the
+list below says what it stands for. Transitions cite the line that makes them.
+
+States are from the in-memory store (`src/grants.rs`). The SQLite and
+Postgres stores share its forgetting rule (`grant_forget`,
+`src/grants.rs:1426-1437`) and its caps; their own transitions were not
+traced line by line for this page.
+
+```mermaid
+stateDiagram-v2
+    direction TB
+    state "Pending authorization (in process)" as PA {
+        [*] --> Unbound: /authorize accepts, signed out [P1]
+        [*] --> Bound: /authorize accepts, signed in [P1]
+        [*] --> NotHeld: table full, 503 [P2]
+        Unbound --> Bound: callback or consent page names the person [P3]
+        Bound --> Discarded: another person signs in or opens the page [P4]
+        Unbound --> Gone: LOGIN_TTL passes [P5]
+        Bound --> Gone: LOGIN_TTL passes [P5]
+        Bound --> Taken: consent answer removes it, allow or deny [P6]
+        Unbound --> Taken: consent answer removes it, then refused no_session or principal_mismatch [P6]
+        Unbound --> Gone: IdP start fails [P7]
+        Bound --> Gone: IdP start fails, stale session [P7]
+    }
+
+    state "Pending login (in process)" as PL {
+        [*] --> Reserved: Oidc start [L1]
+        [*] --> LoginRefused: table full, too_many_pending [L1]
+        Reserved --> Held: Login audit write not rejected [L2]
+        Reserved --> [*]: Login audit write rejected, forgotten [L2]
+        Held --> Removed: first callback with its state and login cookie [L3]
+        Held --> [*]: LOGIN_TTL passed, swept when table full [L5]
+        Removed --> SessionMade: all callback checks pass [L4]
+        Removed --> CallbackRefused: login_expired, provider_error, id_token_invalid and so on [L4]
+    }
+
+    state "Authorization code (grant store)" as CODE {
+        [*] --> Live: put_code Stored [C1]
+        [*] --> RefusedByCaps: put_code AtCapacity [C2]
+        Live --> Redeemed: take_code Fresh, reserves a Pending grant [C3]
+        Live --> SpentAtGrantCap: take_code AtCapacity, code removed [C4]
+        Live --> ForgottenByRevocation: revoke_subject or revoke_client [C5]
+        Live --> Forgotten: expiry plus 60 s [C6]
+        Redeemed --> Redeemed: replay, take_code answers Redeemed, its grant revoked [C7]
+        Redeemed --> Forgotten: expiry plus 60 s [C6]
+    }
+
+    state "Grant (grant store)" as GRANT {
+        [*] --> Pending: take_code Fresh [G1]
+        Pending --> Active: activate_grant Activated [G2]
+        Pending --> Revoked: check fails, replay, audit rejected, revoke_subject or revoke_client [G3]
+        Active --> Revoked: replay, refresh-token reuse, /revoke, revoke_subject, revoke_client, or signing failed [G4]
+        Pending --> ForgottenGrant: code expiry plus 60 s [G5]
+        Active --> ForgottenGrant: after live_until and its absolute end [G5]
+        Revoked --> ForgottenGrant: may be forgotten at once [G5]
+    }
+```
+
+How to walk it: a sign-in that goes well goes PA `Bound` to `Taken`, PL
+`Held` to `SessionMade` (only if the person had to sign in at the IdP),
+CODE `Live` to `Redeemed`, GRANT `Pending` to `Active`. "Refused by caps"
+is CODE `RefusedByCaps`: no code ever exists, and the person is sent back
+to the client with `temporarily_unavailable`.
+
+Names in the diagram that are not enum variants in the code, and what they
+stand for: `Unbound` and `Bound` are `Pending.principal` being `None` or
+`Some`; `NotHeld`, `LoginRefused`, `RefusedByCaps` and `SpentAtGrantCap`
+are refusals in which nothing is stored; `Gone`, `Discarded`, `Taken`,
+`Removed`, `Forgotten`, `ForgottenByRevocation` and `ForgottenGrant` are
+removals from a map or table. The enum variants proper are `Shown::Live`,
+`Gone` and `Discarded` (`src/consent.rs:271-278`), `CodeSlot::Live` and
+`Redeemed` (`src/grants.rs:1342-1350`), and `GrantState::Pending`,
+`Active` and `Revoked` (`src/grants.rs:1459-1463`).
+
+There is no "expired" state for a code: an expired code stays `Live` in the
+map until 60 s past its expiry, is not counted toward the caps once
+expired (`src/grants.rs:1486`), and can still be taken `Fresh`, after which
+check 5 refuses it and revokes the grant (`src/token.rs:1262-1265`,
+`1192-1194`). The diagram shows this as the ordinary `Live` to `Redeemed`
+path followed by `Pending` to `Revoked`.
+
+Footnotes (Altitude 3):
+
+- **P1**: `src/consent.rs:944-956`, `principal: session.as_ref().map(...)` at `src/consent.rs:952`; the field `src/consent.rs:243-246`, in the `Pending` struct, `src/consent.rs:235-255`.
+- **P2**: `src/consent.rs:292-302` (bound `MAX_PENDING_AUTHORIZATIONS`, `src/consent.rs:92`), answered 503 at `src/consent.rs:956-959`.
+- **P3**: from the callback, `signed_in`, `src/consent.rs:364-386`, binding at `383`; from the page, `show`, `src/consent.rs:330-334`.
+- **P4**: `src/consent.rs:325-328` (page) and `src/consent.rs:376-381` (callback).
+- **P5**: `expired`, `src/consent.rs:258-260`; removed when found dead by the page, `src/consent.rs:320-323`, or swept when the table is full, `src/consent.rs:294-296`; refused as `pending_expired` by the answer, `src/consent.rs:1334-1339`.
+- **P6**: `take`, `src/consent.rs:309-311`, called at `src/consent.rs:1325`. The `Unbound --> Taken` arrow is inferred from `src/consent.rs:1341-1353` (the answer takes first and checks the person after); not exercised.
+- **P7**: `src/consent.rs:982` and `src/consent.rs:997`. A stale session reaches this path with a `Bound` entry: `principal` is set from any live session, `src/consent.rs:952`, and a session not fresh enough falls to `_ =>`, `src/consent.rs:977`.
+- **L1**: `src/oidc.rs:664-669`; the table bound, `src/oidc.rs:423-427`.
+- **L2**: `src/oidc.rs:672-680`. Only a host `Reject` drops the entry; a write that succeeds, no required audit, or a failed write the host answers `Proceed` all keep it, `src/oidc.rs:447-450` and `471-476`. The drop is `Reserved`'s, `src/oidc.rs:500-506`.
+- **L3**: login cookie equal to the state, `src/oidc.rs:732`; removal, `src/oidc.rs:736`.
+- **L4**: refusals `src/oidc.rs:739-790`; session `src/oidc.rs:820-850`.
+- **L5**: expired entries are swept only when the table is full, `src/oidc.rs:423-425` (expiry rule `src/oidc.rs:508-510`); an expired entry a callback finds first is removed and refused `login_expired`, `src/oidc.rs:736-740`. No other sweep was found in `src/oidc.rs`.
+- **C1**: `src/grants.rs:1832-1833` (memory); `src/sqlite/grants.rs:665-693` (SQLite).
+- **C2**: `src/grants.rs:1825-1830` (memory); `src/sqlite/grants.rs:657-662` (SQLite); `src/postgres/grants.rs:689` (Postgres); answered at `src/consent.rs:1409-1423`.
+- **C3**: `src/grants.rs:1856-1901`, tombstone `src/grants.rs:1873-1879`.
+- **C4**: `src/grants.rs:1864-1871`; answered `grant_capacity`, `src/token.rs:1178`.
+- **C5**: `src/grants.rs:2085-2090` (subject) and `src/grants.rs:2128-2131` (client); a later take then finds `Unknown`, doc `src/grants.rs:291-294`.
+- **C6**: `forget_dead`, `src/grants.rs:1466-1474`; the 60 s is `ASSERTION_KEPT_AFTER_EXP`, `src/grants.rs:36`, equal to `EXP_ALLOWANCE`, `src/bearer.rs:644`.
+- **C7**: `src/grants.rs:1853-1855`; janiform revokes the first grant, `src/token.rs:1179-1186`, answered `code_reused`.
+- **G1**: `src/grants.rs:1884-1897`, `until` = code expiry plus 60 s at `src/grants.rs:1890`.
+- **G2**: `src/grants.rs:1922-1938`; called `src/token.rs:577-583`.
+- **G3**: `abandon`, `src/token.rs:1297-1305`, called at `src/token.rs:529`, `594`, `1193`, `1215`; a replay, `src/token.rs:1183`; `revoke`, `src/grants.rs:1577-1584`. An activation finding `Revoked` answers `grant_revoked`, `src/token.rs:584-589`. `revoke_subject` and `revoke_client` revoke every grant of theirs not already `Revoked`, `Pending` included, `src/grants.rs:2072-2081` and `2120-2135`.
+- **G4**: replay `src/token.rs:1183`; refresh-token reuse `src/token.rs:863-869`; `/revoke` with a refresh token `src/token.rs:1064`; signing failed `src/token.rs:660`; `revoke_subject` `src/grants.rs:2062-2092` (host call `src/lib.rs:555-565`); `revoke_client` `src/grants.rs:2112-2138`, called when a CIMD document names another id, `src/consent.rs:811`. The refresh-rotation reuse inside the store is documented at `src/grants.rs:366-368`; its store code was not traced.
+- **G5**: `grant_forget`, `src/grants.rs:1426-1437`; swept by `forget_dead_grants`, `src/grants.rs:1510-1518`.
+
+---
+
+## The numbers
+
+All defaults; the host can change most of them. "Store default" means the
+grant store's constructor sets it, not `Config`.
+
+| What | Value | Set at | Used or enforced at |
+|---|---|---|---|
+| Live codes per person at one client (D54) | 20 | `src/grants.rs:1272` `DEFAULT_PRINCIPAL_CODE_CAP` | memory `src/grants.rs:1667`, `1825`; SQLite default `src/sqlite/grants.rs:74`, check `657`; Postgres default `src/postgres/grants.rs:68`, check `689` |
+| Live codes per person across all clients (D57) | 100 | `src/grants.rs:1280` `DEFAULT_PRINCIPAL_TOTAL_CODE_CAP` | memory `src/grants.rs:1671-1672`, `1826`; SQLite default `src/sqlite/grants.rs:75`; Postgres default `src/postgres/grants.rs:69` |
+| Live codes per client, all people | 1,000 | `src/grants.rs:1265` `DEFAULT_CODE_CAP` | memory `src/grants.rs:1659`, `1827`; SQLite `src/sqlite/grants.rs:71`; Postgres `src/postgres/grants.rs:65` |
+| Live grants: two separate caps, per person across all clients, and per client across all people; none per (person, client) pair | 100,000 each | `src/grants.rs:1285` `DEFAULT_GRANT_CAP` | memory `src/grants.rs:1659`, counted `1604-1613`, checked `1864-1865`; SQLite `src/sqlite/grants.rs:72`, `751`; Postgres `src/postgres/grants.rs:66`, `801` |
+| Host override of the two person caps | setter | memory `src/grants.rs:1644`, `1653`; SQLite `src/sqlite/grants.rs:99`, `106`; Postgres `src/postgres/grants.rs:93`, `100` | a total cap below the per-client cap is allowed and binds first, `src/grants.rs:1651-1652` |
+| Issuance rate, whole deployment (`I`) | 100 token requests per second | `src/config.rs:297` `DEFAULT_ISSUANCE_RATE` | applied `src/config.rs:394`; bucket `src/issuer.rs:582-585` |
+| Issuance burst, whole deployment (`B`) | 1,000 at once | `src/config.rs:302` `DEFAULT_ISSUANCE_CAPACITY` | applied `src/config.rs:395`; bucket `src/issuer.rs:582-585` |
+| Share of each client, or of each person for CIMD clients (D57) | 1/10 of rate and burst: 100 at once, 10 per second | `src/config.rs:308` `DEFAULT_CLIENT_SHARE = (1, 10)` | applied `src/config.rs:396`; computed `src/issuer.rs:569-571` and `586-591`; one bucket size for both kinds of share, `src/grants.rs:98-105`; which share is charged, `src/token.rs:1207-1213` |
+| Code lifetime | 120 s | `src/consent.rs:103` `CODE_TTL` | `src/consent.rs:1395` |
+| Pending authorization and pending login lifetime | 600 s | `src/oidc.rs:42` `LOGIN_TTL` | `src/consent.rs:258-260`, `src/oidc.rs:508-510` |
+| Kept after expiry (code tombstone, Pending grant) | 60 s | `src/bearer.rs:644` `EXP_ALLOWANCE`, as `src/grants.rs:36` | `src/grants.rs:1469-1473`, `1890` |
+| Pending authorizations at once, one instance | 10,000 | `src/consent.rs:92` | `src/consent.rs:294-301` |
+| Pending logins at once, one instance | 10,000 | `src/oidc.rs:47` | `src/oidc.rs:423-427` |
+| Longest `state` | 512 bytes | `src/consent.rs:98` | `src/consent.rs:890` |
+| Access token lifetime | 5 min | `src/config.rs:281` | expiry set `src/issuer.rs:516`; reported as `expires_in`, `src/token.rs:646` |
+| Refresh token lifetime | 7 days | `src/config.rs:311` | `src/token.rs:575` |
+| Grant absolute lifetime | 30 days | `src/config.rs:314` | `src/token.rs:574` |
+
+Session lifetime (`session_ttl`, `src/config.rs:110`): no default constant
+found in code; it is a required field of `Config`, not checked further.
+
+Where the earlier notes pointed: `src/config.rs:273-284` at `140ef09` is
+the end of the `ConfigError` enum and the access-token and key-rotation
+defaults, not the code caps; `src/token.rs:736-741` is `new_refresh`, the
+refresh token's shape. The code caps live in `src/grants.rs:1262-1285`, and
+the issuance defaults in `src/config.rs:290-308`.
