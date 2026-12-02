@@ -1,18 +1,24 @@
 # Janiform sign-in, at three altitudes
 
-Source: `lacuna/janiform` at `140ef09`. Every path below is relative to the
-repository root, and every `file:line` was read at that commit. Where the
-code does not show something, the page says "not found in code".
+This page follows a person signing in to an app through janiform, and tells
+it three times, each time from closer in. The first telling is the whole trip
+in nine steps, and the one box where every way of stopping ends. The second
+shows the messages that pass between the browser, the app, janiform and the
+identity provider, and names the code that answers each one. The third follows
+what janiform keeps in memory along the way, and the states each of those
+things passes through. A table of the limits and timeouts comes near the end.
 
-Words used throughout:
+A few words come up again and again. The person is whoever is signing in, in
+a browser. The client is the app they are signing in to, an MCP client for
+example. Janiform is the authorization server in the middle, answering on
+routes under its issuer path. The IdP, the identity provider, is the service
+janiform asks to say who the person is, such as Dex or Google. The operator is
+whoever runs janiform, and sees its audit records and log lines but never the
+person's screen.
 
-- **person**: whoever is signing in, using a browser.
-- **client**: the app the person is signing in to (an MCP client, say).
-- **janiform**: the authorization server, serving routes under its issuer path.
-- **IdP**: the upstream identity provider (Dex, Google, and so on) janiform
-  asks to say who the person is.
-- **operator**: whoever runs janiform; they see audit records and log lines,
-  never the person's screen.
+Everything here was read from the code at commit `140ef09`, and file paths
+are relative to the repository root. Where the code does not show something,
+the page says "not found in code".
 
 ---
 
