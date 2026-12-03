@@ -81,6 +81,7 @@ mod keys;
 mod layer;
 mod oidc;
 mod own_keys;
+mod pending;
 mod policy;
 #[cfg(feature = "postgres")]
 mod postgres;
@@ -138,6 +139,11 @@ pub use layer::{
     RequirePrincipalService, SESSION_COOKIE,
 };
 pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS};
+pub use pending::{
+    AuthorizationRequest, ClientDocument, MemoryPendingStore, PendingAuthorization, PendingBind,
+    PendingKey, PendingKind, PendingLogin, PendingMark, PendingPrincipal, PendingPut, PendingRow,
+    PendingSecret, PendingStore, PendingStoreError, PendingTake,
+};
 pub use policy::contract::policy_store_contract;
 pub use policy::{
     MemoryPolicyStore, Policies, PolicyError, PolicyStore, PolicyStoreError, Probe, ReplaceError,

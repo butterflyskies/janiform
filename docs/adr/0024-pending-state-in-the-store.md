@@ -1,7 +1,10 @@
 # ADR-0024: Pending logins and pending authorizations in the store: one pending store, a deployment-wide cap, a lifetime the store enforces, and no start on a failed write
 
 ## Status
-Accepted (janiform#147), on 2026-12-03, as written. Not built.
+Accepted (janiform#147), on 2026-12-03. Q4 amended on 2026-12-03
+(janiform#150): a row's fields are public, and `Bound` carries the row.
+The trait and its memory store are built (janiform#150); the routes and
+the SQL stores are not.
 ADR-0021 D93 is **Decided**: pending logins and pending authorizations
 move from each instance's memory into the stores, so any instance can
 finish a flow another started. D93 left three answers to the design
@@ -244,9 +247,9 @@ One new host-supplied trait (names provisional), held as
 each backend janiform ships (ADR-0021 D90).
 
 ```
-put(key, row, lifetime)     -> Created | AtCapacity
+put(key, row, lifetime)     -> Created | AtCapacity | Exists
 take(key)                   -> Taken(row) | Expired | Unknown
-bind(key, who)              -> Bound | Discarded | Gone
+bind(key, who)              -> Bound(row) | Discarded | Gone
 mark_stale(key)             -> First | Already | Gone
 unmark_stale(key)
 remove(key)
@@ -276,6 +279,25 @@ remove(key)
   authorization (the request as `/authorize` accepted it, its
   principal, its stale mark, and for a client registered by metadata
   document, the document as validated).
+- **A row's fields are public,** as a `CodeRecord`'s are (ADR-0012), so a
+  host-written store holds every part of a row in a form of its own
+  choosing, as columns or an encoding of its own. The store reads only
+  the key, the kind, the principal and the stale mark, and hands every
+  other field back as it was put. The metadata document is held as the
+  facts the flow reads after `/authorize` (the client's name, its
+  redirect URIs, and whether it lists `refresh_token`), in a public
+  type of their own; the validated document type stays janiform's. The
+  nonce and the verifier are wrapped so that `Debug` shows neither.
+- **`Bound` carries the row as the bind left it.** The consent page
+  binds before it shows anything, and shows the request it bound, so
+  its bind is also its read, in the same step; the trait has no read
+  that changes nothing.
+- **A put under a key already held answers `Exists`** and leaves the
+  held row as it was. A key is the digest of a fresh random value, so a
+  second put under it comes only from a bug, and a replace would clear
+  a bound row's principal and stale mark: the overwrite `bind` refuses
+  (D18a, D44), reached through `put`. A store builds it as a plain
+  insert whose key conflict is the answer.
 - **Errors** are a `PendingStoreError`, as `StoreError` is for
   sessions; the routes answer as in Q3.
 - **The memory store** keeps today's two tables behind the trait, one
@@ -452,6 +474,16 @@ cycles, which is one reason the model states no liveness property.
   cross two stores with no transaction between them.
 - **Two new traits, one per kind.** Twice the contract suites for one
   lifecycle (Q4).
+- **An opaque row: janiform encodes what the store need not read, and
+  the trait hands over bytes.** A host store would hold one blob and
+  never meet a new field. But the store must still read the principal
+  and the stale mark, so a row would be two forms at once; the
+  encoding would be a second format for janiform to keep readable
+  across a deployment whose instances run different versions, with a
+  failure, an undecodable row, that no answer of the trait has; and a
+  schema change would no longer be a schema version (ADR-0021 D91).
+  Public fields cost a host store a Break for each field added, as
+  `CodeRecord`'s do (Q4).
 - **A cap per instance, kept in the store.** Today's arithmetic, but
   anyone can reach any instance, and a row written on a full instance
   can still be finished anywhere.

@@ -7,6 +7,28 @@ release has to change.
 ## Unreleased
 
 ### Added
+- `PendingStore`, a fifth host-supplied store trait, for pending logins
+  and pending authorizations (#150; ADR-0024 Q4), and
+  `MemoryPendingStore` behind it. A row is named by a `PendingKey`, a
+  kind and the SHA-256 of the login's `state` or the pending
+  authorization's id, never the value. `put(key, row, lifetime)`
+  answers `Created`, `AtCapacity` or `Exists` (a live row is already
+  held under the key, and is left unchanged); `take` answers `Taken(row)`,
+  `Expired` or `Unknown`; `bind` answers `Bound(row)`, `Discarded` or
+  `Gone`; `mark_stale` answers `First`, `Already` or `Gone`;
+  `unmark_stale` and `remove` answer nothing; each can fail with
+  `PendingStoreError`. No call is given a clock reading: the store
+  stamps `expires_at` from its own clock, and every call removes every
+  row of either kind dead at its `now` (Q2). A row is a `PendingRow`,
+  a `PendingLogin` or a `PendingAuthorization`, with public fields, so
+  a host-written store holds it in a form of its own choosing; the
+  nonce and the PKCE verifier are `PendingSecret`s, whose `Debug` shows
+  neither. `MemoryPendingStore::new(clock)` reads the host's clock, and
+  caps each kind at `MAX_PENDING_LOGINS` and
+  `MAX_PENDING_AUTHORIZATIONS` unless `with_caps` sets others (Q1); a
+  put at a cap is refused, and no live row is removed to make room.
+  Nothing calls the store yet: `/login`, `/authorize` and the consent
+  page keep their own tables. Provisional.
 - `SessionStore::sessions_of(issuer, subject)`, a lookup of a person's
   sessions (#122; ADR-0021 D90, card P2): the digests of every session
   stored for that person, in one read, never their ids (D92), so a host

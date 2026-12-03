@@ -480,6 +480,12 @@ src/check.rs      Action, Resource, EntityRef, FactValue, Facts (entity_of), Dec
                   Checked, CheckError; principal-to-Cedar mapping, evaluate (deny on
                   error); Janiform::with_policies(), Janiform::check() and its audit
                   event and record
+src/pending.rs    PendingStore trait (put, take, bind, mark_stale, unmark_stale, remove;
+                  no call given a clock reading), PendingKey (a kind and a SHA-256
+                  digest, never the bearer value), PendingRow (PendingLogin,
+                  PendingAuthorization), its answers, PendingStoreError,
+                  MemoryPendingStore (the host clock, with_caps, every call removes
+                  the dead) (ADR-0024 Q1, Q2, Q4)
 src/policy.rs     Policies (parse: strict validation, reserved Janiform namespace;
                   policy_source, schema_source), PolicyError, PolicyStore trait
                   (current, replace), PolicyStoreError, MemoryPolicyStore (ArcSwap;
@@ -500,7 +506,8 @@ docs/runbooks/    operator and integrator runbooks, one per deployment shape
 docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (proposed, #25);
                   ADR-0019 to ADR-0023 (proposed: the SQLite store, the management
                   surface, what a shipped store keeps, the policy store's write side,
-                  backup export and import); ADR-0024 (accepted, not built:
+                  backup export and import); ADR-0024 (accepted; the trait and its
+                  memory store are built, the routes and the SQL stores are not:
                   pending logins and authorizations in the store)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),
@@ -516,7 +523,7 @@ CHANGELOG.md      public API changes, newest first, with a Breaks section
 ### 3.1 Public seams
 
 - **Host-supplied traits**: `SessionStore`, `AuditSink`, `OnAuditFailure`,
-  `Clock`, `PolicyStore`, `SigningKeyStore` and `GrantStore`. Janiform holds them as `Arc<dyn Trait>`, so
+  `Clock`, `PolicyStore`, `SigningKeyStore`, `GrantStore` and `PendingStore`. Janiform holds them as `Arc<dyn Trait>`, so
   they must stay dyn-compatible. Async methods return `BoxFut<'_, T>`, not `async fn`
   (`src/lib.rs` doc on `BoxFut`). `tests/dyn_compat.rs` "failing to compile
   is the failure". Every host trait is `Send + Sync + 'static`.
