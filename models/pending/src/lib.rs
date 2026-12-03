@@ -702,8 +702,7 @@ impl PendingModel {
                 out.push(Action::Drop { at });
                 continue;
             }
-            for flow in 0..c.flows() {
-                let b = s.browsers[flow];
+            for (flow, &b) in s.browsers.iter().enumerate().take(c.flows()) {
                 match b.leg {
                     Leg::Idle if c.is_authorization(flow) => {
                         for under in [None, Some(c.people[0])] {
