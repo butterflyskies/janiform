@@ -550,7 +550,7 @@ cargo build
 export JANIFORM_DEX_BIN="$(scripts/fetch-dex.sh)"   # needed by the OIDC tests (README.md)
 cargo test                                            # or, as CI does:
 cargo nextest run --workspace --no-fail-fast
-cargo fmt -- --check
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --no-deps                                   # must print no "warning:"
 cargo deny check                                      # advisories, bans, licenses, sources
@@ -582,7 +582,7 @@ cargo deny check                                      # advisories, bans, licens
   janiform-pending-model` runs it (about 15 seconds in a debug build),
   and so does any command with `--workspace`, as CI's are.
 - **CI** (`.forgejo/workflows/ci.yml`) runs on every pull request and on
-  pushes to `main`, using stable Rust: `cargo fmt -- --check`, then
+  pushes to `main`, using stable Rust: `cargo fmt --all -- --check`, then
   `cargo clippy --workspace --all-targets -- -D warnings`, then fetch Dex,
   then `cargo nextest run --workspace --no-fail-fast`, then
   `cargo-deny check`. All of them must pass. Third-party actions are pinned
