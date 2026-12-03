@@ -1,0 +1,19 @@
+[package]
+name = "janiform-pending-model"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "A checked model of janiform's pending logins and pending authorizations in a shared store (ADR-0024)."
+rust-version = "1.95"
+publish = false
+
+# The model itself has no dependencies, so a later oracle test in janiform
+# can depend on it without building the checker. It never depends on
+# janiform: the oracle never calls the code under test (ADR-0003).
+[dependencies]
+
+[dev-dependencies]
+# The model checker that explores every interleaving within the bounds.
+# MIT. Pinned exactly: a checker whose search changes between versions
+# would change the recorded counterexample lengths (ADR-0024).
+stateright = "=0.31.0"

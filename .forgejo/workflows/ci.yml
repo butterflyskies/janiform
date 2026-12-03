@@ -50,7 +50,7 @@ jobs:
           components: clippy, rustfmt
 
       - name: Check formatting
-        run: cargo fmt -- --check
+        run: cargo fmt --all -- --check
 
       # The default features are `sqlite` alone (ADR-0019 D78), so this
       # also shows the shared SQL code builds without `postgres`.

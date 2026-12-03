@@ -49,6 +49,12 @@ sqlx = { version = "0.9.1", optional = true, default-features = false, features 
 # does.
 url = { version = "2.5.8", optional = true }
 
+# The model of pending logins and authorizations in a shared store
+# (ADR-0024) is its own crate, so its checker is a dependency of the model
+# alone, never of janiform, and the model cannot call janiform's code.
+[workspace]
+members = [".", "models/pending"]
+
 [features]
 # The embedded store is on unless a host sets `default-features = false`
 # (ADR-0019 D78); CI builds once without it.
