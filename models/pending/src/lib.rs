@@ -24,7 +24,7 @@
 //! interleave in every order.
 //!
 //! Each store call is one linearizable step, which is the contract
-//! ADR-0024 proposes for the trait. A store call may fail: the store is
+//! ADR-0024 sets for the trait. A store call may fail: the store is
 //! up, down (a call changes nothing and fails), or committing then
 //! failing (a call takes effect and the caller is told it failed, as a
 //! connection lost after the commit).
@@ -40,8 +40,8 @@
 //! # Rules and their sources
 //!
 //! Every rule cites what it encodes (ADR-0003, "The oracle cites its
-//! source"). Rules marked ADR-0024 are proposals that the maintainer has
-//! not decided.
+//! source"). Rules marked ADR-0024 are that ADR's decisions, accepted;
+//! janiform does not build them yet.
 //!
 //! - A login's row is written before the browser is sent to the
 //!   provider, and the browser is sent only once the write is
@@ -288,7 +288,7 @@ pub enum Mark {
     Gone,
 }
 
-/// The store every instance shares: the operations ADR-0024 proposes,
+/// The store every instance shares: the operations ADR-0024 decides,
 /// each one linearizable. Each takes `now`, the store's own clock at that
 /// call; no instance's clock is read.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

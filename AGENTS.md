@@ -498,10 +498,10 @@ docs/authorization-server.md  design for #25 (janiform issues access tokens);
                   built through increment 5, increment 6 in progress
 docs/runbooks/    operator and integrator runbooks, one per deployment shape
 docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (proposed, #25);
-                  ADR-0019 to ADR-0024 (proposed: the SQLite store, the management
+                  ADR-0019 to ADR-0023 (proposed: the SQLite store, the management
                   surface, what a shipped store keeps, the policy store's write side,
-                  backup export and import, pending logins and authorizations in
-                  the store)
+                  backup export and import); ADR-0024 (accepted, not built:
+                  pending logins and authorizations in the store)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),
                   no dependencies and none on janiform; tests/checked.rs runs it

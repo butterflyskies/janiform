@@ -1,12 +1,12 @@
 # ADR-0024: Pending logins and pending authorizations in the store: one pending store, a deployment-wide cap, a lifetime the store enforces, and no start on a failed write
 
 ## Status
-Proposed (janiform#147). Not built. ADR-0021 D93 is **Decided**:
-pending logins and pending authorizations move from each instance's
-memory into the stores, so any instance can finish a flow another
-started. D93 left three answers to the design that builds it, and
-ADR-0021's Consequences left a fourth, the trait. This ADR proposes all
-four. Every answer below is proposed; the maintainer decides.
+Accepted (janiform#147), on 2026-12-03, as written. Not built.
+ADR-0021 D93 is **Decided**: pending logins and pending authorizations
+move from each instance's memory into the stores, so any instance can
+finish a flow another started. D93 left three answers to the design
+that builds it, and ADR-0021's Consequences left a fourth, the trait.
+This ADR gives all four, Q1 to Q4 below.
 
 The executable part is a checked model, `models/pending`
 (`janiform-pending-model`), written before any store code. It is
@@ -84,7 +84,7 @@ routing.
   store, not only skipped by the reader.
 - What the two routes do when the store cannot be written: no login
   starts on a state that was not saved.
-- Proposed with D93, as what it means in the code: a pending
+- Set out with D93, as what it means in the code: a pending
   authorization is written more than once (the callback's bind, the
   stale mark), and taking a row to finish it is single use across
   instances.
@@ -94,7 +94,6 @@ routing.
 ## Decision
 
 ### Q1. The bound: a cap per kind, counted across the deployment, refused with 503
-Proposed:
 
 - **The cap is the store's, and counts the whole deployment.** At most
   `MAX_PENDING_LOGINS` live pending logins and
@@ -126,7 +125,6 @@ now holds for the deployment. Per-client rate limiting in front of
 `/login` and `/authorize` stays the host's (ADR-0005).
 
 ### Q2. The lifetime: the store's clock, the row carries its death, and every store call removes the dead
-Proposed:
 
 - **One clock, the store's.** The store stamps a row's death and
   judges it by its own clock, and no instance's clock enters either:
@@ -191,7 +189,6 @@ contract test can check after any call. The cost is a delete that
 usually deletes nothing, on a route that already writes.
 
 ### Q3. A failed write: no route sends anyone on from a row that was not saved
-Proposed:
 
 - **`/login`:** the login's row is written before the audit record and
   before the redirect, as today (ADR-0006, "record the pending login,
@@ -242,7 +239,7 @@ starting it only sends a person to the provider to be refused on the
 way back. A 503 says what is true: try again.
 
 ### Q4. The trait: a fifth store trait, `PendingStore`, holding both kinds
-Proposed: one new host-supplied trait (names provisional), held as
+One new host-supplied trait (names provisional), held as
 `Arc<dyn PendingStore>`, returning `BoxFut`, with one implementation in
 each backend janiform ships (ADR-0021 D90).
 
@@ -424,7 +421,7 @@ cycles, which is one reason the model states no liveness property.
 
 ## Alternatives considered
 - **Each caller's clock, with `now` passed to every call.** The
-  design this ADR first proposed. Every instance would sweep every
+  design of this ADR's first draft. Every instance would sweep every
   row dead by its own clock, so one instance whose clock runs ahead by δ
   shortens every instance's rows by δ, and one far ahead (a day, after
   a bad restore of its real-time clock) empties the table on each call
