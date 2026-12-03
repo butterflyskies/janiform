@@ -29,7 +29,11 @@
 //! failing (a call takes effect and the caller is told it failed, as a
 //! connection lost after the commit).
 //!
-//! Time moves in whole ticks; a row lives `ttl` ticks. Nothing here is
+//! Time moves in whole ticks; a row lives `ttl` ticks. The clock is the
+//! store's (ADR-0024 Q2): the store stamps a row's death and judges it by
+//! its own clock, so the instances' clocks, and any skew between them,
+//! play no part in this protocol, and one clock is the protocol as
+//! specified rather than a simplification of it. Nothing here is
 //! random: the 256-bit ids of the real code are the flow's index, since
 //! two flows never share an id.
 //!
@@ -51,19 +55,24 @@
 //! - A store that cannot be written makes `/login` and `/authorize`
 //!   answer 503, with no cookie and no redirect (ADR-0024).
 //! - A row is dead at its creation plus `ttl` (`LOGIN_TTL`; `expired` in
-//!   `src/oidc.rs` and `src/consent.rs`: `now >= started + LOGIN_TTL`).
-//! - Every store call removes every row dead at the `now` it is given,
-//!   in the same step (ADR-0024; ADR-0021 D93, "an expired row is removed
-//!   by the store and not only skipped by the reader").
+//!   `src/oidc.rs` and `src/consent.rs`: `now >= started + LOGIN_TTL`),
+//!   both read on the store's clock (ADR-0024).
+//! - Every store call removes every row dead at its own `now`, in the
+//!   same step (ADR-0024; ADR-0021 D93, "an expired row is removed by the
+//!   store and not only skipped by the reader").
 //! - Taking a row to finish it is single use: of two calls, one gets the
 //!   row (ADR-0005, check 2; `consent_answer` check 3; ADR-0021 D93).
-//! - A dead row is never handed out; taking one answers `Expired`, so the
-//!   callback can still say `login_expired` (ADR-0005, check 3).
+//! - A dead row is never handed out; taking one the store still holds
+//!   answers `Expired`, so the callback says `login_expired` (ADR-0005,
+//!   check 3). One another call has already removed answers `Unknown`,
+//!   and the callback says `unknown_state` (ADR-0024).
 //! - The callback of a login `/authorize` started tells the pending
 //!   authorization who signed in: bound if it was bound to no one, kept
 //!   if bound to that person, discarded if bound to another (D18a,
 //!   `SignedIn for Authorizations` in `src/consent.rs`). The consent page
-//!   makes the same call before it shows the page (D44, `show`).
+//!   makes the same call before it shows the page (D44, `show`). A
+//!   callback whose bind fails answers 503 and signs no one in, rather
+//!   than continuing to the page with the row unbound (ADR-0024).
 //! - The consent page marks a stale refusal as recorded before it writes
 //!   the record, once per pending authorization, and clears the mark when
 //!   the write fails (D53, `first_stale` and `stale_unrecorded`).
@@ -114,6 +123,13 @@ pub struct Row {
     pub principal: Option<Person>,
     /// A pending authorization's stale-refusal mark (D53).
     pub stale_recorded: bool,
+    /// The first person the pending authorization was bound to: the one
+    /// it was started under, or the first it was bound to later. Set by
+    /// the model after each step from `principal`, never by the store and
+    /// never read by it: a record for the properties that a store bug
+    /// cannot rewrite. The real store has no such field; an oracle
+    /// comparing rows ignores it.
+    pub first_bound: Option<Person>,
 }
 
 impl Row {
@@ -152,6 +168,9 @@ pub enum Fault {
     SplitBound,
     /// The stale mark is a read, then a write in a second call.
     SplitStaleMark,
+    /// Binding a pending authorization bound to another person rebinds it
+    /// to the caller instead of discarding it.
+    BindOverwrites,
 }
 
 /// The bounds of one model.
@@ -270,7 +289,8 @@ pub enum Mark {
 }
 
 /// The store every instance shares: the operations ADR-0024 proposes,
-/// each one linearizable and each given the host clock's `now`.
+/// each one linearizable. Each takes `now`, the store's own clock at that
+/// call; no instance's clock is read.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Store {
     /// Every row held, of both kinds.
@@ -359,6 +379,10 @@ impl Store {
                 Bind::Bound
             }
             Some(p) if p == who => Bind::Bound,
+            Some(_) if f == Some(Fault::BindOverwrites) => {
+                row.principal = Some(who);
+                Bind::Bound
+            }
             Some(_) => {
                 self.rows.remove(&key);
                 Bind::Discarded
@@ -546,11 +570,15 @@ pub enum Answer {
 /// Nothing here feeds back into the steps.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct History {
-    /// Every key the store has held.
-    pub saved: BTreeSet<Key>,
+    /// Every key whose write the store acknowledged to the request that
+    /// made it.
+    pub acked: BTreeSet<Key>,
     /// Every key whose browser was sent on: to the provider for a login,
     /// and for a pending authorization, to the provider with its cookie.
     pub sent_on: BTreeSet<Key>,
+    /// A browser was sent on with a row the store no longer held: it died
+    /// and was removed between its write and the redirect.
+    pub sent_on_gone: bool,
     /// How many calls got each row to finish it.
     pub taken: BTreeMap<Key, u8>,
     /// A row was handed out to finish when it was dead.
@@ -566,13 +594,23 @@ pub struct History {
     pub saw_expired: bool,
     /// A pending authorization was discarded for another person.
     pub saw_discard: bool,
+    /// Keys a browser was sent on with that a call removed while dead,
+    /// other than by a take that answered `Expired` for them.
+    pub removed_dead: BTreeSet<Key>,
+    /// A take answered `Unknown` for a row another call removed when it
+    /// died.
+    pub saw_unknown_after_sweep: bool,
+    /// An authorization finished for someone other than its row's
+    /// [`Row::first_bound`].
+    pub finished_for_another: bool,
 }
 
 /// The whole model state: the store, the instances' requests in flight,
 /// the browsers and the clock.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct State {
-    /// The host clock, shared by every instance (ADR-0004).
+    /// The store's clock, the only clock the protocol reads (ADR-0024
+    /// Q2).
     pub now: Tick,
     /// The shared store.
     pub store: Store,
@@ -787,8 +825,11 @@ impl PendingModel {
                 self.resume(&mut n, at, req, ok)
             }
         };
-        let held: Vec<Key> = n.store.rows.keys().copied().collect();
-        n.history.saved.extend(held);
+        for row in n.store.rows.values_mut() {
+            if row.first_bound.is_none() {
+                row.first_bound = row.principal;
+            }
+        }
         Some((n, answer))
     }
 
@@ -832,7 +873,8 @@ impl PendingModel {
     }
 
     /// One store call at `n.now`: its result, or `None` when the call
-    /// failed. A call that took effect is recorded in `last_call`.
+    /// failed. A call that took effect is recorded in `last_call`, and the
+    /// dead rows it removed in `removed_dead`.
     fn call<T>(
         &self,
         n: &mut State,
@@ -840,18 +882,26 @@ impl PendingModel {
     ) -> Option<T> {
         let now = n.now;
         let f = self.config.fault;
+        if n.store.health == Health::Down {
+            return None;
+        }
+        let dead: Vec<Key> = n
+            .store
+            .rows
+            .iter()
+            .filter(|(_, r)| r.dead_at(now))
+            .map(|(k, _)| *k)
+            .collect();
+        let t = op(&mut n.store, now, f);
+        n.history.last_call = Some(now);
+        for k in dead {
+            if n.history.sent_on.contains(&k) && !n.store.rows.contains_key(&k) {
+                n.history.removed_dead.insert(k);
+            }
+        }
         match n.store.health {
-            Health::Down => None,
-            Health::Up => {
-                let t = op(&mut n.store, now, f);
-                n.history.last_call = Some(now);
-                Some(t)
-            }
-            Health::CommitsThenFails => {
-                op(&mut n.store, now, f);
-                n.history.last_call = Some(now);
-                None
-            }
+            Health::CommitsThenFails => None,
+            _ => Some(t),
         }
     }
 
@@ -861,6 +911,7 @@ impl PendingModel {
             expires: n.now.saturating_add(self.config.ttl),
             principal,
             stale_recorded: false,
+            first_bound: principal,
         }
     }
 
@@ -884,7 +935,10 @@ impl PendingModel {
             };
         }
         match self.call(n, |st, now, f| st.put(key, row, bound, now, f)) {
-            Some(Put::Created) => Wrote::Created,
+            Some(Put::Created) => {
+                n.history.acked.insert(key);
+                Wrote::Created
+            }
             Some(Put::AtBound) => self.at_bound(n, key.0),
             None => Wrote::Failed,
         }
@@ -936,9 +990,15 @@ impl PendingModel {
     /// 303 to the provider: the browser carries the login's state, and
     /// for `/authorize` the pending authorization's id.
     fn redirect(&self, n: &mut State, flow: Flow) -> Option<Answer> {
-        n.history.sent_on.insert((Kind::Login, flow));
+        let mut keys = vec![(Kind::Login, flow)];
         if self.config.is_authorization(flow) {
-            n.history.sent_on.insert((Kind::Authorization, flow));
+            keys.push((Kind::Authorization, flow));
+        }
+        for key in keys {
+            n.history.sent_on.insert(key);
+            if !n.store.rows.contains_key(&key) {
+                n.history.sent_on_gone = true;
+            }
         }
         n.browsers[flow] = Browser {
             leg: Leg::AtProvider,
@@ -974,13 +1034,24 @@ impl PendingModel {
         }
         match self.call(n, |st, now, f| st.take(key, now, f)) {
             None => Some(Answer::Unavailable),
-            Some(Take::Unknown) => Some(Answer::Unknown),
+            Some(Take::Unknown) => self.unknown(n, key),
             Some(Take::Expired) => {
                 n.history.saw_expired = true;
+                n.history.removed_dead.remove(&key);
                 Some(Answer::Expired)
             }
             Some(Take::Taken(row)) => self.took(n, at, key, row, who),
         }
+    }
+
+    /// A take found no row under `key`: `unknown_state` or
+    /// `pending_unknown`, including for a row that died and was removed by
+    /// another call before this one (ADR-0024 Q2).
+    fn unknown(&self, n: &mut State, key: Key) -> Option<Answer> {
+        if n.history.removed_dead.contains(&key) {
+            n.history.saw_unknown_after_sweep = true;
+        }
+        Some(Answer::Unknown)
     }
 
     /// A call got `row` under `key` to finish it.
@@ -1002,6 +1073,9 @@ impl PendingModel {
             // `consent_answer` check 5: the principal it was started under
             // or shown to.
             Kind::Authorization if row.principal == Some(who) => {
+                if row.first_bound != Some(who) {
+                    n.history.finished_for_another = true;
+                }
                 n.browsers[flow].leg = Leg::Finished;
                 Some(Answer::Finished)
             }
@@ -1082,9 +1156,10 @@ impl PendingModel {
         }
         match self.call(n, |st, now, f| st.take(key, now, f)) {
             None => Some(Answer::Unavailable),
-            Some(Take::Unknown) => Some(Answer::Unknown),
+            Some(Take::Unknown) => self.unknown(n, key),
             Some(Take::Expired) => {
                 n.history.saw_expired = true;
+                n.history.removed_dead.remove(&key);
                 Some(Answer::Expired)
             }
             Some(Take::Taken(row)) => self.took(n, at, key, row, who),
@@ -1109,12 +1184,18 @@ impl PendingModel {
                 self.refuse_start(n, flow, answer)
             }
             Request::Bind { flow, who } => {
-                // Whatever the bind answers, or if it fails, the callback
-                // continues to the consent page, which binds again before
-                // it shows anything (`callback` in `src/oidc.rs`).
+                // A failed bind answers 503 and signs no one in, so no
+                // browser reaches the page with the row left unbound
+                // (ADR-0024 Q3). The login row is spent: a replay of the
+                // callback answers `Unknown`. Whatever a bind that answered
+                // says, the callback continues to the consent page, which
+                // binds again before it shows anything (`callback` in
+                // `src/oidc.rs`).
                 let key = (Kind::Authorization, flow);
-                if self.call(n, |st, now, f| st.bind(key, who, now, f)) == Some(Bind::Discarded) {
-                    n.history.saw_discard = true;
+                match self.call(n, |st, now, f| st.bind(key, who, now, f)) {
+                    None => return Some(Answer::Unavailable),
+                    Some(Bind::Discarded) => n.history.saw_discard = true,
+                    Some(_) => {}
                 }
                 n.browsers[flow] = Browser {
                     leg: Leg::AtConsent { who },
@@ -1144,6 +1225,7 @@ impl PendingModel {
                         Kind::Authorization => self.refuse_start(n, key.1, Answer::Unavailable),
                     };
                 }
+                n.history.acked.insert(key);
                 n.requests[at] = Some(match key.0 {
                     Kind::Login => Request::LoginSaved { flow: key.1 },
                     Kind::Authorization => Request::AuthorizationSaved { flow: key.1 },
@@ -1201,9 +1283,19 @@ pub mod properties {
     }
 
     /// (c) No login starts on a state that was not saved: a browser is
-    /// sent on only with keys the store has held (ADR-0021 D93).
+    /// sent on only with keys whose write the store acknowledged to the
+    /// request that sent it (ADR-0021 D93). This is the write, not the row
+    /// at the redirect: a row may die and be removed between the two
+    /// ([`a_browser_is_sent_on_with_a_row_gone`]), and its callback is
+    /// then refused like any late one.
     pub fn sent_on_only_when_saved(_: &PendingModel, s: &State) -> bool {
-        s.history.sent_on.is_subset(&s.history.saved)
+        s.history.sent_on.is_subset(&s.history.acked)
+    }
+
+    /// An authorization finishes only for the person it was started under
+    /// or first bound to, at the callback or the consent page (D18a, D44).
+    pub fn finishes_only_for_the_bound_person(_: &PendingModel, s: &State) -> bool {
+        !s.history.finished_for_another
     }
 
     /// (d), first half: no row is created past the bound (ADR-0005, "The
@@ -1265,5 +1357,18 @@ pub mod properties {
     /// Reachable: a stale refusal is recorded.
     pub fn a_stale_refusal_is_recorded(_: &PendingModel, s: &State) -> bool {
         !s.history.stale_records.is_empty()
+    }
+
+    /// Reachable: a take answers `Unknown` (`unknown_state`,
+    /// `pending_unknown`) for a row that died and was removed by another
+    /// call, not `Expired` (ADR-0024 Q2).
+    pub fn a_swept_row_answers_unknown(_: &PendingModel, s: &State) -> bool {
+        s.history.saw_unknown_after_sweep
+    }
+
+    /// Reachable: a browser is sent on with a row that died and was
+    /// removed after its write was acknowledged, so (c) is about the write.
+    pub fn a_browser_is_sent_on_with_a_row_gone(_: &PendingModel, s: &State) -> bool {
+        s.history.sent_on_gone
     }
 }

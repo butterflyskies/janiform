@@ -8,7 +8,7 @@
 //! authorization's login compete for one slot; three requests per leg of a
 //! flow (the request and its replays); the store up, down, or committing
 //! then failing, changing at any step; any request in flight may be
-//! dropped. About 410,000 states, 3.3 million transitions, depth 23.
+//! dropped. About 524,000 states, 4.1 million transitions, depth 23.
 //!
 //! Properties, each with the mutant it was seen to fail under and the
 //! length of a shortest counterexample, in actions (ADR-0003). The mutants
@@ -17,14 +17,23 @@
 //! - (a) one take per row: [`Fault::SplitTake`], 6;
 //! - (b) no dead row finishes: [`Fault::TakeDeadRow`], 5;
 //! - (b) the store removes dead rows: [`Fault::SkipDeadRows`], 4;
-//! - (c) sent on only when saved: [`Fault::IgnoreFailedWrite`], 2;
+//! - (c) sent on only when saved, the write acknowledged:
+//!   [`Fault::IgnoreFailedWrite`], 2;
 //! - (d) within the bound: [`Fault::SplitBound`], 6;
 //! - (d) refused only at the bound: [`Fault::SkipDeadRows`], 5;
-//! - a stale refusal recorded once: [`Fault::SplitStaleMark`], 11.
+//! - a stale refusal recorded once: [`Fault::SplitStaleMark`], 11;
+//! - an authorization finishes only for its bound person:
+//!   [`Fault::BindOverwrites`], 6.
+//!
+//! The lengths are pinned exactly, as stateright is: a change to the model
+//! that moves a shortest counterexample changes its test with it.
 //!
 //! The model's own reachability is checked too: each `sometimes` property
 //! must find an example, so a model that cannot finish a login, refuse at
-//! the bound or see a dead row fails rather than passing vacuously.
+//! the bound or see a dead row fails rather than passing vacuously. Two of
+//! them back what ADR-0024 says the design allows: a take answering
+//! `Unknown` for a row another call removed when it died, and a browser
+//! sent on with a row that died between its write and the redirect.
 
 use janiform_pending_model::{properties as p, Action, Config, Fault, PendingModel, State};
 use stateright::{Checker, HasDiscoveries, Model, Property};
@@ -57,6 +66,9 @@ impl Model for Checked {
             Property::always(BOUND, |m, s| p::within_bound(&m.0, s)),
             Property::always(AT_BOUND_ONLY, |m, s| p::refused_only_at_bound(&m.0, s)),
             Property::always(STALE_ONCE, |m, s| p::stale_recorded_once(&m.0, s)),
+            Property::always(BOUND_PERSON, |m, s| {
+                p::finishes_only_for_the_bound_person(&m.0, s)
+            }),
             Property::sometimes("a login finishes", |m, s| p::a_login_finishes(&m.0, s)),
             Property::sometimes("an authorization finishes", |m, s| {
                 p::an_authorization_finishes(&m.0, s)
@@ -76,6 +88,12 @@ impl Model for Checked {
             Property::sometimes("a stale refusal is recorded", |m, s| {
                 p::a_stale_refusal_is_recorded(&m.0, s)
             }),
+            Property::sometimes("a swept row answers unknown", |m, s| {
+                p::a_swept_row_answers_unknown(&m.0, s)
+            }),
+            Property::sometimes("a browser is sent on with a row gone", |m, s| {
+                p::a_browser_is_sent_on_with_a_row_gone(&m.0, s)
+            }),
         ]
     }
 }
@@ -87,6 +105,7 @@ const SAVED_FIRST: &str = "(c) sent on only when saved";
 const BOUND: &str = "(d) within the bound";
 const AT_BOUND_ONLY: &str = "(d) refused only at the bound";
 const STALE_ONCE: &str = "a stale refusal is recorded once";
+const BOUND_PERSON: &str = "an authorization finishes only for its bound person";
 
 /// Runs the search to completion on one thread.
 fn check(config: Config) -> impl Checker<Checked> {
@@ -163,4 +182,9 @@ fn dead_rows_left_in_the_store_refuse_a_start_under_the_bound() {
 #[test]
 fn a_stale_mark_split_into_a_read_and_a_write_records_twice() {
     assert_eq!(counterexample(Fault::SplitStaleMark, STALE_ONCE), 11);
+}
+
+#[test]
+fn a_bind_that_overwrites_another_person_finishes_for_the_wrong_one() {
+    assert_eq!(counterexample(Fault::BindOverwrites, BOUND_PERSON), 6);
 }
