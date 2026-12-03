@@ -70,6 +70,14 @@ differ on one state nothing in janiform produces: a version table with
 no row is refused as `NotMigrated` on Postgres and answered
 `Behind { 0 }` on SQLite.
 
+**Status note, janiform#147, not an amendment of the decisions below:**
+D93's three answers, and the trait its Consequences leave open, are
+proposed in [ADR-0024](0024-pending-state-in-the-store.md): a fifth
+trait for both kinds of pending row, a cap per kind counted across the
+deployment, a lifetime every store call enforces by removing the dead
+rows, and a 503 with nobody sent on when a row cannot be written, with
+a checked model as its executable part. Not built.
+
 One rule runs under all of it: until janiform is announced and
 recorded as live, a change breaks nothing for anyone, because
 janiform is not released or published and has no users. So a change
