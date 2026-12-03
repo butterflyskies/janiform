@@ -125,21 +125,33 @@ ADR-0005's figure of about 17 requests a second to keep the table full
 now holds for the deployment. Per-client rate limiting in front of
 `/login` and `/authorize` stays the host's (ADR-0005).
 
-### Q2. The lifetime: the row carries its death, and every store call removes the dead
+### Q2. The lifetime: the store's clock, the row carries its death, and every store call removes the dead
 Proposed:
 
-- **A row carries `expires_at`,** its creation plus `LOGIN_TTL` on the
-  creating instance's host clock (ADR-0004), set by janiform and not
-  by the store.
-- **Every store call is given the caller's `now`, and removes every
-  row of either kind with `expires_at <= now` in the same step.**
-  `put` does so before it counts. On SQL this is one delete on an
-  indexed column in the call's transaction.
-- **A dead row is never handed out.** Taking a dead row removes it and
-  answers `Expired`, so the callback still says `login_expired` and the
-  consent answer `pending_expired`; it never answers `Unknown` for a
-  row that was there and dead. Binding or marking a dead row answers
-  `Gone`.
+- **One clock, the store's.** The store stamps a row's death and
+  judges it by its own clock, and no instance's clock enters either:
+  `now()` in the call's transaction on Postgres; on SQLite, the clock
+  of the machine that holds the database file, which every process
+  sharing that file reads (SQLite is not shared across machines); in
+  the memory store, which is one process, the host's `Clock`
+  (ADR-0004). In tests, a SQL store can be given a `Clock` in place of
+  the database's, so expiry boundaries are tested without sleeping, as
+  ADR-0004 asks; a deployment never does so.
+- **A row carries `expires_at`,** the store's `now` at the `put` plus
+  the lifetime the caller asks for, `LOGIN_TTL`.
+- **Every store call removes every row of either kind with
+  `expires_at <= now`, on the store's clock, in the same step.** `put`
+  does so before it counts. On SQL this is one delete on an indexed
+  column in the call's transaction.
+- **A dead row is never handed out.** A take judges its own row before
+  the call's sweep: a row it finds dead is removed and answers
+  `Expired`, so the callback says `login_expired` and the consent
+  answer `pending_expired`. A row that another call has already removed,
+  because it died first, is not there to judge, and the take answers
+  `Unknown`: the callback says `unknown_state` and the consent answer
+  `pending_unknown`. Under load that is the common case, since every
+  call of any flow sweeps. Both refuse, and neither finishes anything;
+  only the tag differs. Binding or marking a dead row answers `Gone`.
 
 So an expired row is removed by the store at the first call after it
 dies, whichever instance makes it and whatever it is for. It is never
@@ -147,6 +159,31 @@ read as live, never counted against the cap, and never outlives the
 next call. With no calls at all it stays until the next one; nothing
 reads it meanwhile, and the next `put`, the one call that counts,
 removes it before counting.
+
+Why the store's clock: with each caller's clock, an instance whose
+clock runs ahead by δ removes every instance's live rows δ early, one
+with a badly wrong clock (a day ahead after a bad restore of its
+real-time clock) empties the table on every call it makes and fails
+every login in flight on every instance, and an instance behind by δ
+takes a row up to δ after its creator counts it dead. With the store's
+clock there is one clock in this protocol, so skew between instances
+does not reach it, and "a dead row is never handed out" holds as
+written rather than within a skew. The cost: the SQL stores read the
+database's clock, unlike the session and grant stores, which are
+handed the host's `now` (ADR-0004); and a store whose clock steps
+moves every row's lifetime by that step, as a host clock does today.
+
+Why the tag may change rather than the store keeping a dead row's
+key to answer `Expired`: a tombstone would need a second lifetime to
+choose, would hold storage for up to a cap's worth of dead keys per
+lifetime, and would buy only a reason tag. The tag is not reliable
+today either: at the cap, `/login` drops every dead entry before
+counting (`src/oidc.rs:424`), and a later callback for one answers
+`unknown_state`; and the login cookie lives `LOGIN_TTL`, so a browser
+that returns late usually has no cookie to send, and the callback
+answers `state_mismatch` before it looks for the row. A host that
+matches `login_expired` or `pending_expired` sees them less often
+(Consequences).
 
 Why every call and not a task on a timer: no task to start, stop or
 own (ADR-0018), no interval to choose, and the rule is one sentence a
@@ -175,16 +212,29 @@ Proposed:
   a store call, so the slot it gave back at once today is held until
   the row dies.
 - **The later calls,** as the model has them:
-  - `/callback`'s take fails: 503, tagged `pending_store`; the login
-    cookie is kept, so a retry within the lifetime can finish.
-  - The callback's bind fails: the callback still continues to the
-    consent page, as it does today whatever `signed_in` finds; the page
-    binds again before it shows anything, so a pending authorization
-    started under another person is still discarded there.
+  - `/callback`'s take fails: 503, tagged `pending_store`, and the
+    login cookie is kept. A retry within the lifetime can finish only
+    if the take did not commit (the store was down). If it committed
+    and the answer was lost, the row is gone, and the retry answers
+    `unknown_state`: refused, never finished twice; the person signs in
+    again.
+  - The callback's bind fails: 503, tagged `pending_store`, and nobody
+    is signed in. The bind is made before the session is saved, so no
+    session exists and no session cookie is set. Continuing to the
+    consent page instead, as the callback does today whatever
+    `signed_in` finds, would leave a pending authorization started
+    signed out unbound, and the page would bind it to whatever session
+    the browser holds when it arrives (D44), not to the person who just
+    signed in. The login row is spent, so the person starts again at
+    the client. Today `signed_in` cannot fail, so this answer is new.
+    A bind that answers (bound, kept, or discarded) continues to the
+    consent page as today, and the page binds again before it shows
+    anything.
   - The page's bind or stale mark fails: 503 on the error page; no
     record is written, and the next page tries again.
-  - The consent answer's take fails: 503, the authorization cookie
-    kept.
+  - The consent answer's take fails: 503, and the authorization cookie
+    is kept. As at the callback, a retry can finish only if the take
+    did not commit; if it did, the retry answers `pending_unknown`.
 
 Why: "no login starts on a state that was not saved" (D93). A login
 whose state is not stored cannot be finished on any instance, so
@@ -197,20 +247,26 @@ Proposed: one new host-supplied trait (names provisional), held as
 each backend janiform ships (ADR-0021 D90).
 
 ```
-put(key, row, now)          -> Created | AtCapacity
-take(key, now)              -> Taken(row) | Expired | Unknown
-bind(key, who, now)         -> Bound | Discarded | Gone
-mark_stale(key, now)        -> First | Already | Gone
-unmark_stale(key, now)
-remove(key, now)
+put(key, row, lifetime)     -> Created | AtCapacity
+take(key)                   -> Taken(row) | Expired | Unknown
+bind(key, who)              -> Bound | Discarded | Gone
+mark_stale(key)             -> First | Already | Gone
+unmark_stale(key)
+remove(key)
 ```
 
-- **Every call is linearizable, and every call removes the dead
-  first (Q2).** Within one call: `put` counts and inserts; `take`
-  removes and answers; `bind` binds, keeps or removes; `mark_stale`
-  reads and sets. Each is the compare-and-set shape ADR-0012 gives the
-  grant store: the caller names the state it expects, and the store
-  writes only if it still holds.
+- **No call is given a `now`:** the store reads its own clock (Q2).
+  `put` is given the row's lifetime, `LOGIN_TTL`, and sets `expires_at`
+  from it; a contract test can pass a short one.
+- **Every call is linearizable, and every call removes the dead in
+  the same step (Q2).** Within one call: `put` removes the dead, counts
+  and inserts; `take` judges its row, removes it and answers; `bind`
+  binds, keeps or removes; `mark_stale` reads and sets. Each is one
+  read, check and write in a single step, as ADR-0012's grant store
+  makes its compare-and-set: the caller names no expected state, since
+  every check is on the row as the store holds it at that step (there,
+  live, its principal, its mark), and the store writes only if the
+  check passes.
 - **A key is a kind and a digest.** The login's `state` and the
   pending authorization's id are bearer values of the browser leg; the
   store is handed their SHA-256, never the value, as sessions are
@@ -277,9 +333,13 @@ committing then failing.
 login and one authorization flow; two people; a lifetime of two ticks
 over ticks 0 to 4; a cap of one row of each kind, so the plain login
 and the authorization's login compete for one slot; three requests per
-leg of a flow (the request and two replays). About 410,000 states and
-3.3 million transitions, depth 23; the whole test file runs in about
-15 seconds in a debug build.
+leg of a flow (the request and two replays). About 524,000 states and
+4.1 million transitions, depth 23; the full check takes about 17
+seconds in a debug build, and the whole test file about 20.
+
+**The clock.** The model has one clock, and it is the store's (Q2).
+That is the protocol as specified, not a simplification: no instance's
+clock enters a store call, so the model has none to skew.
 
 **Properties, each checked in every reachable state, with the bug it
 was seen to catch** (each bug is a `Fault` of the model, kept as a
@@ -291,10 +351,22 @@ shortest counterexample, in actions:
 | (a) At most one call takes a given row to finish it | `SplitTake`: a take is a read, then a delete | 6 |
 | (b) A dead row is never taken to finish | `TakeDeadRow`: a take hands out a dead row | 5 |
 | (b) After a call at tick `t`, no row dead at `t` is held | `SkipDeadRows`: readers skip dead rows; nothing removes them | 4 |
-| (c) A browser is sent on only with rows the store has held | `IgnoreFailedWrite`: `/login` redirects when its write failed | 2 |
+| (c) A browser is sent on only with rows whose write the store acknowledged to that request | `IgnoreFailedWrite`: `/login` redirects when its write failed | 2 |
 | (d) No kind ever holds more rows than its cap | `SplitBound`: the cap is counted in one call, the row inserted in another | 6 |
 | (d) A route answers 503 at the cap only when the cap's live rows are held | `SkipDeadRows` | 5 |
 | A stale refusal is recorded at most once per pending authorization | `SplitStaleMark`: the mark is read, then set | 11 |
+| An authorization finishes only for the person it was started under or first bound to (D18a, D44) | `BindOverwrites`: a bind to another person rebinds instead of discarding | 6 |
+
+(c) is about the write, not about the row at the redirect: a request
+whose row dies and is removed between its acknowledged write and its
+redirect still sends the browser on (the model reaches this), and the
+callback then refuses it as it refuses any late one. Holding the row
+to the redirect would need a store call at the redirect and still
+leave the same race a moment later; a row that dies before its
+callback is the case (b) covers.
+
+The lengths are pinned exactly, as Stateright is, so a change to the
+model that moves a shortest counterexample changes its test too.
 
 The shortest counterexamples read as the bugs they are. `SplitTake`:
 a login starts, two callbacks for it reach two instances, both read
@@ -306,16 +378,27 @@ write at tick 2 leaves the dead row in place.
 The model's own reach is checked too: the checker must find a login
 that finishes, an authorization that finishes, a refusal at the cap, a
 refusal by a failed write, a take of a dead row, a pending
-authorization discarded for another person, and a stale refusal
-recorded. A model that could do none of these would pass every
-property by doing nothing.
+authorization discarded for another person, a stale refusal
+recorded, a take answering `Unknown` for a row another call removed
+when it died (Q2), and a browser sent on with a row that died after
+its write (above). A model that could do none of these would pass
+every property by doing nothing; the last two back what this ADR says
+the design allows.
 
 **What the model cannot say.**
-- One clock for every instance. Instances' clocks differ in practice;
-  a row set to die by one instance's clock is judged by another's, so
-  its lifetime moves by the skew between them. The grant store's
-  issuance charge names the skew it tolerates, `MAX_CLOCK_SKEW`; this
-  design names none, and the model does not show what skew does.
+- A store without a usable clock of its own. The model's clock is the
+  store's (Q2). A host-supplied `PendingStore` over a backend that has
+  no clock all instances share (a key-value store that stamps no time)
+  would have to read some instance's clock, and then skew between
+  instances is back, with the consequences under Alternatives; the
+  model does not show them. The three stores janiform ships each have
+  one.
+- A store whose clock steps. A step moves every row's lifetime by its
+  size, on every instance at once; the model's clock only moves
+  forward a tick at a time.
+- The person on the consent page. In the model the page's session is
+  always the callback's person; a browser that changes session between
+  the two is not modelled.
 - The contents of rows beyond their principal and stale mark: no
   verifier, nonce or document, and so nothing about what a reader of
   the table learns.
@@ -340,6 +423,31 @@ action at a time; and its `eventually` properties are unreliable on
 cycles, which is one reason the model states no liveness property.
 
 ## Alternatives considered
+- **Each caller's clock, with `now` passed to every call.** The
+  design this ADR first proposed. Every instance would sweep every
+  row dead by its own clock, so one instance whose clock runs ahead by δ
+  shortens every instance's rows by δ, and one far ahead (a day, after
+  a bad restore of its real-time clock) empties the table on each call
+  and fails every login in flight on every instance; one behind by δ
+  takes a row up to δ after its creator counts it dead, so "a dead row
+  is never handed out" holds only to within the skew. Rejected for the
+  store's clock (Q2).
+- **Each caller's clock with a tolerance:** a take refuses at
+  `now >= expires_at`, but the sweep removes only rows dead for longer
+  than `MAX_CLOCK_SKEW`. This stops a fast instance removing others'
+  live rows, but an instance behind by up to the tolerance still takes
+  a row its creator counts dead, so "a dead row is never handed out"
+  becomes "never handed out later than `MAX_CLOCK_SKEW`"; dead rows
+  hold cap slots for that much longer; and an instance skewed past the
+  tolerance does all of the above again. The store's clock has none of
+  these, for the cost of the SQL stores reading the database's clock.
+- **A tombstone per dead row,** kept for a second lifetime so a late
+  take still answers `Expired`. Storage and a second lifetime for a
+  reason tag that is not reliable today either (Q2).
+- **Continuing to the consent page when the callback's bind fails,**
+  as today. It leaves a pending authorization started signed out
+  unbound, for the page to bind to whatever session the browser then
+  holds (Q3).
 - **Pending logins in `SessionStore`, pending authorizations in
   `GrantStore`.** No new trait, but a host with no authorization server
   has no grant store, a host with its own session store would have to
@@ -385,8 +493,15 @@ cycles, which is one reason the model states no liveness property.
 - `MAX_PENDING_LOGINS` and `MAX_PENDING_AUTHORIZATIONS` keep their
   values and change meaning, from one instance to the deployment.
 - A new reason tag, `pending_store`, and `too_many_pending` at the
-  `Authorize` audit point. Hosts match on tags, so both go in the
-  CHANGELOG when built.
+  `Authorize` audit point. A callback or consent answer for a row that
+  died may answer `unknown_state` or `pending_unknown` where today it
+  says `login_expired` or `pending_expired` (Q2). Hosts match on tags,
+  so all three go in the CHANGELOG when built.
+- The SQL stores read the database's clock for pending rows (Q2),
+  where the session and grant stores are handed the host's. Their
+  expiry tests give the store a `Clock` in place of the database's.
+- A callback whose pending authorization cannot be bound answers 503
+  and signs nobody in (Q3), where today it always continues.
 - A request dropped mid-flight, or a host Reject whose removal fails,
   holds a cap slot until its row dies, where today the slot comes back
   at once.
