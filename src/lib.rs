@@ -139,6 +139,7 @@ pub use layer::{
     RequirePrincipalService, SESSION_COOKIE,
 };
 pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS};
+pub use pending::contract::{pending_store_contract, PendingContractCaps};
 pub use pending::{
     AuthorizationRequest, ClientDocument, MemoryPendingStore, PendingAuthorization, PendingBind,
     PendingKey, PendingKind, PendingLogin, PendingMark, PendingPrincipal, PendingPut, PendingRow,

@@ -7,6 +7,22 @@ release has to change.
 ## Unreleased
 
 ### Added
+- `pending_store_contract(open, caps)`, the `PendingStore` contract a
+  host runs against its own store (#151; ADR-0024 Consequences,
+  ADR-0003), with `PendingContractCaps`, the caps the store was opened
+  with. Its cases: the cap of each kind, refused and never made room for
+  by removing a live row; `Exists` under a held key; dead rows holding
+  no slot, and removed by every call; `Expired` and `Unknown`; a row
+  taken once, as it was put; each answer of `bind` and `mark_stale`;
+  `remove` and `unmark_stale` of a missing row; two `put`s at one short
+  of a cap, and two `take`s of one row, on two handles at once; and, for
+  a store opened `with_reopen`, rows that survive a restart
+  (`pending_restart`). It takes the same `ContractStores` and answers the
+  same `ContractRun` as the other contracts. A case that lets a row die
+  puts it with a lifetime of 25 ms and waits on tokio's timer, so the
+  store's clock must move with real time. Below a cap of 2, the cases
+  that hold two rows of a kind are named in `not_run`. `MemoryPendingStore`
+  passes it, with the restart case not run. Provisional.
 - `PendingStore`, a fifth host-supplied store trait, for pending logins
   and pending authorizations (#150; ADR-0024 Q4), and
   `MemoryPendingStore` behind it. A row is named by a `PendingKey`, a

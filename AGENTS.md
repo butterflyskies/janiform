@@ -486,6 +486,8 @@ src/pending.rs    PendingStore trait (put, take, bind, mark_stale, unmark_stale,
                   PendingAuthorization), its answers, PendingStoreError,
                   MemoryPendingStore (the host clock, with_caps, every call removes
                   the dead) (ADR-0024 Q1, Q2, Q4)
+                  src/pending/contract.rs: pending_store_contract,
+                  PendingContractCaps
 src/policy.rs     Policies (parse: strict validation, reserved Janiform namespace;
                   policy_source, schema_source), PolicyError, PolicyStore trait
                   (current, replace), PolicyStoreError, MemoryPolicyStore (ArcSwap;
@@ -506,8 +508,9 @@ docs/runbooks/    operator and integrator runbooks, one per deployment shape
 docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (proposed, #25);
                   ADR-0019 to ADR-0023 (proposed: the SQLite store, the management
                   surface, what a shipped store keeps, the policy store's write side,
-                  backup export and import); ADR-0024 (accepted; the trait and its
-                  memory store are built, the routes and the SQL stores are not:
+                  backup export and import); ADR-0024 (accepted; the trait, its
+                  memory store and its contract suite are built, the routes and the
+                  SQL stores are not:
                   pending logins and authorizations in the store)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),

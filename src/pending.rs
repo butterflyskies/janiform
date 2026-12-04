@@ -45,6 +45,8 @@ use crate::oidc::MAX_PENDING_LOGINS;
 use crate::principal::{ClientId, IssuerId, SubjectId};
 use crate::BoxFut;
 
+pub(crate) mod contract;
+
 /// The two kinds of pending row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PendingKind {
@@ -287,7 +289,8 @@ pub enum PendingStoreError {
 ///
 /// Methods return boxed futures so the trait is dyn-compatible and can be
 /// held as `Arc<dyn PendingStore>`. Janiform ships it in memory
-/// ([`MemoryPendingStore`]).
+/// ([`MemoryPendingStore`]); [`crate::pending_store_contract`] is the
+/// contract a store passes.
 pub trait PendingStore: Send + Sync + 'static {
     /// Holds `row` under `key`, live for `lifetime` from the store's
     /// `now`: [`PendingPut::Created`], or [`PendingPut::AtCapacity`] when
