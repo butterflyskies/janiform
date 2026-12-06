@@ -327,8 +327,8 @@ fn unhex(text: &str) -> Result<[u8; 32], Fail> {
         return Err(bad());
     }
     let mut out = [0u8; 32];
-    for (i, pair) in text.chunks_exact(2).enumerate() {
-        out[i] = digit(pair[0])? << 4 | digit(pair[1])?;
+    for (i, [hi, lo]) in text.as_chunks::<2>().0.iter().enumerate() {
+        out[i] = digit(*hi)? << 4 | digit(*lo)?;
     }
     Ok(out)
 }
