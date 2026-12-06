@@ -53,9 +53,10 @@
 //!   kept, and a row taken before it stays taken.
 //!
 //! The recorded mutants (ADR-0003, tier 1) are stores in
-//! `tests/pending_store_contract.rs`, each one rule of the reference store
-//! there broken, and each test pins the cases its store fails to exactly
-//! these, so the suite runs them on every `cargo test`:
+//! `tests/common/pending.rs`, each one rule of the reference store there
+//! broken. Each test in `tests/pending_store_contract.rs` pins the cases
+//! its store fails to exactly these, so the suite runs them on every
+//! `cargo test`:
 //! - a take that reads its row in one step and deletes it in another
 //!   (`Fault::SplitTake`, the model's `SplitTake`): `pending_take_race`;
 //! - a put that counts in one step and inserts in another
