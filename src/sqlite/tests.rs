@@ -1936,6 +1936,43 @@ async fn a_pending_row_lives_until_its_expires_at_on_the_store_s_clock() {
     sql.close().await.unwrap();
 }
 
+/// A row put under a key of the other kind is refused with an error, and
+/// the refusal is not a failure of the file: the call's delete of the
+/// dead is committed, so a row dead at the call is gone after it, and the
+/// refused row is not held (ADR-0024 Q2: every call removes the dead).
+#[tokio::test]
+async fn a_row_under_a_key_of_the_other_kind_is_refused_and_the_dead_still_deleted() {
+    use crate::{PendingPut, PendingStore as _};
+    let dir = Scratch::new();
+    let sql = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let clock = Arc::new(crate::ManualClock::new(at(2_000_000_000)));
+    let pending = pending::SqlitePendingStore::with_clock(sql.db.clone(), clock.clone());
+    let lifetime = Duration::from_secs(10);
+    assert_eq!(
+        pending
+            .put(login_key("dead"), pending_login("dead"), lifetime)
+            .await
+            .unwrap(),
+        PendingPut::Created
+    );
+    clock.advance(lifetime);
+    let other = crate::PendingKey::of(crate::PendingKind::Authorization, "other");
+    let e = pending
+        .put(other, pending_login("other"), lifetime)
+        .await
+        .expect_err("a login under an authorization's key");
+    assert_eq!(
+        e.to_string(),
+        "pending store backend error: a row put under a key of the other kind"
+    );
+    assert_eq!(
+        scalar(&sql, "SELECT count(*) FROM pending").await,
+        0,
+        "the dead row deleted, the refused one not held"
+    );
+    sql.close().await.unwrap();
+}
+
 /// A row whose stored fields, or stale mark, do not decode is the backend
 /// error at the call that reads it, never an answer (invariant 53), and
 /// the error names the operation and what failed to decode, never a value

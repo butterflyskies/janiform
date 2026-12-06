@@ -160,6 +160,12 @@ impl PendingStore for Reference {
             }
             let until = {
                 let (mut rows, now) = self.step();
+                // Refused after the step, which removed the dead.
+                if row.kind() != key.kind() {
+                    return Err(PendingStoreError::Backend(
+                        "a row put under a key of the other kind".into(),
+                    ));
+                }
                 let (held, n) = Self::count(&rows, key, now);
                 if held {
                     return Ok(PendingPut::Exists);

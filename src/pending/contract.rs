@@ -19,8 +19,10 @@
 //!   died, a `put` of that kind is created, for the whole cap again: `put`
 //!   removes the dead before it counts (Q1, Q2);
 //! - `pending_no_dead_row_after_any_call`: after a call of each kind
-//!   (`put` created, refused at the cap and answering `Exists`; `take`,
-//!   `bind`, `mark_stale`, `unmark_stale` and `remove` of another row), a
+//!   (`put` created, refused at the cap and answering `Exists`, and a
+//!   `put` of a row under a key of the other kind, refused with an error
+//!   or created; `take`, `bind`, `mark_stale`, `unmark_stale` and `remove`
+//!   of another row), a
 //!   row of either kind that died before it is no longer held, so a take
 //!   of it answers `Unknown`, not `Expired` (Q2);
 //! - `pending_take_expired_and_unknown`: a take that finds its own row
@@ -700,12 +702,17 @@ enum Call {
     MarkStale,
     UnmarkStale,
     Remove,
+    /// A login put under an authorization's key, which a store may refuse
+    /// with an error or create.
+    PutOtherKind,
     PutAtCapacity,
 }
 
 /// After a call of each kind, made through the other handle on a row of
 /// its own, a row of either kind that died before it is no longer held:
-/// a take of it answers `Unknown`, not `Expired` (Q2). The refused put
+/// a take of it answers `Unknown`, not `Expired` (Q2). A put of a row
+/// under a key of the other kind removes the dead whether the store
+/// refuses it with an error or creates it. The put refused at the cap
 /// comes last, with the authorization cap filled by live rows, and lets
 /// a login die alone.
 async fn pending_no_dead_row_after_any_call(stores: Handles, caps: PendingContractCaps) -> Outcome {
@@ -718,6 +725,7 @@ async fn pending_no_dead_row_after_any_call(stores: Handles, caps: PendingContra
         Call::MarkStale,
         Call::UnmarkStale,
         Call::Remove,
+        Call::PutOtherKind,
         Call::PutAtCapacity,
     ]
     .into_iter()
@@ -726,7 +734,7 @@ async fn pending_no_dead_row_after_any_call(stores: Handles, caps: PendingContra
         let target = format!("target-{i}");
         let target_key = authorization_key(&target);
         match call {
-            Call::PutCreated | Call::Take => {}
+            Call::PutCreated | Call::Take | Call::PutOtherKind => {}
             Call::PutAtCapacity => {
                 // Fill the authorization cap with live rows, whatever the
                 // earlier calls left held.
@@ -836,6 +844,10 @@ async fn pending_no_dead_row_after_any_call(stores: Handles, caps: PendingContra
             }
             Call::UnmarkStale => unmark(s, target_key).await.map_err(|e| e.to_string()),
             Call::Remove => remove(s, target_key).await.map_err(|e| e.to_string()),
+            Call::PutOtherKind => match s.put(target_key, login(&target), LIVE).await {
+                Err(_) | Ok(PendingPut::Created) => Ok(()),
+                Ok(got) => Err(format!("{got:?}")),
+            },
         };
         if let Err(got) = answered {
             return Err(format!(

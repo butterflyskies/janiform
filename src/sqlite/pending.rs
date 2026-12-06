@@ -10,7 +10,9 @@
 //! answers `Expired`. Calls run one at a time on the connection, so the
 //! count and the insert of a `put`, and the read and the delete of a
 //! `take`, are one step by construction (Q1). A call that fails is rolled
-//! back whole: it changes nothing, its delete of the dead included.
+//! back whole: it changes nothing, its delete of the dead included. A
+//! `put` of a row under a key of the other kind is refused, not failed:
+//! its delete of the dead is committed, and it answers the error after.
 //!
 //! A row is kept under its kind and the digest its [`PendingKey`] carries,
 //! never the bearer value (Q4). The store reads the person a pending
@@ -146,14 +148,10 @@ impl PendingStore for SqlitePendingStore {
         let clock = &*self.clock;
         let cap = self.cap(key.kind());
         Box::pin(async move {
-            if row.kind() != key.kind() {
-                return Err(PendingStoreError::Backend(
-                    "a row put under a key of the other kind".into(),
-                ));
-            }
             let put_ = Put::of(&row);
             let put_ = &put_;
-            call!(db, "put", |c| put(c, key, put_, lifetime, cap, clock.now()))
+            call!(db, "put", |c| put(c, key, put_, lifetime, cap, clock.now()))?
+                .map_err(|refused| PendingStoreError::Backend(refused.into()))
         })
     }
 
@@ -196,9 +194,10 @@ impl PendingStore for SqlitePendingStore {
 }
 
 /// What a `put` writes, worked out before the call takes the connection:
-/// the person and the stale mark the store reads, and the JSON of the
-/// rest.
+/// the row's kind, the person and the stale mark the store reads, and the
+/// JSON of the rest.
 struct Put {
+    kind: PendingKind,
     issuer: Option<Vec<u8>>,
     subject: Option<Vec<u8>>,
     stale: bool,
@@ -212,6 +211,7 @@ impl Put {
             PendingRow::Authorization(a) => (a.principal.as_ref(), a.stale),
         };
         Self {
+            kind: row.kind(),
             issuer: person.map(|p| p.issuer.as_str().as_bytes().to_vec()),
             subject: person.map(|p| p.subject.as_str().as_bytes().to_vec()),
             stale,
@@ -469,11 +469,15 @@ async fn delete(c: &mut SqliteConnection, key: PendingKey) -> Result<(), Fail> {
 }
 
 /// The dead deleted first, so a refused put still deletes them and a dead
-/// row holds no slot; then `Exists` for a live row under `key`, then the
-/// count of the kind's live rows, stopped at its cap; then the insert
-/// (ADR-0024 Q1, Q2, Q4). A row with no lifetime is dead at its put, so
-/// it is created and never held, as the same call's delete would remove
-/// it.
+/// row holds no slot; then the refusal of a row under a key of the other
+/// kind; then `Exists` for a live row under `key`, then the count of the
+/// kind's live rows, stopped at its cap; then the insert (ADR-0024 Q1,
+/// Q2, Q4). A row with no lifetime is dead at its put, so it is created
+/// and never held, as the same call's delete would remove it.
+///
+/// The refusal is the inner `Err`: the call's work, its delete of the
+/// dead, is committed, and the store answers it as an error; a `Fail`
+/// rolls the whole call back.
 async fn put(
     c: &mut SqliteConnection,
     key: PendingKey,
@@ -481,9 +485,12 @@ async fn put(
     lifetime: Duration,
     cap: usize,
     now: SystemTime,
-) -> Result<PendingPut, Fail> {
+) -> Result<Result<PendingPut, &'static str>, Fail> {
     let at = split(now)?;
     sweep(c, at).await?;
+    if row.kind != key.kind() {
+        return Ok(Err("a row put under a key of the other kind"));
+    }
     let expires_at = now
         .checked_add(lifetime)
         .ok_or(Fail::Decode("a lifetime past the clock's range"))?;
@@ -497,7 +504,7 @@ async fn put(
             .fetch_optional(&mut *c)
             .await?;
     if found.is_some() {
-        return Ok(PendingPut::Exists);
+        return Ok(Ok(PendingPut::Exists));
     }
     let live: i64 =
         sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM pending WHERE kind = $1 LIMIT $2)")
@@ -506,7 +513,7 @@ async fn put(
             .fetch_one(&mut *c)
             .await?;
     if live >= encode::limit(cap) {
-        return Ok(PendingPut::AtCapacity);
+        return Ok(Ok(PendingPut::AtCapacity));
     }
     if expires > at {
         sqlx::query(
@@ -525,7 +532,7 @@ async fn put(
         .execute(&mut *c)
         .await?;
     }
-    Ok(PendingPut::Created)
+    Ok(Ok(PendingPut::Created))
 }
 
 /// The take judges its own row before the call's delete of the dead, so a

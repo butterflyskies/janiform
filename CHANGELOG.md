@@ -17,7 +17,9 @@ release has to change.
   ADR-0024), from `SqliteStore::pending_store()`, on the file's one
   connection. Each call is one transaction that reads the store's clock,
   deletes every row of either kind dead at it, and then makes its own
-  read, check and write; `put` counts after the delete. A row is kept
+  read, check and write; `put` counts after the delete, and a `put` of a
+  row under a key of the other kind is refused with an error after it,
+  the delete kept. A row is kept
   under its kind and the SHA-256 its `PendingKey` carries, never the
   login's `state` or the pending authorization's id. Its clock is the
   machine's: a host cannot set another. `with_caps` sets the caps, which

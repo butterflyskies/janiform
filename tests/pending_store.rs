@@ -375,25 +375,6 @@ async fn every_call_removes_every_dead_row_of_either_kind() {
     }
 }
 
-/// A put the store refuses with an error still removes every dead row
-/// before it answers (Q2).
-#[tokio::test]
-async fn a_refused_put_still_removes_the_dead() {
-    let clock = clock();
-    let store = store(&clock);
-    let dead = login_key("dead");
-    put(&store, dead, login("dead")).await;
-    clock.advance(LIFE);
-    let refused = store
-        .put(authorization_key("other"), login("other"), LIFE)
-        .await;
-    assert!(
-        refused.is_err(),
-        "a row under the other kind's key is refused"
-    );
-    assert_eq!(take(&store, dead).await, PendingTake::Unknown);
-}
-
 /// A take that finds its own row dead answers `Expired`, and still
 /// removes every other dead row in the same step (Q2).
 #[tokio::test]
