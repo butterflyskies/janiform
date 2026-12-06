@@ -335,11 +335,8 @@ fn the_store_holds_one_connection_and_no_pool() {
             cache: _,
             probes: _,
         } = policies;
-        let SqlitePendingStore {
-            db: f,
-            caps: _,
-            clock: _,
-        } = pending;
+        // Its fields are private to its module, which names every one.
+        let f = pending.db_naming_every_field();
         let _: [&Db; 6] = [a, b, c, d, e, f];
     }
     let _ = (db, state, stores);
@@ -2042,9 +2039,25 @@ async fn a_pending_row_that_does_not_decode_is_an_error_and_stays_held() {
 /// store's source whose signature names `Clock` is under `#[cfg(test)]`,
 /// there is one, and the constructor a host reaches,
 /// `SqliteStore::pending_store`, names none (ADR-0024 Q2: "a deployment
-/// never does so").
+/// never does so"). The store's fields are private to its module, so no
+/// code outside it, gated or not, builds one with a clock of its own.
 #[test]
 fn the_pending_store_s_clock_is_set_only_in_janiform_s_tests() {
+    let source = include_str!("pending.rs");
+    let fields: Vec<&str> = source
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| *l != "pub struct SqlitePendingStore {")
+        .skip(1)
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(
+        fields.iter().any(|l| l.starts_with("clock:")),
+        "the store's fields, found: {fields:?}"
+    );
+    for line in fields {
+        assert!(!line.starts_with("pub"), "a field visible outside: {line}");
+    }
     for (name, source, want) in [
         ("pending.rs", include_str!("pending.rs"), 1),
         ("sqlite.rs", include_str!("../sqlite.rs"), 0),

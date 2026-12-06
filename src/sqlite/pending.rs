@@ -71,13 +71,15 @@ macro_rules! call {
 /// Its caps default to [`MAX_PENDING_LOGINS`] and
 /// [`MAX_PENDING_AUTHORIZATIONS`] (Q1).
 pub struct SqlitePendingStore {
-    // `pub(super)` for the structural guard in `super::tests`.
-    pub(super) db: Db,
+    // Every field is private to this module, so only `new` and the
+    // `#[cfg(test)]` `with_clock` can build one, and only `with_clock`
+    // sets the clock (ADR-0024 Q2).
+    db: Db,
     /// The caps, pending logins and pending authorizations, when the host
     /// set them; the defaults otherwise.
-    pub(super) caps: Option<(usize, usize)>,
+    caps: Option<(usize, usize)>,
     /// The machine's clock, but in janiform's own tests.
-    pub(super) clock: Arc<dyn Clock>,
+    clock: Arc<dyn Clock>,
 }
 
 impl SqlitePendingStore {
@@ -102,6 +104,20 @@ impl SqlitePendingStore {
             caps: None,
             clock,
         }
+    }
+
+    /// The store's connection, read through a pattern that names every
+    /// field, for the structural guard in `super::tests`: a field added
+    /// here fails to compile until that guard is read again (ADR-0019
+    /// D79).
+    #[cfg(test)]
+    pub(super) fn db_naming_every_field(&self) -> &Db {
+        let Self {
+            db,
+            caps: _,
+            clock: _,
+        } = self;
+        db
     }
 
     /// A store whose cap of live pending logins is `logins`, and of live
