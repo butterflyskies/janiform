@@ -7,7 +7,11 @@
 //! every answer and, after every step, the rows the store holds. A step is
 //! one call, two calls polled together on one task (a race, which the
 //! store answers as one order or the other, since each call is
-//! linearizable), or a tick.
+//! linearizable), or a tick. `tokio::join!` on the current-thread runtime
+//! polls the first call first, so for a store that does not yield inside a
+//! call a race is the first call then the second; only a store that yields
+//! (the split broken stores, at `yield_once`; SQLite, on its I/O) is
+//! raced, which is why the split faults fail here.
 //!
 //! The file is written against janiform's public API, and is included by
 //! `tests/pending_store_model.rs` and by any unit test of the crate that
