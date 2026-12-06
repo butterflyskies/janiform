@@ -532,8 +532,8 @@ models/pending/   janiform-pending-model, a workspace member: the checked model 
                   Store, one call per backend, from tests/ or, with #[path], from a
                   unit test (the crate names itself janiform under cfg(test));
                   tests/pending_store_model.rs runs it on the memory store and on
-                  the broken stores of tests/common/pending.rs, which the contract
-                  test fails too
+                  the broken stores of tests/common/pending.rs, most of which the
+                  contract test fails too
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI
