@@ -168,6 +168,11 @@ impl PendingStore for Reference {
                     return Ok(PendingPut::AtCapacity);
                 }
                 let until = now + lifetime;
+                // A row with no lifetime is dead at its put: created, and
+                // never held.
+                if until <= now {
+                    return Ok(PendingPut::Created);
+                }
                 if self.fault != Fault::SplitCountAndInsert {
                     rows.insert(key, (row, until));
                     return Ok(PendingPut::Created);

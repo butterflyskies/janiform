@@ -36,7 +36,8 @@ release has to change.
   with. Its cases: the cap of each kind, refused and never made room for
   by removing a live row; `Exists` under a held key; dead rows holding
   no slot, and removed by every call; `Expired` and `Unknown`; a row
-  taken once, as it was put; each answer of `bind` and `mark_stale`;
+  with no lifetime, created and never held; a row taken once, as it was
+  put; each answer of `bind` and `mark_stale`;
   `remove` and `unmark_stale` of a missing row; two `put`s at one short
   of a cap, and two `take`s of one row, on two handles at once; and, for
   a store opened `with_reopen`, rows that survive a restart

@@ -26,6 +26,9 @@
 //! - `pending_take_expired_and_unknown`: a take that finds its own row
 //!   held and dead answers `Expired`, hands nothing out and removes it; a
 //!   key never put, taken or removed answers `Unknown` (Q2);
+//! - `pending_no_lifetime_never_held`: a `put` with a lifetime of zero is
+//!   created, and the row is dead at its put and never held, so a take of
+//!   it answers `Unknown`, not `Expired` (Q2);
 //! - `pending_taken_once_as_put`: a row is taken once, through the other
 //!   handle, exactly as it was put (ids holding a NUL and non-ASCII text,
 //!   a document, no client state), and a second take answers `Unknown`; a
@@ -144,7 +147,8 @@ impl PendingContractCaps {
 /// each holds, are in this module's doc; in short: the cap of each kind,
 /// refused and never made room for by removing a live row; `Exists` for
 /// a held key; dead rows holding no slot, and removed by every call;
-/// `Expired` and `Unknown`; a row taken once, as it was put; each answer
+/// `Expired` and `Unknown`; a row with no lifetime, created and never
+/// held; a row taken once, as it was put; each answer
 /// of `bind` and `mark_stale`; `remove` and `unmark_stale` of a missing
 /// row; two `put`s at one short of the cap, and two `take`s of one row,
 /// on the two handles at once; and, for a store that can be opened again,
@@ -285,6 +289,9 @@ fn cases() -> Vec<(&'static str, Case)> {
         }),
         ("pending_take_expired_and_unknown", |s, _| {
             Box::pin(pending_take_expired_and_unknown(s))
+        }),
+        ("pending_no_lifetime_never_held", |s, _| {
+            Box::pin(pending_no_lifetime_never_held(s))
         }),
         ("pending_taken_once_as_put", |s, _| {
             Box::pin(pending_taken_once_as_put(s))
@@ -892,6 +899,27 @@ async fn pending_take_expired_and_unknown([a, b]: Handles) -> Outcome {
         .await?;
         remove(&*b, key(kind, "removed")).await?;
         unknown(&*a, key(kind, "removed"), &format!("a removed {k}")).await?;
+    }
+    Ok(())
+}
+
+/// A put with a lifetime of zero is created, and its row, dead at the
+/// put, is never held: a take of it through the other handle answers
+/// `Unknown`, where a dead row still held answers `Expired` (Q2).
+async fn pending_no_lifetime_never_held([a, b]: Handles) -> Outcome {
+    for kind in KINDS {
+        let k = kind_name(kind);
+        let got = put(&*a, key(kind, "brief"), row(kind, "brief"), Duration::ZERO).await?;
+        ensure!(
+            got == PendingPut::Created,
+            "a {k} put with no lifetime: {got:?}"
+        );
+        let got = take(&*b, key(kind, "brief")).await?;
+        ensure!(
+            got == PendingTake::Unknown,
+            "a take of a {k} put with no lifetime: {got:?}, not Unknown: the put held a dead \
+             row"
+        );
     }
     Ok(())
 }
