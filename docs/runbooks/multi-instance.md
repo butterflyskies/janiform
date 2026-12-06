@@ -83,19 +83,18 @@ composed.
    a role that may change the schema; a store never migrates by
    itself. The schema records its version and its floor: a store runs
    when floor ≤ its version ≤ the schema's, and refuses a schema not
-   migrated yet or one whose floor is above it. Until
-   janiform is published the floor follows the newest version, so today
-   no rollback below the schema's version runs (below). After
-   publishing, an ordinary version keeps the floor, so the previous
-   release still runs on it: roll back the application, not the
-   schema. A release that rolls back
-   past version 2 runs on the version-2 schema but writes no session or
+   migrated yet or one whose floor is above it. Version 3 raised the
+   floor to 3, since a release before it cannot keep the person digest,
+   so today no rollback below version 3 runs (below). A version that only
+   adds keeps the floor (ADR-0021 D91), so the previous release still
+   runs on it: roll back the application, not the schema. A release
+   that rolls back past version 2 runs on the version-2 schema but writes no session or
    policy there: a sign-in or logout made during the rollback is not in
    the `sessions` table when the newer release returns, and the
    policies in force are the ones it left. After rolling forward again,
    delete the `sessions` rows if the rollback took logouts, and put the
-   current policies in force again. Until janiform is published the
-   floor follows the newest version: version 3 raises it to 3, so a
+   current policies in force again. Version 3 raises the floor to 3,
+   since a release before it cannot keep the person digest, so a
    release before version 3 is refused a version-3 schema
    (`PostgresError::BelowFloor`), and every instance is stopped before
    version 3's `migrate`. A breaking version

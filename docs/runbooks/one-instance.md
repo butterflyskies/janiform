@@ -104,9 +104,10 @@ adds the `sessions` and `policies` tables, version 3 a person
 digest on each session, filled in by `migrate` for the sessions already
 there, and version 4 the `pending` table for pending logins and
 authorizations. A file at an older version is refused until `migrate`
-brings it up. Version 2 keeps the floor at 1; version 3 raises it to 3,
-since until janiform is published the floor follows the newest version,
-so a release before version 3 refuses a version-3 file
+brings it up. A version that only adds keeps the floor (ADR-0021 D91):
+version 2 keeps it at 1. Version 3 raises it to 3, since a release
+before it cannot keep the person digest, so a release before version 3
+refuses a version-3 file
 (`SqliteError::BelowFloor`): roll back the file from the backup along
 with the release. Version 4 only adds, and keeps the floor at 3, so a
 version-3 release still runs on a version-4 file. Take a backup of

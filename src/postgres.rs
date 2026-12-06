@@ -75,9 +75,9 @@ pub use sessions::PostgresSessionStore;
 /// ordinary version only adds and keeps the floor; a breaking version
 /// raises it (ADR-0021 D91). Version 2 adds the session and policy
 /// stores, keeping version 1's floor, and version 3 a person digest on
-/// every session for the lookup by person, raising the floor to 3: until
-/// janiform is published the floor follows the newest version, so no
-/// older janiform runs on a schema at version 3.
+/// every session for the lookup by person, raising the floor to 3, since
+/// an older janiform could not keep the digest: no older janiform runs on
+/// a schema at version 3.
 pub const POSTGRES_SCHEMA_VERSION: i32 = 3;
 
 /// The schema janiform's tables live in unless the host names another

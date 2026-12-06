@@ -39,10 +39,12 @@
 //! and an index on it, for the lookup by person (D90, card P2); its
 //! migration fills it for the sessions already there, in Rust
 //! ([`Backfill::SessionPersons`]), since SQLite has no SHA-256. It only
-//! adds, and raises the floor to 3: janiform is not yet published, so
-//! there is no older release to keep running, and the floor follows the
-//! newest version until it is. No janiform below 3 opens a file at
-//! version 3, so every session on it has a person digest.
+//! adds, and still raises the floor to 3: a janiform below 3 cannot keep
+//! the person digest, so a session it saved on the file would have none.
+//! No janiform below 3 opens a file at version 3, so every session on it
+//! has a person digest. A version that only adds, and needs nothing kept
+//! that an older janiform cannot keep, keeps the floor (D91), as version
+//! 4 does.
 //!
 //! Version 4 adds the pending store's table (ADR-0024): a pending login or
 //! pending authorization, by its kind (0 a login, 1 an authorization) and
