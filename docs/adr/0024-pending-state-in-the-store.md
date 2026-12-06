@@ -281,7 +281,8 @@ remove(key)
   (ADR-0021 D92) and codes are (ADR-0012). A row still holds the PKCE
   verifier and the nonce in the clear: they are needed to finish, and
   a reader of the table gets them without the provider's code they
-  redeem.
+  redeem. With a public client (`ProviderConfig.secret = None`), the
+  PKCE verifier is the only protection on an intercepted code.
 - **A row is one of two shapes:** a login (nonce, verifier, the
   pending authorization's key if `/authorize` started it), or a pending
   authorization (the request as `/authorize` accepted it, its
