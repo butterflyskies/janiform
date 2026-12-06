@@ -2034,6 +2034,119 @@ async fn a_pending_row_that_does_not_decode_is_an_error_and_stays_held() {
     again.close().await.unwrap();
 }
 
+/// A pending authorization's key inside a login's fields, and the person a
+/// pending authorization is bound to, are read back strictly: a key whose
+/// kind is not 0 or 1, a digest that is not 64 lowercase hex digits, and
+/// an issuer without a subject or a subject without an issuer are each
+/// the backend error at the take that reads them, naming what failed to
+/// decode and never a value (invariants 53, 54). The failed take is
+/// rolled back, so the row stays held. A control, the same fields with a
+/// well-formed key, is taken as written.
+#[tokio::test]
+async fn a_pending_key_or_person_that_does_not_decode_is_an_error_and_stays_held() {
+    use crate::{PendingKey, PendingKind, PendingPut, PendingRow, PendingStore as _, PendingTake};
+    let dir = Scratch::new();
+    let sql = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let pending = sql.pending_store();
+    let hour = Duration::from_secs(3_600);
+    let source = |e: crate::PendingStoreError| std::error::Error::source(&e).map(|s| s.to_string());
+    let fields = |kind: &str, digest: &str| {
+        format!(
+            "UPDATE pending SET fields = \
+             '{{\"nonce\":\"n\",\"verifier\":\"v\",\
+             \"authorization\":{{\"kind\":{kind},\"digest\":\"{digest}\"}}}}'"
+        )
+    };
+    let good = "ab".repeat(32);
+
+    let key = login_key("started");
+    assert_eq!(
+        pending
+            .put(key, pending_login("started"), hour)
+            .await
+            .unwrap(),
+        PendingPut::Created
+    );
+    let kind = "decode a pending row's kind";
+    let digest = "decode a pending key's digest";
+    for (k, d, want) in [
+        ("2", good.clone(), kind),
+        ("-1", good.clone(), kind),
+        ("1", "ab".repeat(31) + "a", digest),
+        ("1", "ab".repeat(33), digest),
+        ("1", "AB".repeat(32), digest),
+        ("1", "ag".repeat(32), digest),
+        ("1", String::new(), digest),
+    ] {
+        exec(&sql, fields(k, &d)).await;
+        let e = pending.take(key).await.expect_err(want);
+        assert_eq!(
+            source(e).as_deref(),
+            Some(format!("sqlite store: take failed: {want}").as_str()),
+            "kind {k}, digest {d:?}"
+        );
+        assert_eq!(scalar(&sql, "SELECT count(*) FROM pending").await, 1);
+    }
+    exec(&sql, fields("0", &good)).await;
+    assert_eq!(
+        pending.take(key).await.unwrap(),
+        PendingTake::Taken(PendingRow::Login(crate::PendingLogin {
+            nonce: crate::PendingSecret::new("n"),
+            verifier: crate::PendingSecret::new("v"),
+            authorization: Some(PendingKey::from_digest(PendingKind::Login, [0xab; 32])),
+        })),
+        "the control"
+    );
+
+    let key = PendingKey::of(PendingKind::Authorization, "bound");
+    let row = PendingRow::Authorization(crate::PendingAuthorization {
+        request: crate::AuthorizationRequest {
+            client_id: crate::ClientId::new("client-bound"),
+            redirect_uri: "https://client.test/cb".into(),
+            client_state: None,
+            code_challenge: "c".repeat(43),
+            resource: "https://app.test/mcp".into(),
+            scope: vec!["notes:read".into()],
+        },
+        principal: Some(crate::PendingPrincipal {
+            issuer: crate::IssuerId::new("https://idp.test"),
+            subject: crate::SubjectId::new("alice"),
+        }),
+        stale: false,
+        document: None,
+    });
+    assert_eq!(
+        pending.put(key, row.clone(), hour).await.unwrap(),
+        PendingPut::Created
+    );
+    for half in [
+        "UPDATE pending SET subject = NULL",
+        "UPDATE pending SET subject = CAST('alice' AS BLOB), issuer = NULL",
+    ] {
+        exec(&sql, half.to_string()).await;
+        let e = pending.take(key).await.expect_err(half);
+        assert_eq!(
+            source(e).as_deref(),
+            Some(
+                "sqlite store: take failed: decode a pending authorization's person, half written"
+            ),
+            "{half}"
+        );
+        assert_eq!(scalar(&sql, "SELECT count(*) FROM pending").await, 1);
+    }
+    exec(
+        &sql,
+        "UPDATE pending SET issuer = CAST('https://idp.test' AS BLOB)".to_string(),
+    )
+    .await;
+    assert_eq!(
+        pending.take(key).await.unwrap(),
+        PendingTake::Taken(row),
+        "the control"
+    );
+    sql.close().await.unwrap();
+}
+
 /// The only function that gives the pending store a clock other than the
 /// machine's is compiled into janiform's own tests: every `fn` in the
 /// store's source whose signature names `Clock` is under `#[cfg(test)]`,
