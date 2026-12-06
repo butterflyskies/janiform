@@ -2149,7 +2149,8 @@ async fn a_pending_key_or_person_that_does_not_decode_is_an_error_and_stays_held
 
 /// The only function that gives the pending store a clock other than the
 /// machine's is compiled into janiform's own tests: every `fn` in the
-/// store's source whose signature names `Clock` is under `#[cfg(test)]`,
+/// store's source whose signature names `Clock`, read whole however it is
+/// wrapped, is under `#[cfg(test)]`,
 /// there is one, and the constructor a host reaches,
 /// `SqliteStore::pending_store`, names none (ADR-0024 Q2: "a deployment
 /// never does so"). The store's fields are private to its module, so no
@@ -2178,7 +2179,24 @@ fn the_pending_store_s_clock_is_set_only_in_janiform_s_tests() {
         let lines: Vec<&str> = source.lines().map(str::trim).collect();
         let mut taking = 0;
         for (i, line) in lines.iter().enumerate() {
-            if !(line.contains("fn ") && line.contains("Clock") && !line.starts_with("//")) {
+            if !line.contains("fn ") || line.starts_with("//") {
+                continue;
+            }
+            // The whole signature, up to its body or its `;`, since a
+            // long one is wrapped across lines.
+            let mut ended = false;
+            let signature = lines[i..]
+                .iter()
+                .take_while(|l| {
+                    let more = !ended;
+                    ended = l.contains('{') || l.ends_with(';');
+                    more
+                })
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let signature = signature.split('{').next().unwrap_or_default();
+            if !signature.contains("Clock") {
                 continue;
             }
             taking += 1;
