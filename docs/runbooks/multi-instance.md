@@ -83,11 +83,10 @@ composed.
    a role that may change the schema; a store never migrates by
    itself. The schema records its version and its floor: a store runs
    when floor ≤ its version ≤ the schema's, and refuses a schema not
-   migrated yet or one whose floor is above it. Version 3 raised the
-   floor to 3, since a release before it cannot keep the person digest,
-   so today no rollback below version 3 runs (below). A version that only
-   adds keeps the floor (ADR-0021 D91), so the previous release still
-   runs on it: roll back the application, not the schema. A release
+   migrated yet or one whose floor is above it. A version that only
+   adds, and needs nothing kept that an older release cannot keep, keeps
+   the floor (ADR-0021 D91), so the previous release still runs on it:
+   roll back the application, not the schema. A release
    that rolls back past version 2 runs on the version-2 schema but writes no session or
    policy there: a sign-in or logout made during the rollback is not in
    the `sessions` table when the newer release returns, and the

@@ -104,8 +104,9 @@ adds the `sessions` and `policies` tables, version 3 a person
 digest on each session, filled in by `migrate` for the sessions already
 there, and version 4 the `pending` table for pending logins and
 authorizations. A file at an older version is refused until `migrate`
-brings it up. A version that only adds keeps the floor (ADR-0021 D91):
-version 2 keeps it at 1. Version 3 raises it to 3, since a release
+brings it up. A version that only adds, and needs nothing kept that an
+older release cannot keep, keeps the floor (ADR-0021 D91): version 2
+keeps it at 1. Version 3 raises it to 3, since a release
 before it cannot keep the person digest, so a release before version 3
 refuses a version-3 file
 (`SqliteError::BelowFloor`): roll back the file from the backup along
