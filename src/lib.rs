@@ -65,6 +65,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+// The shared test files under `tests/common/` are written against the
+// public API, as a host's tests are; under this name the crate's own unit
+// tests can include them with `#[path]`.
+#[cfg(test)]
+extern crate self as janiform;
+
 mod audit;
 mod bearer;
 mod check;

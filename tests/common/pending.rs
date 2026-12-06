@@ -1,7 +1,8 @@
 //! A pending store written from the `PendingStore` trait's doc alone, with
 //! one rule broken at a time (`Fault`): the recorded mutants (ADR-0003,
 //! tier 1) of the pending store's contract suite
-//! (`tests/pending_store_contract.rs`). Each test that uses it gives it a
+//! (`tests/pending_store_contract.rs`) and of its model oracle
+//! (`tests/pending_store_model.rs`). Each test that uses it gives it a
 //! clock and its caps.
 #![allow(dead_code)] // each test binary uses a different part of this
 
@@ -33,6 +34,10 @@ pub enum Fault {
     /// judged before the dead are removed: a plain `INSERT` hitting the
     /// key. The dead are still removed, so only the conflict is wrong.
     DeadKeyConflicts,
+    /// A take hands out its own row dead or alive, as if it were live.
+    TakeDeadRow,
+    /// A stale mark reads the mark, awaits, then sets it.
+    SplitStaleMark,
 }
 
 /// The reference store's rows, each with its `expires_at`.
@@ -176,7 +181,9 @@ impl PendingStore for Reference {
             let mut rows = self.rows.lock().unwrap();
             let now = self.clock.now();
             let answer = match rows.remove(&key) {
-                Some((row, until)) if now < until => PendingTake::Taken(row),
+                Some((row, until)) if now < until || self.fault == Fault::TakeDeadRow => {
+                    PendingTake::Taken(row)
+                }
                 Some(_) => PendingTake::Expired,
                 None => PendingTake::Unknown,
             };
@@ -212,6 +219,23 @@ impl PendingStore for Reference {
 
     fn mark_stale(&self, key: PendingKey) -> BoxFut<'_, Result<PendingMark, PendingStoreError>> {
         Box::pin(async move {
+            if self.fault == Fault::SplitStaleMark {
+                {
+                    let (mut rows, now) = self.step();
+                    match Self::authorization(&mut rows, key, now) {
+                        None => return Ok(PendingMark::Gone),
+                        Some(row) if row.stale => return Ok(PendingMark::Already),
+                        Some(_) => {}
+                    }
+                }
+                yield_once().await;
+                if let Some((PendingRow::Authorization(row), _)) =
+                    self.rows.lock().unwrap().get_mut(&key)
+                {
+                    row.stale = true;
+                }
+                return Ok(PendingMark::First);
+            }
             let (mut rows, now) = self.step();
             Ok(match Self::authorization(&mut rows, key, now) {
                 None => PendingMark::Gone,
