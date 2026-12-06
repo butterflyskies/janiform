@@ -324,6 +324,7 @@ fn the_store_holds_one_connection_and_no_pool() {
         keys: &SqliteSigningKeyStore,
         sessions: &SqliteSessionStore,
         policies: &SqlitePolicyStore,
+        pending: &SqlitePendingStore,
     ) {
         let SqliteStore { db: a } = store;
         let SqliteGrantStore { db: b, caps: _ } = grants;
@@ -334,7 +335,12 @@ fn the_store_holds_one_connection_and_no_pool() {
             cache: _,
             probes: _,
         } = policies;
-        let _: [&Db; 5] = [a, b, c, d, e];
+        let SqlitePendingStore {
+            db: f,
+            caps: _,
+            clock: _,
+        } = pending;
+        let _: [&Db; 6] = [a, b, c, d, e, f];
     }
     let _ = (db, state, stores);
 }
@@ -529,8 +535,42 @@ async fn traced_policies(
     }))
 }
 
+/// The caps the pending contract runs the store with, as
+/// `tests/sqlite_store.rs` does.
+const PENDING_CAPS: crate::PendingContractCaps = crate::PendingContractCaps {
+    logins: 3,
+    authorizations: 4,
+};
+
+/// As [`traced_grants`], for the pending store.
+async fn traced_pending(
+    dir: PathBuf,
+) -> Result<ContractStores<dyn crate::PendingStore>, SqliteError> {
+    let config = SqliteConfig::new(dir.join(format!("{:016x}.db", rand::random::<u64>())))
+        .with_connection_deadline(CONTRACT_DEADLINE);
+    let store = config.open().await?;
+    trace(&store).await;
+    let handles = |store: &SqliteStore| -> [Arc<dyn crate::PendingStore>; 2] {
+        let one = || {
+            Arc::new(
+                store
+                    .pending_store()
+                    .with_caps(PENDING_CAPS.logins, PENDING_CAPS.authorizations),
+            ) as Arc<dyn crate::PendingStore>
+        };
+        [one(), one()]
+    };
+    let first = handles(&store);
+    Ok(ContractStores::new(first).with_reopen(move || async move {
+        store.close().await?;
+        let again = config.open().await?;
+        trace(&again).await;
+        Ok::<_, SqliteError>(handles(&again))
+    }))
+}
+
 /// No bare `BEGIN` is sent: every transaction the store starts while the
-/// four contracts run, the restart cases included, is `BEGIN IMMEDIATE`, read
+/// five contracts run, the restart cases included, is `BEGIN IMMEDIATE`, read
 /// from the statements SQLite itself runs (ADR-0019 D80). The control
 /// shows the check sees a bare one: a plain `BEGIN` sent on a traced
 /// connection is caught. The open's own read is not traced (the trace is
@@ -564,6 +604,10 @@ async fn every_transaction_the_store_begins_is_immediate() {
     let got = crate::policy_store_contract(|| traced_policies(dir.0.clone())).await;
     assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
     since(from, "policies");
+    let from = seen_so_far();
+    let got = crate::pending_store_contract(|| traced_pending(dir.0.clone()), PENDING_CAPS).await;
+    assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+    since(from, "pending");
     let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let (bare, begins) = bare_begins(&seen);
     assert!(bare.is_empty(), "bare BEGINs: {bare:?}");
@@ -595,6 +639,7 @@ fn the_only_begin_the_store_writes_is_immediate() {
         ("keys.rs", include_str!("keys.rs")),
         ("sessions.rs", include_str!("sessions.rs")),
         ("policies.rs", include_str!("policies.rs")),
+        ("pending.rs", include_str!("pending.rs")),
         ("schema.rs", include_str!("schema.rs")),
     ] {
         let begins = source.matches("\"BEGIN").count();
@@ -1778,4 +1823,209 @@ async fn a_file_at_version_3_migrates_to_4_and_keeps_what_it_held() {
         "permit(principal, action, resource);"
     );
     store.close().await.unwrap();
+}
+
+/// The pending store on a file made at version 3 and migrated to 4 passes
+/// its contract, the restart case included: the table `migrate` creates
+/// keeps rows as a fresh file's does (ADR-0021 D91; ADR-0024).
+#[tokio::test]
+async fn the_pending_contract_passes_on_a_file_migrated_from_version_3() {
+    let dir = Scratch::new();
+    let got = crate::pending_store_contract(
+        || {
+            let dir = dir.0.clone();
+            async move {
+                let path = dir.join(format!("{:016x}.db", rand::random::<u64>()));
+                made_at(&path, 3).await;
+                let config = SqliteConfig::new(&path).with_connection_deadline(CONTRACT_DEADLINE);
+                config.migrate().await?;
+                let store = config.open().await?;
+                let handles = |store: &SqliteStore| -> [Arc<dyn crate::PendingStore>; 2] {
+                    let one = || {
+                        Arc::new(
+                            store
+                                .pending_store()
+                                .with_caps(PENDING_CAPS.logins, PENDING_CAPS.authorizations),
+                        ) as Arc<dyn crate::PendingStore>
+                    };
+                    [one(), one()]
+                };
+                let first = handles(&store);
+                Ok::<_, SqliteError>(ContractStores::new(first).with_reopen(move || async move {
+                    store.close().await?;
+                    let again = config.open().await?;
+                    Ok::<_, SqliteError>(handles(&again))
+                }))
+            }
+        },
+        PENDING_CAPS,
+    )
+    .await;
+    assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+}
+
+// ----- The pending store (ADR-0024) -----
+
+/// A pending login named `name`, its secrets named after it.
+fn pending_login(name: &str) -> crate::PendingRow {
+    crate::PendingRow::Login(crate::PendingLogin {
+        nonce: crate::PendingSecret::new(format!("nonce-{name}")),
+        verifier: crate::PendingSecret::new(format!("verifier-{name}")),
+        authorization: None,
+    })
+}
+
+fn login_key(name: &str) -> crate::PendingKey {
+    crate::PendingKey::of(crate::PendingKind::Login, name)
+}
+
+/// The store's clock decides a row's life, to the nanosecond, with no
+/// sleep: a row put at `t0` with a lifetime `L` is stamped `t0 + L` on the
+/// store's clock (a `ManualClock` far from the machine's), is taken
+/// `Taken` one nanosecond before it, and is dead at it. At that instant a
+/// take of the row answers `Expired`, judged before the call's delete,
+/// and that delete removes every other row dead at the same instant, so a
+/// take of one answers `Unknown`: the `<` and `<=` of ADR-0024 Q2, each
+/// held where a mutant would flip it.
+#[tokio::test]
+async fn a_pending_row_lives_until_its_expires_at_on_the_store_s_clock() {
+    use crate::{PendingPut, PendingStore as _, PendingTake};
+    let dir = Scratch::new();
+    let sql = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let t0 = at(2_000_000_000);
+    let clock = Arc::new(crate::ManualClock::new(t0));
+    let pending = pending::SqlitePendingStore::with_clock(sql.db.clone(), clock.clone());
+    let lifetime = Duration::from_secs(10) + Duration::from_nanos(250);
+    for name in ["live", "expired", "swept"] {
+        assert_eq!(
+            pending
+                .put(login_key(name), pending_login(name), lifetime)
+                .await
+                .unwrap(),
+            PendingPut::Created,
+            "{name}"
+        );
+    }
+    {
+        let mut state = sql.db.state.lock().await;
+        let conn = state.conn.as_mut().expect("the store is open");
+        let stamped: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT DISTINCT expires_s, expires_ns FROM pending")
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(stamped, [(2_000_000_010, 250)]);
+    }
+    clock.advance(lifetime - Duration::from_nanos(1));
+    assert_eq!(
+        pending.take(login_key("live")).await.unwrap(),
+        PendingTake::Taken(pending_login("live")),
+        "one nanosecond before its death"
+    );
+    clock.advance(Duration::from_nanos(1));
+    assert_eq!(
+        pending.take(login_key("expired")).await.unwrap(),
+        PendingTake::Expired,
+        "at its death"
+    );
+    assert_eq!(
+        pending.take(login_key("swept")).await.unwrap(),
+        PendingTake::Unknown,
+        "dead at the instant of the call before, which removed it"
+    );
+    sql.close().await.unwrap();
+}
+
+/// A row whose stored fields, or stale mark, do not decode is the backend
+/// error at the call that reads it, never an answer (invariant 53), and
+/// the error names the operation and what failed to decode, never a value
+/// (54). The failed call is rolled back whole, so the row is still held,
+/// and still held after the file is closed and opened again: an outcome
+/// the caller never learned leaves nothing taken.
+#[tokio::test]
+async fn a_pending_row_that_does_not_decode_is_an_error_and_stays_held() {
+    use crate::PendingStore as _;
+    let dir = Scratch::new();
+    let path = dir.file();
+    let config = SqliteConfig::new(&path);
+    let sql = config.open().await.unwrap();
+    let pending = sql.pending_store();
+    let key = crate::PendingKey::of(crate::PendingKind::Authorization, "held");
+    let row = crate::PendingRow::Authorization(crate::PendingAuthorization {
+        request: crate::AuthorizationRequest {
+            client_id: crate::ClientId::new("client-held"),
+            redirect_uri: "https://client.test/cb".into(),
+            client_state: None,
+            code_challenge: "c".repeat(43),
+            resource: "https://app.test/mcp".into(),
+            scope: vec!["notes:read".into()],
+        },
+        principal: None,
+        stale: false,
+        document: None,
+    });
+    let hour = Duration::from_secs(3_600);
+    assert_eq!(
+        pending.put(key, row, hour).await.unwrap(),
+        crate::PendingPut::Created
+    );
+    let source = |e: crate::PendingStoreError| std::error::Error::source(&e).map(|s| s.to_string());
+
+    exec(
+        &sql,
+        "UPDATE pending SET fields = '{\"client_id\":\"secret-value\"}'".to_string(),
+    )
+    .await;
+    let e = pending.take(key).await.expect_err("undecodable fields");
+    assert_eq!(
+        source(e).as_deref(),
+        Some("sqlite store: take failed: decode a pending authorization's fields")
+    );
+    assert_eq!(scalar(&sql, "SELECT count(*) FROM pending").await, 1);
+
+    exec(&sql, "UPDATE pending SET stale = 2".to_string()).await;
+    let e = pending
+        .mark_stale(key)
+        .await
+        .expect_err("an undecodable mark");
+    assert_eq!(
+        source(e).as_deref(),
+        Some("sqlite store: mark_stale failed: decode a pending authorization's stale mark")
+    );
+    assert_eq!(scalar(&sql, "SELECT stale FROM pending").await, 2);
+
+    sql.close().await.unwrap();
+    let again = config.open().await.unwrap();
+    assert_eq!(scalar(&again, "SELECT count(*) FROM pending").await, 1);
+    again.close().await.unwrap();
+}
+
+/// The only function that gives the pending store a clock other than the
+/// machine's is compiled into janiform's own tests: every `fn` in the
+/// store's source whose signature names `Clock` is under `#[cfg(test)]`,
+/// there is one, and the constructor a host reaches,
+/// `SqliteStore::pending_store`, names none (ADR-0024 Q2: "a deployment
+/// never does so").
+#[test]
+fn the_pending_store_s_clock_is_set_only_in_janiform_s_tests() {
+    for (name, source, want) in [
+        ("pending.rs", include_str!("pending.rs"), 1),
+        ("sqlite.rs", include_str!("../sqlite.rs"), 0),
+    ] {
+        let lines: Vec<&str> = source.lines().map(str::trim).collect();
+        let mut taking = 0;
+        for (i, line) in lines.iter().enumerate() {
+            if !(line.contains("fn ") && line.contains("Clock") && !line.starts_with("//")) {
+                continue;
+            }
+            taking += 1;
+            let attribute = lines[..i]
+                .iter()
+                .rev()
+                .find(|l| !l.starts_with("///"))
+                .copied();
+            assert_eq!(attribute, Some("#[cfg(test)]"), "{name}: {line}");
+        }
+        assert_eq!(taking, want, "{name}");
+    }
 }
