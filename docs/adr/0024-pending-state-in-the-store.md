@@ -5,11 +5,14 @@ Accepted (janiform#147), on 2026-12-03. Q4 amended on 2026-12-03
 (janiform#150): a row's fields are public, and `Bound` carries the row.
 The trait and its memory store are built (janiform#150), and the
 contract suite, `pending_store_contract`, which the memory store passes
-(janiform#151), and the model as that suite's oracle,
+(janiform#151), the model as that suite's oracle,
 `tests/pending_store_model.rs`, which the memory store agrees with
-(janiform#152). The login and callback use the store (janiform#155);
+(janiform#152), and the SQLite store, `SqlitePendingStore`, at SQLite
+schema version 4, which passes the suite with the restart case
+(janiform#153). The login and callback use the store (janiform#155);
 authorization continuations remain local until the authorization routes
-move too. The authorization routes and SQL stores are not built here.
+move too. The authorization routes and the Postgres store are not built
+here.
 ADR-0021 D93 is **Decided**: pending logins and pending authorizations
 move from each instance's memory into the stores, so any instance can
 finish a flow another started. D93 left three answers to the design

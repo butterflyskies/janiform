@@ -455,8 +455,9 @@ src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-00
                   connection, no pool; close), SqliteError, one BEGIN IMMEDIATE
                   transaction per call (Db::transact); src/sqlite/ holds
                   SqliteGrantStore, SqliteSigningKeyStore, SqliteSessionStore,
-                  SqlitePolicyStore, the schema, versions 1 to 3, and the unit tests
-                  that need the crate's insides
+                  SqlitePolicyStore, SqlitePendingStore (the machine's clock; a
+                  ManualClock only under cfg(test)), the schema, versions 1 to 4,
+                  and the unit tests that need the crate's insides
 src/token.rs      the authorization server's routes for compose(), built through
                   a route table of cookie-free and cookie routes (D45): /token
                   (client credentials, private_key_jwt, the issuance charge and
@@ -519,9 +520,9 @@ docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (propose
                   ADR-0019 to ADR-0023 (proposed: the SQLite store, the management
                   surface, what a shipped store keeps, the policy store's write side,
                   backup export and import); ADR-0024 (accepted; the trait, its
-                  memory store, its contract suite, the model as its oracle and the
-                  OIDC routes are built; authorization routes and SQL stores are
-                  not built here:
+                  memory store, its contract suite, the model as its oracle, the
+                  SQLite store and the OIDC routes are built; authorization routes
+                  and the Postgres store are not:
                   pending logins and authorizations in the store)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),

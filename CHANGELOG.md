@@ -13,6 +13,23 @@ release has to change.
   handle's clock. Plain logins can finish on another handle sharing the
   store. Pending authorization routes remain local to each composition.
 
+- `SqlitePendingStore`, the `PendingStore` in the SQLite file (#153;
+  ADR-0024), from `SqliteStore::pending_store()`, on the file's one
+  connection. Each call is one transaction that reads the store's clock,
+  deletes every row of either kind dead at it, and then makes its own
+  read, check and write; `put` counts after the delete. A row is kept
+  under its kind and the SHA-256 its `PendingKey` carries, never the
+  login's `state` or the pending authorization's id. Its clock is the
+  machine's: a host cannot set another. `with_caps` sets the caps, which
+  default to `MAX_PENDING_LOGINS` and `MAX_PENDING_AUTHORIZATIONS`. It
+  passes `pending_store_contract` with the restart case. A host hands
+  it to `Janiform::with_pending_store` for its logins. Provisional.
+- SQLite schema version 4 (#153; ADR-0021 D91, ADR-0024): the `pending`
+  table and an index on its `expires_at`. It only adds, and keeps the
+  floor at 3, so a version-3 janiform still runs on a version-4 file; a
+  version-3 file is refused at open (`SqliteError::Behind`) until
+  `migrate()` brings it up, with every instance stopped, as before. The
+  Postgres schema is unchanged.
 - `pending_store_contract(open, caps)`, the `PendingStore` contract a
   host runs against its own store (#151; ADR-0024 Consequences,
   ADR-0003), with `PendingContractCaps`, the caps the store was opened
