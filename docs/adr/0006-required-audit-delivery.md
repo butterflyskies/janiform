@@ -33,12 +33,12 @@ decides what a failed or slow write can do:
   secret. `at` is read from the clock janiform was given (ADR-0004).
 - **Login:** record the pending login, then write. On `Reject`, the pending
   entry is removed and the response has the host's status and no login
-  cookie, so the table is left as it was and the browser cannot complete a
-  login whose start was not audited. The entry is held by a reservation
-  that removes it when dropped unless the login is committed, so a request
-  dropped while its write is pending (the client went away, or the host's
-  server cancelled it) also gives its slot back. Abandoned logins
-  therefore cannot fill the bounded table (ADR-0005).
+  cookie, so the browser cannot complete a login whose start was not
+  audited. Removal is awaited; a failed removal leaves an orphan to expire.
+  A request canceled while its write is pending can also hold a slot until
+  the store's next call after expiry (ADR-0024 Q3); no drop guard can await
+  a store call. A failed pending write sends no browser on and records
+  `Error`/`pending_store`.
 - **Callback:** verify the ID token, then write, then save the session. On
   `Reject`, no session is saved and no session cookie is set. If the save
   fails, a second record (`Error`, `session_store`) is written, so a log
@@ -52,9 +52,11 @@ decides what a failed or slow write can do:
 - **What `Reject` changes.** The host's status replaces janiform's, both on
   requests janiform was completing and on requests it had already refused.
   A cookie janiform's own response clears is still cleared: the session
-  cookie at a completed logout. A rejected callback always clears the login
-  cookie, including after a token exchange or session store error, because
-  the pending login it names has already been taken from the table. A
+  cookie at a completed logout. A rejected callback after a successful take
+  clears the login cookie, including after a token exchange or session
+  store error, because the pending login has already been taken. A failed
+  pending-store take instead keeps the cookie, even on audit Reject:
+  a retry can finish if the take did not commit (ADR-0024 Q3). A
   rejected request never gains a cookie. `Proceed` leaves the response as
   janiform would have sent it.
 - **No timeout.** Janiform puts no timeout on a write. A hanging write holds

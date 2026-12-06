@@ -27,15 +27,20 @@ has to carry. Getting this wrong opens a known set of attacks:
   host chooses where to mount it, for example `nest("/auth", ...)`.
   `ProviderConfig::redirect_url` must name the callback where the browser
   actually reaches it.
-- **Login state lives on the server.** `/login` generates a random `state`,
-  a nonce and a PKCE verifier. It keeps them in an in-process table keyed by
-  `state` and sets a `__Host-janiform_login` cookie that holds the `state`.
+- **Login state lives in the pending store** (ADR-0024). `/login` generates
+  a random `state`, nonce and PKCE verifier. The store holds the nonce and
+  verifier under the state's SHA-256 digest, never the bearer state. The
+  login cookie holds the state only after the store acknowledges its write
+  and the audit policy allows the login.
 - **The callback checks, in order:**
   1. The `state` in the query equals the one `__Host-janiform_login` cookie
      (defeats login CSRF).
-  2. The table holds that `state`. The entry is removed on first use, so a
-     replay fails (single use).
-  3. The login is younger than `LOGIN_TTL` (10 minutes) on the host clock.
+  2. The store takes the row under that state's digest once, across every
+     handle sharing the store. A failed call answers 503/`pending_store`
+     and keeps the login cookie; a retry can finish only if it did not commit.
+  3. The store judges the row live on its clock, younger than `LOGIN_TTL`
+     (10 minutes). `Expired` reports `login_expired`; a swept row is
+     `Unknown` and reports `unknown_state` (ADR-0024 Q2).
   4. The provider reported no error.
   5. The provider accepts the code redeemed with this login's verifier
      (defeats code injection).
@@ -45,9 +50,9 @@ has to carry. Getting this wrong opens a known set of attacks:
      are accepted, whatever discovery advertises. An HMAC token is keyed
      with the client secret, so anyone holding that secret could mint one.
 
-  Only then is a session created, with a fresh 256-bit random id. Every
-  refusal answers 400 with no detail and emits an audit event with a stable
-  reason tag.
+  Only then is a session created, with a fresh 256-bit random id. Input
+  refusals answer 400 with no detail and emit an audit event with a stable
+  reason tag. Pending-store failures answer 503 as specified above.
 - **Cookies are host-bound.** Both cookies are named with the `__Host-`
   prefix and set `Secure; Path=/` with no `Domain`, plus `HttpOnly` and
   `SameSite=Lax`. Browsers accept a `__Host-` cookie only with exactly
@@ -69,9 +74,9 @@ has to carry. Getting this wrong opens a known set of attacks:
   - Otherwise logout revokes the session in the store before it clears the
     cookie. If the store fails, logout answers 500 rather than pretend the
     user is signed out.
-- **The table is bounded.** Login is unauthenticated, so at most
+- **The store is bounded.** Login is unauthenticated, so by default at most
   `MAX_PENDING_LOGINS` (10,000) logins may be pending. When the table is
-  full, expired entries are purged; if it is still full, `/login` answers
+  full, expired entries have been purged; if it is still full, `/login` answers
   503. Entries are never evicted early, so a flood cannot push out a real
   login that is already under way. It can block new ones, though: about 17
   requests a second keep the table full, and `/login` then answers 503 to
@@ -94,16 +99,33 @@ has to carry. Getting this wrong opens a known set of attacks:
   never a URL from the request, so this is not the `return_to` deferred
   below. As built: `/authorize` starts the login through the same code
   path as `/login` (`Oidc::start`), with the pending authorization's id
-  and the consent route in the pending login, and, when the host requires
+  and the consent route in local continuation routing, and, when the host requires
   freshness, OIDC `max_age` (D18a). The callback runs the checks above
   unchanged and creates the session as before, recording the ID token's
   signed `auth_time`; finding the id, it tells the pending authorization
   who signed in (bound to that principal, or discarded if it was started
   under another) and redirects to `{issuer}/consent`. The handle discovers
-  the provider once and shares that one client, and its table of pending
-  logins, between every router `routes()` returns and the authorization
+  the provider once and shares that one client and its pending store
+  between every router `routes()` returns and the authorization
   server, so the callback finds a login `/authorize` started in the same
-  process (janiform#31 for several).
+  process. Until authorization routes use the shared store, the exact
+  original composition's table, consent URL and authorization id remain in
+  local routing metadata, never in `PendingStore`. Entries use the **login**
+  state's digest, so simultaneous attempts for one authorization cannot
+  overwrite each other. The local cap is `MAX_PENDING_LOGINS`, separate
+  from a custom store's cap; live entries are never evicted. Routing
+  operations sweep entries dead on the originating host clock; this clock
+  governs routing only, never the shared login row's lifetime. Explicit
+  failed/refused puts and host Reject remove only their own routing entry;
+  canceled requests can leave it until expiry.
+
+  After a successful take, missing, expired or mismatched local routing
+  answers 503 with Callback `Error`/`pending_store`, clears the spent login
+  cookie and performs no provider exchange or session save. Host audit
+  Reject may replace the status, not the spent classification. Plain logins
+  need no local entry and can finish on another handle; authorization logins
+  cannot do so until authorization routes move to the store. Captured
+  routing, not current or discovery-time configuration, selects continuation.
 
 ## Alternatives considered
 - **Login state in a signed or encrypted cookie.** This would need no server
@@ -147,7 +169,9 @@ has to carry. Getting this wrong opens a known set of attacks:
   `tests/oidc_jwks_refresh.rs`); its unknown-kid twin checks that such
   tokens earn no key fetch. The nonce check is also tested against
   Dex, by swapping the expected nonce inside the crate.
-- Pending logins are lost on restart, so users who were mid-login try again.
+- The default memory store's pending logins are lost on restart, so users
+  who were mid-login try again. A host-supplied store can retain plain
+  logins; authorization routing remains local until consent uses the store.
 - Provider-side logout (RP-initiated logout) is not covered. Janiform's
   logout ends the janiform session only.
 - Key rotation at the provider no longer requires a restart: keys are

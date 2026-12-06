@@ -117,13 +117,15 @@ agreement, and it cannot be slipped in as a refactor.
 6. **A session is live exactly while `now < expires_at`.** It is dead at
    that instant (`SessionRecord::is_live_at` in `src/session.rs`; ADR-0004).
    The `<=` mutant must fail the tests.
-7. **The host clock is the only source of time** for session expiry, the
-   login lifetime, ID-token and access-token time checks, audit timestamps
+7. **The host clock is the only source of time** for session expiry,
+   ID-token and access-token time checks, audit timestamps
    and the signing key refetch interval (ADR-0008, ADR-0010). Production
    code never calls `SystemTime::now()` directly outside `SystemClock`
    (ADR-0004, Decision and Consequences; `src/oidc.rs` passes `clock.now()`
    to `set_time_fn`). Anything time-dependent added later reads the same
    clock (ADR-0004, Consequences).
+   Pending-row expiry instead belongs to the store's clock, including
+   `LOGIN_TTL` (ADR-0024 Q2); local authorization routing uses the host clock.
 8. **A revoked session never authenticates again** (`SessionStore::revoke`
    docs in `src/session.rs`; `tests/session_model.rs`).
 
@@ -136,8 +138,10 @@ agreement, and it cannot be slipped in as a refactor.
    verifier is kept only in server-side login state, never in a cookie or a
    URL (ADR-0002).
 10. **The callback runs its checks in a fixed order:** state equals the
-    login cookie, then the state is in the table (and removed on first use),
-    then the login is within `LOGIN_TTL`, then there is no provider error,
+    login cookie, then `PendingStore::take` by its digest consumes a live
+    login within `LOGIN_TTL` on the store's clock (ADR-0024). For an
+    authorization login, its local routing must match before the exchange.
+    Then there is no provider error,
     then the code is redeemed with this login's verifier, then the ID token
     verifies and carries this login's nonce (ADR-0005, numbered list). The
     position of each check is tested (ADR-0005, Consequences).
@@ -146,13 +150,15 @@ agreement, and it cannot be slipped in as a refactor.
     `a_symmetric_token_is_refused_even_when_advertised`). Bearer access
     tokens use the same list, whatever the key set holds (ADR-0010; test
     `an_hmac_token_is_refused_even_with_a_published_symmetric_key`).
-12. **Every callback refusal answers 400 (baseline status, see the note after 16) with no detail** and emits an audit
+12. **Input callback refusals answer 400 (baseline status, see the note after 16) with no detail** and emit an audit
     event with a stable reason tag (ADR-0005). The tags in use are
     `missing_state`, `state_mismatch`, `unknown_state`, `login_expired`,
     `provider_error`, `missing_code`, `code_rejected`, `no_id_token` and
     `id_token_invalid`. Error and other tags are `no_token_endpoint`,
-    `token_exchange`, `session_store`, `too_many_pending`, `cross_origin`,
+    `token_exchange`, `session_store`, `pending_store`, `too_many_pending`, `cross_origin`,
     `no_session` and `audit_write` (all in `src/oidc.rs`).
+    A failed pending take, wrong row kind or unavailable local continuation
+    instead answers 503 with `pending_store` (ADR-0024 and ADR-0005).
     **Recommendation:** treat these strings as public API. Hosts match on
     them, so a rename belongs in `CHANGELOG.md` under Breaks.
 13. **Cookies are host-bound.** They carry the `__Host-` prefix, `Secure`,
@@ -166,7 +172,7 @@ agreement, and it cannot be slipped in as a refactor.
       out.
 
     (ADR-0005; `logout` in `src/oidc.rs`.)
-15. **The pending-login table is bounded** at `MAX_PENDING_LOGINS` (10,000).
+15. **The pending-login store is bounded**, by default at `MAX_PENDING_LOGINS` (10,000).
     Entries are never evicted early. When the table is full, `/login`
     answers 503 (baseline) (ADR-0005).
 16. **Redirects from the provider are never followed** by the HTTP client,
@@ -211,8 +217,9 @@ here weakens what a refusal, a forged logout or a full table may change.
     test `the_principal_layer_never_writes_audit_records`). Each point
     follows the failure contract of its own operation (ADR-0001).
 20. **Write order per audit point** (ADR-0006, and ADR-0007 for check):
-    - Login: record the pending login, then write. On Reject the entry is
-      removed through the `Reserved` drop guard.
+    - Login: put the pending row, then write. On Reject removal is awaited;
+      failed removal or request cancellation leaves an orphan until expiry
+      (ADR-0024 Q3), never a browser redirect or cookie.
     - Callback: verify the token, then write, then save the session. If the
       save fails, a second `Error`/`session_store` record follows.
     - Logout: revoke, then write.
@@ -226,7 +233,9 @@ here weakens what a refusal, a forged logout or a full table may change.
     Moving a write across its state change breaks what `Reject` can promise.
 21. **What `Reject` does to a response.** A rejected request never gains a
     cookie. A cookie that janiform's own response clears is still cleared. A
-    rejected callback always clears the login cookie (ADR-0006; `overrule`,
+    rejected callback clears the login cookie unless the pending-store take
+    failed: that unspent failure keeps it even on audit Reject (ADR-0024 Q3).
+    Spent failures clear it (ADR-0006; `overrule`,
     `spent` and `rejected_callback` in `src/oidc.rs`).
 22. **One record per outcome, and the `tracing` stream agrees with the
     sink.** On a host Reject at login or callback, the event reports
@@ -473,7 +482,8 @@ src/jwks.rs       KeySet: the cached signing key set (ArcSwap) and its refetch o
                   unknown header kid (ADR-0008); Keys: ID token verification over it
 src/oidc.rs       discovery (once per handle, SharedOidc), /login and Oidc::start,
                   /callback (and its continuation to consent, D17), /logout,
-                  pending-login table, Reserved guard, audit write and trace,
+                  PendingStore login calls, bounded per-login local continuation
+                  routing until consent uses the store, audit write and trace,
                   OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS; unit
                   tests that need crate internals
 src/check.rs      Action, Resource, EntityRef, FactValue, Facts (entity_of), Decision,
@@ -509,8 +519,8 @@ docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (propose
                   ADR-0019 to ADR-0023 (proposed: the SQLite store, the management
                   surface, what a shipped store keeps, the policy store's write side,
                   backup export and import); ADR-0024 (accepted; the trait, its
-                  memory store and its contract suite are built, the routes and the
-                  SQL stores are not:
+                  memory store, contract suite and OIDC routes are built;
+                  authorization routes and SQL stores are not built here:
                   pending logins and authorizations in the store)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),
@@ -811,7 +821,7 @@ review. An agent should not decide that question alone.
 - `require_principal()`: its place inside `layer()`, and its rejection
   shared with the extractor (`src/layer.rs`; ADR-0009).
 - Logout's origin check and revoke order (ADR-0005).
-- Audit write order, `Reject` handling and the `Reserved` guard
+- Audit write order, `Reject` handling and pending-store removal
   (`src/oidc.rs`; ADR-0006).
 - The pending-login bound and the provider timeouts (ADR-0005).
 - Signing key refresh: the header-kid trigger, the unverified-claims
@@ -908,8 +918,9 @@ Each item cites the file that rules it out.
   precheck's claims stand in for verified ones, merge fetched keys into
   the cached set, stamp the interval after the fetch, re-run discovery,
   or log a key id (ADR-0008).
-- Do not "fix" limits that are documented as accepted: the login table is
-  in-process and lost on restart, there is no RP-initiated logout and no
+- Do not "fix" limits that are documented as accepted: the default memory
+  pending store is lost on restart, authorization continuation is local
+  until its routes move to the store, there is no RP-initiated logout and no
   `return_to` (ADR-0005, Consequences and Alternatives). Each of those is
   a design change with its own ADR. (Keys fetched once was such a limit
   until ADR-0008.)

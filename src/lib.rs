@@ -188,6 +188,7 @@ pub struct Janiform {
     /// shared by [`Janiform::routes`] and the authorization server's routes
     /// (#25 increment 3).
     oidc: Arc<tokio::sync::OnceCell<Arc<oidc::Oidc>>>,
+    pending: std::sync::OnceLock<Arc<dyn PendingStore>>,
 }
 
 impl Janiform {
@@ -221,23 +222,14 @@ impl Janiform {
             consent_renderer: None,
             client_metadata_documents: None,
             oidc: Arc::default(),
+            pending: std::sync::OnceLock::new(),
         })
     }
 
     /// The handle's shared OpenID Connect client, discovered with this
     /// handle's settings at its first use.
     fn shared_oidc(&self) -> oidc::SharedOidc {
-        oidc::SharedOidc::new(
-            self.oidc.clone(),
-            self.config.provider.clone(),
-            self.sessions.clone(),
-            self.clock.clone(),
-            self.config.session_ttl,
-            self.audit.clone(),
-            self.authorization_server
-                .as_ref()
-                .and_then(|a| a.config.max_auth_age()),
-        )
+        oidc::SharedOidc::new(self)
     }
 
     /// Replaces the clock session expiry is judged against and audit records
@@ -245,6 +237,16 @@ impl Janiform {
     /// [`ManualClock`].
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Keeps pending logins in `pending`, shared with the host's other
+    /// handles (ADR-0024). Without this setting, one memory store uses this
+    /// handle's clock, chosen at first use. Configure the handle before
+    /// building its routes. Pending authorizations remain local to each
+    /// composition until their routes use the pending store too.
+    pub fn with_pending_store(mut self, pending: Arc<dyn PendingStore>) -> Self {
+        self.pending = std::sync::OnceLock::from(pending);
         self
     }
 
@@ -860,7 +862,7 @@ impl Janiform {
     /// The provider is discovered once per handle, at the first call of
     /// `routes` or the first sign-in the authorization server starts
     /// ([`Janiform::compose`]); every router `routes` returns, and the
-    /// authorization server, share that one client and its table of
+    /// authorization server, share that one client and its store of
     /// pending logins. A failed discovery is not kept: the next call tries
     /// again.
     ///

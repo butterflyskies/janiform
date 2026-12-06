@@ -101,6 +101,7 @@ struct Inner {
     /// The nonce each issued code was sent with.
     nonces: Mutex<HashMap<String, String>>,
     codes: AtomicUsize,
+    token_requests: AtomicUsize,
     keys: Vec<CoreEdDsaPrivateSigningKey>,
     /// Which of `keys` signs ID tokens.
     signer: Mutex<usize>,
@@ -162,6 +163,7 @@ impl FakeIdp {
             token_time: Mutex::new(None),
             nonces: Mutex::new(HashMap::new()),
             codes: AtomicUsize::new(0),
+            token_requests: AtomicUsize::new(0),
             keys: KIDS.iter().map(|kid| key(kid)).collect(),
             signer: Mutex::new(0),
             published: Mutex::new(vec![0]),
@@ -325,6 +327,11 @@ impl FakeIdp {
         self.inner.jwks_requests.load(Ordering::SeqCst)
     }
 
+    /// Every token-endpoint call, including rejected code replays.
+    pub fn token_requests(&self) -> usize {
+        self.inner.token_requests.load(Ordering::SeqCst)
+    }
+
     /// Makes `/jwks` answer 500 while `fail` is set.
     pub fn fail_jwks(&self, fail: bool) {
         self.inner.jwks_fail.store(fail, Ordering::SeqCst);
@@ -437,6 +444,7 @@ fn form_code(body: &str) -> Option<&str> {
 }
 
 async fn token(State(idp): State<Arc<Inner>>, body: String) -> axum::response::Response {
+    idp.token_requests.fetch_add(1, Ordering::SeqCst);
     let mode = *idp.mode.lock().unwrap();
     if mode == Mode::Hang {
         tokio::time::sleep(Duration::from_secs(3600)).await;

@@ -7,6 +7,12 @@ release has to change.
 ## Unreleased
 
 ### Added
+
+- `Janiform::with_pending_store(Arc<dyn PendingStore>)` keeps pending logins
+  in a host-supplied store. The default is one `MemoryPendingStore` on the
+  handle's clock. Plain logins can finish on another handle sharing the
+  store. Pending authorization routes remain local to each composition.
+
 - `pending_store_contract(open, caps)`, the `PendingStore` contract a
   host runs against its own store (#151; ADR-0024 Consequences,
   ADR-0003), with `PendingContractCaps`, the caps the store was opened
@@ -734,6 +740,22 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+
+- Login and callback failures can emit `Error` with reason `pending_store`.
+  A failed login write answers 503 without a cookie or redirect. A failed
+  callback take answers 503 and keeps the login cookie, including when the
+  host rejects its audit write; a retry can finish only if the take did not
+  commit. Host audit policy may override the response status.
+- The store removes expired rows on every call: late callbacks can report
+  `unknown_state` instead of `login_expired`. Canceled login requests and
+  failed cleanup can hold a slot until expiry rather than release it at once.
+- Until authorization routes use the pending store, authorization-started
+  logins retain local routing metadata bounded separately at
+  `MAX_PENDING_LOGINS`. Missing, expired or mismatched local routing after a
+  successful take answers 503/`pending_store`, clears the spent login cookie
+  and performs no provider exchange or session save. This includes an
+  authorization callback reaching another handle; only plain logins can
+  move between handles in this increment.
 - A Postgres store creates an empty schema at its first connect (#132;
   ADR-0021 D91), as the SQLite store creates a file that is not there.
   `grant_store()`, `signing_key_store()`, `session_store()` and
