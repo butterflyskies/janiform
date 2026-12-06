@@ -38,6 +38,10 @@ pub enum Fault {
     TakeDeadRow,
     /// A stale mark reads the mark, awaits, then sets it.
     SplitStaleMark,
+    /// A put that answers `Exists` or `AtCapacity` returns before its
+    /// sweep, judging live rows alone, so it leaves the dead held. A put
+    /// that creates its row sweeps as it should.
+    RefusedPutSkipsSweep,
 }
 
 /// The reference store's rows, each with its `expires_at`.
@@ -135,6 +139,23 @@ impl PendingStore for Reference {
                 drop(self.step());
                 if conflict {
                     return Ok(PendingPut::Exists);
+                }
+            }
+            if self.fault == Fault::RefusedPutSkipsSweep {
+                // Judged on the live rows, before any sweep; a refusal
+                // returns without one.
+                let rows = self.rows.lock().unwrap();
+                let now = self.clock.now();
+                let live = |k: &PendingKey| rows.get(k).is_some_and(|(_, until)| now < *until);
+                if live(&key) {
+                    return Ok(PendingPut::Exists);
+                }
+                let n = rows
+                    .keys()
+                    .filter(|k| k.kind() == key.kind() && live(k))
+                    .count();
+                if n >= self.cap(key.kind()) {
+                    return Ok(PendingPut::AtCapacity);
                 }
             }
             let until = {

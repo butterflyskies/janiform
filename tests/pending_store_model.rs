@@ -9,8 +9,9 @@
 //! # Mutants
 //!
 //! The model's store-level faults, each as a broken store in
-//! `tests/common/pending.rs` (ADR-0003, tier 1), and the contract suite's
-//! other broken store, each seen to fail here; each test runs it on every
+//! `tests/common/pending.rs` (ADR-0003, tier 1), the contract suite's
+//! other broken store, and one that only the rows held after a step show,
+//! each seen to fail here; each test runs it on every
 //! `cargo test`. With each, a shrunk sequence it failed on (`L0` is the
 //! login key of flow 0, `A0` the authorization's; a put is live one
 //! tick unless said):
@@ -31,6 +32,11 @@
 //! - A put that conflicts on a dead row's key (`Fault::DeadKeyConflicts`):
 //!   put `L2`; two ticks; put `L2` again answers `Exists`, where the
 //!   model, which removes the dead row first, answers `Created`.
+//! - A refused put that skips its sweep (`Fault::RefusedPutSkipsSweep`):
+//!   put `A0`; put `L1` live two ticks (two puts of `L1` at once, one
+//!   `Created`); a tick; put `L1` again answers `Exists`, as the model
+//!   does, but the dead `A0` is still held after it. Every answer agrees:
+//!   the rows held after the step are what fail, read from `A0`.
 //!
 //! The model's `IgnoreFailedWrite` is a route's fault, not a store's, and
 //! has no store here.
@@ -141,4 +147,11 @@ fn a_bind_that_rebinds_disagrees() {
 #[test]
 fn a_put_that_conflicts_on_a_dead_rows_key_disagrees() {
     fails(Fault::DeadKeyConflicts);
+}
+
+/// A put it refuses leaves a dead row held: the refusal returns before its
+/// sweep.
+#[test]
+fn a_refused_put_that_skips_its_sweep_disagrees() {
+    fails(Fault::RefusedPutSkipsSweep);
 }

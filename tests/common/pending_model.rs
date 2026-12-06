@@ -63,7 +63,13 @@
 //! of its lifetime, so its `expires_at` is as it was. A take answers
 //! `Taken` for a live row, `Expired` for a dead one still held, and
 //! `Unknown` for none, and the oracle expects the model's take of each
-//! key in turn, at the same tick.
+//! key in turn, at the same tick. The read starts at the first key under
+//! which the model held a dead row before the step: the read's first take
+//! is a call too, and its sweep would hide a dead row the step left.
+//! The rows-held comparison names the step where the state went wrong, and
+//! it alone catches a dead row a step leaves without an answer showing it
+//! (a refused put that skips its sweep), and would catch a row changed and
+//! never taken again.
 //!
 #![allow(dead_code)] // each test binary uses a different part of this
 
@@ -273,6 +279,29 @@ fn keys() -> impl Iterator<Item = Key> {
         .flat_map(|k| (0..FLOWS).map(move |f| (k, f)))
 }
 
+/// Every key a step names, in the order of [`keys`] from its `start`th,
+/// round to the one before it.
+fn keys_from(start: usize) -> impl Iterator<Item = Key> {
+    keys().skip(start).chain(keys().take(start))
+}
+
+/// Where the read after a step starts: at the first key under which
+/// `oracle`, the model before the step, holds a dead row, which the step's
+/// sweep must have removed (`Unknown`, not `Expired`), else the first key.
+/// The read's first take is itself a call, whose sweep would remove every
+/// dead row the step left before the read reached its key.
+fn read_start(oracle: &Oracle) -> usize {
+    keys()
+        .position(|k| {
+            oracle
+                .store
+                .rows
+                .get(&k)
+                .is_some_and(|r| r.dead_at(oracle.now))
+        })
+        .unwrap_or(0)
+}
+
 /// The pending authorization under `key`, `row` as the model holds it, the
 /// rest made from `payload`.
 fn authorization(key: Key, row: &Row, payload: u8) -> PendingAuthorization {
@@ -402,10 +431,11 @@ impl Oracle {
         }
     }
 
-    /// What a take of every key, one after another, answers now.
-    fn held(&self) -> Vec<PendingTake> {
+    /// What a take of every key, one after another from the `start`th of
+    /// [`keys`], answers now.
+    fn held(&self, start: usize) -> Vec<PendingTake> {
         let mut after = self.clone();
-        keys()
+        keys_from(start)
             .map(|key| match after.apply(Call::Take(key)) {
                 Said::Take(t) => t,
                 other => unreachable!("a take answers a take: {other:?}"),
@@ -474,10 +504,13 @@ async fn on_store(store: &dyn PendingStore, call: Call) -> Result<Said, TestCase
     })
 }
 
-/// Takes every key from `store`, in the order of [`keys`].
-async fn take_all(store: &dyn PendingStore) -> Result<Vec<PendingTake>, TestCaseError> {
+/// Takes every key from `store`, in the order of [`keys_from`] `start`.
+async fn take_all(
+    store: &dyn PendingStore,
+    start: usize,
+) -> Result<Vec<PendingTake>, TestCaseError> {
     let mut got = Vec::new();
-    for key in keys() {
+    for key in keys_from(start) {
         let t = store
             .take(pending_key(key))
             .await
@@ -492,9 +525,10 @@ async fn take_all(store: &dyn PendingStore) -> Result<Vec<PendingTake>, TestCase
 async fn put_back(
     store: &dyn PendingStore,
     oracle: &Oracle,
+    start: usize,
     taken: Vec<PendingTake>,
 ) -> Result<(), TestCaseError> {
-    for (key, t) in keys().zip(taken) {
+    for (key, t) in keys_from(start).zip(taken) {
         let PendingTake::Taken(row) = t else {
             continue;
         };
@@ -524,6 +558,7 @@ async fn run(
     }
     let mut oracle = Oracle::new();
     for (i, step) in steps.into_iter().enumerate() {
+        let start = read_start(&oracle);
         let fits = match step {
             Step::Tick => {
                 clock.advance(TICK);
@@ -565,14 +600,15 @@ async fn run(
                 fits
             }
         };
-        let held = take_all(&*store).await?;
-        let Some(next) = fits.iter().find(|o| o.held() == held).cloned() else {
+        let held = take_all(&*store, start).await?;
+        let Some(next) = fits.iter().find(|o| o.held(start) == held).cloned() else {
             return Err(TestCaseError::fail(format!(
-                "after step {i}, {step:?}, the store holds {held:?}; the model {:?}",
-                fits[0].held()
+                "after step {i}, {step:?}, the store holds {held:?}, read from {:?}; the model {:?}",
+                keys_from(start).next(),
+                fits[0].held(start)
             )));
         };
-        put_back(&*store, &next, held).await?;
+        put_back(&*store, &next, start, held).await?;
         oracle = next;
     }
     Ok(())
