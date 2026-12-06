@@ -125,7 +125,12 @@ agreement, and it cannot be slipped in as a refactor.
    to `set_time_fn`). Anything time-dependent added later reads the same
    clock (ADR-0004, Consequences).
    Pending-row expiry instead belongs to the store's clock, including
-   `LOGIN_TTL` (ADR-0024 Q2); local authorization routing uses the host clock.
+   `LOGIN_TTL` (ADR-0024 Q2): on SQLite the clock of the machine that
+   holds the file (`SystemClock` in `src/sqlite/pending.rs`; a
+   `ManualClock` only in janiform's own tests, held by
+   `the_pending_store_s_clock_is_set_only_in_janiform_s_tests`), on
+   Postgres, when built, the database's `now()`, and in the memory store
+   the host's `Clock`. Local authorization routing uses the host clock.
 8. **A revoked session never authenticates again** (`SessionStore::revoke`
    docs in `src/session.rs`; `tests/session_model.rs`).
 
