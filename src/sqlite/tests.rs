@@ -14,7 +14,9 @@
 //! checkpoint (D82); a file at version 1 migrates to the latest version and
 //! keeps what it held, and the version-1 contracts pass on it; a file at
 //! version 2 migrates to 3, and each session it held is given its
-//! person digest, as an independent oracle computes it (ADR-0021 D91).
+//! person digest, as an independent oracle computes it; a file at
+//! version 3 migrates to 4 and every row it held is as it was
+//! (ADR-0021 D91).
 //! The cases a host's view reaches are in `tests/sqlite_store.rs`.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
@@ -1088,12 +1090,14 @@ use base64::Engine as _;
 // ----- Version 2: sessions and policies (ADR-0021 D90, D91) -----
 
 /// A file at `path` as the janiform at `version` made it: the tables and
-/// rows of every version up to it, recording it and version 1's floor,
-/// made on a plain connection that is closed before the test opens the
-/// file. Versions 1 and 2 have no Rust step, and are the only ones made.
+/// rows of every version up to it, recording it and the highest floor
+/// among them, made on a plain connection that is closed before the test
+/// opens the file. Version 3's Rust step fills the sessions already there,
+/// and a file made fresh has none, so it is not run; version 4 is the one
+/// this janiform makes itself, and is never made here.
 async fn made_at(path: &std::path::Path, version: i32) {
     use std::os::unix::fs::OpenOptionsExt as _;
-    assert!((1..=2).contains(&version), "{version}");
+    assert!((1..=3).contains(&version), "{version}");
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1110,14 +1114,16 @@ async fn made_at(path: &std::path::Path, version: i32) {
         .execute(&mut conn)
         .await
         .unwrap();
-    for v in &schema::VERSIONS[..version as usize] {
-        assert_eq!(v.backfill, None);
+    let made = &schema::VERSIONS[..version as usize];
+    for v in made {
         for statement in v.statements {
             sqlx::raw_sql(*statement).execute(&mut conn).await.unwrap();
         }
     }
-    sqlx::query("INSERT INTO schema_version (id, version, floor) VALUES (1, $1, 1)")
+    let floor = made.iter().map(|v| v.floor).max().unwrap();
+    sqlx::query("INSERT INTO schema_version (id, version, floor) VALUES (1, $1, $2)")
         .bind(version)
+        .bind(floor)
         .execute(&mut conn)
         .await
         .unwrap();
@@ -1327,9 +1333,10 @@ fn digests(names: &[&str]) -> std::collections::HashSet<crate::SessionDigest> {
 type PersonRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 
 /// A file at version 2 holding sessions as version 2 wrote them is
-/// migrated to version 3 with version 3's floor, and every session is
-/// given the person digest of its own issuer and subject, as the
-/// independent oracle computes it, and the digest the grant store keeps
+/// migrated through version 3 to the latest, with version 3's floor, and
+/// every session is given the person digest of its own issuer and
+/// subject, as the independent oracle computes it, and the digest the
+/// grant store keeps
 /// that principal under; the lookup then finds each person's sessions,
 /// and each still loads as it was (ADR-0021 D90, D91).
 #[tokio::test]
@@ -1360,7 +1367,7 @@ async fn a_file_at_version_2_migrates_to_3_and_its_sessions_get_their_person() {
             scalar(&store, "SELECT version FROM schema_version").await,
             scalar(&store, "SELECT floor FROM schema_version").await
         ),
-        (3, 3)
+        (i64::from(SQLITE_SCHEMA_VERSION), 3)
     );
     {
         let mut state = store.db.state.lock().await;
@@ -1565,6 +1572,210 @@ async fn a_policy_generation_at_its_maximum_refuses_the_next_replacement() {
     assert_eq!(
         text(&store, "SELECT policy FROM policies WHERE id = 1").await,
         "// first\n"
+    );
+    store.close().await.unwrap();
+}
+
+// ----- Version 4: the pending store's table (ADR-0024; ADR-0021 D91) -----
+
+/// A plain connection to the file at `path`, which no store holds.
+async fn plain(path: &std::path::Path) -> SqliteConnection {
+    sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .busy_timeout(Duration::ZERO)
+        .connect()
+        .await
+        .unwrap()
+}
+
+/// The file's schema as SQLite records it: every table and index, by
+/// type and name, with the statement that made it.
+async fn schema_of(path: &std::path::Path) -> Vec<(String, String, Option<String>)> {
+    let mut conn = plain(path).await;
+    let got = sqlx::query_as("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    got
+}
+
+/// Every row of every table of versions 1 to 3 but `schema_version`, each
+/// row as the quoted values of its columns, in order, by table.
+async fn rows_of_version_3(path: &std::path::Path) -> Vec<(&'static str, Vec<String>)> {
+    let mut conn = plain(path).await;
+    let mut all = Vec::new();
+    for table in schema::TABLES {
+        if matches!(*table, "schema_version" | "pending") {
+            continue;
+        }
+        let columns: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+        )))
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert!(!columns.is_empty(), "{table}");
+        let rows: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT quote({}) FROM {table} ORDER BY 1",
+            columns.join(") || ',' || quote(")
+        )))
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        all.push((*table, rows));
+    }
+    conn.close().await.unwrap();
+    all
+}
+
+/// A file at version 3 holding a grant, a code, a consent, a key ring, a
+/// session and a policy set is refused at open until `migrate` brings it
+/// to version 4, with version 3's floor; every row of every table of
+/// versions 1 to 3 is then as it was, byte for byte, the pending table is
+/// there and empty, and each store reads back what it held (ADR-0021 D91;
+/// ADR-0024).
+///
+/// The rows are written by this janiform's own stores, on a file it made,
+/// and version 4 is then taken off by hand: its one table and its one
+/// index dropped and the version set to 3. That the result is a version-3
+/// file is checked, not assumed: its schema is the one a file made at
+/// version 3, statement by statement, records.
+#[tokio::test]
+async fn a_file_at_version_3_migrates_to_4_and_keeps_what_it_held() {
+    use crate::{PolicyStore as _, SessionStore as _};
+    let dir = Scratch::new();
+    let path = dir.file();
+    let t = at(2_000_000_000);
+    let (issuer, subject) = (
+        IssuerId::new("https://idp.test"),
+        SubjectId::new("ålice\0☃"),
+    );
+    let client = crate::ClientId::new("client-v3");
+    let resource = "https://app.test/mcp";
+    let scope = vec!["notes:read".to_string(), "notes:write".to_string()];
+    let ring = big_ring(1, 2);
+    let session = crate::SessionRecord {
+        digest: crate::SessionDigest::of(&crate::SessionId::new("v3-session")),
+        subject: subject.clone(),
+        issuer: issuer.clone(),
+        expires_at: at(2_000_003_600),
+        auth_time: Some(t),
+    };
+    let code = crate::CodeRecord {
+        digest: crate::TokenDigest::of("v3-code"),
+        client_id: client.clone(),
+        redirect_uri: "https://client.test/cb".into(),
+        code_challenge: "c".repeat(43),
+        subject: subject.clone(),
+        issuer: issuer.clone(),
+        scope: scope.clone(),
+        resource: resource.into(),
+        expires_at: at(2_000_000_120),
+        refresh_token: true,
+    };
+    {
+        let store = SqliteConfig::new(&path).open().await.unwrap();
+        let grants = store.grant_store();
+        assert_eq!(
+            grants.put_code(code.clone(), t).await.unwrap(),
+            crate::CodePut::Stored
+        );
+        assert!(matches!(
+            grants
+                .take_code(&code.digest, &crate::GrantId::new("grant-v3"), t)
+                .await
+                .unwrap(),
+            crate::CodeTake::Fresh { .. }
+        ));
+        grants
+            .put_consent(&issuer, &subject, &client, resource, &scope)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .signing_key_store()
+                .replace(0, ring.clone())
+                .await
+                .unwrap(),
+            crate::CompareAndSet::Replaced
+        );
+        store.session_store().save(session.clone()).await.unwrap();
+        store
+            .policy_store()
+            .replace(
+                crate::Policies::parse("permit(principal, action, resource);", POLICY_SCHEMA)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+    }
+    {
+        let mut conn = plain(&path).await;
+        sqlx::raw_sql(
+            "DROP INDEX pending_expires; DROP TABLE pending; \
+             UPDATE schema_version SET version = 3",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+    let made = dir.file();
+    made_at(&made, 3).await;
+    assert_eq!(schema_of(&path).await, schema_of(&made).await);
+    let before = rows_of_version_3(&path).await;
+    for table in [
+        "codes", "grants", "consents", "key_ring", "sessions", "policies",
+    ] {
+        let rows = &before.iter().find(|(t, _)| *t == table).unwrap().1;
+        assert_eq!(rows.len(), 1, "{table}: {rows:?}");
+    }
+
+    let config = SqliteConfig::new(&path);
+    let e = config.open().await.map(|_| ()).unwrap_err();
+    assert!(matches!(e, SqliteError::Behind { version: 3 }), "{e:?}");
+    config.migrate().await.unwrap();
+    assert_eq!(rows_of_version_3(&path).await, before);
+    let store = config.open().await.unwrap();
+    assert_eq!(
+        (
+            scalar(&store, "SELECT version FROM schema_version").await,
+            scalar(&store, "SELECT floor FROM schema_version").await,
+            scalar(&store, "SELECT count(*) FROM pending").await,
+        ),
+        (4, 3, 0)
+    );
+    assert_eq!(
+        store
+            .grant_store()
+            .consent(&issuer, &subject, &client, resource)
+            .await
+            .unwrap(),
+        Some(scope)
+    );
+    assert_eq!(store.signing_key_store().load().await.unwrap(), ring);
+    assert_eq!(
+        store.session_store().load(session.digest).await.unwrap(),
+        Some(session.clone())
+    );
+    assert_eq!(
+        store
+            .session_store()
+            .sessions_of(&issuer, &subject)
+            .await
+            .unwrap(),
+        vec![session.digest]
+    );
+    assert_eq!(
+        store
+            .policy_store()
+            .current()
+            .await
+            .unwrap()
+            .policy_source(),
+        "permit(principal, action, resource);"
     );
     store.close().await.unwrap();
 }

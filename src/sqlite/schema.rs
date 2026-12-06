@@ -1,5 +1,5 @@
-//! The SQLite store's schema, versions 1 to 3 (#72, #108, #122; ADR-0019,
-//! ADR-0021 D90, D91).
+//! The SQLite store's schema, versions 1 to 4 (#72, #108, #122, #153;
+//! ADR-0019, ADR-0021 D90, D91, ADR-0024).
 //! [`VERSIONS`] lists every version with its floor and its statements; a
 //! file that does not exist yet is given every version when it first
 //! opens, and [`super::SqliteConfig::migrate`] runs each version an older
@@ -43,6 +43,17 @@
 //! there is no older release to keep running, and the floor follows the
 //! newest version until it is. No janiform below 3 opens a file at
 //! version 3, so every session on it has a person digest.
+//!
+//! Version 4 adds the pending store's table (ADR-0024): a pending login or
+//! pending authorization, by its kind (0 a login, 1 an authorization) and
+//! the SHA-256 digest of the bearer value the browser holds, never the
+//! value (Q4); the person it is bound to, as bytes, and its stale mark,
+//! the two things the store reads; every other field of the row as one
+//! JSON text it hands back as it was put; and `expires_at`, with an index
+//! on it, so the delete of the dead each call makes reads only the dead
+//! (Q2). It only adds: no version-3 janiform reads or writes the table, so
+//! it keeps version 3's floor, and a version-3 janiform still runs on a
+//! file at version 4 (D91).
 
 /// The tables of every version, by name: a file that holds any of them
 /// and records no version is neither new nor migrated (ADR-0021 D91).
@@ -62,6 +73,7 @@ pub(super) const TABLES: &[&str] = &[
     "key_ring",
     "sessions",
     "policies",
+    "pending",
 ];
 
 /// The table that records the file's version and its floor, the oldest
@@ -115,6 +127,12 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
         floor: 3,
         statements: V3,
         backfill: Some(Backfill::SessionPersons),
+    },
+    SchemaVersion {
+        version: 4,
+        floor: 3,
+        statements: V4,
+        backfill: None,
     },
 ];
 
@@ -293,6 +311,32 @@ pub(super) const V3: &[&str] = &[
     "CREATE INDEX sessions_person ON sessions (person_h)",
 ];
 
+/// Version 4, statement by statement: the pending store's table and its
+/// index (ADR-0024). It creates both and changes nothing version 3 reads
+/// or writes.
+pub(super) const V4: &[&str] = &[
+    // Pending logins and pending authorizations (ADR-0024 Q4), one row
+    // each, under the kind and the digest of the bearer value: the
+    // login's `state` or the pending authorization's id, never the value.
+    // `issuer` and `subject` are the person a pending authorization is
+    // bound to, as bytes, both `NULL` for none and for every login;
+    // `stale` is its stale mark (D53). `fields` is every other field of
+    // the row, as JSON, handed back as it was put. `expires_s` and
+    // `expires_ns` are its death on the store's clock (Q2).
+    "CREATE TABLE pending (
+        kind INTEGER NOT NULL,
+        key BLOB NOT NULL,
+        issuer BLOB, subject BLOB,
+        stale INTEGER NOT NULL,
+        fields TEXT NOT NULL,
+        expires_s INTEGER NOT NULL, expires_ns INTEGER NOT NULL,
+        PRIMARY KEY (kind, key)
+    ) STRICT",
+    // Every call deletes the rows dead at its `now` (Q2): through this
+    // index, the delete reads only them.
+    "CREATE INDEX pending_expires ON pending (expires_s, expires_ns)",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +450,55 @@ mod tests {
             VERSIONS[..2].iter().all(|v| v.backfill.is_none()),
             "only version 3 computes in Rust"
         );
+    }
+
+    /// Version 4 only adds, and so keeps version 3's floor: a store at
+    /// version 3 opens a file at version 4, and so does one at version 4,
+    /// and a store at version 1 or 2 is still refused it. Its statements
+    /// create the pending table and its index and nothing else, and name no
+    /// table of an earlier version (ADR-0021 D91; ADR-0024).
+    #[test]
+    fn version_4_only_adds_and_keeps_version_3_s_floor() {
+        use super::super::{admits_at, SqliteError};
+        assert_eq!((VERSIONS[3].version, VERSIONS[3].floor), (4, 3));
+        let floor = VERSIONS.iter().map(|v| v.floor).max().unwrap();
+        assert_eq!(floor, 3);
+        for code in [3, 4] {
+            assert!(
+                admits_at(code, 4, floor).is_ok(),
+                "a store at version {code}"
+            );
+        }
+        for code in [1, 2] {
+            let got = admits_at(code, 4, floor);
+            assert!(
+                matches!(
+                    got,
+                    Err(SqliteError::BelowFloor {
+                        version: 4,
+                        floor: 3
+                    })
+                ),
+                "a store at version {code}: {got:?}"
+            );
+        }
+        assert_eq!(VERSIONS[3].backfill, None);
+        let mut made = Vec::new();
+        for statement in V4 {
+            let words: Vec<&str> = statement.split_whitespace().collect();
+            match words[..] {
+                ["CREATE", "TABLE", "pending", ..] => made.push("pending"),
+                ["CREATE", "INDEX", "pending_expires", "ON", "pending", "(expires_s,", "expires_ns)"] =>
+                    {}
+                _ => panic!("version 4 does more than add: {statement}"),
+            }
+        }
+        assert_eq!(made, ["pending"]);
+        for statement in VERSIONS[..3].iter().flat_map(|v| v.statements) {
+            if let Some(rest) = statement.strip_prefix("CREATE TABLE ") {
+                let name = rest.split_whitespace().next().unwrap();
+                assert_ne!(name, "pending", "an earlier version makes pending");
+            }
+        }
     }
 }

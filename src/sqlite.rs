@@ -66,8 +66,10 @@ pub use sessions::SqliteSessionStore;
 /// and policy stores, keeping version 1's floor, and version 3 a person
 /// digest on every session for the lookup by person, raising the floor to
 /// 3: until janiform is published the floor follows the newest version,
-/// so no older janiform opens a file at version 3.
-pub const SQLITE_SCHEMA_VERSION: i32 = 3;
+/// so no older janiform opens a file at version 3. Version 4 adds the
+/// pending store's table (ADR-0024) and only adds, so it keeps version 3's
+/// floor: a version-3 janiform still opens a file at version 4.
+pub const SQLITE_SCHEMA_VERSION: i32 = 4;
 
 /// How long a store's call waits for the one connection, behind the calls
 /// queued before it, unless the host sets it
