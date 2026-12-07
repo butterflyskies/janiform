@@ -13,17 +13,21 @@
 //!
 //! What makes each call one step across connections (Q1, Q4):
 //! - **`put`** locks its kind's row of `pending_kinds` (`FOR UPDATE`)
-//!   before it looks for its key and counts, and holds the lock until
-//!   commit. Two `put`s of one kind run their check and insert one after
+//!   before it deletes the dead, looks for its key and counts, and holds
+//!   the lock until commit. Two `put`s of one kind run their check and insert one after
 //!   the other; under Read Committed each statement after the lock reads
 //!   what the other committed, so the second counts the first's row, and
 //!   two `put`s at the cap minus one leave one row added and one
 //!   `AtCapacity`. A `take`, `remove` or delete of the dead that runs
 //!   beside it only lowers the count, so a `put` that counted a row being
 //!   removed answers as if it ran first.
-//! - **`take`** is one `DELETE … RETURNING` of its row: of two takes of
-//!   one row, the second waits on the first's row lock, finds the row gone
-//!   once the first commits, and answers `Unknown`.
+//! - **`take`** locks its kind's row `FOR SHARE`, so it runs wholly
+//!   before or wholly after a `put` of its kind, and takes never wait on
+//!   each other there; then it is one `DELETE … RETURNING` of its row: of
+//!   two takes of one row, the second waits on the first's row lock, finds
+//!   the row gone once the first commits, and answers `Unknown`. Without
+//!   the kind's lock, a take's `DELETE` waiting on a dead row a `put` was
+//!   deleting missed the put's new row under that key (janiform#176).
 //! - **`bind`** and **`mark_stale`** lock their row (`FOR UPDATE`) before
 //!   they read it, so each reads the row as the last writer left it.
 //!
@@ -289,9 +293,9 @@ async fn delete(c: &mut PgConnection, db: &Db, key: PendingKey) -> Result<(), Fa
     Ok(())
 }
 
-/// The dead deleted first, so a refused put still deletes them and a dead
-/// row holds no slot; then the refusal of a row under a key of the other
-/// kind; then the lock on the kind's row of `pending_kinds`; then
+/// The lock on the kind's row of `pending_kinds` first; then the dead
+/// deleted, so a refused put still deletes them and a dead row holds no
+/// slot; then the refusal of a row under a key of the other kind; then
 /// `Exists` for a live row under `key`, then the count of the kind's live
 /// rows, stopped at its cap; then the insert (ADR-0024 Q1, Q2, Q4). A row
 /// with no lifetime is dead at its put, so it is created and never held,
@@ -310,6 +314,17 @@ async fn put(
     cap: usize,
 ) -> Result<Result<PendingPut, &'static str>, Fail> {
     let at = now(c, clock).await?;
+    let kind = kind_smallint(key.kind());
+    let digest = key.digest().as_slice();
+    // The kind's lock, before the delete of the dead, the key's lookup and
+    // the count: every statement after it reads what an earlier holder
+    // committed, and a `take` of the kind, which locks the same row
+    // `FOR SHARE`, runs wholly before this put or wholly after it
+    // (janiform#176).
+    sqlx::query(db.sql("SELECT 1 FROM $S.pending_kinds WHERE kind = $1 FOR UPDATE"))
+        .bind(kind)
+        .fetch_one(&mut *c)
+        .await?;
     sweep(c, db, at).await?;
     if row.kind != key.kind() {
         return Ok(Err("a row put under a key of the other kind"));
@@ -318,14 +333,6 @@ async fn put(
         .checked_add(lifetime)
         .ok_or(Fail::Decode("a lifetime past the clock's range"))?;
     let expires = split(expires_at)?;
-    let kind = kind_smallint(key.kind());
-    let digest = key.digest().as_slice();
-    // The kind's lock, before the key is looked for and the rows counted:
-    // every statement after it reads what an earlier holder committed.
-    sqlx::query(db.sql("SELECT 1 FROM $S.pending_kinds WHERE kind = $1 FOR UPDATE"))
-        .bind(kind)
-        .fetch_one(&mut *c)
-        .await?;
     let found: Option<i32> =
         sqlx::query_scalar(db.sql("SELECT 1 FROM $S.pending WHERE kind = $1 AND key = $2"))
             .bind(kind)
@@ -368,7 +375,8 @@ async fn put(
 /// The take deletes its own row and judges it before the call's delete of
 /// the dead, so a row still held when it died answers `Expired`; a row
 /// taken or expired is deleted either way (ADR-0024 Q2). The delete and
-/// the read are one statement, so one take of two gets the row.
+/// the read are one statement, so one take of two gets the row. The kind's
+/// lock, shared, comes first (janiform#176).
 async fn take(
     c: &mut PgConnection,
     db: &Db,
@@ -376,6 +384,15 @@ async fn take(
     key: PendingKey,
 ) -> Result<PendingTake, Fail> {
     let at = now(c, clock).await?;
+    // The kind's lock, shared: a `put` of the kind holds it `FOR UPDATE`
+    // over its delete of the dead and its insert, so the `DELETE` below,
+    // a statement begun after the lock, reads the row that put left. Without
+    // it the `DELETE` could wait on a dead row the put was deleting, find
+    // it gone, and miss the put's new row under the same key (janiform#176).
+    sqlx::query(db.sql("SELECT 1 FROM $S.pending_kinds WHERE kind = $1 FOR SHARE"))
+        .bind(kind_smallint(key.kind()))
+        .fetch_one(&mut *c)
+        .await?;
     let row = sqlx::query(db.sql(
         "DELETE FROM $S.pending WHERE kind = $1 AND key = $2 \
          RETURNING fields, issuer, subject, stale, expires_s, expires_ns",

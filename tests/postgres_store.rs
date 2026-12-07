@@ -1732,3 +1732,66 @@ async fn two_takes_of_one_row_on_two_connections_give_it_to_one() {
         );
     }
 }
+
+/// A take beside a put of its key, whose old row has died, reads the put's
+/// new row (janiform#176). A second connection holds what a put holds over
+/// that work: its kind's row of `pending_kinds` `FOR UPDATE`, the dead row
+/// deleted and a live one inserted under the same key. The take waits on
+/// it; once it commits, the take answers `Taken`, as a take after the put
+/// does. Before the take locked its kind's row `FOR SHARE`, its `DELETE`
+/// waited on the dead row instead, found it gone at commit, never read the
+/// new one and answered `Unknown`, which neither order gives (the model
+/// run's step on CI job 17737).
+#[tokio::test]
+async fn a_take_beside_a_put_over_its_dead_row_reads_the_new_row() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url)
+        .with_schema(schema.clone())
+        .with_max_connections(2);
+    config.migrate().await.unwrap();
+    let store: Arc<dyn PendingStore> = Arc::new(config.pending_store().await.unwrap());
+    let key = PendingKey::of(PendingKind::Login, "dies-then-returns");
+    let login = PendingRow::Login(PendingLogin {
+        nonce: PendingSecret::new("n"),
+        verifier: PendingSecret::new("v"),
+        authorization: None,
+    });
+    assert_eq!(
+        store
+            .put(key, login.clone(), Duration::from_millis(1))
+            .await
+            .unwrap(),
+        PendingPut::Created
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    let mut held = conn.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM \"{schema}\".pending_kinds WHERE kind = 0 FOR UPDATE"
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let replaced = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "WITH dead AS (DELETE FROM \"{schema}\".pending WHERE kind = 0 RETURNING *) \
+         INSERT INTO \"{schema}\".pending \
+         SELECT kind, key, issuer, subject, stale, fields, expires_s + 3600, expires_ns FROM dead"
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(replaced, 1, "the dead row, replaced by a live one");
+
+    let taker = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.take(key).await }
+    });
+    let mut watch = sqlx::PgConnection::connect(&url).await.unwrap();
+    waiting_on(&mut watch, &schema).await;
+    held.commit().await.unwrap();
+    assert_eq!(taker.await.unwrap().unwrap(), PendingTake::Taken(login));
+}
