@@ -134,8 +134,11 @@ jobs:
             'sqlite_store the_sqlite_key_store_passes_the_key_store_contract' \
             'sqlite_store the_sqlite_session_store_passes_the_session_store_contract' \
             'sqlite_store the_sqlite_policy_store_passes_the_policy_store_contract' \
-            'sqlite_store the_sqlite_pending_store_passes_the_pending_store_contract'; do
-            if ! grep -E "PASS .*janiform::${t}" /tmp/nextest.plain > /dev/null; then
+            'sqlite_store the_sqlite_pending_store_passes_the_pending_store_contract' \
+            'sqlite::tests::the_pending_store_agrees_with_the_model' \
+            'postgres::tests::pg_the_pending_store_agrees_with_the_model'; do
+            # An integration test shows as `janiform::<binary> <name>`, a lib unit test as `janiform <path>`.
+            if ! grep -E "PASS .*janiform(::| )${t}" /tmp/nextest.plain > /dev/null; then
               echo "the contract test ${t} did not run and pass"
               exit 1
             fi
