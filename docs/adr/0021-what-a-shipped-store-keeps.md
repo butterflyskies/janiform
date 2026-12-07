@@ -43,9 +43,11 @@ Rust on SQLite, with `sha256()` in SQL on Postgres. The digest is the
 one the grant stores already key a principal under (`principal_h`,
 `sql_encode::key(Kind::Principal, ..)`), so a person has one digest in
 every table and the lookup by person reads one index. Version 3 only
-adds, and raises the floor to 3 (D91): janiform is not yet published,
-so there is no older release to keep running, and until it is the
-floor follows the newest version. No janiform below 3 runs on a
+adds, and still raises the floor to 3 (D91): a janiform below 3 cannot
+keep the person digest, so a session it saved on a version-3 store
+would have none. A version that only adds, and needs nothing kept that
+an older janiform cannot keep, keeps the floor, as SQLite's version 4
+does (janiform#153). No janiform below 3 runs on a
 version-3 store, so every session row has its digest, and the lookup
 reads by the digest alone, with no path for a row without one.
 `Janiform::revoke_subject` does not call

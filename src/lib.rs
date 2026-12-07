@@ -170,8 +170,9 @@ pub use session::contract::session_store_contract;
 pub use session::{MemorySessionStore, SessionDigest, SessionRecord, SessionStore, StoreError};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
-    SqliteConfig, SqliteError, SqliteGrantStore, SqlitePolicyStore, SqliteSessionStore,
-    SqliteSigningKeyStore, SqliteStore, DEFAULT_SQLITE_CONNECTION_DEADLINE, SQLITE_SCHEMA_VERSION,
+    SqliteConfig, SqliteError, SqliteGrantStore, SqlitePendingStore, SqlitePolicyStore,
+    SqliteSessionStore, SqliteSigningKeyStore, SqliteStore, DEFAULT_SQLITE_CONNECTION_DEADLINE,
+    SQLITE_SCHEMA_VERSION,
 };
 
 /// A boxed, sendable future. Trait methods return it so the traits stay

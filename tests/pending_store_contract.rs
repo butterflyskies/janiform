@@ -40,13 +40,14 @@ const CAPS: PendingContractCaps = PendingContractCaps {
 };
 
 /// Every case but the restart case, in the order run.
-const CASES: [&str; 12] = [
+const CASES: [&str; 13] = [
     "pending_cap_per_kind",
     "pending_refused_never_evicts",
     "pending_put_under_a_held_key_exists",
     "pending_dead_rows_hold_no_slot",
     "pending_no_dead_row_after_any_call",
     "pending_take_expired_and_unknown",
+    "pending_no_lifetime_never_held",
     "pending_taken_once_as_put",
     "pending_bind_answers",
     "pending_mark_stale_answers",

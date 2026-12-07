@@ -38,11 +38,12 @@
 //! store's key of the same issuer and subject (`sql_encode::person_key`),
 //! and an index on it, for the lookup by person (D90, card P2); its
 //! migration fills it for the sessions already there with `sha256()`, in
-//! SQL, byte for byte what Rust computes. It only adds, and raises the
-//! floor to 3: janiform is not yet published, so there is no older
-//! release to keep running, and the floor follows the newest version
-//! until it is. No janiform below 3 runs on a schema at version 3, so
-//! every session in it has a person digest.
+//! SQL, byte for byte what Rust computes. It only adds, and still raises
+//! the floor to 3: a janiform below 3 cannot keep the person digest, so a
+//! session it saved in the schema would have none. No janiform below 3
+//! runs on a schema at version 3, so every session in it has a person
+//! digest. A version that only adds, and needs nothing kept that an
+//! older janiform cannot keep, keeps the floor (D91).
 
 /// The tables of every version, by name: a schema that holds a relation
 /// of any of these names and records no version is neither new nor

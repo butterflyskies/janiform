@@ -106,10 +106,12 @@ Each logs one line naming what it made and the version. A Postgres role
 that may not create the tables is refused (`PostgresError::CannotCreate`),
 and `migrate` run once with a role that may creates them; a schema holding
 tables with janiform's names and no version is refused (`NotMigrated`),
-so the schema is janiform's own, not `public`. Until
-janiform is published the floor follows the newest version, so schema
-version 3 (#125) raised it to 3 and no release older than the schema runs
-on it: today no binary below the schema's version can return.
+so the schema is janiform's own, not `public`. A version that only adds,
+and needs nothing kept that an older release cannot keep, keeps the floor
+(D91), as SQLite's version 4 (#153) does. Schema version
+3 (#125) raised it to 3, since a release before it cannot keep the person
+digest, so no release before version 3 runs on it: today no binary below
+version 3 can return.
 
 **Proposed:** once janiform is published, the supported window is one
 release back: an ordinary version only adds and keeps the floor, a version

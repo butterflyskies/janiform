@@ -1,13 +1,15 @@
 //! The embedded SQLite stores (#72, increment 6b of #25; ADR-0019): grants,
-//! signing keys, sessions and policies (ADR-0021 D90), behind the
-//! `sqlite` feature, which is on by default (D78).
+//! signing keys, sessions and policies (ADR-0021 D90), and pending logins
+//! and authorizations (ADR-0024), behind the `sqlite` feature, which is on
+//! by default (D78).
 //!
 //! The host names a file ([`SqliteConfig::new`]) and nothing else: no URL,
 //! no connect options (invariant 56). [`SqliteConfig::open`] opens it once,
 //! on one connection held for the store's life, and hands out every store
 //! the file holds on that connection ([`SqliteStore::grant_store`],
 //! [`SqliteStore::signing_key_store`], [`SqliteStore::session_store`],
-//! [`SqliteStore::policy_store`]); there is no pool (D79).
+//! [`SqliteStore::policy_store`], [`SqliteStore::pending_store`]); there
+//! is no pool (D79).
 //!
 //! The file is the host's one instance's alone, by SQLite's own lock: the
 //! connection sets `locking_mode = EXCLUSIVE` before `journal_mode = WAL`,
@@ -50,12 +52,14 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 mod grants;
 mod keys;
+mod pending;
 mod policies;
 mod schema;
 mod sessions;
 
 pub use grants::SqliteGrantStore;
 pub use keys::SqliteSigningKeyStore;
+pub use pending::SqlitePendingStore;
 pub use policies::SqlitePolicyStore;
 pub use sessions::SqliteSessionStore;
 
@@ -65,9 +69,13 @@ pub use sessions::SqliteSessionStore;
 /// version ≤ the file's version (ADR-0021 D91). Version 2 adds the session
 /// and policy stores, keeping version 1's floor, and version 3 a person
 /// digest on every session for the lookup by person, raising the floor to
-/// 3: until janiform is published the floor follows the newest version,
-/// so no older janiform opens a file at version 3.
-pub const SQLITE_SCHEMA_VERSION: i32 = 3;
+/// 3, since an older janiform could not keep the digest: no older
+/// janiform opens a file at version 3. A version that only adds, and
+/// needs nothing kept that an older janiform cannot keep, keeps the floor
+/// (D91): version 4 adds the pending store's table (ADR-0024)
+/// and nothing else, so it keeps version 3's floor, and a version-3
+/// janiform still opens a file at version 4.
+pub const SQLITE_SCHEMA_VERSION: i32 = 4;
 
 /// How long a store's call waits for the one connection, behind the calls
 /// queued before it, unless the host sets it
@@ -654,6 +662,17 @@ impl SqliteStore {
     /// [`crate::PolicyStoreError::Empty`] until a set is put in force.
     pub fn policy_store(&self) -> SqlitePolicyStore {
         SqlitePolicyStore::new(self.db.clone())
+    }
+
+    /// The pending store in this file, on its one connection (ADR-0024):
+    /// pending logins and pending authorizations, each under the kind and
+    /// digest of its key, never the bearer value. It reads the machine's
+    /// clock for every row's lifetime, and its caps are
+    /// [`crate::MAX_PENDING_LOGINS`] and
+    /// [`crate::MAX_PENDING_AUTHORIZATIONS`] until set
+    /// ([`SqlitePendingStore::with_caps`]).
+    pub fn pending_store(&self) -> SqlitePendingStore {
+        SqlitePendingStore::new(self.db.clone())
     }
 
     /// Closes the connection, once every call queued before has run, and

@@ -160,6 +160,12 @@ impl PendingStore for Reference {
             }
             let until = {
                 let (mut rows, now) = self.step();
+                // Refused after the step, which removed the dead.
+                if row.kind() != key.kind() {
+                    return Err(PendingStoreError::Backend(
+                        "a row put under a key of the other kind".into(),
+                    ));
+                }
                 let (held, n) = Self::count(&rows, key, now);
                 if held {
                     return Ok(PendingPut::Exists);
@@ -168,6 +174,11 @@ impl PendingStore for Reference {
                     return Ok(PendingPut::AtCapacity);
                 }
                 let until = now + lifetime;
+                // A row with no lifetime is dead at its put: created, and
+                // never held.
+                if until <= now {
+                    return Ok(PendingPut::Created);
+                }
                 if self.fault != Fault::SplitCountAndInsert {
                     rows.insert(key, (row, until));
                     return Ok(PendingPut::Created);

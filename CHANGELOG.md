@@ -13,13 +13,33 @@ release has to change.
   handle's clock. Plain logins can finish on another handle sharing the
   store. Pending authorization routes remain local to each composition.
 
+- `SqlitePendingStore`, the `PendingStore` in the SQLite file (#153;
+  ADR-0024), from `SqliteStore::pending_store()`, on the file's one
+  connection. Each call is one transaction that reads the store's clock,
+  deletes every row of either kind dead at it, and then makes its own
+  read, check and write; `put` counts after the delete, and a `put` of a
+  row under a key of the other kind is refused with an error after it,
+  the delete kept. A row is kept
+  under its kind and the SHA-256 its `PendingKey` carries, never the
+  login's `state` or the pending authorization's id. Its clock is the
+  machine's: a host cannot set another. `with_caps` sets the caps, which
+  default to `MAX_PENDING_LOGINS` and `MAX_PENDING_AUTHORIZATIONS`. It
+  passes `pending_store_contract` with the restart case. A host hands
+  it to `Janiform::with_pending_store` for its logins. Provisional.
+- SQLite schema version 4 (#153; ADR-0021 D91, ADR-0024): the `pending`
+  table and an index on its `expires_at`. It only adds, and keeps the
+  floor at 3, so a version-3 janiform still runs on a version-4 file; a
+  version-3 file is refused at open (`SqliteError::Behind`) until
+  `migrate()` brings it up, with every instance stopped, as before. The
+  Postgres schema is unchanged.
 - `pending_store_contract(open, caps)`, the `PendingStore` contract a
   host runs against its own store (#151; ADR-0024 Consequences,
   ADR-0003), with `PendingContractCaps`, the caps the store was opened
   with. Its cases: the cap of each kind, refused and never made room for
   by removing a live row; `Exists` under a held key; dead rows holding
   no slot, and removed by every call; `Expired` and `Unknown`; a row
-  taken once, as it was put; each answer of `bind` and `mark_stale`;
+  with no lifetime, created and never held; a row taken once, as it was
+  put; each answer of `bind` and `mark_stale`;
   `remove` and `unmark_stale` of a missing row; two `put`s at one short
   of a cap, and two `take`s of one row, on two handles at once; and, for
   a store opened `with_reopen`, rows that survive a restart
@@ -70,10 +90,9 @@ release has to change.
   reads; the ids stay beside it, as `load` reads them back. `migrate()`
   fills it for the sessions already stored, in Rust on SQLite and with
   `sha256()` in SQL on Postgres, the same bytes. It only adds, and
-  raises the floor to 3: until janiform is published the floor follows
-  the newest version, so a version-2 janiform is refused a version-3
-  file or schema (`BelowFloor`), and every session there has its
-  person digest.
+  still raises the floor to 3, since a janiform below 3 cannot keep the
+  person digest: a version-2 janiform is refused a version-3 file or
+  schema (`BelowFloor`), and every session there has its person digest.
 - Sessions and policies in both durable stores (#108; ADR-0021 D90):
   `SqliteStore::session_store()` and `policy_store()`, on the file's
   one connection, and `PostgresConfig::session_store()` and
@@ -804,9 +823,9 @@ release has to change.
   together, and no session revoked before the call.
 - Schema version 3, on both SQL backends (#122; ADR-0021 D91): a SQLite
   file or Postgres schema at version 2 is refused (`Behind`) until
-  `migrate()` runs. Version 3 raises the floor to 3, as the floor
-  follows the newest version until janiform is published: a version-2
-  janiform is refused a migrated file or schema (`BelowFloor`), so
+  `migrate()` runs. Version 3 raises the floor to 3, since a janiform
+  below 3 cannot keep the person digest: a version-2 janiform is
+  refused a migrated file or schema (`BelowFloor`), so
   stop every instance before the Postgres `migrate`, as a SQLite file
   is always migrated with janiform stopped.
 - Schema version 2, on both SQL backends (#108; ADR-0021 D91): a SQLite

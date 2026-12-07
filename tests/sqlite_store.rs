@@ -7,11 +7,16 @@
 //!   `SqlitePolicyStore` passes `policy_store_contract`, every case, the
 //!   restart case included: it closes the store, awaits that, and opens
 //!   the same file again (invariants 8, 10, 11, 20, 21, 23, 30, 31, 43,
-//!   45, 46, 51, 52 and 55, the store halves; ADR-0021 D90);
+//!   45, 46, 51, 52 and 55, the store halves; ADR-0021 D90), and
+//!   `SqlitePendingStore` passes `pending_store_contract`, the restart
+//!   case included (ADR-0024);
 //! - a fresh file's policy store answers `Empty`, and its probes refuse a
 //!   candidate and leave the set in force;
 //! - the `sessions` table has the columns it should, and its row is
-//!   keyed by the session's digest (ADR-0021 D92);
+//!   keyed by the session's digest (ADR-0021 D92); the `pending` table
+//!   has the columns it should and an index on `expires_at`, and its rows
+//!   are keyed by the digest of the login's `state` and of the pending
+//!   authorization's id, neither of which it holds (ADR-0024 Q4);
 //! - a second opener in a separate process, after the holder has opened,
 //!   written and loaded, is refused at open with `HeldElsewhere`, at once,
 //!   and `migrate` with it; once the holder has gone, the same open reads
@@ -52,9 +57,11 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime};
 
 use janiform::{
-    grant_store_contract, policy_store_contract, session_store_contract,
-    signing_key_store_contract, Action, ClientId, CodePut, CodeRecord, ContractCaps, ContractRun,
-    ContractStores, Decision, Facts, GrantStore, IssuerId, KeyRing, Policies, PolicyStore,
+    grant_store_contract, pending_store_contract, policy_store_contract, session_store_contract,
+    signing_key_store_contract, Action, AuthorizationRequest, ClientId, CodePut, CodeRecord,
+    ContractCaps, ContractRun, ContractStores, Decision, Facts, GrantStore, IssuerId, KeyRing,
+    PendingAuthorization, PendingContractCaps, PendingKey, PendingKind, PendingLogin,
+    PendingPrincipal, PendingPut, PendingRow, PendingSecret, PendingStore, Policies, PolicyStore,
     PolicyStoreError, Principal, Probe, ReplaceError, Resource, SessionDigest, SessionId,
     SessionRecord, SessionStore, SigningKeyStore, SqliteConfig, SqliteError, SqliteStore,
     SubjectId, TokenDigest, SQLITE_SCHEMA_VERSION,
@@ -171,6 +178,35 @@ async fn open_sessions(dir: PathBuf) -> Result<ContractStores<dyn SessionStore>,
             Arc::new(store.session_store()),
             Arc::new(store.session_store()),
         ]
+    };
+    let first = handles(&store);
+    Ok(ContractStores::new(first).with_reopen(move || async move {
+        store.close().await?;
+        let again = config.open().await?;
+        Ok::<_, SqliteError>(handles(&again))
+    }))
+}
+
+/// The caps the pending store is opened with, and the contract told, as
+/// `tests/pending_store_contract.rs` runs the memory store.
+const PENDING_CAPS: PendingContractCaps = PendingContractCaps {
+    logins: 3,
+    authorizations: 4,
+};
+
+async fn open_pending(dir: PathBuf) -> Result<ContractStores<dyn PendingStore>, SqliteError> {
+    let config = SqliteConfig::new(dir.join(format!("{:016x}.db", rand::random::<u64>())))
+        .with_connection_deadline(CONTRACT_DEADLINE);
+    let store = config.open().await?;
+    let handles = |store: &SqliteStore| -> [Arc<dyn PendingStore>; 2] {
+        let one = || {
+            Arc::new(
+                store
+                    .pending_store()
+                    .with_caps(PENDING_CAPS.logins, PENDING_CAPS.authorizations),
+            ) as Arc<dyn PendingStore>
+        };
+        [one(), one()]
     };
     let first = handles(&store);
     Ok(ContractStores::new(first).with_reopen(move || async move {
@@ -327,6 +363,24 @@ async fn the_sqlite_key_store_passes_the_key_store_contract() {
     assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
     assert!(got.unwrap().is_complete());
 }
+
+/// The pending store passes every case of its contract, the restart case
+/// included: a row held when the file is closed is held, bound and marked
+/// as it was, when it is opened again, and a row taken before stays taken
+/// (ADR-0024). The contract lets rows die on the store's own clock, the
+/// machine's, by waiting on tokio's timer.
+#[tokio::test]
+async fn the_sqlite_pending_store_passes_the_pending_store_contract() {
+    let dir = Scratch::new();
+    let got = pending_store_contract(|| open_pending(dir.0.clone()), PENDING_CAPS).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+    assert!(got.unwrap().is_complete());
+}
+
+// TODO(#152): the model test goes here. Once slice 3 (#152) merges, the
+// SQLite pending store is driven through slice 3's action sequences and
+// must agree with the model at every step, as the memory store does there
+// (ADR-0024, "The model"; acceptance of #153).
 
 // ----- A holder in a separate process -----
 
@@ -1274,4 +1328,121 @@ async fn the_sessions_table_has_its_columns_and_is_keyed_by_the_digest() {
         rows[0]
     );
     sqlx::Connection::close(conn).await.unwrap();
+}
+
+/// SHA-256 of `value`'s bytes, computed here with `ring`, not by the code
+/// under test.
+fn sha256(value: &str) -> Vec<u8> {
+    ring::digest::digest(&ring::digest::SHA256, value.as_bytes())
+        .as_ref()
+        .to_vec()
+}
+
+/// The `pending` table (schema version 4) has the columns it should and an
+/// index on `expires_at`, and each row is keyed by its kind and the
+/// SHA-256 of the bearer value, computed here with `ring`: the login's
+/// `state` and the pending authorization's id. The login names its pending
+/// authorization by that digest too. Neither value is anywhere in either
+/// row, in the clear or as hex, in any column (ADR-0024 Q4).
+#[tokio::test]
+async fn the_pending_table_holds_each_key_s_digest_never_the_bearer_value() {
+    let dir = Scratch::new();
+    let path = dir.file();
+    let store = SqliteConfig::new(&path).open().await.unwrap();
+    let pending = store.pending_store();
+    let state = "login-state-in-the-clear";
+    let id = "authorization-id-in-the-clear";
+    let login = PendingRow::Login(PendingLogin {
+        nonce: PendingSecret::new("a-nonce"),
+        verifier: PendingSecret::new("a-verifier"),
+        authorization: Some(PendingKey::of(PendingKind::Authorization, id)),
+    });
+    let authorization = PendingRow::Authorization(PendingAuthorization {
+        request: AuthorizationRequest {
+            client_id: ClientId::new(CLIENT),
+            redirect_uri: "https://client.test/cb".into(),
+            client_state: Some("the-client-s-own-state".into()),
+            code_challenge: "c".repeat(43),
+            resource: RESOURCE.into(),
+            scope: scope(),
+        },
+        principal: Some(PendingPrincipal {
+            issuer: IssuerId::new(ISSUER),
+            subject: SubjectId::new(SUBJECT),
+        }),
+        stale: false,
+        document: None,
+    });
+    let hour = Duration::from_secs(3_600);
+    for (key, row) in [
+        (PendingKey::of(PendingKind::Login, state), login),
+        (
+            PendingKey::of(PendingKind::Authorization, id),
+            authorization,
+        ),
+    ] {
+        assert_eq!(
+            pending.put(key, row, hour).await.unwrap(),
+            PendingPut::Created
+        );
+    }
+    store.close().await.unwrap();
+
+    let mut conn = outside(&path).await;
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('pending') ORDER BY cid")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        names,
+        [
+            "kind",
+            "key",
+            "issuer",
+            "subject",
+            "stale",
+            "fields",
+            "expires_s",
+            "expires_ns"
+        ]
+    );
+    let indexed: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_index_info('pending_expires') ORDER BY seqno")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(indexed, ["expires_s", "expires_ns"]);
+    let rows: Vec<(i64, Vec<u8>, String, String)> = sqlx::query_as(
+        "SELECT kind, key, fields, quote(kind) || quote(key) || quote(issuer) \
+         || quote(subject) || quote(stale) || quote(fields) || quote(expires_s) \
+         || quote(expires_ns) FROM pending ORDER BY kind",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    sqlx::Connection::close(conn).await.unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((rows[0].0, &rows[0].1), (0, &sha256(state)), "the login");
+    assert_eq!(
+        (rows[1].0, &rows[1].1),
+        (1, &sha256(id)),
+        "the authorization"
+    );
+    let id_hex: String = sha256(id).iter().map(|b| format!("{b:02x}")).collect();
+    assert!(
+        rows[0].2.contains(&id_hex),
+        "the login names its authorization by the digest: {}",
+        rows[0].2
+    );
+    for (_, _, _, whole) in &rows {
+        for value in [state, id] {
+            let upper: String = value.bytes().map(|b| format!("{b:02X}")).collect();
+            let lower = upper.to_ascii_lowercase();
+            assert!(
+                !whole.contains(value) && !whole.contains(&upper) && !whole.contains(&lower),
+                "a row holds {value}: {whole}"
+            );
+        }
+    }
 }
