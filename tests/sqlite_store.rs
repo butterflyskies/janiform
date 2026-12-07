@@ -377,10 +377,8 @@ async fn the_sqlite_pending_store_passes_the_pending_store_contract() {
     assert!(got.unwrap().is_complete());
 }
 
-// TODO(#152): the model test goes here. Once slice 3 (#152) merges, the
-// SQLite pending store is driven through slice 3's action sequences and
-// must agree with the model at every step, as the memory store does there
-// (ADR-0024, "The model"; acceptance of #153).
+// The model test of the pending store is in `src/sqlite/tests.rs`, where
+// the store can be given the `ManualClock` the model test advances.
 
 // ----- A holder in a separate process -----
 
