@@ -9,7 +9,8 @@ contract suite, `pending_store_contract`, which the memory store passes
 `tests/pending_store_model.rs`, which the memory store agrees with
 (janiform#152), and the SQLite store, `SqlitePendingStore`, at SQLite
 schema version 4, which passes the suite with the restart case
-(janiform#153). The login and callback use the store (janiform#155);
+(janiform#153) and agrees with the model (janiform#152, in
+`src/sqlite/tests.rs`, where the store can be given the test's clock). The login and callback use the store (janiform#155);
 authorization continuations remain local until the authorization routes
 move too. The authorization routes and the Postgres store are not built
 here.

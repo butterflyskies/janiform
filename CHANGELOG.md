@@ -24,7 +24,8 @@ release has to change.
   login's `state` or the pending authorization's id. Its clock is the
   machine's: a host cannot set another. `with_caps` sets the caps, which
   default to `MAX_PENDING_LOGINS` and `MAX_PENDING_AUTHORIZATIONS`. It
-  passes `pending_store_contract` with the restart case. A host hands
+  passes `pending_store_contract` with the restart case, and agrees
+  with the pending model (`agrees_with_the_model`, #152). A host hands
   it to `Janiform::with_pending_store` for its logins. Provisional.
 - SQLite schema version 4 (#153; ADR-0021 D91, ADR-0024): the `pending`
   table and an index on its `expires_at`. It only adds, and keeps the
