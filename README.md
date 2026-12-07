@@ -11,6 +11,12 @@ boundaries: janiform owns the protocol work, the session lifecycle and the
 policy decision; the host owns its storage, its domain facts, the
 enforcement of each decision and its audit pipeline.
 
+janiform is meant to be reusable by any MCP application, so each new Rust
+server can embed it instead of building its own sign-in, token checks and
+policy.
+[`docs/design.md`](docs/design.md) sets out what it is for and where it is
+headed.
+
 ## What it does
 
 - **Sign-in.** OpenID Connect login, callback and logout routes, using the
