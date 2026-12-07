@@ -1,5 +1,5 @@
-//! Janiform's schema, versions 1 to 3 (#25 increment 6, the maintainer's
-//! O4; #108, #122, ADR-0021 D90).
+//! Janiform's schema, versions 1 to 4 (#25 increment 6, the maintainer's
+//! O4; #108, #122, ADR-0021 D90; ADR-0024).
 //! `$S` is the quoted schema name. [`VERSIONS`] lists every version with
 //! its floor and its statements; [`super::PostgresConfig::migrate`] runs
 //! each version the schema has not recorded, in order, each in one
@@ -44,6 +44,19 @@
 //! runs on a schema at version 3, so every session in it has a person
 //! digest. A version that only adds, and needs nothing kept that an
 //! older janiform cannot keep, keeps the floor (D91).
+//!
+//! Version 4 adds the pending store's table (ADR-0024), the shape of the
+//! SQLite store's: a pending login or pending authorization by its kind
+//! (0 a login, 1 an authorization) and the SHA-256 digest of the bearer
+//! value the browser holds, never the value (Q4); the person it is bound
+//! to, as bytes, and its stale mark, the two things the store reads;
+//! every other field as one JSON text it hands back as it was put; and
+//! `expires_at`, with an index on it, so the delete of the dead each call
+//! makes reads only the dead (Q2). Beside it, `pending_kinds`, one row
+//! per kind, which a `put` locks before it counts, so the count and the
+//! insert are one step across connections (Q1). It only adds: no
+//! version-3 janiform reads or writes either table, so it keeps version
+//! 3's floor (D91).
 
 /// The tables of every version, by name: a schema that holds a relation
 /// of any of these names and records no version is neither new nor
@@ -65,6 +78,8 @@ pub(super) const TABLES: &[&str] = &[
     "key_ring",
     "sessions",
     "policies",
+    "pending",
+    "pending_kinds",
 ];
 
 /// The table that records the schema's version and its floor, the oldest
@@ -103,6 +118,11 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
         version: 3,
         floor: 3,
         statements: V3,
+    },
+    SchemaVersion {
+        version: 4,
+        floor: 3,
+        statements: V4,
     },
 ];
 
@@ -304,6 +324,40 @@ pub(super) const V3: &[&str] = &[
     "CREATE INDEX sessions_person ON $S.sessions (person_h)",
 ];
 
+/// Version 4, statement by statement: the pending store's table, its
+/// index, and the row per kind a `put` locks (ADR-0024). It creates them
+/// and changes nothing version 3 reads or writes.
+pub(super) const V4: &[&str] = &[
+    // Pending logins and pending authorizations (ADR-0024 Q4), one row
+    // each, under the kind and the digest of the bearer value: the
+    // login's `state` or the pending authorization's id, never the value.
+    // `issuer` and `subject` are the person a pending authorization is
+    // bound to, as bytes, both `NULL` for none and for every login;
+    // `stale` is its stale mark (D53). `fields` is every other field of
+    // the row, as JSON, handed back as it was put. `expires_s` and
+    // `expires_ns` are its death on the store's clock (Q2).
+    "CREATE TABLE $S.pending (
+        kind smallint NOT NULL,
+        key bytea NOT NULL,
+        issuer bytea, subject bytea,
+        stale boolean NOT NULL,
+        fields text NOT NULL,
+        expires_s bigint NOT NULL, expires_ns integer NOT NULL,
+        PRIMARY KEY (kind, key)
+    )",
+    // Every call deletes the rows dead at its `now` (Q2): through this
+    // index, the delete reads only them.
+    "CREATE INDEX pending_expires ON $S.pending (expires_s, expires_ns)",
+    // One row per kind, which every `put` locks (`FOR UPDATE`) before it
+    // counts that kind's rows, so two `put`s of one kind on two
+    // connections count and insert one after the other, and the cap holds
+    // across connections (Q1). It holds nothing but the lock.
+    "CREATE TABLE $S.pending_kinds (
+        kind smallint PRIMARY KEY CHECK (kind IN (0, 1))
+    )",
+    "INSERT INTO $S.pending_kinds (kind) VALUES (0), (1)",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,5 +476,32 @@ mod tests {
             V3[2],
             "CREATE INDEX sessions_person ON $S.sessions (person_h)"
         );
+    }
+
+    /// Version 4 only adds, and so keeps version 3's floor: every
+    /// statement creates a table of its own, or an index or a row of one
+    /// it created, and names no table of an earlier version (ADR-0021
+    /// D91; ADR-0024).
+    #[test]
+    fn version_4_only_adds_and_keeps_the_floor() {
+        assert_eq!((VERSIONS[3].version, VERSIONS[3].floor), (4, 3));
+        let mut made = Vec::new();
+        for statement in V4 {
+            let words: Vec<&str> = statement.split_whitespace().collect();
+            match words[..] {
+                ["CREATE", "TABLE", name, ..] => made.push(name),
+                ["CREATE", "INDEX", _, "ON", name, ..] | ["INSERT", "INTO", name, ..] => {
+                    assert!(made.contains(&name), "{statement}")
+                }
+                _ => panic!("version 4 does more than add: {statement}"),
+            }
+        }
+        assert_eq!(made, ["$S.pending", "$S.pending_kinds"]);
+        for statement in V1.iter().chain(V2).chain(V3) {
+            if let Some(rest) = statement.strip_prefix("CREATE TABLE ") {
+                let name = rest.split_whitespace().next().unwrap();
+                assert!(!made.contains(&name), "version 4 makes {name} again");
+            }
+        }
     }
 }

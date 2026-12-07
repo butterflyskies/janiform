@@ -129,8 +129,10 @@ agreement, and it cannot be slipped in as a refactor.
    holds the file (`SystemClock` in `src/sqlite/pending.rs`; a
    `ManualClock` only in janiform's own tests, held by
    `the_pending_store_s_clock_is_set_only_in_janiform_s_tests`), on
-   Postgres, when built, the database's `now()`, and in the memory store
-   the host's `Clock`. Local authorization routing uses the host clock.
+   Postgres the database's `now()` in the call's transaction
+   (`src/postgres/pending.rs`; a `ManualClock` only in janiform's own
+   tests, held by the test of the same name in `src/postgres.rs`), and in
+   the memory store the host's `Clock`. Local authorization routing uses the host clock.
 8. **A revoked session never authenticates again** (`SessionStore::revoke`
    docs in `src/session.rs`; `tests/session_model.rs`).
 
@@ -446,14 +448,16 @@ src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   PostgresConfig (URL, schema, pool, timeouts; migrate),
                   PostgresError, one transaction per call (Db::transact);
                   src/postgres/ holds PostgresGrantStore, PostgresSigningKeyStore,
-                  PostgresSessionStore, PostgresPolicyStore and the schema,
-                  versions 1 to 3 (ADR-0012, ADR-0021 D90)
+                  PostgresSessionStore, PostgresPolicyStore, PostgresPendingStore
+                  (the database's now(); a ManualClock only under cfg(test)) and
+                  the schema, versions 1 to 4 (ADR-0012, ADR-0021 D90, ADR-0024)
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   instants as seconds and nanoseconds, keys as SHA-256 digests,
                   ids as their UTF-8 bytes (id_text), scopes as JSON text,
                   the key ring's generation as its 64 bits; a session's columns, its
                   person digest (person_key, the grant stores' principal key) and
-                  a policy store's parsed copy (PolicyCache); Undecodable. Compiled
+                  a policy store's parsed copy (PolicyCache); a pending row's
+                  columns and JSON fields (sql_encode/pending.rs); Undecodable. Compiled
                   under either SQL store's feature, `postgres` or `sqlite`
 src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-0019 D78):
                   SqliteConfig (path, deadline; open, migrate), SqliteStore (one
@@ -526,8 +530,8 @@ docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (propose
                   surface, what a shipped store keeps, the policy store's write side,
                   backup export and import); ADR-0024 (accepted; the trait, its
                   memory store, its contract suite, the model as its oracle, the
-                  SQLite store and the OIDC routes are built; authorization routes
-                  and the Postgres store are not:
+                  SQLite and Postgres stores and the OIDC routes are built;
+                  authorization routes are not:
                   pending logins and authorizations in the store)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),
@@ -539,8 +543,9 @@ models/pending/   janiform-pending-model, a workspace member: the checked model 
                   unit test (the crate names itself janiform under cfg(test));
                   tests/pending_store_model.rs runs it on the memory store and on
                   the broken stores of tests/common/pending.rs, most of which the
-                  contract test fails too; src/sqlite/tests.rs runs it on the
-                  SQLite store, on a ManualClock, over fewer sequences
+                  contract test fails too; src/sqlite/tests.rs and src/postgres.rs
+                  run it on the SQLite and Postgres stores, on a ManualClock, over
+                  fewer sequences
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI

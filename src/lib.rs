@@ -71,6 +71,13 @@ use std::sync::Arc;
 #[cfg(test)]
 extern crate self as janiform;
 
+/// The pending model (`tests/common/pending_model.rs`), loaded once for
+/// the model runs of the SQL pending stores, which only janiform's own
+/// tests can give the `ManualClock` the model test advances.
+#[cfg(all(test, any(feature = "postgres", feature = "sqlite")))]
+#[path = "../tests/common/pending_model.rs"]
+mod pending_model;
+
 mod audit;
 mod bearer;
 mod check;
@@ -157,10 +164,10 @@ pub use policy::{
 };
 #[cfg(feature = "postgres")]
 pub use postgres::{
-    PostgresConfig, PostgresError, PostgresGrantStore, PostgresPolicyStore, PostgresSessionStore,
-    PostgresSigningKeyStore, DEFAULT_POSTGRES_ACQUIRE_TIMEOUT, DEFAULT_POSTGRES_CALL_TIMEOUT,
-    DEFAULT_POSTGRES_LOCK_TIMEOUT, DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA,
-    DEFAULT_POSTGRES_STATEMENT_TIMEOUT, POSTGRES_SCHEMA_VERSION,
+    PostgresConfig, PostgresError, PostgresGrantStore, PostgresPendingStore, PostgresPolicyStore,
+    PostgresSessionStore, PostgresSigningKeyStore, DEFAULT_POSTGRES_ACQUIRE_TIMEOUT,
+    DEFAULT_POSTGRES_CALL_TIMEOUT, DEFAULT_POSTGRES_LOCK_TIMEOUT, DEFAULT_POSTGRES_MAX_CONNECTIONS,
+    DEFAULT_POSTGRES_SCHEMA, DEFAULT_POSTGRES_STATEMENT_TIMEOUT, POSTGRES_SCHEMA_VERSION,
 };
 pub use principal::{ClientId, IssuerId, Principal, SessionId, SubjectId};
 pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH};

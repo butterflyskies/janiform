@@ -1,5 +1,6 @@
 //! The Postgres stores (#25 increment 6; ADR-0012, as amended): grants,
-//! signing keys, sessions and policies (ADR-0021 D90), behind the
+//! signing keys, sessions and policies (ADR-0021 D90), and pending logins
+//! and authorizations (ADR-0024), behind the
 //! `postgres` feature, which is off by default.
 //!
 //! The host gives a URL; janiform builds and owns the connection pool and
@@ -45,7 +46,17 @@
 //! The session and policy stores (ADR-0021 D90) take no advisory lock and
 //! share no row with the grant store: a session call touches its own row
 //! alone, and a policy replacement locks the one policies row and nothing
-//! else, so neither joins a cycle above.
+//! else, so neither joins a cycle above. Nor does the pending store: its
+//! calls touch `pending` and `pending_kinds` alone, which no other store
+//! takes. Among its own calls the order is not total either. Every call
+//! deletes the dead rows of both kinds; `put`, `bind`, `mark_stale`,
+//! `unmark_stale` and `remove` do that first and then lock what they read
+//! (`put` its kind's row of `pending_kinds`, the others their own row),
+//! while `take` deletes its own row first and the dead after. So a `take`,
+//! holding its row while its delete of the dead waits on a dead row, can
+//! deadlock against a `bind`, holding that dead row while it waits on the
+//! take's row. Postgres ends one with 40P01 and that call is run again, as
+//! above.
 
 use std::time::Duration;
 
@@ -56,12 +67,14 @@ use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, PgConnection, Pg
 
 mod grants;
 mod keys;
+mod pending;
 mod policies;
 mod schema;
 mod sessions;
 
 pub use grants::PostgresGrantStore;
 pub use keys::PostgresSigningKeyStore;
+pub use pending::PostgresPendingStore;
 pub use policies::PostgresPolicyStore;
 pub use sessions::PostgresSessionStore;
 
@@ -77,8 +90,9 @@ pub use sessions::PostgresSessionStore;
 /// stores, keeping version 1's floor, and version 3 a person digest on
 /// every session for the lookup by person, raising the floor to 3, since
 /// an older janiform could not keep the digest: no older janiform runs on
-/// a schema at version 3.
-pub const POSTGRES_SCHEMA_VERSION: i32 = 3;
+/// a schema at version 3. Version 4 adds the pending store (ADR-0024) and
+/// keeps the floor at 3.
+pub const POSTGRES_SCHEMA_VERSION: i32 = 4;
 
 /// The schema janiform's tables live in unless the host names another
 /// ([`PostgresConfig::with_schema`]).
@@ -569,6 +583,22 @@ impl PostgresConfig {
     /// As [`PostgresConfig::grant_store`].
     pub async fn policy_store(&self) -> Result<PostgresPolicyStore, PostgresError> {
         Ok(PostgresPolicyStore::new(self.connect().await?))
+    }
+
+    /// Connects a pending store: a pool of its own, onto a schema as
+    /// [`PostgresConfig::grant_store`] says (ADR-0024). It keeps pending
+    /// logins and pending authorizations under the kind and digest of
+    /// their key, never the bearer value; every row's lifetime is on the
+    /// database's clock, `now()` in the call's transaction; and its caps
+    /// are [`crate::MAX_PENDING_LOGINS`] and
+    /// [`crate::MAX_PENDING_AUTHORIZATIONS`] until set
+    /// ([`PostgresPendingStore::with_caps`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`PostgresConfig::grant_store`].
+    pub async fn pending_store(&self) -> Result<PostgresPendingStore, PostgresError> {
+        Ok(PostgresPendingStore::new(self.connect().await?))
     }
 
     /// The connect options from the URL, with janiform's TLS default.
@@ -2125,8 +2155,9 @@ mod tests {
     type PersonRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 
     /// A schema at version 2 holding sessions as version 2 wrote them is
-    /// refused by the session store until `migrate` brings it to version 3
-    /// with version 3's floor; the migration's SQL gives every session the
+    /// refused by the session store until `migrate` brings it through
+    /// version 3 to the latest, with version 3's floor; the migration's SQL
+    /// gives every session the
     /// person digest of its own issuer and subject, as the independent
     /// oracle and Rust compute it; the lookup then finds each person's
     /// sessions, and each still loads as it was (ADR-0021 D90, D91).
@@ -2152,7 +2183,7 @@ mod tests {
                 .fetch_one(&mut conn)
                 .await
                 .unwrap();
-        assert_eq!(recorded, (3, 3));
+        assert_eq!(recorded, (POSTGRES_SCHEMA_VERSION, 3));
         let rows: Vec<PersonRow> =
             sqlx::query_as(schema.sql("SELECT issuer, subject, person_h FROM $S.sessions"))
                 .fetch_all(&mut conn)
@@ -2237,5 +2268,246 @@ mod tests {
             pg_found(&sessions, issuer, subject).await,
             pg_digests(&["genuine"])
         );
+    }
+
+    // ----- The pending store (ADR-0024), version 4 -----
+
+    /// The pending store agrees with the model on every generated sequence
+    /// of calls, ticks and races, answer by answer and, after every step,
+    /// row by row, as the memory and SQLite stores do (ADR-0024, "The
+    /// model"). The store is on a `ManualClock` the model test advances,
+    /// which only janiform's own tests can give it, so the run is here. Its
+    /// pool holds two connections, so the two calls of a race run on two
+    /// connections at once. It runs 64 sequences, as the SQLite store's
+    /// run does: each step is a dozen transactions.
+    #[test]
+    fn pg_the_pending_store_agrees_with_the_model() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let config = rt.block_on(pg_made_at(4));
+        let db = rt.block_on(config.connect()).unwrap();
+        let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let clock = Arc::new(crate::ManualClock::new(t));
+        let pending = pending::PostgresPendingStore::with_clock(db, clock.clone()).with_caps(
+            crate::pending_model::LOGIN_CAP,
+            crate::pending_model::AUTHORIZATION_CAP,
+        );
+        crate::pending_model::agrees_with_the_model_in(&rt, Arc::new(pending), clock, 64).unwrap();
+    }
+
+    /// A schema at version 3 holding a session and a key ring is refused by
+    /// every store until `migrate` brings it to version 4, keeping version
+    /// 3's floor; the session and the ring are then as they were, the
+    /// pending table is empty, and the pending store runs on it (ADR-0024,
+    /// Consequences; ADR-0021 D91).
+    #[tokio::test]
+    async fn pg_a_schema_at_version_3_migrates_to_4_and_keeps_what_it_held() {
+        use crate::keys::{KeyRing, KeyState, SigningKey};
+        use crate::{PendingStore as _, SessionStore as _, SigningKeyStore as _};
+        let config = pg_made_at(3).await;
+        let schema = Schema::new(&config.schema).unwrap();
+        let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let keys = KeyRing::checked(
+            3,
+            vec![SigningKey::new(
+                [0xb0; 32],
+                t,
+                KeyState::Current { since: t },
+            )],
+        )
+        .expect("one Current");
+        let session = crate::SessionRecord {
+            digest: crate::SessionDigest::of(&crate::SessionId::new("v3-session")),
+            issuer: crate::IssuerId::new("https://idp.test"),
+            subject: crate::SubjectId::new("alice"),
+            expires_at: t + Duration::from_secs(3600),
+            auth_time: Some(t),
+        };
+        let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+        // The schema floor version 3 records, as a version-3 janiform made it.
+        sqlx::query(schema.sql("UPDATE $S.schema_version SET floor = 3"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(schema.sql("UPDATE $S.key_ring SET generation = 3, ring = $1 WHERE id = 1"))
+            .bind(serde_json::to_string(&keys).unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let row = crate::sql_encode::session_columns(&session).unwrap();
+        sqlx::query(schema.sql(
+            "INSERT INTO $S.sessions \
+             (digest, issuer, subject, person_h, expires_s, expires_ns, auth_s, auth_ns) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        ))
+        .bind(row.digest)
+        .bind(row.issuer)
+        .bind(row.subject)
+        .bind(row.person.as_slice())
+        .bind(row.expires.0)
+        .bind(row.expires.1)
+        .bind(row.auth.0)
+        .bind(row.auth.1)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        for got in [
+            config.session_store().await.map(|_| ()).unwrap_err(),
+            config.signing_key_store().await.map(|_| ()).unwrap_err(),
+            config.pending_store().await.map(|_| ()).unwrap_err(),
+        ] {
+            assert!(
+                matches!(got, PostgresError::Behind { version: 3, .. }),
+                "{got:?}"
+            );
+        }
+        config.migrate().await.unwrap();
+        let recorded: (i32, i32) =
+            sqlx::query_as(schema.sql("SELECT version, floor FROM $S.schema_version"))
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(recorded, (4, 3));
+        let pending_rows: i64 = sqlx::query_scalar(schema.sql("SELECT count(*) FROM $S.pending"))
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(pending_rows, 0);
+        conn.close().await.unwrap();
+        assert_eq!(
+            config
+                .signing_key_store()
+                .await
+                .unwrap()
+                .load()
+                .await
+                .unwrap(),
+            keys
+        );
+        assert_eq!(
+            config
+                .session_store()
+                .await
+                .unwrap()
+                .load(session.digest)
+                .await
+                .unwrap(),
+            Some(session)
+        );
+        let pending = config.pending_store().await.unwrap();
+        let key = crate::PendingKey::of(crate::PendingKind::Login, "after-migrate");
+        let login = crate::PendingRow::Login(crate::PendingLogin {
+            nonce: crate::PendingSecret::new("n"),
+            verifier: crate::PendingSecret::new("v"),
+            authorization: None,
+        });
+        assert_eq!(
+            pending
+                .put(key, login.clone(), Duration::from_secs(600))
+                .await
+                .unwrap(),
+            crate::PendingPut::Created
+        );
+        assert_eq!(
+            pending.take(key).await.unwrap(),
+            crate::PendingTake::Taken(login)
+        );
+    }
+
+    /// The database's clock, read as two columns, is `now()` to the
+    /// microsecond: one call's reading is within a second of the machine's,
+    /// its nanoseconds are a whole number of microseconds below a second,
+    /// and two readings in one transaction are equal (ADR-0024 Q2).
+    #[tokio::test]
+    async fn pg_the_pending_store_reads_now_in_the_call_s_transaction() {
+        let (db, _pool) = pg_db().await;
+        let (a, b) = db
+            .transact("now", Mode::Write, |mut tx| async move {
+                let r: Result<_, Fail> = async {
+                    let a = pending::now_for_tests(&mut tx).await?;
+                    pg_sleep(&mut tx, 20).await?;
+                    let b = pending::now_for_tests(&mut tx).await?;
+                    Ok((a, b))
+                }
+                .await;
+                (tx, r)
+            })
+            .await
+            .unwrap();
+        assert_eq!(a, b, "one transaction, one now()");
+        assert!(
+            (0..1_000_000_000).contains(&a.1) && a.1 % 1000 == 0,
+            "{a:?}"
+        );
+        let machine = crate::sql_encode::split(std::time::SystemTime::now()).unwrap();
+        assert!((machine.0 - a.0).abs() <= 1, "{a:?} against {machine:?}");
+    }
+
+    /// The pending store's clock is the database's `now()` but in
+    /// janiform's own tests: its `clock` field is private and holds
+    /// `None` from `new`; the one place that puts a clock in it,
+    /// `with_clock`, the one `fn` whose signature takes an `Arc<dyn
+    /// Clock>`, is under `#[cfg(test)]`; and the constructor a host
+    /// reaches, `PostgresConfig::pending_store`, names no clock (ADR-0024
+    /// Q2: "a deployment never does so").
+    #[test]
+    fn the_pending_store_s_clock_is_set_only_in_janiform_s_tests() {
+        let source = include_str!("postgres/pending.rs");
+        let lines: Vec<&str> = source.lines().map(str::trim).collect();
+        let fields: Vec<&str> = lines
+            .iter()
+            .copied()
+            .skip_while(|l| *l != "pub struct PostgresPendingStore {")
+            .skip(1)
+            .take_while(|l| *l != "}")
+            .filter(|l| !l.starts_with("//"))
+            .collect();
+        assert!(
+            fields.contains(&"clock: Option<Arc<dyn Clock>>,"),
+            "the store's fields, found: {fields:?}"
+        );
+        for line in &fields {
+            assert!(!line.starts_with("pub"), "a field visible outside: {line}");
+        }
+        assert_eq!(source.matches("clock: Some(").count(), 1);
+        let setters: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.contains("fn ") && l.contains("Arc<dyn Clock>"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(setters.len(), 1, "{setters:?}");
+        let setter = setters[0];
+        assert!(lines[setter].starts_with("pub(super) fn with_clock("));
+        assert_eq!(lines[setter - 1], "#[cfg(test)]");
+        let some = lines
+            .iter()
+            .position(|l| *l == "clock: Some(clock),")
+            .unwrap();
+        let next_fn = lines[setter + 1..]
+            .iter()
+            .position(|l| l.contains("fn "))
+            .map_or(lines.len(), |i| setter + 1 + i);
+        assert!(
+            setter < some && some < next_fn,
+            "Some(clock) outside with_clock"
+        );
+        let constructor: String = include_str!("postgres.rs")
+            .lines()
+            .skip_while(|l| !l.contains("pub async fn pending_store("))
+            .take(3)
+            .collect();
+        assert!(constructor.contains("PostgresPendingStore::new(self.connect().await?)"));
+        assert!(!constructor.contains("Clock"), "{constructor}");
+    }
+
+    async fn pg_sleep(tx: &mut PgConnection, millis: u32) -> Result<(), Fail> {
+        sqlx::query("SELECT pg_catalog.pg_sleep($1::float8 / 1000)")
+            .bind(f64::from(millis))
+            .execute(&mut *tx)
+            .await?;
+        Ok(())
     }
 }

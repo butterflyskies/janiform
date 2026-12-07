@@ -129,6 +129,7 @@ jobs:
             'postgres_store the_postgres_key_store_passes_the_key_store_contract' \
             'postgres_store the_postgres_session_store_passes_the_session_store_contract' \
             'postgres_store the_postgres_policy_store_passes_the_policy_store_contract' \
+            'postgres_store the_postgres_pending_store_passes_the_pending_store_contract' \
             'sqlite_store the_sqlite_grant_store_passes_the_host_contract' \
             'sqlite_store the_sqlite_key_store_passes_the_key_store_contract' \
             'sqlite_store the_sqlite_session_store_passes_the_session_store_contract' \

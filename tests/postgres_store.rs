@@ -20,6 +20,12 @@
 //!   probe gates the replacements through its own store only, and four
 //!   replacements held behind the row's lock each move the generation
 //!   (ADR-0022 D97, D98);
+//! - `PostgresPendingStore` passes `pending_store_contract`, the restart
+//!   case included, each handle on a pool of its own; two `put`s on two
+//!   connections at the cap minus one add one row and answer one
+//!   `AtCapacity`, and two `take`s of one row give it to one, each race
+//!   run 200 times (ADR-0024 Q1, Q4); its model run, which needs the test
+//!   clock, is in `src/postgres.rs`;
 //! - a schema that holds no janiform table, or is not there, is given the
 //!   schema at this version by the first store that connects, which logs
 //!   it once, and a schema of the host's own tables keeps them; stores
@@ -59,12 +65,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use janiform::{
-    grant_store_contract, policy_store_contract, session_store_contract,
+    grant_store_contract, pending_store_contract, policy_store_contract, session_store_contract,
     signing_key_store_contract, ClientId, CodePut, CodeRecord, CodeTake, ContractCaps, ContractRun,
     ContractStores, GrantActivation, GrantId, GrantStore, InstanceId, IssuanceBucket,
-    IssuanceLimit, IssuanceShare, IssuerId, Policies, PolicyStore, PolicyStoreError,
-    PostgresConfig, PostgresError, Principal, RefreshIssue, RefreshRotation, ReplaceError,
-    SessionDigest, SessionId, SessionRecord, SessionStore, SigningKeyStore, SubjectId, TokenDigest,
+    IssuanceLimit, IssuanceShare, IssuerId, PendingContractCaps, PendingKey, PendingKind,
+    PendingLogin, PendingPut, PendingRow, PendingSecret, PendingStore, PendingTake, Policies,
+    PolicyStore, PolicyStoreError, PostgresConfig, PostgresError, Principal, RefreshIssue,
+    RefreshRotation, ReplaceError, SessionDigest, SessionId, SessionRecord, SessionStore,
+    SigningKeyStore, SubjectId, TokenDigest,
 };
 
 /// The caps the contract runs the grant store with: small, so filling one
@@ -181,6 +189,35 @@ async fn open_policies(url: String) -> Result<ContractStores<dyn PolicyStore>, P
     let handles = two_policy_stores(&config).await?;
     Ok(ContractStores::new(handles)
         .with_reopen(move || async move { two_policy_stores(&config).await }))
+}
+
+/// The caps the pending store is opened with, and the contract told, as
+/// `tests/pending_store_contract.rs` runs the memory store.
+const PENDING_CAPS: PendingContractCaps = PendingContractCaps {
+    logins: 3,
+    authorizations: 4,
+};
+
+/// Two pending stores on `config`, each its own pool, with [`PENDING_CAPS`].
+async fn two_pending_stores(
+    config: &PostgresConfig,
+) -> Result<[Arc<dyn PendingStore>; 2], PostgresError> {
+    let one = || async {
+        Ok::<_, PostgresError>(Arc::new(
+            config
+                .pending_store()
+                .await?
+                .with_caps(PENDING_CAPS.logins, PENDING_CAPS.authorizations),
+        ) as Arc<dyn PendingStore>)
+    };
+    Ok([one().await?, one().await?])
+}
+
+async fn open_pending(url: String) -> Result<ContractStores<dyn PendingStore>, PostgresError> {
+    let config = migrated(&url).await?;
+    let handles = two_pending_stores(&config).await?;
+    Ok(ContractStores::new(handles)
+        .with_reopen(move || async move { two_pending_stores(&config).await }))
 }
 
 /// The session store passes every case of its contract, the restart case
@@ -1579,4 +1616,119 @@ async fn concurrent_replacements_each_move_the_generation() {
         r.await.unwrap().unwrap();
     }
     assert_eq!(policy_generation(&mut watch, &schema).await, before + 4);
+}
+
+// ----- The pending store (ADR-0024) -----
+
+/// The pending store passes every case of its contract, the restart case
+/// included: a row held when both pools are dropped is held, bound and
+/// marked as it was on two new ones, and a row taken before stays taken.
+/// The two handles are two pools, so every case that crosses handles
+/// crosses connections. The contract lets rows die on the store's own
+/// clock, the database's `now()`, by waiting on tokio's timer.
+#[tokio::test]
+async fn the_postgres_pending_store_passes_the_pending_store_contract() {
+    let url = url();
+    let got = pending_store_contract(|| open_pending(url.clone()), PENDING_CAPS).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+    assert!(got.unwrap().is_complete());
+}
+
+/// How many times each two-connection race below is run: enough that a
+/// count and an insert that were two steps would be seen to let both
+/// through (ADR-0024 Q1, #154).
+const RACES: usize = 200;
+
+/// A pending login named `name`.
+fn pending_login(name: &str) -> PendingRow {
+    PendingRow::Login(PendingLogin {
+        nonce: PendingSecret::new(format!("nonce-{name}")),
+        verifier: PendingSecret::new(format!("verifier-{name}")),
+        authorization: None,
+    })
+}
+
+/// Two pending stores of one fresh schema, each its own pool, so a call
+/// on each is on its own connection, with the login cap at `cap`.
+async fn two_pools(cap: usize) -> [Arc<dyn PendingStore>; 2] {
+    let config = migrated(&url()).await.unwrap();
+    let one = || async {
+        Arc::new(config.pending_store().await.unwrap().with_caps(cap, cap)) as Arc<dyn PendingStore>
+    };
+    [one().await, one().await]
+}
+
+const LIFETIME: Duration = Duration::from_secs(600);
+
+/// Two `put`s on two connections, with the store at its cap minus one,
+/// leave one row added and one `AtCapacity`, every time of [`RACES`]: the
+/// count and the insert are one step across connections (ADR-0024 Q1;
+/// #154's acceptance). The two calls are spawned together, each on its
+/// own pool, so both transactions are open on the server at once.
+#[tokio::test]
+async fn two_puts_at_the_cap_minus_one_on_two_connections_add_one_row() {
+    const CAP: usize = 3;
+    let [a, b] = two_pools(CAP).await;
+    for round in 0..RACES {
+        let key = |what: &str| PendingKey::of(PendingKind::Login, &format!("{round}-{what}"));
+        let fill: Vec<PendingKey> = (0..CAP - 1).map(|i| key(&format!("fill-{i}"))).collect();
+        for k in &fill {
+            assert_eq!(
+                a.put(*k, pending_login("fill"), LIFETIME).await.unwrap(),
+                PendingPut::Created
+            );
+        }
+        let (x, y) = (key("x"), key("y"));
+        let (sa, sb) = (a.clone(), b.clone());
+        let px = tokio::spawn(async move { sa.put(x, pending_login("x"), LIFETIME).await });
+        let py = tokio::spawn(async move { sb.put(y, pending_login("y"), LIFETIME).await });
+        let mut got = [px.await.unwrap().unwrap(), py.await.unwrap().unwrap()];
+        got.sort_by_key(|p| format!("{p:?}"));
+        assert_eq!(
+            got,
+            [PendingPut::AtCapacity, PendingPut::Created],
+            "round {round}"
+        );
+        let held = [
+            matches!(a.take(x).await.unwrap(), PendingTake::Taken(_)),
+            matches!(a.take(y).await.unwrap(), PendingTake::Taken(_)),
+        ];
+        assert_eq!(
+            held.iter().filter(|h| **h).count(),
+            1,
+            "round {round}: one row added"
+        );
+        for k in fill {
+            a.remove(k).await.unwrap();
+        }
+    }
+}
+
+/// Two `take`s of one row on two connections give the row to exactly
+/// one, and the other answers `Unknown`, every time of [`RACES`]
+/// (ADR-0024 Q4; #154's acceptance).
+#[tokio::test]
+async fn two_takes_of_one_row_on_two_connections_give_it_to_one() {
+    let [a, b] = two_pools(10).await;
+    for round in 0..RACES {
+        let key = PendingKey::of(PendingKind::Login, &format!("take-{round}"));
+        let row = pending_login(&round.to_string());
+        assert_eq!(
+            a.put(key, row.clone(), LIFETIME).await.unwrap(),
+            PendingPut::Created
+        );
+        let (sa, sb) = (a.clone(), b.clone());
+        let ta = tokio::spawn(async move { sa.take(key).await });
+        let tb = tokio::spawn(async move { sb.take(key).await });
+        let got = [ta.await.unwrap().unwrap(), tb.await.unwrap().unwrap()];
+        let taken: Vec<&PendingTake> = got
+            .iter()
+            .filter(|t| matches!(t, PendingTake::Taken(_)))
+            .collect();
+        assert_eq!(taken, [&PendingTake::Taken(row)], "round {round}: {got:?}");
+        assert!(
+            got.contains(&PendingTake::Unknown),
+            "round {round}: {got:?}"
+        );
+    }
 }

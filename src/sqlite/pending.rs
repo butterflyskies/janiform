@@ -17,25 +17,22 @@
 //! A row is kept under its kind and the digest its [`PendingKey`] carries,
 //! never the bearer value (Q4). The store reads the person a pending
 //! authorization is bound to and its stale mark, kept as columns; every
-//! other field is one JSON text, written by `fields` and read back by
-//! `login` and `authorization` strictly, as it was put. The encoding is
-//! here, not in `sql_encode`, until a second store reads it.
+//! other field is one JSON text, written and read back strictly, as it
+//! was put, by `sql_encode::pending`, which the Postgres store shares.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 
 use crate::clock::{Clock, SystemClock};
 use crate::consent::MAX_PENDING_AUTHORIZATIONS;
 use crate::oidc::MAX_PENDING_LOGINS;
 use crate::pending::{
-    AuthorizationRequest, ClientDocument, PendingAuthorization, PendingBind, PendingKey,
-    PendingKind, PendingLogin, PendingMark, PendingPrincipal, PendingPut, PendingRow,
-    PendingSecret, PendingStore, PendingStoreError, PendingTake,
+    PendingBind, PendingKey, PendingKind, PendingMark, PendingPrincipal, PendingPut, PendingRow,
+    PendingStore, PendingStoreError, PendingTake,
 };
-use crate::principal::{ClientId, IssuerId, SubjectId};
+use crate::sql_encode::pending::{authorization, kind_column, person, row_of, Held, Put};
 use crate::sql_encode::{self as encode, split};
 use crate::BoxFut;
 
@@ -209,228 +206,8 @@ impl PendingStore for SqlitePendingStore {
     }
 }
 
-/// What a `put` writes, worked out before the call takes the connection:
-/// the row's kind, the person and the stale mark the store reads, and the
-/// JSON of the rest.
-struct Put {
-    kind: PendingKind,
-    issuer: Option<Vec<u8>>,
-    subject: Option<Vec<u8>>,
-    stale: bool,
-    fields: String,
-}
-
-impl Put {
-    fn of(row: &PendingRow) -> Self {
-        let (person, stale) = match row {
-            PendingRow::Login(_) => (None, false),
-            PendingRow::Authorization(a) => (a.principal.as_ref(), a.stale),
-        };
-        Self {
-            kind: row.kind(),
-            issuer: person.map(|p| p.issuer.as_str().as_bytes().to_vec()),
-            subject: person.map(|p| p.subject.as_str().as_bytes().to_vec()),
-            stale,
-            fields: fields(row),
-        }
-    }
-}
-
-/// A row as a call reads it: the JSON of its fields, the person it is
-/// bound to, its stale mark, and its death.
-struct Held {
-    fields: String,
-    principal: Option<PendingPrincipal>,
-    stale: bool,
-    expires_at: (i64, i32),
-}
-
-/// The fields of a pending login the store hands back, as JSON. A field
-/// unknown to this janiform is refused when read, never dropped.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LoginFields {
-    nonce: String,
-    verifier: String,
-    /// The pending authorization's key, never its id: its kind, as the
-    /// `kind` column holds one, and its digest in lowercase hex.
-    authorization: Option<KeyFields>,
-}
-
-/// A [`PendingKey`] inside a row's fields.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeyFields {
-    kind: i64,
-    digest: String,
-}
-
-/// The fields of a pending authorization the store hands back, as JSON:
-/// all of it but the person and the stale mark, which are columns.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AuthorizationFields {
-    client_id: String,
-    redirect_uri: String,
-    client_state: Option<String>,
-    code_challenge: String,
-    resource: String,
-    scope: Vec<String>,
-    document: Option<DocumentFields>,
-}
-
-/// A [`ClientDocument`] inside a row's fields.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DocumentFields {
-    client_name: String,
-    redirect_uris: Vec<String>,
-    refresh_token: bool,
-}
-
 fn pending_error(e: SqliteError) -> PendingStoreError {
     PendingStoreError::Backend(Box::new(e))
-}
-
-/// A kind as the `kind` column keeps it: 0 a login, 1 an authorization.
-fn kind_column(kind: PendingKind) -> i64 {
-    match kind {
-        PendingKind::Login => 0,
-        PendingKind::Authorization => 1,
-    }
-}
-
-/// The kind [`kind_column`] kept, strictly.
-fn kind_of(n: i64) -> Result<PendingKind, Fail> {
-    match n {
-        0 => Ok(PendingKind::Login),
-        1 => Ok(PendingKind::Authorization),
-        _ => Err(Fail::Decode("a pending row's kind")),
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The 32 bytes of a digest [`hex`] wrote, strictly: 64 lowercase hex
-/// digits.
-fn unhex(text: &str) -> Result<[u8; 32], Fail> {
-    let bad = || Fail::Decode("a pending key's digest");
-    let digit = |c: u8| match c {
-        b'0'..=b'9' => Ok(c - b'0'),
-        b'a'..=b'f' => Ok(c - b'a' + 10),
-        _ => Err(bad()),
-    };
-    let text = text.as_bytes();
-    if text.len() != 64 {
-        return Err(bad());
-    }
-    let mut out = [0u8; 32];
-    for (i, [hi, lo]) in text.as_chunks::<2>().0.iter().enumerate() {
-        out[i] = digit(*hi)? << 4 | digit(*lo)?;
-    }
-    Ok(out)
-}
-
-/// The JSON of every field of `row` but its kind, its person and its
-/// stale mark.
-fn fields(row: &PendingRow) -> String {
-    let json = match row {
-        PendingRow::Login(l) => serde_json::to_string(&LoginFields {
-            nonce: l.nonce.as_str().to_owned(),
-            verifier: l.verifier.as_str().to_owned(),
-            authorization: l.authorization.map(|k| KeyFields {
-                kind: kind_column(k.kind()),
-                digest: hex(k.digest()),
-            }),
-        }),
-        PendingRow::Authorization(a) => serde_json::to_string(&AuthorizationFields {
-            client_id: a.request.client_id.as_str().to_owned(),
-            redirect_uri: a.request.redirect_uri.clone(),
-            client_state: a.request.client_state.clone(),
-            code_challenge: a.request.code_challenge.clone(),
-            resource: a.request.resource.clone(),
-            scope: a.request.scope.clone(),
-            document: a.document.as_ref().map(|d| DocumentFields {
-                client_name: d.client_name.clone(),
-                redirect_uris: d.redirect_uris.clone(),
-                refresh_token: d.refresh_token,
-            }),
-        }),
-    };
-    json.expect("a row's fields are strings, lists of strings and booleans")
-}
-
-/// The pending login whose fields [`fields`] wrote.
-fn login(json: &str) -> Result<PendingLogin, Fail> {
-    let f: LoginFields =
-        serde_json::from_str(json).map_err(|_| Fail::Decode("a pending login's fields"))?;
-    let authorization = match f.authorization {
-        None => None,
-        Some(k) => Some(PendingKey::from_digest(kind_of(k.kind)?, unhex(&k.digest)?)),
-    };
-    Ok(PendingLogin {
-        nonce: PendingSecret::new(f.nonce),
-        verifier: PendingSecret::new(f.verifier),
-        authorization,
-    })
-}
-
-/// The pending authorization whose fields [`fields`] wrote, bound to
-/// `principal` and marked `stale`.
-fn authorization(
-    json: &str,
-    principal: Option<PendingPrincipal>,
-    stale: bool,
-) -> Result<PendingAuthorization, Fail> {
-    let f: AuthorizationFields =
-        serde_json::from_str(json).map_err(|_| Fail::Decode("a pending authorization's fields"))?;
-    Ok(PendingAuthorization {
-        request: AuthorizationRequest {
-            client_id: ClientId::new(f.client_id),
-            redirect_uri: f.redirect_uri,
-            client_state: f.client_state,
-            code_challenge: f.code_challenge,
-            resource: f.resource,
-            scope: f.scope,
-        },
-        principal,
-        stale,
-        document: f.document.map(|d| ClientDocument {
-            client_name: d.client_name,
-            redirect_uris: d.redirect_uris,
-            refresh_token: d.refresh_token,
-        }),
-    })
-}
-
-/// The row `held` is, of `kind`.
-fn row_of(kind: PendingKind, held: Held) -> Result<PendingRow, Fail> {
-    Ok(match kind {
-        PendingKind::Login => PendingRow::Login(login(&held.fields)?),
-        PendingKind::Authorization => {
-            PendingRow::Authorization(authorization(&held.fields, held.principal, held.stale)?)
-        }
-    })
-}
-
-/// The person kept in a row's `issuer` and `subject`: both `NULL` for no
-/// one; one without the other is undecodable.
-fn person(
-    issuer: Option<Vec<u8>>,
-    subject: Option<Vec<u8>>,
-) -> Result<Option<PendingPrincipal>, Fail> {
-    match (issuer, subject) {
-        (None, None) => Ok(None),
-        (Some(issuer), Some(subject)) => Ok(Some(PendingPrincipal {
-            issuer: IssuerId::new(encode::id_text(issuer)?),
-            subject: SubjectId::new(encode::id_text(subject)?),
-        })),
-        _ => Err(Fail::Decode(
-            "a pending authorization's person, half written",
-        )),
-    }
 }
 
 /// A stale mark as stored, strictly: 0 or 1.

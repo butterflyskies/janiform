@@ -1933,8 +1933,7 @@ async fn a_pending_row_lives_until_its_expires_at_on_the_store_s_clock() {
     sql.close().await.unwrap();
 }
 
-#[path = "../../tests/common/pending_model.rs"]
-mod pending_model;
+use crate::pending_model;
 
 /// The pending store agrees with the model on every generated sequence of
 /// calls, ticks and races, answer by answer and, after every step, row by

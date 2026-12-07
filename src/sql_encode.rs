@@ -7,7 +7,8 @@
 //! its 64 bits. Nothing here is Postgres's own: the SQLite store keeps
 //! the same shapes. A session's columns and a policy store's parsed copy
 //! are here too, so the two session stores and the two policy stores read
-//! and write alike.
+//! and write alike, and a pending row's ([`pending`]), for the two pending
+//! stores.
 //!
 //! Shared by the SQL stores, so it lives beside them rather than inside
 //! one: `lib.rs` compiles it under either SQL store's feature, `postgres`
@@ -22,6 +23,8 @@ use sha2::Digest as _;
 use crate::policy::Policies;
 use crate::principal::{IssuerId, SubjectId};
 use crate::session::{SessionDigest, SessionRecord};
+
+pub(crate) mod pending;
 
 /// A stored value could not be read back as what it should be, or a value
 /// could not be put in the shape a column holds. It names the value's

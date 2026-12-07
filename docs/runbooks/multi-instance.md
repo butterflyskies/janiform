@@ -96,7 +96,8 @@ composed.
    since a release before it cannot keep the person digest, so a
    release before version 3 is refused a version-3 schema
    (`PostgresError::BelowFloor`), and every instance is stopped before
-   version 3's `migrate`. A breaking version
+   version 3's `migrate`. Version 4 adds the pending store's tables and
+   keeps the floor at 3, so a version-3 release still runs on it. A breaking version
    raises the floor, and its changelog entry says so. A store reads the
    floor when it connects, not after: an instance already running does
    not see a floor raised under it, so stop every instance before a
@@ -166,7 +167,7 @@ composed.
 
 ## What the store holds, and where it ends up
 
-For the Postgres stores, schema version 3. "In the clear" means the
+For the Postgres stores, schema version 4. "In the clear" means the
 value itself; "digest" means only its SHA-256, which keys the row.
 
 | What | Table | Kept in the clear | Kept until |
@@ -182,6 +183,9 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Signing keys | `key_ring` | the private Ed25519 seeds, unencrypted | the next rotation that drops them |
 | Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id; the person digest of issuer and subject, the key `grants` and `subjects` keep the person under) | `revoke` (logout, or each digest `sessions_of` answers) or a save under the same digest; an expired one is not forgotten yet (#123) |
 | Policies in force | `policies` | the Cedar policy and schema sources, as written: a policy that names a subject keeps the name | the next replacement |
+| Pending logins | `pending` | the OIDC `nonce` and the PKCE verifier; the key of the pending authorization it serves (the login's state value only as a digest, which keys the row) | taken by its callback, or its expiry, then deleted by the next call of the pending store on any instance |
+| Pending authorizations | `pending` | issuer and subject once bound, client id, redirect URI, the client's `state`, PKCE challenge, resource, scope, and a client document's name, redirect URIs and refresh flag (the request id only as a digest) | taken by its consent, removed, or its expiry, then deleted by the next call of the pending store on any instance |
+| Pending kind locks | `pending_kinds` | nothing (one row per kind, locked by every `put`) | for good |
 
 Every row, and every value a call sent, also ends up in places a
 `DELETE` does not reach:

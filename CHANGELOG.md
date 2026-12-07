@@ -31,8 +31,24 @@ release has to change.
   table and an index on its `expires_at`. It only adds, and keeps the
   floor at 3, so a version-3 janiform still runs on a version-4 file; a
   version-3 file is refused at open (`SqliteError::Behind`) until
-  `migrate()` brings it up, with every instance stopped, as before. The
-  Postgres schema is unchanged.
+  `migrate()` brings it up, with every instance stopped, as before.
+- `PostgresPendingStore`, the `PendingStore` on Postgres (#154;
+  ADR-0024), from `PostgresConfig::pending_store()`, on a pool of its
+  own. Each call is one transaction that reads `now()`, deletes every
+  row of either kind dead at it, and then makes its own read, check and
+  write, as the SQLite store's do. The cap is counted across every
+  instance sharing the schema: a `put` locks its kind's row before it
+  counts, so two `put`s on two connections at one short of the cap add
+  one row. Its clock is the database's: a host cannot set another.
+  `with_caps` sets the caps. It passes `pending_store_contract` with the
+  restart case, and agrees with the pending model. Provisional.
+- Postgres schema version 4 (#154; ADR-0021 D91, ADR-0024): the
+  `pending` table, an index on its `expires_at`, and `pending_kinds`,
+  one row per kind, which a `put` locks. It only adds, and keeps the
+  floor at 3, so a version-3 janiform still runs on a version-4 schema;
+  a version-3 schema is refused by every store
+  (`PostgresError::Behind`) until `migrate()` brings it up.
+  `POSTGRES_SCHEMA_VERSION` is 4.
 - `pending_store_contract(open, caps)`, the `PendingStore` contract a
   host runs against its own store (#151; ADR-0024 Consequences,
   ADR-0003), with `PendingContractCaps`, the caps the store was opened
