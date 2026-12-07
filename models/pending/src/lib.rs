@@ -8,9 +8,11 @@
 //! - the model checker in `tests/`, which explores every interleaving of
 //!   the actions below within small bounds and checks the properties in
 //!   [`properties`] in every state it reaches;
-//! - later, an oracle test in janiform that drives the real store and the
-//!   model with the same action sequences and compares each answer
-//!   ([`PendingModel::step`] returns the [`Answer`] a route gives).
+//! - oracle tests in janiform that drive the real code and the model with
+//!   the same sequences and compare each answer: janiform's
+//!   `agrees_with_the_model` (`tests/common/pending_model.rs`) drives a
+//!   `PendingStore` and [`Store`] call by call; a later test of the routes can drive them and
+//!   [`PendingModel::step`], which returns the [`Answer`] a route gives.
 //!
 //! # What is modelled
 //!

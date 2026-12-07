@@ -35,7 +35,8 @@ release has to change.
   kind and the SHA-256 of the login's `state` or the pending
   authorization's id, never the value. `put(key, row, lifetime)`
   answers `Created`, `AtCapacity` or `Exists` (a live row is already
-  held under the key, and is left unchanged); `take` answers `Taken(row)`,
+  held under the key, and is left unchanged; answered before the cap is
+  checked); `take` answers `Taken(row)`,
   `Expired` or `Unknown`; `bind` answers `Bound(row)`, `Discarded` or
   `Gone`; `mark_stale` answers `First`, `Already` or `Gone`;
   `unmark_stale` and `remove` answer nothing; each can fail with

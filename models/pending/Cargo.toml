@@ -7,8 +7,9 @@ description = "A checked model of janiform's pending logins and pending authoriz
 rust-version = "1.95"
 publish = false
 
-# The model itself has no dependencies, so a later oracle test in janiform
-# can depend on it without building the checker. It never depends on
+# The model itself has no dependencies, so janiform's oracle test of its
+# pending stores (tests/pending_store_model.rs) depends on it without
+# building the checker. It never depends on
 # janiform: the oracle never calls the code under test (ADR-0003).
 [dependencies]
 

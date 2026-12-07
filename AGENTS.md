@@ -519,13 +519,21 @@ docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (propose
                   ADR-0019 to ADR-0023 (proposed: the SQLite store, the management
                   surface, what a shipped store keeps, the policy store's write side,
                   backup export and import); ADR-0024 (accepted; the trait, its
-                  memory store, contract suite and OIDC routes are built;
-                  authorization routes and SQL stores are not built here:
+                  memory store, its contract suite, the model as its oracle and the
+                  OIDC routes are built; authorization routes and SQL stores are
+                  not built here:
                   pending logins and authorizations in the store)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),
                   no dependencies and none on janiform; tests/checked.rs runs it
-                  under Stateright (a dev-dependency of this crate only)
+                  under Stateright (a dev-dependency of this crate only). A
+                  dev-dependency of janiform: agrees_with_the_model, in
+                  tests/common/pending_model.rs, drives a PendingStore against its
+                  Store, one call per backend, from tests/ or, with #[path], from a
+                  unit test (the crate names itself janiform under cfg(test));
+                  tests/pending_store_model.rs runs it on the memory store and on
+                  the broken stores of tests/common/pending.rs, most of which the
+                  contract test fails too
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI

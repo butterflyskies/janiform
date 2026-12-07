@@ -98,6 +98,11 @@ regex = { version = "1.13", default-features = false, features = ["std", "unicod
 # signs with. Pinned to the version already in the tree through rustls, so
 # the lockfile gains nothing. Dev-only: janiform's own code never calls it.
 ring = { version = "=0.17.14", default-features = false }
+# The checked model of pending rows (ADR-0024), a workspace member with no
+# dependencies: its `Store` is the oracle `tests/pending_store_model.rs`
+# drives a `PendingStore` against. Dev-only, so no published code depends
+# on it, and it never depends on janiform (ADR-0003).
+janiform-pending-model = { path = "models/pending" }
 
 # The signature, key and TLS code the tests run on every request and every
 # provider client: unoptimized, a 2048-bit RSA key takes minutes to

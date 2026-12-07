@@ -297,8 +297,9 @@ pub trait PendingStore: Send + Sync + 'static {
     /// the store already holds its cap of live rows of the key's kind, or
     /// [`PendingPut::Exists`] when it holds a live row under `key`, which
     /// it leaves unchanged. Dead rows are removed before either check
-    /// (Q1, Q2). A row is put only under a key of its own kind; a store
-    /// may refuse another with an error.
+    /// (Q1, Q2), and the key is checked before the cap: a put under a key
+    /// held at the cap answers `Exists`. A row is put only under a key of
+    /// its own kind; a store may refuse another with an error.
     fn put(
         &self,
         key: PendingKey,

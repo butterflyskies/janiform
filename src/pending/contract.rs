@@ -6,8 +6,9 @@
 //!
 //! The cases, each by its stable name, with the rule it holds (ADR-0024):
 //! - `pending_cap_per_kind`: at most the cap of live rows of each kind is
-//!   held, the next `put` of that kind answers `AtCapacity`, and the two
-//!   kinds are counted apart (Q1);
+//!   held, the next `put` of that kind answers `AtCapacity`, a `put` under
+//!   a key held at the cap answers `Exists`, and the two kinds are counted
+//!   apart (Q1, Q4);
 //! - `pending_refused_never_evicts`: a `put` refused at the cap removes no
 //!   live row, each held row is taken as it was put, the refused row is
 //!   not held, and a slot a take frees admits the next `put` (Q1);
@@ -53,9 +54,10 @@
 //!   kept, and a row taken before it stays taken.
 //!
 //! The recorded mutants (ADR-0003, tier 1) are stores in
-//! `tests/pending_store_contract.rs`, each one rule of the reference store
-//! there broken, and each test pins the cases its store fails to exactly
-//! these, so the suite runs them on every `cargo test`:
+//! `tests/common/pending.rs`, each one rule of the reference store there
+//! broken. Each test in `tests/pending_store_contract.rs` pins the cases
+//! its store fails to exactly these, so the suite runs them on every
+//! `cargo test`:
 //! - a take that reads its row in one step and deletes it in another
 //!   (`Fault::SplitTake`, the model's `SplitTake`): `pending_take_race`;
 //! - a put that counts in one step and inserts in another
@@ -478,7 +480,8 @@ async fn fill(
 
 /// At most the cap of live rows of each kind is held: the next put of
 /// that kind, through either handle, answers `AtCapacity`, while a put of
-/// the other kind is still created (Q1).
+/// the other kind is still created (Q1). A put under a key held at the
+/// cap answers `Exists`: the key is checked before the cap (Q4).
 async fn pending_cap_per_kind(stores: Handles, caps: PendingContractCaps) -> Outcome {
     let [a, b] = &stores;
     fill(&stores, PendingKind::Login, caps.logins, "l", LIVE).await?;
@@ -489,6 +492,15 @@ async fn pending_cap_per_kind(stores: Handles, caps: PendingContractCaps) -> Out
             "a login put through the {h} handle with the login cap of {} held: {got:?}",
             caps.logins
         );
+        if caps.logins > 0 {
+            let got = put(&**s, login_key("l-0"), login("again"), LIVE).await?;
+            ensure!(
+                got == PendingPut::Exists,
+                "a login put through the {h} handle under a key held at the login cap of {}: \
+                 {got:?}",
+                caps.logins
+            );
+        }
     }
     fill(
         &stores,
@@ -512,6 +524,21 @@ async fn pending_cap_per_kind(stores: Handles, caps: PendingContractCaps) -> Out
              held: {got:?}",
             caps.authorizations
         );
+        if caps.authorizations > 0 {
+            let got = put(
+                &**s,
+                authorization_key("a-0"),
+                row(PendingKind::Authorization, "again"),
+                LIVE,
+            )
+            .await?;
+            ensure!(
+                got == PendingPut::Exists,
+                "an authorization put through the {h} handle under a key held at the \
+                 authorization cap of {}: {got:?}",
+                caps.authorizations
+            );
+        }
     }
     Ok(())
 }
