@@ -558,8 +558,8 @@ async fn token(
                 .await
             {
                 Ok(generation) => req.generation = generation,
-                Err(err) => {
-                    tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+                Err(_) => {
+                    tracing::warn!(operation = "issue_service", "grant store failed");
                     return store_failed(e.clone(), facts).await;
                 }
             }
@@ -587,8 +587,8 @@ async fn token(
                     let decision = e.audit(Outcome::Rejected(refused.tag()), &facts).await;
                     return finish(overrule(decision, refused.response()));
                 }
-                Err(err) => {
-                    tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+                Err(_) => {
+                    tracing::warn!(operation = "activate_grant", "grant store failed");
                     // Whether the step happened is unknown: the grant is
                     // revoked either way, so it never issues (D48).
                     abandon(&e, grant).await;
@@ -630,8 +630,8 @@ async fn token(
                     let decision = e.audit(Outcome::Rejected(refused.tag()), &facts).await;
                     return finish(overrule(decision, refused.response()));
                 }
-                Err(err) => {
-                    tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+                Err(_) => {
+                    tracing::warn!(operation = "rotate_refresh", "grant store failed");
                     return store_failed(e.clone(), facts).await;
                 }
             }
@@ -669,6 +669,16 @@ async fn token(
                 StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             ))
         }
+    }
+}
+
+/// Maps a failed grant store call to [`Failure::Store`], logging the
+/// failed `operation`, a `GrantStore` method name, and never the error:
+/// see [`crate::GrantStoreError`].
+fn store_failure(operation: &'static str) -> impl Fn(crate::GrantStoreError) -> Failure {
+    move |_| {
+        tracing::warn!(operation, "grant store failed");
+        Failure::Store
     }
 }
 
@@ -838,10 +848,6 @@ async fn refresh_token(
     };
     let digest = TokenDigest::of(presented);
     let now = e.clock.now();
-    let store = |err: crate::GrantStoreError| {
-        tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
-        Failure::Store
-    };
     let invalid = || Failure::Refused(Refused::InvalidGrant("invalid_grant"));
     // 2. Unknown, of a revoked grant, or of another client: neither spent
     // nor revoked.
@@ -850,7 +856,7 @@ async fn refresh_token(
         .grants
         .refresh(&digest)
         .await
-        .map_err(store)?
+        .map_err(store_failure("refresh"))?
         .ok_or_else(invalid)?;
     if view.revoked || view.client_id.as_str() != id {
         return Err(invalid());
@@ -866,7 +872,7 @@ async fn refresh_token(
             .grants
             .revoke_grant(&view.grant, now)
             .await
-            .map_err(store)?;
+            .map_err(store_failure("revoke_grant"))?;
         e.server.revocations.add_all(entry, now);
         return Err(Refused::InvalidGrant("refresh_reused").into());
     }
@@ -1046,10 +1052,6 @@ async fn revocation(
     let Some(token) = p.get("token") else {
         return Err(Refused::InvalidRequest.into());
     };
-    let store = |err: crate::GrantStoreError| {
-        tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
-        Failure::Store
-    };
     let grants = &e.server.grants;
     let now = e.clock.now();
     // A refresh token: its grant is revoked, with every token in it; one
@@ -1057,11 +1059,14 @@ async fn revocation(
     if let Some(view) = grants
         .refresh(&TokenDigest::of(token))
         .await
-        .map_err(store)?
+        .map_err(store_failure("refresh"))?
     {
         if view.client_id.as_str() == id {
             facts.person = Some((view.subject.clone(), view.issuer.clone()));
-            let entry = grants.revoke_grant(&view.grant, now).await.map_err(store)?;
+            let entry = grants
+                .revoke_grant(&view.grant, now)
+                .await
+                .map_err(store_failure("revoke_grant"))?;
             e.server.revocations.add_all(entry, now);
         }
         return Ok(());
@@ -1105,7 +1110,7 @@ async fn revocation(
     grants
         .revoke_token(&issuer, &own.jti, until, now)
         .await
-        .map_err(store)?;
+        .map_err(store_failure("revoke_token"))?;
     e.server.revocations.add_all(
         [Revocation::Token {
             issuer,
@@ -1168,10 +1173,6 @@ async fn authorization_code(
     let grant = GrantId::new(crate::oidc::random_token());
     let now = e.clock.now();
     let grants = &e.server.grants;
-    let store = |err: crate::GrantStoreError| {
-        tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
-        Failure::Store
-    };
     let (rec, generation) = match grants.take_code(&TokenDigest::of(code), &grant, now).await {
         Ok(CodeTake::Fresh { code, generation }) => (code, generation),
         Ok(CodeTake::Unknown) => return Err(Refused::InvalidGrant("invalid_grant").into()),
@@ -1180,11 +1181,14 @@ async fn authorization_code(
             // RFC 6749, section 4.1.2: a code used twice revokes what the
             // first use reserved; sticky on a `Pending` grant. Its entry,
             // if the grant had issued, is held here at once.
-            let entry = grants.revoke_grant(&first, now).await.map_err(store)?;
+            let entry = grants
+                .revoke_grant(&first, now)
+                .await
+                .map_err(store_failure("revoke_grant"))?;
             e.server.revocations.add_all(entry, now);
             return Err(Refused::InvalidGrant("code_reused").into());
         }
-        Err(err) => return Err(store(err)),
+        Err(err) => return Err(store_failure("take_code")(err)),
     };
     facts.person = Some((rec.subject.clone(), rec.issuer.clone()));
     // 3 to 7. A refusal revokes the grant the take reserved, so it stops
@@ -1298,8 +1302,8 @@ async fn abandon(e: &Endpoint, grant: &GrantId) {
     let now = e.clock.now();
     match e.server.grants.revoke_grant(grant, now).await {
         Ok(entry) => e.server.revocations.add_all(entry, now),
-        Err(err) => tracing::warn!(
-            error = %crate::oidc::error_chain(&err),
+        Err(_) => tracing::warn!(
+            operation = "revoke_grant",
             "grant store failed revoking a grant that issued nothing; it stops counting at its expiry (D47)"
         ),
     }
@@ -1643,8 +1647,8 @@ async fn authenticate<'e>(
     {
         Ok(AssertionUse::Fresh) => Ok((id, client)),
         Ok(AssertionUse::Replayed) => Err(bad("a replayed jti")),
-        Err(err) => {
-            tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+        Err(_) => {
+            tracing::warn!(operation = "use_assertion", "grant store failed");
             Err(Failure::Store)
         }
     }
@@ -1685,8 +1689,8 @@ async fn charge(
             }
             Err(Failure::ClockDisputed(retry_after))
         }
-        Err(err) => {
-            tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed");
+        Err(_) => {
+            tracing::warn!(operation = "charge_issuance", "grant store failed");
             Err(Failure::Store)
         }
     }

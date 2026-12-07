@@ -9,6 +9,7 @@ pub mod fake_idp;
 pub mod keys;
 pub mod policy;
 pub mod refresh;
+pub mod sentinel;
 pub mod token;
 pub mod trace;
 
@@ -41,17 +42,15 @@ pub struct App {
 }
 
 /// The host's session store: in memory, counting saves, and able to fail
-/// them.
+/// saves, loads and revocations with [`sentinel::session_error`].
 #[derive(Default)]
 pub struct Store {
     inner: MemorySessionStore,
     saves: AtomicUsize,
     fail_saves: AtomicBool,
+    fail_loads: AtomicBool,
+    fail_revokes: AtomicBool,
 }
-
-#[derive(Debug, thiserror::Error)]
-#[error("the test store refused the save")]
-struct SaveRefused;
 
 impl Store {
     /// How many sessions have been saved.
@@ -63,10 +62,23 @@ impl Store {
     pub fn fail_saves(&self) {
         self.fail_saves.store(true, Ordering::SeqCst);
     }
+
+    /// Makes every later load fail.
+    pub fn fail_loads(&self) {
+        self.fail_loads.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes every later revocation fail.
+    pub fn fail_revokes(&self) {
+        self.fail_revokes.store(true, Ordering::SeqCst);
+    }
 }
 
 impl SessionStore for Store {
     fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
+        if self.fail_loads.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(sentinel::session_error()) });
+        }
         self.inner.load(digest)
     }
 
@@ -80,13 +92,16 @@ impl SessionStore for Store {
 
     fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
         if self.fail_saves.load(Ordering::SeqCst) {
-            return Box::pin(async { Err(StoreError::Backend(Box::new(SaveRefused))) });
+            return Box::pin(async { Err(sentinel::session_error()) });
         }
         self.saves.fetch_add(1, Ordering::SeqCst);
         self.inner.save(rec)
     }
 
     fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
+        if self.fail_revokes.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(sentinel::session_error()) });
+        }
         self.inner.revoke(digest)
     }
 }

@@ -12,6 +12,7 @@
 #![allow(dead_code)] // each test binary uses a different part of this
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -276,14 +277,21 @@ async fn whoami(who: Principal) -> String {
     format!("{}\n{}", who.subject.as_str(), who.issuer.as_str())
 }
 
-/// The host's session store: in memory, keeping every record saved.
+/// The host's session store: in memory, keeping every record saved, and
+/// able to fail loads with [`super::sentinel::session_error`].
 #[derive(Default)]
 pub struct Sessions {
     inner: MemorySessionStore,
     saved: Mutex<Vec<SessionRecord>>,
+    fail_loads: AtomicBool,
 }
 
 impl Sessions {
+    /// Makes every later load fail.
+    pub fn fail_loads(&self) {
+        self.fail_loads.store(true, Ordering::SeqCst);
+    }
+
     /// Every record saved so far, in order.
     pub fn saved(&self) -> Vec<SessionRecord> {
         self.saved.lock().unwrap().clone()
@@ -292,6 +300,9 @@ impl Sessions {
 
 impl SessionStore for Sessions {
     fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
+        if self.fail_loads.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(super::sentinel::session_error()) });
+        }
         self.inner.load(digest)
     }
 

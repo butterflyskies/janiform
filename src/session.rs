@@ -87,6 +87,11 @@ impl SessionRecord {
 }
 
 /// A session store backend failed.
+///
+/// When a call returns this error, janiform logs a static message whose
+/// `operation` field names the method. It does not log the error's
+/// `Display`, its `Debug` or its sources: the backend's text is the host's
+/// and may carry secrets.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     /// The backend reported an error.

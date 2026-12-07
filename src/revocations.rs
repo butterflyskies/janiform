@@ -415,9 +415,9 @@ impl RevocationRefresher {
         loop {
             ticks.tick().await;
             let (now, monotonic) = (self.clock.now(), self.clock.monotonic());
-            if let Err(err) = self.list.poll(&*self.store, now, monotonic).await {
+            if self.list.poll(&*self.store, now, monotonic).await.is_err() {
                 tracing::warn!(
-                    error = %crate::oidc::error_chain(&err),
+                    operation = "revocations_since",
                     "the revocation list's poll failed; the next tick tries again"
                 );
             }

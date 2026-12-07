@@ -498,6 +498,11 @@ fn expired(started: SystemTime, now: SystemTime) -> bool {
     now >= started + LOGIN_TTL
 }
 
+/// `err` and its sources, joined with `: `, for an error whose text
+/// janiform can vouch for (a provider's, a transport's). Never for a host
+/// store's error ([`crate::StoreError`], [`crate::GrantStoreError`]): its
+/// text is the host's and may carry secrets, so a failed store call is
+/// logged as a static message naming the operation.
 pub(crate) fn error_chain(err: &dyn std::error::Error) -> String {
     let mut out = err.to_string();
     let mut src = err.source();
@@ -875,8 +880,8 @@ async fn callback(
         );
         return rejected_callback(status);
     }
-    if let Err(err) = oidc.sessions.save(record).await {
-        tracing::warn!(error = %err, "session store save failed");
+    if oidc.sessions.save(record).await.is_err() {
+        tracing::warn!(operation = "save", "session store save failed");
         let decision = oidc
             .audit(
                 AuditPoint::Callback,
@@ -937,10 +942,10 @@ async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
         Ok(rec) => rec.map(|r| r.principal(&id)),
         Err(_) => None,
     };
-    if let Err(err) = oidc.sessions.revoke(digest).await {
+    if oidc.sessions.revoke(digest).await.is_err() {
         // The session may still be valid server-side, so do not tell the
         // browser it is signed out.
-        tracing::warn!(error = %err, "session store revoke failed");
+        tracing::warn!(operation = "revoke", "session store revoke failed");
         let decision = oidc
             .audit(
                 AuditPoint::Logout,

@@ -44,6 +44,9 @@ use crate::{AuditMode, Janiform, AUTHORIZE_COOKIE, SESSION_COOKIE};
 #[path = "../../tests/common/trace.rs"]
 mod trace;
 
+#[path = "../../tests/common/sentinel.rs"]
+mod sentinel;
+
 const ORIGIN: &str = "https://app.test";
 const ISSUER: &str = "https://app.test/oauth";
 const UPSTREAM: &str = "https://idp.test";
@@ -2072,4 +2075,81 @@ async fn revoking_an_access_token_forgets_the_entries_dead_at_its_now() {
         "the second token's entry alone: the first, dead at this now, is forgotten"
     );
     assert_eq!(server.revocations.len_at(f.clock.now()), 1);
+}
+
+/// D74's revocation over a grant store that fails it (#165), with an error
+/// whose text, `Debug` and source chain carry an invented sentinel: the
+/// page is the 500 error page, the `janiform::audit` event is the `Error`
+/// one tagged `grant_store`, and the store's text reaches no event, while
+/// the static event names the operation. The rest of #165's paths are in
+/// `tests/store_error_logs.rs`.
+#[tokio::test]
+async fn a_failed_client_revocation_is_logged_without_the_stores_text() {
+    let all = trace::CollectAll::default();
+    let _guard = collect_all(&all);
+    let fake = FakeTransport::new();
+    let sessions = Arc::new(MemorySessionStore::default());
+    let grants = Arc::new(sentinel::SentinelGrantStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let router = handle(sessions.clone(), clock.clone())
+        .with_authorization_server(
+            AuthorizationServerConfig::new(ISSUER, [MCP, FILES]),
+            scopes(),
+            clients(),
+            grants.clone(),
+            Arc::new(MemorySigningKeyStore::default()),
+        )
+        .unwrap()
+        .with_client_metadata_documents_over(policy(), fake.clone())
+        .unwrap()
+        .compose(Router::new())
+        .unwrap();
+    let id = "session-of-alice";
+    sessions
+        .save(SessionRecord {
+            digest: SessionDigest::of(&SessionId::new(id)),
+            subject: SubjectId::new(ALICE),
+            issuer: IssuerId::new(UPSTREAM),
+            expires_at: clock.now() + Duration::from_secs(86_400),
+            auth_time: None,
+        })
+        .await
+        .unwrap();
+    let mut alice = Browser::default();
+    alice.cookies.insert(SESSION_COOKIE.into(), id.into());
+    grants.fail("revoke_client");
+    // A document that names another id than the one it was fetched from.
+    fake.serve(
+        CIMD,
+        refresh_document("https://meta.example/other", "Notes", &[CB]),
+        None,
+    );
+
+    let a = alice.get(&router, &authorize(CIMD, CB, MCP, None)).await;
+
+    assert_eq!(a.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", a.body);
+    assert_eq!(a.location(), None);
+    assert_eq!(grants.failed("revoke_client"), 1);
+    sentinel::assert_clean("a response header", &format!("{:?}", a.headers));
+    sentinel::assert_clean("the response body", &a.body);
+    let events = all.0.lock().unwrap().clone();
+    sentinel::assert_no_sentinel(&events);
+    sentinel::assert_static_event(
+        &events,
+        "WARN",
+        "grant store failed revoking the grants of a client whose document changed",
+        "revoke_client",
+    );
+    let audited: Vec<_> = events
+        .iter()
+        .filter(|e| e["target"] == "janiform::audit")
+        .map(|e| {
+            (
+                e["point"].as_str(),
+                e["outcome"].as_str(),
+                e.get("reason").map(String::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(audited, [("revoke", "error", Some("grant_store"))]);
 }

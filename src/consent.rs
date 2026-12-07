@@ -656,8 +656,8 @@ async fn live_session(e: &Endpoint, headers: &HeaderMap, now: SystemTime) -> Opt
             auth_time: rec.auth_time,
         }),
         Ok(_) => None,
-        Err(err) => {
-            tracing::debug!(error = %err, "session store load failed");
+        Err(_) => {
+            tracing::debug!(operation = "load", "session store load failed");
             None
         }
     }
@@ -812,9 +812,9 @@ async fn revoke_changed_client(e: &Endpoint, client_id: &str) -> Result<(), Box<
         .await
     {
         Ok(entries) => entries,
-        Err(err) => {
+        Err(_) => {
             tracing::warn!(
-                error = %crate::oidc::error_chain(&err),
+                operation = "revoke_client",
                 client_id = %client,
                 "grant store failed revoking the grants of a client whose document changed"
             );
@@ -1033,8 +1033,11 @@ async fn remembered(
     {
         Ok(Some(approved)) => scope.iter().all(|s| approved.contains(s)),
         Ok(None) => false,
-        Err(err) => {
-            tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed reading a consent");
+        Err(_) => {
+            tracing::warn!(
+                operation = "consent",
+                "grant store failed reading a consent"
+            );
             false
         }
     }
@@ -1421,8 +1424,8 @@ pub(crate) async fn consent_answer(
             );
             return overrule(decision, spent(resp));
         }
-        Err(err) => {
-            tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed storing a code");
+        Err(_) => {
+            tracing::warn!(operation = "put_code", "grant store failed storing a code");
             let decision = e
                 .authorize_audit(Outcome::Error("grant_store"), &facts)
                 .await;
@@ -1464,16 +1467,23 @@ async fn remember(e: &Endpoint, who: &Who, p: &Pending) {
     {
         Ok(Some(held)) if p.scope.iter().all(|s| held.contains(s)) => return,
         Ok(_) => {}
-        Err(err) => {
-            tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed reading a consent");
+        Err(_) => {
+            tracing::warn!(
+                operation = "consent",
+                "grant store failed reading a consent"
+            );
             return;
         }
     }
-    if let Err(err) = grants
+    if grants
         .add_consent_scopes(&who.issuer, &who.subject, &client, &p.resource, &p.scope)
         .await
+        .is_err()
     {
-        tracing::warn!(error = %crate::oidc::error_chain(&err), "grant store failed remembering a consent");
+        tracing::warn!(
+            operation = "add_consent_scopes",
+            "grant store failed remembering a consent"
+        );
     }
 }
 

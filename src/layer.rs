@@ -167,8 +167,11 @@ async fn resolve(
             tracing::debug!("session cookie names no stored session");
             return None;
         }
-        Err(err) => {
-            tracing::warn!(error = %err, "session store load failed; no principal attached");
+        Err(_) => {
+            tracing::warn!(
+                operation = "load",
+                "session store load failed; no principal attached"
+            );
             return None;
         }
     };
