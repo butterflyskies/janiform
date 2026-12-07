@@ -539,7 +539,8 @@ models/pending/   janiform-pending-model, a workspace member: the checked model 
                   unit test (the crate names itself janiform under cfg(test));
                   tests/pending_store_model.rs runs it on the memory store and on
                   the broken stores of tests/common/pending.rs, most of which the
-                  contract test fails too
+                  contract test fails too; src/sqlite/tests.rs runs it on the
+                  SQLite store, on a ManualClock, over fewer sequences
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI

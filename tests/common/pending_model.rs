@@ -634,8 +634,20 @@ pub fn agrees_with_the_model(
     store: Arc<dyn PendingStore>,
     clock: Arc<ManualClock>,
 ) -> Result<(), TestError<Vec<Step>>> {
+    agrees_with_the_model_in(rt, store, clock, CASES)
+}
+
+/// [`agrees_with_the_model`] over `cases` sequences in place of its 256:
+/// for a store whose every call is a transaction on a file, which the
+/// read after each step makes a dozen times over.
+pub fn agrees_with_the_model_in(
+    rt: &tokio::runtime::Runtime,
+    store: Arc<dyn PendingStore>,
+    clock: Arc<ManualClock>,
+    cases: u32,
+) -> Result<(), TestError<Vec<Step>>> {
     let mut runner = TestRunner::new(ProptestConfig {
-        cases: CASES,
+        cases,
         failure_persistence: None,
         ..ProptestConfig::default()
     });

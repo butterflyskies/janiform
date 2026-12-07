@@ -1933,6 +1933,33 @@ async fn a_pending_row_lives_until_its_expires_at_on_the_store_s_clock() {
     sql.close().await.unwrap();
 }
 
+#[path = "../../tests/common/pending_model.rs"]
+mod pending_model;
+
+/// The pending store agrees with the model on every generated sequence of
+/// calls, ticks and races, answer by answer and, after every step, row by
+/// row, as the memory store does in `tests/pending_store_model.rs`
+/// (ADR-0024, "The model"). The store is on a `ManualClock` the model
+/// test advances, which only janiform's own tests can give it, so the run
+/// is here, on the file the store opens in a scratch directory. It runs
+/// 64 sequences, a quarter of the memory store's: each step is a dozen
+/// transactions on the file, and 256 take over a minute.
+#[test]
+fn the_pending_store_agrees_with_the_model() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = Scratch::new();
+    let sql = rt.block_on(SqliteConfig::new(dir.file()).open()).unwrap();
+    let clock = Arc::new(crate::ManualClock::new(at(2_000_000_000)));
+    let pending = pending::SqlitePendingStore::with_clock(sql.db.clone(), clock.clone())
+        .with_caps(pending_model::LOGIN_CAP, pending_model::AUTHORIZATION_CAP);
+    let got = pending_model::agrees_with_the_model_in(&rt, Arc::new(pending), clock, 64);
+    rt.block_on(sql.close()).unwrap();
+    got.unwrap();
+}
+
 /// A row put under a key of the other kind is refused with an error, and
 /// the refusal is not a failure of the file: the call's delete of the
 /// dead is committed, so a row dead at the call is gone after it, and the
