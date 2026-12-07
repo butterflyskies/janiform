@@ -66,13 +66,14 @@ use std::time::{Duration, SystemTime};
 
 use janiform::{
     grant_store_contract, pending_store_contract, policy_store_contract, session_store_contract,
-    signing_key_store_contract, ClientId, CodePut, CodeRecord, CodeTake, ContractCaps, ContractRun,
-    ContractStores, GrantActivation, GrantId, GrantStore, InstanceId, IssuanceBucket,
-    IssuanceLimit, IssuanceShare, IssuerId, PendingContractCaps, PendingKey, PendingKind,
-    PendingLogin, PendingPut, PendingRow, PendingSecret, PendingStore, PendingTake, Policies,
-    PolicyStore, PolicyStoreError, PostgresConfig, PostgresError, Principal, RefreshIssue,
-    RefreshRotation, ReplaceError, SessionDigest, SessionId, SessionRecord, SessionStore,
-    SigningKeyStore, SubjectId, TokenDigest,
+    signing_key_store_contract, AuthorizationRequest, ClientId, CodePut, CodeRecord, CodeTake,
+    ContractCaps, ContractRun, ContractStores, GrantActivation, GrantId, GrantStore, InstanceId,
+    IssuanceBucket, IssuanceLimit, IssuanceShare, IssuerId, PendingAuthorization, PendingBind,
+    PendingContractCaps, PendingKey, PendingKind, PendingLogin, PendingMark, PendingPrincipal,
+    PendingPut, PendingRow, PendingSecret, PendingStore, PendingTake, Policies, PolicyStore,
+    PolicyStoreError, PostgresConfig, PostgresError, Principal, RefreshIssue, RefreshRotation,
+    ReplaceError, SessionDigest, SessionId, SessionRecord, SessionStore, SigningKeyStore,
+    SubjectId, TokenDigest,
 };
 
 /// The caps the contract runs the grant store with: small, so filling one
@@ -1794,4 +1795,156 @@ async fn a_take_beside_a_put_over_its_dead_row_reads_the_new_row() {
     waiting_on(&mut watch, &schema).await;
     held.commit().await.unwrap();
     assert_eq!(taker.await.unwrap().unwrap(), PendingTake::Taken(login));
+}
+
+/// A live pending authorization, put under `key` in a fresh schema with the
+/// stale mark `stale`, and the
+/// store; then a second connection, returned with a transaction open on it
+/// (a bare `BEGIN`, ended by the caller's `COMMIT`),
+/// holding what a later `put` of the kind holds over its delete of the dead:
+/// the kind's row of `pending_kinds` `FOR UPDATE`, and the row deleted and
+/// inserted again under the same key, as that put's sweep and insert would
+/// leave it had the row died by the put's `now()` (janiform#178).
+async fn authorization_replaced_under_the_kind_lock(
+    key: PendingKey,
+    stale: bool,
+) -> (Arc<dyn PendingStore>, String, sqlx::PgConnection) {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url)
+        .with_schema(schema.clone())
+        .with_max_connections(2);
+    config.migrate().await.unwrap();
+    let store: Arc<dyn PendingStore> = Arc::new(config.pending_store().await.unwrap());
+    let row = PendingRow::Authorization(PendingAuthorization {
+        request: AuthorizationRequest {
+            client_id: ClientId::new("client"),
+            redirect_uri: "https://client.test/cb".into(),
+            client_state: None,
+            code_challenge: "c".repeat(43),
+            resource: "https://app.test/mcp".into(),
+            scope: vec!["notes:read".into()],
+        },
+        principal: None,
+        stale,
+        document: None,
+    });
+    assert_eq!(
+        store
+            .put(key, row, Duration::from_secs(3600))
+            .await
+            .unwrap(),
+        PendingPut::Created
+    );
+    let mut held = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::query("BEGIN").execute(&mut held).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM \"{schema}\".pending_kinds WHERE kind = 1 FOR UPDATE"
+    )))
+    .execute(&mut held)
+    .await
+    .unwrap();
+    let replaced = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "WITH old AS (DELETE FROM \"{schema}\".pending WHERE kind = 1 RETURNING *) \
+         INSERT INTO \"{schema}\".pending \
+         SELECT kind, key, issuer, subject, stale, fields, expires_s + 60, expires_ns FROM old"
+    )))
+    .execute(&mut held)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(replaced, 1, "the row, deleted and inserted again");
+    (store, schema, held)
+}
+
+/// A `bind` beside a `put` that replaced its row reads the new row
+/// (janiform#178). The row is alive at the bind's `now()`, so its delete of
+/// the dead passes it by; without the kind's lock, its `SELECT … FOR UPDATE`
+/// waited on the row the put deleted, found it gone and answered `Gone`,
+/// though a live row was held under the key, which neither order gives.
+#[tokio::test]
+async fn a_bind_beside_a_put_that_replaced_its_row_reads_the_new_row() {
+    use sqlx::Connection as _;
+    let key = PendingKey::of(PendingKind::Authorization, "bound-while-replaced");
+    let (store, schema, mut held) = authorization_replaced_under_the_kind_lock(key, false).await;
+    let who = PendingPrincipal {
+        issuer: IssuerId::new("https://idp.test"),
+        subject: SubjectId::new("subject-a"),
+    };
+    let binder = tokio::spawn({
+        let store = Arc::clone(&store);
+        let who = who.clone();
+        async move { store.bind(key, who).await }
+    });
+    let mut watch = sqlx::PgConnection::connect(&url()).await.unwrap();
+    waiting_on(&mut watch, &schema).await;
+    sqlx::query("COMMIT").execute(&mut held).await.unwrap();
+    match binder.await.unwrap().unwrap() {
+        PendingBind::Bound(a) => assert_eq!(a.principal, Some(who)),
+        other => panic!("bind answered {other:?}, not Bound"),
+    }
+}
+
+/// A `mark_stale` beside a `put` that replaced its row marks the new row
+/// (janiform#178), for the reason the bind above reads it.
+#[tokio::test]
+async fn a_mark_stale_beside_a_put_that_replaced_its_row_marks_the_new_row() {
+    use sqlx::Connection as _;
+    let key = PendingKey::of(PendingKind::Authorization, "marked-while-replaced");
+    let (store, schema, mut held) = authorization_replaced_under_the_kind_lock(key, false).await;
+    let marker = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.mark_stale(key).await }
+    });
+    let mut watch = sqlx::PgConnection::connect(&url()).await.unwrap();
+    waiting_on(&mut watch, &schema).await;
+    sqlx::query("COMMIT").execute(&mut held).await.unwrap();
+    assert_eq!(marker.await.unwrap().unwrap(), PendingMark::First);
+}
+
+/// An `unmark_stale` beside a `put` that replaced its row clears the new
+/// row's mark (janiform#178). This pins an order choice, not an invariant:
+/// without the kind's lock its `UPDATE` waits on the row the put deleted
+/// and clears nothing, which is what unmark-then-put gives, also a legal
+/// order. The lock keeps all four keyed calls under the rule `take` and
+/// `bind` need.
+#[tokio::test]
+async fn an_unmark_stale_beside_a_put_that_replaced_its_row_clears_the_new_row() {
+    use sqlx::Connection as _;
+    let key = PendingKey::of(PendingKind::Authorization, "unmarked-while-replaced");
+    let (store, schema, mut held) = authorization_replaced_under_the_kind_lock(key, true).await;
+    let unmarker = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.unmark_stale(key).await }
+    });
+    let mut watch = sqlx::PgConnection::connect(&url()).await.unwrap();
+    waiting_on(&mut watch, &schema).await;
+    sqlx::query("COMMIT").execute(&mut held).await.unwrap();
+    unmarker.await.unwrap().unwrap();
+    assert_eq!(store.mark_stale(key).await.unwrap(), PendingMark::First);
+}
+
+/// A `remove` beside a `put` that replaced its row deletes the new row
+/// (janiform#178). This pins an order choice, not an invariant: without the
+/// kind's lock its `DELETE` waits on the row the put deleted and deletes
+/// nothing, which is what remove-then-put gives, also a legal order. The
+/// lock keeps all four keyed calls under the rule `take` and `bind` need.
+#[tokio::test]
+async fn a_remove_beside_a_put_that_replaced_its_row_deletes_the_new_row() {
+    use sqlx::Connection as _;
+    let key = PendingKey::of(PendingKind::Authorization, "removed-while-replaced");
+    let (store, schema, mut held) = authorization_replaced_under_the_kind_lock(key, false).await;
+    let remover = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.remove(key).await }
+    });
+    let mut watch = sqlx::PgConnection::connect(&url()).await.unwrap();
+    waiting_on(&mut watch, &schema).await;
+    sqlx::query("COMMIT").execute(&mut held).await.unwrap();
+    remover.await.unwrap().unwrap();
+    match store.take(key).await.unwrap() {
+        PendingTake::Unknown => {}
+        other => panic!("take after the remove answered {other:?}, not Unknown"),
+    }
 }

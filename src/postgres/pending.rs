@@ -28,8 +28,12 @@
 //!   the row gone once the first commits, and answers `Unknown`. Without
 //!   the kind's lock, a take's `DELETE` waiting on a dead row a `put` was
 //!   deleting missed the put's new row under that key (janiform#176).
-//! - **`bind`** and **`mark_stale`** lock their row (`FOR UPDATE`) before
-//!   they read it, so each reads the row as the last writer left it.
+//! - **`bind`**, **`mark_stale`**, **`unmark_stale`** and **`remove`**
+//!   take the same shared kind lock first, for the same reason: each
+//!   statement after it reads the row a `put` of the kind left, not a dead
+//!   row that put was replacing (janiform#178). `bind` and `mark_stale`
+//!   then lock their row (`FOR UPDATE`) before they read it, so each reads
+//!   the row as the last writer left it.
 //!
 //! `now()` is the instant the call's transaction began, not the instant it
 //! got a lock: a `put` that waited on its kind's lock judges the dead, and
@@ -384,15 +388,7 @@ async fn take(
     key: PendingKey,
 ) -> Result<PendingTake, Fail> {
     let at = now(c, clock).await?;
-    // The kind's lock, shared: a `put` of the kind holds it `FOR UPDATE`
-    // over its delete of the dead and its insert, so the `DELETE` below,
-    // a statement begun after the lock, reads the row that put left. Without
-    // it the `DELETE` could wait on a dead row the put was deleting, find
-    // it gone, and miss the put's new row under the same key (janiform#176).
-    sqlx::query(db.sql("SELECT 1 FROM $S.pending_kinds WHERE kind = $1 FOR SHARE"))
-        .bind(kind_smallint(key.kind()))
-        .fetch_one(&mut *c)
-        .await?;
+    kind_shared(c, db, key).await?;
     let row = sqlx::query(db.sql(
         "DELETE FROM $S.pending WHERE kind = $1 AND key = $2 \
          RETURNING fields, issuer, subject, stale, expires_s, expires_ns",
@@ -410,6 +406,21 @@ async fn take(
     Ok(answer)
 }
 
+/// Takes the kind's lock, shared, for a call that reads or writes one row
+/// by its key. A `put` of the kind holds it `FOR UPDATE` over its delete of
+/// the dead and its insert, so each statement the caller begins after this
+/// reads the row that put left. Without it a statement could wait on a dead
+/// row the put was deleting, find it gone, and miss the put's new row under
+/// the same key (janiform#176, #178). Shared, so these calls never wait on
+/// each other here.
+async fn kind_shared(c: &mut PgConnection, db: &Db, key: PendingKey) -> Result<(), Fail> {
+    sqlx::query(db.sql("SELECT 1 FROM $S.pending_kinds WHERE kind = $1 FOR SHARE"))
+        .bind(kind_smallint(key.kind()))
+        .fetch_one(&mut *c)
+        .await?;
+    Ok(())
+}
+
 /// Binds a pending authorization bound to no one, keeps one bound to
 /// `who`, and deletes one bound to another (D18a, D44); a login's key, or
 /// none held after the delete of the dead, is `Gone`.
@@ -421,6 +432,7 @@ async fn bind(
     who: &PendingPrincipal,
 ) -> Result<PendingBind, Fail> {
     let at = now(c, clock).await?;
+    kind_shared(c, db, key).await?;
     sweep(c, db, at).await?;
     if key.kind() != PendingKind::Authorization {
         return Ok(PendingBind::Gone);
@@ -464,6 +476,7 @@ async fn mark_stale(
     key: PendingKey,
 ) -> Result<PendingMark, Fail> {
     let at = now(c, clock).await?;
+    kind_shared(c, db, key).await?;
     sweep(c, db, at).await?;
     if key.kind() != PendingKind::Authorization {
         return Ok(PendingMark::Gone);
@@ -498,6 +511,7 @@ async fn unmark_stale(
     key: PendingKey,
 ) -> Result<(), Fail> {
     let at = now(c, clock).await?;
+    kind_shared(c, db, key).await?;
     sweep(c, db, at).await?;
     if key.kind() == PendingKind::Authorization {
         sqlx::query(db.sql("UPDATE $S.pending SET stale = false WHERE kind = $1 AND key = $2"))
@@ -517,6 +531,7 @@ async fn remove(
     key: PendingKey,
 ) -> Result<(), Fail> {
     let at = now(c, clock).await?;
+    kind_shared(c, db, key).await?;
     sweep(c, db, at).await?;
     delete(c, db, key).await
 }

@@ -51,17 +51,21 @@
 //! takes. Among its own calls the order is not total either. Every call
 //! deletes the dead rows of both kinds. `put` locks its kind's row of
 //! `pending_kinds` first and deletes the dead after; `bind`, `mark_stale`,
-//! `unmark_stale` and `remove` delete the dead first and then lock their
-//! own row; `take` locks its kind's row `FOR SHARE`, deletes its own row,
-//! and deletes the dead last. So a `take`,
+//! `unmark_stale` and `remove` lock their kind's row `FOR SHARE`, delete
+//! the dead, and then lock their own row; `take` locks its kind's row
+//! `FOR SHARE`, deletes its own row, and deletes the dead last. The shared
+//! kind locks never wait on each other. So a `take`,
 //! holding its row while its delete of the dead waits on a dead row, can
 //! deadlock against a `bind`, holding that dead row while it waits on the
 //! take's row. A `take` of one kind can deadlock the same way against a
 //! `put` of the other kind, whose kind lock it does not share: the put's
 //! delete of the dead can wait on the take's own row, if that row has
 //! expired, while the take's delete of the dead waits on a dead row the
-//! put's delete already holds. Postgres ends one with 40P01 and that call
-//! is run again, as above.
+//! put's delete already holds. `bind`, `mark_stale`, `unmark_stale` and
+//! `remove` hold their kind's share lock over their own delete of the dead,
+//! so each can meet a `put` of the other kind the same way: each delete of
+//! the dead holding a dead row the other waits on. Postgres ends one with
+//! 40P01 and that call is run again, as above.
 
 use std::time::Duration;
 
