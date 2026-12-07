@@ -487,7 +487,7 @@ impl Oidc {
         match sink.write(rec).await {
             Ok(()) => OnFail::Proceed,
             Err(err) => {
-                tracing::warn!(error = %err, point = ?point, "audit write failed");
+                tracing::warn!(operation = "write", point = ?point, "audit write failed");
                 on_fail.decide(point, &err)
             }
         }
@@ -500,9 +500,10 @@ fn expired(started: SystemTime, now: SystemTime) -> bool {
 
 /// `err` and its sources, joined with `: `, for an error whose text
 /// janiform can vouch for (a provider's, a transport's). Never for a host
-/// store's error ([`crate::StoreError`], [`crate::GrantStoreError`]): its
-/// text is the host's and may carry secrets, so a failed store call is
-/// logged as a static message naming the operation.
+/// backend's error ([`crate::StoreError`], [`crate::GrantStoreError`],
+/// [`crate::KeyStoreError`], [`crate::PolicyStoreError`],
+/// [`crate::AuditError`]): its text is the host's and may carry secrets, so
+/// a failed call is logged as a static message naming the operation.
 pub(crate) fn error_chain(err: &dyn std::error::Error) -> String {
     let mut out = err.to_string();
     let mut src = err.source();

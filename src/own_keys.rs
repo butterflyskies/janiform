@@ -147,8 +147,8 @@ impl OwnKeys {
                 self.take(&ring, clock);
                 true
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "signing key store load failed");
+            Err(_) => {
+                tracing::warn!(operation = "load", "signing key store load failed");
                 false
             }
         }

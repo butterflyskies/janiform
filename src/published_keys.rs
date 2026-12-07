@@ -212,11 +212,8 @@ impl PublishedKeys {
                 *last = Some(now);
                 match self.store.load().await {
                     Ok(ring) => self.take(&ring, now),
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %crate::oidc::error_chain(&err),
-                            "key set could not be refreshed"
-                        );
+                    Err(_) => {
+                        tracing::warn!(operation = "load", "key set could not be refreshed");
                     }
                 }
             }

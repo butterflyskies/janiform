@@ -53,6 +53,17 @@ pub enum SigningKeyError {
     Contended,
 }
 
+/// Maps a failed key store call of the signer to
+/// [`SigningKeyError::Store`], logging the failed `operation`, a
+/// `SigningKeyStore` method name, and never the error: see
+/// [`KeyStoreError`].
+fn key_store_failed(operation: &'static str) -> impl Fn(KeyStoreError) -> SigningKeyError {
+    move |err| {
+        tracing::warn!(operation, "signing key store failed");
+        SigningKeyError::Store(err)
+    }
+}
+
 /// A configured authorization server, checked.
 pub(crate) struct AuthorizationServer {
     pub(crate) config: AuthorizationServerConfig,
@@ -284,7 +295,8 @@ impl AuthorizationServer {
     /// ring is read from the store, lazy rotation writes its change by
     /// compare-and-set, and a writer that loses uses the ring that won. An
     /// attempt that overran [`SIGNING_BUDGET`] is discarded and the ring
-    /// read again.
+    /// read again. A failed store call is logged by its operation
+    /// ([`key_store_failed`]).
     pub(crate) async fn signing_ring(
         &self,
         clock: &Arc<dyn Clock>,
@@ -292,7 +304,7 @@ impl AuthorizationServer {
         for _ in 0..MAX_ATTEMPTS {
             let started = clock.monotonic();
             let now = clock.now();
-            let ring = self.keys.load().await?;
+            let ring = self.keys.load().await.map_err(key_store_failed("load"))?;
             // The published key set takes every ring the signer reads or
             // writes, so this instance's first key and lazy rotations are
             // published by `/jwks`'s next answer (#45). Its age counts from
@@ -300,7 +312,12 @@ impl AuthorizationServer {
             self.published.take(&ring, started);
             let ring = match plan(&ring, now, &self.rotation(), seed)? {
                 None => ring,
-                Some(next) => match self.keys.replace(ring.generation(), next.clone()).await? {
+                Some(next) => match self
+                    .keys
+                    .replace(ring.generation(), next.clone())
+                    .await
+                    .map_err(key_store_failed("replace"))?
+                {
                     CompareAndSet::Replaced => {
                         tracing::info!(
                             generation = next.generation(),

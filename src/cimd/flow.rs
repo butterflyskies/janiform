@@ -1910,7 +1910,8 @@ async fn a_changed_client_id_writes_a_revoke_record() {
     assert_eq!(got[0].client_id, Some(ClientId::new(CIMD)));
 }
 
-/// A sink that keeps every record and refuses each `Revoke` one.
+/// A sink that keeps every record and refuses each `Revoke` one with an
+/// error carrying the sentinel (#173).
 #[derive(Default)]
 struct RefusesRevoke(Mutex<Vec<crate::AuditRecord>>);
 
@@ -1920,7 +1921,7 @@ impl crate::AuditSink for RefusesRevoke {
         self.0.lock().unwrap().push(rec);
         Box::pin(async move {
             if refused {
-                Err(crate::AuditError::Sink("the test sink refused it".into()))
+                Err(sentinel::audit_error())
             } else {
                 Ok(())
             }
@@ -1941,9 +1942,14 @@ impl crate::OnAuditFailure for RejectTeapot {
 /// id's grants answers the host's `Reject` status in place of its error
 /// page, and the revocation stands, since a failed write undoes nothing
 /// (D27). A handler that dropped the host's answer would show the 400.
+/// The sink's error carries an invented sentinel (#173): its text reaches
+/// no event, and the static event names the operation. The rest of
+/// #173's paths are in `tests/store_error_logs.rs`.
 #[tokio::test]
 async fn a_changed_client_ids_refused_revoke_record_answers_the_hosts_reject() {
     // Invariant 49 (D74); D27.
+    let all = trace::CollectAll::default();
+    let _guard = collect_all(&all);
     let sink = Arc::new(RefusesRevoke::default());
     let fake = FakeTransport::new();
     let sessions = Arc::new(MemorySessionStore::default());
@@ -2004,6 +2010,11 @@ async fn a_changed_client_ids_refused_revoke_record_answers_the_hosts_reject() {
         after.as_ref().is_none_or(|v| v.revoked),
         "a refused record undoes no revocation: {after:?}"
     );
+    sentinel::assert_clean("a response header", &format!("{:?}", a.headers));
+    sentinel::assert_clean("the response body", &a.body);
+    let events = all.0.lock().unwrap().clone();
+    sentinel::assert_no_sentinel(&events);
+    sentinel::assert_static_event(&events, "WARN", "audit write failed", "write");
 }
 
 /// `/revoke` of an access token forgets, in the same step, the entries

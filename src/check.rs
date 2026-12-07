@@ -530,9 +530,9 @@ impl Janiform {
                 // The log keeps the lost record visible whatever the host
                 // does with the answer, and says whether an Allow was
                 // withheld for it.
-                if let Some(Err(e)) = &audit {
+                if let Some(Err(_)) = &audit {
                     tracing::warn!(
-                        error = %e,
+                        operation = "write",
                         point = ?AuditPoint::Check,
                         withheld = matches!(decision, Decision::Allow),
                         "audit write failed"
@@ -553,8 +553,12 @@ impl Janiform {
                 let rec = event.record(AuditOutcome::Error, Some(reason), self.clock.now());
                 // The caller already gets the error; a failed write of its
                 // record is only logged.
-                if let Some(Err(e)) = self.write(rec).await {
-                    tracing::warn!(error = %e, point = ?AuditPoint::Check, "audit write failed");
+                if let Some(Err(_)) = self.write(rec).await {
+                    tracing::warn!(
+                        operation = "write",
+                        point = ?AuditPoint::Check,
+                        "audit write failed"
+                    );
                 }
                 Err(err)
             }
@@ -578,7 +582,7 @@ impl Janiform {
         let policies = match store.current().await {
             Ok(p) => p,
             Err(err) => {
-                tracing::warn!(error = %err, "policy store failed; no decision");
+                tracing::warn!(operation = "current", "policy store failed; no decision");
                 return Err((CheckError::PolicyStore(err), "policy_store"));
             }
         };

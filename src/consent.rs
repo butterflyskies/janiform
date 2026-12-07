@@ -852,7 +852,11 @@ async fn revoke_changed_client(e: &Endpoint, client_id: &str) -> Result<(), Box<
     match sink.write(rec).await {
         Ok(()) => Ok(()),
         Err(err) => {
-            tracing::warn!(error = %err, point = ?AuditPoint::Revoke, "audit write failed");
+            tracing::warn!(
+                operation = "write",
+                point = ?AuditPoint::Revoke,
+                "audit write failed"
+            );
             match on_fail.decide(AuditPoint::Revoke, &err) {
                 OnFail::Proceed => Ok(()),
                 OnFail::Reject(status) => Err(Box::new(status.into_response())),
@@ -1206,7 +1210,11 @@ impl Endpoint {
         match sink.write(rec).await {
             Ok(()) => None,
             Err(err) => {
-                tracing::warn!(error = %err, point = ?AuditPoint::Authorize, "audit write failed");
+                tracing::warn!(
+                    operation = "write",
+                    point = ?AuditPoint::Authorize,
+                    "audit write failed"
+                );
                 Some(on_fail.decide(AuditPoint::Authorize, &err))
             }
         }

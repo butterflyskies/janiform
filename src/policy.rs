@@ -201,6 +201,11 @@ pub enum PolicyError {
 }
 
 /// A policy store could not answer, or refused a replacement.
+///
+/// When a call returns this error, janiform logs a static message whose
+/// `operation` field names the method. It does not log the error's
+/// `Display`, its `Debug` or its sources: the backend's text is the host's
+/// and may carry secrets.
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyStoreError {
     /// The backend reported an error.

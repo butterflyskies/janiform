@@ -1,9 +1,11 @@
-//! Host store errors that carry a secret only the test knows (#165): the
-//! `Display`, the `Debug` and every error in the source chain of
-//! [`grant_error`] and [`session_error`] contain [`SENTINEL`]. A grant
-//! store that fails the operations a test names with that error, and the
-//! checks a test makes on what it captured: the sentinel reached no event,
-//! and the static event that names the failed operation did.
+//! Host backend errors that carry a secret only the test knows (#165,
+//! #173): the `Display`, the `Debug` and every error in the source chain
+//! of [`grant_error`], [`session_error`], [`audit_error`],
+//! [`key_store_error`] and [`policy_store_error`] contain [`SENTINEL`].
+//! Grant, signing key and policy stores that fail the operations a test
+//! names with that error, and the checks a test makes on what it captured:
+//! the sentinel reached no event, and the static event that names the
+//! failed operation did.
 //!
 //! The sentinel is invented; it is no real credential.
 //!
@@ -14,14 +16,16 @@
 #![allow(dead_code)] // each test binary uses a different part of this
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use janiform::{
-    AssertionUse, BoxFut, ClientId, CodePut, CodeRecord, CodeTake, GrantActivation, GrantId,
-    GrantStore, GrantStoreError, InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare,
-    IssuerId, MemoryGrantStore, RefreshIssue, RefreshRotation, RefreshView, Revocation,
-    RevocationCursor, RevocationPage, StoreError, SubjectId, SubjectRevocation, TokenDigest,
+    AssertionUse, AuditError, BoxFut, ClientId, CodePut, CodeRecord, CodeTake, CompareAndSet,
+    GrantActivation, GrantId, GrantStore, GrantStoreError, InstanceId, IssuanceCharge,
+    IssuanceLimit, IssuanceShare, IssuerId, KeyRing, KeyStoreError, MemoryGrantStore,
+    MemoryPolicyStore, MemorySigningKeyStore, Policies, PolicyStore, PolicyStoreError,
+    RefreshIssue, RefreshRotation, RefreshView, Revocation, RevocationCursor, RevocationPage,
+    SigningKeyStore, StoreError, SubjectId, SubjectRevocation, TokenDigest,
 };
 
 /// The secret a host backend's error carries.
@@ -54,6 +58,21 @@ pub fn session_error() -> StoreError {
     StoreError::Backend(Box::new(leak()))
 }
 
+/// An audit sink error carrying the sentinel.
+pub fn audit_error() -> AuditError {
+    AuditError::Sink(Box::new(leak()))
+}
+
+/// A signing key store error carrying the sentinel.
+pub fn key_store_error() -> KeyStoreError {
+    KeyStoreError::Backend(Box::new(leak()))
+}
+
+/// A policy store error carrying the sentinel.
+pub fn policy_store_error() -> PolicyStoreError {
+    PolicyStoreError::Backend(Box::new(leak()))
+}
+
 /// One captured event: field name to recorded value (`Debug`-recorded
 /// fields as their `Debug` text), with `message`, `target` and `level`.
 pub type Event = BTreeMap<String, String>;
@@ -62,7 +81,7 @@ pub type Event = BTreeMap<String, String>;
 pub fn assert_clean(what: &str, text: &str) {
     assert!(
         !text.contains(SENTINEL),
-        "the host store's error text reached {what}: {text}"
+        "the host backend's error text reached {what}: {text}"
     );
 }
 
@@ -72,7 +91,7 @@ pub fn assert_no_sentinel(events: &[Event]) {
         for (name, value) in e {
             assert!(
                 !value.contains(SENTINEL),
-                "the host store's error text reached field `{name}` of {e:?}"
+                "the host backend's error text reached field `{name}` of {e:?}"
             );
         }
     }
@@ -104,32 +123,54 @@ pub fn static_events(events: &[Event], message: &str, operation: &str) -> Vec<Ev
         .collect()
 }
 
-/// A memory grant store that fails the operations named by [`Self::fail`]
-/// with [`grant_error`], and counts each failure it answered.
+/// The operations a sentinel store fails, by method name, and how many
+/// calls of each it failed.
 #[derive(Debug, Default)]
-pub struct SentinelGrantStore {
-    inner: MemoryGrantStore,
+struct Failing {
     failing: Mutex<BTreeSet<&'static str>>,
     failed: Mutex<BTreeMap<&'static str, usize>>,
 }
 
-impl SentinelGrantStore {
-    /// Every later call of `op`, a `GrantStore` method name, fails.
-    pub fn fail(&self, op: &'static str) {
+impl Failing {
+    fn fail(&self, op: &'static str) {
         self.failing.lock().unwrap().insert(op);
     }
 
-    /// How many calls of `op` this store failed.
-    pub fn failed(&self, op: &str) -> usize {
+    fn failed(&self, op: &str) -> usize {
         self.failed.lock().unwrap().get(op).copied().unwrap_or(0)
     }
 
+    /// Whether this call of `op` fails, counting it if it does.
     fn fails(&self, op: &'static str) -> bool {
         let fails = self.failing.lock().unwrap().contains(op);
         if fails {
             *self.failed.lock().unwrap().entry(op).or_default() += 1;
         }
         fails
+    }
+}
+
+/// A memory grant store that fails the operations named by [`Self::fail`]
+/// with [`grant_error`], and counts each failure it answered.
+#[derive(Debug, Default)]
+pub struct SentinelGrantStore {
+    inner: MemoryGrantStore,
+    ops: Failing,
+}
+
+impl SentinelGrantStore {
+    /// Every later call of `op`, a `GrantStore` method name, fails.
+    pub fn fail(&self, op: &'static str) {
+        self.ops.fail(op);
+    }
+
+    /// How many calls of `op` this store failed.
+    pub fn failed(&self, op: &str) -> usize {
+        self.ops.failed(op)
+    }
+
+    fn fails(&self, op: &'static str) -> bool {
+        self.ops.fails(op)
     }
 }
 
@@ -351,5 +392,94 @@ impl GrantStore for SentinelGrantStore {
             "revoke_consent",
             self.inner.revoke_consent(issuer, subject, client, resource)
         )
+    }
+}
+
+/// A memory signing key store that fails the operations named by
+/// [`Self::fail`] with [`key_store_error`], and counts each failure it
+/// answered.
+#[derive(Debug, Default)]
+pub struct SentinelKeyStore {
+    inner: MemorySigningKeyStore,
+    ops: Failing,
+}
+
+impl SentinelKeyStore {
+    /// Every later call of `op`, a `SigningKeyStore` method name, fails.
+    pub fn fail(&self, op: &'static str) {
+        self.ops.fail(op);
+    }
+
+    /// How many calls of `op` this store failed.
+    pub fn failed(&self, op: &str) -> usize {
+        self.ops.failed(op)
+    }
+}
+
+impl SigningKeyStore for SentinelKeyStore {
+    fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
+        if self.ops.fails("load") {
+            Box::pin(async { Err(key_store_error()) })
+        } else {
+            self.inner.load()
+        }
+    }
+
+    fn replace(
+        &self,
+        expected_generation: u64,
+        ring: KeyRing,
+    ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
+        if self.ops.fails("replace") {
+            Box::pin(async { Err(key_store_error()) })
+        } else {
+            self.inner.replace(expected_generation, ring)
+        }
+    }
+}
+
+/// A memory policy store that fails the operations named by
+/// [`Self::fail`] with [`policy_store_error`], and counts each failure it
+/// answered.
+pub struct SentinelPolicyStore {
+    inner: MemoryPolicyStore,
+    ops: Failing,
+}
+
+impl SentinelPolicyStore {
+    /// A store holding `policies`, failing nothing yet.
+    pub fn new(policies: Policies) -> Self {
+        Self {
+            inner: MemoryPolicyStore::new(policies),
+            ops: Failing::default(),
+        }
+    }
+
+    /// Every later call of `op`, a `PolicyStore` method name, fails.
+    pub fn fail(&self, op: &'static str) {
+        self.ops.fail(op);
+    }
+
+    /// How many calls of `op` this store failed.
+    pub fn failed(&self, op: &str) -> usize {
+        self.ops.failed(op)
+    }
+}
+
+impl PolicyStore for SentinelPolicyStore {
+    fn current(&self) -> BoxFut<'_, Result<Arc<Policies>, PolicyStoreError>> {
+        if self.ops.fails("current") {
+            Box::pin(async { Err(policy_store_error()) })
+        } else {
+            PolicyStore::current(&self.inner)
+        }
+    }
+
+    fn replace(&self, policies: Policies) -> BoxFut<'_, Result<(), PolicyStoreError>> {
+        if self.ops.fails("replace") {
+            Box::pin(async { Err(policy_store_error()) })
+        } else {
+            PolicyStore::replace(&self.inner, policies)
+        }
     }
 }

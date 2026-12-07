@@ -41,7 +41,10 @@ impl<S: tracing::Subscriber> Layer<S> for Collect {
 
 /// A subscriber that keeps every event of every target: its fields, its
 /// message under `message`, its target under `target` and its level
-/// under `level` (`WARN`, `DEBUG`, ...).
+/// under `level` (`WARN`, `DEBUG`, ...). It records events only, never
+/// the fields of a span an event is in: janiform opens no spans today,
+/// and a check of what reached the logs through this sees nothing a span
+/// would carry.
 #[derive(Clone, Default)]
 pub struct CollectAll(pub Arc<Mutex<Vec<Event>>>);
 

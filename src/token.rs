@@ -75,7 +75,7 @@ use crate::grants::{
     AssertionUse, CodeRecord, CodeTake, GrantActivation, GrantId, IssuanceCharge, IssuanceShare,
     RefreshIssue, RefreshRotation, Revocation, TokenDigest,
 };
-use crate::issuer::{AuthorizationServer, Holder, TokenRequest};
+use crate::issuer::{AuthorizationServer, Holder, IssueError, SigningKeyError, TokenRequest};
 use crate::principal::{ClientId, IssuerId, SubjectId};
 
 /// The longest an assertion may still have to live when it arrives: its
@@ -652,7 +652,7 @@ async fn token(
             finish(json(StatusCode::OK, &body))
         }
         Err(err) => {
-            tracing::warn!(error = %crate::oidc::error_chain(&err), "access token could not be issued");
+            issue_failed(&err);
             // The grant activated, or rotated, and issued nothing: revoked
             // (D48). After a rotation the presented token is spent, so the
             // client could only meet a reuse with it.
@@ -668,6 +668,34 @@ async fn token(
                 decision,
                 StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             ))
+        }
+    }
+}
+
+/// Logs an issuance that failed after the request was allowed. A key
+/// store failure is logged by its reason tag only, never the error: see
+/// [`crate::KeyStoreError`]; `signing_ring` logged the operation that
+/// failed. Every other failure's text is janiform's own, or the operating
+/// system's random number generator's.
+fn issue_failed(err: &IssueError) {
+    match err {
+        IssueError::Keys(SigningKeyError::Store(_)) => {
+            tracing::warn!(reason = err.reason(), "access token could not be issued");
+        }
+        IssueError::Keys(
+            SigningKeyError::NotConfigured
+            | SigningKeyError::Random(_)
+            | SigningKeyError::Contended,
+        )
+        | IssueError::UnknownResource
+        | IssueError::UndeclaredScope
+        | IssueError::UnknownUpstream
+        | IssueError::EmptyIdentifier
+        | IssueError::Clock => {
+            tracing::warn!(
+                error = %crate::oidc::error_chain(err),
+                "access token could not be issued"
+            );
         }
     }
 }
@@ -1753,7 +1781,7 @@ impl Endpoint {
         match sink.write(rec).await {
             Ok(()) => OnFail::Proceed,
             Err(err) => {
-                tracing::warn!(error = %err, point = ?point, "audit write failed");
+                tracing::warn!(operation = "write", point = ?point, "audit write failed");
                 on_fail.decide(point, &err)
             }
         }

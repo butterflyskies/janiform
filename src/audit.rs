@@ -165,6 +165,11 @@ impl AuditRecord {
 }
 
 /// An audit write was not acknowledged.
+///
+/// When a write returns this error, janiform logs a static message whose
+/// `operation` field names the method. It does not log the error's
+/// `Display`, its `Debug` or its sources: the sink's text is the host's
+/// and may carry secrets.
 #[derive(Debug, thiserror::Error)]
 pub enum AuditError {
     /// The sink reported an error.

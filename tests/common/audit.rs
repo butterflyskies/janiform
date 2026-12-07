@@ -1,6 +1,7 @@
 //! Host audit plumbing for tests: a sink that keeps what it is handed and
-//! can fail or hold chosen writes, and a failure policy that answers with a
-//! fixed decision.
+//! can fail or hold chosen writes, failing them with
+//! [`super::sentinel::audit_error`], and a failure policy that answers
+//! with a fixed decision.
 
 #![allow(dead_code)] // each test binary uses a different part of this
 
@@ -97,10 +98,6 @@ impl Sink {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("the test sink refused the write")]
-struct Refused;
-
 impl AuditSink for Sink {
     fn write(&self, rec: AuditRecord) -> BoxFut<'_, Result<(), AuditError>> {
         let point = rec.point;
@@ -112,7 +109,7 @@ impl AuditSink for Sink {
                 }
             }
             if self.fail_at.contains(&point) {
-                Err(AuditError::Sink(Box::new(Refused)))
+                Err(super::sentinel::audit_error())
             } else {
                 Ok(())
             }

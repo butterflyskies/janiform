@@ -1,6 +1,7 @@
-//! A host store's error never reaches janiform's logs (#165). Each test
-//! makes one host session or grant store operation fail with an error
-//! whose `Display`, `Debug` and source chain carry an invented sentinel
+//! A host backend's error never reaches janiform's logs (#165, #173).
+//! Each test makes one host session, grant, signing key or policy store
+//! operation, or one audit sink write, fail with an error whose
+//! `Display`, `Debug` and source chain carry an invented sentinel
 //! (`common::sentinel`), drives the route that calls it, and captures
 //! every event of every target. It asserts that:
 //!
@@ -21,10 +22,21 @@
 //! `rotate_refresh` (refresh), `refresh`, `revoke_grant` and
 //! `revoke_token` (revocation endpoint), `consent` at `/authorize`,
 //! `put_code`, and the best-effort `consent` and `add_consent_scopes` of
-//! a remembered consent (consent answer), and `revocations_since` (the
-//! revocation list's refresher). `revoke_client`, behind a CIMD document
-//! that changed, is tested in-crate in `src/cimd/flow.rs`, since only the
-//! crate reaches the fake transport.
+//! a remembered consent (consent answer), `revocations_since` (the
+//! revocation list's refresher), and `revoke_subject` (the host's own
+//! revocation, whose only event is its `janiform::audit` one).
+//! `revoke_client`, behind a CIMD document that changed, is tested
+//! in-crate in `src/cimd/flow.rs`, since only the crate reaches the fake
+//! transport.
+//!
+//! The audit sink's `write` (#173): at login (`src/oidc.rs`), at the
+//! consent answer (`src/consent.rs`), at the token endpoint
+//! (`src/token.rs`), and at a check, for an Allow it withholds and for a
+//! check that ends in an error (`src/check.rs`). The `Revoke` record of a
+//! CIMD client whose document changed is tested in `src/cimd/flow.rs`.
+//! The signing key store's `load` and `replace` at issuance, its `load`
+//! for the validators' copy of the ring and for the published key set.
+//! The policy store's `current` at a check.
 //!
 //! Mutants (ADR-0003), each seen to fail on the sentinel: `error = %err`
 //! put back in the revoke log of `logout`
@@ -35,7 +47,21 @@
 //! `a_failed_revoke_of_a_reused_code_is_logged_without_the_stores_text`,
 //! `a_failed_refresh_read_is_logged_without_the_stores_text`,
 //! `a_failed_revoke_of_a_reused_refresh_token_is_logged_without_the_stores_text`
-//! and the three `*_at_revocation_*` tests).
+//! and the three `*_at_revocation_*` tests); `error =
+//! %error_chain(&err)` added to the `janiform::audit` event of
+//! `Janiform::revoke_subject`'s failed store call
+//! (`a_failed_subject_revocation_is_logged_without_the_stores_text`);
+//! `error = %err` put back in the audit write log of `src/oidc.rs`
+//! (`a_failed_audit_write_at_login_is_logged_without_the_sinks_text`);
+//! the error chain put back in the issuance failure log of `src/token.rs`
+//! (`a_failed_key_load_at_issuance_is_logged_without_the_stores_text` and
+//! `a_failed_key_replace_at_issuance_is_logged_without_the_stores_text`);
+//! `error = %err` put back in the policy store log of `src/check.rs`
+//! (`a_failed_policy_read_is_logged_without_the_stores_text`); and
+//! `error = %err` put back in the `Revoke` audit write log of
+//! `src/consent.rs`
+//! (`a_changed_client_ids_refused_revoke_record_answers_the_hosts_reject`
+//! in `src/cimd/flow.rs`).
 
 mod common;
 
@@ -48,26 +74,33 @@ use common::authorize::{
     CONFIDENTIAL_ID, CONFIDENTIAL_REDIRECT, CONSENT_PATH,
 };
 use common::fake_idp::{FakeIdp, APP_SECRET, CLIENT_ID, REDIRECT_URL};
+use common::policy::{caller, folder, janiform_audited, policies};
 use common::refresh::{refresh, revoke, setup, tokens, web_grant, Setup, WEB, WEB_CB};
 use common::sentinel::{
     assert_clean, assert_no_sentinel, assert_static_event, Event, SentinelGrantStore,
+    SentinelKeyStore, SentinelPolicyStore,
 };
-use common::token::{assertion, form, host_on, known, post_token, t0, Answer, MCP, T0};
+use common::token::{
+    assertion, call, form, host_on, known, post_token, router_on, router_on_clock, send, t0,
+    Answer, ISSUER, JWKS_PATH, MCP, T0,
+};
 use common::trace::{install_all, CollectAll};
 use common::{app_audited, App, Browser};
-use http::StatusCode;
+use http::{Request, StatusCode};
 use janiform::{
-    AuditMode, AuditOutcome, AuditPoint, GrantStore, ManualClock, MemorySigningKeyStore, OnFail,
-    ProviderConfig, SESSION_COOKIE,
+    AuditMode, AuditOutcome, AuditPoint, CheckError, Checked, Decision, Facts, GrantStore,
+    IssuerId, Janiform, ManualClock, MemoryGrantStore, MemorySigningKeyStore, OnFail, PolicyStore,
+    ProviderConfig, RevokeError, SigningKeyStore, SubjectId, SESSION_COOKIE,
 };
 
 use AuditOutcome::{Error, Ok};
-use AuditPoint::{Authorize, Callback, Login, Logout, Token};
+use AuditPoint::{Authorize, Callback, Check, Login, Logout, Token};
 
 type Summary = Vec<(AuditPoint, AuditOutcome, Option<&'static str>)>;
 
 /// What a test captures: every event of every target, and every audit
-/// record, under required delivery to an acknowledging sink.
+/// record, under required delivery to a sink that acknowledges every
+/// write, or fails those at chosen points with the sentinel.
 struct Capture {
     all: CollectAll,
     sink: Arc<Sink>,
@@ -76,11 +109,22 @@ struct Capture {
 
 impl Capture {
     fn new() -> Self {
+        Self::with(Sink::acking())
+    }
+
+    /// A capture whose sink fails every write at `points` with
+    /// [`common::sentinel::audit_error`]; the host's answer to each is
+    /// `Proceed`.
+    fn failing_at(points: &[AuditPoint]) -> Self {
+        Self::with(Sink::failing_at(points))
+    }
+
+    fn with(sink: Arc<Sink>) -> Self {
         let all = CollectAll::default();
         let guard = install_all(&all);
         Self {
             all,
-            sink: Sink::acking(),
+            sink,
             _guard: guard,
         }
     }
@@ -684,4 +728,299 @@ async fn a_failed_revocation_poll_is_logged_without_the_stores_text() {
 
     assert!(store.failed("revocations_since") >= 1);
     c.logged("WARN", message, "revocations_since");
+}
+
+// Grant store, the host's own revocation.
+
+/// `revoke_subject` hands the store's error to the host, whose own it
+/// is, and logs only its `janiform::audit` event, which names no
+/// operation: that event is checked in place of a static one.
+#[tokio::test]
+async fn a_failed_subject_revocation_is_logged_without_the_stores_text() {
+    let c = Capture::new();
+    let store = Arc::new(SentinelGrantStore::default());
+    let h = host_on(
+        &known(),
+        c.audit(),
+        Arc::new(ManualClock::new(t0())),
+        Arc::new(MemorySigningKeyStore::default()),
+        store.clone() as Arc<dyn GrantStore>,
+    )
+    .await;
+    store.fail("revoke_subject");
+
+    let got =
+        h.jf.revoke_subject(&IssuerId::new(ISSUER), &SubjectId::new(known()[0].id))
+            .await;
+
+    assert!(matches!(got, Err(RevokeError::Store(_))), "{got:?}");
+    assert_eq!(store.failed("revoke_subject"), 1);
+    // The store failed before the revocation: no record is written.
+    assert_eq!(c.sink.summary(), vec![]);
+    let events = c.events();
+    assert_no_sentinel(&events);
+    let audited: Vec<_> = events
+        .iter()
+        .filter(|e| e["target"] == "janiform::audit")
+        .map(|e| {
+            (
+                e["level"].as_str(),
+                e["point"].as_str(),
+                e["outcome"].as_str(),
+                e.get("reason").map(String::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(audited, [("ERROR", "revoke", "error", Some("grant_store"))]);
+}
+
+// The audit sink.
+
+/// A sign-in whose `Login` record the sink refuses, under `Proceed`,
+/// signs in as one whose record was acknowledged.
+#[tokio::test]
+async fn a_failed_audit_write_at_login_is_logged_without_the_sinks_text() {
+    let c = Capture::failing_at(&[Login]);
+    let (idp, app) = sign_in_app(&c).await;
+
+    let mut b = signed_in(&idp, &app).await;
+
+    assert_eq!(b.whoami(&app).await, Result::Ok("fake-user".to_string()));
+    assert_eq!(
+        c.sink.summary(),
+        vec![(Login, Ok, None), (Callback, Ok, None)]
+    );
+    c.logged("WARN", "audit write failed", "write");
+    assert_eq!(
+        c.all.with_message("audit write failed")[0]["point"],
+        "Login"
+    );
+}
+
+/// A consent answer whose `Authorize` record the sink refuses, under
+/// `Proceed`, hands out the code.
+#[tokio::test]
+async fn a_failed_audit_write_at_the_consent_answer_is_logged_without_the_sinks_text() {
+    let c = Capture::failing_at(&[Authorize]);
+    let (_, mut s) = flow(&c).await;
+    let req = Req::new(WEB, WEB_CB, &verifier(1)).scope("notes:read");
+
+    let from = c.written();
+    let to = allow(&s.h, &mut s.b, &req).await;
+
+    assert!(to.starts_with(WEB_CB), "{to}");
+    code_of(&to);
+    assert_eq!(c.since(from), vec![(Authorize, Ok, None)]);
+    assert_clean("the redirect", &to);
+    c.logged("WARN", "audit write failed", "write");
+    assert_eq!(
+        c.all.with_message("audit write failed")[0]["point"],
+        "Authorize"
+    );
+}
+
+/// A client credentials request whose `Token` record the sink refuses,
+/// under `Proceed`, is issued its token.
+#[tokio::test]
+async fn a_failed_audit_write_at_the_token_endpoint_is_logged_without_the_sinks_text() {
+    let c = Capture::failing_at(&[Token]);
+    let (_, router) = credentials_host(&c).await;
+
+    let a = client_credentials(&router).await;
+
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text());
+    assert!(a.json()["access_token"].is_string(), "{}", a.text());
+    assert_eq!(c.sink.summary(), vec![(Token, Ok, None)]);
+    answer_clean(&a);
+    c.logged("WARN", "audit write failed", "write");
+    assert_eq!(
+        c.all.with_message("audit write failed")[0]["point"],
+        "Token"
+    );
+}
+
+/// The policies `alice` may read under, in a store that fails nothing yet.
+fn alice_reads() -> Arc<SentinelPolicyStore> {
+    Arc::new(SentinelPolicyStore::new(policies(
+        r#"permit(principal, action, resource) when { principal.subject == "alice" };"#,
+    )))
+}
+
+/// `alice` reading folder `f1` at `jf`, with no facts.
+async fn alice_reads_f1(jf: &Janiform) -> Result<Checked, CheckError> {
+    jf.check(
+        &caller("alice"),
+        &common::policy::read(),
+        &folder("f1"),
+        &Facts::new(),
+    )
+    .await
+}
+
+/// An Allow whose record the sink refuses is withheld, as
+/// `CheckError::AuditUnacknowledged`.
+#[tokio::test]
+async fn a_failed_audit_write_of_an_allow_is_logged_without_the_sinks_text() {
+    let c = Capture::failing_at(&[Check]);
+    let jf = janiform_audited(Some(alice_reads() as Arc<dyn PolicyStore>), c.audit());
+
+    let got = alice_reads_f1(&jf).await;
+
+    assert!(
+        matches!(
+            got,
+            Err(CheckError::AuditUnacknowledged {
+                decision: Decision::Allow,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+    assert_eq!(c.sink.summary(), vec![(Check, Ok, None)]);
+    c.logged("WARN", "audit write failed", "write");
+    let warned = c.all.with_message("audit write failed");
+    assert_eq!(
+        (warned[0]["point"].as_str(), warned[0]["withheld"].as_str()),
+        ("Check", "true")
+    );
+}
+
+/// A check that ends in an error, here for want of a policy store, whose
+/// record the sink refuses, returns that error.
+#[tokio::test]
+async fn a_failed_audit_write_of_a_failed_check_is_logged_without_the_sinks_text() {
+    let c = Capture::failing_at(&[Check]);
+    let jf = janiform_audited(None, c.audit());
+
+    let got = alice_reads_f1(&jf).await;
+
+    assert!(matches!(got, Err(CheckError::NotConfigured)), "{got:?}");
+    assert_eq!(
+        c.sink.summary(),
+        vec![(Check, Error, Some("not_configured"))]
+    );
+    c.logged("WARN", "audit write failed", "write");
+    assert_eq!(
+        c.all.with_message("audit write failed")[0]["point"],
+        "Check"
+    );
+}
+
+// Signing key store.
+
+/// A client credentials host on `keys`, built while they work.
+async fn key_host(c: &Capture, keys: &Arc<SentinelKeyStore>) -> axum::Router {
+    router_on(
+        &known(),
+        c.audit(),
+        keys.clone() as Arc<dyn SigningKeyStore>,
+        Arc::new(MemoryGrantStore::default()),
+    )
+    .await
+}
+
+/// Issuance that fails at `op` after the request was allowed: 500 with no
+/// body, and a second `Token` record, `Error` `key_store`.
+async fn issuance_fails(op: &'static str) {
+    let c = Capture::new();
+    let keys = Arc::new(SentinelKeyStore::default());
+    let router = key_host(&c, &keys).await;
+    keys.fail(op);
+
+    let a = client_credentials(&router).await;
+
+    assert_eq!(a.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(a.body.is_empty(), "{}", a.text());
+    assert_eq!(keys.failed(op), 1);
+    assert_eq!(
+        c.sink.summary(),
+        vec![(Token, Ok, None), (Token, Error, Some("key_store"))]
+    );
+    answer_clean(&a);
+    c.logged("WARN", "signing key store failed", op);
+}
+
+#[tokio::test]
+async fn a_failed_key_load_at_issuance_is_logged_without_the_stores_text() {
+    issuance_fails("load").await;
+}
+
+/// The ring is empty until the first issuance writes its first key.
+#[tokio::test]
+async fn a_failed_key_replace_at_issuance_is_logged_without_the_stores_text() {
+    issuance_fails("replace").await;
+}
+
+/// A token signed by a key the validators' copy of the ring lacks reloads
+/// the copy; a reload that fails refuses the token, as for a key the
+/// store does not hold either.
+#[tokio::test]
+async fn a_failed_key_load_for_the_validators_copy_is_logged_without_the_stores_text() {
+    let c = Capture::new();
+    let keys = Arc::new(SentinelKeyStore::default());
+    let router = key_host(&c, &keys).await;
+    // Signed by the first key, written after the copy was loaded.
+    let issued = client_credentials(&router).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.text());
+    let token = issued.json()["access_token"].as_str().unwrap().to_string();
+    keys.fail("load");
+
+    let a = send(
+        &router,
+        Request::get("/mcp/whoami")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.text());
+    assert!(a.body.is_empty(), "{}", a.text());
+    assert_eq!(keys.failed("load"), 1);
+    answer_clean(&a);
+    c.logged("WARN", "signing key store load failed", "load");
+}
+
+/// A refresh of the published key set that fails serves the set it has.
+#[tokio::test]
+async fn a_failed_key_load_for_the_key_set_is_logged_without_the_stores_text() {
+    let c = Capture::new();
+    let keys = Arc::new(SentinelKeyStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let router = router_on_clock(
+        &known(),
+        keys.clone() as Arc<dyn SigningKeyStore>,
+        clock.clone(),
+    )
+    .await;
+    let before = call(&router, "GET", JWKS_PATH).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.text());
+    keys.fail("load");
+    // A refresh interval later.
+    clock.advance(std::time::Duration::from_secs(60));
+
+    let a = call(&router, "GET", JWKS_PATH).await;
+
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text());
+    assert_eq!(a.json(), before.json());
+    assert_eq!(keys.failed("load"), 1);
+    answer_clean(&a);
+    c.logged("WARN", "key set could not be refreshed", "load");
+}
+
+// Policy store.
+
+#[tokio::test]
+async fn a_failed_policy_read_is_logged_without_the_stores_text() {
+    let c = Capture::new();
+    let store = alice_reads();
+    let jf = janiform_audited(Some(store.clone() as Arc<dyn PolicyStore>), c.audit());
+    store.fail("current");
+
+    let got = alice_reads_f1(&jf).await;
+
+    assert!(matches!(got, Err(CheckError::PolicyStore(_))), "{got:?}");
+    assert_eq!(store.failed("current"), 1);
+    assert_eq!(c.sink.summary(), vec![(Check, Error, Some("policy_store"))]);
+    c.logged("WARN", "policy store failed; no decision", "current");
 }
