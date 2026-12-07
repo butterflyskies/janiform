@@ -132,7 +132,8 @@ jobs:
             'sqlite_store the_sqlite_grant_store_passes_the_host_contract' \
             'sqlite_store the_sqlite_key_store_passes_the_key_store_contract' \
             'sqlite_store the_sqlite_session_store_passes_the_session_store_contract' \
-            'sqlite_store the_sqlite_policy_store_passes_the_policy_store_contract'; do
+            'sqlite_store the_sqlite_policy_store_passes_the_policy_store_contract' \
+            'sqlite_store the_sqlite_pending_store_passes_the_pending_store_contract'; do
             if ! grep -E "PASS .*janiform::${t}" /tmp/nextest.plain > /dev/null; then
               echo "the contract test ${t} did not run and pass"
               exit 1
