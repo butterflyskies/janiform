@@ -32,6 +32,13 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// end of its pipes before showing what they hold.
 const READER_GRACE: Duration = Duration::from_millis(500);
 
+/// How many times Dex is started before a lost port fails the test (#171).
+const PORT_ATTEMPTS: u32 = 3;
+
+/// What Dex writes to stderr when another process holds its port, as in
+/// run 556: `listen tcp 127.0.0.1:33717: bind: address already in use`.
+const ADDR_IN_USE: &str = "bind: address already in use";
+
 /// The most recent bytes kept from each Dex pipe, so a flood cannot exhaust memory.
 const OUTPUT_KEEP: usize = 64 * 1024;
 
@@ -109,7 +116,29 @@ impl Dex {
     /// redirect URL: `https://app.test/auth/callback` for a host that is
     /// its own authorization server, whose issuer must be `https` on the
     /// redirect URL's origin.
+    ///
+    /// `free_port()` releases its port before Dex binds it, so a test in
+    /// another process can take the port in between (#171, run 556). A Dex
+    /// that exits saying so is started again on a fresh port, up to
+    /// `PORT_ATTEMPTS` starts; any other failure fails at once.
     pub async fn start_for(redirect_url: &str, redirect_origin: &str) -> Dex {
+        for attempt in 1..PORT_ATTEMPTS {
+            if let Some(dex) = Self::start_once(redirect_url, redirect_origin, false).await {
+                return dex;
+            }
+            eprintln!(
+                "Dex lost its port to another process (start {attempt} of {PORT_ATTEMPTS}); \
+                 starting again on a fresh port"
+            );
+        }
+        Self::start_once(redirect_url, redirect_origin, true)
+            .await
+            .expect("the last start panics rather than give up")
+    }
+
+    /// One start of Dex. `None` only when Dex exited because its port was
+    /// already in use and `last` is false; every other failure panics.
+    async fn start_once(redirect_url: &str, redirect_origin: &str, last: bool) -> Option<Dex> {
         let bin = std::env::var("JANIFORM_DEX_BIN").expect(
             "the OIDC tests need a Dex binary: export JANIFORM_DEX_BIN=\"$(scripts/fetch-dex.sh)\"",
         );
@@ -180,7 +209,7 @@ impl Dex {
                 Ok(r) if r.status().is_success() => {
                     let elapsed = spawned.elapsed();
                     if elapsed <= STARTUP_DEADLINE {
-                        return dex;
+                        return Some(dex);
                     }
                     dex.startup_failed(
                         &format!(
@@ -196,6 +225,17 @@ impl Dex {
                 Err(e) => format!("{e:?}"),
             };
             if let Ok(Some(_)) = dex.child.try_wait() {
+                if !last {
+                    // Dex is gone, so its pipes are closed: let the reader
+                    // take in the bind error before it is looked for.
+                    dex.stderr.settle(READER_GRACE);
+                    if dex.stderr.tail().contains(ADDR_IN_USE) {
+                        // Dropped without its output shown: the retry is
+                        // the report.
+                        dex.output_shown = true;
+                        return None;
+                    }
+                }
                 dex.startup_failed("Dex exited before it answered", port, spawned, &last_error);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
