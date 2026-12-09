@@ -109,6 +109,16 @@ jobs:
             echo "postgres:5432: no connection (exit $?)"
           fi
 
+      - name: Time the CIMD transport's phases (janiform#68)
+        # A measurement, not a check: on some runs every cimd::transport
+        # test took about 16 s. One fetch's phases, timed in a process of
+        # their own; the step never fails the job.
+        shell: bash
+        run: |
+          cargo nextest run --lib --features postgres,sqlite --run-ignored only \
+            -E 'test(=cimd::transport::tests::timing_probe)' --no-capture 2>&1 \
+            | grep -E 'TIMING-68|PASS|FAIL|error' || true
+
       - name: Test
         # With the `postgres` and `sqlite` features, so both stores'
         # tests run; the Postgres ones without the URL would fail, not

@@ -1558,4 +1558,41 @@ mod tests {
         assert_eq!(resolver.ran.load(Ordering::SeqCst), 0, "no lookup ran");
         assert!(FetchError::Connect.transient());
     }
+
+    /// Not a check: a measurement for #68, where on some CI runs every
+    /// test in this module took about 16 s, passing ones included. It
+    /// times each phase of one fetch on its own, in a process of its own
+    /// as nextest runs every test, and prints one line per phase. CI runs
+    /// it in a step of its own before the tests (`--run-ignored only`), so
+    /// a stalled run shows where the time went. It never fails on a time.
+    #[tokio::test]
+    #[ignore = "a measurement for #68, run by its own CI step"]
+    async fn timing_probe() {
+        fn line(phase: &str, t: Instant, outcome: &str) {
+            println!("TIMING-68 {phase} {:?} {outcome}", t.elapsed());
+        }
+        let t = Instant::now();
+        let r = tokio::net::lookup_host("localhost:80").await;
+        line(
+            "system-lookup-localhost",
+            t,
+            &format!("{:?}", r.map(|a| a.count())),
+        );
+        let t = Instant::now();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let r = std::net::TcpStream::connect(l.local_addr().unwrap());
+        line("bare-connect-127.0.0.1", t, &format!("ok={}", r.is_ok()));
+        let t = Instant::now();
+        let s = Server::start(Script::Respond(response("200 OK", &[JSON], &json_of(10)))).await;
+        line("server-start", t, "ok");
+        let t = Instant::now();
+        let tr = transport(Scripted::loopback());
+        line("client-build", t, "ok");
+        let t = Instant::now();
+        let got = tr.fetch(&s.url("/client")).await;
+        line("first-fetch", t, &format!("ok={}", got.is_ok()));
+        let t = Instant::now();
+        let got = tr.fetch(&s.url("/client")).await;
+        line("second-fetch", t, &format!("ok={}", got.is_ok()));
+    }
 }
