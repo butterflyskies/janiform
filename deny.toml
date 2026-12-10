@@ -15,16 +15,6 @@ ignore = [
     # release exists; drop this once one does. Review again by 2027-04-17
     # even if nothing has changed.
     { id = "RUSTSEC-2023-0071", reason = "janiform only verifies RSA signatures with public keys; no private-key operations" },
-    # Timing variability in operations meant to be constant-time in
-    # `crypto-bigint` 0.5, pulled in by openidconnect through p256/p384
-    # (elliptic-curve 0.13) for ES256/ES384 ID-token signatures. A timing
-    # leak matters for operations on secret values: private-key signing,
-    # key agreement. janiform holds no elliptic-curve private key; it only
-    # verifies provider signatures with public keys over public data. The
-    # fix is crypto-bigint 0.7, which the p256/p384 0.13 line cannot use;
-    # drop this once openidconnect moves to a release built on it. Review
-    # again by 2027-04-24 even if nothing has changed.
-    { id = "RUSTSEC-2026-0387", reason = "janiform only verifies ECDSA signatures with public keys; no private-key operations" },
     # `chrono` is unmaintained, all versions (an unmaintained notice, not a
     # vulnerability). openidconnect, oauth2 and cedar-policy-core depend on
     # it, and janiform's own uses are openidconnect's API (`set_time_fn`
@@ -33,18 +23,6 @@ ignore = [
     # (lacuna/janiform#110). Review again by 2027-05-21 even if nothing has
     # changed.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, not vulnerable; required by openidconnect, oauth2 and cedar-policy-core, whose API janiform uses; leaves when they move (janiform#110)" },
-    # Incorrect scalar multiplication in `curve25519-dalek`'s AVX-512
-    # backend, pulled in at 4.1.3 by ed25519-dalek 2.2 (janiform's own,
-    # for `verify_strict`, D32) and by openidconnect. On 4.0.0–4.1.3 that
-    # backend is reached only on nightly; the advisory's workaround for
-    # this range is to compile on stable, as janiform's CI does. janiform
-    # is a library, so a host's toolchain decides: a host built on nightly
-    # for an AVX-512 x86_64 CPU still gets the affected backend, and should
-    # build on stable or set `--cfg curve25519_dalek_backend="serial"`.
-    # The fix is curve25519-dalek 5.1, which needs ed25519-dalek 3; drop
-    # this once janiform and openidconnect are on it (lacuna/janiform#144).
-    # Review again by 2027-03-02 even if nothing has changed.
-    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend of curve25519-dalek 4.1.3 is reached only on nightly; janiform's CI builds on stable, a host on nightly with AVX-512 should too; leaves with ed25519-dalek 3 (janiform#144)" },
 ]
 
 [licenses]

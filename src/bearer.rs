@@ -1177,9 +1177,9 @@ mod strict {
 
     /// The identity point (0, 1), encoded as RFC 8032, section 5.1.2
     /// encodes a point: `y` = 1 little-endian, with the sign bit of `x` = 0
-    /// clear. It has order 1, so it is small-order: ed25519-dalek 2.2.0's
+    /// clear. It has order 1, so it is small-order: ed25519-dalek 3.0.0's
     /// `verify_strict` refuses it as a public key or as `R`
-    /// (`src/verifying.rs`, line 370), and its plain `verify` does not.
+    /// (`src/verifying.rs`, line 380), and its plain `verify` does not.
     const IDENTITY: [u8; 32] = {
         let mut b = [0; 32];
         b[0] = 1;
