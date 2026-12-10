@@ -25,7 +25,7 @@ use crate::grants::{
     InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare, RefreshIssue, RefreshRotation,
     RefreshView, Revocation, RevocationCursor, RevocationPage, SubjectRevocation, TokenDigest,
     ASSERTION_KEPT_AFTER_EXP, DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP, DEFAULT_PRINCIPAL_CODE_CAP,
-    DEFAULT_PRINCIPAL_TOTAL_CODE_CAP,
+    DEFAULT_PRINCIPAL_TOTAL_CODE_CAP, MAX_DISPUTES,
 };
 use crate::principal::{ClientId, IssuerId, SubjectId};
 use crate::sql_encode::{self as encode, key, split, split_opt, Kind};
@@ -550,6 +550,21 @@ async fn charge_issuance(
         .await?;
     }
     if step.gave_way {
+        // At most [`MAX_DISPUTES`] give-ways are kept, as the memory store
+        // keeps them: past that, the earliest other than this instance's
+        // loses its give-way, and with it its cooldown; the trusted step
+        // below forgets its row once it holds nothing (janiform#106).
+        sqlx::query(
+            "UPDATE issuance_instances SET gave_way_s = NULL, gave_way_ns = NULL \
+             WHERE key = (SELECT key FROM issuance_instances \
+             WHERE gave_way_s IS NOT NULL AND key <> $1 \
+             ORDER BY gave_way_s, gave_way_ns, key LIMIT 1) \
+             AND (SELECT count(*) FROM issuance_instances WHERE gave_way_s IS NOT NULL) > $2",
+        )
+        .bind(&instance_key)
+        .bind(i64::try_from(MAX_DISPUTES).unwrap_or(i64::MAX))
+        .execute(&mut *c)
+        .await?;
         // Every share's bucket at most empty at `now`; a bound past what a
         // `SystemTime` holds lowers nothing.
         if let Some(most) = now.checked_add(window(&limit.client)) {

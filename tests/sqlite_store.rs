@@ -68,6 +68,9 @@ use janiform::{
 };
 use sqlx::ConnectOptions as _;
 
+#[path = "common/give_way.rs"]
+mod give_way;
+
 /// The connection deadline the contract stores open with. A racing case
 /// waits for the connection behind the other caller, and on a loaded runner
 /// that wait can pass the 5 s default (janiform#117, run 430). The deadline
@@ -1443,4 +1446,19 @@ async fn the_pending_table_holds_each_key_s_digest_never_the_bearer_value() {
             );
         }
     }
+}
+
+/// The SQLite grant store keeps at most 64 give-ways, the earliest other
+/// than the caller's dropped, as the memory store does (janiform#106).
+#[tokio::test]
+async fn the_sqlite_grant_store_keeps_exactly_64_give_ways() {
+    let dir = Scratch::new();
+    let two = || async {
+        let path = dir.0.join(format!("{:016x}.db", rand::random::<u64>()));
+        let store = SqliteConfig::new(path).open().await.expect("open the file");
+        let one = || Arc::new(store.grant_store()) as Arc<dyn GrantStore>;
+        [one(), one()]
+    };
+    give_way::exactly_64_are_kept_and_the_65th_drops_the_earliest(two().await).await;
+    give_way::the_callers_give_way_is_never_the_one_dropped(two().await).await;
 }

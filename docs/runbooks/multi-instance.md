@@ -179,7 +179,7 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Remembered consents | `consents` | the scopes approved (digest of issuer, subject, client and resource) | `revoke_consent` |
 | Revocation list entries | `revocations` | issuer, subject, a token's `jti`, a grant id | the revoked tokens' `exp` plus 60 s, then deleted by the next revocation, or refresh token reuse, on any instance |
 | Client assertions used | `assertions` | nothing (digest of client id and `jti`) | their `exp` plus 60 s, then deleted by the next `use_assertion` |
-| Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: for good |
+| Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: until it is the earliest of 65 (at most 64 are kept) |
 | Signing keys | `key_ring` | the private Ed25519 seeds, unencrypted | the next rotation that drops them |
 | Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id; the person digest of issuer and subject, the key `grants` and `subjects` keep the person under) | `revoke` (logout, or each digest `sessions_of` answers) or a save under the same digest; an expired one is not forgotten yet (#123) |
 | Policies in force | `policies` | the Cedar policy and schema sources, as written: a policy that names a subject keeps the name | the next replacement |
@@ -487,10 +487,11 @@ deployment fails closed, every `/token` request answering 503
 or a clock is fixed. Stop the crash loop first. (A crash-looping
 instance whose clock also flaps by 60 s to 120 s while disputed is the
 exception: each new process starts with no cooldown, so it can be given
-way to once per restart.) The store keeps at most 64 instances'
-disputes and 64 instances' last give-ways (`MemoryGrantStore`; a host's
-store may choose its own bound), dropping the earliest to make room,
-which only restarts that dispute or ends that cooldown early. A `/revoke` client must
+way to once per restart.) `MemoryGrantStore` keeps at most 64
+instances' disputes, and it and the SQLite and Postgres stores keep at
+most 64 instances' last give-ways (a host's own store may choose its own
+bound), dropping the earliest to make room, which only restarts that
+dispute or ends that cooldown early. A `/revoke` client must
 assume the token is still live and retry after `Retry-After` (RFC 7009
 section 2.2.1). Revoking a grant or a person is never limited: its list
 entry is always written while it has live tokens.

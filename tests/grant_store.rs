@@ -81,6 +81,8 @@
 //! so neither disputes nor give-ways are capped).
 
 mod common;
+#[path = "common/give_way.rs"]
+mod give_way;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -455,4 +457,17 @@ fn of_concurrent_charges_of_several_clients_exactly_the_deployment_is_charged() 
             "round {round}: {again:?}"
         );
     }
+}
+
+/// The memory store keeps at most 64 give-ways, the earliest other than
+/// the caller's dropped: the reference for the SQLite and Postgres stores'
+/// own cases of `give_way`.
+#[tokio::test]
+async fn the_memory_store_keeps_exactly_64_give_ways() {
+    let one = || -> [Arc<dyn GrantStore>; 2] {
+        let store: Arc<dyn GrantStore> = Arc::new(MemoryGrantStore::default());
+        [store.clone(), store]
+    };
+    give_way::exactly_64_are_kept_and_the_65th_drops_the_earliest(one()).await;
+    give_way::the_callers_give_way_is_never_the_one_dropped(one()).await;
 }

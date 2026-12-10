@@ -54,7 +54,9 @@ pub const DISPUTE_WINDOW: Duration = Duration::from_secs(2 * MAX_CLOCK_SKEW.as_s
 /// [`MemoryGrantStore`] keeps at once: 64 of each, more instances than
 /// one deployment runs. To make room it drops the entry with the earliest
 /// instant: a dispute then begins again, and a give-way's cooldown ends.
-const MAX_DISPUTES: usize = 64;
+/// The SQLite and Postgres stores keep the same 64 give-ways, dropping the
+/// earliest other than the caller's (janiform#106).
+pub(crate) const MAX_DISPUTES: usize = 64;
 
 /// The longest client assertion `jti` janiform hands a [`GrantStore`]: 256
 /// bytes of UTF-8. RFC 7519, section 4.1.7, sets no limit. A `jti` is a
@@ -650,8 +652,11 @@ pub trait GrantStore: Send + Sync + 'static {
     /// store may forget a `gave_way` once a call's `now` from that
     /// instance is 60 s past it; it may keep fewer only at the price of
     /// ending a cooldown early, which loosens the bound above.
-    /// `MemoryGrantStore` keeps at most 64, dropping the earliest, so only
+    /// `MemoryGrantStore`, `SqliteGrantStore` and `PostgresGrantStore` keep
+    /// at most 64, dropping the earliest other than the caller's, so only
     /// with more than 64 instances given way to can a cooldown end early.
+    /// The contract does not test this bound: keeping every give-way is
+    /// the tighter choice.
     fn charge_issuance<'a>(
         &'a self,
         share: &'a IssuanceShare,

@@ -76,6 +76,9 @@ use janiform::{
     SubjectId, TokenDigest,
 };
 
+#[path = "common/give_way.rs"]
+mod give_way;
+
 /// The caps the contract runs the grant store with: small, so filling one
 /// is a few round trips.
 const CAPS: ContractCaps = ContractCaps {
@@ -2034,4 +2037,17 @@ async fn a_take_leaves_a_dead_grant_another_call_holds() {
     let took = take("carol-code", "carol-grant", later + 1).await;
     assert!(matches!(took, CodeTake::Fresh { .. }), "{took:?}");
     assert_eq!(grants_named("dead-grant").await, 0, "forgotten once free");
+}
+
+/// The Postgres grant store keeps at most 64 give-ways, the earliest other
+/// than the caller's dropped, as the memory store does (janiform#106).
+#[tokio::test]
+async fn the_postgres_grant_store_keeps_exactly_64_give_ways() {
+    let url = url();
+    let two = || async {
+        let config = migrated(&url).await.expect("migrate a fresh schema");
+        two_grant_stores(&config).await.expect("two grant stores")
+    };
+    give_way::exactly_64_are_kept_and_the_65th_drops_the_earliest(two().await).await;
+    give_way::the_callers_give_way_is_never_the_one_dropped(two().await).await;
 }
