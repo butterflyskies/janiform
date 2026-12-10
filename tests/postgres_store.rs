@@ -1948,3 +1948,90 @@ async fn a_remove_beside_a_put_that_replaced_its_row_deletes_the_new_row() {
         other => panic!("take after the remove answered {other:?}, not Unknown"),
     }
 }
+
+/// A take leaves a dead grant another call holds, and answers (janiform#106).
+/// A `revoke_subject` takes its principal's lock, then that principal's
+/// grants not yet revoked `FOR UPDATE`, a dead pending one among them. A
+/// take forgets dead grants before it takes its own locks: when that waited
+/// on the held row, a take whose principal the revocation then wanted made
+/// a deadlock, ended only by 40P01 after `deadlock_timeout`. A second
+/// connection here holds alice's dead pending grant as the revocation does;
+/// the take of bob's code answers while it is held and leaves the row, and
+/// a take after the hold ends forgets it.
+#[tokio::test]
+async fn a_take_leaves_a_dead_grant_another_call_holds() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    config.migrate().await.unwrap();
+    let store = config.grant_store().await.unwrap();
+    let t0 = 2_000_000_000;
+    let later = t0 + 86_400;
+    let code = |name: &str, subject: &str, t| CodeRecord {
+        digest: TokenDigest::of(name),
+        client_id: ClientId::new("c"),
+        redirect_uri: "https://client.test/cb".into(),
+        code_challenge: "c".repeat(43),
+        subject: SubjectId::new(subject),
+        issuer: IssuerId::new("https://idp.test"),
+        scope: vec!["read".into()],
+        resource: "https://app.test/mcp".into(),
+        expires_at: at(t + 120),
+        refresh_token: false,
+    };
+    let take = |name: &str, grant: &str, t| {
+        let (digest, grant) = (TokenDigest::of(name), GrantId::new(grant));
+        let store = &store;
+        async move { store.take_code(&digest, &grant, at(t)).await.unwrap() }
+    };
+    let grants_named = |grant: &'static str| {
+        let url = url.clone();
+        let schema = schema.clone();
+        async move {
+            let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM \"{schema}\".grants WHERE id = $1"
+            )))
+            .bind(grant.as_bytes())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Alice's pending grant, dead long before `later`.
+    let put = store.put_code(code("dead-code", "alice", t0), at(t0));
+    assert_eq!(put.await.unwrap(), CodePut::Stored);
+    let took = take("dead-code", "dead-grant", t0).await;
+    assert!(matches!(took, CodeTake::Fresh { .. }), "{took:?}");
+    for (name, subject) in [("bob-code", "bob"), ("carol-code", "carol")] {
+        let put = store.put_code(code(name, subject, later), at(later));
+        assert_eq!(put.await.unwrap(), CodePut::Stored);
+    }
+
+    // What revoke_all holds of alice's grants.
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    let mut held = conn.begin().await.unwrap();
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM \"{schema}\".grants WHERE state <> 2 ORDER BY id_h FOR UPDATE"
+    )))
+    .fetch_all(&mut *held)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "alice's pending grant, held");
+
+    let took = tokio::time::timeout(
+        Duration::from_secs(10),
+        take("bob-code", "bob-grant", later),
+    )
+    .await
+    .expect("the take answers while another call holds a dead grant");
+    assert!(matches!(took, CodeTake::Fresh { .. }), "{took:?}");
+    assert_eq!(grants_named("dead-grant").await, 1, "left while held");
+
+    held.commit().await.unwrap();
+    let took = take("carol-code", "carol-grant", later + 1).await;
+    assert!(matches!(took, CodeTake::Fresh { .. }), "{took:?}");
+    assert_eq!(grants_named("dead-grant").await, 0, "forgotten once free");
+}

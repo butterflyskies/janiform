@@ -193,23 +193,35 @@ async fn forget_dead_codes(c: &mut PgConnection, db: &Db, now: (i64, i32)) -> Re
 
 /// Forgets every grant a store may forget at `now` (D47), with its
 /// refresh tokens, as the memory store's `forget_dead_grants` does at each
-/// take.
+/// take. A row another call holds is left for a later call, as in
+/// [`forget_dead_codes`]: waiting on it here, before the take's own locks,
+/// would order this call against a `revoke_subject` that holds the
+/// principal's lock and waits on ours (janiform#106). A take's new grant
+/// has a fresh id, so a dead row left behind never meets its insert.
 async fn forget_dead_grants(c: &mut PgConnection, db: &Db, now: (i64, i32)) -> Result<(), Fail> {
-    sqlx::query(db.sql("DELETE FROM $S.grants WHERE (forget_s, forget_ns) <= ($1, $2)"))
-        .bind(now.0)
-        .bind(now.1)
-        .execute(&mut *c)
-        .await?;
+    sqlx::query(db.sql(
+        "DELETE FROM $S.grants WHERE id_h IN (SELECT id_h FROM $S.grants \
+         WHERE (forget_s, forget_ns) <= ($1, $2) FOR UPDATE SKIP LOCKED)",
+    ))
+    .bind(now.0)
+    .bind(now.1)
+    .execute(&mut *c)
+    .await?;
     Ok(())
 }
 
-/// Forgets the list's entries no longer live at `now`.
+/// Forgets the list's entries no longer live at `now`. A row another call
+/// holds is left for a later call: every read of the list skips an entry
+/// past its `until`.
 async fn forget_dead_entries(c: &mut PgConnection, db: &Db, now: (i64, i32)) -> Result<(), Fail> {
-    sqlx::query(db.sql("DELETE FROM $S.revocations WHERE (until_s, until_ns) <= ($1, $2)"))
-        .bind(now.0)
-        .bind(now.1)
-        .execute(&mut *c)
-        .await?;
+    sqlx::query(db.sql(
+        "DELETE FROM $S.revocations WHERE seq IN (SELECT seq FROM $S.revocations \
+         WHERE (until_s, until_ns) <= ($1, $2) FOR UPDATE SKIP LOCKED)",
+    ))
+    .bind(now.0)
+    .bind(now.1)
+    .execute(&mut *c)
+    .await?;
     Ok(())
 }
 
