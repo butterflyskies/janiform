@@ -778,6 +778,13 @@ release has to change.
 
 ### Breaks
 
+- `PostgresError::Backend`'s `code` is a `PostgresCode`, not a `String`
+  (#106). A host that matched on the text matches the variant instead:
+  `PostgresCode::Sqlstate(s)` for a server error (`s` is the five-character
+  SQLSTATE), `PostgresCode::TimedOut` for a call past its bound, and one
+  variant for each client-side kind. Its `Display` is the old text, so the
+  error's message and logs are unchanged.
+
 - Login and callback failures can emit `Error` with reason `pending_store`.
   A failed login write answers 503 without a cookie or redirect. A failed
   callback take answers 503 and keeps the login cookie, including when the

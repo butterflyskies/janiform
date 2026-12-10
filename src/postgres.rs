@@ -185,7 +185,7 @@ const ATTEMPTS: usize = 3;
 /// The `GrantStore` trait puts the bound on a store that can stall, and a
 /// connection whose server stops answering is one: the server's statement
 /// and lock timeouts do not end that wait (ADR-0012). An attempt past the
-/// bound is [`PostgresError::Backend`] with the code `timed out`, never an
+/// bound is [`PostgresError::Backend`] with [`PostgresCode::TimedOut`], never an
 /// answer of the contract and never run again, since its commit may have
 /// reached the server; its connection is closed, not returned to the
 /// pool. The server bounds the transaction too: each call sets its
@@ -239,7 +239,7 @@ pub enum PostgresError {
         /// The store operation, or `connect` or `migrate`.
         operation: &'static str,
         /// The SQLSTATE, or the kind of failure.
-        code: String,
+        code: PostgresCode,
     },
     /// The URL is not a Postgres connection URL sqlx can read.
     #[error("postgres store: the connection URL could not be read")]
@@ -793,30 +793,95 @@ impl Fail {
     }
 }
 
+/// What failed under a [`PostgresError::Backend`]: the SQLSTATE the
+/// server reported, or the kind of a failure on janiform's side of the
+/// connection. Never a value of the call, the URL or the server's
+/// message (invariant 54). Shown as `SQLSTATE 40001`, `io
+/// ConnectionRefused`, `pool timed out`, `decode an instant`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostgresCode {
+    /// The server reported an error with this SQLSTATE (`40001`).
+    Sqlstate(String),
+    /// The server reported an error with no SQLSTATE.
+    Database,
+    /// The connection's I/O failed.
+    Io(std::io::ErrorKind),
+    /// TLS failed.
+    Tls,
+    /// The server answered outside the protocol.
+    Protocol,
+    /// The connection could not be configured.
+    Configuration,
+    /// No pooled connection came within the pool's timeout.
+    PoolTimedOut,
+    /// The pool was closed.
+    PoolClosed,
+    /// The driver's worker crashed.
+    WorkerCrashed,
+    /// A row the statement must return was not there.
+    RowNotFound,
+    /// The driver could not decode a column.
+    Decode,
+    /// A value the store holds could not be read as what it names (`an
+    /// instant`, `a grant's state`).
+    Undecodable(&'static str),
+    /// The driver could not encode a value.
+    Encode,
+    /// A transaction could not begin.
+    BeginFailed,
+    /// The call ran past its bound ([`DEFAULT_POSTGRES_CALL_TIMEOUT`]).
+    TimedOut,
+    /// A failure of the driver of no kind above.
+    Other,
+}
+
+impl std::fmt::Display for PostgresCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PostgresCode::Sqlstate(code) => write!(f, "SQLSTATE {code}"),
+            PostgresCode::Database => f.write_str("database"),
+            PostgresCode::Io(kind) => write!(f, "io {kind:?}"),
+            PostgresCode::Tls => f.write_str("tls"),
+            PostgresCode::Protocol => f.write_str("protocol"),
+            PostgresCode::Configuration => f.write_str("configuration"),
+            PostgresCode::PoolTimedOut => f.write_str("pool timed out"),
+            PostgresCode::PoolClosed => f.write_str("pool closed"),
+            PostgresCode::WorkerCrashed => f.write_str("worker crashed"),
+            PostgresCode::RowNotFound => f.write_str("row not found"),
+            PostgresCode::Decode => f.write_str("decode"),
+            PostgresCode::Undecodable(what) => write!(f, "decode {what}"),
+            PostgresCode::Encode => f.write_str("encode"),
+            PostgresCode::BeginFailed => f.write_str("begin failed"),
+            PostgresCode::TimedOut => f.write_str("timed out"),
+            PostgresCode::Other => f.write_str("other"),
+        }
+    }
+}
+
 /// `fail` named for the host: the operation and a code, nothing more
 /// (invariant 54).
 fn backend(operation: &'static str, fail: Fail) -> PostgresError {
     let code = match fail {
         Fail::Refused(e) => return e,
-        Fail::Decode(what) => format!("decode {what}"),
-        Fail::TimedOut => "timed out".to_string(),
+        Fail::Decode(what) => PostgresCode::Undecodable(what),
+        Fail::TimedOut => PostgresCode::TimedOut,
         Fail::Sql(e) => match e {
             sqlx::Error::Database(e) => match e.code() {
-                Some(code) => format!("SQLSTATE {code}"),
-                None => "database".to_string(),
+                Some(code) => PostgresCode::Sqlstate(code.into_owned()),
+                None => PostgresCode::Database,
             },
-            sqlx::Error::Io(e) => format!("io {:?}", e.kind()),
-            sqlx::Error::Tls(_) => "tls".to_string(),
-            sqlx::Error::Protocol(_) => "protocol".to_string(),
-            sqlx::Error::Configuration(_) => "configuration".to_string(),
-            sqlx::Error::PoolTimedOut => "pool timed out".to_string(),
-            sqlx::Error::PoolClosed => "pool closed".to_string(),
-            sqlx::Error::WorkerCrashed => "worker crashed".to_string(),
-            sqlx::Error::RowNotFound => "row not found".to_string(),
-            sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => "decode".to_string(),
-            sqlx::Error::Encode(_) => "encode".to_string(),
-            sqlx::Error::BeginFailed => "begin failed".to_string(),
-            _ => "other".to_string(),
+            sqlx::Error::Io(e) => PostgresCode::Io(e.kind()),
+            sqlx::Error::Tls(_) => PostgresCode::Tls,
+            sqlx::Error::Protocol(_) => PostgresCode::Protocol,
+            sqlx::Error::Configuration(_) => PostgresCode::Configuration,
+            sqlx::Error::PoolTimedOut => PostgresCode::PoolTimedOut,
+            sqlx::Error::PoolClosed => PostgresCode::PoolClosed,
+            sqlx::Error::WorkerCrashed => PostgresCode::WorkerCrashed,
+            sqlx::Error::RowNotFound => PostgresCode::RowNotFound,
+            sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => PostgresCode::Decode,
+            sqlx::Error::Encode(_) => PostgresCode::Encode,
+            sqlx::Error::BeginFailed => PostgresCode::BeginFailed,
+            _ => PostgresCode::Other,
         },
     };
     PostgresError::Backend { operation, code }
@@ -1627,6 +1692,55 @@ mod tests {
         assert!(!Fail::Decode("x").retryable());
         assert!(!Fail::Sql(sqlx::Error::PoolTimedOut).retryable());
         assert!(!Fail::Sql(sqlx::Error::Protocol("40001".into())).retryable());
+    }
+
+    /// A failure reaches the host as a typed code, shown as the text the
+    /// code was before it was typed (janiform#106, item 5): a SQLSTATE
+    /// apart from a client-side kind of the same letters.
+    #[test]
+    fn a_backend_code_is_typed_and_shown_as_before() {
+        let code = |fail| match backend("op", fail) {
+            PostgresError::Backend { operation, code } => {
+                assert_eq!(operation, "op");
+                code
+            }
+            other => panic!("{other:?}"),
+        };
+        for (fail, typed, shown) in [
+            (
+                coded(Some("40001")),
+                PostgresCode::Sqlstate("40001".into()),
+                "SQLSTATE 40001",
+            ),
+            (coded(None), PostgresCode::Database, "database"),
+            (Fail::TimedOut, PostgresCode::TimedOut, "timed out"),
+            (
+                Fail::Decode("an instant"),
+                PostgresCode::Undecodable("an instant"),
+                "decode an instant",
+            ),
+            (
+                Fail::Sql(sqlx::Error::PoolTimedOut),
+                PostgresCode::PoolTimedOut,
+                "pool timed out",
+            ),
+            (
+                Fail::Sql(sqlx::Error::Io(
+                    std::io::ErrorKind::ConnectionRefused.into(),
+                )),
+                PostgresCode::Io(std::io::ErrorKind::ConnectionRefused),
+                "io ConnectionRefused",
+            ),
+            (
+                Fail::Sql(sqlx::Error::Protocol("40001".into())),
+                PostgresCode::Protocol,
+                "protocol",
+            ),
+        ] {
+            let got = code(fail);
+            assert_eq!(got, typed);
+            assert_eq!(got.to_string(), shown);
+        }
     }
 
     /// The server's bounds on a call's transaction are the call timeout.
