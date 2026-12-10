@@ -136,13 +136,22 @@ fn forget_columns(forget: Forget) -> Result<(Option<i64>, Option<i32>), Fail> {
     }
 }
 
-fn state_of(n: i16) -> Result<GrantState, Fail> {
-    match n {
-        0 => Ok(GrantState::Pending),
-        1 => Ok(GrantState::Active),
-        2 => Ok(GrantState::Revoked),
-        _ => Err(Fail::Decode("a grant's state")),
+/// A grant's `state` column (`schema.rs`): the one place its numbers are
+/// written. Every query binds a state from here; [`state_of`] reads one
+/// back by the same match.
+fn state_code(state: GrantState) -> i16 {
+    match state {
+        GrantState::Pending => 0,
+        GrantState::Active => 1,
+        GrantState::Revoked => 2,
     }
+}
+
+fn state_of(n: i16) -> Result<GrantState, Fail> {
+    [GrantState::Pending, GrantState::Active, GrantState::Revoked]
+        .into_iter()
+        .find(|state| state_code(*state) == n)
+        .ok_or(Fail::Decode("a grant's state"))
 }
 
 /// Takes the advisory lock on `key` of `kind` until the transaction ends.
@@ -392,11 +401,12 @@ async fn revoke(
         Some((state, until)) if state != GrantState::Revoked => {
             let entry = grant_entry(state, until, grant, now);
             sqlx::query(db.sql(
-                "UPDATE $S.grants SET state = 2, forget_s = $2, forget_ns = $3 WHERE id_h = $1",
+                "UPDATE $S.grants SET state = $4, forget_s = $2, forget_ns = $3 WHERE id_h = $1",
             ))
             .bind(&id_h)
             .bind(AT_ONCE.0)
             .bind(AT_ONCE.1)
+            .bind(state_code(GrantState::Revoked))
             .execute(&mut *c)
             .await?;
             if let Some(entry) = &entry {
@@ -437,9 +447,10 @@ async fn revoke_all(
     let column = by.column();
     let rows = sqlx::query(db.sql(&format!(
         "SELECT id, state, until_s, until_ns FROM $S.grants \
-         WHERE {column} = $1 AND state <> 2 ORDER BY id_h FOR UPDATE"
+         WHERE {column} = $1 AND state <> $2 ORDER BY id_h FOR UPDATE"
     )))
     .bind(key)
+    .bind(state_code(GrantState::Revoked))
     .fetch_all(&mut *c)
     .await?;
     let mut entries = Vec::new();
@@ -450,12 +461,13 @@ async fn revoke_all(
         entries.extend(grant_entry(state, until, &id, now));
     }
     sqlx::query(db.sql(&format!(
-        "UPDATE $S.grants SET state = 2, forget_s = $2, forget_ns = $3 \
-         WHERE {column} = $1 AND state <> 2"
+        "UPDATE $S.grants SET state = $4, forget_s = $2, forget_ns = $3 \
+         WHERE {column} = $1 AND state <> $4"
     )))
     .bind(key)
     .bind(AT_ONCE.0)
     .bind(AT_ONCE.1)
+    .bind(state_code(GrantState::Revoked))
     .execute(&mut *c)
     .await?;
     // A code issued before this step is never redeemed after it
@@ -689,9 +701,9 @@ const LIVE_CODES: &str = "SELECT \
 /// The live grants at `now` (D38, D47), of the principal and of the
 /// client, each count stopped at its cap.
 const LIVE_GRANTS: &str = "SELECT \
-     (SELECT pg_catalog.count(*) FROM (SELECT 1 FROM $S.grants WHERE principal_h = $1 AND state <> 2 \
+     (SELECT pg_catalog.count(*) FROM (SELECT 1 FROM $S.grants WHERE principal_h = $1 AND state <> $7 \
       AND (until_s IS NULL OR (until_s, until_ns) > ($3, $4)) LIMIT $5) a), \
-     (SELECT pg_catalog.count(*) FROM (SELECT 1 FROM $S.grants WHERE client_h = $2 AND state <> 2 \
+     (SELECT pg_catalog.count(*) FROM (SELECT 1 FROM $S.grants WHERE client_h = $2 AND state <> $7 \
       AND (until_s IS NULL OR (until_s, until_ns) > ($3, $4)) LIMIT $6) b)";
 
 async fn put_code(
@@ -838,6 +850,7 @@ async fn take_code(
         .bind(at.1)
         .bind(encode::limit(caps.grants))
         .bind(encode::limit(caps.client_grants()))
+        .bind(state_code(GrantState::Revoked))
         .fetch_one(&mut *c)
         .await?;
     let (by_principal, by_client): (i64, i64) = (col(&counts, 0)?, col(&counts, 1)?);
@@ -862,7 +875,7 @@ async fn take_code(
         "INSERT INTO $S.grants (id_h, id, client_id, client_h, issuer, subject, principal_h, \
          state, until_s, until_ns, ends_s, ends_ns, forget_s, forget_ns, scope, resource, \
          generation) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9, NULL, NULL, $10, $11, $12, $13, $14) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $15, $8, $9, NULL, NULL, $10, $11, $12, $13, $14) \
          ON CONFLICT (id_h) DO NOTHING",
     ))
     .bind(grant_key(grant.as_str()))
@@ -879,6 +892,7 @@ async fn take_code(
     .bind(encode::scope_text(&rec.scope))
     .bind(rec.resource.as_bytes())
     .bind(encode::count(generation)?)
+    .bind(state_code(GrantState::Pending))
     .execute(&mut *c)
     .await?
     .rows_affected();
@@ -938,7 +952,7 @@ async fn activate_grant(
     let (es, ens) = split_opt(ends)?;
     let (fs, fns) = forget_columns(grant_forget(GrantState::Active, Some(live_until), ends))?;
     sqlx::query(db.sql(
-        "UPDATE $S.grants SET state = 1, until_s = $2, until_ns = $3, ends_s = $4, \
+        "UPDATE $S.grants SET state = $8, until_s = $2, until_ns = $3, ends_s = $4, \
          ends_ns = $5, forget_s = $6, forget_ns = $7 WHERE id_h = $1",
     ))
     .bind(&id_h)
@@ -948,6 +962,7 @@ async fn activate_grant(
     .bind(ens)
     .bind(fs)
     .bind(fns)
+    .bind(state_code(GrantState::Active))
     .execute(&mut *c)
     .await?;
     Ok(GrantActivation::Activated)
@@ -1557,5 +1572,27 @@ impl GrantStore for PostgresGrantStore {
                 c, db, k
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The numbers the schema documents (`schema.rs`: 0 `Pending`, 1
+    /// `Active`, 2 `Revoked`), each read back as the state it was written
+    /// from, and any other refused.
+    #[test]
+    fn a_grant_state_is_written_and_read_by_the_schemas_numbers() {
+        for (state, n) in [
+            (GrantState::Pending, 0),
+            (GrantState::Active, 1),
+            (GrantState::Revoked, 2),
+        ] {
+            assert_eq!(state_code(state), n, "{state:?}");
+            assert_eq!(state_of(n).ok(), Some(state), "{n}");
+        }
+        assert!(state_of(3).is_err());
+        assert!(state_of(-1).is_err());
     }
 }
