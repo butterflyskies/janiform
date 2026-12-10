@@ -170,6 +170,18 @@ fn id_col(row: &PgRow, i: usize) -> Result<String, Fail> {
     Ok(encode::id_text(col::<Vec<u8>>(row, i)?)?)
 }
 
+/// The instant in columns `i` (seconds) and `i + 1` (nanoseconds) of
+/// `row`, as [`split`] wrote it: one index per instant, so its two halves
+/// are never paired by hand.
+fn instant_col(row: &PgRow, i: usize) -> Result<SystemTime, Fail> {
+    Ok(encode::join(col(row, i)?, col(row, i + 1)?)?)
+}
+
+/// The instant [`split_opt`] wrote in columns `i` and `i + 1`, or never.
+fn instant_opt_col(row: &PgRow, i: usize) -> Result<Option<SystemTime>, Fail> {
+    Ok(encode::join_opt(col(row, i)?, col(row, i + 1)?)?)
+}
+
 fn client_key(client: &str) -> Vec<u8> {
     key(Kind::Client, &[client])
 }
@@ -324,7 +336,7 @@ async fn write(c: &mut PgConnection, db: &Db, entries: &[Revocation]) -> Result<
 /// A list entry as [`write`] stored it.
 fn entry_of_row(row: &PgRow) -> Result<Revocation, Fail> {
     let kind: i16 = col(row, 0)?;
-    let until = encode::join(col(row, 6)?, col(row, 7)?)?;
+    let until = instant_col(row, 6)?;
     let text = |i: usize, what: &'static str| -> Result<String, Fail> {
         let bytes = col::<Option<Vec<u8>>>(row, i)?.ok_or(Fail::Decode(what))?;
         Ok(encode::id_text(bytes)?)
@@ -391,10 +403,7 @@ async fn revoke(
     .fetch_optional(&mut *c)
     .await?;
     let held = match row {
-        Some(row) => Some((
-            state_of(col(&row, 0)?)?,
-            encode::join_opt(col(&row, 1)?, col(&row, 2)?)?,
-        )),
+        Some(row) => Some((state_of(col(&row, 0)?)?, instant_opt_col(&row, 1)?)),
         None => None,
     };
     match held {
@@ -457,7 +466,7 @@ async fn revoke_all(
     for row in &rows {
         let id = GrantId::new(id_col(row, 0)?);
         let state = state_of(col(row, 1)?)?;
-        let until = encode::join_opt(col(row, 2)?, col(row, 3)?)?;
+        let until = instant_opt_col(row, 2)?;
         entries.extend(grant_entry(state, until, &id, now));
     }
     sqlx::query(db.sql(&format!(
@@ -551,15 +560,15 @@ async fn charge_issuance(
     .ok_or(Fail::Decode(
         "the issuance row, which schema version 1 makes",
     ))?;
-    let clock = encode::join_opt(col(&row, 0)?, col(&row, 1)?)?;
-    let deployment = encode::join_opt(col(&row, 2)?, col(&row, 3)?)?;
+    let clock = instant_opt_col(&row, 0)?;
+    let deployment = instant_opt_col(&row, 2)?;
     let held_share =
         sqlx::query(db.sql("SELECT full_s, full_ns FROM $S.issuance_shares WHERE key = $1"))
             .bind(&share_key)
             .fetch_optional(&mut *c)
             .await?;
     let held_share = match held_share {
-        Some(row) => Some(encode::join(col(&row, 0)?, col(&row, 1)?)?),
+        Some(row) => Some(instant_col(&row, 0)?),
         None => None,
     };
     let held_instance = sqlx::query(db.sql(
@@ -570,10 +579,7 @@ async fn charge_issuance(
     .fetch_optional(&mut *c)
     .await?;
     let (since, gave_way) = match held_instance {
-        Some(row) => (
-            encode::join_opt(col(&row, 0)?, col(&row, 1)?)?,
-            encode::join_opt(col(&row, 2)?, col(&row, 3)?)?,
-        ),
+        Some(row) => (instant_opt_col(&row, 0)?, instant_opt_col(&row, 2)?),
         None => (None, None),
     };
     let mut held = Charge {
@@ -838,7 +844,7 @@ async fn take_code(
         code_challenge: col(&row, 6)?,
         scope: encode::scope_parse(&col::<String>(&row, 7)?)?,
         resource: id_col(&row, 8)?,
-        expires_at: encode::join(col(&row, 9)?, col(&row, 10)?)?,
+        expires_at: instant_col(&row, 9)?,
         refresh_token: col(&row, 11)?,
     };
     let client_h: Vec<u8> = col(&row, 12)?;
@@ -994,10 +1000,10 @@ async fn refresh(
     let Some(row) = row else {
         return Ok(None);
     };
-    let Some(ends) = encode::join_opt(col(&row, 9)?, col(&row, 10)?)? else {
+    let Some(ends) = instant_opt_col(&row, 9)? else {
         return Ok(None);
     };
-    let expires = encode::join(col(&row, 7)?, col(&row, 8)?)?;
+    let expires = instant_col(&row, 7)?;
     Ok(Some(RefreshView {
         grant: GrantId::new(id_col(&row, 0)?),
         client_id: ClientId::new(id_col(&row, 1)?),
@@ -1034,12 +1040,12 @@ async fn rotate_refresh(
     let Some(row) = row else {
         return Ok(RefreshRotation::Unknown);
     };
-    let expires = encode::join(col(&row, 0)?, col(&row, 1)?)?;
+    let expires = instant_col(&row, 0)?;
     let used: bool = col(&row, 2)?;
     let id = GrantId::new(id_col(&row, 3)?);
     let state = state_of(col(&row, 4)?)?;
-    let until = encode::join_opt(col(&row, 5)?, col(&row, 6)?)?;
-    let ends = encode::join_opt(col(&row, 7)?, col(&row, 8)?)?;
+    let until = instant_opt_col(&row, 5)?;
+    let ends = instant_opt_col(&row, 7)?;
     let id_h: Vec<u8> = col(&row, 9)?;
     // A used token: its grant is revoked in this step, whether or not the
     // token has expired (invariant 20); past the grant's end nothing is
@@ -1110,10 +1116,7 @@ async fn issue_service(
     .fetch_optional(&mut *c)
     .await?;
     let (generation, held) = match row {
-        Some(row) => (
-            col::<i64>(&row, 0)?,
-            encode::join_opt(col(&row, 1)?, col(&row, 2)?)?,
-        ),
+        Some(row) => (col::<i64>(&row, 0)?, instant_opt_col(&row, 1)?),
         None => (0, None),
     };
     let raised = held.map_or(live_until, |u| u.max(live_until));
@@ -1153,7 +1156,7 @@ async fn revoke_subject(
     .fetch_one(&mut *c)
     .await?;
     let generation = encode::uncount(col(&row, 0)?)?;
-    let live_until = encode::join_opt(col(&row, 1)?, col(&row, 2)?)?;
+    let live_until = instant_opt_col(&row, 1)?;
     if let Some(until) = live_until.filter(|until| now < *until) {
         entries.push(Revocation::Subject {
             issuer: issuer.clone(),
