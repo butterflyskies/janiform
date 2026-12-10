@@ -178,7 +178,9 @@ pub(super) async fn consent_keyed_by_all_four([a, b]: [Arc<dyn GrantStore>; 2]) 
         (("i", "s", "a", "bc"), ("i", "s", "ab", "c")),
         (("i", "s", "a|b", "c"), ("i", "s", "a", "b|c")),
         (("i", "s/c", "x", "r"), ("i", "s", "c/x", "r")),
+        (("i\0s", "c", "x", "r"), ("i", "s\0c", "x", "r")),
         (("i", "s\0c", "x", "r"), ("i", "s", "c\0x", "r")),
+        (("i", "s", "a\0b", "c"), ("i", "s", "a", "b\0c")),
         (("i", "s c", "x", "r"), ("i", "s", "c x", "r")),
     ] {
         put(&*a, first, &["one"]).await?;
