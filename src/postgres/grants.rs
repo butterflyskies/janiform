@@ -408,17 +408,33 @@ async fn revoke(
     }
 }
 
-/// Revokes every unrevoked grant whose `column` (`principal_h` or
-/// `client_h`) is `key`, under their row locks, taken in one order, and
-/// forgets that principal's or client's codes not yet taken. Answers the
-/// entries to write.
+/// Which column names a grant's or a code's owner.
+#[derive(Clone, Copy)]
+enum Owner {
+    Principal,
+    Client,
+}
+
+impl Owner {
+    fn column(self) -> &'static str {
+        match self {
+            Owner::Principal => "principal_h",
+            Owner::Client => "client_h",
+        }
+    }
+}
+
+/// Revokes every unrevoked grant whose owner, of `by`, is `key`, under
+/// their row locks, taken in one order, and forgets that principal's or
+/// client's codes not yet taken. Answers the entries to write.
 async fn revoke_all(
     c: &mut PgConnection,
     db: &Db,
-    column: &str,
+    by: Owner,
     key: &[u8],
     now: SystemTime,
 ) -> Result<Vec<Revocation>, Fail> {
+    let column = by.column();
     let rows = sqlx::query(db.sql(&format!(
         "SELECT id, state, until_s, until_ns FROM $S.grants \
          WHERE {column} = $1 AND state <> 2 ORDER BY id_h FOR UPDATE"
@@ -1096,7 +1112,7 @@ async fn revoke_subject(
     let principal_h = principal_key(issuer.as_str(), subject.as_str());
     lock(c, db, Kind::Principal, &principal_h).await?;
     forget_dead_entries(c, db, split(now)?).await?;
-    let mut entries = revoke_all(c, db, "principal_h", &principal_h, now).await?;
+    let mut entries = revoke_all(c, db, Owner::Principal, &principal_h, now).await?;
     let row = sqlx::query(db.sql(
         "INSERT INTO $S.subjects AS s (principal_h, generation) \
          VALUES ($1, 1) ON CONFLICT (principal_h) DO UPDATE \
@@ -1132,7 +1148,7 @@ async fn revoke_client(
     let client_h = client_key(client.as_str());
     lock(c, db, Kind::Client, &client_h).await?;
     forget_dead_entries(c, db, split(now)?).await?;
-    let entries = revoke_all(c, db, "client_h", &client_h, now).await?;
+    let entries = revoke_all(c, db, Owner::Client, &client_h, now).await?;
     write(c, db, &entries).await?;
     Ok(entries)
 }
@@ -1212,7 +1228,6 @@ async fn consent(c: &mut PgConnection, db: &Db, k: &[u8]) -> Result<Option<Vec<S
     Ok(scope.as_deref().map(encode::scope_parse).transpose()?)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn put_consent(
     c: &mut PgConnection,
     db: &Db,
@@ -1221,11 +1236,11 @@ async fn put_consent(
     client: &ClientId,
     resource: &str,
     scope: &[String],
-    update: &str,
 ) -> Result<(), Fail> {
-    sqlx::query(db.sql(&format!(
-        "INSERT INTO $S.consents (key, scope) VALUES ($1, $2) ON CONFLICT (key) {update}"
-    )))
+    sqlx::query(db.sql(
+        "INSERT INTO $S.consents (key, scope) VALUES ($1, $2) \
+         ON CONFLICT (key) DO UPDATE SET scope = EXCLUDED.scope",
+    ))
     .bind(consent_key(issuer, subject, client, resource))
     .bind(encode::scope_text(scope))
     .execute(&mut *c)
@@ -1492,14 +1507,7 @@ impl GrantStore for PostgresGrantStore {
         let db = &self.db;
         Box::pin(async move {
             call!(db, "put_consent", Mode::Write, |c| put_consent(
-                c,
-                db,
-                issuer,
-                subject,
-                client,
-                resource,
-                scope,
-                "DO UPDATE SET scope = EXCLUDED.scope"
+                c, db, issuer, subject, client, resource, scope
             ))
         })
     }
