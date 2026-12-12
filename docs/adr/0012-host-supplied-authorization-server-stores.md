@@ -30,8 +30,9 @@ admission caps in `MemoryGrantStore` (`with_caps`, defaults
 `DEFAULT_CODE_CAP` per client and `DEFAULT_GRANT_CAP`;
 `with_principal_code_cap`, default `DEFAULT_PRINCIPAL_CODE_CAP`, the
 codes one principal may hold at one client, far below the client's,
-D54), and the browser-leg table
-in process (`src/consent.rs`). `put_code` takes `now`, which the design
+D54), and the browser-leg table,
+then in process (`src/consent.rs`) and now in the pending store (the
+janiform#147 note below). `put_code` takes `now`, which the design
 did not name, so the store can tell which codes are live. A `Pending`
 grant counts toward the cap of live grants (D38, proposed), and no grant
 counts past its bound (D47, below). Their tests
@@ -65,6 +66,20 @@ its own, `sqlite`, on by default (ADR-0019 D78): `SqliteGrantStore` and
 `SqliteSigningKeyStore` in one file, made from `SqliteConfig`, their
 contract tests run in CI with no service. The two traits stay
 backend-neutral, and a host picks a backend per store.
+
+**Status note, janiform#147, not an amendment of the decisions below,**
+added on 2026-12-12 (janiform#201): D3's browser-leg state no longer
+stays in process. [ADR-0024](0024-pending-state-in-the-store.md),
+accepted on 2026-12-03 and built (janiform#150 to #158), puts pending
+authorizations, with pending logins, in a pending store every handle
+that shares it reads, so `/authorize`, the callback's bind, the
+consent page and the consent answer can each reach any instance. D3
+below, the alternative "Pending authorization requests in the store
+too", and the Consequence that multi-instance hosts need sticky
+sessions for the authorization's browser leg record the decision of
+the time; the in-process table and the sticky-session caveat are
+superseded by ADR-0024, not current. Codes still go to the grant
+store, as D3 says.
 
 ## Context
 As an authorization server (see [the design](../authorization-server.md)),

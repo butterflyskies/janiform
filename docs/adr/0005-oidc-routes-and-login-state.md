@@ -3,6 +3,17 @@
 ## Status
 Accepted
 
+**Status note, janiform#147, not an amendment of the decision below,**
+added on 2026-12-12 (janiform#201): login state no longer lives in a
+table in each instance's process. [ADR-0024](0024-pending-state-in-the-store.md),
+accepted on 2026-12-03 and built (janiform#150 to #158), puts pending
+logins in a pending store every handle that shares it reads, so a
+login started on one instance finishes on any other, and no
+multi-instance host needs sticky routing for it. The alternative
+"A host-supplied login-state store now", below, records the reasons
+of the time: its in-process table and its sticky-session caveat for
+multi-instance hosts are superseded, not current.
+
 ## Context
 Janiform signs users in with the OpenID Connect authorization code flow
 ([OIDC Core 1.0, section 3.1](https://openid.net/specs/openid-connect-core-1_0.html#CodeFlowAuth))
