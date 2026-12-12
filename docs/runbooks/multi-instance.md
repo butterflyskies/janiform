@@ -122,8 +122,9 @@ composed.
    raises the floor to 5, since a release before it could put one with
    none: a release before version 5 is refused a version-5 schema, and
    every instance is stopped before version 5's `migrate`. A pending
-   authorization made before the upgrade is refused after it, and the
-   person starts the sign-in again. A breaking version
+   authorization made before the upgrade is a failed store call after
+   it (503, `pending_store`) and holds its slot under the cap until its
+   `expires_at`; the person starts the sign-in again. A breaking version
    raises the floor, and its changelog entry says so. A store reads the
    floor when it connects, not after: an instance already running does
    not see a floor raised under it, so stop every instance before a
@@ -337,7 +338,9 @@ instance can stop at once, with its `/login`, `/callback`,
 `/authorize`, consent and `/token` traffic moved to the others. A
 deploy that moves the schema to a version that raises the floor stops
 every instance first (item 2); a pending authorization made before
-version 5's `migrate` is refused after it, and the person starts again.
+version 5's `migrate` is a failed store call after it (503,
+`pending_store`) and holds its slot under the cap until its
+`expires_at`; the person starts again.
 
 A deploy that narrows a client (a scope or resource taken from it)
 governs new requests at once, on each instance as it takes the new
