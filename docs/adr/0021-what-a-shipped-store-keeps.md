@@ -29,7 +29,8 @@ the stored generation; a store that cannot be read fails the check, as
 before; probes gate only the replacements made through the handle that
 holds them, in its process. The export (P5, proposed in
 [ADR-0023](0023-backup-export.md)) and D93's pending logins and
-authorizations are not built.
+authorizations were not built then; D93 is built since (the
+janiform#147 note below).
 
 **Status note, janiform#122, not an amendment of the decisions below:**
 the lookup by person (D90, card P2) is built as
@@ -78,7 +79,17 @@ decided in [ADR-0024](0024-pending-state-in-the-store.md), accepted on
 2026-12-03: a fifth trait for both kinds of pending row, a cap per kind
 counted across the deployment, a lifetime every store call enforces by
 removing the dead rows, and a 503 with nobody sent on when a row cannot
-be written, with a checked model as its executable part. Not built.
+be written, with a checked model as its executable part. Built
+(janiform#150 to #158): `PendingStore`, with its memory, SQLite and
+Postgres stores, its contract suite and the model as its oracle, and
+`/login`, the callback, `/authorize` and the consent routes on it, so
+any instance sharing one pending store finishes a flow another
+started, with no sticky routing. Both SQL backends gained it as schema
+version 4, which only adds and keeps the floor at 3, and version 5,
+which gives each pending authorization its creation time and raises
+the floor to 5 (D91). `MAX_PENDING_LOGINS` and
+`MAX_PENDING_AUTHORIZATIONS` are the stores' default caps, counted
+across every instance sharing a store.
 
 One rule runs under all of it: until janiform is announced and
 recorded as live, a change breaks nothing for anyone, because

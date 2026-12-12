@@ -1,12 +1,20 @@
 # ADR-0024: Pending logins and pending authorizations in the store: one pending store, a deployment-wide cap, a lifetime the store enforces, and no start on a failed write
 
 ## Status
-Accepted (janiform#147), on 2026-12-03. Q4 amended on 2026-12-03
+Accepted (janiform#147), on 2026-12-03. **Built** (janiform#147's
+slices, #150 to #158). Q4 amended on 2026-12-03
 (janiform#150): a row's fields are public, and `Bound` carries the row.
 Q4 amended again on 2026-12-07 (janiform#156): a pending authorization
 carries its creation time and the issuer of the composition that created
 it, and is keyed by that issuer and its id together.
-The trait and its memory store are built (janiform#150), and the
+What built it: the trait and its memory store (janiform#150, PR #159),
+the contract suite (#151, PR #160), the model as its oracle (#152, PR
+#163), the SQLite store (#153, PR #162), the Postgres store (#154, PR
+#168), the login and callback on the store (#155, PR #164), the
+authorization routes on it and schema version 5 (#156, PR #179), a
+model test of the routes on three handles sharing one store (#157, PR
+#198), and the runbook without sticky routing (#158).
+In detail: the trait and its memory store are built (janiform#150), and the
 contract suite, `pending_store_contract`, which the memory store passes
 (janiform#151), the model as that suite's oracle,
 `tests/pending_store_model.rs`, which the memory store agrees with
@@ -25,7 +33,11 @@ that issuer and its id together, so in a store every composition of a
 host shares it stays with that composition (D3): another composition's
 consent page and answer, handed the same id, find nothing. The Postgres
 store, `PostgresPendingStore`, is built too (#168, at Postgres schema
-version 4), and both SQL stores hold schema version 5.
+version 4), and both SQL stores hold schema version 5. The routes on
+three handles sharing one store agree with the model
+(`tests/pending_model.rs`, janiform#157), and the multi-instance
+runbook has lost its sticky-routing rule (janiform#158), as the
+Consequences below said it would once this was built.
 ADR-0021 D93 is **Decided**: pending logins and pending authorizations
 move from each instance's memory into the stores, so any instance can
 finish a flow another started. D93 left three answers to the design
