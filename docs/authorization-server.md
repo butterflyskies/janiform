@@ -348,14 +348,16 @@ From here on, a refusal redirects to that URI with `error`, the request's
 6. Every requested scope is declared; otherwise `invalid_scope` (D10). No
    `scope` gives the declared default (D9).
 
-The request is then held as a pending authorization in a bounded
-in-process table (**Decided (D3)**), keyed by a 256-bit random id, bound
-to the browser by a `__Host-janiform_authorize` cookie with the
-attributes of ADR-0005, and alive for `LOGIN_TTL`. The table has a bound
-like `MAX_PENDING_LOGINS`, never evicts a live entry early, and answers
-503 when full. The table, and so its bound, is per instance: the browser
-leg needs sticky routing, as login does (janiform#31 lists what running
-without it would need).
+The request is then held as a pending authorization (**Decided (D3)**),
+keyed by a 256-bit random id, bound to the browser by a
+`__Host-janiform_authorize` cookie with the attributes of ADR-0005, and
+alive for `LOGIN_TTL`. D3 held it in a bounded in-process table; as
+built (ADR-0021 D93, ADR-0024; janiform#156), it is a row of the
+handle's pending store, which every instance of a deployment shares, so
+the browser leg needs no sticky routing, and neither does login. The
+store's cap, `MAX_PENDING_AUTHORIZATIONS` by default, as
+`MAX_PENDING_LOGINS` is for logins, counts the whole deployment, never
+evicts a live row early, and `/authorize` answers 503 at it.
 
 **Who is signing in.** If the request carries a live janiform session
 cookie, its principal is used (**Decided (D18)**: it is the same person
@@ -1172,7 +1174,8 @@ impl Scopes {
 
 ADR-0012 records this (**Decided (D2)**: two traits, `GrantStore` and
 `SigningKeyStore`, with one compare-and-set vocabulary; **Decided
-(D3)**: the browser leg in process). Both traits follow the existing
+(D3)**: the browser leg in process, moved to a pending store of its own
+by ADR-0021 D93 and ADR-0024, as built). Both traits follow the existing
 seams: `Send + Sync + 'static`, methods returning `BoxFut`, held as
 `Arc<dyn ...>`, added to `tests/dyn_compat.rs`.
 
@@ -1485,8 +1488,8 @@ store can meet the contract with a transaction around a conditional
 `UPDATE ... WHERE used = false` and a check of the affected row count.
 
 Pre-registered clients are a value, not a store (ADR-0016, D15). The
-pending-authorization table is in process (D3), and so per instance
-(janiform#31).
+pending authorizations, in process under D3, are in the pending store
+as built (ADR-0024), shared by every instance (janiform#31).
 
 ## Audit
 
@@ -2057,11 +2060,13 @@ that bear on it. A row with no test yet is marked open.
   beside it, from its next issuance (invariant 10), and
   stops janiform's validators accepting it at their next reload; remote
   validators stop at their next refetch.
-- **Denial of service, storage.** The pending-authorization table is
-  bounded, as ADR-0005's is, so a flood at `/authorize` cannot grow
-  janiform's memory past the cap. The cap is per instance (janiform#31).
-- **Denial of service, availability.** The cap bounds memory, not
-  availability. A flood at `/authorize` fills the table, entries are
+- **Denial of service, storage.** The pending authorizations are
+  bounded, as pending logins are, so a flood at `/authorize` cannot grow
+  the pending store past the cap. The cap counts the whole deployment,
+  not each instance (ADR-0024 Q1).
+- **Denial of service, availability.** The cap bounds the store, not
+  availability. A flood at `/authorize`, at any instance, fills the
+  deployment's cap, rows are
   never evicted early, and real sign-ins then get 503 until the flood's
   entries reach `LOGIN_TTL`. `/login` behaves the same today (ADR-0005).
   The defence is rate limiting at the host's edge, which hosts facing the
@@ -2460,7 +2465,7 @@ mapped yet.
 |---|---|---|---|---|
 | D1 | Which principal does an issued token name? | **Decided:** the same principal as the person's session (upstream subject and issuer, via a signed `jf_idp` claim naming a configured upstream); for service accounts `sub` = `client_id`, no `jf_idp`, no `client:` prefix; `jf_idp` ignored in external mode | ADR-0017 |
 | D2 | One store trait or two? | **Decided:** two, `GrantStore` and `SigningKeyStore`, with one compare-and-set vocabulary across both | ADR-0012 |
-| D3 | Where does the browser leg's state live? | **Decided:** in process, bounded, cookie-bound, like pending logins; codes and grants in the store, under admission caps | ADR-0012 |
+| D3 | Where does the browser leg's state live? | **Decided:** in process, bounded, cookie-bound, like pending logins; codes and grants in the store, under admission caps. As built since: pending authorizations and pending logins in the pending store every instance shares, under a cap counted across the deployment (ADR-0021 D93, ADR-0024) | ADR-0012; ADR-0024 |
 | D4 | Signing algorithm | **Decided:** Ed25519 only, through openidconnect's existing signer | ADR-0014 |
 | D5 | Who rotates keys? | **Decided:** Janiform, lazily at issuance on the ring read from the store, compare-and-set; plus a host call for immediate rotation, seen by every instance's next issuance | ADR-0014 |
 | D6 | Default lifetimes | **Decided:** Access 5 min, code 120 s (D51; was 60 s), refresh 7 d, grant 30 d, rotation 6 h (as Dex's default), publish lead 1 h | Access tokens |

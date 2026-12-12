@@ -19,7 +19,9 @@ hold several. An ADR whose status is Proposed can still describe built
 behaviour; the label follows main, not the ADR's status line.
 
 Baseline: main `cfb84bf`, with [ADR-0021][store-design] and
-[ADR-0019][sqlite-design] as merged there. Janiform is prerelease:
+[ADR-0019][sqlite-design] as merged there; the pending store in OP-05,
+OP-06 and OP-11 is read at main `9a990d6`, after
+[ADR-0024](adr/0024-pending-state-in-the-store.md) was built. Janiform is prerelease:
 there are no users until a live announcement and record explicitly change
 that status. A story here is not a release gate or a claim that a test passes.
 The gap map remains [issue #90][gap-map]; story ids are references, not a
@@ -175,23 +177,22 @@ credential.
 **Story:** As an operator, I want an admitted login or consent flow to finish
 on another healthy instance without unexplained intermittent failures.
 
-**Current contract:** Pending state is instance-local; browser continuations
-need affinity. Drain new flows while preserving already-admitted callbacks
-and consent submissions. A lost pending flow cannot be authenticated by
-retrying its consumed callback.
-
-**Decided, unbuilt:** Pending logins and authorizations move into the
-stores, and the sticky-routing rule goes when that is built, not before
-(D93).
-
-**Open:** the three answers D93 requires of the design that builds it: a
-bound on pending rows and what `/login` and `/authorize` answer at it, a
-lifetime the store enforces, and what both routes do when the store
-cannot be written; and, as D93 proposes, a single-use take of a pending
-row at each transition. A signed or encrypted cookie alone is not a
-consume-once mechanism.
+**Current contract:** Pending logins and pending authorizations live in
+the handle's `PendingStore` (D93, built as ADR-0024; janiform#155,
+#156). Given one store every instance shares, on Postgres or in a
+SQLite file across restarts, a flow started on one instance finishes on
+any instance and survives a restart, with no sticky routing. Each
+pending row is taken once, by its callback or its consent answer. The
+store caps each kind across the whole deployment and answers 503 at
+the cap, removes dead rows on every call, and a route whose store call
+fails answers 503 and sends nobody on (ADR-0024 Q1 to Q3). On the
+default memory store, pending state is still one process's and is lost
+when it stops. A lost pending flow cannot be authenticated by retrying
+its consumed callback.
 
 **Evidence:** [ADR-0005](adr/0005-oidc-routes-and-login-state.md),
+[ADR-0024](adr/0024-pending-state-in-the-store.md),
+[runbook: before the first deploy](runbooks/multi-instance.md#before-the-first-deploy),
 [runbook: rolling deploy](runbooks/multi-instance.md#rolling-deploy),
 [store design, D93][store-design].
 
@@ -208,11 +209,10 @@ restart; the memory stores do not. A host may still mix backends, so a
 durable grant store beside a memory session store leaves sessions volatile.
 A session store is given the digest of the cookie, never its value (D92);
 that protects stored session lookup material, and does not make a backup
-that holds the signing keys' private seeds harmless. Pending logins and pending authorizations stay in each instance's memory
-and are lost when it stops (OP-05).
-
-**Decided, unbuilt:** pending logins and pending authorizations move into
-the stores (D93).
+that holds the signing keys' private seeds harmless. Pending logins and
+pending authorizations are a fifth store, `PendingStore`, shipped the
+same three ways: on SQLite and Postgres they survive a restart, until
+each dies at `LOGIN_TTL`; in memory they do not (D93, ADR-0024; OP-05).
 
 **Evidence:** [README: status](../README.md#status),
 [store design, D90, D92 and D93][store-design],
@@ -338,12 +338,12 @@ On the shipped session and policy stores, an unreachable session store
 resolves no cookie session, so every request that needs one gets 401 and
 no sign-in completes, and an unreachable policy store fails every check
 with no decision (ADR-0022 D95, D96); a host on its own session store
-keeps it. Never interpret every 401 as proof that the user's session
-expired.
-
-**Open:** the outage answers of the pending-flow stores D93 decides on
-(OP-05); do not extrapolate grant, key, session or policy behaviour to
-them.
+keeps it. On the shipped pending store, an outage answers 503 at `/login`,
+`/callback`, `/authorize`, the consent page and the consent answer,
+each audited `pending_store`, and sends nobody on; a callback or
+consent answer whose take failed keeps its cookie, so a retry can
+finish (ADR-0024 Q3; OP-05). Never interpret every 401 as proof that
+the user's session expired.
 
 **Evidence:** [runbook: store outage](runbooks/multi-instance.md#the-store-is-unavailable),
 [ADR-0014](adr/0014-signing-key-rotation.md),
