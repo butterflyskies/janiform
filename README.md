@@ -180,15 +180,16 @@ planned, meaning it is designed or tracked and does not exist on `main`.
 | Durable (SQLite and Postgres) stores for sessions and policies: sessions keyed by the cookie's digest, and the policy store's write side | built | #108, ADR-0021, ADR-0022 |
 | A lookup of a person's sessions by issuer and subject, answering digests a host revokes one by one (card P2) | built | #122, ADR-0021 D90 |
 | Revoking a person ends their sessions too (`revoke_subject`) | planned | ADR-0020, ADR-0021 D90 |
-| Pending logins and pending authorizations in the stores | planned | ADR-0021 D93 |
+| Pending logins and pending authorizations in the stores: one pending store every instance shares, so no route needs sticky routing | built | #147, ADR-0021 D93, ADR-0024 |
 | Backup: export and import over the store traits, which also moves an instance between backends | planned | #109, ADR-0023 |
 | An owner task that refreshes each key set | planned | #50, ADR-0018 |
 | Authorization server, increment 7: mTLS and certificate-bound tokens | planned | authorization-server.md |
 | A management API and admin router | planned | #90, ADR-0020 |
 
-All four stores (sessions, policies, grants, signing keys) sit behind
-traits, and janiform ships each in memory, in an embedded SQLite file
-behind `sqlite`, and on Postgres behind `postgres` (ADR-0021 D90).
+All five stores (sessions, policies, grants, signing keys, and pending
+logins and authorizations) sit behind traits, and janiform ships each in
+memory, in an embedded SQLite file behind `sqlite`, and on Postgres
+behind `postgres` (ADR-0021 D90, ADR-0024).
 
 The repository is to be public, at
 [github.com/butterflyskies/janiform](https://github.com/butterflyskies/janiform).
@@ -258,6 +259,10 @@ The repository is to be public, at
   - [0023](docs/adr/0023-backup-export.md): backup export and import
     over the store traits, the same on every backend, with private keys
     and sessions left out unless asked.
+  - [0024](docs/adr/0024-pending-state-in-the-store.md): pending logins
+    and pending authorizations in one pending store, with a cap counted
+    across the deployment, a lifetime the store enforces, and no start
+    on a failed write.
 - [`docs/operator-stories.md`](docs/operator-stories.md): operator tasks,
   failure and recovery outcomes, and the decisions still needed before
   those outcomes can be promised.

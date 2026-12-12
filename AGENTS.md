@@ -549,11 +549,12 @@ docs/runbooks/    operator and integrator runbooks, one per deployment shape
 docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (proposed, #25);
                   ADR-0019 to ADR-0023 (proposed: the SQLite store, the management
                   surface, what a shipped store keeps, the policy store's write side,
-                  backup export and import); ADR-0024 (accepted; the trait, its
-                  memory store, its contract suite, the model as its oracle, the
-                  SQLite and Postgres stores, the OIDC routes and the
-                  authorization routes are built:
-                  pending logins and authorizations in the store)
+                  backup export and import); ADR-0024 (accepted and built,
+                  #150 to #158: pending logins and authorizations in one
+                  pending store every instance shares, so no route needs
+                  sticky routing; the trait, its memory, SQLite and Postgres
+                  stores, its contract suite, the model as its oracle, and the
+                  OIDC and authorization routes on it)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),
                   no dependencies and none on janiform; tests/checked.rs runs it
