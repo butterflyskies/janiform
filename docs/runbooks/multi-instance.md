@@ -3,11 +3,11 @@
 **Status: not yet supported for production:** the authorization server
 this page deploys is built through increment 6b of #25, and CI runs the
 Postgres store's contract tests against Postgres 18 (increment 6, D30).
-ADR-0021 D93 is built (janiform#155, #156; ADR-0024): given one shared
-pending store, pending logins and pending authorizations live in it, and
-any instance can finish a flow another started. On the default memory
-pending store they live in the memory of the instance that started
-them, and sticky routing is then still required (item 1 below). This runbook
+ADR-0021 D93 is built (janiform#155, #156; ADR-0024): pending logins
+and pending authorizations live in one pending store every instance
+shares, `PostgresPendingStore` at schema version 5, so any instance can
+finish a flow another started, and no route needs sticky routing
+(item 1 below). This runbook
 describes deploying janiform's authorization server ([the #25
 design](../authorization-server.md)) as merged to `main` with #30
 (`9f435eb`). Every type and setting name is provisional. Where this page
@@ -49,7 +49,11 @@ is the integrator's choice; the "Who" column below gives a recommendation.
 
 N instances of one host application, each embedding janiform with its own
 issuer, behind one load balancer, sharing one `GrantStore` and one
-`SigningKeyStore` (ADR-0012). Clients reach every instance at the same
+`SigningKeyStore` (ADR-0012), one `PendingStore` (ADR-0024), and, for
+cookie sessions and checks, one `SessionStore` and one `PolicyStore`
+(ADR-0021 D90): on Postgres, all five in one schema at schema version 5
+(`POSTGRES_SCHEMA_VERSION`). The load balancer may send any request to
+any instance. Clients reach every instance at the same
 issuer URL. That URL has a path (`https://example.com/oauth`): `compose`
 refuses a root issuer with a named `ConfigError` (D19b), and a path that
 is or begins the redirect URL's path or a same-origin resource's
@@ -59,21 +63,28 @@ composed.
 
 ## Before the first deploy
 
-1. **One pending store for the browser legs, or sticky routing.** A
-   pending login (ADR-0005) and a pending authorization (D3) live in the
-   handle's `PendingStore` (ADR-0024). Give every instance the one
-   shared store (`Janiform::with_pending_store` with
-   `PostgresConfig::pending_store()`), and `/login`, `/callback`,
-   `/authorize` and `/consent` may reach any instance. On the default
-   memory pending store they live in the memory of the instance that
-   started them, so those routes must reach the same instance for one
-   browser (janiform#31, items 1 to 3): bind the route to the session or
-   login cookie. `/token`, `/revoke`, `/jwks`, the metadata documents
-   and the protected resource need no stickiness either way. Every
-   instance composes the same issuer: a pending authorization is keyed
-   by its composition's issuer, so one issuer is one composition, and
-   any instance composing it can finish what another accepted
-   (ADR-0024 Q4).
+1. **One pending store for the browser legs.** A pending login
+   (ADR-0005) and a pending authorization (D3) live in the handle's
+   `PendingStore` (ADR-0024). Give every instance the one shared
+   store: `Janiform::with_pending_store` with the store from
+   `PostgresConfig::pending_store()`, `PostgresPendingStore`, in the
+   same schema as the other stores. Then `/login`, `/callback`,
+   `/authorize`, the consent page and the consent answer may each
+   reach any instance, and no route needs sticky routing: a sign-in or
+   an authorization started on one instance is shown, answered and
+   finished on whichever instance the next request reaches (janiform#31,
+   items 1 to 3, closed by ADR-0021 D93). The handle's default pending
+   store is a `MemoryPendingStore`, which holds its rows in one
+   process: an instance left on it answers a callback or consent answer
+   that another instance started as unknown (400, `unknown_state` or
+   `pending_unknown`), so no instance of this deployment keeps the
+   default. Every instance composes the same issuer: a pending
+   authorization is keyed by its composition's issuer, so one issuer is
+   one composition, and any instance composing it can finish what
+   another accepted (ADR-0024 Q4). Set the same caps on every
+   instance's pending store, as on its grant store: each `put` counts
+   the live rows of its kind in the whole store against the caps of the
+   handle that calls it (`with_caps`, below).
 2. **A store that keeps the contract.** The reference backend is
    Postgres, built in increment 6 behind the `postgres` feature
    (`PostgresConfig`, `PostgresGrantStore`, `PostgresSigningKeyStore`),
@@ -111,8 +122,9 @@ composed.
    raises the floor to 5, since a release before it could put one with
    none: a release before version 5 is refused a version-5 schema, and
    every instance is stopped before version 5's `migrate`. A pending
-   authorization made before the upgrade is refused after it, and the
-   person starts the sign-in again. A breaking version
+   authorization made before the upgrade is a failed store call after
+   it (503, `pending_store`) and holds its slot under the cap until its
+   `expires_at`; the person starts the sign-in again. A breaking version
    raises the floor, and its changelog entry says so. A store reads the
    floor when it connects, not after: an instance already running does
    not see a floor raised under it, so stop every instance before a
@@ -252,7 +264,7 @@ exposing.
 | Access token lifetime | 5 min | code | longer: an unseen revocation, and every remote validator, waits longer for `exp`, and the revocation list's size bound grows (below); shorter: more refreshes, so more `/token` traffic, each with one key store read |
 | Authorization code | 120 s (D51) | fixed | a constant today. Two minutes, so a code checked on an instance whose clock is up to 60 s ahead of the issuer's still has a minute. Longer: a stolen code stays redeemable longer; shorter: slow clients, or skewed instances, fail the redemption |
 | Pending authorization | 10 min (`LOGIN_TTL`) | fixed | a constant today. It is D18b's request lifetime: `max_age` is measured from the request's creation, so a grant's authentication is up to `max_age` + `LOGIN_TTL` old when it is made, and refreshes do not renew it |
-| Pending logins, and pending authorizations | 10,000 each (`MAX_PENDING_LOGINS`, `MAX_PENDING_AUTHORIZATIONS`) | fixed | the pending store's caps, counted across every instance sharing it (ADR-0024 Q1); a flood that fills one gives real sign-ins, or authorizations, 503 until `LOGIN_TTL` passes. On the memory store each instance holds its own (janiform#31, item 4) |
+| Pending logins, and pending authorizations | 10,000 each (`MAX_PENDING_LOGINS`, `MAX_PENDING_AUTHORIZATIONS`) | code (`PostgresPendingStore::with_caps`) | the pending store's caps, counted across the whole deployment, not per instance (ADR-0024 Q1): N instances hold 10,000 of each kind between them. A flood that fills one gives real sign-ins, or authorizations, 503 until `LOGIN_TTL` passes, on every instance. Higher: a flood writes more rows before it is refused; lower: fewer sign-ins fit at once, and a flood fills it sooner. Set the same caps on every instance |
 | Refresh token | 7 days | operator | longer: idle sessions survive; shorter: idle people sign in again sooner |
 | Grant, absolute | 30 days | operator | longer: a leaked refresh token is useful for longer; shorter: everyone signs in again more often |
 | Key rotation period | 6 hours | operator | longer: a key is exposed for longer; shorter: more key store writes, one per rotation |
@@ -319,15 +331,16 @@ switch as a sign-in event for every client of that resource.
 
 ### Rolling deploy
 
-Old and new instances run side by side (janiform#31). With one shared
-pending store, a login or consent in flight finishes on any instance,
-and an instance can stop at once. On the memory pending store, a browser
-in the middle of a login or consent loses its pending state if its
-originating instance stops: stop admitting **new flows** on the
-draining instance, but preserve sticky routing for callbacks and consent
-submissions of flows already admitted, and allow those continuations
-for at least `LOGIN_TTL` (10 minutes) after the last new flow before
-stopping the instance. `/token` traffic can move at once.
+Old and new instances run side by side (janiform#31). A login or
+consent in flight is held in the shared pending store, not in the
+instance that started it, so it finishes on any instance, and an
+instance can stop at once, with its `/login`, `/callback`,
+`/authorize`, consent and `/token` traffic moved to the others. A
+deploy that moves the schema to a version that raises the floor stops
+every instance first (item 2); a pending authorization made before
+version 5's `migrate` is a failed store call after it (503,
+`pending_store`) and holds its slot under the cap until its
+`expires_at`; the person starts again.
 
 A deploy that narrows a client (a scope or resource taken from it)
 governs new requests at once, on each instance as it takes the new
@@ -456,6 +469,7 @@ retiring it (D5). Then:
 | at once | the consent step cannot issue a code (`put_code`). |
 | at once | on the shipped session store (`PostgresConfig::session_store`), no cookie session resolves: every request that needs a session gets 401, and no sign-in completes, since its session cannot be saved. A host on its own `SessionStore` keeps it |
 | at once | on the shipped policy store (`PostgresConfig::policy_store`), every check fails with no decision: each check reads the stored generation (ADR-0022 D95, D96) |
+| at once | on the shipped pending store (`PostgresConfig::pending_store`), no sign-in or authorization starts or finishes: `/login`, `/callback`, `/authorize`, the consent page and the consent answer answer 503 and send nobody on, each writing an `Error` record tagged `pending_store` (ADR-0024 Q3). A callback or consent answer whose take failed keeps its cookie, and a retry after the outage finishes it if the take did not commit and the row is within `LOGIN_TTL` |
 | 30 s | the revocation list is stale: unseen revocations fall back to `exp`, or every bearer token valid in every other way answers 503 if the host chose fail-closed (D12). An instance that starts during the outage has never polled: it answers those tokens 503 from the start, with either choice, until its refresher's first poll succeeds (#71, Decision 1) |
 | 5 min | bearer requests are refused: the own key ring is past its hard deadline (D28, item 2) |
 
@@ -536,6 +550,9 @@ entry is always written while it has live tokens.
   `behind_secs` (D35).
 - `/token` 500s: store errors.
 - `/token` and `/revoke` 503s: the issuance limit.
+- `Login` and `Authorize` `Error` records tagged `too_many_pending`:
+  the deployment's pending store is at a cap, for every instance at
+  once; `pending_store` on any point: the pending store failed.
 - Bearer 503s: a revocation list that is stale on a fail-closed host,
   or, on any host, one that has never polled successfully: its
   refresher was never spawned, its runtime has no timer, or every poll
@@ -555,6 +572,6 @@ Each of these is a number or a choice the design does not give yet:
    load together.
 3. The client assertion's maximum lifetime: increment 2 built 5 minutes,
    not a setting, still proposed (D34).
-4. Whether `LOGIN_TTL` and `MAX_PENDING_LOGINS`, constants today, become
-   settings once a deployment has several instances. Under D18b a shorter
-   `LOGIN_TTL` is also how a host tightens the freshness bound.
+4. Whether `LOGIN_TTL`, a constant today, becomes a setting. Under D18b
+   a shorter `LOGIN_TTL` is also how a host tightens the freshness
+   bound. The pending caps are settings already (`with_caps`, above).

@@ -8,6 +8,38 @@ release has to change.
 
 ### Added
 
+- Pending logins and pending authorizations in one pending store every
+  instance shares (#147; ADR-0021 D93, ADR-0024): a deployment of
+  several instances on one `PostgresPendingStore` finishes on any
+  instance a sign-in or an authorization another started, so no route
+  needs sticky routing (the multi-instance runbook, #158), and one
+  instance on a `SqlitePendingStore` keeps them across a restart. The
+  entries below and under **Breaks** give each part; in one place:
+  - schema versions, on SQLite and Postgres alike: version 4 adds the
+    `pending` table (and Postgres's `pending_kinds`) and keeps the floor
+    at 3 (#153, #154); version 5 adds a pending authorization's creation
+    time and raises the floor to 5 (#156). `SQLITE_SCHEMA_VERSION` and
+    `POSTGRES_SCHEMA_VERSION` are 5.
+  - `MAX_PENDING_LOGINS` and `MAX_PENDING_AUTHORIZATIONS` (10,000 each)
+    are the default caps of every shipped pending store, set otherwise by
+    its `with_caps`, and count the live rows of a kind in the whole
+    store: every handle and every instance sharing it together, not one
+    instance. A deployment of N instances on one store holds 10,000 of
+    each kind between them, where it held N times that, and a flood at
+    one instance fills the cap for all (ADR-0024 Q1). A `put` counts the
+    whole store against the caps of the handle that calls it, so every
+    instance sets the same caps.
+  - audit tags, slice 6 (#155): `Login` `Error` `pending_store`, new;
+    `Callback` `Error` `pending_store`, new; `Callback` `Rejected`
+    `unknown_state` for a dead login an earlier store call removed,
+    where `login_expired` was given before. Slice 7
+    (#156): `Authorize` `Error` `too_many_pending`, new; `Authorize`
+    `Error` `pending_store`, new, at `/authorize`, the consent page and
+    the consent answer; `Callback` `Error` `pending_store` at a failed
+    bind too; `Authorize` `Rejected` `pending_unknown` for a dead
+    pending authorization an earlier store call removed, where
+    `pending_expired` was given before. `Login` `Error`
+    `too_many_pending` keeps its tag, now at the store's cap.
 - `Janiform::with_pending_store(Arc<dyn PendingStore>)` keeps pending logins
   and pending authorizations in a host-supplied store (#155, #156;
   ADR-0024). The default is one `MemoryPendingStore` on the handle's clock.
@@ -794,14 +826,24 @@ release has to change.
   variant for each client-side kind. Its `Display` is the old text, so the
   error's message and logs are unchanged.
 
-- Login and callback failures can emit `Error` with reason `pending_store`.
-  A failed login write answers 503 without a cookie or redirect. A failed
+- Login and callback failures can emit `Error` with reason `pending_store`
+  (#155; ADR-0024 Q3). A failed login write, or a fresh `state` already
+  held, answers 503 without a cookie or redirect. A failed
   callback take answers 503 and keeps the login cookie, including when the
   host rejects its audit write; a retry can finish only if the take did not
-  commit. Host audit policy may override the response status.
+  commit. A take that hands back a pending authorization in place of a
+  login answers 503 with the login cookie spent. Host audit policy may
+  override the response status.
 - The store removes expired rows on every call: late callbacks can report
-  `unknown_state` instead of `login_expired`. Canceled login requests and
-  failed cleanup can hold a slot until expiry rather than release it at once.
+  `unknown_state` instead of `login_expired` (#155; ADR-0024 Q2). Canceled
+  login requests and failed cleanup can hold a slot until expiry rather
+  than release it at once.
+- Pending logins live in the handle's pending store (#155; ADR-0024), not
+  in each handle's table: `MAX_PENDING_LOGINS` is the shipped stores'
+  default cap across every handle and instance sharing one, not one
+  instance's, and a store's `with_caps` sets another. At the cap `/login`
+  answers 503 and writes a `Login` `Error` record tagged
+  `too_many_pending`, as before.
 - Pending authorizations live in the handle's pending store (#156;
   ADR-0024), not in each composition: `MAX_PENDING_AUTHORIZATIONS` is the
   memory store's default cap across every handle sharing it, not one
@@ -809,7 +851,8 @@ release has to change.
   where it answered a bare 503, and writes an `Authorize` `Error` record
   tagged `too_many_pending`. A failed write is 503 on the error page, with
   an `Authorize` `Error` record tagged `pending_store`, and sends nobody
-  on; each of those two records names the client and no principal; a login it starts that is refused at the login cap, or
+  on, as does a fresh id already held; each of those two records names
+  the client and no principal; a login it starts that is refused at the login cap, or
   whose write fails, removes the pending authorization before the answer,
   or leaves it to die at `LOGIN_TTL` if that removal fails.
 - The callback binds a login's pending authorization before it saves the
@@ -847,7 +890,8 @@ release has to change.
   stays held. A row the store hands back under a composition's key but
   naming another is refused as a failed store call: 503 on the error
   page tagged `pending_store` at the page and at the answer, the answer's
-  cookie spent.
+  cookie spent; so is a login the store hands back to the consent
+  answer.
 - SQLite and Postgres schema version 5 (#156; ADR-0021 D91, ADR-0024):
   `created_s` and `created_ns` on `pending`, a pending authorization's
   creation time, `NULL` for a login. It raises the floor to 5: a
