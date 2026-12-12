@@ -10,9 +10,11 @@
 //! eligible for a confidential one, never for a public one (D50), and a
 //! CIMD client always sees the page, which is increment 4's to test.
 //!
-//! Mutants (`scripts/mutants-authorize.sh`, not yet run): a public
-//! client's remembered consent honoured (`d50-public-remembered`), or
-//! written (`d50-public-written`).
+//! Mutants (`scripts/mutants-authorize.sh`): a public client's remembered
+//! consent honoured (`d50-public-remembered`, not yet run), or written
+//! (`d50-public-written`, pointed at the consent answer's `remember` when
+//! pending authorizations moved into the pending store, janiform#156, run
+//! locally and killed by `a_public_clients_consent_is_never_remembered`).
 //!
 //! Mutant (`scripts/mutants-authorize.sh`): the pages served
 //! `Referrer-Policy: no-referrer` again (`18-no-referrer`), under which a

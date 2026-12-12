@@ -74,8 +74,11 @@ pub use sessions::SqliteSessionStore;
 /// needs nothing kept that an older janiform cannot keep, keeps the floor
 /// (D91): version 4 adds the pending store's table (ADR-0024)
 /// and nothing else, so it keeps version 3's floor, and a version-3
-/// janiform still opens a file at version 4.
-pub const SQLITE_SCHEMA_VERSION: i32 = 4;
+/// janiform still opens a file at version 4. Version 5 gives each pending
+/// authorization its creation time (D18b) and raises the floor to 5, as
+/// version 3 did: an older janiform could put a pending authorization with
+/// none, so no older janiform opens a file at version 5.
+pub const SQLITE_SCHEMA_VERSION: i32 = 5;
 
 /// How long a store's call waits for the one connection, behind the calls
 /// queued before it, unless the host sets it

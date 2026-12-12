@@ -16,7 +16,16 @@
 //! use (`17-pending-kept`), is now killed by
 //! `tests/consent.rs`'s `a_replay_with_the_original_cookie_is_refused_at_single_use`,
 //! in runner job
-//! `20261031T184500Z-taliesin-janiform-57-survivors-946f3267`:
+//! `20261031T184500Z-taliesin-janiform-57-survivors-946f3267`.
+//!
+//! When pending authorizations moved into the pending store (janiform#156,
+//! ADR-0024), three of those mutants named code that is gone, and were
+//! pointed at the code that now holds each property: the memory pending
+//! store's `take_now` and `bind_now` (`src/pending.rs`). They were applied
+//! again and seen to fail, run locally with `ONLY=` on that tree. None of
+//! the three was caught by this model test: each was killed by an example
+//! test in `tests/consent.rs`, the first target listed after this one,
+//! named under its invariant below:
 //!
 //! - **11** (tier 1, replay): a code is redeemed at most once under any
 //!   concurrency; a second redemption revokes the grant the first
@@ -48,8 +57,14 @@
 //!   a `POST` to consent from the issuer's origin or none, with the form
 //!   token equal to the cookie, for an unused, unexpired pending
 //!   authorization, from a live session of the principal shown. Mutants:
-//!   the `Origin` check skipped; the pending entry not removed on use;
-//!   `LOGIN_TTL` compared with `<=`; the session principal not compared.
+//!   the `Origin` check skipped; the pending entry not removed on use
+//!   (since janiform#156, the memory pending store's take holding the row
+//!   again; killed by `a_replay_with_the_original_cookie_is_refused_at_single_use`
+//!   in `tests/consent.rs`, not by this test); `LOGIN_TTL` compared with
+//!   `<=` (since janiform#156, the store's take handing out a row at its
+//!   `expires_at`; killed by `an_answer_at_the_pending_lifetime_is_refused`
+//!   in `tests/consent.rs`, not by this test); the session principal not
+//!   compared.
 //! - **18**: the consent page is never framed, and the default page
 //!   escapes every string from a client. Example-tested
 //!   (`tests/consent.rs`); mutant for the record: `X-Frame-Options`
@@ -58,7 +73,11 @@
 //!   upstream login or the live session authenticated, never a request
 //!   value. Mutant: the code's subject taken from the session at the
 //!   `GET` of the page instead of the pending authorization's
-//!   (`SwitchSession` between the page and the answer).
+//!   (`SwitchSession` between the page and the answer); since
+//!   janiform#156, the memory pending store's bind rebinding a bound row
+//!   to whoever views the page (`19-page-session`), killed by
+//!   `the_page_under_another_principal_is_400_and_discards_the_request` in
+//!   `tests/consent.rs`, not by this test.
 //! - **27**, increment 3's part: `/token` answers a code redemption alike
 //!   with and without a session cookie. Mutant: `/token` reading the
 //!   session cookie (`tests/token_code.rs`).

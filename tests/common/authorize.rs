@@ -26,9 +26,9 @@ use janiform::{
     Clock, CodePut, CodeRecord, CodeTake, Config, ConsentRenderer, GrantActivation, GrantId,
     GrantStore, GrantStoreError, InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare,
     IssuerId, Janiform, ManualClock, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore,
-    Principal, ProtectedResource, ProviderConfig, SessionDigest, SessionId, SessionRecord,
-    SessionStore, SigningKeyStore, StoreError, SubjectId, TokenDigest, AUTHORIZE_COOKIE,
-    SESSION_COOKIE,
+    PendingStore, Principal, ProtectedResource, ProviderConfig, SessionDigest, SessionId,
+    SessionRecord, SessionStore, SigningKeyStore, StoreError, SubjectId, TokenDigest,
+    AUTHORIZE_COOKIE, SESSION_COOKIE,
 };
 use openidconnect::url::{form_urlencoded, Url};
 
@@ -165,6 +165,14 @@ pub struct Opts {
     /// guarded `/mcp/whoami` is mounted only when they include the MCP
     /// resource.
     pub resources: Option<Vec<&'static str>>,
+    /// The pending store, the handle's default when `None`; two hosts
+    /// given one share pending logins and authorizations (ADR-0024).
+    pub pending: Option<Arc<dyn PendingStore>>,
+    /// The session store, a new one when `None`; two hosts given one see
+    /// each other's sessions.
+    pub sessions: Option<Arc<Sessions>>,
+    /// The host clock, a new one at `start` when `None`.
+    pub clock: Option<Arc<ManualClock>>,
 }
 
 /// An issuance limit a host sets (D35): the rate a second, the capacity,
@@ -189,6 +197,9 @@ impl Default for Opts {
             keys: None,
             scopes: None,
             resources: None,
+            pending: None,
+            sessions: None,
+            clock: None,
         }
     }
 }
@@ -207,8 +218,10 @@ pub struct AsHost {
 /// The host, its clock at the real time, since providers stamp ID tokens
 /// with it; tests only move it forward.
 pub async fn host(upstream: Upstream<'_>, opts: Opts) -> AsHost {
-    let clock = Arc::new(ManualClock::new(opts.start.unwrap_or_else(SystemTime::now)));
-    let sessions = Arc::new(Sessions::default());
+    let clock = opts
+        .clock
+        .unwrap_or_else(|| Arc::new(ManualClock::new(opts.start.unwrap_or_else(SystemTime::now))));
+    let sessions = opts.sessions.unwrap_or_default();
     let grants = opts
         .grants
         .unwrap_or_else(|| Arc::new(MemoryGrantStore::default()));
@@ -245,6 +258,9 @@ pub async fn host(upstream: Upstream<'_>, opts: Opts) -> AsHost {
     .unwrap();
     if let Some(r) = opts.renderer {
         jf = jf.with_consent_renderer(r);
+    }
+    if let Some(p) = opts.pending {
+        jf = jf.with_pending_store(p);
     }
     super::token::refresh_once(&jf).await;
     let mut app = Router::new()

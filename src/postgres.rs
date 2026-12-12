@@ -100,8 +100,11 @@ pub use sessions::PostgresSessionStore;
 /// every session for the lookup by person, raising the floor to 3, since
 /// an older janiform could not keep the digest: no older janiform runs on
 /// a schema at version 3. Version 4 adds the pending store (ADR-0024) and
-/// keeps the floor at 3.
-pub const POSTGRES_SCHEMA_VERSION: i32 = 4;
+/// keeps the floor at 3. Version 5 gives each pending authorization its
+/// creation time (D18b) and raises the floor to 5, as version 3 did: an
+/// older janiform could put a pending authorization with none, so no older
+/// janiform runs on a schema at version 5.
+pub const POSTGRES_SCHEMA_VERSION: i32 = 5;
 
 /// The schema janiform's tables live in unless the host names another
 /// ([`PostgresConfig::with_schema`]).
@@ -2020,7 +2023,7 @@ mod tests {
     }
 
     /// A schema at version 1 is refused by every store and names
-    /// `migrate`, which records the latest version with its floor, 3, and
+    /// `migrate`, which records the latest version with its floor, 5, and
     /// keeps what the schema held; then the new stores run on it
     /// (ADR-0021 D91, "What proves it").
     #[tokio::test]
@@ -2074,7 +2077,7 @@ mod tests {
         .fetch_one(&mut conn)
         .await
         .unwrap();
-        assert_eq!(recorded, (POSTGRES_SCHEMA_VERSION, 3));
+        assert_eq!(recorded, (POSTGRES_SCHEMA_VERSION, 5));
         assert_eq!(
             config
                 .signing_key_store()
@@ -2306,7 +2309,7 @@ mod tests {
                 .fetch_one(&mut conn)
                 .await
                 .unwrap();
-        assert_eq!(recorded, (POSTGRES_SCHEMA_VERSION, 3));
+        assert_eq!(recorded, (POSTGRES_SCHEMA_VERSION, 5));
         let rows: Vec<PersonRow> =
             sqlx::query_as(schema.sql("SELECT issuer, subject, person_h FROM $S.sessions"))
                 .fetch_all(&mut conn)
@@ -2409,7 +2412,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let config = rt.block_on(pg_made_at(4));
+        let config = rt.block_on(pg_made_at(5));
         let db = rt.block_on(config.connect()).unwrap();
         let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
         let clock = Arc::new(crate::ManualClock::new(t));
@@ -2421,12 +2424,12 @@ mod tests {
     }
 
     /// A schema at version 3 holding a session and a key ring is refused by
-    /// every store until `migrate` brings it to version 4, keeping version
-    /// 3's floor; the session and the ring are then as they were, the
+    /// every store until `migrate` brings it to the latest version, with
+    /// version 5's floor; the session and the ring are then as they were, the
     /// pending table is empty, and the pending store runs on it (ADR-0024,
     /// Consequences; ADR-0021 D91).
     #[tokio::test]
-    async fn pg_a_schema_at_version_3_migrates_to_4_and_keeps_what_it_held() {
+    async fn pg_a_schema_at_version_3_migrates_to_the_latest_and_keeps_what_it_held() {
         use crate::keys::{KeyRing, KeyState, SigningKey};
         use crate::{PendingStore as _, SessionStore as _, SigningKeyStore as _};
         let config = pg_made_at(3).await;
@@ -2492,7 +2495,7 @@ mod tests {
                 .fetch_one(&mut conn)
                 .await
                 .unwrap();
-        assert_eq!(recorded, (4, 3));
+        assert_eq!(recorded, (POSTGRES_SCHEMA_VERSION, 5));
         let pending_rows: i64 = sqlx::query_scalar(schema.sql("SELECT count(*) FROM $S.pending"))
             .fetch_one(&mut conn)
             .await
@@ -2537,6 +2540,94 @@ mod tests {
             pending.take(key).await.unwrap(),
             crate::PendingTake::Taken(login)
         );
+    }
+
+    /// A schema at version 4 holding a pending login and a pending
+    /// authorization is refused by every store until `migrate` brings it
+    /// to version 5, with its floor, 5. The login is then taken as it was
+    /// put. The authorization has no creation time, which nothing on the
+    /// row can supply, so its take is an error and it stays held, to die
+    /// at its `expires_at` like any row (ADR-0021 D91; ADR-0024 Q4; D18b).
+    #[tokio::test]
+    async fn pg_a_schema_at_version_4_migrates_and_a_pending_authorization_with_no_creation_time_is_refused(
+    ) {
+        use crate::{PendingKey, PendingKind, PendingStore as _, PendingTake};
+        let config = pg_made_at(4).await;
+        let schema = Schema::new(&config.schema).unwrap();
+        let login = crate::PendingRow::Login(crate::PendingLogin {
+            nonce: crate::PendingSecret::new("nonce-held-at-4"),
+            verifier: crate::PendingSecret::new("verifier-held-at-4"),
+            authorization: None,
+        });
+        let login_key = PendingKey::of(PendingKind::Login, "held-at-4");
+        let authorization = crate::PendingRow::Authorization(crate::PendingAuthorization {
+            request: crate::AuthorizationRequest {
+                client_id: crate::ClientId::new("client-held-at-4"),
+                redirect_uri: "https://client.test/cb".into(),
+                client_state: None,
+                code_challenge: "c".repeat(43),
+                resource: "https://app.test/mcp".into(),
+                scope: vec!["notes:read".into()],
+            },
+            server_issuer: "https://app.test/oauth".into(),
+            created: std::time::SystemTime::UNIX_EPOCH,
+            principal: None,
+            stale: false,
+            document: None,
+        });
+        let authorization_key = PendingKey::of(PendingKind::Authorization, "held-at-4");
+        let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+        // The schema floor version 4 records, as a version-4 janiform made
+        // it, and each row as one wrote it: no creation time.
+        sqlx::query(schema.sql("UPDATE $S.schema_version SET floor = 3"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let alive = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3_600;
+        for (key, row) in [(login_key, &login), (authorization_key, &authorization)] {
+            sqlx::query(schema.sql(
+                "INSERT INTO $S.pending (kind, key, issuer, subject, stale, fields, \
+                 expires_s, expires_ns) VALUES ($1, $2, NULL, NULL, false, $3, $4, 0)",
+            ))
+            .bind(i16::try_from(crate::sql_encode::pending::kind_column(key.kind())).unwrap())
+            .bind(key.digest().as_slice())
+            .bind(crate::sql_encode::pending::fields(row))
+            .bind(i64::try_from(alive).unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        let got = config.pending_store().await.map(|_| ()).unwrap_err();
+        assert!(
+            matches!(got, PostgresError::Behind { version: 4, .. }),
+            "{got:?}"
+        );
+        config.migrate().await.unwrap();
+        let recorded: (i32, i32) =
+            sqlx::query_as(schema.sql("SELECT version, floor FROM $S.schema_version"))
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(recorded, (5, 5));
+        let pending = config.pending_store().await.unwrap();
+        assert_eq!(
+            pending.take(login_key).await.unwrap(),
+            PendingTake::Taken(login),
+            "the control"
+        );
+        assert!(pending.take(authorization_key).await.is_err());
+        let held: i64 = sqlx::query_scalar(
+            schema.sql("SELECT count(*) FROM $S.pending WHERE kind = 1 AND created_s IS NULL"),
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(held, 1);
+        conn.close().await.unwrap();
     }
 
     /// The database's clock, read as two columns, is `now()` to the

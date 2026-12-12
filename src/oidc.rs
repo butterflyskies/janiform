@@ -1,9 +1,10 @@
 //! The OpenID Connect authorization code flow with PKCE: login, callback and
 //! logout routes.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use arc_swap::ArcSwap;
 
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
@@ -31,8 +32,8 @@ use crate::cookie::single_cookie;
 use crate::jwks::Keys;
 use crate::layer::{session_cookie, SESSION_COOKIE};
 use crate::pending::{
-    PendingKey, PendingKind, PendingLogin, PendingPut, PendingRow, PendingSecret, PendingStore,
-    PendingTake,
+    PendingBind, PendingKey, PendingKind, PendingLogin, PendingPrincipal, PendingPut, PendingRow,
+    PendingSecret, PendingStore, PendingTake,
 };
 use crate::principal::{IssuerId, Principal, SessionId, SubjectId};
 use crate::session::{SessionDigest, SessionRecord, SessionStore};
@@ -45,9 +46,8 @@ pub const LOGIN_COOKIE: &str = "__Host-janiform_login";
 /// How long a started login may take to come back through the callback.
 pub const LOGIN_TTL: Duration = Duration::from_secs(600);
 
-/// The memory store's default cap on live pending logins (ADR-0024).
-/// Also bounds local authorization-continuation routing until consent uses
-/// the shared store; this routing cap is independent of a custom store's cap.
+/// The memory store's default cap on live pending logins, counted across
+/// every handle that shares the store (ADR-0024 Q1).
 pub const MAX_PENDING_LOGINS: usize = 10_000;
 
 /// The ID token signature algorithms janiform accepts, whatever the provider
@@ -71,6 +71,45 @@ pub(crate) const ASYMMETRIC_ALGS: [CoreJwsSigningAlgorithm; 10] = [
 /// authorization started (a login `/authorize` started continues to the
 /// consent route, D17; ADR-0005 as amended).
 const AFTER_AUTH: &str = "/";
+
+/// The issuers of the authorization servers a handle composed, in the
+/// order of their last composition, so the callback knows the consent
+/// route of each (D17). Read at each callback, so a handle discovered
+/// before its authorization server was given still knows it.
+#[derive(Default)]
+pub(crate) struct ConsentRoutes(ArcSwap<Vec<String>>);
+
+impl ConsentRoutes {
+    /// Records that the handle composed the authorization server whose
+    /// issuer is `issuer`, as its latest.
+    pub(crate) fn composed(&self, issuer: &str) {
+        self.0.rcu(|issuers| {
+            let mut issuers = Vec::clone(issuers);
+            issuers.retain(|i| i != issuer);
+            issuers.push(issuer.to_string());
+            issuers
+        });
+    }
+
+    /// The consent route of the authorization server the handle composed
+    /// last; `None` before it composes one.
+    fn latest(&self) -> Option<String> {
+        self.0
+            .load()
+            .last()
+            .map(|issuer| format!("{issuer}/consent"))
+    }
+
+    /// The consent route of the authorization server whose issuer is
+    /// `issuer`, if the handle composed it; never a route it did not.
+    fn of(&self, issuer: &str) -> Option<String> {
+        self.0
+            .load()
+            .iter()
+            .any(|i| i == issuer)
+            .then(|| format!("{issuer}/consent"))
+    }
+}
 
 /// The routes could not be built: the provider configuration or the provider
 /// itself is unusable.
@@ -235,8 +274,8 @@ pub(crate) async fn discover(
 /// [`crate::Janiform::routes`] and the authorization server's routes
 /// (design page: "the handle has to build one `Oidc`"), so the callback
 /// that completes a login started by `/authorize` uses the same pending
-/// store and local authorization routing. Plain logins may finish on any
-/// handle sharing the store; authorization continuations remain local.
+/// store. Any login, plain or started by `/authorize`, may finish on any
+/// handle sharing the store (ADR-0024).
 #[derive(Clone)]
 pub(crate) struct SharedOidc {
     cell: Arc<tokio::sync::OnceCell<Arc<Oidc>>>,
@@ -246,6 +285,9 @@ pub(crate) struct SharedOidc {
     session_ttl: Duration,
     audit: AuditMode,
     pending: Arc<dyn PendingStore>,
+    /// The consent routes of the authorization servers the handle
+    /// composed (D17).
+    consent_routes: Arc<ConsentRoutes>,
     /// The authorization server's freshness requirement, if any, for the
     /// log line on `auth_time` at discovery (D52).
     max_auth_age: Option<Duration>,
@@ -262,10 +304,8 @@ impl SharedOidc {
             clock: handle.clock.clone(),
             session_ttl: handle.config.session_ttl,
             audit: handle.audit.clone(),
-            pending: handle
-                .pending
-                .get_or_init(|| Arc::new(crate::MemoryPendingStore::new(handle.clock.clone())))
-                .clone(),
+            pending: handle.pending_store(),
+            consent_routes: handle.consent_routes.clone(),
             max_auth_age: handle
                 .authorization_server
                 .as_ref()
@@ -287,6 +327,7 @@ impl SharedOidc {
                     self.session_ttl,
                     self.audit.clone(),
                     self.pending.clone(),
+                    self.consent_routes.clone(),
                 )
                 .await?;
                 log_auth_time_claim(self.max_auth_age, oidc.auth_time_claim);
@@ -295,35 +336,6 @@ impl SharedOidc {
             .await
             .cloned()
     }
-}
-
-/// Local authorization routing only: no login nonce, verifier or bearer
-/// state. Each login attempt retains its exact composition's destination.
-struct Routed {
-    started: SystemTime,
-    continuation: Continuation,
-}
-
-/// Told by the callback who signed in for a pending authorization (D17,
-/// D18a): the authorization endpoint's table, which binds the pending
-/// authorization to that principal, or discards it when it was started
-/// under another.
-pub(crate) trait SignedIn: Send + Sync {
-    /// `who` signed in for the pending authorization `authorization`.
-    fn signed_in(&self, authorization: &str, who: &Principal);
-}
-
-/// Where a login started by `/authorize` continues (D17): the pending
-/// authorization's id, which janiform made and holds, and the consent
-/// route, from the configuration. Never a URL from the request, so this is
-/// not the `return_to` ADR-0005 deferred.
-pub(crate) struct Continuation {
-    /// The pending authorization's id.
-    pub(crate) authorization: String,
-    /// `{issuer}/consent`.
-    pub(crate) consent_url: String,
-    /// The table that holds the pending authorization.
-    pub(crate) table: Arc<dyn SignedIn>,
 }
 
 pub(crate) struct Oidc {
@@ -341,7 +353,10 @@ pub(crate) struct Oidc {
     session_ttl: Duration,
     audit: AuditMode,
     pending: Arc<dyn PendingStore>,
-    continuations: Mutex<HashMap<PendingKey, Routed>>,
+    /// The consent routes of the handle's composed authorization servers,
+    /// where a login `/authorize` started continues (D17); none until the
+    /// handle composes one.
+    consent_routes: Arc<ConsentRoutes>,
     /// What discovery's `claims_supported` said of `auth_time` (D52).
     auth_time_claim: AuthTimeClaim,
 }
@@ -354,6 +369,7 @@ impl Oidc {
         session_ttl: Duration,
         audit: AuditMode,
         pending: Arc<dyn PendingStore>,
+        consent_routes: Arc<ConsentRoutes>,
     ) -> Result<Arc<Self>, OidcError> {
         let issuer_url = issuer_url(provider)?;
         let redirect_url =
@@ -399,7 +415,7 @@ impl Oidc {
             session_ttl,
             audit,
             pending,
-            continuations: Mutex::default(),
+            consent_routes,
             auth_time_claim,
         }))
     }
@@ -410,43 +426,6 @@ impl Oidc {
             .route("/callback", get(callback))
             .route("/logout", post(logout))
             .with_state(self)
-    }
-
-    fn continuations(&self) -> std::sync::MutexGuard<'_, HashMap<PendingKey, Routed>> {
-        // Every critical section is a single map operation or a retain, so a
-        // panic cannot leave the map half-updated.
-        self.continuations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Retains a local destination until its login finishes or expires.
-    /// This cap bounds routing metadata, independently of the store's cap.
-    fn route(&self, key: PendingKey, continuation: Continuation) -> Result<(), &'static str> {
-        let now = self.clock.now();
-        let mut map = self.continuations();
-        map.retain(|_, p| !expired(p.started, now));
-        if map.contains_key(&key) {
-            return Err("pending_store");
-        }
-        if map.len() >= MAX_PENDING_LOGINS {
-            return Err("too_many_pending");
-        }
-        map.insert(
-            key,
-            Routed {
-                started: now,
-                continuation,
-            },
-        );
-        Ok(())
-    }
-
-    fn take_route(&self, key: PendingKey) -> Option<Continuation> {
-        let now = self.clock.now();
-        let mut map = self.continuations();
-        map.retain(|_, p| !expired(p.started, now));
-        map.remove(&key).map(|p| p.continuation)
     }
 
     /// Audits one outcome at `point`: the `tracing` event, and with
@@ -492,10 +471,6 @@ impl Oidc {
             }
         }
     }
-}
-
-fn expired(started: SystemTime, now: SystemTime) -> bool {
-    now >= started + LOGIN_TTL
 }
 
 /// `err` and its sources, joined with `: `, for an error whose text
@@ -625,17 +600,19 @@ impl Oidc {
     /// than the host's freshness requirement (D18a), the one code path for
     /// both (design page). With `max_age`, the provider is asked for an
     /// authentication at most that old (OIDC `max_age`, the host's setting
-    /// in whole seconds). With `continuation`, the callback continues to
-    /// the consent route instead of `/` (D17).
+    /// in whole seconds). With `authorization`, the key of the pending
+    /// authorization `/authorize` holds, the pending login carries it, and
+    /// the callback binds that authorization and continues to the consent
+    /// route instead of `/` (D17).
     ///
     /// The answer is a redirect to the provider with the login cookie, or
-    /// 503 when admission is full or the pending write fails, or the host's status when it rejects the
-    /// login's audit write: the only answers that set the cookie are the
-    /// redirects.
+    /// 503 when the store is at its cap or the pending write fails, or the
+    /// host's status when it rejects the login's audit write: the only
+    /// answers that set the cookie are the redirects.
     pub(crate) async fn start(
         &self,
         max_age: Option<Duration>,
-        continuation: Option<Continuation>,
+        authorization: Option<PendingKey>,
     ) -> Response {
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let mut request = self
@@ -651,18 +628,6 @@ impl Oidc {
         }
         let (url, state, nonce) = request.url();
         let key = PendingKey::of(PendingKind::Login, state.secret());
-        let authorization = continuation
-            .as_ref()
-            .map(|c| PendingKey::of(PendingKind::Authorization, &c.authorization));
-        let routed = continuation.is_some();
-        if let Some(continuation) = continuation {
-            if let Err(reason) = self.route(key, continuation) {
-                let decision = self
-                    .audit(AuditPoint::Login, Outcome::Error(reason), None)
-                    .await;
-                return overrule(decision, StatusCode::SERVICE_UNAVAILABLE.into_response());
-            }
-        }
         let pending = PendingLogin {
             nonce: PendingSecret::new(nonce.secret().clone()),
             verifier: PendingSecret::new(verifier.secret().clone()),
@@ -678,9 +643,6 @@ impl Oidc {
             Ok(PendingPut::Exists) | Err(_) => Some("pending_store"),
         };
         if let Some(reason) = reason {
-            if routed {
-                self.take_route(key);
-            }
             let decision = self
                 .audit(AuditPoint::Login, Outcome::Error(reason), None)
                 .await;
@@ -690,9 +652,6 @@ impl Oidc {
         // is traced as rejected, not as started.
         if let OnFail::Reject(status) = self.write(AuditPoint::Login, Outcome::Ok, None).await {
             trace(AuditPoint::Login, Outcome::Rejected("audit_write"), None);
-            if routed {
-                self.take_route(key);
-            }
             // A failed removal leaves an orphan to expire. The browser
             // never learns this state; no asynchronous drop is needed.
             if self.pending.remove(key).await.is_err() {
@@ -779,24 +738,29 @@ async fn callback(
             let decision = oidc
                 .audit(AuditPoint::Callback, Outcome::Error("pending_store"), None)
                 .await;
-            // The take may not have committed: leave the login cookie and
-            // local routing untouched, even when the host rejects audit.
+            // The take may not have committed: leave the login cookie
+            // untouched, even when the host rejects audit, so a retry can
+            // still take the row and the pending authorization it names.
             return overrule(decision, StatusCode::SERVICE_UNAVAILABLE.into_response());
         }
     };
-    let continuation = match (pending.authorization, oidc.take_route(key)) {
-        (None, None) => None,
-        (Some(authorization), Some(c))
-            if PendingKey::of(PendingKind::Authorization, &c.authorization) == authorization =>
-        {
-            Some(c)
-        }
-        _ => {
-            let decision = oidc
-                .audit(AuditPoint::Callback, Outcome::Error("pending_store"), None)
-                .await;
-            return spent(decision, rejected_callback(StatusCode::SERVICE_UNAVAILABLE));
-        }
+    // A login `/authorize` started continues to a consent route (D17),
+    // the handle's own, never a URL from the request. A handle with no
+    // authorization server composed cannot continue it.
+    let continuation = match pending.authorization {
+        None => None,
+        Some(authorization) => match oidc.consent_routes.latest() {
+            Some(latest) => Some((authorization, latest)),
+            None => {
+                tracing::warn!(
+                    "a login /authorize started reached a handle with no authorization server"
+                );
+                let decision = oidc
+                    .audit(AuditPoint::Callback, Outcome::Error("pending_store"), None)
+                    .await;
+                return spent(decision, rejected_callback(StatusCode::SERVICE_UNAVAILABLE));
+            }
+        },
     };
     if params.error.is_some() {
         return reject(&oidc, "provider_error", StatusCode::BAD_REQUEST).await;
@@ -881,6 +845,43 @@ async fn callback(
         );
         return rejected_callback(status);
     }
+    // A login `/authorize` started binds its pending authorization to the
+    // person who signed in, or finds it discarded if it was started under
+    // another (D18a), before any session exists: a failed bind signs nobody
+    // in (ADR-0024 Q3), since the consent page would otherwise bind an
+    // unbound one to whatever session the browser then holds (D44). The
+    // key came from the pending login janiform holds, never from the
+    // request. A bound one continues to the consent route of the
+    // composition that holds it (D3), if this handle composed it; any
+    // other answer, to the handle's latest, whose page refuses it.
+    let mut consent_route = None;
+    if let Some((authorization, _)) = &continuation {
+        match oidc
+            .pending
+            .bind(*authorization, PendingPrincipal::from(&principal))
+            .await
+        {
+            Ok(PendingBind::Bound(p)) => {
+                consent_route = oidc.consent_routes.of(&p.server_issuer);
+            }
+            Ok(PendingBind::Discarded) => tracing::debug!(
+                "reauthentication signed in another person: pending authorization discarded"
+            ),
+            // Dead or taken meanwhile: the consent page refuses it.
+            Ok(PendingBind::Gone) => {}
+            Err(_) => {
+                tracing::warn!(operation = "bind", "pending store bind failed");
+                let decision = oidc
+                    .audit(
+                        AuditPoint::Callback,
+                        Outcome::Error("pending_store"),
+                        Some(&principal),
+                    )
+                    .await;
+                return spent(decision, rejected_callback(StatusCode::SERVICE_UNAVAILABLE));
+            }
+        }
+    }
     if oidc.sessions.save(record).await.is_err() {
         tracing::warn!(operation = "save", "session store save failed");
         let decision = oidc
@@ -894,16 +895,11 @@ async fn callback(
     }
     trace(AuditPoint::Callback, Outcome::Ok, Some(&principal));
     // A login started by `/authorize` continues to the consent route
-    // (D17), and its pending authorization learns who signed in: bound to
-    // that principal, or discarded if it was started under another
-    // (D18a). The id came from the pending login janiform holds, never
-    // from the request.
-    let to = match &continuation {
-        Some(c) => {
-            c.table.signed_in(&c.authorization, &principal);
-            c.consent_url.as_str()
-        }
-        None => AFTER_AUTH,
+    // (D17).
+    let to = match (&consent_route, &continuation) {
+        (Some(route), _) => route.as_str(),
+        (None, Some((_, latest))) => latest.as_str(),
+        (None, None) => AFTER_AUTH,
     };
     see_other(
         to,
@@ -987,8 +983,8 @@ mod tests {
     use http::{header, Request, StatusCode};
     use tower::ServiceExt;
 
-    use super::{supports_s256, Oidc, LOGIN_COOKIE};
-    use crate::{AuditMode, Clock, MemorySessionStore, PendingStore, ProviderConfig, SystemClock};
+    use super::{supports_s256, ConsentRoutes, Oidc, LOGIN_COOKIE};
+    use crate::{AuditMode, MemorySessionStore, ProviderConfig, SystemClock};
 
     use super::test_dex as dex;
     use super::test_fake_idp;
@@ -1059,6 +1055,7 @@ mod tests {
             Duration::from_secs(60),
             AuditMode::DiagnosticOnly,
             Arc::new(crate::MemoryPendingStore::new(Arc::new(SystemClock))),
+            Arc::default(),
         )
         .await
         .unwrap();
@@ -1069,29 +1066,13 @@ mod tests {
         );
     }
 
-    #[derive(Default)]
-    struct Target(std::sync::Mutex<Vec<String>>);
-
-    impl super::SignedIn for Target {
-        fn signed_in(&self, authorization: &str, _who: &crate::Principal) {
-            self.0.lock().unwrap().push(authorization.to_string());
-        }
-    }
-
-    fn destination(target: &Arc<Target>, id: &str, url: &str) -> super::Continuation {
-        super::Continuation {
-            authorization: id.to_string(),
-            consent_url: url.to_string(),
-            table: target.clone(),
-        }
-    }
-
-    async fn routed_oidc(
+    async fn plain_oidc(
         idp: &test_fake_idp::FakeIdp,
-        clock: Arc<crate::ManualClock>,
-        pending: Arc<dyn crate::PendingStore>,
-    ) -> Arc<Oidc> {
-        Oidc::discover(
+        consent_issuer: Option<&str>,
+    ) -> (Arc<Oidc>, Arc<crate::MemoryPendingStore>) {
+        let clock = Arc::new(crate::ManualClock::new(std::time::SystemTime::now()));
+        let pending = Arc::new(crate::MemoryPendingStore::new(clock.clone()));
+        let oidc = Oidc::discover(
             &ProviderConfig::new(
                 &idp.issuer,
                 test_fake_idp::CLIENT_ID,
@@ -1101,41 +1082,42 @@ mod tests {
             clock,
             Duration::from_secs(3600),
             AuditMode::DiagnosticOnly,
-            pending,
+            pending.clone(),
+            {
+                let routes = Arc::new(ConsentRoutes::default());
+                if let Some(issuer) = consent_issuer {
+                    routes.composed(issuer);
+                }
+                routes
+            },
         )
         .await
-        .unwrap()
+        .unwrap();
+        (oidc, pending)
     }
 
-    async fn callback_for(
+    /// Signs in at the provider for the login `started` began, and sends
+    /// its callback with the login cookie.
+    async fn finish(
         idp: &test_fake_idp::FakeIdp,
-        response: http::Response<Body>,
-    ) -> (String, String, crate::PendingKey) {
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        let cookie = response.headers()[header::SET_COOKIE]
+        oidc: &Arc<Oidc>,
+        started: http::Response<Body>,
+    ) -> http::Response<Body> {
+        assert_eq!(started.status(), StatusCode::SEE_OTHER);
+        let cookie = started.headers()[header::SET_COOKIE]
             .to_str()
             .unwrap()
             .split(';')
             .next()
             .unwrap()
             .to_string();
-        let key =
-            crate::PendingKey::of(crate::PendingKind::Login, cookie.split_once('=').unwrap().1);
         let callback = idp
-            .sign_in(response.headers()[header::LOCATION].to_str().unwrap())
+            .sign_in(started.headers()[header::LOCATION].to_str().unwrap())
             .await;
-        (
-            callback.strip_prefix("/auth").unwrap().to_string(),
-            cookie,
-            key,
-        )
-    }
-
-    async fn finish(oidc: &Arc<Oidc>, path: &str, cookie: &str) -> http::Response<Body> {
         oidc.clone()
             .router()
             .oneshot(
-                Request::get(path)
+                Request::get(callback.strip_prefix("/auth").unwrap())
                     .header(header::COOKIE, cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -1144,182 +1126,33 @@ mod tests {
             .unwrap()
     }
 
+    /// A login `/authorize` started continues to the consent route of the
+    /// handle that finishes it, read from the handle, never the request
+    /// (D17); on a handle that composed no authorization server it is
+    /// refused 503 before the provider is asked for anything.
     #[tokio::test]
-    async fn two_logins_for_one_authorization_keep_their_exact_original_targets() {
+    async fn an_authorization_login_continues_to_the_handles_consent_route_or_is_refused() {
+        let key = crate::PendingKey::of(crate::PendingKind::Authorization, "an-authorization");
         let idp = test_fake_idp::FakeIdp::start().await;
-        let clock = Arc::new(crate::ManualClock::new(std::time::SystemTime::now()));
-        let pending = Arc::new(crate::MemoryPendingStore::new(clock.clone()));
-        let oidc = routed_oidc(&idp, clock, pending).await;
-        // Discovery precedes either continuation. Identical authorization
-        // ids must still retain each login's distinct captured Arc and URL.
-        let a = Arc::new(Target::default());
-        let b = Arc::new(Target::default());
-        let first = callback_for(
-            &idp,
-            oidc.start(
-                None,
-                Some(destination(
-                    &a,
-                    "same-authorization",
-                    "https://first.test/as/consent",
-                )),
-            )
-            .await,
-        )
-        .await;
-        let second = callback_for(
-            &idp,
-            oidc.start(
-                None,
-                Some(destination(
-                    &b,
-                    "same-authorization",
-                    "https://second.test/as/consent",
-                )),
-            )
-            .await,
-        )
-        .await;
+        let (oidc, _) = plain_oidc(&idp, Some("https://as.test")).await;
+        let response = finish(&idp, &oidc, oidc.start(None, Some(key)).await).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(
-            finish(&oidc, &first.0, &first.1).await.headers()[header::LOCATION],
-            "https://first.test/as/consent"
+            response.headers()[header::LOCATION],
+            "https://as.test/consent"
         );
-        assert_eq!(
-            finish(&oidc, &second.0, &second.1).await.headers()[header::LOCATION],
-            "https://second.test/as/consent"
-        );
-        assert_eq!(*a.0.lock().unwrap(), ["same-authorization"]);
-        assert_eq!(*b.0.lock().unwrap(), ["same-authorization"]);
-        assert_eq!(idp.token_requests(), 2);
-    }
-
-    #[tokio::test]
-    async fn foreign_expired_and_mismatched_routing_refuse_before_the_provider() {
-        for mode in [
-            "foreign",
-            "expired",
-            "mismatch",
-            "missing",
-            "removed-authorization",
-        ] {
-            let idp = test_fake_idp::FakeIdp::start().await;
-            let clock = Arc::new(crate::ManualClock::new(std::time::SystemTime::now()));
-            let pending = Arc::new(crate::MemoryPendingStore::new(Arc::new(crate::SystemClock)));
-            let oidc = routed_oidc(&idp, clock.clone(), pending.clone()).await;
-            let target = Arc::new(Target::default());
-            let (path, cookie, key) = callback_for(
-                &idp,
-                oidc.start(
-                    None,
-                    Some(destination(
-                        &target,
-                        "original",
-                        "https://original.test/as/consent",
-                    )),
-                )
-                .await,
-            )
-            .await;
-            let callback_oidc = if mode == "foreign" {
-                routed_oidc(&idp, clock.clone(), pending.clone()).await
-            } else {
-                oidc.clone()
-            };
-            match mode {
-                "expired" => clock.advance(Duration::from_secs(600)),
-                "missing" => {
-                    oidc.take_route(key);
-                }
-                "mismatch" | "removed-authorization" => {
-                    let crate::PendingTake::Taken(crate::PendingRow::Login(mut row)) =
-                        pending.take(key).await.unwrap()
-                    else {
-                        panic!("login held");
-                    };
-                    row.authorization = if mode == "mismatch" {
-                        Some(crate::PendingKey::of(
-                            crate::PendingKind::Authorization,
-                            "different",
-                        ))
-                    } else {
-                        None
-                    };
-                    pending
-                        .put(key, crate::PendingRow::Login(row), super::LOGIN_TTL)
-                        .await
-                        .unwrap();
-                }
-                _ => {}
-            }
-            let response = finish(&callback_oidc, &path, &cookie).await;
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{mode}");
-            assert!(response.headers()[header::SET_COOKIE]
-                .to_str()
-                .unwrap()
-                .contains("Max-Age=0"));
-            assert!(!response.headers().contains_key(header::LOCATION));
-            assert_eq!(idp.token_requests(), 0, "{mode}: no code exchange");
-            assert!(target.0.lock().unwrap().is_empty());
-        }
-    }
-
-    #[tokio::test]
-    async fn routing_never_overwrites_an_occupied_key_or_evicts_a_live_destination() {
         let idp = test_fake_idp::FakeIdp::start().await;
-        let clock = Arc::new(crate::ManualClock::new(std::time::SystemTime::now()));
-        let oidc = routed_oidc(
-            &idp,
-            clock.clone(),
-            Arc::new(crate::MemoryPendingStore::new(clock.clone())),
-        )
-        .await;
-        let first = Arc::new(Target::default());
-        let second = Arc::new(Target::default());
-        let key = crate::PendingKey::of(crate::PendingKind::Login, "occupied");
-        oidc.route(
-            key,
-            destination(&first, "original", "https://first.test/consent"),
-        )
-        .unwrap();
-        assert_eq!(
-            oidc.route(
-                key,
-                destination(&second, "other", "https://second.test/consent")
-            ),
-            Err("pending_store")
-        );
-        assert_eq!(
-            oidc.take_route(key).unwrap().consent_url,
-            "https://first.test/consent"
-        );
-        // Fill local routing only; the custom store has room independently.
-        let now = clock.now();
-        {
-            let mut map = oidc.continuations();
-            for i in 0..super::MAX_PENDING_LOGINS {
-                map.insert(
-                    crate::PendingKey::of(crate::PendingKind::Login, &format!("held-{i}")),
-                    super::Routed {
-                        started: now,
-                        continuation: destination(&first, "held", "https://first.test/consent"),
-                    },
-                );
-            }
-        }
-        assert_eq!(
-            oidc.route(
-                key,
-                destination(&second, "new", "https://second.test/consent")
-            ),
-            Err("too_many_pending")
-        );
-        assert_eq!(oidc.continuations().len(), super::MAX_PENDING_LOGINS);
-        clock.advance(Duration::from_secs(600));
-        oidc.route(
-            key,
-            destination(&second, "new", "https://second.test/consent"),
-        )
-        .unwrap();
-        assert_eq!(oidc.continuations().len(), 1);
+        let (oidc, _) = plain_oidc(&idp, None).await;
+        let response = finish(&idp, &oidc, oidc.start(None, Some(key)).await).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"));
+        assert!(!response.headers().contains_key(header::LOCATION));
+        assert_eq!(idp.token_requests(), 0, "no code exchange");
+        // A plain login on the same handle signs in as before.
+        let response = finish(&idp, &oidc, oidc.start(None, None).await).await;
+        assert_eq!(response.headers()[header::LOCATION], "/");
     }
 }

@@ -23,12 +23,22 @@
 //! - D18a/D13: the remembered-consent shortcut taken before the freshness
 //!   check;
 //! - D18a: `max_age` sent upstream only for a stale session, not for a
-//!   browser with none (`d18a-no-max-age-signed-out`, caught in `flow`;
-//!   added in review round 3, not yet run);
+//!   browser with none (`d18a-no-max-age-signed-out`);
 //! - D17: the callback's continuation read from a request parameter;
 //! - D53: a stale consent page recorded on every refresh
-//!   (`d53-every-refresh`), or not at all (`d53-unrecorded`), not yet
-//!   run.
+//!   (`d53-every-refresh`), or not at all (`d53-unrecorded`).
+//!
+//! The D18a `max_age` mutant and the two D53 mutants were pointed at the
+//! code of janiform#156 (pending authorizations in the pending store: the
+//! stale mark's answers at the consent page, and `Oidc::start` given the
+//! pending authorization's key), run locally with `ONLY=` on that tree,
+//! and killed:
+//! `d18a-no-max-age-signed-out` by
+//! `an_authentication_older_than_max_age_at_the_request_is_refused` and
+//! four others here; `d53-every-refresh` by
+//! `a_stale_consent_page_is_recorded_once_per_pending_authorization`; and
+//! `d53-unrecorded` by that test and
+//! `a_stale_consent_pages_failed_write_is_tried_again_on_refresh`.
 
 mod common;
 

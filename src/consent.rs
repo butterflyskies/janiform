@@ -32,8 +32,17 @@
 //!    `/token` (D37; D43): `invalid_target`, `invalid_scope`; with no
 //!    `scope`, the default's names the client is allowed.
 //!
-//! The request is then held as a pending authorization (D3), bound to the
-//! browser by [`AUTHORIZE_COOKIE`]. With a live session (D18) that is
+//! The request is then held as a pending authorization (D3) in the
+//! handle's [`crate::PendingStore`] (ADR-0024), bound to the browser by
+//! [`AUTHORIZE_COOKIE`], with the issuer of this composition and the
+//! request's creation time on the host clock (D18b). It is keyed by that
+//! issuer and its id together, so it stays with this composition: another
+//! composition sharing the store finds nothing under the same id. At the
+//! store's cap the answer is 503 on janiform's
+//! error page with an `Authorize` record tagged `too_many_pending`, and a
+//! failed write is 503 on the error page with one tagged `pending_store`,
+//! each naming the client and no principal; neither sends anyone on (Q1,
+//! Q3). With a live session (D18) that is
 //! fresh enough (D18a) the browser goes to the consent route, or, when a
 //! remembered consent covers the request (D13; never for a public client,
 //! D50), gets a page that posts the consent answer for it (D42: a code
@@ -43,9 +52,12 @@
 //!
 //! `POST {issuer}/consent` checks, in order: the `Origin`, when present,
 //! is the issuer's (403, `cross_origin`); the form token equals the cookie
-//! (`consent_forged`); the pending authorization is in the table, and is
-//! removed (`pending_unknown`); it is younger than `LOGIN_TTL`
-//! (`pending_expired`); a live session of the principal it was started
+//! (`consent_forged`); the store takes the pending authorization, once
+//! across every handle sharing it: none held under this composition's
+//! key, one another composition created included, is `pending_unknown`,
+//! one held past `LOGIN_TTL` on the store's clock is `pending_expired`, and a
+//! failed take is 503, `pending_store`, the cookie kept (ADR-0024 Q2, Q3);
+//! a live session of the principal it was started
 //! under or shown to (`no_session`, `principal_mismatch`). Then `deny`
 //! redirects with `access_denied` (D41), and `allow` checks freshness
 //! (`auth_stale`), writes the `Authorize` record, and only then creates
@@ -57,7 +69,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
@@ -76,8 +88,12 @@ use crate::clients::Registered;
 use crate::cookie::single_cookie;
 use crate::grants::{CodePut, CodeRecord, TokenDigest};
 use crate::layer::session_cookie;
-use crate::oidc::{cookie, random_token, Continuation, SignedIn, LOGIN_TTL};
-use crate::principal::{ClientId, IssuerId, Principal, SubjectId};
+use crate::oidc::{cookie, random_token, LOGIN_TTL};
+use crate::pending::{
+    AuthorizationRequest, ClientDocument, PendingAuthorization, PendingBind, PendingKey,
+    PendingKind, PendingMark, PendingPrincipal, PendingPut, PendingRow, PendingTake,
+};
+use crate::principal::{ClientId, Principal};
 use crate::session::SessionDigest;
 use crate::token::Endpoint;
 
@@ -86,14 +102,15 @@ use crate::token::Endpoint;
 /// the pending authorization's id, which is also the consent form's token.
 pub const AUTHORIZE_COOKIE: &str = "__Host-janiform_authorize";
 
-/// The most authorizations that may be pending at once on one instance; a
-/// full table answers `/authorize` with 503 and never evicts a live entry
-/// early (design page; as `MAX_PENDING_LOGINS`, ADR-0005).
+/// The memory store's default cap on live pending authorizations, counted
+/// across every handle that shares the store (ADR-0024 Q1): at the cap
+/// `/authorize` answers 503 and no live one is evicted early (design page;
+/// as `MAX_PENDING_LOGINS`, ADR-0005).
 pub const MAX_PENDING_AUTHORIZATIONS: usize = 10_000;
 
 /// The longest `state` `/authorize` accepts, in bytes as decoded. A longer
 /// one gets janiform's error page before anything is stored: it is not
-/// kept in the pending table, nor echoed to the client, since a redirect
+/// kept in the pending store, nor echoed to the client, since a redirect
 /// would carry it (design page, `/authorize`).
 pub const MAX_STATE_BYTES: usize = 512;
 
@@ -213,175 +230,30 @@ pub trait ConsentRenderer: Send + Sync + 'static {
     fn render(&self, view: &ConsentView) -> String;
 }
 
-/// A principal as a pending authorization is bound to it: issuer and
-/// subject, never a value from the request (invariant 19).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Who {
-    issuer: IssuerId,
-    subject: SubjectId,
+/// The key of the pending authorization whose id is `id`, held by the
+/// composition whose issuer is `issuer` (ADR-0024 Q4, D3): the SHA-256 of
+/// the issuer's length in bytes, `:`, the issuer, then the id, so one
+/// issuer and id name one key. Another composition's consent page and
+/// consent answer, handed the same id, name another key, and find
+/// nothing: the row stays with the composition that created it, in a
+/// store every composition shares.
+fn key_of(issuer: &str, id: &str) -> PendingKey {
+    PendingKey::of(
+        PendingKind::Authorization,
+        &format!("{}:{issuer}{id}", issuer.len()),
+    )
 }
 
-impl Who {
-    fn of(p: &Principal) -> Self {
-        Self {
-            issuer: p.issuer.clone(),
-            subject: p.subject.clone(),
-        }
-    }
-}
-
-/// A request `/authorize` accepted, waiting for its consent answer.
-#[derive(Clone)]
-struct Pending {
-    created: SystemTime,
-    client_id: String,
-    redirect_uri: String,
-    state: Option<String>,
-    code_challenge: String,
-    resource: String,
-    scope: Vec<String>,
-    /// The principal of the session it was started under, or, started
-    /// signed out, the one the upstream login or the first page showed it
-    /// to. `None` until then.
-    principal: Option<Who>,
-    /// Whether the consent page has recorded this authorization's stale
-    /// refusal (D53), or is writing it now, so a refresh adds no record.
-    /// A failed write clears it, so the next refresh tries again.
-    stale_recorded: bool,
-    /// For a client registered by metadata document, the document as
-    /// `/authorize` validated it: the consent page reads this, never the
-    /// cache (invariant 36). `None` for a pre-registered client.
-    document: Option<Arc<Document>>,
-}
-
-/// Dead at its creation plus [`LOGIN_TTL`] on the host clock.
-fn expired(created: SystemTime, now: SystemTime) -> bool {
-    now >= created + LOGIN_TTL
-}
-
-/// The pending-authorization table (D3): in process, bounded by
-/// [`MAX_PENDING_AUTHORIZATIONS`], keyed by a 256-bit random id, never
-/// evicting a live entry early.
-#[derive(Default)]
-pub(crate) struct Authorizations {
-    table: Mutex<HashMap<String, Pending>>,
-}
-
-/// What showing the page found.
-enum Shown {
-    Live(Box<Pending>),
-    /// None, or dead.
-    Gone,
-    /// It was started under, or shown to, another principal, and is now
-    /// discarded (D44).
-    Discarded,
-}
-
-impl Authorizations {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Pending>> {
-        // Every critical section is one map operation, a retain, or one
-        // field write after its checks, so a panic cannot leave the map
-        // half-updated.
-        self.table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Holds `pending` under `id`, or refuses when the table is full of
-    /// live entries.
-    fn insert(&self, id: String, pending: Pending, now: SystemTime) -> bool {
-        let mut t = self.lock();
-        if t.len() >= MAX_PENDING_AUTHORIZATIONS {
-            t.retain(|_, p| !expired(p.created, now));
-        }
-        if t.len() >= MAX_PENDING_AUTHORIZATIONS {
-            return false;
-        }
-        t.insert(id, pending);
-        true
-    }
-
-    fn remove(&self, id: &str) {
-        self.lock().remove(id);
-    }
-
-    /// Removes and returns the entry: the consent answer's check 3.
-    fn take(&self, id: &str) -> Option<Pending> {
-        self.lock().remove(id)
-    }
-
-    /// The entry under `id` for the page, shown to `who`: bound to `who`
-    /// if it was bound to no one, discarded if bound to another (D44).
-    fn show(&self, id: &str, who: &Who, now: SystemTime) -> Shown {
-        let mut t = self.lock();
-        let Some(p) = t.get(id) else {
-            return Shown::Gone;
-        };
-        if expired(p.created, now) {
-            t.remove(id);
-            return Shown::Gone;
-        }
-        match &p.principal {
-            Some(bound) if bound != who => {
-                t.remove(id);
-                Shown::Discarded
-            }
-            Some(_) => Shown::Live(Box::new(p.clone())),
-            None => {
-                let p = t.get_mut(id).expect("the entry was read under this lock");
-                p.principal = Some(who.clone());
-                Shown::Live(Box::new(p.clone()))
-            }
-        }
-    }
-}
-
-impl Authorizations {
-    /// Marks the stale refusal of the entry under `id` as recorded (D53):
-    /// `true` the first time for that entry, `false` after, or when there
-    /// is none. The caller that gets `true` writes the record, and calls
-    /// [`Authorizations::stale_unrecorded`] if the write fails.
-    fn first_stale(&self, id: &str) -> bool {
-        match self.lock().get_mut(id) {
-            Some(p) if !p.stale_recorded => {
-                p.stale_recorded = true;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Clears the mark [`Authorizations::first_stale`] set on the entry
-    /// under `id`, whose stale refusal's write failed, so the next refresh
-    /// of the page writes it again (D53).
-    fn stale_unrecorded(&self, id: &str) {
-        if let Some(p) = self.lock().get_mut(id) {
-            p.stale_recorded = false;
-        }
-    }
-}
-
-impl SignedIn for Authorizations {
-    /// The upstream login `/authorize` started has signed `who` in: a
-    /// pending authorization bound to no one is bound to `who`, and one
-    /// started under another principal is discarded, never carried over
-    /// (D18a).
-    fn signed_in(&self, authorization: &str, who: &Principal) {
-        let who = Who::of(who);
-        let mut t = self.lock();
-        let other = match t.get(authorization).map(|p| &p.principal) {
-            None => return,
-            Some(None) => false,
-            Some(Some(bound)) => *bound != who,
-        };
-        if other {
-            tracing::debug!(
-                "reauthentication signed in another person: pending authorization discarded"
-            );
-            t.remove(authorization);
-        } else if let Some(p) = t.get_mut(authorization) {
-            p.principal = Some(who);
-        }
+/// Removes the pending authorization under `key` that `/authorize` will
+/// not send anyone on with. A failed removal leaves it to die at
+/// `LOGIN_TTL`, holding a slot until then: no browser holds its id
+/// (ADR-0024 Q3).
+async fn unwind(e: &Endpoint, key: PendingKey) {
+    if e.pending.remove(key).await.is_err() {
+        tracing::warn!(
+            operation = "remove",
+            "pending store failed removing a pending authorization; it dies at LOGIN_TTL"
+        );
     }
 }
 
@@ -945,21 +817,77 @@ pub(crate) async fn authorize(
     let now = e.clock.now();
     let session = live_session(&e, &headers, now).await;
     let id = random_token();
-    let pending = Pending {
+    let key = key_of(e.server.config.issuer(), &id);
+    let pending = PendingAuthorization {
+        request: AuthorizationRequest {
+            client_id: ClientId::new(client_id),
+            redirect_uri: redirect.to_string(),
+            client_state: state.map(str::to_string),
+            code_challenge: q.get("code_challenge").unwrap_or_default().to_string(),
+            resource: resource.clone(),
+            scope: scope.clone(),
+        },
+        server_issuer: e.server.config.issuer().to_string(),
+        // The instant the consent page and answer measure freshness at
+        // (D18b), on the host clock.
         created: now,
-        client_id: client_id.to_string(),
-        redirect_uri: redirect.to_string(),
-        state: state.map(str::to_string),
-        code_challenge: q.get("code_challenge").unwrap_or_default().to_string(),
-        resource: resource.clone(),
-        scope: scope.clone(),
-        principal: session.as_ref().map(|s| Who::of(&s.principal)),
-        stale_recorded: false,
-        document,
+        principal: session
+            .as_ref()
+            .map(|s| PendingPrincipal::from(&s.principal)),
+        stale: false,
+        // The document as validated here, which the consent page shows and
+        // the code carries, never a fresh fetch (invariant 36).
+        document: document.as_deref().map(|d| ClientDocument {
+            client_name: d.client_name.clone(),
+            redirect_uris: d.redirect_uris.clone(),
+            refresh_token: d.refresh_token,
+        }),
     };
-    if !e.authorizations.insert(id.clone(), pending, now) {
-        tracing::warn!("too many pending authorizations: /authorize answers 503");
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    // Nobody is sent on from a row the store did not acknowledge
+    // (ADR-0024 Q3), and at the cap nobody is sent on at all (Q1).
+    match e
+        .pending
+        .put(key, PendingRow::Authorization(pending), LOGIN_TTL)
+        .await
+    {
+        Ok(PendingPut::Created) => {}
+        Ok(PendingPut::AtCapacity) => {
+            tracing::warn!("too many pending authorizations: /authorize answers 503");
+            // The client the request names, and nothing more: any site can
+            // send a signed-in browser here, so the record never ties the
+            // browser's session to a request its person may never have
+            // seen, as `/login`'s cap record carries no principal.
+            let facts = RecordFacts {
+                client: Some(client_id.to_string()),
+                ..RecordFacts::default()
+            };
+            let decision = e
+                .authorize_audit(Outcome::Error("too_many_pending"), &facts)
+                .await;
+            return overrule(decision, error_page(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        answer @ (Ok(PendingPut::Exists) | Err(_)) => {
+            if answer.is_ok() {
+                tracing::warn!(
+                    "a fresh pending authorization id is already held: /authorize answers 503"
+                );
+            } else {
+                tracing::warn!(
+                    operation = "put",
+                    "pending store failed holding a pending authorization: /authorize answers 503"
+                );
+            }
+            // Recorded as `/login` records its own failed put, and with
+            // what the cap's record carries, for the same reason.
+            let facts = RecordFacts {
+                client: Some(client_id.to_string()),
+                ..RecordFacts::default()
+            };
+            let decision = e
+                .authorize_audit(Outcome::Error("pending_store"), &facts)
+                .await;
+            return overrule(decision, error_page(StatusCode::SERVICE_UNAVAILABLE));
+        }
     }
     let set = cookie(AUTHORIZE_COOKIE, &id, LOGIN_TTL);
     let consent_url = format!("{}/consent", e.server.config.issuer());
@@ -977,30 +905,30 @@ pub(crate) async fn authorize(
         }
         // No session, or one too old: the upstream login, through the
         // handle's one `Oidc` (D17, D39), asking for `max_age` when the
-        // host requires freshness (D18a, D40).
+        // host requires freshness (D18a, D40). The pending login carries
+        // the pending authorization's key, so the callback binds it on
+        // whichever handle the browser comes back to.
         _ => {
             let oidc = match e.oidc.get().await {
                 Ok(oidc) => oidc,
                 Err(err) => {
                     tracing::warn!(error = %crate::oidc::error_chain(&err), "provider discovery failed");
-                    e.authorizations.remove(&id);
+                    unwind(&e, key).await;
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
             };
-            let continuation = Continuation {
-                authorization: id.clone(),
-                consent_url,
-                table: e.authorizations.clone(),
-            };
-            let mut resp = oidc.start(max_age, Some(continuation)).await;
+            let resp = oidc.start(max_age, Some(key)).await;
             if resp.status() == StatusCode::SEE_OTHER {
+                let mut resp = resp;
                 resp.headers_mut().append(header::SET_COOKIE, set);
+                resp
             } else {
-                // A full login table, or a host Reject at the login's
-                // audit write: the authorization does not wait.
-                e.authorizations.remove(&id);
+                // The login refused at its cap, its write failed, or the
+                // host rejected its audit write: the authorization does not
+                // wait, and is removed before the answer (ADR-0024 Q3).
+                unwind(&e, key).await;
+                resp
             }
-            resp
         }
     }
 }
@@ -1054,7 +982,16 @@ async fn remembered(
 /// discarded, D44), or with an authentication the host's freshness
 /// requirement refuses. That last is an `Authorize` record, `Rejected`
 /// tagged `auth_stale`, the first time for each pending authorization
-/// (D53); the others are `debug` lines only.
+/// across every handle sharing the store (D53); the others are `debug`
+/// lines only.
+///
+/// The page binds the pending authorization in the store before it shows
+/// anything, and the bind is its read (ADR-0024 Q4); for a stale session
+/// it then sets the stale mark, and clears it when the record's write
+/// fails, so the next page writes it again (D53). A failed store call,
+/// or a bind that answers another composition's row (D3), is 503 on the
+/// error page, an `Authorize` record tagged `pending_store`, and no
+/// `auth_stale` record (Q3).
 pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: HeaderMap) -> Response {
     let now = e.clock.now();
     let Some(id) = single_cookie(&headers, AUTHORIZE_COOKIE) else {
@@ -1064,37 +1001,85 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
         tracing::debug!("consent page: no live session");
         return error_page(StatusCode::BAD_REQUEST);
     };
-    let p = match e.authorizations.show(id, &Who::of(&session.principal), now) {
-        Shown::Live(p) => p,
-        Shown::Gone => {
+    let key = key_of(e.server.config.issuer(), id);
+    let failed = |operation: &'static str, client: Option<String>| {
+        tracing::warn!(operation, "consent page: pending store failed");
+        RecordFacts {
+            who: Some(PendingPrincipal::from(&session.principal)),
+            client,
+            ..RecordFacts::default()
+        }
+    };
+    let p = match e
+        .pending
+        .bind(key, PendingPrincipal::from(&session.principal))
+        .await
+    {
+        // Held under this composition's key, so it is this composition's.
+        Ok(PendingBind::Bound(p)) if p.server_issuer == e.server.config.issuer() => p,
+        Ok(PendingBind::Gone) => {
             tracing::debug!("consent page: no live pending authorization");
             return error_page(StatusCode::BAD_REQUEST);
         }
-        Shown::Discarded => {
+        Ok(PendingBind::Discarded) => {
             tracing::debug!("consent page: another principal; pending authorization discarded");
             return error_page(StatusCode::BAD_REQUEST);
         }
+        // A store that answers another composition's row under this one's
+        // key is not believed, and is answered as a failed bind, as the
+        // consent answer answers such a take (D3).
+        answer @ (Ok(PendingBind::Bound(_)) | Err(_)) => {
+            if answer.is_ok() {
+                tracing::warn!(
+                    "consent page: the pending store answered another composition's row"
+                );
+            }
+            let facts = failed("bind", None);
+            let decision = e
+                .authorize_audit(Outcome::Error("pending_store"), &facts)
+                .await;
+            return overrule(decision, error_page(StatusCode::SERVICE_UNAVAILABLE));
+        }
     };
+    let r = &p.request;
     if !fresh_enough(e.server.config.max_auth_age(), session.auth_time, p.created) {
         tracing::debug!("consent page: authentication not fresh enough");
         // Audited as the consent answer audits it, once per pending
-        // authorization (D53): a refresh of the page adds no record once
-        // one is written, and tries again after a failed write.
-        if !e.authorizations.first_stale(id) {
-            return error_page(StatusCode::BAD_REQUEST);
+        // authorization (D53): a refresh of the page, on any handle, adds
+        // no record once one is written, and tries again after a failed
+        // write.
+        match e.pending.mark_stale(key).await {
+            Ok(PendingMark::First) => {}
+            Ok(PendingMark::Already | PendingMark::Gone) => {
+                return error_page(StatusCode::BAD_REQUEST);
+            }
+            Err(_) => {
+                let facts = failed("mark_stale", Some(r.client_id.as_str().to_string()));
+                let decision = e
+                    .authorize_audit(Outcome::Error("pending_store"), &facts)
+                    .await;
+                return overrule(decision, error_page(StatusCode::SERVICE_UNAVAILABLE));
+            }
         }
         let facts = RecordFacts {
-            who: Some(Who::of(&session.principal)),
-            client: Some(p.client_id.clone()),
-            scope: Some(p.scope.join(" ")),
-            audience: Some(p.resource.clone()),
+            who: Some(PendingPrincipal::from(&session.principal)),
+            client: Some(r.client_id.as_str().to_string()),
+            scope: Some(r.scope.join(" ")),
+            audience: Some(r.resource.clone()),
         };
         let outcome = Outcome::Rejected("auth_stale");
         authorize_trace(outcome, &facts);
         let decision = match e.authorize_write(outcome, &facts).await {
             None => OnFail::Proceed,
             Some(decision) => {
-                e.authorizations.stale_unrecorded(id);
+                // A failed clear leaves the mark set: that refusal stays
+                // unrecorded, and the page answers 400 as before.
+                if e.pending.unmark_stale(key).await.is_err() {
+                    tracing::warn!(
+                        operation = "unmark_stale",
+                        "consent page: pending store failed clearing the stale mark"
+                    );
+                }
                 decision
             }
         };
@@ -1109,7 +1094,7 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
                 name: crate::cimd::shown_name(&doc.client_name),
                 // The id passed the syntax check, an `https` URL with a
                 // host, before its document was fetched.
-                id_host: Url::parse(&p.client_id)
+                id_host: Url::parse(r.client_id.as_str())
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_string))
                     .unwrap_or_default(),
@@ -1117,13 +1102,13 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
             &doc.redirect_uris,
         ),
         None => {
-            let Some(client) = e.server.clients.get(&p.client_id) else {
+            let Some(client) = e.server.clients.get(r.client_id.as_str()) else {
                 return error_page(StatusCode::BAD_REQUEST);
             };
             (ClientRegistration::PreRegistered, &client.redirect_uris)
         }
     };
-    let scopes = p
+    let scopes = r
         .scope
         .iter()
         .map(|name| {
@@ -1141,16 +1126,16 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
         })
         .collect();
     let view = ConsentView {
-        client_id: p.client_id.clone(),
+        client_id: r.client_id.as_str().to_string(),
         registration,
-        redirect_host: Url::parse(&p.redirect_uri)
+        redirect_host: Url::parse(&r.redirect_uri)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_default(),
         loopback_only: redirect_uris
             .iter()
             .all(|r| loopback(Url::parse(r).ok().as_ref().and_then(Url::host_str))),
-        resource: p.resource.clone(),
+        resource: r.resource.clone(),
         scopes,
         form_action: format!("{}/consent", e.server.config.issuer()),
         form_token: id.to_string(),
@@ -1164,7 +1149,7 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
 /// What a consent answer's record carries.
 #[derive(Default)]
 struct RecordFacts {
-    who: Option<Who>,
+    who: Option<PendingPrincipal>,
     client: Option<String>,
     scope: Option<String>,
     audience: Option<String>,
@@ -1332,22 +1317,55 @@ pub(crate) async fn consent_answer(
             return overrule(decision, error_page(StatusCode::BAD_REQUEST));
         }
     };
-    // 3. Single use: removed on first use, whatever follows.
-    let Some(p) = e.authorizations.take(token) else {
-        let decision = e
-            .authorize_audit(Outcome::Rejected("pending_unknown"), &facts)
-            .await;
-        return overrule(decision, spent(error_page(StatusCode::BAD_REQUEST)));
+    // 3 and 4. Single use: the store takes it once across every handle
+    // that shares it, whatever follows, and judges it live on its own
+    // clock (ADR-0024 Q2). A row that died and was swept by an earlier
+    // call is not there to judge: `pending_unknown`, not `pending_expired`.
+    // A pending authorization another composition created is held under
+    // another key, so it is `pending_unknown` here, and stays held (D3).
+    let issuer = e.server.config.issuer();
+    let taken = match e.pending.take(key_of(issuer, token)).await {
+        Ok(PendingTake::Taken(PendingRow::Authorization(p))) if p.server_issuer == issuer => Ok(p),
+        Ok(PendingTake::Taken(PendingRow::Authorization(_))) => {
+            // A store that hands out another composition's row under this
+            // one's key: the take committed, so the cookie is spent.
+            tracing::warn!("consent answer: the pending store answered another composition's row");
+            let decision = e
+                .authorize_audit(Outcome::Error("pending_store"), &facts)
+                .await;
+            return overrule(decision, spent(error_page(StatusCode::SERVICE_UNAVAILABLE)));
+        }
+        Ok(PendingTake::Unknown) => Err("pending_unknown"),
+        Ok(PendingTake::Expired) => Err("pending_expired"),
+        Ok(PendingTake::Taken(PendingRow::Login(_))) => {
+            // A store that hands out a row of the other kind: the take
+            // committed, so the cookie is spent.
+            tracing::warn!("consent answer: the pending store answered a login");
+            let decision = e
+                .authorize_audit(Outcome::Error("pending_store"), &facts)
+                .await;
+            return overrule(decision, spent(error_page(StatusCode::SERVICE_UNAVAILABLE)));
+        }
+        Err(_) => {
+            // The take may not have committed: the cookie is kept, and a
+            // retry finishes only if it did not (ADR-0024 Q3).
+            tracing::warn!(operation = "take", "consent answer: pending store failed");
+            let decision = e
+                .authorize_audit(Outcome::Error("pending_store"), &facts)
+                .await;
+            return overrule(decision, error_page(StatusCode::SERVICE_UNAVAILABLE));
+        }
     };
-    facts.client = Some(p.client_id.clone());
+    let p = match taken {
+        Ok(p) => p,
+        Err(reason) => {
+            let decision = e.authorize_audit(Outcome::Rejected(reason), &facts).await;
+            return overrule(decision, spent(error_page(StatusCode::BAD_REQUEST)));
+        }
+    };
+    let r = &p.request;
+    facts.client = Some(r.client_id.as_str().to_string());
     let now = e.clock.now();
-    // 4.
-    if expired(p.created, now) {
-        let decision = e
-            .authorize_audit(Outcome::Rejected("pending_expired"), &facts)
-            .await;
-        return overrule(decision, spent(error_page(StatusCode::BAD_REQUEST)));
-    }
     // 5. A live session of the principal it was started under or shown to.
     let Some(session) = live_session(&e, &headers, now).await else {
         let decision = e
@@ -1355,7 +1373,7 @@ pub(crate) async fn consent_answer(
             .await;
         return overrule(decision, spent(error_page(StatusCode::BAD_REQUEST)));
     };
-    let who = Who::of(&session.principal);
+    let who = PendingPrincipal::from(&session.principal);
     if p.principal.as_ref() != Some(&who) {
         let decision = e
             .authorize_audit(Outcome::Rejected("principal_mismatch"), &facts)
@@ -1363,8 +1381,8 @@ pub(crate) async fn consent_answer(
         return overrule(decision, spent(error_page(StatusCode::BAD_REQUEST)));
     }
     facts.who = Some(who.clone());
-    facts.scope = Some(p.scope.join(" "));
-    facts.audience = Some(p.resource.clone());
+    facts.scope = Some(r.scope.join(" "));
+    facts.audience = Some(r.resource.clone());
     if !allow {
         let decision = e
             .authorize_audit(Outcome::Rejected("access_denied"), &facts)
@@ -1373,13 +1391,14 @@ pub(crate) async fn consent_answer(
             decision,
             spent(error_redirect(
                 &e,
-                &p.redirect_uri,
-                p.state.as_deref(),
+                &r.redirect_uri,
+                r.client_state.as_deref(),
                 "access_denied",
             )),
         );
     }
-    // D18a, measured at the request's creation (D18b).
+    // D18a, measured at the request's creation (D18b), which the pending
+    // authorization holds.
     if !fresh_enough(e.server.config.max_auth_age(), session.auth_time, p.created) {
         let decision = e
             .authorize_audit(Outcome::Rejected("auth_stale"), &facts)
@@ -1396,13 +1415,13 @@ pub(crate) async fn consent_answer(
     let code = random_token();
     let record = CodeRecord {
         digest: TokenDigest::of(&code),
-        client_id: ClientId::new(p.client_id.as_str()),
-        redirect_uri: p.redirect_uri.clone(),
-        code_challenge: p.code_challenge.clone(),
+        client_id: r.client_id.clone(),
+        redirect_uri: r.redirect_uri.clone(),
+        code_challenge: r.code_challenge.clone(),
         subject: who.subject.clone(),
         issuer: who.issuer.clone(),
-        scope: p.scope.clone(),
-        resource: p.resource.clone(),
+        scope: r.scope.clone(),
+        resource: r.resource.clone(),
         expires_at: now + CODE_TTL,
         // The document `/authorize` validated, for a CIMD client (D74);
         // the registration now, for a pre-registered one.
@@ -1411,7 +1430,7 @@ pub(crate) async fn consent_answer(
             None => e
                 .server
                 .clients
-                .get(&p.client_id)
+                .get(r.client_id.as_str())
                 .is_some_and(|c| c.refresh_token),
         },
     };
@@ -1426,8 +1445,8 @@ pub(crate) async fn consent_answer(
                 .await;
             let resp = error_redirect(
                 &e,
-                &p.redirect_uri,
-                p.state.as_deref(),
+                &r.redirect_uri,
+                r.client_state.as_deref(),
                 "temporarily_unavailable",
             );
             return overrule(decision, spent(resp));
@@ -1437,16 +1456,21 @@ pub(crate) async fn consent_answer(
             let decision = e
                 .authorize_audit(Outcome::Error("grant_store"), &facts)
                 .await;
-            let resp = error_redirect(&e, &p.redirect_uri, p.state.as_deref(), "server_error");
+            let resp = error_redirect(
+                &e,
+                &r.redirect_uri,
+                r.client_state.as_deref(),
+                "server_error",
+            );
             return overrule(decision, spent(resp));
         }
     }
     remember(&e, &who, &p).await;
     let mut params = vec![("code", code.as_str())];
-    if let Some(s) = &p.state {
+    if let Some(s) = &r.client_state {
         params.push(("state", s));
     }
-    spent(to_client(&e, &p.redirect_uri, &params))
+    spent(to_client(&e, &r.redirect_uri, &params))
 }
 
 /// Remembers an allowed consent (D13), adding its names to those
@@ -1458,22 +1482,27 @@ pub(crate) async fn consent_answer(
 /// The store makes the union itself, in one step (#74): what this reads
 /// decides only whether to write, never what, so a revocation that
 /// commits after the read is not undone by the write.
-async fn remember(e: &Endpoint, who: &Who, p: &Pending) {
+async fn remember(e: &Endpoint, who: &PendingPrincipal, p: &PendingAuthorization) {
+    let r = &p.request;
     // A CIMD client is public (D13, D50; invariant 37); checked by its
     // kind, not only by the registry's answer.
     if p.document.is_some() {
         return;
     }
-    if e.server.clients.get(&p.client_id).is_none_or(|c| c.public) {
+    if e.server
+        .clients
+        .get(r.client_id.as_str())
+        .is_none_or(|c| c.public)
+    {
         return;
     }
-    let client = ClientId::new(p.client_id.as_str());
+    let client = &r.client_id;
     let grants = &e.server.grants;
     match grants
-        .consent(&who.issuer, &who.subject, &client, &p.resource)
+        .consent(&who.issuer, &who.subject, client, &r.resource)
         .await
     {
-        Ok(Some(held)) if p.scope.iter().all(|s| held.contains(s)) => return,
+        Ok(Some(held)) if r.scope.iter().all(|s| held.contains(s)) => return,
         Ok(_) => {}
         Err(_) => {
             tracing::warn!(
@@ -1484,7 +1513,7 @@ async fn remember(e: &Endpoint, who: &Who, p: &Pending) {
         }
     }
     if grants
-        .add_consent_scopes(&who.issuer, &who.subject, &client, &p.resource, &p.scope)
+        .add_consent_scopes(&who.issuer, &who.subject, client, &r.resource, &r.scope)
         .await
         .is_err()
     {

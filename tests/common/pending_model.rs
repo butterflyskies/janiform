@@ -79,7 +79,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use janiform::{
     AuthorizationRequest, ClientDocument, ClientId, IssuerId, ManualClock, PendingAuthorization,
@@ -320,6 +320,8 @@ fn authorization(key: Key, row: &Row, payload: u8) -> PendingAuthorization {
             resource: "https://app.test/mcp".into(),
             scope: vec!["notes:read".into()],
         },
+        server_issuer: "https://app.test/oauth".into(),
+        created: SystemTime::UNIX_EPOCH + Duration::new(1_900_000_000 + u64::from(payload), 7),
         principal: row.principal.map(principal),
         stale: row.stale_recorded,
         document: (payload >= 2).then(|| ClientDocument {

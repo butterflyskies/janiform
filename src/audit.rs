@@ -118,7 +118,11 @@ pub struct AuditRecord {
     /// consent answer (`Authorize`), the client the pending authorization
     /// was started for, once the answer's pending authorization is found.
     /// At `/authorize`'s `Revoke` (D74), the client whose grants were
-    /// revoked.
+    /// revoked. At `/authorize`'s `Authorize` refusals for the pending
+    /// store, at its cap (`too_many_pending`) or on a failed write
+    /// (`pending_store`), the client the request names, as the only field
+    /// the request fills: no subject, issuer, scope or audience, since any
+    /// site can send a signed-in browser there.
     ///
     /// For a public client (ADR-0016) this is a claim, not proof: it
     /// authenticates by its `client_id` alone, so anyone can present that

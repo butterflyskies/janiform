@@ -102,8 +102,9 @@ the file and never drops data. A file whose floor is above the release
 is refused (`SqliteError::BelowFloor`) and left as it is. Version 2
 adds the `sessions` and `policies` tables, version 3 a person
 digest on each session, filled in by `migrate` for the sessions already
-there, and version 4 the `pending` table for pending logins and
-authorizations. A file at an older version is refused until `migrate`
+there, version 4 the `pending` table for pending logins and
+authorizations, and version 5 a creation time on each pending
+authorization. A file at an older version is refused until `migrate`
 brings it up. A version that only adds, and needs nothing kept that an
 older release cannot keep, keeps the floor (ADR-0021 D91): version 2
 keeps it at 1. Version 3 raises it to 3, since a release
@@ -111,7 +112,11 @@ before it cannot keep the person digest, so a release before version 3
 refuses a version-3 file
 (`SqliteError::BelowFloor`): roll back the file from the backup along
 with the release. Version 4 only adds, and keeps the floor at 3, so a
-version-3 release still runs on a version-4 file. Take a backup of
+version-3 release still runs on a version-4 file. Version 5 raises the
+floor to 5, since a release before it could put a pending authorization
+with no creation time: a release before version 5 refuses a version-5
+file. A pending authorization made before the upgrade is refused after
+it, and the person starts the sign-in again. Take a backup of
 the file, with janiform stopped, before `migrate`: it writes no
 snapshot of its own yet.
 

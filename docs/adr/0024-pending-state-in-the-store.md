@@ -3,6 +3,9 @@
 ## Status
 Accepted (janiform#147), on 2026-12-03. Q4 amended on 2026-12-03
 (janiform#150): a row's fields are public, and `Bound` carries the row.
+Q4 amended again on 2026-12-07 (janiform#156): a pending authorization
+carries its creation time and the issuer of the composition that created
+it, and is keyed by that issuer and its id together.
 The trait and its memory store are built (janiform#150), and the
 contract suite, `pending_store_contract`, which the memory store passes
 (janiform#151), the model as that suite's oracle,
@@ -11,9 +14,18 @@ contract suite, `pending_store_contract`, which the memory store passes
 schema version 4, which passes the suite with the restart case
 (janiform#153) and agrees with the model (janiform#152, in
 `src/sqlite/tests.rs`, where the store can be given the test's clock).
-The login and callback use the store (janiform#155); authorization
-continuations remain local until the authorization routes move too. The
-authorization routes and the Postgres store are not built here.
+The login and callback use the store (janiform#155), and so do
+`/authorize`, the callback's bind, the consent page and the consent
+answer (janiform#156). A pending authorization holds the request's
+creation time, on the host clock, which the consent page and answer
+measure freshness at (D18b), and the SQL stores keep it at schema
+version 5; its id is random and carries nothing. It also holds the
+issuer of the composition whose `/authorize` created it, and is keyed by
+that issuer and its id together, so in a store every composition of a
+host shares it stays with that composition (D3): another composition's
+consent page and answer, handed the same id, find nothing. The Postgres
+store, `PostgresPendingStore`, is built too (#168, at Postgres schema
+version 4), and both SQL stores hold schema version 5.
 ADR-0021 D93 is **Decided**: pending logins and pending authorizations
 move from each instance's memory into the stores, so any instance can
 finish a flow another started. D93 left three answers to the design
@@ -123,7 +135,10 @@ routing.
   audits `too_many_pending`; `/authorize` answers 503 on janiform's
   error page, now with an `Authorize` audit record tagged
   `too_many_pending` too, so the refusal is in the sink as it is at
-  `/login`. A login `/authorize` starts that is refused at the login
+  `/login`. Like `/login`'s, that record carries no principal, only the
+  client the request names (amended for janiform#156): any site can
+  send a signed-in browser to `/authorize`, and the cap is shared, so
+  the browser's session says nothing about who asked. A login `/authorize` starts that is refused at the login
   cap removes the pending authorization first. Nobody is sent on, and
   no cookie is set.
 
@@ -208,8 +223,12 @@ usually deletes nothing, on a route that already writes.
   cookie and does not redirect, and audits an `Error` tagged
   `pending_store`.
 - **`/authorize`:** if the pending authorization's write fails, 503 on
-  the error page, nothing sent on. If its login's write then fails, the
-  pending authorization is removed and the route answers 503.
+  the error page, nothing sent on, and an `Authorize` record, `Error`
+  tagged `pending_store`, carrying the client the request names and no
+  principal, as at the cap (Q1; amended for janiform#156, so that an
+  outage is in the sink where every authorization starts, as it is at
+  `/login`). If its login's write then fails, the pending authorization
+  is removed and the route answers 503.
 - **A failure after the commit** (the connection lost after the row
   was written) is a failure: the route answers 503 and sends nobody on.
   The row is an orphan no browser holds the key to; it can never be
@@ -239,8 +258,10 @@ usually deletes nothing, on a route that already writes.
     A bind that answers (bound, kept, or discarded) continues to the
     consent page as today, and the page binds again before it shows
     anything.
-  - The page's bind or stale mark fails: 503 on the error page; no
-    record is written, and the next page tries again.
+  - The page's bind or stale mark fails: 503 on the error page with an
+    `Authorize` record, `Error` tagged `pending_store` (amended for
+    janiform#156); no `auth_stale` record is written, and the next page
+    tries again.
   - The consent answer's take fails: 503, and the authorization cookie
     is kept. As at the callback, a retry can finish only if the take
     did not commit; if it did, the retry answers `pending_unknown`.
@@ -279,16 +300,44 @@ remove(key)
 - **A key is a kind and a digest.** The login's `state` and the
   pending authorization's id are bearer values of the browser leg; the
   store is handed their SHA-256, never the value, as sessions are
-  (ADR-0021 D92) and codes are (ADR-0012). A row still holds the PKCE
+  (ADR-0021 D92) and codes are (ADR-0012). A pending authorization's
+  digest is of its composition's issuer and its id together (amended
+  for janiform#156), so one id names a different key on each
+  composition, and the store needs no call of its own for custody. A row still holds the PKCE
   verifier and the nonce in the clear: they are needed to finish, and
   a reader of the table gets them without the provider's code they
   redeem. With a public client (`ProviderConfig.secret = None`), the
   PKCE verifier is the only protection on an intercepted code.
+- **Custody is per issuer, and a pending authorization is not checked
+  again against the configuration that answers it** (amended for
+  janiform#156). The key holds the composition's issuer as a string, so
+  one issuer is one composition: every handle and instance that
+  composes that issuer, under whatever configuration it then holds,
+  can show, answer and finish a pending authorization any of them
+  accepted (the ruling on janiform#156's Q2). The consent answer
+  makes the code from the client, scope and resource the row holds, as
+  `/authorize` accepted them, without checking them again against the
+  answering composition's clients, scopes and resources, and `/token`
+  does not check a code's scope or resource against the client's
+  allowances again either. So a configuration that narrows a client (a
+  scope or resource taken from it, by composing the issuer again or in
+  a rolling deploy) governs new requests at once, but a pending
+  authorization accepted before it can still yield a code, and that
+  code a token, with the old scope and resource, for up to `LOGIN_TTL`
+  plus `CODE_TTL` (twelve minutes) after the last instance takes the
+  new configuration. Codes alone had a `CODE_TTL` window before;
+  holding pending authorizations in the store widens it by
+  `LOGIN_TTL`. Checking the request again at the answer, against the
+  answering composition's configuration, would close the `LOGIN_TTL`
+  part; it is not built, and would add a refusal of its own.
 - **A row is one of two shapes:** a login (nonce, verifier, the
   pending authorization's key if `/authorize` started it), or a pending
-  authorization (the request as `/authorize` accepted it, its
-  principal, its stale mark, and for a client registered by metadata
-  document, the document as validated).
+  authorization (the request as `/authorize` accepted it, the issuer of
+  the composition that holds it, when the request was made on the host
+  clock, its principal, its stale mark, and for a client registered by
+  metadata document, the document as validated). The creation time is
+  the instant freshness is measured at (D18b), not the row's lifetime,
+  which the store's clock sets (Q2); both were added for janiform#156.
 - **A row's fields are public,** as a `CodeRecord`'s are (ADR-0012), so a
   host-written store holds every part of a row in a form of its own
   choosing, as columns or an encoding of its own. The store reads only

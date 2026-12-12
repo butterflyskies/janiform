@@ -97,35 +97,42 @@ has to carry. Getting this wrong opens a known set of attacks:
   design](../authorization-server.md): it first read that the browser is
   always redirected to `/`). The continuation is an id janiform holds,
   never a URL from the request, so this is not the `return_to` deferred
-  below. As built: `/authorize` starts the login through the same code
-  path as `/login` (`Oidc::start`), with the pending authorization's id
-  and the consent route in local continuation routing, and, when the host requires
-  freshness, OIDC `max_age` (D18a). The callback runs the checks above
-  unchanged and creates the session as before, recording the ID token's
-  signed `auth_time`; finding the id, it tells the pending authorization
-  who signed in (bound to that principal, or discarded if it was started
-  under another) and redirects to `{issuer}/consent`. The handle discovers
-  the provider once and shares that one client and its pending store
-  between every router `routes()` returns and the authorization
-  server, so the callback finds a login `/authorize` started in the same
-  process. Until authorization routes use the shared store, the exact
-  original composition's table, consent URL and authorization id remain in
-  local routing metadata, never in `PendingStore`. Entries use the **login**
-  state's digest, so simultaneous attempts for one authorization cannot
-  overwrite each other. The local cap is `MAX_PENDING_LOGINS`, separate
-  from a custom store's cap; live entries are never evicted. Routing
-  operations sweep entries dead on the originating host clock; this clock
-  governs routing only, never the shared login row's lifetime. Explicit
-  failed/refused puts and host Reject remove only their own routing entry;
-  canceled requests can leave it until expiry.
+  below. As built (amended for janiform#156, ADR-0024): `/authorize`
+  starts the login through the same code path as `/login`
+  (`Oidc::start`), and, when the host requires freshness, asks for OIDC
+  `max_age` (D18a). The pending login row carries the key of the pending
+  authorization, which is itself a row of the same pending store (the
+  digest of its composition's issuer and its id together, never the id),
+  so whichever handle sharing the store takes the login can continue it.
+  No routing is kept in any handle's memory.
 
-  After a successful take, missing, expired or mismatched local routing
-  answers 503 with Callback `Error`/`pending_store`, clears the spent login
-  cookie and performs no provider exchange or session save. Host audit
-  Reject may replace the status, not the spent classification. Plain logins
-  need no local entry and can finish on another handle; authorization logins
-  cannot do so until authorization routes move to the store. Captured
-  routing, not current or discovery-time configuration, selects continuation.
+  After the take (checks 1 to 3 above), a login `/authorize` started
+  needs a handle that composed an authorization server; on one that
+  composed none, the callback answers 503 with Callback
+  `Error`/`pending_store`, clears the spent login cookie and makes no
+  provider exchange and no session. That is the only check the
+  continuation adds before the exchange: a login started by a
+  composition this handle did not make passes it on any handle that
+  composed one. Checks 4 to 6 then
+  run unchanged, and the `Callback` record is written. Before the session
+  is saved, the callback binds the pending authorization in the store to
+  the principal that signed in: bound to that principal, kept if already
+  bound to it, discarded if it was started under another (D18a), or gone
+  if it died or was taken. A failed bind answers 503 with a second
+  Callback `Error`/`pending_store` record and signs nobody in: no session
+  is saved and no session cookie is set (ADR-0024 Q3). Otherwise the
+  session is saved, recording the ID token's signed `auth_time`, and the
+  browser goes to `{issuer}/consent` for the issuer the bound row names
+  when the handle composed that authorization server
+  (`ConsentRoutes`, the issuers a handle composed, in `src/oidc.rs`), and
+  in every other case (discarded, gone, or a row of a composition this
+  handle did not make) to the consent route of the handle's latest
+  composition, whose page refuses what it does not hold under its own
+  key: so a login started by a composition this handle did not make is
+  redeemed, bound and given a session, and the consent page it reaches
+  then answers 400. Host audit
+  Reject may replace any of these statuses, never the spent
+  classification.
 
 ## Alternatives considered
 - **Login state in a signed or encrypted cookie.** This would need no server
@@ -169,9 +176,10 @@ has to carry. Getting this wrong opens a known set of attacks:
   `tests/oidc_jwks_refresh.rs`); its unknown-kid twin checks that such
   tokens earn no key fetch. The nonce check is also tested against
   Dex, by swapping the expected nonce inside the crate.
-- The default memory store's pending logins are lost on restart, so users
-  who were mid-login try again. A host-supplied store can retain plain
-  logins; authorization routing remains local until consent uses the store.
+- The default memory store's pending logins and authorizations are lost on
+  restart, so users who were mid-login try again. A host-supplied store
+  can retain both, and lets any handle sharing it finish a flow another
+  started (ADR-0024).
 - Provider-side logout (RP-initiated logout) is not covered. Janiform's
   logout ends the janiform session only.
 - Key rotation at the provider no longer requires a restart: keys are

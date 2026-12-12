@@ -543,6 +543,12 @@ async fn a_rejected_login_waits_for_lazy_store_cleanup_before_answering() {
     );
 }
 
+/// A login `/authorize` started whose take fails keeps its login cookie,
+/// and its retry continues to the consent route of the composition that
+/// started it (ADR-0024 Q3; D3, D17), even through a composition the
+/// handle made later: the pending login carries the pending
+/// authorization's key, and the pending authorization its composition's
+/// issuer, so nothing in the handle has to remember where it goes.
 #[tokio::test]
 async fn a_routed_take_failure_retains_its_original_continuation_for_retry() {
     use common::authorize::{location, verifier, Browser, Req};
@@ -603,8 +609,9 @@ async fn a_routed_take_failure_retains_its_original_continuation_for_retry() {
     assert_eq!(idp.token_requests(), 0);
     assert_eq!(store.saves(), 0);
     pending.take_failure.store(0, Ordering::SeqCst);
-    // A later composition shares this handle's callback but must not
-    // replace the route retained for the original authorization attempt.
+    // A later composition shares this handle's callback; the retry still
+    // continues to the consent route of the composition that holds the
+    // pending authorization, which the bound row names.
     let response = browser.get(&routers[1], &callback).await;
     assert_eq!(response.status, StatusCode::SEE_OTHER);
     assert_eq!(
@@ -705,6 +712,13 @@ async fn the_host_clock_does_not_expire_a_plain_login_on_a_custom_store_clock() 
     );
 }
 
+/// Two compositions of one handle share its pending store, and each
+/// pending authorization stays with the composition that created it (D3;
+/// ADR-0024 Q4): the callback continues to that composition's consent
+/// route though the other was composed last, the other composition's
+/// consent page and consent answer, handed the same id, find nothing and
+/// leave the row held, and the owner's answer then issues the code from
+/// its own grant store, with its own client, scope and resource.
 #[tokio::test]
 async fn compositions_keep_their_original_client_scope_resource_and_consent_custody() {
     use common::authorize::{location, verifier, Browser, Call, Recording, Req};
@@ -782,6 +796,10 @@ async fn compositions_keep_their_original_client_scope_resource_and_consent_cust
         Some("https://app.test/first/consent")
     );
     let token = browser.authorize_cookie().unwrap();
+    // Another composition's consent page, handed the same id, finds no
+    // pending authorization under its own key, and binds nothing.
+    let foreign = browser.get(&routers[1], "/second/consent").await;
+    assert_eq!(foreign.status, StatusCode::BAD_REQUEST);
     let foreign = browser
         .send(
             &routers[1],
@@ -792,7 +810,9 @@ async fn compositions_keep_their_original_client_scope_resource_and_consent_cust
         )
         .await;
     assert_eq!(foreign.status, StatusCode::BAD_REQUEST);
-    // The foreign response spends its browser cookie, so restore the
+    // The foreign answer took nothing from the shared store: the owner's
+    // row is held under the owner's key, and the foreign answer's key is
+    // another one. The foreign response spends its browser cookie, so restore the
     // original known token to show that it did not consume the owner's row.
     browser
         .cookies

@@ -463,7 +463,7 @@ async fn has_table(conn: &mut sqlx::PgConnection, schema: &str, table: &str) -> 
 }
 
 /// A schema that does not exist yet is created by the first store that
-/// connects to it, at this janiform's version and its floor, 3, and the
+/// connects to it, at this janiform's version and its floor, 5, and the
 /// store logs one line naming the schema and the version it made; the
 /// store then works, every other store connects onto the same schema
 /// without making it again or logging, and `migrate` finds nothing to do
@@ -479,7 +479,7 @@ async fn a_schema_not_there_is_created_at_first_connect_and_logged_once() {
     let store = config.grant_store().await.unwrap();
     let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
     let code = janiform::POSTGRES_SCHEMA_VERSION;
-    assert_eq!(recorded(&mut conn, &schema).await, (code, 3));
+    assert_eq!(recorded(&mut conn, &schema).await, (code, 5));
     let text = logged.text();
     assert_eq!(logged.creations(), 1, "{text}");
     assert!(text.contains(&schema), "{text}");
@@ -499,7 +499,7 @@ async fn a_schema_not_there_is_created_at_first_connect_and_logged_once() {
     let got = config.policy_store().await.unwrap().current().await;
     assert!(matches!(got, Err(PolicyStoreError::Empty)), "{got:?}");
     config.migrate().await.unwrap();
-    assert_eq!(recorded(&mut conn, &schema).await, (code, 3));
+    assert_eq!(recorded(&mut conn, &schema).await, (code, 5));
     assert_eq!(
         config
             .grant_store()
@@ -535,7 +535,7 @@ async fn a_schema_holding_no_janiform_table_is_given_the_tables_and_keeps_its_ow
     config.signing_key_store().await.unwrap();
     assert_eq!(
         recorded(&mut conn, &schema).await,
-        (janiform::POSTGRES_SCHEMA_VERSION, 3)
+        (janiform::POSTGRES_SCHEMA_VERSION, 5)
     );
     let kept: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT body FROM \"{schema}\".notes WHERE id = 1"
@@ -658,7 +658,7 @@ async fn a_role_that_may_not_create_the_tables_is_told_so_and_nothing_is_made() 
     config.signing_key_store().await.unwrap();
     assert_eq!(
         recorded(&mut admin, &given).await,
-        (janiform::POSTGRES_SCHEMA_VERSION, 3)
+        (janiform::POSTGRES_SCHEMA_VERSION, 5)
     );
 
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -708,7 +708,7 @@ async fn concurrent_first_connects_all_succeed_and_create_the_schema_once() {
     assert_eq!(rows, 1);
     assert_eq!(
         recorded(&mut conn, &schema).await,
-        (janiform::POSTGRES_SCHEMA_VERSION, 3)
+        (janiform::POSTGRES_SCHEMA_VERSION, 5)
     );
     assert!(logged.creations() <= 1, "{}", logged.text());
 }
@@ -848,7 +848,7 @@ async fn a_schema_behind_the_store_is_refused_until_migrate_brings_it_up() {
     }
     config.migrate().await.unwrap();
     let code = janiform::POSTGRES_SCHEMA_VERSION;
-    assert_eq!(recorded(&mut conn, &schema).await, (code, 3));
+    assert_eq!(recorded(&mut conn, &schema).await, (code, 5));
     config.grant_store().await.unwrap();
     config.signing_key_store().await.unwrap();
 }
@@ -868,7 +868,7 @@ async fn migrate_records_the_version_and_the_floor() {
     let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
     assert_eq!(
         recorded(&mut conn, &schema).await,
-        (janiform::POSTGRES_SCHEMA_VERSION, 3)
+        (janiform::POSTGRES_SCHEMA_VERSION, 5)
     );
 }
 
@@ -1398,7 +1398,7 @@ async fn concurrent_migrates_all_succeed_and_record_one_version() {
     assert_eq!(rows, 1);
     assert_eq!(
         recorded(&mut conn, &schema).await,
-        (janiform::POSTGRES_SCHEMA_VERSION, 3)
+        (janiform::POSTGRES_SCHEMA_VERSION, 5)
     );
     config.grant_store().await.unwrap();
     config.signing_key_store().await.unwrap();
@@ -1782,7 +1782,8 @@ async fn a_take_beside_a_put_over_its_dead_row_reads_the_new_row() {
     let replaced = sqlx::query(sqlx::AssertSqlSafe(format!(
         "WITH dead AS (DELETE FROM \"{schema}\".pending WHERE kind = 0 RETURNING *) \
          INSERT INTO \"{schema}\".pending \
-         SELECT kind, key, issuer, subject, stale, fields, expires_s + 3600, expires_ns FROM dead"
+         (kind, key, issuer, subject, stale, fields, expires_s, expires_ns, created_s, created_ns) \
+         SELECT kind, key, issuer, subject, stale, fields, expires_s + 3600, expires_ns, created_s, created_ns FROM dead"
     )))
     .execute(&mut *held)
     .await
@@ -1829,6 +1830,8 @@ async fn authorization_replaced_under_the_kind_lock(
             resource: "https://app.test/mcp".into(),
             scope: vec!["notes:read".into()],
         },
+        server_issuer: "https://app.test/oauth".into(),
+        created: at(1_900_000_000),
         principal: None,
         stale,
         document: None,
@@ -1851,7 +1854,8 @@ async fn authorization_replaced_under_the_kind_lock(
     let replaced = sqlx::query(sqlx::AssertSqlSafe(format!(
         "WITH old AS (DELETE FROM \"{schema}\".pending WHERE kind = 1 RETURNING *) \
          INSERT INTO \"{schema}\".pending \
-         SELECT kind, key, issuer, subject, stale, fields, expires_s + 60, expires_ns FROM old"
+         (kind, key, issuer, subject, stale, fields, expires_s, expires_ns, created_s, created_ns) \
+         SELECT kind, key, issuer, subject, stale, fields, expires_s + 60, expires_ns, created_s, created_ns FROM old"
     )))
     .execute(&mut held)
     .await

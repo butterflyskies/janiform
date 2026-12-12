@@ -3,10 +3,11 @@
 **Status: not yet supported for production:** the authorization server
 this page deploys is built through increment 6b of #25, and CI runs the
 Postgres store's contract tests against Postgres 18 (increment 6, D30).
-A multi-instance deployment still waits on ADR-0021 D93, decided and not
-built: pending logins and pending authorizations live in the memory of
-the instance that started them, so a callback or consent submission must
-reach that instance and sticky routing is required. This runbook
+ADR-0021 D93 is built (janiform#155, #156; ADR-0024): given one shared
+pending store, pending logins and pending authorizations live in it, and
+any instance can finish a flow another started. On the default memory
+pending store they live in the memory of the instance that started
+them, and sticky routing is then still required (item 1 below). This runbook
 describes deploying janiform's authorization server ([the #25
 design](../authorization-server.md)) as merged to `main` with #30
 (`9f435eb`). Every type and setting name is provisional. Where this page
@@ -58,13 +59,21 @@ composed.
 
 ## Before the first deploy
 
-1. **Sticky routing for the browser legs.** A pending login (ADR-0005) and
-   a pending authorization (D3) live in the memory of the instance that
-   started them, so `/login`, `/callback`, `/authorize` and `/consent`
-   must reach the same instance for one browser (janiform#31, items 1 to
-   3). Bind the route to the session or login cookie. `/token`, `/revoke`,
-   `/jwks`, the metadata documents and the protected resource need no
-   stickiness.
+1. **One pending store for the browser legs, or sticky routing.** A
+   pending login (ADR-0005) and a pending authorization (D3) live in the
+   handle's `PendingStore` (ADR-0024). Give every instance the one
+   shared store (`Janiform::with_pending_store` with
+   `PostgresConfig::pending_store()`), and `/login`, `/callback`,
+   `/authorize` and `/consent` may reach any instance. On the default
+   memory pending store they live in the memory of the instance that
+   started them, so those routes must reach the same instance for one
+   browser (janiform#31, items 1 to 3): bind the route to the session or
+   login cookie. `/token`, `/revoke`, `/jwks`, the metadata documents
+   and the protected resource need no stickiness either way. Every
+   instance composes the same issuer: a pending authorization is keyed
+   by its composition's issuer, so one issuer is one composition, and
+   any instance composing it can finish what another accepted
+   (ADR-0024 Q4).
 2. **A store that keeps the contract.** The reference backend is
    Postgres, built in increment 6 behind the `postgres` feature
    (`PostgresConfig`, `PostgresGrantStore`, `PostgresSigningKeyStore`),
@@ -97,7 +106,13 @@ composed.
    release before version 3 is refused a version-3 schema
    (`PostgresError::BelowFloor`), and every instance is stopped before
    version 3's `migrate`. Version 4 adds the pending store's tables and
-   keeps the floor at 3, so a version-3 release still runs on it. A breaking version
+   keeps the floor at 3, so a version-3 release still runs on it.
+   Version 5 adds a creation time to each pending authorization and
+   raises the floor to 5, since a release before it could put one with
+   none: a release before version 5 is refused a version-5 schema, and
+   every instance is stopped before version 5's `migrate`. A pending
+   authorization made before the upgrade is refused after it, and the
+   person starts the sign-in again. A breaking version
    raises the floor, and its changelog entry says so. A store reads the
    floor when it connects, not after: an instance already running does
    not see a floor raised under it, so stop every instance before a
@@ -167,7 +182,7 @@ composed.
 
 ## What the store holds, and where it ends up
 
-For the Postgres stores, schema version 4. "In the clear" means the
+For the Postgres stores, schema version 5. "In the clear" means the
 value itself; "digest" means only its SHA-256, which keys the row.
 
 | What | Table | Kept in the clear | Kept until |
@@ -184,7 +199,7 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id; the person digest of issuer and subject, the key `grants` and `subjects` keep the person under) | `revoke` (logout, or each digest `sessions_of` answers) or a save under the same digest; an expired one is not forgotten yet (#123) |
 | Policies in force | `policies` | the Cedar policy and schema sources, as written: a policy that names a subject keeps the name | the next replacement |
 | Pending logins | `pending` | the OIDC `nonce` and the PKCE verifier; the key of the pending authorization it serves (the login's state value only as a digest, which keys the row) | taken by its callback, or its expiry, then deleted by the next call of the pending store on any instance |
-| Pending authorizations | `pending` | issuer and subject once bound, client id, redirect URI, the client's `state`, PKCE challenge, resource, scope, and a client document's name, redirect URIs and refresh flag (the request id only as a digest) | taken by its consent, removed, or its expiry, then deleted by the next call of the pending store on any instance |
+| Pending authorizations | `pending` | issuer and subject once bound, the issuer of the authorization server that holds it, when the request was made, client id, redirect URI, the client's `state`, PKCE challenge, resource, scope, and a client document's name, redirect URIs and refresh flag (the request id only as a digest, with the authorization server's issuer) | taken by its consent, removed, or its expiry, then deleted by the next call of the pending store on any instance |
 | Pending kind locks | `pending_kinds` | nothing (one row per kind, locked by every `put`) | for good |
 
 Every row, and every value a call sent, also ends up in places a
@@ -237,7 +252,7 @@ exposing.
 | Access token lifetime | 5 min | code | longer: an unseen revocation, and every remote validator, waits longer for `exp`, and the revocation list's size bound grows (below); shorter: more refreshes, so more `/token` traffic, each with one key store read |
 | Authorization code | 120 s (D51) | fixed | a constant today. Two minutes, so a code checked on an instance whose clock is up to 60 s ahead of the issuer's still has a minute. Longer: a stolen code stays redeemable longer; shorter: slow clients, or skewed instances, fail the redemption |
 | Pending authorization | 10 min (`LOGIN_TTL`) | fixed | a constant today. It is D18b's request lifetime: `max_age` is measured from the request's creation, so a grant's authentication is up to `max_age` + `LOGIN_TTL` old when it is made, and refreshes do not renew it |
-| Pending logins per instance | 10,000 (`MAX_PENDING_LOGINS`) | fixed | bounds memory per instance; N instances admit N times as many, and a flood that fills one gives real sign-ins 503 until `LOGIN_TTL` passes (janiform#31, item 4) |
+| Pending logins, and pending authorizations | 10,000 each (`MAX_PENDING_LOGINS`, `MAX_PENDING_AUTHORIZATIONS`) | fixed | the pending store's caps, counted across every instance sharing it (ADR-0024 Q1); a flood that fills one gives real sign-ins, or authorizations, 503 until `LOGIN_TTL` passes. On the memory store each instance holds its own (janiform#31, item 4) |
 | Refresh token | 7 days | operator | longer: idle sessions survive; shorter: idle people sign in again sooner |
 | Grant, absolute | 30 days | operator | longer: a leaked refresh token is useful for longer; shorter: everyone signs in again more often |
 | Key rotation period | 6 hours | operator | longer: a key is exposed for longer; shorter: more key store writes, one per rotation |
@@ -304,13 +319,25 @@ switch as a sign-in event for every client of that resource.
 
 ### Rolling deploy
 
-Old and new instances run side by side (janiform#31). A browser in the
-middle of a login or consent loses its pending state if its originating
-instance stops. Stop admitting **new flows** on the draining instance,
-but preserve sticky routing for callbacks and consent submissions of
-flows already admitted. Allow those continuations for at least
-`LOGIN_TTL` (10 minutes) after the last new flow before stopping the
-instance. `/token` traffic can move at once.
+Old and new instances run side by side (janiform#31). With one shared
+pending store, a login or consent in flight finishes on any instance,
+and an instance can stop at once. On the memory pending store, a browser
+in the middle of a login or consent loses its pending state if its
+originating instance stops: stop admitting **new flows** on the
+draining instance, but preserve sticky routing for callbacks and consent
+submissions of flows already admitted, and allow those continuations
+for at least `LOGIN_TTL` (10 minutes) after the last new flow before
+stopping the instance. `/token` traffic can move at once.
+
+A deploy that narrows a client (a scope or resource taken from it)
+governs new requests at once, on each instance as it takes the new
+configuration. A pending authorization accepted before keeps the
+client, scope and resource it was accepted with: the consent answer
+does not check them again, and `/token` does not check a code's scope
+or resource again either (ADR-0024 Q4). So such an authorization can
+still yield a code, and that code a token, with the old scope until
+`LOGIN_TTL` plus the code's 120 s (twelve minutes) after the last
+instance runs the new configuration.
 
 ### Restoring the store from a backup
 

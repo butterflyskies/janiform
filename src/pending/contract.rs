@@ -90,7 +90,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use super::{
     AuthorizationRequest, ClientDocument, PendingAuthorization, PendingBind, PendingKey,
@@ -437,6 +437,10 @@ fn authorization(name: &str) -> PendingAuthorization {
             resource: "https://app.test/mcp".into(),
             scope: vec!["notes:read".into(), "notes:write".into()],
         },
+        server_issuer: format!("https://app.test/{name}"),
+        // A fraction of a second, so a store that keeps less than the
+        // nanosecond hands back another row.
+        created: SystemTime::UNIX_EPOCH + Duration::new(1_900_000_000, 123_456_789),
         principal: None,
         stale: false,
         document: None,

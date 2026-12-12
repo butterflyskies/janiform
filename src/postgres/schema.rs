@@ -1,5 +1,5 @@
-//! Janiform's schema, versions 1 to 4 (#25 increment 6, the maintainer's
-//! O4; #108, #122, ADR-0021 D90; ADR-0024).
+//! Janiform's schema, versions 1 to 5 (#25 increment 6, the maintainer's
+//! O4; #108, #122, ADR-0021 D90; ADR-0024; #156).
 //! `$S` is the quoted schema name. [`VERSIONS`] lists every version with
 //! its floor and its statements; [`super::PostgresConfig::migrate`] runs
 //! each version the schema has not recorded, in order, each in one
@@ -57,6 +57,18 @@
 //! insert are one step across connections (Q1). It only adds: no
 //! version-3 janiform reads or writes either table, so it keeps version
 //! 3's floor (D91).
+//!
+//! Version 5 gives each pending authorization the instant `/authorize`
+//! accepted its request, `created_s` and `created_ns`, both `NULL` for a
+//! login, which the consent page and answer measure freshness at (D18b;
+//! ADR-0024 Q4), the SQLite store's version 5. It only adds, and still
+//! raises the floor to 5, as version 3 did: a janiform below 5 cannot keep
+//! the creation time, so a pending authorization it put in the schema
+//! would have none, and one with none is undecodable. No janiform below 5
+//! runs on a schema at version 5. The migration fills nothing: nothing in
+//! a row says when its request was made, so a pending authorization a
+//! janiform below 5 put is refused as undecodable until it dies at
+//! `LOGIN_TTL`, and is then deleted with the other dead.
 
 /// The tables of every version, by name: a schema that holds a relation
 /// of any of these names and records no version is neither new nor
@@ -123,6 +135,11 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
         version: 4,
         floor: 3,
         statements: V4,
+    },
+    SchemaVersion {
+        version: 5,
+        floor: 5,
+        statements: V5,
     },
 ];
 
@@ -358,6 +375,14 @@ pub(super) const V4: &[&str] = &[
     "INSERT INTO $S.pending_kinds (kind) VALUES (0), (1)",
 ];
 
+/// Version 5, statement by statement: a pending authorization's creation
+/// time (D18b; ADR-0024 Q4). Two columns of `pending`, an instant's two,
+/// `NULL` for every login; nothing earlier versions read or write changes.
+pub(super) const V5: &[&str] = &[
+    "ALTER TABLE $S.pending ADD COLUMN created_s bigint",
+    "ALTER TABLE $S.pending ADD COLUMN created_ns integer",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +407,10 @@ mod tests {
         );
         // An ordinary version keeps the floor, a breaking one raises it.
         assert!(well_formed(&[v(1, 1), v(2, 1), v(3, 3), v(4, 3)], 4));
+        assert!(well_formed(
+            &[v(1, 1), v(2, 1), v(3, 3), v(4, 3), v(5, 5)],
+            5
+        ));
         for (bad, code) in [
             (&[][..], 0),
             (&[v(1, 1)][..], 2),
@@ -449,7 +478,7 @@ mod tests {
     fn version_3_raises_the_floor_to_3() {
         use super::super::{admits_at, PostgresError};
         assert_eq!((VERSIONS[2].version, VERSIONS[2].floor), (3, 3));
-        let floor = VERSIONS.iter().map(|v| v.floor).max().unwrap();
+        let floor = VERSIONS[..3].iter().map(|v| v.floor).max().unwrap();
         assert_eq!(floor, 3);
         assert!(admits_at(3, "jf", 3, floor).is_ok());
         for code in [1, 2] {
@@ -503,5 +532,40 @@ mod tests {
                 assert!(!made.contains(&name), "version 4 makes {name} again");
             }
         }
+    }
+
+    /// Version 5's floor is 5: a store at version 5 runs on a schema at
+    /// version 5, and a store at any earlier version is refused it with
+    /// `BelowFloor`, since it could put a pending authorization with no
+    /// creation time. Its statements add the two columns of an instant to
+    /// `pending` and nothing else (ADR-0021 D91; ADR-0024 Q4, D18b).
+    #[test]
+    fn version_5_raises_the_floor_to_5() {
+        use super::super::{admits_at, PostgresError};
+        assert_eq!((VERSIONS[4].version, VERSIONS[4].floor), (5, 5));
+        let floor = VERSIONS.iter().map(|v| v.floor).max().unwrap();
+        assert_eq!(floor, 5);
+        assert!(admits_at(5, "jf", 5, floor).is_ok());
+        for code in 1..5 {
+            let got = admits_at(code, "jf", 5, floor);
+            assert!(
+                matches!(
+                    got,
+                    Err(PostgresError::BelowFloor {
+                        version: 5,
+                        floor: 5,
+                        ..
+                    })
+                ),
+                "a store at version {code}: {got:?}"
+            );
+        }
+        assert_eq!(
+            V5,
+            [
+                "ALTER TABLE $S.pending ADD COLUMN created_s bigint",
+                "ALTER TABLE $S.pending ADD COLUMN created_ns integer",
+            ]
+        );
     }
 }

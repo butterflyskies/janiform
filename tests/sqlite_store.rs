@@ -937,7 +937,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
 
 /// A file not there is created by the open, which logs one line naming
 /// the path and the version it made, and records that version and its
-/// floor, 3, the floor of version 3; a second open of it logs none and
+/// floor, 5, the floor of version 5; a second open of it logs none and
 /// leaves both as they were (ADR-0021 D91).
 #[tokio::test]
 async fn a_new_file_is_created_and_its_creation_logged_once() {
@@ -950,7 +950,7 @@ async fn a_new_file_is_created_and_its_creation_logged_once() {
     let path = dir.file();
     let config = SqliteConfig::new(&path);
     config.open().await.unwrap().close().await.unwrap();
-    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 3));
+    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 5));
     let text = logged.0.lock().unwrap().clone();
     assert_eq!(
         text.matches("created a new SQLite store").count(),
@@ -963,7 +963,7 @@ async fn a_new_file_is_created_and_its_creation_logged_once() {
         "{text}"
     );
     config.open().await.unwrap().close().await.unwrap();
-    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 3));
+    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 5));
     let text = logged.0.lock().unwrap().clone();
     assert_eq!(
         text.matches("created a new SQLite store").count(),
@@ -1078,7 +1078,7 @@ async fn a_file_on_an_older_schema_is_refused_until_migrate_brings_it_up() {
     assert!(matches!(e, SqliteError::Behind { version: 0 }), "{e:?}");
     assert!(e.to_string().contains("SqliteConfig::migrate()"), "{e}");
     config.migrate().await.unwrap();
-    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 3));
+    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 5));
     let store = config.open().await.unwrap();
     assert_eq!(
         store.signing_key_store().load().await.unwrap(),
@@ -1087,7 +1087,7 @@ async fn a_file_on_an_older_schema_is_refused_until_migrate_brings_it_up() {
     store.close().await.unwrap();
     // A second `migrate` changes nothing.
     config.migrate().await.unwrap();
-    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 3));
+    assert_eq!(recorded(&path).await, (SQLITE_SCHEMA_VERSION, 5));
 }
 
 /// A file whose floor is above the store's version is refused by the
@@ -1339,7 +1339,7 @@ fn sha256(value: &str) -> Vec<u8> {
         .to_vec()
 }
 
-/// The `pending` table (schema version 4) has the columns it should and an
+/// The `pending` table (schema versions 4 and 5) has the columns it should and an
 /// index on `expires_at`, and each row is keyed by its kind and the
 /// SHA-256 of the bearer value, computed here with `ring`: the login's
 /// `state` and the pending authorization's id. The login names its pending
@@ -1367,6 +1367,8 @@ async fn the_pending_table_holds_each_key_s_digest_never_the_bearer_value() {
             resource: RESOURCE.into(),
             scope: scope(),
         },
+        server_issuer: "https://app.test/oauth".into(),
+        created: at(1_900_000_000),
         principal: Some(PendingPrincipal {
             issuer: IssuerId::new(ISSUER),
             subject: SubjectId::new(SUBJECT),
@@ -1405,7 +1407,9 @@ async fn the_pending_table_holds_each_key_s_digest_never_the_bearer_value() {
             "stale",
             "fields",
             "expires_s",
-            "expires_ns"
+            "expires_ns",
+            "created_s",
+            "created_ns"
         ]
     );
     let indexed: Vec<String> =
@@ -1417,7 +1421,8 @@ async fn the_pending_table_holds_each_key_s_digest_never_the_bearer_value() {
     let rows: Vec<(i64, Vec<u8>, String, String)> = sqlx::query_as(
         "SELECT kind, key, fields, quote(kind) || quote(key) || quote(issuer) \
          || quote(subject) || quote(stale) || quote(fields) || quote(expires_s) \
-         || quote(expires_ns) FROM pending ORDER BY kind",
+         || quote(expires_ns) || quote(created_s) || quote(created_ns) \
+         FROM pending ORDER BY kind",
     )
     .fetch_all(&mut conn)
     .await

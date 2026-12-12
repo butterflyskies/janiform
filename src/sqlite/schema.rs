@@ -1,5 +1,5 @@
-//! The SQLite store's schema, versions 1 to 4 (#72, #108, #122, #153;
-//! ADR-0019, ADR-0021 D90, D91, ADR-0024).
+//! The SQLite store's schema, versions 1 to 5 (#72, #108, #122, #153,
+//! #156; ADR-0019, ADR-0021 D90, D91, ADR-0024).
 //! [`VERSIONS`] lists every version with its floor and its statements; a
 //! file that does not exist yet is given every version when it first
 //! opens, and [`super::SqliteConfig::migrate`] runs each version an older
@@ -56,6 +56,18 @@
 //! (Q2). It only adds: no version-3 janiform reads or writes the table, so
 //! it keeps version 3's floor, and a version-3 janiform still runs on a
 //! file at version 4 (D91).
+//!
+//! Version 5 gives each pending authorization the instant `/authorize`
+//! accepted its request, `created_s` and `created_ns`, both `NULL` for a
+//! login, which the consent page and answer measure freshness at (D18b;
+//! ADR-0024 Q4). It only adds, and still raises the floor to 5, as
+//! version 3 did: a janiform below 5 cannot keep the creation time, so a
+//! pending authorization it put on the file would have none, and one with
+//! none is undecodable. No janiform below 5 opens a file at version 5.
+//! The migration fills nothing: nothing in a row says when its request
+//! was made, so a pending authorization a janiform below 5 put is refused
+//! as undecodable until it dies at `LOGIN_TTL`, and is then deleted with
+//! the other dead.
 
 /// The tables of every version, by name: a file that holds any of them
 /// and records no version is neither new nor migrated (ADR-0021 D91).
@@ -134,6 +146,12 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
         version: 4,
         floor: 3,
         statements: V4,
+        backfill: None,
+    },
+    SchemaVersion {
+        version: 5,
+        floor: 5,
+        statements: V5,
         backfill: None,
     },
 ];
@@ -339,6 +357,14 @@ pub(super) const V4: &[&str] = &[
     "CREATE INDEX pending_expires ON pending (expires_s, expires_ns)",
 ];
 
+/// Version 5, statement by statement: a pending authorization's creation
+/// time (D18b; ADR-0024 Q4). Two columns of `pending`, an instant's two,
+/// `NULL` for every login; nothing earlier versions read or write changes.
+pub(super) const V5: &[&str] = &[
+    "ALTER TABLE pending ADD COLUMN created_s INTEGER",
+    "ALTER TABLE pending ADD COLUMN created_ns INTEGER",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +385,10 @@ mod tests {
     fn the_versions_are_in_order_and_end_at_the_code_s_version() {
         assert!(well_formed(VERSIONS, super::super::SQLITE_SCHEMA_VERSION));
         assert!(well_formed(&[v(1, 1), v(2, 1), v(3, 3), v(4, 3)], 4));
+        assert!(well_formed(
+            &[v(1, 1), v(2, 1), v(3, 3), v(4, 3), v(5, 5)],
+            5
+        ));
         for (bad, code) in [
             (&[][..], 0),
             (&[v(1, 1)][..], 2),
@@ -423,7 +453,7 @@ mod tests {
     fn version_3_raises_the_floor_to_3() {
         use super::super::{admits_at, SqliteError};
         assert_eq!((VERSIONS[2].version, VERSIONS[2].floor), (3, 3));
-        let floor = VERSIONS.iter().map(|v| v.floor).max().unwrap();
+        let floor = VERSIONS[..3].iter().map(|v| v.floor).max().unwrap();
         assert_eq!(floor, 3);
         assert!(admits_at(3, 3, floor).is_ok());
         for code in [1, 2] {
@@ -449,7 +479,10 @@ mod tests {
             }
         }
         assert!(
-            VERSIONS[..2].iter().all(|v| v.backfill.is_none()),
+            VERSIONS
+                .iter()
+                .filter(|v| v.version != 3)
+                .all(|v| v.backfill.is_none()),
             "only version 3 computes in Rust"
         );
     }
@@ -463,7 +496,7 @@ mod tests {
     fn version_4_only_adds_and_keeps_version_3_s_floor() {
         use super::super::{admits_at, SqliteError};
         assert_eq!((VERSIONS[3].version, VERSIONS[3].floor), (4, 3));
-        let floor = VERSIONS.iter().map(|v| v.floor).max().unwrap();
+        let floor = VERSIONS[..4].iter().map(|v| v.floor).max().unwrap();
         assert_eq!(floor, 3);
         for code in [3, 4] {
             assert!(
@@ -502,5 +535,41 @@ mod tests {
                 assert_ne!(name, "pending", "an earlier version makes pending");
             }
         }
+    }
+
+    /// Version 5's floor is 5: a store at version 5 opens a file at
+    /// version 5, and a store at any earlier version is refused it with
+    /// `BelowFloor`, since it could put a pending authorization with no
+    /// creation time. Its statements add the two columns of an instant to
+    /// `pending` and nothing else, and compute nothing in Rust (ADR-0021
+    /// D91; ADR-0024 Q4, D18b).
+    #[test]
+    fn version_5_raises_the_floor_to_5() {
+        use super::super::{admits_at, SqliteError};
+        assert_eq!((VERSIONS[4].version, VERSIONS[4].floor), (5, 5));
+        let floor = VERSIONS.iter().map(|v| v.floor).max().unwrap();
+        assert_eq!(floor, 5);
+        assert!(admits_at(5, 5, floor).is_ok());
+        for code in 1..5 {
+            let got = admits_at(code, 5, floor);
+            assert!(
+                matches!(
+                    got,
+                    Err(SqliteError::BelowFloor {
+                        version: 5,
+                        floor: 5
+                    })
+                ),
+                "a store at version {code}: {got:?}"
+            );
+        }
+        assert_eq!(VERSIONS[4].backfill, None);
+        assert_eq!(
+            V5,
+            [
+                "ALTER TABLE pending ADD COLUMN created_s INTEGER",
+                "ALTER TABLE pending ADD COLUMN created_ns INTEGER",
+            ]
+        );
     }
 }

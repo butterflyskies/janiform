@@ -1,7 +1,7 @@
 //! [`SqlitePendingStore`]: pending logins and pending authorizations in the
 //! SQLite file (ADR-0024), every [`PendingStore`] call one `BEGIN
 //! IMMEDIATE` transaction on the file's one connection (ADR-0019 D79,
-//! D80), in schema version 4's `pending` table.
+//! D80), in schema version 5's `pending` table.
 //!
 //! Each call reads the store's clock inside its transaction, deletes every
 //! row of either kind whose `expires_at` is at or before it, and makes its
@@ -161,7 +161,7 @@ impl PendingStore for SqlitePendingStore {
         let clock = &*self.clock;
         let cap = self.cap(key.kind());
         Box::pin(async move {
-            let put_ = Put::of(&row);
+            let put_ = Put::of(&row).map_err(|e| PendingStoreError::Backend(e.0.into()))?;
             let put_ = &put_;
             call!(db, "put", |c| put(c, key, put_, lifetime, cap, clock.now()))?
                 .map_err(|refused| PendingStoreError::Backend(refused.into()))
@@ -233,8 +233,8 @@ async fn sweep(c: &mut SqliteConnection, at: (i64, i32)) -> Result<(), Fail> {
 /// The row held under `key`, dead or alive.
 async fn held(c: &mut SqliteConnection, key: PendingKey) -> Result<Option<Held>, Fail> {
     let Some(row) = sqlx::query(
-        "SELECT fields, issuer, subject, stale, expires_s, expires_ns FROM pending \
-         WHERE kind = $1 AND key = $2",
+        "SELECT fields, issuer, subject, stale, created_s, created_ns, expires_s, expires_ns \
+         FROM pending WHERE kind = $1 AND key = $2",
     )
     .bind(kind_column(key.kind()))
     .bind(key.digest().as_slice())
@@ -247,7 +247,8 @@ async fn held(c: &mut SqliteConnection, key: PendingKey) -> Result<Option<Held>,
         fields: col(&row, 0)?,
         principal: person(col(&row, 1)?, col(&row, 2)?)?,
         stale: stale_of(col(&row, 3)?)?,
-        expires_at: (col(&row, 4)?, col(&row, 5)?),
+        created: (col(&row, 4)?, col(&row, 5)?),
+        expires_at: (col(&row, 6)?, col(&row, 7)?),
     }))
 }
 
@@ -311,14 +312,17 @@ async fn put(
     if expires > at {
         sqlx::query(
             "INSERT INTO pending \
-             (kind, key, issuer, subject, stale, fields, expires_s, expires_ns) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             (kind, key, issuer, subject, stale, created_s, created_ns, fields, \
+             expires_s, expires_ns) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(kind)
         .bind(digest)
         .bind(row.issuer.as_deref())
         .bind(row.subject.as_deref())
         .bind(i64::from(row.stale))
+        .bind(row.created.0)
+        .bind(row.created.1)
         .bind(row.fields.as_str())
         .bind(expires.0)
         .bind(expires.1)
@@ -391,6 +395,7 @@ async fn bind(
         &h.fields,
         h.principal,
         h.stale,
+        h.created,
     )?))
 }
 

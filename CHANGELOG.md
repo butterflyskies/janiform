@@ -9,9 +9,18 @@ release has to change.
 ### Added
 
 - `Janiform::with_pending_store(Arc<dyn PendingStore>)` keeps pending logins
-  in a host-supplied store. The default is one `MemoryPendingStore` on the
-  handle's clock. Plain logins can finish on another handle sharing the
-  store. Pending authorization routes remain local to each composition.
+  and pending authorizations in a host-supplied store (#155, #156;
+  ADR-0024). The default is one `MemoryPendingStore` on the handle's clock.
+  A sign-in or an authorization started on one handle can be shown,
+  answered and finished on another handle sharing the store.
+- `/authorize` at the pending store's cap of pending authorizations writes
+  an `Authorize` record, `Error` tagged `too_many_pending` (#156; ADR-0024
+  Q1), as `/login` does at the cap of pending logins. Like `/login`'s, it
+  carries no principal: only the client the request names, with no
+  subject, issuer, scope or audience.
+- `PendingPrincipal: From<&Principal>`, the principal's issuer and
+  subject, the one way janiform builds the person a pending
+  authorization is bound to (#156).
 
 - `SqlitePendingStore`, the `PendingStore` in the SQLite file (#153;
   ADR-0024), from `SqliteStore::pending_store()`, on the file's one
@@ -793,13 +802,62 @@ release has to change.
 - The store removes expired rows on every call: late callbacks can report
   `unknown_state` instead of `login_expired`. Canceled login requests and
   failed cleanup can hold a slot until expiry rather than release it at once.
-- Until authorization routes use the pending store, authorization-started
-  logins retain local routing metadata bounded separately at
-  `MAX_PENDING_LOGINS`. Missing, expired or mismatched local routing after a
-  successful take answers 503/`pending_store`, clears the spent login cookie
-  and performs no provider exchange or session save. This includes an
-  authorization callback reaching another handle; only plain logins can
-  move between handles in this increment.
+- Pending authorizations live in the handle's pending store (#156;
+  ADR-0024), not in each composition: `MAX_PENDING_AUTHORIZATIONS` is the
+  memory store's default cap across every handle sharing it, not one
+  instance's. At the cap `/authorize` answers 503 on janiform's error page,
+  where it answered a bare 503, and writes an `Authorize` `Error` record
+  tagged `too_many_pending`. A failed write is 503 on the error page, with
+  an `Authorize` `Error` record tagged `pending_store`, and sends nobody
+  on; each of those two records names the client and no principal; a login it starts that is refused at the login cap, or
+  whose write fails, removes the pending authorization before the answer,
+  or leaves it to die at `LOGIN_TTL` if that removal fails.
+- The callback binds a login's pending authorization before it saves the
+  session (#156; ADR-0024 Q3). A failed bind answers 503, writes a
+  `Callback` `Error` record tagged `pending_store` after the `Ok` one, and
+  signs nobody in: no session is saved and no session cookie is set, where
+  the callback always continued before. A login `/authorize` started
+  continues to the consent route of the composition that holds its
+  pending authorization, when the handle composed it, and otherwise to
+  that of the handle's last composed authorization server, whose page
+  refuses it; on a handle with none it answers 503/`pending_store` before
+  the provider exchange.
+- The consent page answers 503 on the error page, with an `Authorize`
+  `Error` record tagged `pending_store`, when its bind or stale mark fails;
+  no `auth_stale` record is then written, and the next page tries again
+  (#156; D53). The consent answer answers 503 tagged `pending_store` when
+  its take fails, keeping the authorization cookie; a retry can finish only
+  if the take did not commit, and otherwise answers `pending_unknown`.
+- The store removes dead pending authorizations on every call, so a late
+  consent answer can report `pending_unknown` where it reported
+  `pending_expired` (#156; ADR-0024 Q2).
+- `PendingAuthorization` gains two public fields (#156; ADR-0024 Q4 as
+  amended): `created`, when `/authorize` accepted the request, on the host
+  clock, which the consent page and answer measure freshness at (D18b);
+  and `server_issuer`, the issuer of the authorization server whose
+  `/authorize` accepted it. A host-written `PendingStore` keeps both and
+  hands them back as they were put, `created` to the nanosecond; a host
+  that builds a `PendingAuthorization` gives both.
+- A pending authorization stays with the composition that created it
+  (#156; D3), in a store every composition shares. Janiform keys it by the
+  SHA-256 of its composition's issuer and its id together, not of the id
+  alone, so `PendingKey::of(PendingKind::Authorization, id)` no longer
+  names it. Another composition's consent page, handed the same id,
+  answers 400, and its consent answer `pending_unknown`, and the row
+  stays held. A row the store hands back under a composition's key but
+  naming another is refused as a failed store call: 503 on the error
+  page tagged `pending_store` at the page and at the answer, the answer's
+  cookie spent.
+- SQLite and Postgres schema version 5 (#156; ADR-0021 D91, ADR-0024):
+  `created_s` and `created_ns` on `pending`, a pending authorization's
+  creation time, `NULL` for a login. It raises the floor to 5: a
+  version-4 janiform is refused a version-5 file or schema
+  (`BelowFloor`), since it could put a pending authorization with no
+  creation time, and a version-4 file or schema is refused
+  (`Behind`) until `migrate()` brings it up, with every instance
+  stopped. The migration fills nothing: a pending authorization held at
+  version 4 is refused as undecodable until it dies at `LOGIN_TTL`.
+  `SQLITE_SCHEMA_VERSION` and `POSTGRES_SCHEMA_VERSION` are 5.
 - A Postgres store creates an empty schema at its first connect (#132;
   ADR-0021 D91), as the SQLite store creates a file that is not there.
   `grant_store()`, `signing_key_store()`, `session_store()` and

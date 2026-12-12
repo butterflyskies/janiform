@@ -204,6 +204,11 @@ pub struct Janiform {
     /// (#25 increment 3).
     oidc: Arc<tokio::sync::OnceCell<Arc<oidc::Oidc>>>,
     pending: std::sync::OnceLock<Arc<dyn PendingStore>>,
+    /// The issuers of the authorization servers [`Janiform::compose`]
+    /// served, whose consent routes the callback sends a login
+    /// `/authorize` started to (D17): the one that holds its pending
+    /// authorization (D3).
+    consent_routes: Arc<oidc::ConsentRoutes>,
 }
 
 impl Janiform {
@@ -238,6 +243,7 @@ impl Janiform {
             client_metadata_documents: None,
             oidc: Arc::default(),
             pending: std::sync::OnceLock::new(),
+            consent_routes: Arc::default(),
         })
     }
 
@@ -245,6 +251,14 @@ impl Janiform {
     /// handle's settings at its first use.
     fn shared_oidc(&self) -> oidc::SharedOidc {
         oidc::SharedOidc::new(self)
+    }
+
+    /// The handle's pending store: the host's, or one memory store on this
+    /// handle's clock, made at its first use.
+    fn pending_store(&self) -> Arc<dyn PendingStore> {
+        self.pending
+            .get_or_init(|| Arc::new(MemoryPendingStore::new(self.clock.clone())))
+            .clone()
     }
 
     /// Replaces the clock session expiry is judged against and audit records
@@ -255,11 +269,14 @@ impl Janiform {
         self
     }
 
-    /// Keeps pending logins in `pending`, shared with the host's other
-    /// handles (ADR-0024). Without this setting, one memory store uses this
+    /// Keeps pending logins and pending authorizations in `pending`,
+    /// shared with the host's other handles (ADR-0024), so a sign-in
+    /// started on one handle finishes on any other that shares the store,
+    /// and an authorization on any other that shares it and composes the
+    /// same issuer: a pending authorization stays with the composition
+    /// that created it (ADR-0024 Q4). Without this setting, one memory store uses this
     /// handle's clock, chosen at first use. Configure the handle before
-    /// building its routes. Pending authorizations remain local to each
-    /// composition until their routes use the pending store too.
+    /// building its routes.
     pub fn with_pending_store(mut self, pending: Arc<dyn PendingStore>) -> Self {
         self.pending = std::sync::OnceLock::from(pending);
         self
@@ -410,13 +427,16 @@ impl Janiform {
             instance: crate::grants::InstanceId::random(),
             sessions: self.sessions.clone(),
             oidc: self.shared_oidc(),
-            authorizations: Arc::default(),
+            pending: self.pending_store(),
             renderer: self.consent_renderer.clone(),
             cimd: self
                 .client_metadata_documents
                 .as_ref()
                 .map(|setup| Arc::new(cimd::Cimd::new(setup, self.clock.clone()))),
         });
+        // The callback continues a login `/authorize` started here to this
+        // composition's consent route (D17).
+        self.consent_routes.composed(server.config.issuer());
         let metadata_path = format!("{}{path}", token::AUTHORIZATION_SERVER_METADATA_PATH);
         Ok(axum::Router::new()
             // `nest_service`, not `nest`: it routes the prefix itself, the

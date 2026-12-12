@@ -43,7 +43,7 @@ flowchart TD
     B1 --> B2
     B2 -- "unknown client or return address: error page" --> B10
     B2 -- "other fault: back to client with an error" --> B10
-    B2 -- "pending table full: bare 503" --> B10
+    B2 -- "pending store full or failing: 503 error page" --> B10
     B2 -- "request accepted" --> B3
     B3 -- "no, or too long ago" --> B4
     B4 -- "IdP start fails: bare status" --> B10
@@ -68,25 +68,25 @@ flowchart TD
 
 Every audit record named in this table is written only when the host runs
 janiform with audit required; otherwise there is no record and no host
-decision at those points (`src/consent.rs:847`, `1188`; `src/oidc.rs:448`).
+decision at those points (`src/consent.rs:719`, `1180`; `src/oidc.rs:443`).
 
 | Box | Person sees | Operator sees |
 |---|---|---|
-| 1-2 | A redirect, janiform's bare error page (400, or 503 when a client metadata document cannot be fetched now), or a bare 503 with no page when the pending table is full | A `debug` or `warn` log line, except a CIMD document naming another id, which also writes a `Revoke` record (D74) [A2, A10] |
+| 1-2 | A redirect, or janiform's bare error page: 400, or 503 when a client metadata document cannot be fetched now, when the pending store is at its cap, or when it fails | A `debug` or `warn` log line, except a CIMD document naming another id, which also writes a `Revoke` record (D74), and the pending store's cap or a failed write, which write an `Authorize` `Error` record tagged `too_many_pending` or `pending_store`, naming the client and no principal [A2, A10] |
 | 3-5 | The IdP's own sign-in page, then a redirect; or a bare status with no page if the IdP start fails | Audit records at the `Login` and `Callback` points [A4, A5, A11] |
-| 6 | The consent page, or a 400 error page | Nothing on success; an `Authorize` record tagged `auth_stale` if the sign-in is too old [A6] |
+| 6 | The consent page, a 400 error page, or a 503 error page when the pending store fails | Nothing on success; an `Authorize` record tagged `auth_stale` if the sign-in is too old; an `Authorize` `Error` record tagged `pending_store` when the store's bind or stale mark fails, or its bind answers another composition's row [A6] |
 | 7-8 | A redirect back to the client, a 400 or 403 error page, or the host's status | An `Authorize` record for every answer, allow or deny, with its tag; two when the code is then refused, the `Ok` record and the refusal [A7, A8, A11, S12] |
 | 9 | Whatever the client shows | A `Token` record for every request, granted or refused [A9, A11] |
 
 Footnotes (Altitude 1):
 
 - **A1** (box 1): `/authorize` is a route of the issuer router, `src/token.rs:225`, handled by `consent::authorize`, `src/consent.rs:865`. The router is nested at the issuer's path in `compose`, `src/lib.rs:402`.
-- **A2** (box 2): the client and redirect URI checks answer janiform's error page, `src/consent.rs:872-888`, its status 400 or, for a client metadata document, `err.status()`, `src/consent.rs:788` (503 for a transient fetch, a throttle or overload, `src/cimd/cache.rs:66-72`); an over-long `state` too, `src/consent.rs:890-901`. A repeated `client_id` or `redirect_uri` reads as missing, `src/consent.rs:440-443` and `458-460`, so it gets the error page too. Later faults redirect to the client: `invalid_request` (other repeated parameters, bad PKCE challenge or method), `src/consent.rs:906-920`; `unsupported_response_type`, `src/consent.rs:911`; `invalid_target`, `src/consent.rs:924`, `927`, `935`; `invalid_scope`, `src/consent.rs:932`, `938`. A full pending table answers a bare 503, no page and no redirect, `src/consent.rs:956-959`.
+- **A2** (box 2): the client and redirect URI checks answer janiform's error page, `src/consent.rs:748-764`, its status 400 or, for a client metadata document, `err.status()`, `src/consent.rs:660` (503 for a transient fetch, a throttle or overload, `src/cimd/cache.rs:66-72`); an over-long `state` too, `src/consent.rs:766-777`. A repeated `client_id` or `redirect_uri` reads as missing, `src/consent.rs:312-315` and `322-324`, so it gets the error page too. Later faults redirect to the client: `invalid_request` (other repeated parameters, bad PKCE challenge or method), `src/consent.rs:782-797`; `unsupported_response_type`, `src/consent.rs:787`; `invalid_target`, `src/consent.rs:800`, `803`, `811`; `invalid_scope`, `src/consent.rs:808`, `814`. The pending authorization is then put in the pending store, `src/consent.rs:847-891` (ADR-0024). At the store's cap the answer is a 503 error page, no redirect and no cookie, with an `Authorize` record tagged `too_many_pending`, `src/consent.rs:854-868`; a failed write is a 503 error page too, with an `Authorize` record tagged `pending_store`, and sends nobody on, `src/consent.rs:869-890`. Each of those two records names the client the request names, and no principal.
 - **A3** (box 3): the live-session read, `src/consent.rs:942`; "recently enough" is `fresh_enough` against the host's `max_auth_age`, `src/consent.rs:965`, defined at `src/consent.rs:677`. With no `max_auth_age` set, any live session counts, `src/consent.rs:678-680`; with one set, a missing `auth_time` is never fresh, `src/consent.rs:682`.
 - **A3, remembered consent**: `remembered`, `src/consent.rs:1012-1041`, never for a public client, `src/consent.rs:1020-1022`; the self-submitting page, `src/consent.rs:967`, built at `src/consent.rs:612`, whose script is `SUBMIT_SCRIPT`, `src/consent.rs:114`. Its form carries only `decision=allow`, `src/consent.rs:622`.
-- **A4** (box 4): `oidc.start`, called from `src/consent.rs:991`, defined `src/oidc.rs:640-681`: PKCE to the IdP, `src/oidc.rs:653`, `max_age` when the host requires freshness, `src/oidc.rs:655`, redirect with the login cookie, `src/oidc.rs:680`. If the start fails, the person gets a bare status, no page and no redirect: discovery failure answers 503, `src/consent.rs:978-984`; a full login table, `src/oidc.rs:664-668`, or a host `Reject` at the `Login` audit write, `src/oidc.rs:672-676`, returns `start`'s own non-303 answer, and the pending authorization is dropped, `src/consent.rs:991-998`.
-- **A5** (box 5): `callback`, `src/oidc.rs:722-851`; it continues to `{issuer}/consent` when the login was started by `/authorize`, `src/oidc.rs:837-843`, and sets the session cookie, `src/oidc.rs:847`.
-- **A6** (box 6): `consent_page`, `src/consent.rs:1051-1155`; its refusals are a 400 error page (no authorize cookie, no live session, pending gone or discarded, unknown client), `src/consent.rs:1053-1069` and `1113-1115`; the stale-sign-in refusal and its record, `src/consent.rs:1071-1095`, where a host `Reject` at the write gives the host's status instead, `src/consent.rs:1094` and `1253-1264`; the page itself, `src/consent.rs:1152-1153`.
+- **A4** (box 4): `oidc.start`, called from `src/consent.rs:920` with the pending authorization's key, defined `src/oidc.rs:612-667`: PKCE to the IdP, `src/oidc.rs:625`, `max_age` when the host requires freshness, `src/oidc.rs:627`, the pending login put in the store, carrying that key, `src/oidc.rs:638`, redirect with the login cookie, `src/oidc.rs:663-666`. If the start fails, the person gets a bare status, no page and no redirect: discovery failure answers 503, `src/consent.rs:912-918`; the login store at its cap or a failed login write, `src/oidc.rs:645-650`, or a host `Reject` at the `Login` audit write, `src/oidc.rs:653-660`, returns `start`'s own non-303 answer. Either way the pending authorization is removed from the store before the answer, `src/consent.rs:921-931`, in `unwind`, `src/consent.rs:251-258`; if that removal fails it dies at `LOGIN_TTL` (ADR-0024 Q3).
+- **A5** (box 5): `callback`, `src/oidc.rs:708-911`; when the login was started by `/authorize` it binds the pending authorization and continues to the consent route of the composition that holds it, `{issuer}/consent` for the issuer the bound row names, if the handle composed it, `src/oidc.rs:864-866`, else to the handle's latest, `src/oidc.rs:750` and `899-903` (`ConsentRoutes`, `src/oidc.rs:80`); and it sets the session cookie, `src/oidc.rs:907`.
+- **A6** (box 6): `consent_page`, `src/consent.rs:995-1147`; its refusals are a 400 error page (no authorize cookie, no live session, pending gone or discarded, unknown client), `src/consent.rs:996-1027` and `1105-1106`; a failed bind, or a bind that answers another composition's row, and a failed stale mark are a 503 error page with an `Authorize` `Error` record tagged `pending_store`, `src/consent.rs:1030-1041` and `1056-1062` (ADR-0024 Q3); the stale-sign-in refusal and its record, `src/consent.rs:1044-1087`, where a host `Reject` at the write gives the host's status instead, `src/consent.rs:1086` and `1249-1260`; the page itself, `src/consent.rs:1144-1145`.
 - **A7** (box 7): `consent_answer`, `src/consent.rs:1278`. Refusals before the decision is acted on are an error page: 403 for a foreign Origin, `src/consent.rs:1286-1295`; 400 for a forged form token, a bad decision, an unknown or expired pending authorization, no session, another person, or a stale sign-in, `src/consent.rs:1305-1353` and `1372-1377`. Deny, `src/consent.rs:1357-1370`. A host `Reject` at the `Ok` record's write answers the host's status, `src/consent.rs:1380-1383`, as it does at any refusal's record, `src/consent.rs:1253-1264`. The code-cap refusal, `src/consent.rs:1409-1423`, is any of three caps, the person's at this client, the person's across clients, or the client's across everyone, `src/grants.rs:1825-1830`; a store failure redirects with `server_error`, `src/consent.rs:1424-1430`.
 - **A8** (box 8): the code, `src/consent.rs:1385`, alive `CODE_TTL`, `src/consent.rs:103` (120 s), expiry set `src/consent.rs:1395`; the redirect back with `code`, `state` and `iss`, `src/consent.rs:1434-1438` and `src/consent.rs:466-474`.
 - **A9** (box 9): `/token`, `src/token.rs:222`, handler `src/token.rs:479`, the code grant at `src/token.rs:766-768` and `src/token.rs:1150-1248`; the answer body, `src/token.rs:641-652`.
@@ -150,7 +150,7 @@ Footnotes (Altitude 2):
 
 - **S1**: route table, `src/token.rs:220-231`, `/authorize` at `src/token.rs:225`; handler `src/consent.rs:865-1003`. What the client puts in the URL is the client's business; the parameters named are the ones the handler reads, `src/consent.rs:872`, `880`, `889`, `910`, `914-919`, `923`, `930`.
 - **S2**: `src/consent.rs:872-938`. Redirect URI matching (exact, except a loopback IP literal's port), `src/consent.rs:392-404`.
-- **S3**: `Pending` built `src/consent.rs:944-955`, inserted `src/consent.rs:956`; cookie `src/consent.rs:960`; cookie name `src/consent.rs:87`; `LOGIN_TTL` `src/oidc.rs:42`.
+- **S3**: the id, 32 random bytes, `random_token`, `src/consent.rs:819`; the `PendingAuthorization` built `src/consent.rs:821-845`, with this composition's issuer, `src/consent.rs:830`, and the request's creation time on the host clock, `src/consent.rs:833`, which the consent page and answer measure freshness at (D18b); put in the handle's pending store for `LOGIN_TTL` under the SHA-256 of the issuer and the id together, `key_of`, `src/consent.rs:240`, so it stays with this composition (D3), `src/consent.rs:847-891` (ADR-0024); cookie `src/consent.rs:892`; cookie name `src/consent.rs:103`; `LOGIN_TTL` `src/oidc.rs:47`.
 - **S4**: `src/consent.rs:976-1002` calls `Oidc::start`, `src/oidc.rs:640-681`; login cookie name `src/oidc.rs:39`. The IdP authorization URL comes from discovery (`src/oidc.rs:221`); no fixed IdP path is in janiform's code.
 - **S5**: route `/callback`, `src/oidc.rs:405`; handler `src/oidc.rs:722`; state-cookie check `src/oidc.rs:732`; single-use take `src/oidc.rs:736`; expiry `src/oidc.rs:739`, rule `src/oidc.rs:508-510`; IdP error `src/oidc.rs:742`.
 - **S6**: `src/oidc.rs:749-760`. The IdP's token endpoint is from discovery; not named in code.
@@ -186,10 +186,10 @@ traced line by line for this page.
 ```mermaid
 stateDiagram-v2
     direction TB
-    state "Pending authorization (in process)" as PA {
+    state "Pending authorization (pending store)" as PA {
         [*] --> Unbound: /authorize accepts, signed out [P1]
         [*] --> Bound: /authorize accepts, signed in [P1]
-        [*] --> NotHeld: table full, 503 [P2]
+        [*] --> NotHeld: store at its cap or failing, 503 [P2]
         Unbound --> Bound: callback or consent page names the person [P3]
         Bound --> Discarded: another person signs in or opens the page [P4]
         Unbound --> Gone: LOGIN_TTL passes [P5]
@@ -240,12 +240,12 @@ is CODE `RefusedByCaps`: no code ever exists, and the person is sent back
 to the client with `temporarily_unavailable`.
 
 Names in the diagram that are not enum variants in the code, and what they
-stand for: `Unbound` and `Bound` are `Pending.principal` being `None` or
+stand for: `Unbound` and `Bound` are `PendingAuthorization::principal` being `None` or
 `Some`; `NotHeld`, `LoginRefused`, `RefusedByCaps` and `SpentAtGrantCap`
 are refusals in which nothing is stored; `Gone`, `Discarded`, `Taken`,
 `Removed`, `Forgotten`, `ForgottenByRevocation` and `ForgottenGrant` are
-removals from a map or table. The enum variants proper are `Shown::Live`,
-`Gone` and `Discarded` (`src/consent.rs:271-278`), `CodeSlot::Live` and
+removals from a map or table. The enum variants proper are `PendingBind::Bound`,
+`Gone` and `Discarded` (`src/pending.rs:286-295`), `CodeSlot::Live` and
 `Redeemed` (`src/grants.rs:1342-1350`), and `GrantState::Pending`,
 `Active` and `Revoked` (`src/grants.rs:1459-1463`).
 
@@ -258,13 +258,13 @@ path followed by `Pending` to `Revoked`.
 
 Footnotes (Altitude 3):
 
-- **P1**: `src/consent.rs:944-956`, `principal: session.as_ref().map(...)` at `src/consent.rs:952`; the field `src/consent.rs:243-246`, in the `Pending` struct, `src/consent.rs:235-255`.
-- **P2**: `src/consent.rs:292-302` (bound `MAX_PENDING_AUTHORIZATIONS`, `src/consent.rs:92`), answered 503 at `src/consent.rs:956-959`.
-- **P3**: from the callback, `signed_in`, `src/consent.rs:364-386`, binding at `383`; from the page, `show`, `src/consent.rs:330-334`.
-- **P4**: `src/consent.rs:325-328` (page) and `src/consent.rs:376-381` (callback).
-- **P5**: `expired`, `src/consent.rs:258-260`; removed when found dead by the page, `src/consent.rs:320-323`, or swept when the table is full, `src/consent.rs:294-296`; refused as `pending_expired` by the answer, `src/consent.rs:1334-1339`.
-- **P6**: `take`, `src/consent.rs:309-311`, called at `src/consent.rs:1325`. The `Unbound --> Taken` arrow is inferred from `src/consent.rs:1341-1353` (the answer takes first and checks the person after); not exercised.
-- **P7**: `src/consent.rs:982` and `src/consent.rs:997`. A stale session reaches this path with a `Bound` entry: `principal` is set from any live session, `src/consent.rs:952`, and a session not fresh enough falls to `_ =>`, `src/consent.rs:977`.
+- **P1**: the row built at `src/consent.rs:821-845`, `principal` from any live session at `src/consent.rs:834-836`, and put in the pending store, `src/consent.rs:848-852`; the field `src/pending.rs:218`, in `PendingAuthorization`, `src/pending.rs:201-227`.
+- **P2**: the store's cap, counted across every handle sharing it and refused in the same step as the count, `put_now`, `src/pending.rs:545-577`, the count at `568` (default `MAX_PENDING_AUTHORIZATIONS`, `src/consent.rs:109`); answered a 503 error page with an `Authorize` record tagged `too_many_pending`, `src/consent.rs:854-868`. A failed write is `NotHeld` too, a 503 error page with an `Authorize` record tagged `pending_store`, `src/consent.rs:869-890`.
+- **P3**: the store's `bind`, binding a row bound to no one, `bind_now`, `src/pending.rs:592-609`, at `605`; called from the callback with the key the pending login holds, `src/oidc.rs:858-863`, and from the page, `src/consent.rs:1013-1017`.
+- **P4**: `bind_now` removes a row bound to another person and answers `Discarded`, `src/pending.rs:599-602`, whether the page (`src/consent.rs:1024-1027`) or the callback (`src/oidc.rs:867-869`) asked.
+- **P5**: the store's clock and the row's `expires_at`, its put plus `LOGIN_TTL` (ADR-0024 Q2); every store call removes every dead row, `sweep`, `src/pending.rs:474-481`; a take that finds its own row dead answers `Expired`, `src/pending.rs:585`, refused as `pending_expired` by the answer, and one already swept `Unknown`, `pending_unknown`, `src/consent.rs:1338-1339`.
+- **P6**: the store's `take`, `take_now`, `src/pending.rs:579-590`, called at `src/consent.rs:1327`. The `Unbound --> Taken` arrow is inferred from `src/consent.rs:1370-1382` (the answer takes first and checks the person after); not exercised.
+- **P7**: `unwind`, `src/consent.rs:251-258`, called at `src/consent.rs:916` and `929`; a failed removal leaves the row to die at `LOGIN_TTL` (ADR-0024 Q3). A stale session reaches this path with a `Bound` entry: `principal` is set from any live session, `src/consent.rs:834-836`, and a session not fresh enough falls to `_ =>`, `src/consent.rs:911`.
 - **L1**: `src/oidc.rs:664-669`; the table bound, `src/oidc.rs:423-427`.
 - **L2**: `src/oidc.rs:672-680`. Only a host `Reject` drops the entry; a write that succeeds, no required audit, or a failed write the host answers `Proceed` all keep it, `src/oidc.rs:447-450` and `471-476`. The drop is `Reserved`'s, `src/oidc.rs:500-506`.
 - **L3**: login cookie equal to the state, `src/oidc.rs:732`; removal, `src/oidc.rs:736`.
@@ -301,9 +301,9 @@ grant store's constructor sets it, not `Config`.
 | Issuance burst, whole deployment (`B`) | 1,000 at once | `src/config.rs:302` `DEFAULT_ISSUANCE_CAPACITY` | applied `src/config.rs:395`; bucket `src/issuer.rs:582-585` |
 | Share of each client, or of each person for CIMD clients (D57) | 1/10 of rate and burst: 100 at once, 10 per second | `src/config.rs:308` `DEFAULT_CLIENT_SHARE = (1, 10)` | applied `src/config.rs:396`; computed `src/issuer.rs:569-571` and `586-591`; one bucket size for both kinds of share, `src/grants.rs:98-105`; which share is charged, `src/token.rs:1207-1213` |
 | Code lifetime | 120 s | `src/consent.rs:103` `CODE_TTL` | `src/consent.rs:1395` |
-| Pending authorization and pending login lifetime | 600 s | `src/oidc.rs:42` `LOGIN_TTL` | `src/consent.rs:258-260`, `src/oidc.rs:508-510` |
+| Pending authorization and pending login lifetime | 600 s | `src/oidc.rs:47` `LOGIN_TTL` | given to the pending store's `put`, `src/consent.rs:850`; enforced on the store's clock, `take_now`, `src/pending.rs:579-590`, and `sweep`, `src/pending.rs:474-481` (ADR-0024 Q2) |
 | Kept after expiry (code tombstone, Pending grant) | 60 s | `src/bearer.rs:644` `EXP_ALLOWANCE`, as `src/grants.rs:36` | `src/grants.rs:1469-1473`, `1890` |
-| Pending authorizations at once, one instance | 10,000 | `src/consent.rs:92` | `src/consent.rs:294-301` |
+| Pending authorizations at once, across every handle sharing the pending store | 10,000 | `src/consent.rs:109` `MAX_PENDING_AUTHORIZATIONS` | `put_now`, `src/pending.rs:568` (ADR-0024 Q1) |
 | Pending logins at once, one instance | 10,000 | `src/oidc.rs:47` | `src/oidc.rs:423-427` |
 | Longest `state` | 512 bytes | `src/consent.rs:98` | `src/consent.rs:890` |
 | Access token lifetime | 5 min | `src/config.rs:281` | expiry set `src/issuer.rs:516`; reported as `expires_in`, `src/token.rs:646` |

@@ -1135,11 +1135,11 @@ use base64::Engine as _;
 /// rows of every version up to it, recording it and the highest floor
 /// among them, made on a plain connection that is closed before the test
 /// opens the file. Version 3's Rust step fills the sessions already there,
-/// and a file made fresh has none, so it is not run; version 4 is the one
+/// and a file made fresh has none, so it is not run; version 5 is the one
 /// this janiform makes itself, and is never made here.
 async fn made_at(path: &std::path::Path, version: i32) {
     use std::os::unix::fs::OpenOptionsExt as _;
-    assert!((1..=3).contains(&version), "{version}");
+    assert!((1..=4).contains(&version), "{version}");
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1174,7 +1174,7 @@ async fn made_at(path: &std::path::Path, version: i32) {
 
 /// A version-1 file opened, migrated and opened again: the open refuses it
 /// and names `migrate`, which records the latest version with its floor,
-/// 3, and keeps what the file held; then the new stores run on it
+/// 5, and keeps what the file held; then the new stores run on it
 /// (ADR-0021 D91, "What proves it").
 #[tokio::test]
 async fn a_file_at_version_1_migrates_to_the_latest_and_keeps_what_it_held() {
@@ -1206,7 +1206,7 @@ async fn a_file_at_version_1_migrates_to_the_latest_and_keeps_what_it_held() {
             scalar(&store, "SELECT version FROM schema_version").await,
             scalar(&store, "SELECT floor FROM schema_version").await
         ),
-        (i64::from(SQLITE_SCHEMA_VERSION), 3)
+        (i64::from(SQLITE_SCHEMA_VERSION), 5)
     );
     assert_eq!(store.signing_key_store().load().await.unwrap(), held);
     let policies = store.policy_store();
@@ -1375,7 +1375,7 @@ fn digests(names: &[&str]) -> std::collections::HashSet<crate::SessionDigest> {
 type PersonRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 
 /// A file at version 2 holding sessions as version 2 wrote them is
-/// migrated through version 3 to the latest, with version 3's floor, and
+/// migrated through version 3 to the latest, with version 5's floor, and
 /// every session is given the person digest of its own issuer and
 /// subject, as the independent oracle computes it, and the digest the
 /// grant store keeps
@@ -1409,7 +1409,7 @@ async fn a_file_at_version_2_migrates_to_3_and_its_sessions_get_their_person() {
             scalar(&store, "SELECT version FROM schema_version").await,
             scalar(&store, "SELECT floor FROM schema_version").await
         ),
-        (i64::from(SQLITE_SCHEMA_VERSION), 3)
+        (i64::from(SQLITE_SCHEMA_VERSION), 5)
     );
     {
         let mut state = store.db.state.lock().await;
@@ -1673,7 +1673,7 @@ async fn rows_of_version_3(path: &std::path::Path) -> Vec<(&'static str, Vec<Str
 
 /// A file at version 3 holding a grant, a code, a consent, a key ring, a
 /// session and a policy set is refused at open until `migrate` brings it
-/// to version 4, with version 3's floor; every row of every table of
+/// to the latest version, with version 5's floor; every row of every table of
 /// versions 1 to 3 is then as it was, byte for byte, the pending table is
 /// there and empty, and each store reads back what it held (ADR-0021 D91;
 /// ADR-0024).
@@ -1684,7 +1684,7 @@ async fn rows_of_version_3(path: &std::path::Path) -> Vec<(&'static str, Vec<Str
 /// file is checked, not assumed: its schema is the one a file made at
 /// version 3, statement by statement, records.
 #[tokio::test]
-async fn a_file_at_version_3_migrates_to_4_and_keeps_what_it_held() {
+async fn a_file_at_version_3_migrates_to_the_latest_and_keeps_what_it_held() {
     use crate::{PolicyStore as _, SessionStore as _};
     let dir = Scratch::new();
     let path = dir.file();
@@ -1787,7 +1787,7 @@ async fn a_file_at_version_3_migrates_to_4_and_keeps_what_it_held() {
             scalar(&store, "SELECT floor FROM schema_version").await,
             scalar(&store, "SELECT count(*) FROM pending").await,
         ),
-        (4, 3, 0)
+        (i64::from(SQLITE_SCHEMA_VERSION), 5, 0)
     );
     assert_eq!(
         store
@@ -1822,43 +1822,138 @@ async fn a_file_at_version_3_migrates_to_4_and_keeps_what_it_held() {
     store.close().await.unwrap();
 }
 
-/// The pending store on a file made at version 3 and migrated to 4 passes
-/// its contract, the restart case included: the table `migrate` creates
-/// keeps rows as a fresh file's does (ADR-0021 D91; ADR-0024).
+/// The pending store on a file made at version 3 or 4 and migrated to the
+/// latest passes its contract, the restart case included: the table and
+/// the columns `migrate` creates keep rows as a fresh file's do (ADR-0021
+/// D91; ADR-0024).
 #[tokio::test]
-async fn the_pending_contract_passes_on_a_file_migrated_from_version_3() {
-    let dir = Scratch::new();
-    let got = crate::pending_store_contract(
-        || {
-            let dir = dir.0.clone();
-            async move {
-                let path = dir.join(format!("{:016x}.db", rand::random::<u64>()));
-                made_at(&path, 3).await;
-                let config = SqliteConfig::new(&path).with_connection_deadline(CONTRACT_DEADLINE);
-                config.migrate().await?;
-                let store = config.open().await?;
-                let handles = |store: &SqliteStore| -> [Arc<dyn crate::PendingStore>; 2] {
-                    let one = || {
-                        Arc::new(
-                            store
-                                .pending_store()
-                                .with_caps(PENDING_CAPS.logins, PENDING_CAPS.authorizations),
-                        ) as Arc<dyn crate::PendingStore>
+async fn the_pending_contract_passes_on_a_file_migrated_from_version_3_or_4() {
+    for version in [3, 4] {
+        let dir = Scratch::new();
+        let dir = &dir;
+        let got = crate::pending_store_contract(
+            || {
+                let dir = dir.0.clone();
+                async move {
+                    let path = dir.join(format!("{:016x}.db", rand::random::<u64>()));
+                    made_at(&path, version).await;
+                    let config =
+                        SqliteConfig::new(&path).with_connection_deadline(CONTRACT_DEADLINE);
+                    config.migrate().await?;
+                    let store = config.open().await?;
+                    let handles = |store: &SqliteStore| -> [Arc<dyn crate::PendingStore>; 2] {
+                        let one = || {
+                            Arc::new(
+                                store
+                                    .pending_store()
+                                    .with_caps(PENDING_CAPS.logins, PENDING_CAPS.authorizations),
+                            ) as Arc<dyn crate::PendingStore>
+                        };
+                        [one(), one()]
                     };
-                    [one(), one()]
-                };
-                let first = handles(&store);
-                Ok::<_, SqliteError>(ContractStores::new(first).with_reopen(move || async move {
-                    store.close().await?;
-                    let again = config.open().await?;
-                    Ok::<_, SqliteError>(handles(&again))
-                }))
-            }
+                    let first = handles(&store);
+                    Ok::<_, SqliteError>(ContractStores::new(first).with_reopen(
+                        move || async move {
+                            store.close().await?;
+                            let again = config.open().await?;
+                            Ok::<_, SqliteError>(handles(&again))
+                        },
+                    ))
+                }
+            },
+            PENDING_CAPS,
+        )
+        .await;
+        assert_eq!(
+            got,
+            Ok(crate::ContractRun { not_run: vec![] }),
+            "from version {version}"
+        );
+    }
+}
+
+/// A file at version 4 holding a pending login and a pending
+/// authorization is refused at open until `migrate` brings it to version
+/// 5, with its floor, 5. The login is then taken as it was put. The
+/// authorization has no creation time, which nothing on the row can
+/// supply, so its take is an error and it stays held, to die at its
+/// `expires_at` like any row (ADR-0021 D91; ADR-0024 Q4; D18b).
+#[tokio::test]
+async fn a_file_at_version_4_migrates_and_a_pending_authorization_with_no_creation_time_is_refused()
+{
+    use crate::{PendingKey, PendingKind, PendingStore as _, PendingTake};
+    let dir = Scratch::new();
+    let path = dir.file();
+    made_at(&path, 4).await;
+    let login = pending_login("held-at-4");
+    let login_key = login_key("held-at-4");
+    let authorization = crate::PendingRow::Authorization(crate::PendingAuthorization {
+        request: crate::AuthorizationRequest {
+            client_id: crate::ClientId::new("client-held-at-4"),
+            redirect_uri: "https://client.test/cb".into(),
+            client_state: None,
+            code_challenge: "c".repeat(43),
+            resource: "https://app.test/mcp".into(),
+            scope: vec!["notes:read".into()],
         },
-        PENDING_CAPS,
-    )
-    .await;
-    assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+        server_issuer: "https://app.test/oauth".into(),
+        created: SystemTime::UNIX_EPOCH,
+        principal: None,
+        stale: false,
+        document: None,
+    });
+    let authorization_key = PendingKey::of(PendingKind::Authorization, "held-at-4");
+    {
+        // Each row as a version-4 janiform wrote it: no creation time.
+        let mut conn = plain(&path).await;
+        let alive = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3_600;
+        for (key, row) in [(login_key, &login), (authorization_key, &authorization)] {
+            sqlx::query(
+                "INSERT INTO pending (kind, key, issuer, subject, stale, fields, \
+                 expires_s, expires_ns) VALUES ($1, $2, NULL, NULL, 0, $3, $4, 0)",
+            )
+            .bind(crate::sql_encode::pending::kind_column(key.kind()))
+            .bind(key.digest().as_slice())
+            .bind(crate::sql_encode::pending::fields(row))
+            .bind(i64::try_from(alive).unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        conn.close().await.unwrap();
+    }
+    let config = SqliteConfig::new(&path);
+    let e = config.open().await.map(|_| ()).unwrap_err();
+    assert!(matches!(e, SqliteError::Behind { version: 4 }), "{e:?}");
+    config.migrate().await.unwrap();
+    let store = config.open().await.unwrap();
+    assert_eq!(
+        (
+            scalar(&store, "SELECT version FROM schema_version").await,
+            scalar(&store, "SELECT floor FROM schema_version").await,
+        ),
+        (5, 5)
+    );
+    let pending = store.pending_store();
+    assert_eq!(
+        pending.take(login_key).await.unwrap(),
+        PendingTake::Taken(login),
+        "the control"
+    );
+    assert!(pending.take(authorization_key).await.is_err());
+    assert_eq!(
+        scalar(
+            &store,
+            "SELECT count(*) FROM pending WHERE kind = 1 AND created_s IS NULL"
+        )
+        .await,
+        1
+    );
+    store.close().await.unwrap();
 }
 
 // ----- The pending store (ADR-0024) -----
@@ -2020,6 +2115,8 @@ async fn a_pending_row_that_does_not_decode_is_an_error_and_stays_held() {
             resource: "https://app.test/mcp".into(),
             scope: vec!["notes:read".into()],
         },
+        server_issuer: "https://app.test/oauth".into(),
+        created: SystemTime::UNIX_EPOCH + Duration::new(1_900_000_000, 1),
         principal: None,
         stale: false,
         document: None,
@@ -2134,6 +2231,8 @@ async fn a_pending_key_or_person_that_does_not_decode_is_an_error_and_stays_held
             resource: "https://app.test/mcp".into(),
             scope: vec!["notes:read".into()],
         },
+        server_issuer: "https://app.test/oauth".into(),
+        created: SystemTime::UNIX_EPOCH + Duration::new(1_900_000_000, 2),
         principal: Some(crate::PendingPrincipal {
             issuer: crate::IssuerId::new("https://idp.test"),
             subject: crate::SubjectId::new("alice"),

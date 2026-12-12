@@ -132,7 +132,10 @@ agreement, and it cannot be slipped in as a refactor.
    Postgres the database's `now()` in the call's transaction
    (`src/postgres/pending.rs`; a `ManualClock` only in janiform's own
    tests, held by the test of the same name in `src/postgres.rs`), and in
-   the memory store the host's `Clock`. Local authorization routing uses the host clock.
+   the memory store the host's `Clock`. Freshness at the consent page and
+   answer is measured at the request's creation, on the host clock, which
+   the pending authorization holds (D18b; `PendingAuthorization::created`
+   in `src/pending.rs`, set by `authorize` in `src/consent.rs`).
 8. **A revoked session never authenticates again** (`SessionStore::revoke`
    docs in `src/session.rs`; `tests/session_model.rs`).
 
@@ -146,12 +149,19 @@ agreement, and it cannot be slipped in as a refactor.
    URL (ADR-0002).
 10. **The callback runs its checks in a fixed order:** state equals the
     login cookie, then `PendingStore::take` by its digest consumes a live
-    login within `LOGIN_TTL` on the store's clock (ADR-0024). For an
-    authorization login, its local routing must match before the exchange.
+    login within `LOGIN_TTL` on the store's clock (ADR-0024). For a login
+    `/authorize` started, the handle must have composed an authorization
+    server (`ConsentRoutes` in `src/oidc.rs`) before the exchange; no
+    other routing is checked, and none is held in memory.
     Then there is no provider error,
     then the code is redeemed with this login's verifier, then the ID token
     verifies and carries this login's nonce (ADR-0005, numbered list). The
-    position of each check is tested (ADR-0005, Consequences).
+    position of each check is tested (ADR-0005, Consequences). After the
+    `Callback` record and before the session is saved, such a login's
+    pending authorization is bound in the store, and the browser goes to
+    the consent route of the composition the bound row names if the handle
+    composed it, else to the handle's latest, whose page refuses it
+    (ADR-0005, "As built"; ADR-0024 Q3).
 11. **Only asymmetric ID-token signatures are accepted**, whatever discovery
     advertises (`ASYMMETRIC_ALGS` in `src/oidc.rs`; ADR-0005 step 6; test
     `a_symmetric_token_is_refused_even_when_advertised`). Bearer access
@@ -164,8 +174,10 @@ agreement, and it cannot be slipped in as a refactor.
     `id_token_invalid`. Error and other tags are `no_token_endpoint`,
     `token_exchange`, `session_store`, `pending_store`, `too_many_pending`, `cross_origin`,
     `no_session` and `audit_write` (all in `src/oidc.rs`).
-    A failed pending take, wrong row kind or unavailable local continuation
-    instead answers 503 with `pending_store` (ADR-0024 and ADR-0005).
+    A failed pending take, a row of the wrong kind, a handle that composed
+    no authorization server for a login `/authorize` started, or a failed
+    bind of its pending authorization instead answers 503 with
+    `pending_store` (ADR-0024 and ADR-0005).
     **Recommendation:** treat these strings as public API. Hosts match on
     them, so a rename belongs in `CHANGELOG.md` under Breaks.
 13. **Cookies are host-bound.** They carry the `__Host-` prefix, `Secure`,
@@ -179,9 +191,11 @@ agreement, and it cannot be slipped in as a refactor.
       out.
 
     (ADR-0005; `logout` in `src/oidc.rs`.)
-15. **The pending-login store is bounded**, by default at `MAX_PENDING_LOGINS` (10,000).
-    Entries are never evicted early. When the table is full, `/login`
-    answers 503 (baseline) (ADR-0005).
+15. **The pending store is bounded**, by default at `MAX_PENDING_LOGINS`
+    and `MAX_PENDING_AUTHORIZATIONS` (10,000 each), across every handle
+    sharing it. Entries are never evicted early. At the cap, `/login`
+    answers 503 (baseline), and `/authorize` 503 on its error page, each
+    with a record tagged `too_many_pending` (ADR-0005, ADR-0024 Q1).
 16. **Redirects from the provider are never followed** by the HTTP client,
     so a token endpoint cannot redirect the code elsewhere (comment in
     `Oidc::discover`, `src/oidc.rs`). Requests to the provider carry
@@ -227,8 +241,11 @@ here weakens what a refusal, a forged logout or a full table may change.
     - Login: put the pending row, then write. On Reject removal is awaited;
       failed removal or request cancellation leaves an orphan until expiry
       (ADR-0024 Q3), never a browser redirect or cookie.
-    - Callback: verify the token, then write, then save the session. If the
-      save fails, a second `Error`/`session_store` record follows.
+    - Callback: verify the token, then write, then bind a pending
+      authorization the login was started for, then save the session. If
+      the bind fails, a second `Error`/`pending_store` record follows and
+      no session is saved (ADR-0024 Q3); if the save fails, a second
+      `Error`/`session_store` record follows.
     - Logout: revoke, then write.
     - Check: evaluate, then write and await the sink, then return.
     - Token, client credentials: validate (`use_assertion` included), then
@@ -450,7 +467,7 @@ src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   src/postgres/ holds PostgresGrantStore, PostgresSigningKeyStore,
                   PostgresSessionStore, PostgresPolicyStore, PostgresPendingStore
                   (the database's now(); a ManualClock only under cfg(test)) and
-                  the schema, versions 1 to 4 (ADR-0012, ADR-0021 D90, ADR-0024)
+                  the schema, versions 1 to 5 (ADR-0012, ADR-0021 D90, ADR-0024)
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   instants as seconds and nanoseconds, keys as SHA-256 digests,
                   ids as their UTF-8 bytes (id_text), scopes as JSON text,
@@ -465,16 +482,19 @@ src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-00
                   transaction per call (Db::transact); src/sqlite/ holds
                   SqliteGrantStore, SqliteSigningKeyStore, SqliteSessionStore,
                   SqlitePolicyStore, SqlitePendingStore (the machine's clock; a
-                  ManualClock only under cfg(test)), the schema, versions 1 to 4,
+                  ManualClock only under cfg(test)), the schema, versions 1 to 5,
                   and the unit tests that need the crate's insides
 src/token.rs      the authorization server's routes for compose(), built through
                   a route table of cookie-free and cookie routes (D45): /token
                   (client credentials, private_key_jwt, the issuance charge and
                   its 503, D35; the authorization code grant), /jwks, the RFC
                   8414 metadata route, the Token audit point (#25 increments 2, 3)
-src/consent.rs    /authorize, the pending-authorization table, GET and POST
+src/consent.rs    /authorize, its PendingStore calls (put, bind, mark_stale,
+                  unmark_stale, take, remove; ADR-0024), GET and POST
                   /consent, ConsentRenderer and the default page, remembered
-                  consent, freshness, the Authorize audit point (#25 increment 3)
+                  consent, freshness (the row holds the request's creation),
+                  custody (key_of: a row keyed by its composition's issuer
+                  and id, D3), the Authorize audit point (#25 increment 3)
 src/own_keys.rs   OwnKeys: the validator's copy of the key ring, its monotonic
                   deadline and reloads (D28)
 src/published_keys.rs  PublishedKeys: the snapshot /jwks serves, refreshed at most
@@ -492,8 +512,9 @@ src/jwks.rs       KeySet: the cached signing key set (ArcSwap) and its refetch o
                   unknown header kid (ADR-0008); Keys: ID token verification over it
 src/oidc.rs       discovery (once per handle, SharedOidc), /login and Oidc::start,
                   /callback (and its continuation to consent, D17), /logout,
-                  PendingStore login calls, bounded per-login local continuation
-                  routing until consent uses the store, audit write and trace,
+                  PendingStore login calls and the callback's bind,
+                  ConsentRoutes (the consent route of each composition the
+                  handle made, D17), audit write and trace,
                   OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS; unit
                   tests that need crate internals
 src/check.rs      Action, Resource, EntityRef, FactValue, Facts (entity_of), Decision,
@@ -530,8 +551,8 @@ docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (propose
                   surface, what a shipped store keeps, the policy store's write side,
                   backup export and import); ADR-0024 (accepted; the trait, its
                   memory store, its contract suite, the model as its oracle, the
-                  SQLite and Postgres stores and the OIDC routes are built;
-                  authorization routes are not:
+                  SQLite and Postgres stores, the OIDC routes and the
+                  authorization routes are built:
                   pending logins and authorizations in the store)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),
@@ -939,8 +960,7 @@ Each item cites the file that rules it out.
   the cached set, stamp the interval after the fetch, re-run discovery,
   or log a key id (ADR-0008).
 - Do not "fix" limits that are documented as accepted: the default memory
-  pending store is lost on restart, authorization continuation is local
-  until its routes move to the store, there is no RP-initiated logout and no
+  pending store is lost on restart, there is no RP-initiated logout and no
   `return_to` (ADR-0005, Consequences and Alternatives). Each of those is
   a design change with its own ADR. (Keys fetched once was such a limit
   until ADR-0008.)

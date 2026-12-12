@@ -41,7 +41,7 @@
 
 set -u
 
-FILES="consent.rs token.rs grants.rs bearer.rs clients.rs oidc.rs"
+FILES="consent.rs token.rs grants.rs bearer.rs clients.rs oidc.rs pending.rs"
 
 for f in Cargo.toml $(for x in $FILES; do echo "src/$x"; done); do
     if [ ! -f "$f" ]; then
@@ -98,7 +98,7 @@ baseline=pass
 if [ "$DRY" != 0 ]; then
     baseline="not run (DRY)"
 else
-    for t in authorize_model code_replay code_abandon grant_store_codes token_code consent authorize_audit \
+    for t in authorize_model code_replay code_abandon grant_store_codes token_code consent consent_pending authorize_audit \
         authorize_endpoint authorize_location authorize_cors authorize_upstream token_endpoint \
         bearer_upstream_claim code_flow_limits authorize_trace discovery_auth_time lib:consent::tests \
         lib:issuer::round_trip lib:grants::tests; do
@@ -305,15 +305,17 @@ mutant 17-origin consent.rs \
     's#\.any(|o| o\.as_bytes() != origin\.as_bytes())#.any(|o| o.as_bytes() != o.as_bytes())#' \
     authorize_model consent authorize_cors
 
-# 17, the pending entry not removed on use.
-mutant 17-pending-kept consent.rs \
-    '/fn take(&self, id: &str) -> Option<Pending> {/{n;s#self\.lock()\.remove(id)#self.lock().get(id).cloned()#;}' \
-    authorize_model consent
+# 17, the pending entry not removed on use: the memory pending store's
+# take hands the row out and holds it again (ADR-0024 Q4).
+mutant 17-pending-kept pending.rs \
+    's#let answer = match tables\.forget(key) {#let kept = tables.forget(key); if let Some((row, at)) = kept.clone() { tables.hold(key, row, at); } let answer = match kept {#' \
+    authorize_model consent consent_pending
 
-# 17, LOGIN_TTL compared with <=: a pending authorization live at
-# created + LOGIN_TTL.
-mutant 17-ttl consent.rs \
-    's#now >= created + LOGIN_TTL#now > created + LOGIN_TTL#' \
+# 17, LOGIN_TTL compared with <=: the memory pending store's take hands
+# out a pending authorization at its expires_at, its put plus LOGIN_TTL
+# (ADR-0024 Q2).
+mutant 17-ttl pending.rs \
+    's#Some((row, expires_at)) if now < expires_at => PendingTake::Taken(row),#Some((row, expires_at)) if now <= expires_at => PendingTake::Taken(row),#' \
     authorize_model consent
 
 # 17, the session principal not compared.
@@ -331,9 +333,9 @@ mutant 18-frame consent.rs \
 # 19 (tier 1, identity), the code's principal from the session at the
 # page: the page binds the pending authorization to whoever views it,
 # instead of keeping the principal it was started under or shown to.
-mutant 19-page-session consent.rs \
-    's#^        match &p\.principal {$#        match \&None::<Who> {#' \
-    authorize_model consent
+mutant 19-page-session pending.rs \
+    's#^        match &row\.principal {$#        match \&None::<PendingPrincipal> {#' \
+    authorize_model consent consent_pending
 
 # ----- 27, 29: tests/token_code.rs, tests/authorize_cors.rs -----
 
@@ -452,18 +454,18 @@ mutant d50-public-remembered consent.rs \
 
 # D50, a public client's consent written, though never honoured.
 mutant d50-public-written consent.rs \
-    's#if e\.server\.clients\.get(&p\.client_id)\.is_none_or(|c| c\.public) {#if false {#' \
+    's#^        \.is_none_or(|c| c\.public)$#        .is_some_and(|_| false)#' \
     consent
 
 # D53, the stale consent page recorded on every refresh.
 mutant d53-every-refresh consent.rs \
-    's#if !e\.authorizations\.first_stale(id) {#if { let _ = e.authorizations.first_stale(id); false } {#' \
-    authorize_upstream
+    's#^            Ok(PendingMark::First) => {}$#            Ok(PendingMark::First | PendingMark::Already) => {}#; s#^            Ok(PendingMark::Already | PendingMark::Gone) => {$#            Ok(PendingMark::Gone) => {#' \
+    authorize_upstream consent_pending
 
 # D53, the stale consent page not recorded.
 mutant d53-unrecorded consent.rs \
-    's#if !e\.authorizations\.first_stale(id) {#if true {#' \
-    authorize_upstream
+    's#^            Ok(PendingMark::First) => {}$#            Ok(PendingMark::First) => return error_page(StatusCode::BAD_REQUEST),#' \
+    authorize_upstream consent_pending
 
 # D52, the warning on a claims_supported without auth_time logged at info.
 mutant d52-warn-level oidc.rs \
@@ -645,7 +647,7 @@ mutant 30-default-grant-cap grants.rs \
 # D18a, max_age sent upstream only when a stale session exists: a browser
 # with no session signs in with no max_age asked.
 mutant d18a-no-max-age-signed-out consent.rs \
-    's#let mut resp = oidc\.start(max_age, Some(continuation))\.await;#let mut resp = oidc.start(max_age.filter(|_| session.is_some()), Some(continuation)).await;#' \
+    's#let resp = oidc\.start(max_age, Some(key))\.await;#let resp = oidc.start(max_age.filter(|_| session.is_some()), Some(key)).await;#' \
     authorize_upstream
 
 # A repeated resource refused as a parameter given twice (RFC 8707 lets

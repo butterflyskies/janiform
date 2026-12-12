@@ -72,6 +72,8 @@ fn authorization(client: &str) -> PendingAuthorization {
             resource: "https://app.test/mcp".into(),
             scope: vec!["notes:read".into()],
         },
+        server_issuer: "https://app.test/oauth".into(),
+        created: t0(),
         principal: None,
         stale: false,
         document: None,

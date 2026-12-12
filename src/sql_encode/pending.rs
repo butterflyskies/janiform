@@ -1,10 +1,11 @@
 //! How the SQL pending stores keep a pending row (ADR-0024 Q4), shared by
 //! the SQLite and the Postgres store so the two read and write alike: the
 //! kind as a number, the person a pending authorization is bound to as
-//! its issuer's and subject's bytes, and every other field of the row as
-//! one JSON text, written by [`fields`] and read back strictly by
-//! [`login`] and [`authorization`], as it was put. The stale mark is a
-//! column each store keeps in its own dialect.
+//! its issuer's and subject's bytes, its creation time as an instant's two
+//! columns (`created_s`, `created_ns`; `NULL` for a login), and every
+//! other field of the row as one JSON text, written by [`fields`] and read
+//! back strictly by [`login`] and [`authorization`], as it was put. The
+//! stale mark is a column each store keeps in its own dialect.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,41 +15,47 @@ use crate::pending::{
 };
 use crate::principal::{ClientId, IssuerId, SubjectId};
 
-use super::{id_text, Undecodable};
+use super::{id_text, join_opt, split_opt, Undecodable};
 
 /// What a `put` writes, worked out before the call takes a connection:
-/// the row's kind, the person and the stale mark the store reads, and the
-/// JSON of the rest.
+/// the row's kind, the person and the stale mark the store reads, a
+/// pending authorization's creation time, and the JSON of the rest.
 pub(crate) struct Put {
     pub(crate) kind: PendingKind,
     pub(crate) issuer: Option<Vec<u8>>,
     pub(crate) subject: Option<Vec<u8>>,
     pub(crate) stale: bool,
+    /// `created_s` and `created_ns`: both `None` for a login.
+    pub(crate) created: (Option<i64>, Option<i32>),
     pub(crate) fields: String,
 }
 
 impl Put {
-    pub(crate) fn of(row: &PendingRow) -> Self {
-        let (person, stale) = match row {
-            PendingRow::Login(_) => (None, false),
-            PendingRow::Authorization(a) => (a.principal.as_ref(), a.stale),
+    /// What `row` is written as; an error for a creation time past what
+    /// the columns hold.
+    pub(crate) fn of(row: &PendingRow) -> Result<Self, Undecodable> {
+        let (person, stale, created) = match row {
+            PendingRow::Login(_) => (None, false, None),
+            PendingRow::Authorization(a) => (a.principal.as_ref(), a.stale, Some(a.created)),
         };
-        Self {
+        Ok(Self {
             kind: row.kind(),
             issuer: person.map(|p| p.issuer.as_str().as_bytes().to_vec()),
             subject: person.map(|p| p.subject.as_str().as_bytes().to_vec()),
             stale,
+            created: split_opt(created)?,
             fields: fields(row),
-        }
+        })
     }
 }
 
 /// A row as a call reads it: the JSON of its fields, the person it is
-/// bound to, its stale mark, and its death.
+/// bound to, its stale mark, its creation time as kept, and its death.
 pub(crate) struct Held {
     pub(crate) fields: String,
     pub(crate) principal: Option<PendingPrincipal>,
     pub(crate) stale: bool,
+    pub(crate) created: (Option<i64>, Option<i32>),
     pub(crate) expires_at: (i64, i32),
 }
 
@@ -73,10 +80,12 @@ struct KeyFields {
 }
 
 /// The fields of a pending authorization the store hands back, as JSON:
-/// all of it but the person and the stale mark, which are columns.
+/// all of it but the person, the creation time and the stale mark, which
+/// are columns.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthorizationFields {
+    server_issuer: String,
     client_id: String,
     redirect_uri: String,
     client_state: Option<String>,
@@ -136,8 +145,8 @@ fn unhex(text: &str) -> Result<[u8; 32], Undecodable> {
     Ok(out)
 }
 
-/// The JSON of every field of `row` but its kind, its person and its
-/// stale mark.
+/// The JSON of every field of `row` but its kind, its person, its
+/// creation time and its stale mark.
 pub(crate) fn fields(row: &PendingRow) -> String {
     let json = match row {
         PendingRow::Login(l) => serde_json::to_string(&LoginFields {
@@ -149,6 +158,7 @@ pub(crate) fn fields(row: &PendingRow) -> String {
             }),
         }),
         PendingRow::Authorization(a) => serde_json::to_string(&AuthorizationFields {
+            server_issuer: a.server_issuer.clone(),
             client_id: a.request.client_id.as_str().to_owned(),
             redirect_uri: a.request.redirect_uri.clone(),
             client_state: a.request.client_state.clone(),
@@ -181,14 +191,18 @@ pub(crate) fn login(json: &str) -> Result<PendingLogin, Undecodable> {
 }
 
 /// The pending authorization whose fields [`fields`] wrote, bound to
-/// `principal` and marked `stale`.
+/// `principal`, marked `stale`, and made at `created`, its two columns as
+/// kept: a pending authorization with no creation time is undecodable.
 pub(crate) fn authorization(
     json: &str,
     principal: Option<PendingPrincipal>,
     stale: bool,
+    created: (Option<i64>, Option<i32>),
 ) -> Result<PendingAuthorization, Undecodable> {
     let f: AuthorizationFields =
         serde_json::from_str(json).map_err(|_| Undecodable("a pending authorization's fields"))?;
+    let created = join_opt(created.0, created.1)?
+        .ok_or(Undecodable("a pending authorization's creation time"))?;
     Ok(PendingAuthorization {
         request: AuthorizationRequest {
             client_id: ClientId::new(f.client_id),
@@ -198,6 +212,8 @@ pub(crate) fn authorization(
             resource: f.resource,
             scope: f.scope,
         },
+        server_issuer: f.server_issuer,
+        created,
         principal,
         stale,
         document: f.document.map(|d| ClientDocument {
@@ -212,9 +228,12 @@ pub(crate) fn authorization(
 pub(crate) fn row_of(kind: PendingKind, held: Held) -> Result<PendingRow, Undecodable> {
     Ok(match kind {
         PendingKind::Login => PendingRow::Login(login(&held.fields)?),
-        PendingKind::Authorization => {
-            PendingRow::Authorization(authorization(&held.fields, held.principal, held.stale)?)
-        }
+        PendingKind::Authorization => PendingRow::Authorization(authorization(
+            &held.fields,
+            held.principal,
+            held.stale,
+            held.created,
+        )?),
     })
 }
 

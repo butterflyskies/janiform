@@ -113,8 +113,9 @@ pub(crate) struct Endpoint {
     /// The handle's one OpenID Connect client, which `/authorize` starts
     /// the upstream login through (D17).
     pub(crate) oidc: crate::oidc::SharedOidc,
-    /// The pending authorizations of this instance (D3).
-    pub(crate) authorizations: Arc<crate::consent::Authorizations>,
+    /// The handle's pending store, which holds the pending authorizations
+    /// (D3; ADR-0024).
+    pub(crate) pending: Arc<dyn crate::PendingStore>,
     /// The host's consent page, if it gave one (D14).
     pub(crate) renderer: Option<Arc<dyn crate::consent::ConsentRenderer>>,
     /// Client registration by metadata document, when the host turned it

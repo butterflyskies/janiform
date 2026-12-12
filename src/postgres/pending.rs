@@ -1,6 +1,6 @@
 //! [`PostgresPendingStore`]: pending logins and pending authorizations on
 //! Postgres (ADR-0024), every [`PendingStore`] call one Read Committed
-//! transaction ([`Mode::Write`]), in schema version 4's `pending` table.
+//! transaction ([`Mode::Write`]), in schema version 5's `pending` table.
 //!
 //! Each call reads the store's clock, `now()`, the instant its transaction
 //! began (Q2); deletes every row of either kind whose `expires_at` is at or
@@ -173,7 +173,7 @@ impl PendingStore for PostgresPendingStore {
         let clock = self.clock();
         let cap = self.cap(key.kind());
         Box::pin(async move {
-            let put_ = Put::of(&row);
+            let put_ = Put::of(&row).map_err(|e| PendingStoreError::Backend(e.0.into()))?;
             let put_ = &put_;
             call!(db, "put", |c| put(c, db, clock, key, put_, lifetime, cap))?
                 .map_err(|refused| PendingStoreError::Backend(refused.into()))
@@ -264,21 +264,22 @@ fn kind_smallint(kind: PendingKind) -> i16 {
 }
 
 /// The row a `SELECT` or `RETURNING` of `fields, issuer, subject, stale,
-/// expires_s, expires_ns` read.
+/// created_s, created_ns, expires_s, expires_ns` read.
 fn held_of(row: &sqlx::postgres::PgRow) -> Result<Held, Fail> {
     Ok(Held {
         fields: col(row, 0)?,
         principal: person(col(row, 1)?, col(row, 2)?)?,
         stale: col(row, 3)?,
-        expires_at: (col(row, 4)?, col(row, 5)?),
+        created: (col(row, 4)?, col(row, 5)?),
+        expires_at: (col(row, 6)?, col(row, 7)?),
     })
 }
 
 /// The live-or-dead row under `key`, locked until the call commits.
 async fn held_locked(c: &mut PgConnection, db: &Db, key: PendingKey) -> Result<Option<Held>, Fail> {
     let row = sqlx::query(db.sql(
-        "SELECT fields, issuer, subject, stale, expires_s, expires_ns FROM $S.pending \
-         WHERE kind = $1 AND key = $2 FOR UPDATE",
+        "SELECT fields, issuer, subject, stale, created_s, created_ns, expires_s, expires_ns \
+         FROM $S.pending WHERE kind = $1 AND key = $2 FOR UPDATE",
     ))
     .bind(kind_smallint(key.kind()))
     .bind(key.digest().as_slice())
@@ -359,14 +360,17 @@ async fn put(
     if expires > at {
         sqlx::query(db.sql(
             "INSERT INTO $S.pending \
-             (kind, key, issuer, subject, stale, fields, expires_s, expires_ns) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             (kind, key, issuer, subject, stale, created_s, created_ns, fields, \
+             expires_s, expires_ns) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         ))
         .bind(kind)
         .bind(digest)
         .bind(row.issuer.as_deref())
         .bind(row.subject.as_deref())
         .bind(row.stale)
+        .bind(row.created.0)
+        .bind(row.created.1)
         .bind(row.fields.as_str())
         .bind(expires.0)
         .bind(expires.1)
@@ -391,7 +395,7 @@ async fn take(
     kind_shared(c, db, key).await?;
     let row = sqlx::query(db.sql(
         "DELETE FROM $S.pending WHERE kind = $1 AND key = $2 \
-         RETURNING fields, issuer, subject, stale, expires_s, expires_ns",
+         RETURNING fields, issuer, subject, stale, created_s, created_ns, expires_s, expires_ns",
     ))
     .bind(kind_smallint(key.kind()))
     .bind(key.digest().as_slice())
@@ -463,6 +467,7 @@ async fn bind(
         &h.fields,
         h.principal,
         h.stale,
+        h.created,
     )?))
 }
 

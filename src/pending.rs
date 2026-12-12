@@ -11,8 +11,9 @@
 //!
 //! The rules every store keeps (ADR-0024):
 //! - **A key is a kind and a digest** ([`PendingKey`]): the store is handed
-//!   the SHA-256 of the login's `state` or of the pending authorization's
-//!   id, never the value, as sessions are (ADR-0021 D92) (Q4).
+//!   the SHA-256 of the login's `state`, or of the pending authorization's
+//!   composition's issuer and its id together, never a bearer value, as
+//!   sessions are (ADR-0021 D92) (Q4).
 //! - **The cap is the store's** (Q1): at most a set number of live rows of
 //!   each kind. A `put` at the cap is refused with
 //!   [`PendingPut::AtCapacity`]; no live row is ever removed to make room.
@@ -33,7 +34,8 @@
 //! A row's fields are public, as a [`crate::CodeRecord`]'s are, so a
 //! host-written store holds every part of it in a form of its own
 //! choosing; the store reads only the key, the kind, the principal and the
-//! stale mark, and hands every other field back as it was put.
+//! stale mark, and hands every other field back as it was put, a pending
+//! authorization's creation time to the nanosecond.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -42,7 +44,7 @@ use std::time::{Duration, SystemTime};
 use crate::clock::Clock;
 use crate::consent::MAX_PENDING_AUTHORIZATIONS;
 use crate::oidc::MAX_PENDING_LOGINS;
-use crate::principal::{ClientId, IssuerId, SubjectId};
+use crate::principal::{ClientId, IssuerId, Principal, SubjectId};
 use crate::BoxFut;
 
 pub(crate) mod contract;
@@ -52,14 +54,18 @@ pub(crate) mod contract;
 pub enum PendingKind {
     /// A pending login, keyed by its `state`.
     Login,
-    /// A pending authorization, keyed by its id.
+    /// A pending authorization, keyed by its composition's issuer and its
+    /// id together.
     Authorization,
 }
 
-/// The name of a pending row: its kind, and the SHA-256 digest of the
-/// bearer value the browser holds (the login's `state`, or the pending
-/// authorization's id), never the value (ADR-0024 Q4). A read of the
-/// store, or a copy of it, is then no set of working values.
+/// The name of a pending row: its kind, and a SHA-256 digest, never the
+/// bearer value the browser holds (ADR-0024 Q4). For a login it is the
+/// digest of its `state`; for a pending authorization janiform names, the
+/// digest of the issuer of the composition that holds it, written as its
+/// length in bytes, `:` and the issuer, then the id, so one id names
+/// another key on each composition. A read of the store, or a copy of it,
+/// is then no set of working values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PendingKey {
     kind: PendingKind,
@@ -67,9 +73,11 @@ pub struct PendingKey {
 }
 
 impl PendingKey {
-    /// The key of the row of `kind` whose bearer value is `value`: SHA-256
-    /// of its bytes. Public, as [`crate::SessionDigest::of`] is, so that a
-    /// host's test can name a row it put.
+    /// The key of the row of `kind` named by `value`: SHA-256 of its bytes.
+    /// For a pending authorization, janiform's `value` is its
+    /// composition's issuer and its id together, as [`PendingKey`] says,
+    /// not the id alone. Public, as [`crate::SessionDigest::of`] is, so
+    /// that a host's test can name a row it put.
     pub fn of(kind: PendingKind, value: &str) -> Self {
         use sha2::Digest as _;
         Self {
@@ -142,6 +150,18 @@ pub struct PendingPrincipal {
     pub subject: SubjectId,
 }
 
+/// The one way janiform binds a pending authorization to a person: the
+/// principal's issuer and subject, and nothing of its session or of the
+/// request (invariant 19).
+impl From<&Principal> for PendingPrincipal {
+    fn from(p: &Principal) -> Self {
+        Self {
+            issuer: p.issuer.clone(),
+            subject: p.subject.clone(),
+        }
+    }
+}
+
 /// An authorization request as `/authorize` accepted it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizationRequest {
@@ -174,12 +194,25 @@ pub struct ClientDocument {
     pub refresh_token: bool,
 }
 
-/// A pending authorization (ADR-0024 Q4): the request, who it is bound
-/// to, and its stale mark.
+/// A pending authorization (ADR-0024 Q4): the request, the composition
+/// that holds it, when it was made, who it is bound to, and its stale
+/// mark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingAuthorization {
     /// The request as `/authorize` accepted it.
     pub request: AuthorizationRequest,
+    /// The issuer of the authorization server whose `/authorize` accepted
+    /// the request: the composition that holds it (D3). Janiform keys the
+    /// row by this issuer and the id together, so only that composition's
+    /// consent page and consent answer find it, and the callback continues
+    /// a login `/authorize` started to that composition's consent route
+    /// (D17).
+    pub server_issuer: String,
+    /// When `/authorize` accepted the request, on the host clock: the
+    /// instant the consent page and the consent answer measure freshness
+    /// at (D18b). Not the row's lifetime, which the store sets on its own
+    /// clock (Q2).
+    pub created: SystemTime,
     /// The person of the session it was started under, or, started signed
     /// out, the first one a bind gave it; `None` until then (D18a, D44).
     pub principal: Option<PendingPrincipal>,
@@ -194,6 +227,9 @@ pub struct PendingAuthorization {
 }
 
 /// A pending row: one of the two shapes.
+// As `PendingTake`: a row is put or handed out once per call, and boxing
+// the authorization would only change the public variant for a few bytes.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingRow {
     /// A pending login.
