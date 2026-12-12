@@ -51,8 +51,11 @@ to catch, and what it cannot say.
 
 ## Context
 
-### What the code does today
-Read at `5337da6`.
+### What the code did before this ADR
+Read at `5337da6`, before any of the slices that built this ADR
+(janiform#150 to #158), and kept as the record of what they replaced.
+The per-instance tables it describes, and the sticky routing they
+required, are gone.
 
 **`/login`** (`Oidc::start`, `src/oidc.rs:640`). It makes a `state`, a
 nonce and a PKCE verifier, and `remember` (`src/oidc.rs:420`) puts them

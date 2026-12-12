@@ -13,14 +13,31 @@ page and an ADR disagree, the ADR is right and this page is stale.
 **What it is.** `SqliteConfig::new(path).open()` opens one file, and
 the `SqliteStore` it answers hands out a `GrantStore`
 (`grant_store()`), a `SigningKeyStore` (`signing_key_store()`), a
-`SessionStore` (`session_store()`) and a `PolicyStore`
-(`policy_store()`), all on the file's one connection. It is for one
+`SessionStore` (`session_store()`), a `PolicyStore`
+(`policy_store()`) and a `PendingStore` (`pending_store()`), all on the
+file's one connection. It is for one
 instance: a host with more than one uses the Postgres store
 ([multi-instance.md](multi-instance.md)). After a restart, grants,
 refresh tokens, revocations, consents, signing keys, browser sessions
-and the policies in force are all kept (ADR-0021 D90). A host gives
-`Janiform::new` the session store and the check the policy store to
-use them; one that keeps its own session or policy store keeps it.
+and the policies in force are all kept (ADR-0021 D90), and so are
+pending logins and authorizations still within `LOGIN_TTL` (ADR-0024).
+A host gives `Janiform::new` the session store, the check the policy
+store and `with_pending_store` the pending store to use them; one that
+keeps its own session, policy or pending store keeps it, and a handle
+given no pending store keeps pending state in memory, lost on restart.
+
+**Pending logins and authorizations.** The pending store
+(`SqliteStore::pending_store`, `src/sqlite.rs:677`) holds each sign-in
+between `/login` and its callback, and each authorization between
+`/authorize` and its consent answer, in the `pending` table, under its
+kind and a SHA-256 digest: of the login's `state`, or of the
+authorization's issuer and id together, never the bearer value
+(ADR-0024 Q4; `PendingKey` in `src/pending.rs`).
+Every call removes the rows whose lifetime has passed, on the machine's
+clock (Q2). At most `MAX_PENDING_LOGINS` and
+`MAX_PENDING_AUTHORIZATIONS` (10,000 each) are held at once, until
+`SqlitePendingStore::with_caps` sets others (Q1); at the cap `/login`
+and `/authorize` answer 503.
 
 **Sessions.** A session is kept under the SHA-256 of its id, never the
 id, which is the session cookie: the file and its backups hold no
