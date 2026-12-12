@@ -5,7 +5,8 @@
 # the module docs of tests/grant_store_codes.rs, tests/code_replay.rs,
 # tests/code_abandon.rs, tests/authorize_location.rs, tests/authorize_cors.rs,
 # tests/authorize_upstream.rs, tests/authorize_trace.rs and tests/discovery_auth_time.rs
-# list; and the mutants of
+# list; the route mutants of tests/pending_model.rs (ADR-0024, #157);
+# and the mutants of
 # src/issuer/round_trip.rs and tests/bearer_upstream_claim.rs (ADR-0017);
 # and the default admission caps, pinned by src/grants.rs's unit tests.
 # The token endpoint's are in scripts/mutants-token.sh.
@@ -100,7 +101,7 @@ if [ "$DRY" != 0 ]; then
 else
     for t in authorize_model code_replay code_abandon grant_store_codes token_code consent consent_pending authorize_audit \
         authorize_endpoint authorize_location authorize_cors authorize_upstream token_endpoint \
-        bearer_upstream_claim code_flow_limits authorize_trace discovery_auth_time lib:consent::tests \
+        bearer_upstream_claim code_flow_limits authorize_trace discovery_auth_time pending_model lib:consent::tests \
         lib:issuer::round_trip lib:grants::tests; do
         cargo_target baseline "$t"
         if [ "$rc" -ne 0 ]; then
@@ -723,6 +724,30 @@ mutant redirect-round-trip clients.rs \
 mutant redirect-first-only clients.rs \
     's#client\.redirect_uris\.iter()\.find(#client.redirect_uris.iter().take(1).find(#' \
     authorize_endpoint
+
+# ----- ADR-0024 Q3, D53: tests/pending_model.rs (#157) -----
+# The target is every test in tests/pending_model.rs: the property test,
+# which finds each mutant from a random seed, and the replay_* test of
+# each mutant's shrunk sequence, which fails on it whatever the seed.
+
+# Q3, /login sends the browser to the provider when its row's write
+# failed (the model's IgnoreFailedWrite).
+mutant pm-login-ignores-failed-write oidc.rs \
+    's#Ok(PendingPut::Exists) | Err(_) => Some("pending_store"),#Ok(PendingPut::Exists) => Some("pending_store"), Err(_) => None,#' \
+    pending_model
+
+# Q3, a callback whose bind failed continues to the consent route, its
+# pending authorization left as the failed call left it.
+mutant pm-callback-ignores-failed-bind oidc.rs \
+    's#^            Ok(PendingBind::Gone) => {}$#            Ok(PendingBind::Gone) | Err(_) => {}#' \
+    pending_model
+
+# D53, the consent page reads the stale mark from the row its bind
+# answered, writes the auth_stale record if it was unset, and sets the
+# mark only after the write (the model's SplitStaleMark).
+mutant pm-page-reads-then-marks consent.rs \
+    's#match e\.pending\.mark_stale(key)\.await {#match Ok::<PendingMark, ()>(if p.stale { PendingMark::Already } else { PendingMark::First }) {#; s#let decision = match e\.authorize_write(outcome, &facts)\.await {#let written = e.authorize_write(outcome, \&facts).await;\n        let _ = e.pending.mark_stale(key).await;\n        let decision = match written {#' \
+    pending_model
 
 restore
 echo "NOT RUN (needs Dex): D17, the callback's continuation read from a request parameter (tests/authorize_upstream.rs, the dex_ tests)"
