@@ -5,6 +5,7 @@ pub mod audit;
 pub mod authorize;
 pub mod bearer;
 pub mod dex;
+pub mod export;
 pub mod fake_idp;
 pub mod keys;
 pub mod policy;

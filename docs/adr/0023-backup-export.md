@@ -1,7 +1,8 @@
 # ADR-0023: Backup export and import: a feature over the store traits, the same on every backend, with private keys and sessions left out unless asked
 
 ## Status
-Proposed (janiform#109; card P5 of janiform#90). Not built. ADR-0019
+Proposed (janiform#109; card P5 of janiform#90). Built (janiform#128;
+see the status note below). ADR-0019
 D83 decided that backup is janiform's to give, probably not by direct
 `sqlite3` access, and left its shape open with a direction: a logical
 export and import at the level of the store traits, the same on
@@ -17,6 +18,35 @@ provisional. The five questions the code and the ADRs could not settle
 are decided, each as proposed, on 2026-11-22; each is marked
 **Decided** where it arises and gathered at the end. Who decided what
 is in PR #124's comments.
+
+**Status note, janiform#128, not an amendment of the decisions below:**
+D99 to D106 are built, in three changes. D105: `GrantStore` and
+`SessionStore` gained `export` and `import`, required, on the memory,
+SQLite and Postgres stores, with the contract cases; the three digests
+are public and `MemoryGrantStore` keys by them; `AuditPoint` gained
+`Export` and `Import`. D99 to D104: `Janiform::export(actor, scope)` and
+`Janiform::import(actor, export)` on the handle, `ExportScope` with
+`with_signing_key_seeds` and `with_sessions`, and `Export` with
+`encode`, `decode` and `contents` (`src/export.rs`, and the bytes in
+`src/export/format.rs`). Where the code chose a detail the text leaves
+open: `AuditRecord` gained `export`, the export's `Contents`, so the
+record can name the seeds, the sessions and each count (D99); a policy
+store that holds no set yet (`PolicyStoreError::Empty`) exports no
+policy section; the policies are parsed and the ring is checked by
+`decode`, so an `Export` exists only checked, and the import's step 1
+checks the stores and the range again; a ring with keys at generation 0
+is refused by `decode`, since step 2 reads generation 0 as a store never
+written, and so by `export` too (`ExportError::UnwrittenRing`), so no
+export is made that its own decoder refuses; `decode` refuses a grant or
+session section holding a key twice; `ImportError::Refused` carries no
+`ReplaceError`, whose text may quote a probe's values (invariant 54);
+and `Imported` and `ImportError::Partial` name the stores written as
+`ExportSection`s, the failed store holding its section or not, as a
+step whose outcome is unknown leaves it. D106's procedure is in
+`docs/runbooks/multi-instance.md`. "What proves it" is
+`tests/export_import.rs` and `tests/export_round_trip.rs`, beside the
+contract cases; the round trip's Postgres leg runs where
+`JANIFORM_POSTGRES_URL` is set.
 
 ## Context
 Read on main at `c92e329`. What each trait can give an export today:

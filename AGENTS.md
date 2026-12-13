@@ -471,6 +471,13 @@ src/grants.rs     GrantStore (use_assertion, charge_issuance; put_code, take_cod
                   StoreImport, and the memory store's export and import
                   (ADR-0023 D100, D105); src/grants/contract/ the contract's
                   case files (export.rs: the export and import cases)
+src/export.rs     Janiform::export() and import() (ADR-0023 D99 to D104), audited
+                  acts at AuditPoint::Export and Import; ExportScope
+                  (with_signing_key_seeds, with_sessions), Export (encode, decode,
+                  contents; Debug shows Contents only), Contents, GrantCounts,
+                  SigningKeyCounts, ExportSection, ExportError, ImportError,
+                  PartialCause, Imported; src/export/format.rs: the bytes (D103),
+                  a JSON header line then the body, strict decoding, DecodeError
 src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   PostgresConfig (URL, schema, pool, timeouts; migrate),
                   PostgresError, one transaction per call (Db::transact);
@@ -551,7 +558,10 @@ tests/common/     shared harness: mod.rs (host App, Browser, counting Store),
                   resource server in bearer mode), keys.rs (RSA and P-256 keys
                   made in the test), audit.rs (recording Sink, Gate,
                   Decide), trace.rs,
-                  policy.rs (a host Cedar schema, policies and callers for check tests)
+                  policy.rs (a host Cedar schema, policies and callers for check tests),
+                  export.rs (a source host holding one of everything an export
+                  carries, targets on memory or SQLite stores, a read of a target's
+                  four stores, an edit of an export's bytes)
 tests/*.rs        integration tests, one file per concern (names say which)
 docs/design.md    design direction: concerns, host/janiform split, audit boundary, policy
 docs/authorization-server.md  design for #25 (janiform issues access tokens);

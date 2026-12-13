@@ -72,13 +72,15 @@ pub enum AuditPoint {
     /// cannot keep a session alive, or with outcome `Error` and reason
     /// `session_store` when the session store failed part way.
     EndSessions,
-    /// The handle's export of its stores, a lookup that reads what belongs
-    /// to people (ADR-0023 D99; ADR-0020 D85). Not built yet: no call
-    /// writes a record at this point.
+    /// The handle's export of its stores, [`crate::Janiform::export`], a
+    /// lookup that reads what belongs to people (ADR-0023 D99; ADR-0020
+    /// D85). Written after the stores are read: under
+    /// [`AuditMode::Required`] a sink that fails withholds the export.
     Export,
-    /// The handle's import of an export into its stores, an act that
-    /// writes (ADR-0023 D99; ADR-0020 D85). Not built yet: no call writes
-    /// a record at this point.
+    /// The handle's import of an export into its stores,
+    /// [`crate::Janiform::import`], an act that writes (ADR-0023 D99;
+    /// ADR-0020 D85). Written after the writes, whichever way they went,
+    /// so a failing sink cannot undo them.
     Import,
 }
 
@@ -248,6 +250,10 @@ pub struct AuditRecord {
     /// For an administrative act, how `actor` is known: asserted by the
     /// host on a handle call, or resolved by janiform (D86).
     pub actor_evidence: Option<ActorEvidence>,
+    /// For an export or an import (ADR-0023 D99), what the export holds:
+    /// its sections, whether the signing key seeds and the sessions are
+    /// in, and the count of each section, never a value.
+    pub export: Option<crate::export::Contents>,
 }
 
 impl AuditRecord {
@@ -271,6 +277,7 @@ impl AuditRecord {
             act: None,
             actor: None,
             actor_evidence: None,
+            export: None,
         }
     }
 

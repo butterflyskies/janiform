@@ -465,6 +465,7 @@ impl Oidc {
             act: None,
             actor: None,
             actor_evidence: None,
+            export: None,
         };
         match sink.write(rec).await {
             Ok(()) => OnFail::Proceed,

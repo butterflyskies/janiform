@@ -61,6 +61,14 @@ async fn export(store: &dyn GrantStore, now: u64) -> Result<GrantExport, String>
     ok("export", store.export(at(now)).await)
 }
 
+/// [`export`] at an instant that need not be a whole second.
+async fn export_at(
+    store: &dyn GrantStore,
+    now: std::time::SystemTime,
+) -> Result<GrantExport, String> {
+    ok("export", store.export(now).await)
+}
+
 async fn import(
     store: &dyn GrantStore,
     export: GrantExport,
@@ -569,7 +577,11 @@ fn grant_ids(e: &GrantExport) -> Vec<&str> {
 /// code's, an `Active` one until its absolute end, a list entry until its
 /// `until`; a revoked grant never; a consent and a subject's record for
 /// good (ADR-0023 D100). A store holding only what it may forget at `now`,
-/// and the issuance limit's state, is empty, and takes an import (D105).
+/// and the issuance limit's state, is empty, and takes an import (D105),
+/// a leftover under the grant id and refresh digest the export holds
+/// included: a forgotten grant is removed before the export's records go
+/// in, never met as a key held twice. (Codes, assertions and list entries
+/// have no leftover here: the export imported holds none.)
 async fn export_holds_nothing_the_store_may_forget(
     [a, b]: [Arc<dyn GrantStore>; 2],
     [c, d]: [Arc<dyn GrantStore>; 2],
@@ -635,7 +647,15 @@ async fn export_holds_nothing_the_store_may_forget(
     )?;
     charge(&*a).await?;
 
-    let early = export(&*b, T0 + 119).await?;
+    // Each record is held strictly before its boundary and forgotten at
+    // it: an assertion's `exp` + 60 s (T0 + 120); a code's and a
+    // tombstone's expiry + 60 s, and the `Pending` grant's `live_until`,
+    // its code's expiry + 60 s (T0 + 180); a list entry's `until` (the
+    // token's T0 + 300, the revoked grant's T0 + 400); the `Active`
+    // grant's absolute end (T0 + 30 days). Each is read one nanosecond
+    // before and at the instant.
+    let before = |secs: u64| at(secs) - Duration::from_nanos(1);
+    let early = export_at(&*b, before(T0 + 120)).await?;
     canonical(&early)?;
     ensure!(
         early.assertions.len() == 1
@@ -645,8 +665,23 @@ async fn export_holds_nothing_the_store_may_forget(
             && early.revocations.len() == 2
             && early.consents.len() == 1
             && early.subjects.len() == 1,
-        "the export at T0 + 119, before anything may be forgotten but the revoked grant: \
-         {early:?}"
+        "the export just before T0 + 120, before anything may be forgotten but the revoked \
+         grant: {early:?}"
+    );
+    let at_120 = export(&*b, T0 + 120).await?;
+    ensure!(
+        at_120.assertions.is_empty()
+            && at_120.codes.len() == 1
+            && at_120.tombstones.len() == 3
+            && grant_ids(&at_120) == [kept.as_str(), pending_grant.as_str()],
+        "the export at T0 + 120, the assertion's forgetting: {at_120:?}"
+    );
+    let before_180 = export_at(&*a, before(T0 + 180)).await?;
+    ensure!(
+        before_180.codes.len() == 1
+            && before_180.tombstones.len() == 3
+            && grant_ids(&before_180) == [kept.as_str(), pending_grant.as_str()],
+        "the export just before T0 + 180, the codes and the Pending grant held: {before_180:?}"
     );
     let at_180 = export(&*b, T0 + 180).await?;
     ensure!(
@@ -655,8 +690,19 @@ async fn export_holds_nothing_the_store_may_forget(
             && at_180.tombstones.is_empty()
             && grant_ids(&at_180) == [kept.as_str()]
             && at_180.revocations.len() == 2,
-        "the export at T0 + 180, past the assertion's, the codes' and the Pending grant's \
-         forgetting: {at_180:?}"
+        "the export at T0 + 180, the codes' and the Pending grant's forgetting: {at_180:?}"
+    );
+    let before_300 = export_at(&*a, before(T0 + 300)).await?;
+    let at_300 = export(&*b, T0 + 300).await?;
+    ensure!(
+        before_300.revocations.len() == 2 && at_300.revocations.len() == 1,
+        "the token's entry held just before its until, T0 + 300, and not at it: \
+         {before_300:?} {at_300:?}"
+    );
+    let before_400 = export_at(&*b, before(T0 + 400)).await?;
+    ensure!(
+        before_400.revocations.len() == 1,
+        "the revoked grant's entry held just before its until, T0 + 400: {before_400:?}"
     );
     let at_400 = export(&*a, T0 + 400).await?;
     ensure!(
@@ -665,6 +711,11 @@ async fn export_holds_nothing_the_store_may_forget(
             && at_400.grants[0].refresh.len() == 1,
         "the export at T0 + 400, past every entry's until, the Active grant kept until its \
          end: {at_400:?}"
+    );
+    let before_end = export_at(&*b, before(T0 + 30 * DAY)).await?;
+    ensure!(
+        grant_ids(&before_end) == [kept.as_str()],
+        "the Active grant held just before its end: {before_end:?}"
     );
     let at_end = export(&*a, T0 + 30 * DAY).await?;
     ensure!(
@@ -698,6 +749,18 @@ async fn export_holds_nothing_the_store_may_forget(
     )
     .await?;
     ok("revoke_grant", d.revoke_grant(&gone, at(T0 + 1)).await)?;
+    // A leftover under the kept grant's id and refresh token (its code
+    // collides with nothing: the export holds no code), revoked at once
+    // and so forgotten by T0 + 400.
+    let leftover = active(
+        &*c,
+        "fg-1",
+        "contract-client-fg-1",
+        "tess",
+        "contract-fg-r0",
+    )
+    .await?;
+    ok("revoke_grant", d.revoke_grant(&leftover, at(T0 + 1)).await)?;
     ok(
         "revoke_token",
         c.revoke_token(&own, "contract-fg-t-token", at(T0 + 300), at(T0 + 1))

@@ -194,6 +194,14 @@ impl GrantExport {
         self.assertions
             .sort_by(|a, b| a.digest.as_bytes().cmp(b.digest.as_bytes()));
     }
+
+    /// Whether any section holds two records under one key, which the
+    /// handle's `decode` refuses before an import writes anything (D104:
+    /// checked whole before its first write), by the same rule every
+    /// store's import applies.
+    pub(crate) fn holds_a_key_twice(&self) -> bool {
+        build(self.clone()).is_err()
+    }
 }
 
 /// An import refused for holding two records under one key, which no

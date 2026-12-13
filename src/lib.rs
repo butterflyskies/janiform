@@ -87,6 +87,7 @@ mod clock;
 mod config;
 mod consent;
 mod cookie;
+mod export;
 mod grants;
 mod issuer;
 mod jwks;
@@ -130,6 +131,10 @@ pub use config::{
 pub use consent::{
     ClientRegistration, ConsentRenderer, ConsentScope, ConsentView, AUTHORIZE_COOKIE,
     MAX_PENDING_AUTHORIZATIONS, MAX_STATE_BYTES,
+};
+pub use export::{
+    Contents, DecodeError, Export, ExportError, ExportScope, ExportSection, GrantCounts,
+    ImportError, Imported, PartialCause, SigningKeyCounts,
 };
 pub use grants::contract::{
     grant_store_contract, ContractCaps, ContractFailure, ContractRun, ContractStores,

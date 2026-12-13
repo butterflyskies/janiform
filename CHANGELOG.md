@@ -8,6 +8,59 @@ release has to change.
 
 ### Added
 
+- `Janiform::export(actor, scope)` and `Janiform::import(actor, export)`
+  (janiform#128; ADR-0023 D99 to D106), administrative acts on the
+  handle (ADR-0020 D84 to D86). `export` reads each store the handle
+  holds through its trait, one consistent read each, in the order grants
+  (`GrantStore::export`), signing keys (`SigningKeyStore::load`),
+  sessions and policies (`PolicyStore::current`), as of one `now` on the
+  handle's clock, and answers an `Export` or an `ExportError`.
+  `ExportScope::default()` leaves out the ring's private seeds and the
+  sessions; `with_signing_key_seeds()` and `with_sessions()` add them.
+  A grant store holding a count past `i64::MAX` is refused
+  (`ExportError::OutOfRange`), and so is a signing key store holding
+  keys at generation 0, which `decode` would refuse
+  (`ExportError::UnwrittenRing`). Under `AuditMode::Required` one
+  `AuditPoint::Export` record follows the reads, and a sink that does not
+  acknowledge it withholds the export
+  (`ExportError::AuditUnacknowledged`). `import` needs each of the
+  handle's ring, grant and session stores empty, whatever the export
+  holds (`ImportError::NotEmpty`, naming the store), and every section to
+  have a store on the handle (`ImportError::NoStore`); it replaces the
+  policy set first, through the handle's store and so its probes
+  (`ImportError::Refused`, which carries no `ReplaceError`: its text may
+  quote the probe's values), then writes the grants, the sessions and the
+  ring, each in one step (`GrantStore::import`, `SessionStore::import`,
+  `SigningKeyStore::replace` from generation 0); an export without
+  seeds writes no ring, and the target makes a key at its first
+  issuance. A failure after the first write is `ImportError::Partial`,
+  naming the stores that acknowledged their writes, the one that failed
+  and why (`PartialCause`); the failed store may hold its section or not
+  (a deadline passed after its commit, say): the target is discarded. On success it answers
+  `Imported`, naming the stores written; this handle's validators and
+  published key set take the imported ring, and its revocation list the
+  imported entries. One `AuditPoint::Import` record follows the writes,
+  whichever way they went, and an unacknowledged one answers
+  `ImportError::AuditUnacknowledged` with the `Imported` inside.
+- `Export::encode()`, `Export::decode(bytes)` and `Export::contents()`
+  (janiform#128; ADR-0023 D103), with `Contents`, `GrantCounts`,
+  `SigningKeyCounts`, `ExportSection` and `DecodeError`. The bytes are
+  one JSON header line (`format` `"janiform-export"`, `version` 1, the
+  `janiform` version, `exported_at`, `signing_key_seeds`, `sections`
+  with each count, `body_length` and `body_sha256`), then the body, each
+  section sorted by its key's bytes, so two exports of one state at one
+  `now` are the same bytes on every backend. `decode` checks the format,
+  the version (a newer one is refused), the header, the length and
+  digest, the body (strictly: an unknown field is refused), the counts,
+  every count against `i64::MAX`, a grant or session section holding a
+  key twice, the ring (keys at generation 0 refused) and the policies,
+  and its
+  errors name the part, never a value. `Export`'s `Debug` prints its
+  `Contents` only.
+- The runbooks gain a backup by export, a restore by import, and the
+  move from SQLite to Postgres (ADR-0023 D106), in
+  `docs/runbooks/multi-instance.md`, with the live backup of an SQLite
+  instance in `docs/runbooks/one-instance.md`.
 - `GrantStore::export(now)` and `GrantStore::import(export, now)`, and
   `SessionStore::export(now)` and `SessionStore::import(sessions, now)`
   (janiform#128; ADR-0023 D100, D102, D104, D105): the whole store, read
@@ -26,8 +79,7 @@ release has to change.
   own step, and answers `StoreImport::Imported` or
   `StoreImport::NotEmpty`; it writes everything or nothing, and an export
   holding two records under one key is refused with an error, never
-  merged. The handle's `export` and `import`, which call these, come in
-  a later change.
+  merged. The handle's `export` and `import` call these.
 - `GrantExport` and its records, `CodeTombstone`, `GrantRecord`,
   `RefreshRecord`, `SubjectGeneration`, `ConsentRecord` and
   `AssertionRecord`, all with public fields so that a host's store can
@@ -52,6 +104,13 @@ release has to change.
   `session_import_into_a_store_holding_anything_is_not_empty`,
   `session_import_failing_part_way_leaves_the_store_empty` and
   `session_export_holds_no_expired_session` for sessions.
+  `export_holds_nothing_the_store_may_forget` reads each record one
+  nanosecond before its forgetting and at it (held strictly before,
+  forgotten at), and imports into a store whose only records, forgotten
+  by then, sit under the grant id and refresh digest the export holds, so
+  a store whose import does not remove a forgotten grant before it writes
+  fails it. The export it imports holds no code, assertion or list entry,
+  so a missing delete of those is not caught here.
 - `SubjectDigest::of(issuer, subject)`, `ConsentDigest::of(issuer,
   subject, client, resource)` and `AssertionDigest::of(client, jti)`
   (janiform#128; ADR-0023 D105): the digests a grant store keys a
@@ -921,11 +980,17 @@ release has to change.
   steps, passes them), so a host's adapter tests that itself. A wrapper that forwards every
   call to an inner store forwards these two as well.
 
-- `AuditPoint` gains `Export` and `Import`, the points of the handle's
-  export and import (janiform#128; ADR-0023 D99), which are not built
-  yet; their `janiform::audit` events will carry `point = "export"` and
+- `AuditPoint` gains `Export` and `Import`, the points of
+  `Janiform::export` and `Janiform::import` (janiform#128; ADR-0023
+  D99); their `janiform::audit` events carry `point = "export"` and
   `point = "import"`. A host that matches `AuditPoint` exhaustively adds
   the arms.
+
+- `AuditRecord` gains `export` (`Option<Contents>`): for an export or an
+  import, the export's sections, whether the seeds are in and the count
+  of each, never a value (janiform#128; ADR-0023 D99). `AuditRecord::new`
+  and every other record leave it `None`. A host that builds an
+  `AuditRecord` by struct literal adds the field.
 
 - `AuditPoint` gains `EndSessions`, the point of
   `Janiform::end_sessions`'s record (janiform#126); a host that matches

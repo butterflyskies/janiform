@@ -351,9 +351,71 @@ still yield a code, and that code a token, with the old scope until
 `LOGIN_TTL` plus the code's 120 s (twelve minutes) after the last
 instance runs the new configuration.
 
+### Taking a backup with an export
+
+`Janiform::export(actor, ExportScope::default())` reads each store the
+handle holds through its trait and returns an `Export`, whose `encode()`
+is the bytes to keep (janiform#128; ADR-0023 D99 to D103). It is the
+same on memory, SQLite, Postgres and a host's own stores, and is
+imported into any of them. janiform writes no file and ships no
+command-line tool: the host calls it, from a subcommand or a job of its
+own, and keeps the bytes where it keeps the database's backups.
+
+- **What is in it.** What a restart keeps (invariant 52), as of one
+  `now` on the handle's clock, less what the store may forget by then:
+  live codes, taken codes' tombstones, unrevoked grants and their
+  refresh tokens, subjects' generations, the revocation list's live
+  entries, consents, used assertions, the key ring's generation and
+  each key's state, and the policy set. Never the issuance buckets: the
+  target's start full (D100).
+- **What is out unless asked.** The ring's private seeds
+  (`with_signing_key_seeds()`) and the sessions (`with_sessions()`).
+  Without the seeds, a restore makes a new key at its first issuance,
+  every access token signed before is refused once, and each client
+  refreshes; without the sessions, every person signs in once. An export
+  holding the seeds lets its holder sign as the deployment: treat it as
+  the key itself, and delete it when it is no longer needed.
+- **Each store is read in one consistent step,** in the order grants,
+  keys, sessions, policies; nothing spans the stores, and writes go on
+  while it reads (D102). On Postgres a whole read runs under
+  `PostgresConfig::with_export_timeout`, not the per-call bound.
+- **The record.** The handle writes one `Export` audit record after the
+  reads, naming the actor and what the export holds, never a value.
+  Under `AuditMode::Required` a sink that does not acknowledge it
+  withholds the export (`ExportError::AuditUnacknowledged`).
+- **The format.** One JSON header line (`format`
+  `"janiform-export"`, `version`, the janiform version, `exported_at`,
+  whether the seeds are in, each section's count, and the body's length
+  and SHA-256), then the body. A release reads every version up to its
+  own and refuses a newer one: going back a release means an export that
+  release took. The digest catches damage, not tampering: whoever can
+  edit the file can compute it again.
+
 ### Restoring the store from a backup
 
-Restart every instance after the store is restored. Each holds
+**From an export,** into a new, empty schema: build one handle on its
+stores, with the deployment's configuration and probes, and call
+`Janiform::import(actor, Export::decode(&bytes)?)` on it, with no other
+instance running on the target; then start every instance (D104).
+Import an export taken without sessions, which signs every person out
+once and brings back no session signed out since. A refusal is
+one of two kinds:
+
+- *nothing written* but, at most, the policies, which a retry replaces
+  again: a `DecodeError` (damage, a newer version, a set Cedar refuses,
+  an invalid ring, a count past what a store keeps),
+  `ImportError::NoStore`, `NotEmpty` (the schema was not the empty one
+  meant), `Refused` (a probe refused the set), or a store error before
+  any write. Fix the cause and import again;
+- `ImportError::Partial`, naming the stores written and the one that
+  failed: drop the schema and start over on a new one. A host serves
+  from no handle whose import did not answer `Ok`.
+
+Then replay what came since the export, as below, but the sessions,
+which the export left out.
+
+**From a database backup,** restart every instance after the store is
+restored. Each holds
 the cursor of its last poll of the revocation list, which may be ahead
 of the restored list's counter; until it restarts, it would skip the
 entries numbered between the two. A restored store also forgets every
@@ -379,6 +441,34 @@ replay, after the restore and before the instances serve again:
   (`PolicyStore::replace`), through a store handle that holds the
   probes, since each `policy_store()` call makes a new handle with none,
   before the instances serve.
+
+### Moving from SQLite to Postgres
+
+The move ADR-0023 D106 is built on. It loses nothing: the seeds and the
+sessions go with it, so no token is refused and nobody signs in again.
+
+1. Stop traffic to the SQLite instance and keep it running: its file is
+   read only through it (ADR-0019 D81).
+2. On it, `export(actor, ExportScope::default().with_signing_key_seeds().with_sessions())`,
+   and keep the bytes as a secret: they hold the signing keys.
+3. Point the target at an empty Postgres schema, which creates itself at
+   first connect (ADR-0021 D91), and build one handle on its stores, with
+   the same configuration and the same probes.
+4. `import(actor, Export::decode(&bytes)?)` on that handle. A refusal
+   before any write leaves the grants, sessions and ring empty, so the
+   schema is fit to use: fix the cause and import again. A refusal of the
+   export or of the policy set comes back every time until the cause
+   changes: a probe on the target that the source's set fails means the
+   probes, or the set, differ. `NotEmpty` means the schema was not the
+   empty one meant. On `Partial`, drop the schema and go back to 3.
+5. Start every instance on Postgres, each awaiting `revocations_ready`.
+6. Keep the SQLite file, stopped, until the move is trusted; then delete
+   it and the export, both of which hold the seeds.
+
+Postgres to SQLite, for a deployment that shrinks, is the same steps.
+Without the seeds, step 2 works too, and every live access token is
+refused once at the target, until its client refreshes. A move keeps the
+configuration: a target with another issuer is not a move.
 
 ### Revoke a person
 

@@ -145,6 +145,11 @@ impl SigningKey {
             .sign(&CoreJwsSigningAlgorithm::EdDsa, input)
             .expect("an Ed25519 key signs with EdDSA")
     }
+
+    /// The private seed, for an export that asks for it (ADR-0023 D101).
+    pub(crate) fn seed(&self) -> &[u8; 32] {
+        &self.seed
+    }
 }
 
 impl std::fmt::Debug for SigningKey {
@@ -193,23 +198,7 @@ impl KeyRing {
     /// The ring, if its keys are a valid ring: none, or exactly one
     /// Current, at most one Next, and no key id twice.
     pub(crate) fn checked(generation: u64, keys: Vec<SigningKey>) -> Result<Self, String> {
-        if !keys.is_empty() {
-            let current = keys
-                .iter()
-                .filter(|k| matches!(k.state, KeyState::Current { .. }))
-                .count();
-            if current != 1 {
-                return Err("a ring with keys has exactly one Current key".into());
-            }
-            if keys.iter().filter(|k| k.state == KeyState::Next).count() > 1 {
-                return Err("a ring has at most one Next key".into());
-            }
-            for (i, k) in keys.iter().enumerate() {
-                if keys[..i].iter().any(|o| o.kid == k.kid) {
-                    return Err("a ring holds each key once".into());
-                }
-            }
-        }
+        check_shape(keys.iter().map(|k| (k.kid.as_str(), k.state)))?;
         Ok(Self { generation, keys })
     }
 
@@ -237,6 +226,36 @@ impl KeyRing {
         let keys: Vec<_> = self.keys.iter().map(SigningKey::public_jwk).collect();
         serde_json::json!({ "keys": keys })
     }
+}
+
+/// Whether keys given as their ids and states form a valid ring: none, or
+/// exactly one Current, at most one Next, and no key id twice. The rule
+/// [`KeyRing::checked`] keeps, and an export's ring without its seeds is
+/// held to (ADR-0023 D104, step 1).
+pub(crate) fn check_shape<'a>(
+    keys: impl Iterator<Item = (&'a str, KeyState)>,
+) -> Result<(), String> {
+    let mut current = 0;
+    let mut next = 0;
+    let mut seen: Vec<&str> = Vec::new();
+    for (kid, state) in keys {
+        match state {
+            KeyState::Current { .. } => current += 1,
+            KeyState::Next => next += 1,
+            KeyState::Retired { .. } => {}
+        }
+        if seen.contains(&kid) {
+            return Err("a ring holds each key once".into());
+        }
+        seen.push(kid);
+    }
+    if !seen.is_empty() && current != 1 {
+        return Err("a ring with keys has exactly one Current key".into());
+    }
+    if next > 1 {
+        return Err("a ring has at most one Next key".into());
+    }
+    Ok(())
 }
 
 /// The outcome of [`SigningKeyStore::replace`]: whether the stored ring

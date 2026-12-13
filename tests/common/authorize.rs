@@ -26,8 +26,8 @@ use janiform::{
     Clock, CodePut, CodeRecord, CodeTake, Config, ConsentRenderer, GrantActivation, GrantId,
     GrantStore, GrantStoreError, InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare,
     IssuerId, Janiform, ManualClock, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore,
-    PendingStore, Principal, ProtectedResource, ProviderConfig, SessionDigest, SessionId,
-    SessionRecord, SessionStore, SigningKeyStore, StoreError, SubjectId, TokenDigest,
+    PendingStore, PolicyStore, Principal, ProtectedResource, ProviderConfig, SessionDigest,
+    SessionId, SessionRecord, SessionStore, SigningKeyStore, StoreError, SubjectId, TokenDigest,
     AUTHORIZE_COOKIE, SESSION_COOKIE,
 };
 use openidconnect::url::{form_urlencoded, Url};
@@ -173,6 +173,8 @@ pub struct Opts {
     pub sessions: Option<Arc<Sessions>>,
     /// The host clock, a new one at `start` when `None`.
     pub clock: Option<Arc<ManualClock>>,
+    /// The policy store, none when `None`.
+    pub policies: Option<Arc<dyn PolicyStore>>,
 }
 
 /// An issuance limit a host sets (D35): the rate a second, the capacity,
@@ -200,6 +202,7 @@ impl Default for Opts {
             pending: None,
             sessions: None,
             clock: None,
+            policies: None,
         }
     }
 }
@@ -262,6 +265,9 @@ pub async fn host(upstream: Upstream<'_>, opts: Opts) -> AsHost {
     if let Some(p) = opts.pending {
         jf = jf.with_pending_store(p);
     }
+    if let Some(p) = opts.policies {
+        jf = jf.with_policies(p);
+    }
     super::token::refresh_once(&jf).await;
     let mut app = Router::new()
         .route("/app", get(|| async { "app" }))
@@ -293,16 +299,31 @@ async fn whoami(who: Principal) -> String {
     format!("{}\n{}", who.subject.as_str(), who.issuer.as_str())
 }
 
-/// The host's session store: in memory, keeping every record saved, and
-/// able to fail loads with [`super::sentinel::session_error`].
-#[derive(Default)]
+/// The host's session store: a memory one unless [`Sessions::over`] names
+/// another, keeping every record saved, and able to fail loads with
+/// [`super::sentinel::session_error`].
 pub struct Sessions {
-    inner: MemorySessionStore,
+    inner: Arc<dyn SessionStore>,
     saved: Mutex<Vec<SessionRecord>>,
     fail_loads: AtomicBool,
 }
 
+impl Default for Sessions {
+    fn default() -> Self {
+        Self::over(Arc::new(MemorySessionStore::default()))
+    }
+}
+
 impl Sessions {
+    /// Over `inner`: a SQL store, for a host on one.
+    pub fn over(inner: Arc<dyn SessionStore>) -> Self {
+        Self {
+            inner,
+            saved: Mutex::default(),
+            fail_loads: AtomicBool::new(false),
+        }
+    }
+
     /// Makes every later load fail.
     pub fn fail_loads(&self) {
         self.fail_loads.store(true, Ordering::SeqCst);

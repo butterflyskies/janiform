@@ -181,7 +181,7 @@ planned, meaning it is designed or tracked and does not exist on `main`.
 | A lookup of a person's sessions by issuer and subject, answering digests a host revokes one by one (card P2) | built | #122, ADR-0021 D90 |
 | An audited act on the handle that ends every session of a person (`end_sessions`), separate from `revoke_subject` | built | #126, ADR-0020, ADR-0021 D90 |
 | Pending logins and pending authorizations in the stores: one pending store every instance shares, so no route needs sticky routing | built | #147, ADR-0021 D93, ADR-0024 |
-| Backup: export and import over the store traits, which also moves an instance between backends | planned | #109, ADR-0023 |
+| Backup: export and import over the store traits (`export`, `import` on the handle), which also moves an instance between backends | built | #109, #128, ADR-0023 |
 | An owner task that refreshes each key set | planned | #50, ADR-0018 |
 | Authorization server, increment 7: mTLS and certificate-bound tokens | planned | authorization-server.md |
 | A management API and admin router | planned | #90, ADR-0020 |

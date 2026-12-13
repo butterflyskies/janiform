@@ -71,7 +71,16 @@ shell, or a backup tool that opens the file, is refused at its open
   system's file lock, and SQLite's documentation warns it is unreliable
   on some network filesystems; that case was not tested;
 - take a backup with janiform stopped: copy the file (and any `-wal`
-  beside it) while nothing holds it;
+  beside it) while nothing holds it; or, with it running, through it:
+  `Janiform::export(actor, ExportScope::default())` reads every store
+  through the open file and returns bytes the host keeps, with no seed
+  and no session unless asked (janiform#128; ADR-0023). Its reads hold
+  the one connection, under `SqliteConfig::with_export_deadline` rather
+  than the connection deadline, so every other call waits behind them:
+  an export of a live instance is a short outage. An export imports into
+  an empty SQLite file or Postgres schema;
+  [multi-instance.md](multi-instance.md#restoring-the-store-from-a-backup)
+  has the restore, and the move to Postgres;
 - nothing in the host's process may open the file or its `-wal` while
   the store is open, not even to read a byte: closing any descriptor on
   the file drops every lock the process holds on it. A health probe

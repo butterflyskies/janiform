@@ -15,7 +15,7 @@ success-output = "final"
 postgres = { max-threads = 2 }
 
 [[profile.default.overrides]]
-filter = 'binary_id(janiform::postgres_store) | (binary_id(janiform) & test(/^postgres::tests::pg_/))'
+filter = 'binary_id(janiform::postgres_store) | (binary_id(janiform) & test(/^postgres::tests::pg_/)) | (binary_id(janiform::export_round_trip) & test(/^pg_/))'
 test-group = 'postgres'
 
 # Five holder cases hung CI run 414 for over 35 minutes (#72): cap each
