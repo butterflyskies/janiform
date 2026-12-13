@@ -144,7 +144,10 @@ async fn after_compromise_rotation() -> (Arc<MemorySigningKeyStore>, Router) {
         StatusCode::OK,
         "control: before the rotation the Next key verifies"
     );
-    jf.rotate_signing_key(true).await.unwrap();
+    let _ = jf
+        .rotate_signing_key(&janiform::Actor::Host("incident-response"), true)
+        .await
+        .unwrap();
     (store, router)
 }
 

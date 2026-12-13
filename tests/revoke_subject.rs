@@ -44,13 +44,16 @@ use common::refresh::{
 };
 use http::{Request, StatusCode};
 use janiform::{
-    AuditOutcome, AuditPoint, BoxFut, Clock, GrantStore, GrantStoreError, IssuerId,
+    Actor, AuditOutcome, AuditPoint, BoxFut, Clock, GrantStore, GrantStoreError, IssuerId,
     MemoryGrantStore, OnFail, RefreshIssue, RefreshRotation, RevokeError, SubjectId, TokenDigest,
 };
 
+/// Who revokes in these tests: the host, as a job (ADR-0020 D86).
+const JOB: Actor = Actor::Host("deprovisioning-job");
+
 /// Revokes Alice at the host's upstream.
 async fn revoke_alice(h: &AsHost) {
-    h.jf.revoke_subject(&IssuerId::new(&h.upstream), &SubjectId::new(ALICE))
+    h.jf.revoke_subject(&JOB, &IssuerId::new(&h.upstream), &SubjectId::new(ALICE))
         .await
         .unwrap();
 }
@@ -364,7 +367,7 @@ async fn a_service_token_is_ordered_by_the_generation_read_at_issuance() {
         .await,
     );
     assert_eq!(who(before.clone()).await, StatusCode::OK);
-    h.jf.revoke_subject(&IssuerId::new(ISSUER), &SubjectId::new(k[0].id))
+    h.jf.revoke_subject(&JOB, &IssuerId::new(ISSUER), &SubjectId::new(k[0].id))
         .await
         .unwrap();
     assert_eq!(who(before).await, StatusCode::UNAUTHORIZED);
@@ -408,7 +411,7 @@ async fn a_service_issuance_racing_revoke_subject_is_ordered_by_the_store() {
         tokio::time::timeout(Duration::from_secs(10), gate.entered())
             .await
             .unwrap_or_else(|_| panic!("{side:?}: the issuance never reached issue_service"));
-        h.jf.revoke_subject(&IssuerId::new(ISSUER), &SubjectId::new(k[0].id))
+        h.jf.revoke_subject(&JOB, &IssuerId::new(ISSUER), &SubjectId::new(k[0].id))
             .await
             .unwrap();
         gate.release();
@@ -466,7 +469,7 @@ async fn revoke_subject_writes_its_record_after_it_revokes() {
     let before = web_grant(&mut s, 1).await;
     let got =
         s.h.jf
-            .revoke_subject(&IssuerId::new(&s.h.upstream), &SubjectId::new(ALICE))
+            .revoke_subject(&JOB, &IssuerId::new(&s.h.upstream), &SubjectId::new(ALICE))
             .await;
     assert!(
         matches!(got, Err(RevokeError::AuditUnacknowledged(_))),
@@ -500,7 +503,11 @@ async fn revoke_subject_without_an_authorization_server_is_not_configured() {
     )
     .unwrap();
     let got = jf
-        .revoke_subject(&IssuerId::new("https://idp.test"), &SubjectId::new(ALICE))
+        .revoke_subject(
+            &JOB,
+            &IssuerId::new("https://idp.test"),
+            &SubjectId::new(ALICE),
+        )
         .await;
     assert!(matches!(got, Err(RevokeError::NotConfigured)), "{got:?}");
 }
@@ -644,7 +651,7 @@ proptest::proptest! {
                     }
                     Op::RevokeSubject(who) => {
                         s.h.jf
-                            .revoke_subject(&IssuerId::new(&s.h.upstream), &SubjectId::new(PEOPLE[who]))
+                            .revoke_subject(&JOB, &IssuerId::new(&s.h.upstream), &SubjectId::new(PEOPLE[who]))
                             .await
                             .unwrap();
                         m.generation[who] += 1;

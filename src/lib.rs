@@ -113,7 +113,8 @@ mod sqlite;
 mod token;
 
 pub use audit::{
-    AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink, OnAuditFailure, OnFail,
+    Actor, ActorEvidence, AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink,
+    OnAuditFailure, OnFail,
 };
 pub use check::{Action, CheckError, Checked, Decision, EntityRef, FactValue, Facts, Resource};
 pub use cimd::{ClientMetadataDocuments, DEFAULT_MAX_DOCUMENT_BYTES};
@@ -141,7 +142,7 @@ pub use grants::{
     DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP, DEFAULT_PRINCIPAL_CODE_CAP,
     DEFAULT_PRINCIPAL_TOTAL_CODE_CAP, DISPUTE_WINDOW, MAX_CLOCK_SKEW, MAX_JTI_BYTES,
 };
-pub use issuer::SigningKeyError;
+pub use issuer::{Rotated, SigningKeyError};
 pub use keys::contract::signing_key_store_contract;
 pub use keys::{
     CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningKey,
@@ -545,14 +546,30 @@ impl Janiform {
     /// new ring at once; other instances' take it at their next reload or
     /// refresh. A store with no key yet is left as it is.
     ///
+    /// `actor` names who rotated (ADR-0020 D86). A `RotateSigningKey`
+    /// record follows the rotation, naming the act `rotate_signing_key`
+    /// and the actor as the host asserted it; a failed write never undoes
+    /// the rotation.
+    ///
     /// # Errors
     ///
     /// [`SigningKeyError::NotConfigured`] without
     /// [`Janiform::with_authorization_server`]; [`SigningKeyError::Store`]
     /// when the key store fails; [`SigningKeyError::Random`] when no key can
     /// be made; [`SigningKeyError::Contended`] when other writers win every
-    /// attempt.
-    pub async fn rotate_signing_key(&self, compromised: bool) -> Result<(), SigningKeyError> {
+    /// attempt. An error means the key did not rotate.
+    ///
+    /// Once it has rotated, the answer is [`Rotated`], whatever became of
+    /// its record: `audit` is `Some(Err(_))` when the sink did not
+    /// acknowledge it. That is not a reason to call again: a second call
+    /// rotates away from the key this one made, and with `compromised`
+    /// drops it (ADR-0020 D85, point 4).
+    pub async fn rotate_signing_key(
+        &self,
+        actor: &Actor,
+        compromised: bool,
+    ) -> Result<Rotated, SigningKeyError> {
+        const ACT: &str = "rotate_signing_key";
         let server = self
             .authorization_server
             .as_ref()
@@ -560,7 +577,34 @@ impl Janiform {
         if let Some(ring) = server.rotate(compromised, &self.clock).await? {
             server.own_keys.take(&ring, &self.clock);
         }
-        Ok(())
+        // Rotate, then write: the record follows the rotation and a failed
+        // write never undoes it. Not an HTTP route, so no `OnAuditFailure`
+        // is asked: the failure is the host's to see.
+        tracing::info!(
+            target: "janiform::audit",
+            point = "rotate_signing_key",
+            outcome = "ok",
+            act = ACT,
+            actor_subject = actor.subject(),
+            actor_issuer = actor.issuer(),
+            actor_host = actor.host(),
+            actor_evidence = ActorEvidence::Asserted.as_str(),
+            compromised,
+        );
+        let audit = match &self.audit {
+            AuditMode::Required { sink, .. } => {
+                let rec = AuditRecord::asserted_act(
+                    AuditPoint::RotateSigningKey,
+                    AuditOutcome::Ok,
+                    self.clock.now(),
+                    ACT,
+                    actor,
+                );
+                Some(sink.write(rec).await)
+            }
+            AuditMode::DiagnosticOnly => None,
+        };
+        Ok(Rotated { audit })
     }
 
     /// Revokes every grant of the principal `issuer` and `subject`, and
@@ -582,7 +626,8 @@ impl Janiform {
     /// it answers that token 503 once its list is older than the maximum
     /// trusted age. No instance refreshes a revoked grant, since that is the
     /// store's record. A `Revoke` record follows the
-    /// revocation (D27).
+    /// revocation (D27), naming the act `revoke_subject` and `actor`, who
+    /// revoked, as the host asserted it (ADR-0020 D86).
     ///
     /// It does not end the person's browser sessions: it never calls the
     /// session store. A host that wants them ended finds them with
@@ -598,9 +643,11 @@ impl Janiform {
     /// when the revocation happened and its record was not acknowledged.
     pub async fn revoke_subject(
         &self,
+        actor: &Actor,
         issuer: &IssuerId,
         subject: &SubjectId,
     ) -> Result<(), RevokeError> {
+        const ACT: &str = "revoke_subject";
         let server = self
             .authorization_server
             .as_ref()
@@ -616,6 +663,11 @@ impl Janiform {
                     reason = "grant_store",
                     subject = subject.as_str(),
                     issuer = issuer.as_str(),
+                    act = ACT,
+                    actor_subject = actor.subject(),
+                    actor_issuer = actor.issuer(),
+                    actor_host = actor.host(),
+                    actor_evidence = ActorEvidence::Asserted.as_str(),
                 );
                 return Err(RevokeError::Store(err));
             }
@@ -632,9 +684,15 @@ impl Janiform {
             outcome = "ok",
             subject = subject.as_str(),
             issuer = issuer.as_str(),
+            act = ACT,
+            actor_subject = actor.subject(),
+            actor_issuer = actor.issuer(),
+            actor_host = actor.host(),
+            actor_evidence = ActorEvidence::Asserted.as_str(),
         );
         if let AuditMode::Required { sink, .. } = &self.audit {
-            let mut rec = AuditRecord::new(AuditPoint::Revoke, AuditOutcome::Ok, now);
+            let mut rec =
+                AuditRecord::asserted_act(AuditPoint::Revoke, AuditOutcome::Ok, now, ACT, actor);
             rec.subject = Some(subject.clone());
             rec.issuer = Some(issuer.clone());
             sink.write(rec)

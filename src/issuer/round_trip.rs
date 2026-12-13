@@ -35,6 +35,10 @@ use super::ring_model::TestStore;
 use crate::bearer::Refusal;
 use crate::clock::ManualClock;
 use crate::keys::{KeyState, MemorySigningKeyStore, SigningKey};
+use crate::Actor;
+
+/// Who rotates in these tests: the host, as a job (ADR-0020 D86).
+const ROTATOR: Actor = Actor::Host("key-rotation-job");
 
 /// The declared scopes that imply the first resource's `notes:read`,
 /// written out from the declaration in `harness::scopes`.
@@ -323,7 +327,7 @@ async fn a_host_rotation_already_moved_off_publishes_the_ring_that_moved() {
     .unwrap();
     let written = moved.clone();
     *store.after_load.lock().unwrap() = Some(Box::new(move |inner| inner.set(written)));
-    h.jf.rotate_signing_key(false).await.unwrap();
+    let _ = h.jf.rotate_signing_key(&ROTATOR, false).await.unwrap();
     assert_eq!(
         store.inner.load().await.unwrap().generation(),
         moved.generation()
@@ -356,7 +360,7 @@ async fn the_metadata_and_the_key_set_are_the_documented_values() {
     // No key until the first issuance.
     assert_eq!(h.published_keys().await, json!({ "keys": [] }));
     h.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
-    h.jf.rotate_signing_key(false).await.unwrap();
+    let _ = h.jf.rotate_signing_key(&ROTATOR, false).await.unwrap();
     // The clock has not moved, so the snapshot is not due a refresh: the
     // first key and the rotation reach it because the signer and the
     // host's rotation hand it the rings they wrote.

@@ -8,6 +8,21 @@ release has to change.
 
 ### Added
 
+- `Actor` and `ActorEvidence` (janiform#143; ADR-0020 D86). An `Actor` is
+  who performed an administrative act: a person, `Actor::Person(Principal)`,
+  or the host itself, `Actor::Host(label)`, under a short `&'static str`
+  label the host chooses, such as `"deprovisioning-job"`.
+  `ActorEvidence` says how the actor is known: `Asserted`, the host's
+  word on a handle call, or `Resolved`, by janiform through the admin
+  router (D88), which is not built, so no record carries it yet.
+- `rotate_signing_key` writes an audit record (ADR-0020, Context, fact
+  2): under `AuditMode::Required`, one `AuditPoint::RotateSigningKey`
+  record, outcome `Ok`, after the rotation, also when the store held no
+  key to rotate. A failed write never undoes the rotation and does not
+  consult `OnAuditFailure`. Its `janiform::audit` event carries `point =
+  "rotate_signing_key"`, `outcome = "ok"`, `compromised`, and the act
+  and actor fields `revoke_subject`'s events carry (under Breaks).
+
 - Pending logins and pending authorizations in one pending store every
   instance shares (#147; ADR-0021 D93, ADR-0024): a deployment of
   several instances on one `PostgresPendingStore` finishes on any
@@ -818,6 +833,34 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+
+- Every administrative act on the handle takes an `Actor` and names it in
+  its audit record (janiform#143; ADR-0020 D86, decided: the actor is
+  required on every act). `Janiform::revoke_subject(issuer, subject)` is
+  now `revoke_subject(&actor, issuer, subject)`, and
+  `Janiform::rotate_signing_key(compromised)` is now
+  `rotate_signing_key(&actor, compromised)`. A host passes the person who
+  asked, `&Actor::Person(principal)`, or, for an act no person asked
+  for, a label of its own, `&Actor::Host("deprovisioning-job")`.
+  - `AuditRecord` gains `act` (`Option<&'static str>`, the method's
+    name: `revoke_subject` or `rotate_signing_key`), `actor`
+    (`Option<Actor>`) and `actor_evidence` (`Option<ActorEvidence>`).
+    Both acts set all three, with `ActorEvidence::Asserted`;
+    `AuditRecord::new` and every other record leave them `None`. A
+    person's `session` is always `None` in a record: the session id is
+    a bearer secret and never reaches the sink. A host that builds an
+    `AuditRecord` by struct literal adds the three fields.
+  - `AuditPoint` gains `RotateSigningKey`; a host that matches it
+    exhaustively adds the arm. `rotate_signing_key` now answers
+    `Result<Rotated, SigningKeyError>`: once the key has rotated the call
+    succeeds, and `Rotated::audit` carries the record's write (`None`
+    under `DiagnosticOnly`, `Some(Err(_))` when the sink did not
+    acknowledge it). A failed write is never an `Err`, so a host that
+    retries on `Err` never rotates a second time, which would rotate
+    away from the key the first call made.
+  - The `janiform::audit` events of `revoke_subject` carry `act`,
+    `actor_evidence = "asserted"`, and `actor_subject` and
+    `actor_issuer` for a person or `actor_host` for the host.
 
 - `PostgresError::Backend`'s `code` is a `PostgresCode`, not a `String`
   (#106). A host that matched on the text matches the variant instead:

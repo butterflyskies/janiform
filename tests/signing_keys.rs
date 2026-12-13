@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use janiform::{
-    AuditMode, AuthorizationServerConfig, CompareAndSet, Config, ConfigError, DefaultScopes,
+    Actor, AuditMode, AuthorizationServerConfig, CompareAndSet, Config, ConfigError, DefaultScopes,
     Janiform, KeyRing, KeyState, MemorySessionStore, MemorySigningKeyStore, ProviderConfig, Scopes,
     SigningKeyError, SigningKeyStore, StaleRevocations,
 };
@@ -158,7 +158,9 @@ fn with_authorization_server_accepts_either_stale_revocations_choice() {
 #[tokio::test]
 async fn rotating_without_an_authorization_server_is_an_error() {
     assert!(matches!(
-        janiform().rotate_signing_key(false).await,
+        janiform()
+            .rotate_signing_key(&Actor::Host("key-rotation-job"), false)
+            .await,
         Err(SigningKeyError::NotConfigured)
     ));
 }
@@ -175,7 +177,10 @@ async fn rotating_an_empty_store_leaves_it_empty() {
             keys.clone(),
         )
         .unwrap();
-    jf.rotate_signing_key(true).await.unwrap();
+    let _ = jf
+        .rotate_signing_key(&Actor::Host("key-rotation-job"), true)
+        .await
+        .unwrap();
     assert_eq!(keys.load().await.unwrap(), KeyRing::default());
 }
 

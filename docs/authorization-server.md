@@ -2055,7 +2055,7 @@ that bear on it. A row with no test yet is marked open.
   codes and grants without end. The store's cap per principal and per
   client refuses them once reached (invariant 30), and holds across
   instances because it is part of the store contract.
-- **Key compromise.** `rotate_signing_key(compromised)` stops every
+- **Key compromise.** `rotate_signing_key(actor, compromised)` stops every
   instance signing with the key, and with the Next key that leaked
   beside it, from its next issuance (invariant 10), and
   stops janiform's validators accepting it at their next reload; remote

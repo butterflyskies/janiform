@@ -383,7 +383,10 @@ replay, after the restore and before the instances serve again:
 
 ### Revoke a person
 
-`revoke_subject(issuer, subject)`. In one store step it revokes every
+`revoke_subject(actor, issuer, subject)`, where `actor` names who
+revoked: the person who asked, `Actor::Person(principal)`, or the host
+itself, `Actor::Host("deprovisioning-job")`, and the `Revoke` record
+names it (ADR-0020 D86). In one store step it revokes every
 grant of that person and advances their generation (D12):
 
 - no refresh of those grants succeeds again, on any instance;
@@ -447,8 +450,9 @@ browser session.
 
 ### A signing key is compromised
 
-`rotate_signing_key(compromised: true)` drops the Current key instead of
-retiring it (D5). Then:
+`rotate_signing_key(actor, compromised: true)` drops the Current key
+instead of retiring it (D5), and writes a `RotateSigningKey` record
+naming `actor` (ADR-0020 D86). Then:
 
 - every instance signs with the new key from its next issuance, and the
   instance that made the call reloads its validator at once (ADR-0014);

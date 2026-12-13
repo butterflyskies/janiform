@@ -88,7 +88,7 @@ use common::trace::{install_all, CollectAll};
 use common::{app_audited, App, Browser};
 use http::{Request, StatusCode};
 use janiform::{
-    AuditMode, AuditOutcome, AuditPoint, CheckError, Checked, Decision, Facts, GrantStore,
+    Actor, AuditMode, AuditOutcome, AuditPoint, CheckError, Checked, Decision, Facts, GrantStore,
     IssuerId, Janiform, ManualClock, MemoryGrantStore, MemorySigningKeyStore, OnFail, PolicyStore,
     ProviderConfig, RevokeError, SigningKeyStore, SubjectId, SESSION_COOKIE,
 };
@@ -750,8 +750,12 @@ async fn a_failed_subject_revocation_is_logged_without_the_stores_text() {
     store.fail("revoke_subject");
 
     let got =
-        h.jf.revoke_subject(&IssuerId::new(ISSUER), &SubjectId::new(known()[0].id))
-            .await;
+        h.jf.revoke_subject(
+            &Actor::Host("deprovisioning-job"),
+            &IssuerId::new(ISSUER),
+            &SubjectId::new(known()[0].id),
+        )
+        .await;
 
     assert!(matches!(got, Err(RevokeError::Store(_))), "{got:?}");
     assert_eq!(store.failed("revoke_subject"), 1);
@@ -772,6 +776,30 @@ async fn a_failed_subject_revocation_is_logged_without_the_stores_text() {
         })
         .collect();
     assert_eq!(audited, [("ERROR", "revoke", "error", Some("grant_store"))]);
+    // The event names the act and the actor, as the record would (D86).
+    let actor: Vec<_> = events
+        .iter()
+        .filter(|e| e["target"] == "janiform::audit")
+        .map(|e| {
+            (
+                e.get("act").map(String::as_str),
+                e.get("actor_subject").map(String::as_str),
+                e.get("actor_issuer").map(String::as_str),
+                e.get("actor_host").map(String::as_str),
+                e.get("actor_evidence").map(String::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actor,
+        [(
+            Some("revoke_subject"),
+            None,
+            None,
+            Some("deprovisioning-job"),
+            Some("asserted")
+        )]
+    );
 }
 
 // The audit sink.

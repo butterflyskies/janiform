@@ -53,6 +53,20 @@ pub enum SigningKeyError {
     Contended,
 }
 
+/// A rotation that happened ([`crate::Janiform::rotate_signing_key`]).
+/// It is a success whatever became of its audit record: the record follows
+/// the rotation and never undoes it (ADR-0020 D86), and an error here would
+/// invite a retry that rotates away from the key this call made.
+#[derive(Debug)]
+#[must_use = "`audit` says whether the rotation's record was acknowledged"]
+pub struct Rotated {
+    /// The `RotateSigningKey` record's write: `None` under
+    /// [`crate::AuditMode::DiagnosticOnly`], which writes no record;
+    /// `Some(Ok(()))` when the sink acknowledged it; `Some(Err(_))` when it
+    /// did not.
+    pub audit: Option<Result<(), crate::audit::AuditError>>,
+}
+
 /// Maps a failed key store call of the signer to
 /// [`SigningKeyError::Store`], logging the failed `operation`, a
 /// `SigningKeyStore` method name, and never the error: see

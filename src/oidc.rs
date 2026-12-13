@@ -462,6 +462,9 @@ impl Oidc {
             grant_type: None,
             scope: None,
             audience: None,
+            act: None,
+            actor: None,
+            actor_evidence: None,
         };
         match sink.write(rec).await {
             Ok(()) => OnFail::Proceed,
@@ -534,6 +537,7 @@ fn trace(point: AuditPoint, outcome: Outcome, who: Option<&Principal>) {
         AuditPoint::Token => "token",
         AuditPoint::Authorize => "authorize",
         AuditPoint::Revoke => "revoke",
+        AuditPoint::RotateSigningKey => "rotate_signing_key",
     };
     let subject = who.map(|p| p.subject.as_str());
     let issuer = who.map(|p| p.issuer.as_str());

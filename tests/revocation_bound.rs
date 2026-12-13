@@ -97,9 +97,13 @@ async fn the_revocation_list_stays_within_the_bound_through_token() {
                 assert_eq!(a.status, StatusCode::OK, "second {second}: {}", a.text());
                 issued += 1;
                 let token = a.json()["access_token"].as_str().unwrap().to_string();
-                h.jf.revoke_subject(&IssuerId::new(ISSUER), &SubjectId::new(client.id))
-                    .await
-                    .unwrap();
+                h.jf.revoke_subject(
+                    &janiform::Actor::Host("deprovisioning-job"),
+                    &IssuerId::new(ISSUER),
+                    &SubjectId::new(client.id),
+                )
+                .await
+                .unwrap();
                 pending.push((c, token));
             }
         }

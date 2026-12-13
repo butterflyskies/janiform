@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use http::StatusCode;
 
 use crate::check::{Action, Decision, Resource};
-use crate::principal::{ClientId, IssuerId, SubjectId};
+use crate::principal::{ClientId, IssuerId, Principal, SubjectId};
 use crate::BoxFut;
 
 /// The host's audit choice.
@@ -62,6 +62,86 @@ pub enum AuditPoint {
     /// document names another `client_id` (D74). It is written after the
     /// revocation, so a failing sink cannot keep a grant alive.
     Revoke,
+    /// The host's own rotation of the authorization server's signing key,
+    /// [`crate::Janiform::rotate_signing_key`] (ADR-0014; ADR-0020 D86).
+    /// It is written after the rotation, so a failing sink cannot undo it.
+    RotateSigningKey,
+}
+
+/// Who performed an administrative act on the handle (ADR-0020 D86). Every
+/// act takes one: leaving the actor out is a constant someone wrote, not an
+/// absence.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Actor {
+    /// A person, as the [`Principal`] the host names. Its session id is a
+    /// bearer secret and never reaches a record: the record's actor holds
+    /// the subject and the issuer, with `session` `None`.
+    Person(Principal),
+    /// The host itself, for an act no person asked for, under a short
+    /// label the host chooses, such as `"deprovisioning-job"`.
+    Host(&'static str),
+}
+
+impl Actor {
+    /// This actor as a record holds it: a person without the session id.
+    pub(crate) fn recorded(&self) -> Self {
+        match self {
+            Self::Person(p) => Self::Person(Principal {
+                subject: p.subject.clone(),
+                issuer: p.issuer.clone(),
+                session: None,
+            }),
+            Self::Host(label) => Self::Host(label),
+        }
+    }
+
+    /// The person's subject, for the `janiform::audit` event.
+    pub(crate) fn subject(&self) -> Option<&str> {
+        match self {
+            Self::Person(p) => Some(p.subject.as_str()),
+            Self::Host(_) => None,
+        }
+    }
+
+    /// The person's issuer, for the `janiform::audit` event.
+    pub(crate) fn issuer(&self) -> Option<&str> {
+        match self {
+            Self::Person(p) => Some(p.issuer.as_str()),
+            Self::Host(_) => None,
+        }
+    }
+
+    /// The host's label, for the `janiform::audit` event.
+    pub(crate) fn host(&self) -> Option<&'static str> {
+        match self {
+            Self::Person(_) => None,
+            Self::Host(label) => Some(label),
+        }
+    }
+}
+
+/// How a record's actor is known (ADR-0020 D86): two strengths of evidence,
+/// kept apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActorEvidence {
+    /// The host's word: the actor was passed to a method on the handle,
+    /// which authorizes nothing (D87), and a [`Principal`]'s fields are
+    /// public. Every act on the handle records this.
+    Asserted,
+    /// janiform resolved the person from a session or a token, through the
+    /// admin router (D88). The router is not built, so no record carries
+    /// this yet.
+    Resolved,
+}
+
+impl ActorEvidence {
+    /// The stable tag the `janiform::audit` event carries.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Asserted => "asserted",
+            Self::Resolved => "resolved",
+        }
+    }
 }
 
 /// How the request at an audit point ended.
@@ -144,11 +224,21 @@ pub struct AuditRecord {
     /// consent answer (`Authorize`), the resource asked for, when `scope`
     /// is set.
     pub audience: Option<String>,
+    /// For an administrative act on the handle (ADR-0020 D86), its name: the
+    /// method's, such as `revoke_subject` or `rotate_signing_key`. Set
+    /// with `actor` and `actor_evidence`.
+    pub act: Option<&'static str>,
+    /// For an administrative act, who performed it. A person's `session` is
+    /// always `None` here: the session id is a bearer secret.
+    pub actor: Option<Actor>,
+    /// For an administrative act, how `actor` is known: asserted by the
+    /// host on a handle call, or resolved by janiform (D86).
+    pub actor_evidence: Option<ActorEvidence>,
 }
 
 impl AuditRecord {
     /// A record for `outcome` at `point`, produced at `at`, with no reason,
-    /// no caller, no check details and no token request details.
+    /// no caller, no check details, no token request details and no act.
     pub fn new(point: AuditPoint, outcome: AuditOutcome, at: SystemTime) -> Self {
         Self {
             point,
@@ -164,7 +254,26 @@ impl AuditRecord {
             grant_type: None,
             scope: None,
             audience: None,
+            act: None,
+            actor: None,
+            actor_evidence: None,
         }
+    }
+
+    /// The record of the administrative act `act`, performed by `actor`
+    /// and asserted by the host on a handle call (D86).
+    pub(crate) fn asserted_act(
+        point: AuditPoint,
+        outcome: AuditOutcome,
+        at: SystemTime,
+        act: &'static str,
+        actor: &Actor,
+    ) -> Self {
+        let mut rec = Self::new(point, outcome, at);
+        rec.act = Some(act);
+        rec.actor = Some(actor.recorded());
+        rec.actor_evidence = Some(ActorEvidence::Asserted);
+        rec
     }
 }
 
@@ -228,7 +337,8 @@ pub trait AuditSink: Send + Sync + 'static {
 /// allowed consent issues the code though its record was not written), or a
 /// revocation made over HTTP ([`AuditPoint::Revoke`]: `POST /revoke`, and
 /// `GET /authorize` revoking a client's grants). A host's own
-/// `revoke_subject` is not an HTTP route and does not consult it. The
+/// `revoke_subject` and `rotate_signing_key` are not HTTP routes and do
+/// not consult it: a failed write is their own `AuditUnacknowledged`. The
 /// principal layer only reads an existing session and is not an audit
 /// point. A check does not consult it: an Allow whose write failed is an
 /// error, and a Deny is returned with the failed write.

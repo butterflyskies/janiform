@@ -388,12 +388,12 @@ path. A valid ID token is not an access token.
 **Story:** As an operator, I need administrative audit records to distinguish
 a person, an authenticated service and an autonomous embedding-host task.
 
-**Decided, unbuilt:** every administrative act names its actor (ADR-0020
-choice 1).
-
-**Proposed:** an actor is a person, as a `Principal`, or the host itself
-with a label it chooses, and the record says whether the person was
-asserted by the host or resolved by janiform (D86).
+**Decided, built (janiform#143):** every administrative act names its
+actor (ADR-0020 choice 1). An actor is a person, `Actor::Person(Principal)`,
+or the host itself with a label it chooses, `Actor::Host(label)`, and the
+record says whether the actor was asserted by the host or resolved by
+janiform (`ActorEvidence`; D86). Every record today is asserted: only the
+unbuilt router (D88) would resolve one.
 
 **Open:** D86 describes person versus host actors, but the router resolves
 callers from a session or a token, and ADR-0017 gives service clients their
@@ -488,11 +488,11 @@ are kept, how I read them, and what happens when delivery cannot keep up.
 operates the audit pipeline; janiform ships no sink. Diagnostic tracing is
 not the required acknowledged-delivery guarantee. Janiform's decision
 events do not establish that the host operation completed.
-`rotate_signing_key` writes no audit record, and no record names who
-performed an administrative act (ADR-0020, Context).
+`revoke_subject` and `rotate_signing_key` write a record naming the act
+and the actor, as the host asserted it (ADR-0020 D86, janiform#143).
 
-**Decided, unbuilt:** every administrative act names its actor
-(ADR-0020 choice 1).
+**Decided, built (janiform#143):** every administrative act names its
+actor (ADR-0020 choice 1).
 
 **Proposed (card P4, #90):** a sink shipped with janiform, with retrying
 and buffering (design: open questions); every administrative act recorded

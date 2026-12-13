@@ -1,13 +1,28 @@
 # ADR-0020: The management surface: every administrative act goes through the handle, names its actor, and is audited
 
 ## Status
-Proposed (janiform#90, card F1). Not built. janiform#90 organizes the
+Proposed (janiform#90, card F1). D86 is built (janiform#143, card P3);
+the rest is not. janiform#90 organizes the
 missing base functionality, and this is the first of the two
 foundations the other cards rest on. It put four choices, and they
 are made: three on 2026-11-12 (janiform#91, comments 17574, 17576 and
 17577) and the fourth on 2026-11-13 (recorded in janiform#91, comment
 17696). They are marked **Decided** and gathered at the end;
 everything else here is still proposed.
+
+D86 as built: `revoke_subject` and `rotate_signing_key` take
+`&Actor`, which is `Actor::Person(Principal)` or `Actor::Host(label)`,
+the label a `&'static str`. `AuditRecord` gains `act`, the method's
+name, `actor`, and `actor_evidence`, an `ActorEvidence` that is
+`Asserted` or `Resolved`. Both acts record `Asserted`; nothing records
+`Resolved` until D88's router is built. A person's session id is a
+bearer secret and never reaches a record, so a recorded person's
+`session` is `None`. `rotate_signing_key` now writes a record, at
+`AuditPoint::RotateSigningKey`, and answers `Rotated` once the key has
+rotated, its `audit` carrying the write's outcome: a failed write is not
+an error, so no retry rotates twice. D85's other points for these two
+acts (a record of failure, the result carried in the error, the
+named-state forms) are not part of it.
 
 ## Context
 `docs/design.md` said, until this change: "janiform is planned to have a management API of
@@ -147,7 +162,7 @@ three points of its own (janiform#91, review 3068):
   record and returns its result.
 
 ### D86. Every act names its actor
-Proposed: each method takes an `Actor`, and `AuditRecord` gains an
+Built (janiform#143; see Status): each method takes an `Actor`, and `AuditRecord` gains an
 `actor` field and the act's name. An actor is one of two things:
 
 - a **person**, as a `Principal`, or

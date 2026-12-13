@@ -84,9 +84,13 @@ async fn whoami(h: &Host, token: &str) -> StatusCode {
 
 /// Revokes `indexer`, the service account, through `h`.
 async fn revoke_indexer(h: &Host) {
-    h.jf.revoke_subject(&IssuerId::new(ISSUER), &SubjectId::new(known()[0].id))
-        .await
-        .unwrap();
+    h.jf.revoke_subject(
+        &janiform::Actor::Host("deprovisioning-job"),
+        &IssuerId::new(ISSUER),
+        &SubjectId::new(known()[0].id),
+    )
+    .await
+    .unwrap();
 }
 
 /// Lets the spawned refresher run what is due on tokio's paused clock.

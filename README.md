@@ -185,6 +185,7 @@ planned, meaning it is designed or tracked and does not exist on `main`.
 | An owner task that refreshes each key set | planned | #50, ADR-0018 |
 | Authorization server, increment 7: mTLS and certificate-bound tokens | planned | authorization-server.md |
 | A management API and admin router | planned | #90, ADR-0020 |
+| Every administrative act on the handle names its actor (`Actor`), asserted by the host | built | #143, ADR-0020 D86 |
 
 All five stores (sessions, policies, grants, signing keys, and pending
 logins and authorizations) sit behind traits, and janiform ships each in

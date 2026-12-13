@@ -54,6 +54,10 @@ use super::ring_model::TestStore;
 use crate::bearer::Refusal;
 use crate::clock::ManualClock;
 use crate::keys::SigningKeyStore;
+use crate::Actor;
+
+/// Who rotates in these tests: the host, as a job (ADR-0020 D86).
+const ROTATOR: Actor = Actor::Host("key-rotation-job");
 
 const D: i64 = 300;
 const INTERVAL: i64 = 60;
@@ -236,7 +240,7 @@ async fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 clock.set(wall_at(model.wall));
             }
             Step::Rotate(compromised) => {
-                let got = a.jf.rotate_signing_key(*compromised).await;
+                let got = a.jf.rotate_signing_key(&ROTATOR, *compromised).await;
                 prop_assert_eq!(got.is_ok(), !model.fail, "{:?}", s);
                 if got.is_ok() && model.copies[0].keys.is_some() {
                     let set = published(&store).await;
@@ -310,7 +314,7 @@ async fn a_dropped_key_is_refused_by_another_instance_by_its_deadline() {
     let b = host(store.clone(), clock.clone(), settings()).await;
     let old = a.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
     assert!(b.send(1, &old).await.is_ok());
-    a.jf.rotate_signing_key(true).await.unwrap();
+    let _ = a.jf.rotate_signing_key(&ROTATOR, true).await.unwrap();
     // A's copy took the new ring at once; B still holds the dropped key.
     assert_eq!(a.refusal(1, &old).await, Some(Refusal::NoKey));
     assert!(b.send(1, &old).await.is_ok(), "the window D28 bounds");
@@ -331,11 +335,11 @@ async fn a_new_keys_first_token_reloads_an_idle_copy_and_a_failed_reload_refuses
     let first = a.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
     assert!(b.send(1, &first).await.is_ok());
     clock.advance(Duration::from_secs(INTERVAL as u64));
-    a.jf.rotate_signing_key(false).await.unwrap();
+    let _ = a.jf.rotate_signing_key(&ROTATOR, false).await.unwrap();
     let second = a.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
     assert!(b.send(1, &second).await.is_ok(), "reloaded for the new kid");
     clock.advance(Duration::from_secs(INTERVAL as u64));
-    a.jf.rotate_signing_key(false).await.unwrap();
+    let _ = a.jf.rotate_signing_key(&ROTATOR, false).await.unwrap();
     let third = a.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
     store.fail.store(true, Ordering::SeqCst);
     assert_eq!(b.refusal(1, &third).await, Some(Refusal::NoKey));
@@ -367,7 +371,7 @@ async fn a_routine_reload_does_not_spend_the_unknown_kid_interval() {
         "no routine reload ran"
     );
     clock.advance(Duration::from_secs(10));
-    a.jf.rotate_signing_key(false).await.unwrap();
+    let _ = a.jf.rotate_signing_key(&ROTATOR, false).await.unwrap();
     clock.advance(Duration::from_secs(10));
     let second = a.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
     assert!(
