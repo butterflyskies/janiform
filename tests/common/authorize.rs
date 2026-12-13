@@ -338,6 +338,18 @@ impl SessionStore for Sessions {
     fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
         self.inner.revoke(digest)
     }
+
+    fn export(&self, now: SystemTime) -> BoxFut<'_, Result<Vec<SessionRecord>, StoreError>> {
+        self.inner.export(now)
+    }
+
+    fn import(
+        &self,
+        sessions: Vec<SessionRecord>,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<janiform::StoreImport, StoreError>> {
+        self.inner.import(sessions, now)
+    }
 }
 
 /// A live session of `subject` (issuer: the host's upstream), with
@@ -905,6 +917,21 @@ impl GrantStore for Recording {
     }
 
     crate::delegate_refresh_ops!(inner);
+
+    fn export(
+        &self,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<janiform::GrantExport, GrantStoreError>> {
+        self.inner.export(now)
+    }
+
+    fn import(
+        &self,
+        export: janiform::GrantExport,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<janiform::StoreImport, GrantStoreError>> {
+        self.inner.import(export, now)
+    }
 }
 
 /// The `Bearer` answer of the MCP resource for `token`: its subject and

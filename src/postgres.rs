@@ -137,6 +137,14 @@ pub const DEFAULT_POSTGRES_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// server's, and do not end a call whose connection stops answering.
 pub const DEFAULT_POSTGRES_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a grant or session store's `export` or `import` may take, its
+/// one transaction and each of its statements, unless the host sets it
+/// ([`PostgresConfig::with_export_timeout`]; ADR-0023 D102, D105). It
+/// stands in place of the statement and call timeouts for those two calls
+/// alone, since a read or a write of a whole store can run past either.
+/// Ten minutes, as generous as `migrate`'s bound; not measured.
+pub const DEFAULT_POSTGRES_EXPORT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 /// How long each of `migrate`'s transactions may be open, or idle
 /// between statements, once it holds the migrate lock, before the server
 /// ends it ([`PostgresConfig::migrate`]): generous for a real migration,
@@ -208,6 +216,7 @@ pub struct PostgresConfig {
     lock_timeout: Duration,
     acquire_timeout: Duration,
     call_timeout: Duration,
+    export_timeout: Duration,
     /// [`MIGRATE_TIMEOUT`]; shortened only by tests.
     migrate_timeout: Duration,
 }
@@ -222,6 +231,7 @@ impl std::fmt::Debug for PostgresConfig {
             .field("lock_timeout", &self.lock_timeout)
             .field("acquire_timeout", &self.acquire_timeout)
             .field("call_timeout", &self.call_timeout)
+            .field("export_timeout", &self.export_timeout)
             .field("migrate_timeout", &self.migrate_timeout)
             .finish()
     }
@@ -356,6 +366,7 @@ impl PostgresConfig {
             lock_timeout: DEFAULT_POSTGRES_LOCK_TIMEOUT,
             acquire_timeout: DEFAULT_POSTGRES_ACQUIRE_TIMEOUT,
             call_timeout: DEFAULT_POSTGRES_CALL_TIMEOUT,
+            export_timeout: DEFAULT_POSTGRES_EXPORT_TIMEOUT,
             migrate_timeout: MIGRATE_TIMEOUT,
         }
     }
@@ -411,6 +422,24 @@ impl PostgresConfig {
     /// transaction left idle, or open, that long.
     pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
         self.call_timeout = timeout;
+        self
+    }
+
+    /// Each `export` and `import` of the grant and session stores bounded
+    /// by `timeout`, in place of [`DEFAULT_POSTGRES_EXPORT_TIMEOUT`]
+    /// (ADR-0023 D105): its statements, its transaction on the server, and
+    /// the attempt from the wait for a connection to the commit, where
+    /// every other call has the statement and call timeouts. The lock
+    /// timeout still bounds each wait for a lock. One past it fails with
+    /// [`PostgresCode::TimedOut`], or the server's SQLSTATE for a statement
+    /// or transaction it ended, and is not run again; an import that timed
+    /// out after its commit reached the server was written, which a second
+    /// import's `NotEmpty` tells. The bound is per attempt: a deadlock or a
+    /// serialization failure runs the whole call again, up to three
+    /// attempts in all, each with its own bound, so one call can take up
+    /// to three times `timeout`.
+    pub fn with_export_timeout(mut self, timeout: Duration) -> Self {
+        self.export_timeout = timeout;
         self
     }
 
@@ -652,6 +681,8 @@ impl PostgresConfig {
             idle_timeout: millis(self.call_timeout),
             transaction_timeout: millis(self.call_timeout),
             call_timeout: self.call_timeout,
+            export_bound: millis(self.export_timeout),
+            export_timeout: self.export_timeout,
         }
     }
 
@@ -1019,6 +1050,21 @@ pub(crate) struct Db {
     /// `transaction_timeout`, from the call timeout.
     transaction_timeout: String,
     call_timeout: Duration,
+    /// The statement, idle and transaction timeouts of an export or an
+    /// import, from the export timeout.
+    export_bound: String,
+    /// The attempt timeout of an export or an import.
+    export_timeout: Duration,
+}
+
+/// The bounds one call's transaction runs under: the server's on each
+/// statement, on a transaction left idle and on the whole transaction,
+/// and the client's on the attempt.
+struct Bounds<'a> {
+    statement: &'a str,
+    idle: &'a str,
+    transaction: &'a str,
+    attempt: Duration,
 }
 
 /// One call's transaction, handed to its body and back: a pooled
@@ -1098,6 +1144,51 @@ impl Db {
         &self,
         operation: &'static str,
         mode: Mode,
+        body: F,
+    ) -> Result<T, PostgresError>
+    where
+        F: FnMut(Tx) -> Fut,
+        Fut: std::future::Future<Output = (Tx, Result<T, Fail>)>,
+    {
+        let bounds = Bounds {
+            statement: &self.statement_timeout,
+            idle: &self.idle_timeout,
+            transaction: &self.transaction_timeout,
+            attempt: self.call_timeout,
+        };
+        self.run(operation, mode, bounds, body).await
+    }
+
+    /// [`Db::transact`] for a whole store's `export` or `import`
+    /// (ADR-0023 D102, D105): its statements, its transaction on the
+    /// server and each attempt are bounded by the export timeout
+    /// ([`PostgresConfig::with_export_timeout`]) in place of the statement
+    /// and call timeouts. The lock timeout is the same.
+    pub(crate) async fn transact_whole<T, F, Fut>(
+        &self,
+        operation: &'static str,
+        mode: Mode,
+        body: F,
+    ) -> Result<T, PostgresError>
+    where
+        F: FnMut(Tx) -> Fut,
+        Fut: std::future::Future<Output = (Tx, Result<T, Fail>)>,
+    {
+        let bounds = Bounds {
+            statement: &self.export_bound,
+            idle: &self.export_bound,
+            transaction: &self.export_bound,
+            attempt: self.export_timeout,
+        };
+        self.run(operation, mode, bounds, body).await
+    }
+
+    /// [`Db::transact`] under `bounds`.
+    async fn run<T, F, Fut>(
+        &self,
+        operation: &'static str,
+        mode: Mode,
+        bounds: Bounds<'_>,
         mut body: F,
     ) -> Result<T, PostgresError>
     where
@@ -1134,10 +1225,10 @@ impl Db {
                      pg_catalog.set_config('idle_in_transaction_session_timeout', $3, true), \
                      pg_catalog.set_config('transaction_timeout', $4, true)",
                 )
-                .bind(&self.statement_timeout)
+                .bind(bounds.statement)
                 .bind(&self.lock_timeout)
-                .bind(&self.idle_timeout)
-                .bind(&self.transaction_timeout)
+                .bind(bounds.idle)
+                .bind(bounds.transaction)
                 .execute(&mut *tx)
                 .await?;
                 let (mut tx, answered) = body(tx).await;
@@ -1162,7 +1253,7 @@ impl Db {
                 }
             };
             let Ok(outcome): Result<Result<T, Fail>, _> =
-                tokio::time::timeout(self.call_timeout, attempt_once).await
+                tokio::time::timeout(bounds.attempt, attempt_once).await
             else {
                 return Err(backend(operation, Fail::TimedOut));
             };
@@ -1762,6 +1853,33 @@ mod tests {
         );
     }
 
+    /// An export's and an import's bounds are the export timeout, for each
+    /// statement, the transaction on the server and the attempt, apart from
+    /// the statement and call timeouts every other call has (ADR-0023
+    /// D105); the default is ten minutes.
+    #[tokio::test]
+    async fn an_export_s_bounds_are_the_export_timeout() {
+        let config = PostgresConfig::new("postgres://u@db.test/jf?sslmode=disable")
+            .with_statement_timeout(Duration::from_millis(5))
+            .with_call_timeout(Duration::from_millis(10))
+            .with_export_timeout(Duration::from_millis(4321));
+        let pool = config
+            .pool_options()
+            .connect_lazy_with(config.options().unwrap());
+        let db = config.db(Schema::new("jf").unwrap(), pool);
+        assert_eq!(db.export_bound, "4321");
+        assert_eq!(db.export_timeout, Duration::from_millis(4321));
+        assert_eq!(
+            (db.statement_timeout.as_str(), db.call_timeout),
+            ("5", Duration::from_millis(10))
+        );
+        assert_eq!(
+            PostgresConfig::new("postgres://u@db.test/jf").export_timeout,
+            DEFAULT_POSTGRES_EXPORT_TIMEOUT
+        );
+        assert_eq!(DEFAULT_POSTGRES_EXPORT_TIMEOUT, Duration::from_secs(600));
+    }
+
     // ----- Against a real database (`pg_`) -----
     //
     // These need `JANIFORM_POSTGRES_URL`, as `tests/postgres_store.rs`
@@ -1819,6 +1937,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(shown, ("1234ms".to_string(), "1234ms".to_string()));
+    }
+
+    /// An export's or an import's transaction runs with each of the
+    /// server's bounds at the export timeout, read inside its body, where a
+    /// call's has the statement and call timeouts (ADR-0023 D105).
+    #[tokio::test]
+    async fn pg_an_export_s_transaction_carries_the_export_timeout() {
+        let config = PostgresConfig::new(pg_url())
+            .with_statement_timeout(Duration::from_millis(1234))
+            .with_call_timeout(Duration::from_millis(2345))
+            .with_export_timeout(Duration::from_millis(4321));
+        let pool = config
+            .pool_options()
+            .connect_with(config.options().unwrap())
+            .await
+            .unwrap();
+        let db = config.db(Schema::new("jf").unwrap(), pool);
+        let read = |tx: Tx| async move {
+            let mut tx = tx;
+            let r: Result<(String, String, String), Fail> = async {
+                Ok(sqlx::query_as(
+                    "SELECT pg_catalog.current_setting('statement_timeout'), \
+                     pg_catalog.current_setting('idle_in_transaction_session_timeout'), \
+                     pg_catalog.current_setting('transaction_timeout')",
+                )
+                .fetch_one(&mut *tx)
+                .await?)
+            }
+            .await;
+            (tx, r)
+        };
+        let whole = db
+            .transact_whole("export", Mode::Snapshot, read)
+            .await
+            .unwrap();
+        assert_eq!(whole, ("4321ms".into(), "4321ms".into(), "4321ms".into()));
+        let call = db.transact("bounds", Mode::Write, read).await.unwrap();
+        assert_eq!(call, ("1234ms".into(), "2345ms".into(), "2345ms".into()));
     }
 
     /// The `idle_in_transaction_session_timeout` a call sets for its own

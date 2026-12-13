@@ -136,11 +136,12 @@ pub use grants::contract::{
 };
 pub use grants::digest::{AssertionDigest, ConsentDigest, SubjectDigest};
 pub use grants::{
-    AssertionUse, CodePut, CodeRecord, CodeTake, GrantActivation, GrantId, GrantState, GrantStore,
-    GrantStoreError, InstanceId, IssuanceBucket, IssuanceCharge, IssuanceLimit, IssuanceShare,
-    MemoryGrantStore, RefreshIssue, RefreshRotation, RefreshView, Revocation, RevocationCursor,
-    RevocationPage, RevokeError, SubjectRevocation, TokenDigest, ASSERTION_KEPT_AFTER_EXP,
-    DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP, DEFAULT_PRINCIPAL_CODE_CAP,
+    AssertionRecord, AssertionUse, CodePut, CodeRecord, CodeTake, CodeTombstone, ConsentRecord,
+    GrantActivation, GrantExport, GrantId, GrantRecord, GrantState, GrantStore, GrantStoreError,
+    InstanceId, IssuanceBucket, IssuanceCharge, IssuanceLimit, IssuanceShare, MemoryGrantStore,
+    RefreshIssue, RefreshRecord, RefreshRotation, RefreshView, Revocation, RevocationCursor,
+    RevocationPage, RevokeError, StoreImport, SubjectGeneration, SubjectRevocation, TokenDigest,
+    ASSERTION_KEPT_AFTER_EXP, DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP, DEFAULT_PRINCIPAL_CODE_CAP,
     DEFAULT_PRINCIPAL_TOTAL_CODE_CAP, DISPUTE_WINDOW, MAX_CLOCK_SKEW, MAX_JTI_BYTES,
 };
 pub use issuer::{Rotated, SigningKeyError};
@@ -168,7 +169,8 @@ pub use policy::{
 pub use postgres::{
     PostgresCode, PostgresConfig, PostgresError, PostgresGrantStore, PostgresPendingStore,
     PostgresPolicyStore, PostgresSessionStore, PostgresSigningKeyStore,
-    DEFAULT_POSTGRES_ACQUIRE_TIMEOUT, DEFAULT_POSTGRES_CALL_TIMEOUT, DEFAULT_POSTGRES_LOCK_TIMEOUT,
+    DEFAULT_POSTGRES_ACQUIRE_TIMEOUT, DEFAULT_POSTGRES_CALL_TIMEOUT,
+    DEFAULT_POSTGRES_EXPORT_TIMEOUT, DEFAULT_POSTGRES_LOCK_TIMEOUT,
     DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA, DEFAULT_POSTGRES_STATEMENT_TIMEOUT,
     POSTGRES_SCHEMA_VERSION,
 };
@@ -185,7 +187,7 @@ pub use session::{
 pub use sqlite::{
     SqliteConfig, SqliteError, SqliteGrantStore, SqlitePendingStore, SqlitePolicyStore,
     SqliteSessionStore, SqliteSigningKeyStore, SqliteStore, DEFAULT_SQLITE_CONNECTION_DEADLINE,
-    SQLITE_SCHEMA_VERSION,
+    DEFAULT_SQLITE_EXPORT_DEADLINE, SQLITE_SCHEMA_VERSION,
 };
 
 /// A boxed, sendable future. Trait methods return it so the traits stay

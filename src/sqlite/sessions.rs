@@ -1,10 +1,12 @@
 //! [`SqliteSessionStore`]: sessions in the SQLite file, by the digest of
 //! their id (ADR-0021 D90, D92; ADR-0019 D79, D80).
 
+use std::time::SystemTime;
+
 use crate::principal::{IssuerId, SubjectId};
-use crate::session::{SessionDigest, SessionRecord, SessionStore, StoreError};
+use crate::session::{sort_sessions, SessionDigest, SessionRecord, SessionStore, StoreError};
 use crate::sql_encode as encode;
-use crate::BoxFut;
+use crate::{BoxFut, StoreImport};
 
 use super::{col, Db, Fail, SqliteError};
 
@@ -28,6 +30,12 @@ use super::{col, Db, Fail, SqliteError};
 /// file and writes a row without it, and a save under a stored digest
 /// replaces it with the new record's. janiform's callback never saves two
 /// records under one digest: each sign-in is a new session id.
+///
+/// [`SessionStore::export`] and [`SessionStore::import`] each run in one
+/// `BEGIN IMMEDIATE` transaction, the one consistent read and the one
+/// atomic write of ADR-0023 D102 and D104, bounded by
+/// [`super::SqliteConfig::with_export_deadline`] in place of the
+/// connection deadline, as the grant store's are.
 #[derive(Debug)]
 pub struct SqliteSessionStore {
     // `pub(super)` for the structural guard in `super::tests`.
@@ -170,4 +178,96 @@ impl SessionStore for SqliteSessionStore {
             .map_err(session_error)
         })
     }
+
+    fn export(&self, now: SystemTime) -> BoxFut<'_, Result<Vec<SessionRecord>, StoreError>> {
+        let db = &self.db;
+        Box::pin(async move {
+            db.transact_whole("export", move |mut tx| async move {
+                let got = live(&mut tx, now).await;
+                (tx, got)
+            })
+            .await
+            .map_err(session_error)
+        })
+    }
+
+    fn import(
+        &self,
+        sessions: Vec<SessionRecord>,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<StoreImport, StoreError>> {
+        let db = &self.db;
+        Box::pin(async move {
+            let rows = sessions
+                .iter()
+                .map(encode::session_columns)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| session_error(super::backend("import", Fail::from(e))))?;
+            let rows = &rows;
+            db.transact_whole("import", move |mut tx| async move {
+                let got: Result<StoreImport, Fail> = async {
+                    if !live(&mut tx, now).await?.is_empty() {
+                        return Ok(StoreImport::NotEmpty);
+                    }
+                    // Every session held is expired, and may go; a plain
+                    // insert meets the key's constraint for a digest given
+                    // twice, and the whole step is rolled back.
+                    sqlx::query("DELETE FROM sessions")
+                        .execute(&mut *tx)
+                        .await?;
+                    for row in rows {
+                        sqlx::query(
+                            "INSERT INTO sessions \
+                             (digest, issuer, subject, person_h, expires_s, expires_ns, \
+                             auth_s, auth_ns) \
+                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                        )
+                        .bind(row.digest)
+                        .bind(row.issuer)
+                        .bind(row.subject)
+                        .bind(row.person.as_slice())
+                        .bind(row.expires.0)
+                        .bind(row.expires.1)
+                        .bind(row.auth.0)
+                        .bind(row.auth.1)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    Ok(StoreImport::Imported)
+                }
+                .await;
+                (tx, got)
+            })
+            .await
+            .map_err(session_error)
+        })
+    }
+}
+
+/// Every session live at `now`, sorted by digest bytes, read on the
+/// call's transaction.
+async fn live(c: &mut sqlx::SqliteConnection, now: SystemTime) -> Result<Vec<SessionRecord>, Fail> {
+    let at = encode::split(now)?;
+    let rows = sqlx::query(
+        "SELECT digest, issuer, subject, expires_s, expires_ns, auth_s, auth_ns \
+         FROM sessions WHERE (expires_s, expires_ns) > ($1, $2)",
+    )
+    .bind(at.0)
+    .bind(at.1)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut found = rows
+        .iter()
+        .map(|row| {
+            Ok(encode::session_record(
+                encode::session_digest(col(row, 0)?)?,
+                col(row, 1)?,
+                col(row, 2)?,
+                (col(row, 3)?, col(row, 4)?),
+                (col(row, 5)?, col(row, 6)?),
+            )?)
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
+    sort_sessions(&mut found);
+    Ok(found)
 }

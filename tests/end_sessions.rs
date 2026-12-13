@@ -152,6 +152,16 @@ impl SessionStore for Logged {
     ) -> BoxFut<'a, Result<Vec<SessionDigest>, StoreError>> {
         self.inner.sessions_of(issuer, subject)
     }
+    fn export(&self, now: SystemTime) -> BoxFut<'_, Result<Vec<SessionRecord>, StoreError>> {
+        self.inner.export(now)
+    }
+    fn import(
+        &self,
+        sessions: Vec<SessionRecord>,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<janiform::StoreImport, StoreError>> {
+        self.inner.import(sessions, now)
+    }
 }
 
 /// A sink that logs and keeps each record.
@@ -243,6 +253,16 @@ impl SessionStore for FailsAfter {
     ) -> BoxFut<'a, Result<Vec<SessionDigest>, StoreError>> {
         self.inner.sessions_of(issuer, subject)
     }
+    fn export(&self, now: SystemTime) -> BoxFut<'_, Result<Vec<SessionRecord>, StoreError>> {
+        self.inner.export(now)
+    }
+    fn import(
+        &self,
+        sessions: Vec<SessionRecord>,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<janiform::StoreImport, StoreError>> {
+        self.inner.import(sessions, now)
+    }
 }
 
 #[tokio::test]
@@ -299,6 +319,16 @@ impl SessionStore for LookupFails {
         _subject: &'a SubjectId,
     ) -> BoxFut<'a, Result<Vec<SessionDigest>, StoreError>> {
         Box::pin(async { Err(common::sentinel::session_error()) })
+    }
+    fn export(&self, now: SystemTime) -> BoxFut<'_, Result<Vec<SessionRecord>, StoreError>> {
+        self.inner.export(now)
+    }
+    fn import(
+        &self,
+        sessions: Vec<SessionRecord>,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<janiform::StoreImport, StoreError>> {
+        self.inner.import(sessions, now)
     }
 }
 

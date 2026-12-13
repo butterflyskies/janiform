@@ -648,8 +648,9 @@ async fn compose_clients(
 }
 
 /// The code, grant and consent operations of [`GrantStore`] (#25
-/// increment 3), passed to the store in `self.$inner`, for the wrapping
-/// stores here, which change only the operations of increment 2.
+/// increment 3), and the whole-store export and import (janiform#128),
+/// passed to the store in `self.$inner`, for the wrapping stores here,
+/// which change only the operations of increment 2.
 #[macro_export]
 macro_rules! delegate_code_ops {
     ($inner:ident) => {
@@ -730,6 +731,21 @@ macro_rules! delegate_code_ops {
         ) -> janiform::BoxFut<'a, Result<(), janiform::GrantStoreError>> {
             self.$inner
                 .revoke_consent(issuer, subject, client, resource)
+        }
+
+        fn export(
+            &self,
+            now: std::time::SystemTime,
+        ) -> janiform::BoxFut<'_, Result<janiform::GrantExport, janiform::GrantStoreError>> {
+            self.$inner.export(now)
+        }
+
+        fn import(
+            &self,
+            export: janiform::GrantExport,
+            now: std::time::SystemTime,
+        ) -> janiform::BoxFut<'_, Result<janiform::StoreImport, janiform::GrantStoreError>> {
+            self.$inner.import(export, now)
         }
     };
 }

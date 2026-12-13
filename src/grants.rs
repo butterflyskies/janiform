@@ -25,6 +25,12 @@ use self::digest::{AssertionDigest, ConsentDigest, SubjectDigest};
 
 pub(crate) mod contract;
 pub(crate) mod digest;
+pub(crate) mod export;
+
+pub use self::export::{
+    AssertionRecord, CodeTombstone, ConsentRecord, GrantExport, GrantRecord, RefreshRecord,
+    StoreImport, SubjectGeneration,
+};
 
 /// How long past its `exp` a store keeps an assertion's use: 60 s, the
 /// most the clocks of instances sharing a store may differ (the
@@ -998,6 +1004,55 @@ pub trait GrantStore: Send + Sync + 'static {
         client: &'a ClientId,
         resource: &'a str,
     ) -> BoxFut<'a, Result<(), GrantStoreError>>;
+
+    /// Every record the store must keep at `now`, read in one consistent
+    /// step (ADR-0023 D100, D102, D105): what invariant 52 requires a store
+    /// opened again to answer, less what the contract lets a store forget
+    /// by `now`, in canonical order ([`GrantExport`]). On a SQL backend
+    /// that is one transaction of one snapshot; in memory, one hold of
+    /// the locks that keep exported records. A write the read did not see
+    /// is not in it, as with any backup. The issuance limit's state is
+    /// never in it.
+    ///
+    /// Nothing is written, and nothing that `now` lets the store forget is
+    /// asked about later: the answer is the same whether the store has
+    /// pruned it yet or not. A store that holds nothing an export at `now`
+    /// would answer is *empty* at `now`, the one rule both the handle's
+    /// check before an import and [`GrantStore::import`]'s own check use.
+    ///
+    /// A read of a whole store can outlast a short per-call bound: the SQL
+    /// stores bound it with one of their own
+    /// (`SqliteConfig::with_export_deadline`,
+    /// `PostgresConfig::with_export_timeout`).
+    fn export(&self, now: SystemTime) -> BoxFut<'_, Result<GrantExport, GrantStoreError>>;
+
+    /// Writes every record of `export` into the store in one atomic step,
+    /// if the store is empty at `now` (ADR-0023 D104, step 4; D105): in
+    /// the same step it checks that [`GrantStore::export`] at `now` would
+    /// answer nothing, and answers [`StoreImport::NotEmpty`], writing
+    /// nothing, if it would. What the store held and the contract lets it
+    /// forget by `now` does not count, and neither does the issuance
+    /// limit's state, which an import leaves as it is.
+    ///
+    /// The step writes all of `export` or none of it (invariant 53): a
+    /// failure part-way, a backend error or a record the store refuses,
+    /// is an error, and leaves the store empty as it was. An export holding
+    /// two records under one key (two codes or tombstones under one
+    /// digest, two grants under one id, one refresh digest in two grants,
+    /// two subjects, consents or assertions under one digest, or two token
+    /// or subject entries of one key on the list) is refused so, never
+    /// merged. A subject's generation, each grant's id and every digest
+    /// are written as they are; the list's entries in their order,
+    /// numbered after the last the store wrote, so a cursor answered
+    /// before stays behind them. An error that may have come after the
+    /// write reached the backend (a SQL store's bound) leaves the outcome
+    /// unknown: a second import then answers `NotEmpty` if the first was
+    /// written.
+    fn import(
+        &self,
+        export: GrantExport,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<StoreImport, GrantStoreError>>;
 }
 
 /// The time a bucket takes from empty to full, `C × T`; a window longer
@@ -1689,8 +1744,9 @@ impl MemoryGrantStore {
         // `take_code` makes together after its checks, the field writes
         // and inserts of an activation or a rotation, made after its
         // checks, or a revocation's state writes and list pushes, none of
-        // which can panic. An `expect` in a rotation reads a grant the
-        // same section has just read.
+        // which can panic, or an import's assignments of maps it built
+        // first. An `expect` in a rotation reads a grant the same section
+        // has just read.
         self.codes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2248,6 +2304,20 @@ impl GrantStore for MemoryGrantStore {
         let key = ConsentDigest::of(issuer, subject, client, resource);
         self.codes().consents.remove(&key);
         Box::pin(async move { Ok(()) })
+    }
+
+    fn export(&self, now: SystemTime) -> BoxFut<'_, Result<GrantExport, GrantStoreError>> {
+        let export = self.export_whole(now);
+        Box::pin(async move { Ok(export) })
+    }
+
+    fn import(
+        &self,
+        export: GrantExport,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<StoreImport, GrantStoreError>> {
+        let outcome = self.import_whole(export, now);
+        Box::pin(async move { outcome })
     }
 }
 

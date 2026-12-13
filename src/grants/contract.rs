@@ -410,6 +410,28 @@ impl ContractRun {
 /// its token rotates, until the grant's absolute end, past its access
 /// tokens' (`active_grant_kept_until_its_end`; D47).
 ///
+/// From janiform#128 (ADR-0023 D105, "What proves it"), the whole-store
+/// [`GrantStore::export`] and [`GrantStore::import`]
+/// (`contract/export.rs`): an export of one of everything is in canonical
+/// order, the same twice and through either handle, and holds no revoked
+/// grant (`export_is_canonical`); and, each given a second fresh store as
+/// the target, an export imported into an empty store answers every call
+/// the restart case asks as the source does, but the issuance limit's
+/// state and the list's cursor, which no export carries
+/// (`export_imported_answers_as_the_source`; 52 against the target); an
+/// import into a store holding any one kind of record is `NotEmpty` and
+/// changes nothing (`import_into_a_store_holding_anything_is_not_empty`);
+/// an import holding a record under a key another of its records holds, in
+/// any section, fails and leaves the store empty, and the export then goes
+/// in whole (`import_failing_part_way_leaves_the_store_empty`; D104's
+/// one-step write, which this shows for a refused record, not that a
+/// store's import is atomic); and an
+/// export at a `now` past a record's forgetting does not hold it, while a
+/// store holding only what it may forget, and the issuance limit's state,
+/// is empty and takes an import (`export_holds_nothing_the_store_may_forget`).
+/// They run on every store, the memory store included: none needs a
+/// reopen.
+///
 /// # Running it
 ///
 /// `open` makes a fresh,
@@ -478,6 +500,21 @@ where
             }
         };
         if let Err(detail) = run(stores, caps).await {
+            failures.push(ContractFailure { case, detail });
+        }
+    }
+    for (case, run) in export::pair_cases() {
+        let (source, target) = match (open().await, open().await) {
+            (Ok(source), Ok(target)) => (source.handles, target.handles),
+            (Err(e), _) | (_, Err(e)) => {
+                failures.push(ContractFailure {
+                    case,
+                    detail: format!("open failed: {e}"),
+                });
+                continue;
+            }
+        };
+        if let Err(detail) = run(source, target, caps).await {
             failures.push(ContractFailure { case, detail });
         }
     }
@@ -667,6 +704,9 @@ fn cases() -> Vec<(&'static str, Case)> {
         ("ids_holding_a_nul_round_trip", |s, _| {
             Box::pin(values::ids_holding_a_nul_round_trip(s))
         }),
+        ("export_is_canonical", |s, c| {
+            Box::pin(export::export_is_canonical(s, c))
+        }),
         ("consent_remembered_across_handles", |s, _| {
             Box::pin(consent::consent_remembered_across_handles(s))
         }),
@@ -805,6 +845,7 @@ macro_rules! ensure_eq {
 
 mod consent;
 mod cursor;
+mod export;
 mod issuance;
 mod races;
 mod restart;

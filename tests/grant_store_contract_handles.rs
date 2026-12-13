@@ -159,6 +159,19 @@ macro_rules! forward_all_but_consent {
         ) -> BoxFut<'a, Result<RevocationPage, GrantStoreError>> {
             self.inner.revocations_since(cursor, now)
         }
+        fn export(
+            &self,
+            now: SystemTime,
+        ) -> BoxFut<'_, Result<janiform::GrantExport, GrantStoreError>> {
+            self.inner.export(now)
+        }
+        fn import(
+            &self,
+            export: janiform::GrantExport,
+            now: SystemTime,
+        ) -> BoxFut<'_, Result<janiform::StoreImport, GrantStoreError>> {
+            self.inner.import(export, now)
+        }
     };
 }
 

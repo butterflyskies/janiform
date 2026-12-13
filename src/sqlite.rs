@@ -42,6 +42,7 @@
 //! schema records its version and its floor, as the Postgres store's
 //! does; a store never migrates by itself (ADR-0021 D91).
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,6 +87,16 @@ pub const SQLITE_SCHEMA_VERSION: i32 = 5;
 /// connection by then answers [`SqliteError::Deadline`] (ADR-0019 D79).
 pub const DEFAULT_SQLITE_CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
 
+/// How long a grant or session store's `export` or `import` may take in
+/// all, from its wait for the one connection to its commit, unless the
+/// host sets it ([`SqliteConfig::with_export_deadline`]; ADR-0023 D102,
+/// D105). It stands in place of the connection deadline for those two
+/// calls alone: a read or a write of a whole store holds the connection
+/// as long as the store is large, and every other call waits behind it.
+/// Ten minutes, as generous as a migration's bound on Postgres; not
+/// measured.
+pub const DEFAULT_SQLITE_EXPORT_DEADLINE: Duration = Duration::from_secs(10 * 60);
+
 /// The statement every transaction of the store begins with. Named, not
 /// SQLite's default: a plain `BEGIN` is deferred, and takes the write
 /// lock only at its first write (ADR-0019 D80).
@@ -102,6 +113,7 @@ const BEGIN: &str = "BEGIN IMMEDIATE";
 pub struct SqliteConfig {
     path: PathBuf,
     deadline: Duration,
+    export_deadline: Duration,
 }
 
 /// The SQLite store failed, or could not be opened (#72). It carries the
@@ -115,7 +127,9 @@ pub enum SqliteError {
     /// crashed`, `decode an instant`), or `closed` after
     /// [`SqliteStore::close`], or `connection lost` once the connection
     /// was lost: the store does not open another, and every later call
-    /// answers this until the host opens the file again.
+    /// answers this until the host opens the file again. An `export` or
+    /// `import` past its own bound ([`SqliteConfig::with_export_deadline`])
+    /// answers `timed out`.
     #[error("sqlite store: {operation} failed: {code}")]
     Backend {
         /// The store operation, or `open`, `migrate` or `close`.
@@ -212,18 +226,36 @@ fn admits_at(code: i32, version: i32, floor: i32) -> Result<(), SqliteError> {
 }
 
 impl SqliteConfig {
-    /// The store in the file at `path`, with the default deadline.
+    /// The store in the file at `path`, with the default deadlines.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
             deadline: DEFAULT_SQLITE_CONNECTION_DEADLINE,
+            export_deadline: DEFAULT_SQLITE_EXPORT_DEADLINE,
         }
     }
 
     /// Each call waits at most `deadline` for the store's one connection,
-    /// in place of [`DEFAULT_SQLITE_CONNECTION_DEADLINE`].
+    /// in place of [`DEFAULT_SQLITE_CONNECTION_DEADLINE`]. The grant and
+    /// session stores' `export` and `import` are bounded by
+    /// [`SqliteConfig::with_export_deadline`] instead.
     pub fn with_connection_deadline(mut self, deadline: Duration) -> Self {
         self.deadline = deadline;
+        self
+    }
+
+    /// Each `export` and `import` of the grant and session stores takes at
+    /// most `deadline` in all, from its wait for the one connection to its
+    /// commit, in place of [`DEFAULT_SQLITE_EXPORT_DEADLINE`] (ADR-0023
+    /// D105). The connection deadline does not bound them: a whole store's
+    /// read or write can outlast it. One past it answers
+    /// [`SqliteError::Backend`] with the code `timed out`; one cut off in
+    /// its transaction is rolled back before the next call begins, as a
+    /// dropped call is, so an import that timed out wrote nothing, unless
+    /// its commit had already reached SQLite, which a second import's
+    /// `NotEmpty` tells.
+    pub fn with_export_deadline(mut self, deadline: Duration) -> Self {
+        self.export_deadline = deadline;
         self
     }
 
@@ -265,7 +297,7 @@ impl SqliteConfig {
                     );
                 }
                 Ok(SqliteStore {
-                    db: Db::new(conn, self.deadline),
+                    db: Db::new(conn, self.deadline, self.export_deadline),
                 })
             }
             Err(e) => {
@@ -790,12 +822,14 @@ pub(crate) struct State {
     gone: Option<&'static str>,
 }
 
-/// The one connection of a file, shared by every store it holds, and the
-/// deadline a call waits for it. No pool (ADR-0019 D79).
+/// The one connection of a file, shared by every store it holds, the
+/// deadline a call waits for it, and the bound on a whole store's export
+/// or import. No pool (ADR-0019 D79).
 #[derive(Debug, Clone)]
 pub(crate) struct Db {
     state: Arc<Mutex<State>>,
     deadline: Duration,
+    export_deadline: Duration,
 }
 
 /// One call's transaction, handed to its body and back: the connection,
@@ -860,7 +894,7 @@ impl Tx {
 }
 
 impl Db {
-    fn new(conn: SqliteConnection, deadline: Duration) -> Self {
+    fn new(conn: SqliteConnection, deadline: Duration, export_deadline: Duration) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
                 conn: Some(conn),
@@ -868,6 +902,7 @@ impl Db {
                 gone: None,
             })),
             deadline,
+            export_deadline,
         }
     }
 
@@ -885,9 +920,54 @@ impl Db {
     ) -> Result<T, SqliteError>
     where
         F: FnOnce(Tx) -> Fut,
-        Fut: std::future::Future<Output = (Tx, Result<T, Fail>)>,
+        Fut: Future<Output = (Tx, Result<T, Fail>)>,
     {
-        let guard = tokio::time::timeout(self.deadline, self.state.clone().lock_owned())
+        self.run(operation, self.deadline, body).await
+    }
+
+    /// [`Db::transact`] for a whole store's `export` or `import`
+    /// (ADR-0023 D102, D105): the call, from its wait for the connection
+    /// to its commit, is bounded by the export deadline
+    /// ([`SqliteConfig::with_export_deadline`]) in place of the connection
+    /// deadline, and one past it answers `timed out`. Its future is then
+    /// dropped, mid-transaction or not, and the next call rolls back what
+    /// it left open, as for any dropped call.
+    pub(crate) async fn transact_whole<T, F, Fut>(
+        &self,
+        operation: &'static str,
+        body: F,
+    ) -> Result<T, SqliteError>
+    where
+        F: FnOnce(Tx) -> Fut,
+        Fut: Future<Output = (Tx, Result<T, Fail>)>,
+    {
+        // The wait for the connection is under the one bound too, so a
+        // call past it answers `timed out` wherever it was.
+        tokio::time::timeout(
+            self.export_deadline,
+            self.run(operation, Duration::MAX, body),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(SqliteError::Backend {
+                operation,
+                code: "timed out".to_string(),
+            })
+        })
+    }
+
+    /// [`Db::transact`], its wait for the connection bounded by `wait`.
+    async fn run<T, F, Fut>(
+        &self,
+        operation: &'static str,
+        wait: Duration,
+        body: F,
+    ) -> Result<T, SqliteError>
+    where
+        F: FnOnce(Tx) -> Fut,
+        Fut: Future<Output = (Tx, Result<T, Fail>)>,
+    {
+        let guard = tokio::time::timeout(wait, self.state.clone().lock_owned())
             .await
             .map_err(|_| SqliteError::Deadline { operation })?;
         let mut tx = Tx { guard };

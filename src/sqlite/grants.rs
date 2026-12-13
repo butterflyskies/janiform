@@ -19,14 +19,15 @@ use std::time::SystemTime;
 use sqlx::sqlite::SqliteRow;
 use sqlx::SqliteConnection;
 
-use crate::grants::digest::{key, Kind};
+use crate::grants::digest::{key, AssertionDigest, ConsentDigest, Kind, SubjectDigest};
 use crate::grants::{
-    charge_step, grant_entry, grant_forget, window, AssertionUse, Charge, CodePut, CodeRecord,
-    CodeTake, Forget, GrantActivation, GrantId, GrantState, GrantStore, GrantStoreError,
-    InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare, RefreshIssue, RefreshRotation,
-    RefreshView, Revocation, RevocationCursor, RevocationPage, SubjectRevocation, TokenDigest,
-    ASSERTION_KEPT_AFTER_EXP, DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP, DEFAULT_PRINCIPAL_CODE_CAP,
-    DEFAULT_PRINCIPAL_TOTAL_CODE_CAP, MAX_DISPUTES,
+    charge_step, grant_entry, grant_forget, window, AssertionRecord, AssertionUse, Charge, CodePut,
+    CodeRecord, CodeTake, CodeTombstone, ConsentRecord, Forget, GrantActivation, GrantExport,
+    GrantId, GrantRecord, GrantState, GrantStore, GrantStoreError, InstanceId, IssuanceCharge,
+    IssuanceLimit, IssuanceShare, RefreshIssue, RefreshRecord, RefreshRotation, RefreshView,
+    Revocation, RevocationCursor, RevocationPage, StoreImport, SubjectGeneration,
+    SubjectRevocation, TokenDigest, ASSERTION_KEPT_AFTER_EXP, DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP,
+    DEFAULT_PRINCIPAL_CODE_CAP, DEFAULT_PRINCIPAL_TOTAL_CODE_CAP, MAX_DISPUTES,
 };
 use crate::principal::{ClientId, IssuerId, SubjectId};
 use crate::sql_encode::{self as encode, split, split_opt};
@@ -41,6 +42,16 @@ use super::{col, Db, Fail, SqliteError};
 ///
 /// Its admission caps are set as [`crate::MemoryGrantStore`]'s are, with
 /// the same defaults.
+///
+/// [`GrantStore::export`] and [`GrantStore::import`] each run in one
+/// `BEGIN IMMEDIATE` transaction, as every call does, so the export is
+/// one consistent read and the import one atomic write (ADR-0023 D102,
+/// D104). They hold the connection as long as the store is large, so
+/// they are bounded, from the wait for the connection to the commit, by
+/// [`super::SqliteConfig::with_export_deadline`]
+/// ([`super::DEFAULT_SQLITE_EXPORT_DEADLINE`], ten minutes), in place of
+/// the connection deadline; every other call waits behind them, and one
+/// that waits past its own deadline answers [`SqliteError::Deadline`].
 #[derive(Debug)]
 pub struct SqliteGrantStore {
     // `pub(super)` for the structural guard in `super::tests`: a store
@@ -115,11 +126,13 @@ fn grant_error(e: SqliteError) -> GrantStoreError {
 }
 
 /// Runs `$body`, a future made from `$c`, the call's connection, in one
-/// transaction of the store's [`Db`], `$db`, for the operation `$op`.
+/// transaction of the store's [`Db`], `$db`, for the operation `$op`:
+/// through `$how`, [`Db::transact`] unless named ([`Db::transact_whole`]
+/// for an export or import).
 macro_rules! call {
-    ($db:ident, $op:literal, |$c:ident| $body:expr) => {{
+    ($db:ident, $how:ident, $op:literal, |$c:ident| $body:expr) => {{
         let $db: &Db = $db;
-        $db.transact($op, move |mut tx| async move {
+        $db.$how($op, move |mut tx| async move {
             let answered = {
                 let $c: &mut SqliteConnection = &mut tx;
                 $body.await
@@ -129,6 +142,9 @@ macro_rules! call {
         .await
         .map_err(grant_error)
     }};
+    ($db:ident, $op:literal, |$c:ident| $body:expr) => {
+        call!($db, transact, $op, |$c| $body)
+    };
 }
 
 /// The least integer: the `forget` of a revoked grant, at or before every
@@ -149,6 +165,16 @@ fn state_of(n: i16) -> Result<GrantState, Fail> {
         1 => Ok(GrantState::Active),
         2 => Ok(GrantState::Revoked),
         _ => Err(Fail::Decode("a grant's state")),
+    }
+}
+
+/// The number `state` is kept as: the one place, besides [`state_of`],
+/// that names them.
+fn state_code(state: GrantState) -> i16 {
+    match state {
+        GrantState::Pending => 0,
+        GrantState::Active => 1,
+        GrantState::Revoked => 2,
     }
 }
 
@@ -204,15 +230,87 @@ async fn forget_dead_entries(c: &mut SqliteConnection, now: (i64, i32)) -> Resul
     Ok(())
 }
 
+/// A list entry's columns, as [`write`] and [`insert_entries`] keep it.
+struct EntryColumns<'a> {
+    kind: i16,
+    key: [u8; 32],
+    issuer: Option<&'a str>,
+    subject: Option<&'a str>,
+    jti: Option<&'a str>,
+    grant: Option<&'a str>,
+    below: Option<i64>,
+    until: (i64, i32),
+}
+
+fn entry_columns(entry: &Revocation) -> Result<EntryColumns<'_>, Fail> {
+    Ok(match entry {
+        Revocation::Token { issuer, jti, until } => EntryColumns {
+            kind: 0,
+            key: key(Kind::TokenEntry, &[issuer.as_str(), jti]),
+            issuer: Some(issuer.as_str()),
+            subject: None,
+            jti: Some(jti.as_str()),
+            grant: None,
+            below: None,
+            until: split(*until)?,
+        },
+        Revocation::Grant { grant, until } => EntryColumns {
+            kind: 1,
+            key: grant_key(grant.as_str()),
+            issuer: None,
+            subject: None,
+            jti: None,
+            grant: Some(grant.as_str()),
+            below: None,
+            until: split(*until)?,
+        },
+        Revocation::Subject {
+            issuer,
+            subject,
+            below,
+            until,
+        } => EntryColumns {
+            kind: 2,
+            key: principal_key(issuer.as_str(), subject.as_str()),
+            issuer: Some(issuer.as_str()),
+            subject: Some(subject.as_str()),
+            jti: None,
+            grant: None,
+            below: Some(encode::count(*below)?),
+            until: split(*until)?,
+        },
+    })
+}
+
 /// Writes `entries` to the list, in order, numbered from the counter row
 /// in the same transaction, so numbers commit in order (invariant 51). A
 /// subject's entry replaces any older one of that subject, a token's any
 /// older one of that token (D12a).
 async fn write(c: &mut SqliteConnection, entries: &[Revocation]) -> Result<(), Fail> {
-    if entries.is_empty() {
-        return Ok(());
+    let last = reserve(c, entries.len()).await?;
+    for (i, entry) in entries.iter().enumerate() {
+        let seq = last + 1 + i as i64;
+        let row = entry_columns(entry)?;
+        if row.kind != 1 {
+            sqlx::query("DELETE FROM revocations WHERE kind = $1 AND key = $2")
+                .bind(row.kind)
+                .bind(row.key)
+                .execute(&mut *c)
+                .await?;
+        }
+        insert_entry(c, seq, &row).await?;
     }
-    let n = encode::count(entries.len() as u64)?;
+    Ok(())
+}
+
+/// Moves the list's counter `n` past where it was, in the call's
+/// transaction, and answers where it was: the `n` entries written next
+/// are numbered after it. Nothing moves for none.
+async fn reserve(c: &mut SqliteConnection, n: usize) -> Result<i64, Fail> {
+    if n == 0 {
+        return Ok(0);
+    }
+    let n = encode::count(n as u64)?;
     let last: i64 = sqlx::query_scalar("SELECT last FROM revocation_counter WHERE id = 1")
         .fetch_optional(&mut *c)
         .await?
@@ -226,71 +324,31 @@ async fn write(c: &mut SqliteConnection, entries: &[Revocation]) -> Result<(), F
         .bind(next)
         .execute(&mut *c)
         .await?;
-    for (i, entry) in entries.iter().enumerate() {
-        let seq = last + 1 + i as i64;
-        let (kind, k, issuer, subject, jti, grant, below, until) = match entry {
-            Revocation::Token { issuer, jti, until } => (
-                0i16,
-                key(Kind::TokenEntry, &[issuer.as_str(), jti]),
-                Some(issuer.as_str()),
-                None,
-                Some(jti.as_str()),
-                None,
-                None,
-                *until,
-            ),
-            Revocation::Grant { grant, until } => (
-                1,
-                grant_key(grant.as_str()),
-                None,
-                None,
-                None,
-                Some(grant.as_str()),
-                None,
-                *until,
-            ),
-            Revocation::Subject {
-                issuer,
-                subject,
-                below,
-                until,
-            } => (
-                2,
-                principal_key(issuer.as_str(), subject.as_str()),
-                Some(issuer.as_str()),
-                Some(subject.as_str()),
-                None,
-                None,
-                Some(encode::count(*below)?),
-                *until,
-            ),
-        };
-        if kind != 1 {
-            sqlx::query("DELETE FROM revocations WHERE kind = $1 AND key = $2")
-                .bind(kind)
-                .bind(k)
-                .execute(&mut *c)
-                .await?;
-        }
-        let (us, uns) = split(until)?;
-        sqlx::query(
-            "INSERT INTO revocations \
-             (seq, kind, key, issuer, subject, jti, grant_id, below, until_s, until_ns) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-        )
-        .bind(seq)
-        .bind(kind)
-        .bind(k)
-        .bind(issuer.map(str::as_bytes))
-        .bind(subject.map(str::as_bytes))
-        .bind(jti.map(str::as_bytes))
-        .bind(grant.map(str::as_bytes))
-        .bind(below)
-        .bind(us)
-        .bind(uns)
-        .execute(&mut *c)
-        .await?;
-    }
+    Ok(last)
+}
+
+async fn insert_entry(
+    c: &mut SqliteConnection,
+    seq: i64,
+    row: &EntryColumns<'_>,
+) -> Result<(), Fail> {
+    sqlx::query(
+        "INSERT INTO revocations \
+         (seq, kind, key, issuer, subject, jti, grant_id, below, until_s, until_ns) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(seq)
+    .bind(row.kind)
+    .bind(row.key)
+    .bind(row.issuer.map(str::as_bytes))
+    .bind(row.subject.map(str::as_bytes))
+    .bind(row.jti.map(str::as_bytes))
+    .bind(row.grant.map(str::as_bytes))
+    .bind(row.below)
+    .bind(row.until.0)
+    .bind(row.until.1)
+    .execute(&mut *c)
+    .await?;
     Ok(())
 }
 
@@ -1210,6 +1268,324 @@ async fn spend(c: &mut SqliteConnection, digest: &[u8]) -> Result<(), Fail> {
     Ok(())
 }
 
+/// What the store holds at `now` that an export holds (ADR-0023 D100), in
+/// canonical order, read on the call's transaction: every section by one
+/// statement, all in the one `BEGIN IMMEDIATE`, so no write falls between
+/// them (D102). A code, tombstone or used assertion is held until its
+/// `keep`; a grant until its `forget`, never once revoked; a list entry
+/// until its `until`; a subject and a consent for good.
+async fn export(c: &mut SqliteConnection, now: SystemTime) -> Result<GrantExport, Fail> {
+    let at = split(now)?;
+    let mut out = GrantExport::default();
+    let rows = sqlx::query(
+        "SELECT digest, redeemed, grant_id, client_id, issuer, subject, redirect_uri, \
+         code_challenge, scope, resource, expires_s, expires_ns, refresh_token \
+         FROM codes WHERE keep_s IS NULL OR (keep_s, keep_ns) > ($1, $2)",
+    )
+    .bind(at.0)
+    .bind(at.1)
+    .fetch_all(&mut *c)
+    .await?;
+    for row in &rows {
+        let digest = TokenDigest::from_bytes(encode::digest(col(row, 0)?, "a code's digest")?);
+        let expires_at = encode::join(col(row, 10)?, col(row, 11)?)?;
+        if col::<bool>(row, 1)? {
+            let grant =
+                col::<Option<Vec<u8>>>(row, 2)?.ok_or(Fail::Decode("a tombstone's grant"))?;
+            out.tombstones.push(CodeTombstone {
+                digest,
+                grant: GrantId::new(encode::id_text(grant)?),
+                expires_at,
+            });
+        } else {
+            out.codes.push(CodeRecord {
+                digest,
+                client_id: ClientId::new(id_col(row, 3)?),
+                issuer: IssuerId::new(id_col(row, 4)?),
+                subject: SubjectId::new(id_col(row, 5)?),
+                redirect_uri: col(row, 6)?,
+                code_challenge: col(row, 7)?,
+                scope: encode::scope_parse(&col::<String>(row, 8)?)?,
+                resource: id_col(row, 9)?,
+                expires_at,
+                refresh_token: col(row, 12)?,
+            });
+        }
+    }
+    let rows = sqlx::query(
+        "SELECT id_h, id, client_id, issuer, subject, state, until_s, until_ns, ends_s, \
+         ends_ns, scope, resource, generation FROM grants \
+         WHERE state <> 2 AND (forget_s IS NULL OR (forget_s, forget_ns) > ($1, $2))",
+    )
+    .bind(at.0)
+    .bind(at.1)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut by_key = std::collections::HashMap::new();
+    for row in &rows {
+        by_key.insert(col::<Vec<u8>>(row, 0)?, out.grants.len());
+        out.grants.push(GrantRecord {
+            id: GrantId::new(id_col(row, 1)?),
+            client_id: ClientId::new(id_col(row, 2)?),
+            issuer: IssuerId::new(id_col(row, 3)?),
+            subject: SubjectId::new(id_col(row, 4)?),
+            state: state_of(col(row, 5)?)?,
+            live_until: encode::join_opt(col(row, 6)?, col(row, 7)?)?,
+            ends_at: encode::join_opt(col(row, 8)?, col(row, 9)?)?,
+            scope: encode::scope_parse(&col::<String>(row, 10)?)?,
+            resource: id_col(row, 11)?,
+            generation: encode::uncount(col(row, 12)?)?,
+            refresh: Vec::new(),
+        });
+    }
+    let rows = sqlx::query(
+        "SELECT r.grant_h, r.digest, r.expires_s, r.expires_ns, r.used \
+         FROM refresh r JOIN grants g ON g.id_h = r.grant_h \
+         WHERE g.state <> 2 AND (g.forget_s IS NULL OR (g.forget_s, g.forget_ns) > ($1, $2))",
+    )
+    .bind(at.0)
+    .bind(at.1)
+    .fetch_all(&mut *c)
+    .await?;
+    for row in &rows {
+        let i = *by_key
+            .get(&col::<Vec<u8>>(row, 0)?)
+            .ok_or(Fail::Decode("a refresh token's grant"))?;
+        out.grants[i].refresh.push(RefreshRecord {
+            digest: TokenDigest::from_bytes(encode::digest(
+                col(row, 1)?,
+                "a refresh token's digest",
+            )?),
+            expires_at: encode::join(col(row, 2)?, col(row, 3)?)?,
+            used: col(row, 4)?,
+        });
+    }
+    let rows =
+        sqlx::query("SELECT principal_h, generation, live_until_s, live_until_ns FROM subjects")
+            .fetch_all(&mut *c)
+            .await?;
+    for row in &rows {
+        out.subjects.push(SubjectGeneration {
+            digest: SubjectDigest::from_bytes(encode::digest(col(row, 0)?, "a subject's digest")?),
+            generation: encode::uncount(col(row, 1)?)?,
+            live_until: encode::join_opt(col(row, 2)?, col(row, 3)?)?,
+        });
+    }
+    let rows = sqlx::query(
+        "SELECT kind, issuer, subject, jti, grant_id, below, until_s, until_ns \
+         FROM revocations WHERE (until_s, until_ns) > ($1, $2) ORDER BY seq",
+    )
+    .bind(at.0)
+    .bind(at.1)
+    .fetch_all(&mut *c)
+    .await?;
+    out.revocations = rows.iter().map(entry_of_row).collect::<Result<_, _>>()?;
+    let rows = sqlx::query("SELECT key, scope FROM consents")
+        .fetch_all(&mut *c)
+        .await?;
+    for row in &rows {
+        out.consents.push(ConsentRecord {
+            digest: ConsentDigest::from_bytes(encode::digest(col(row, 0)?, "a consent's digest")?),
+            scope: encode::scope_parse(&col::<String>(row, 1)?)?,
+        });
+    }
+    let rows = sqlx::query(
+        "SELECT key, exp_s, exp_ns FROM assertions \
+         WHERE keep_s IS NULL OR (keep_s, keep_ns) > ($1, $2)",
+    )
+    .bind(at.0)
+    .bind(at.1)
+    .fetch_all(&mut *c)
+    .await?;
+    for row in &rows {
+        out.assertions.push(AssertionRecord {
+            digest: AssertionDigest::from_bytes(encode::digest(
+                col(row, 0)?,
+                "an assertion's digest",
+            )?),
+            exp: encode::join(col(row, 1)?, col(row, 2)?)?,
+        });
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Writes `export` into an empty store, on the call's transaction (ADR-0023
+/// D104, step 4): the emptiness check, [`export`] at `now`, first, and
+/// then every row by plain inserts, so a key held twice in `export` meets
+/// its table's constraint, fails the call, and the transaction is rolled
+/// back whole (invariant 53). What the store held and may forget by `now`
+/// is deleted first; the issuance rows and the list's counter are left,
+/// and the entries numbered after it.
+async fn import(
+    c: &mut SqliteConnection,
+    export_: &GrantExport,
+    now: SystemTime,
+) -> Result<StoreImport, Fail> {
+    if !export(c, now).await?.is_empty() {
+        return Ok(StoreImport::NotEmpty);
+    }
+    for delete in [
+        "DELETE FROM refresh",
+        "DELETE FROM grants",
+        "DELETE FROM codes",
+        "DELETE FROM subjects",
+        "DELETE FROM revocations",
+        "DELETE FROM consents",
+        "DELETE FROM assertions",
+    ] {
+        sqlx::query(delete).execute(&mut *c).await?;
+    }
+    for s in &export_.subjects {
+        let (ls, lns) = split_opt(s.live_until)?;
+        sqlx::query(
+            "INSERT INTO subjects (principal_h, generation, live_until_s, live_until_ns) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(s.digest.as_bytes().as_slice())
+        .bind(encode::count(s.generation)?)
+        .bind(ls)
+        .bind(lns)
+        .execute(&mut *c)
+        .await?;
+    }
+    const CODE: &str = "INSERT INTO codes (digest, redeemed, grant_id, client_id, client_h, \
+         issuer, subject, principal_h, redirect_uri, code_challenge, scope, resource, \
+         expires_s, expires_ns, keep_s, keep_ns, refresh_token) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)";
+    for code in &export_.codes {
+        let (es, ens) = split(code.expires_at)?;
+        let (ks, kns) = split_opt(code.expires_at.checked_add(ASSERTION_KEPT_AFTER_EXP))?;
+        sqlx::query(CODE)
+            .bind(code.digest.as_bytes().as_slice())
+            .bind(false)
+            .bind(None::<&[u8]>)
+            .bind(code.client_id.as_str().as_bytes())
+            .bind(client_key(code.client_id.as_str()))
+            .bind(code.issuer.as_str().as_bytes())
+            .bind(code.subject.as_str().as_bytes())
+            .bind(principal_key(code.issuer.as_str(), code.subject.as_str()))
+            .bind(code.redirect_uri.as_str())
+            .bind(code.code_challenge.as_str())
+            .bind(encode::scope_text(&code.scope))
+            .bind(code.resource.as_bytes())
+            .bind(es)
+            .bind(ens)
+            .bind(ks)
+            .bind(kns)
+            .bind(code.refresh_token)
+            .execute(&mut *c)
+            .await?;
+    }
+    // A tombstone keeps its digest, its grant and its expiry; the code's
+    // other columns, which no call reads of a taken code, are empty.
+    for t in &export_.tombstones {
+        let (es, ens) = split(t.expires_at)?;
+        let (ks, kns) = split_opt(t.expires_at.checked_add(ASSERTION_KEPT_AFTER_EXP))?;
+        sqlx::query(CODE)
+            .bind(t.digest.as_bytes().as_slice())
+            .bind(true)
+            .bind(Some(t.grant.as_str().as_bytes()))
+            .bind(&b""[..])
+            .bind(&b""[..])
+            .bind(&b""[..])
+            .bind(&b""[..])
+            .bind(&b""[..])
+            .bind("")
+            .bind("")
+            .bind(encode::scope_text(&[]))
+            .bind(&b""[..])
+            .bind(es)
+            .bind(ens)
+            .bind(ks)
+            .bind(kns)
+            .bind(false)
+            .execute(&mut *c)
+            .await?;
+    }
+    for g in &export_.grants {
+        let id_h = grant_key(g.id.as_str());
+        let (us, uns) = split_opt(g.live_until)?;
+        let (es, ens) = split_opt(g.ends_at)?;
+        let (fs, fns) = forget_columns(grant_forget(g.state, g.live_until, g.ends_at))?;
+        sqlx::query(
+            "INSERT INTO grants (id_h, id, client_id, client_h, issuer, subject, principal_h, \
+             state, until_s, until_ns, ends_s, ends_ns, forget_s, forget_ns, scope, resource, \
+             generation) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+        )
+        .bind(id_h)
+        .bind(g.id.as_str().as_bytes())
+        .bind(g.client_id.as_str().as_bytes())
+        .bind(client_key(g.client_id.as_str()))
+        .bind(g.issuer.as_str().as_bytes())
+        .bind(g.subject.as_str().as_bytes())
+        .bind(principal_key(g.issuer.as_str(), g.subject.as_str()))
+        .bind(state_code(g.state))
+        .bind(us)
+        .bind(uns)
+        .bind(es)
+        .bind(ens)
+        .bind(fs)
+        .bind(fns)
+        .bind(encode::scope_text(&g.scope))
+        .bind(g.resource.as_bytes())
+        .bind(encode::count(g.generation)?)
+        .execute(&mut *c)
+        .await?;
+        for r in &g.refresh {
+            let (rs, rns) = split(r.expires_at)?;
+            sqlx::query(
+                "INSERT INTO refresh (digest, grant_h, expires_s, expires_ns, used) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(r.digest.as_bytes().as_slice())
+            .bind(id_h)
+            .bind(rs)
+            .bind(rns)
+            .bind(r.used)
+            .execute(&mut *c)
+            .await?;
+        }
+    }
+    insert_entries(c, &export_.revocations).await?;
+    for consent in &export_.consents {
+        sqlx::query("INSERT INTO consents (key, scope) VALUES ($1, $2)")
+            .bind(consent.digest.as_bytes().as_slice())
+            .bind(encode::scope_text(&consent.scope))
+            .execute(&mut *c)
+            .await?;
+    }
+    for a in &export_.assertions {
+        let (xs, xns) = split(a.exp)?;
+        let (ks, kns) = split_opt(a.exp.checked_add(ASSERTION_KEPT_AFTER_EXP))?;
+        sqlx::query(
+            "INSERT INTO assertions (key, exp_s, exp_ns, keep_s, keep_ns) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(a.digest.as_bytes().as_slice())
+        .bind(xs)
+        .bind(xns)
+        .bind(ks)
+        .bind(kns)
+        .execute(&mut *c)
+        .await?;
+    }
+    Ok(StoreImport::Imported)
+}
+
+/// Writes `entries` to the list, in order, numbered from the counter as
+/// [`write`] numbers them, but replacing nothing: an import's list goes
+/// into an empty one, and a token's or subject's entry given twice meets
+/// the one-per-key index and fails the call.
+async fn insert_entries(c: &mut SqliteConnection, entries: &[Revocation]) -> Result<(), Fail> {
+    let last = reserve(c, entries.len()).await?;
+    for (i, entry) in entries.iter().enumerate() {
+        insert_entry(c, last + 1 + i as i64, &entry_columns(entry)?).await?;
+    }
+    Ok(())
+}
+
 impl GrantStore for SqliteGrantStore {
     fn use_assertion<'a>(
         &'a self,
@@ -1435,6 +1811,23 @@ impl GrantStore for SqliteGrantStore {
         Box::pin(async move {
             let k = &consent_key(issuer, subject, client, resource);
             call!(db, "revoke_consent", |c| revoke_consent(c, k))
+        })
+    }
+
+    fn export(&self, now: SystemTime) -> BoxFut<'_, Result<GrantExport, GrantStoreError>> {
+        let db = &self.db;
+        Box::pin(async move { call!(db, transact_whole, "export", |c| export(c, now)) })
+    }
+
+    fn import(
+        &self,
+        export: GrantExport,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<StoreImport, GrantStoreError>> {
+        let db = &self.db;
+        Box::pin(async move {
+            let export = &export;
+            call!(db, transact_whole, "import", |c| import(c, export, now))
         })
     }
 }

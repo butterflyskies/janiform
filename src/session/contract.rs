@@ -20,6 +20,21 @@
 //! alone; and, for a store that can be opened again, a session, a
 //! revocation and the lookup all survive a restart (invariant 52).
 //!
+//! From janiform#128 (ADR-0023 D105, "What proves it"), the whole-store
+//! [`SessionStore::export`] and [`SessionStore::import`], each case given
+//! a second fresh store as the target: an export holds every session live
+//! at its `now`, exactly, sorted by digest and the same twice, and
+//! imported into an empty store it answers every load and lookup as the
+//! source does (`session_export_imported_answers_as_the_source`); an
+//! import into a store holding a live session is `NotEmpty` and changes
+//! nothing, while one holding only expired sessions is empty
+//! (`session_import_into_a_store_holding_anything_is_not_empty`); an import
+//! holding two records under one digest fails and leaves the store empty,
+//! and the sessions then go in whole
+//! (`session_import_failing_part_way_leaves_the_store_empty`; invariant
+//! 53); and an export at a `now` past a session's expiry does not hold it
+//! (`session_export_holds_no_expired_session`).
+//!
 //! Mutants these cases are to fail under (ADR-0003), not yet confirmed by
 //! a run of `scripts/mutants-contract.sh`, which does not name them, each
 //! failing at least the cases named:
@@ -52,7 +67,7 @@ use crate::grants::contract::{
     join_all, ContractFailure, ContractRun, ContractStores, Reopen, Restart, RESTART_UNSAID,
 };
 use crate::principal::{IssuerId, SessionId, SubjectId};
-use crate::BoxFut;
+use crate::{BoxFut, StoreImport};
 
 /// The restart case's stable name.
 const RESTART: &str = "session_restart";
@@ -101,6 +116,21 @@ where
             }
         };
         if let Err(detail) = run(stores).await {
+            failures.push(ContractFailure { case, detail });
+        }
+    }
+    for (case, run) in pair_cases() {
+        let (source, target) = match (open().await, open().await) {
+            (Ok(source), Ok(target)) => (source.handles, target.handles),
+            (Err(e), _) | (_, Err(e)) => {
+                failures.push(ContractFailure {
+                    case,
+                    detail: format!("open failed: {e}"),
+                });
+                continue;
+            }
+        };
+        if let Err(detail) = run(source, target).await {
             failures.push(ContractFailure { case, detail });
         }
     }
@@ -163,6 +193,34 @@ fn cases() -> Vec<(&'static str, Case)> {
         }),
         ("sessions_of_follow_a_replaced_record", |s| {
             Box::pin(sessions_of_follow_a_replaced_record(s))
+        }),
+    ]
+}
+
+/// One case given two fresh stores, each as two handles: the source, and
+/// the target an export of it is imported into.
+type PairCase =
+    fn([Arc<dyn SessionStore>; 2], [Arc<dyn SessionStore>; 2]) -> BoxFut<'static, Outcome>;
+
+fn pair_cases() -> Vec<(&'static str, PairCase)> {
+    vec![
+        ("session_export_imported_answers_as_the_source", |s, t| {
+            Box::pin(session_export_imported_answers_as_the_source(s, t))
+        }),
+        (
+            "session_import_into_a_store_holding_anything_is_not_empty",
+            |s, t| {
+                Box::pin(session_import_into_a_store_holding_anything_is_not_empty(
+                    s, t,
+                ))
+            },
+        ),
+        (
+            "session_import_failing_part_way_leaves_the_store_empty",
+            |s, t| Box::pin(session_import_failing_part_way_leaves_the_store_empty(s, t)),
+        ),
+        ("session_export_holds_no_expired_session", |s, t| {
+            Box::pin(session_export_holds_no_expired_session(s, t))
         }),
     ]
 }
@@ -536,6 +594,229 @@ async fn restart([a, b]: [Arc<dyn SessionStore>; 2], reopen: Reopen<dyn SessionS
     ensure!(
         got == digests(&["held"]),
         "the person's sessions after the restart: {got:?}, not the one held"
+    );
+    Ok(())
+}
+
+/// A session `name` of `subject` at the contract's provider, expiring at
+/// `until` (`secs` and `nanos` as [`at`] takes them), with an
+/// `auth_time`.
+fn record_until(name: &str, subject: &str, until: (u64, u32)) -> SessionRecord {
+    SessionRecord {
+        digest: digest(name),
+        subject: SubjectId::new(subject),
+        issuer: IssuerId::new("https://idp.test"),
+        expires_at: at(until.0, until.1),
+        auth_time: Some(at(1, 7)),
+    }
+}
+
+async fn export(store: &dyn SessionStore, now: SystemTime) -> Result<Vec<SessionRecord>, String> {
+    ok("export", store.export(now).await)
+}
+
+async fn import(
+    store: &dyn SessionStore,
+    sessions: Vec<SessionRecord>,
+    now: SystemTime,
+) -> Result<StoreImport, String> {
+    ok("import", store.import(sessions, now).await)
+}
+
+/// Fails unless `sessions` are sorted by digest bytes, each digest once.
+fn sorted(sessions: &[SessionRecord]) -> Outcome {
+    ensure!(
+        sessions
+            .windows(2)
+            .all(|w| w[0].digest.as_bytes() < w[1].digest.as_bytes()),
+        "an export's sessions are not sorted by digest bytes: {sessions:?}"
+    );
+    Ok(())
+}
+
+/// An export holds every session live at its `now`, exactly, and none
+/// expired, sorted by digest and the same through either handle; imported
+/// into an empty store it loads and looks up as the source does, and the
+/// target's export is the source's (ADR-0023 D100, D105). A revoked
+/// session is left to `session_revoked_is_gone`, so a store whose revoke
+/// does nothing fails that case alone.
+async fn session_export_imported_answers_as_the_source(
+    [a, b]: [Arc<dyn SessionStore>; 2],
+    [c, d]: [Arc<dyn SessionStore>; 2],
+) -> Outcome {
+    let live = [
+        record("ex-alice-1", "https://idp.test", "alice", Some(at(2, 3))),
+        record("ex-bob", "https://idp.test", "bob\0nul", None),
+        record("ex-alice-2", "https://idp.test", "alice", None),
+    ];
+    let expired = record_until("ex-expired", "alice", (10, 0));
+    for (i, rec) in live.iter().chain([&expired]).enumerate() {
+        let handle = if i % 2 == 0 { &a } else { &b };
+        save(&**handle, rec.clone()).await?;
+    }
+    let now = at(100, 0);
+    let source = export(&*a, now).await?;
+    let again = export(&*b, now).await?;
+    ensure!(
+        source == again,
+        "two exports of one state at one now differ: {source:?} and {again:?}"
+    );
+    sorted(&source)?;
+    let mut want = live.to_vec();
+    super::sort_sessions(&mut want);
+    ensure!(
+        source == want,
+        "the export at a now before every live session's expiry: {source:?}, not {want:?}"
+    );
+    let got = import(&*c, source.clone(), now).await?;
+    ensure!(
+        got == StoreImport::Imported,
+        "an import into an empty store answered {got:?}"
+    );
+    let target = export(&*d, now).await?;
+    ensure!(
+        target == source,
+        "the target's export: {target:?}, not the source's {source:?}"
+    );
+    for rec in &live {
+        let got = load(&*d, rec.digest).await?;
+        ensure!(
+            got.as_ref() == Some(rec),
+            "a session after the import: {got:?}, not {rec:?}"
+        );
+    }
+    let got = load(&*c, expired.digest).await?;
+    ensure!(
+        got.is_none(),
+        "an expired session, which no export holds, loaded after the import: {got:?}"
+    );
+    let got = sessions_of(&*d, "https://idp.test", "alice").await?;
+    ensure!(
+        got == digests(&["ex-alice-1", "ex-alice-2"]),
+        "alice's sessions after the import: {got:?}"
+    );
+    Ok(())
+}
+
+/// An import into a store holding a live session is `NotEmpty` and changes
+/// nothing; once that session has expired, at the import's `now`, the
+/// store is empty and takes the import.
+async fn session_import_into_a_store_holding_anything_is_not_empty(
+    [a, _]: [Arc<dyn SessionStore>; 2],
+    [c, d]: [Arc<dyn SessionStore>; 2],
+) -> Outcome {
+    let theirs = record_until("ne-source", "alice", (7_200, 0));
+    save(&*a, theirs.clone()).await?;
+    let source = export(&*a, at(100, 0)).await?;
+    let held = record_until("ne-held", "carol", (3_600, 5));
+    save(&*c, held.clone()).await?;
+    let got = import(&*c, source.clone(), at(100, 0)).await?;
+    ensure!(
+        got == StoreImport::NotEmpty,
+        "an import into a store holding a live session answered {got:?}"
+    );
+    let after = export(&*d, at(100, 0)).await?;
+    ensure!(
+        after == [held.clone()],
+        "the export of a store holding a live session, after a refused import: {after:?}"
+    );
+    let got = load(&*d, theirs.digest).await?;
+    ensure!(
+        got.is_none(),
+        "the source's session, loaded after a refused import: {got:?}"
+    );
+    // At the held session's expiry it no longer counts.
+    let got = import(&*c, source.clone(), at(3_600, 5)).await?;
+    ensure!(
+        got == StoreImport::Imported,
+        "an import into a store holding only an expired session answered {got:?}"
+    );
+    let after = export(&*d, at(3_600, 5)).await?;
+    ensure!(
+        after == source,
+        "the store's export after the import: {after:?}, not {source:?}"
+    );
+    Ok(())
+}
+
+/// An import holding two records under one digest fails, and leaves the
+/// store empty (invariant 53); the sessions then go in whole.
+async fn session_import_failing_part_way_leaves_the_store_empty(
+    [a, _]: [Arc<dyn SessionStore>; 2],
+    [c, d]: [Arc<dyn SessionStore>; 2],
+) -> Outcome {
+    for name in ["pw-1", "pw-2", "pw-3"] {
+        save(&*a, record(name, "https://idp.test", "dana", None)).await?;
+    }
+    let now = at(100, 0);
+    let source = export(&*a, now).await?;
+    ensure!(source.len() == 3, "the source's export: {source:?}");
+    let mut bad = source.clone();
+    bad.push(SessionRecord {
+        subject: SubjectId::new("another"),
+        ..source[0].clone()
+    });
+    let got = c.import(bad, now).await;
+    ensure!(
+        got.is_err(),
+        "an import holding two records under one digest answered {got:?}, not an error"
+    );
+    let after = export(&*d, now).await?;
+    ensure!(
+        after.is_empty(),
+        "the store's export after a failed import: {after:?}"
+    );
+    for rec in &source {
+        let got = load(&*d, rec.digest).await?;
+        ensure!(
+            got.is_none(),
+            "a session of a failed import, loaded after it: {got:?}"
+        );
+    }
+    let got = import(&*c, source.clone(), now).await?;
+    ensure!(
+        got == StoreImport::Imported,
+        "the sessions whole, into the store the failed import left empty: {got:?}"
+    );
+    let after = export(&*d, now).await?;
+    ensure!(
+        after == source,
+        "the store's export after the import: {after:?}, not {source:?}"
+    );
+    Ok(())
+}
+
+/// An export holds a session until its expiry and not from then, to the
+/// nanosecond, whether or not the store still holds it; a store holding
+/// only expired sessions is empty and takes an import.
+async fn session_export_holds_no_expired_session(
+    [a, b]: [Arc<dyn SessionStore>; 2],
+    [c, d]: [Arc<dyn SessionStore>; 2],
+) -> Outcome {
+    let early = record_until("fg-early", "erin", (50, 7));
+    let late = record_until("fg-late", "erin", (150, 0));
+    save(&*a, early.clone()).await?;
+    save(&*b, late.clone()).await?;
+    let mut both = vec![early.clone(), late.clone()];
+    super::sort_sessions(&mut both);
+    for (now, want, when) in [
+        (at(50, 6), both, "a nanosecond before the first expiry"),
+        (at(50, 7), vec![late.clone()], "at the first expiry"),
+        (at(150, 0), vec![], "at the second expiry"),
+    ] {
+        let got = export(&*a, now).await?;
+        ensure!(got == want, "the export {when}: {got:?}, not {want:?}");
+    }
+    save(&*c, early.clone()).await?;
+    let got = import(&*d, vec![late.clone()], at(60, 0)).await?;
+    ensure!(
+        got == StoreImport::Imported,
+        "an import into a store holding only an expired session answered {got:?}"
+    );
+    let after = export(&*c, at(60, 0)).await?;
+    ensure!(
+        after == [late],
+        "the store's export after the import: {after:?}"
     );
     Ok(())
 }

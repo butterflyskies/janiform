@@ -393,6 +393,21 @@ impl GrantStore for SentinelGrantStore {
             self.inner.revoke_consent(issuer, subject, client, resource)
         )
     }
+
+    fn export(
+        &self,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<janiform::GrantExport, GrantStoreError>> {
+        guarded!(self, "export", self.inner.export(now))
+    }
+
+    fn import(
+        &self,
+        export: janiform::GrantExport,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<janiform::StoreImport, GrantStoreError>> {
+        guarded!(self, "import", self.inner.import(export, now))
+    }
 }
 
 /// A memory signing key store that fails the operations named by

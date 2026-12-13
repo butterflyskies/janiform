@@ -695,6 +695,19 @@ mod tests {
         ) -> BoxFut<'a, Result<(), GrantStoreError>> {
             self.inner.revoke_consent(issuer, subject, client, resource)
         }
+        fn export(
+            &self,
+            now: SystemTime,
+        ) -> BoxFut<'_, Result<crate::GrantExport, GrantStoreError>> {
+            self.inner.export(now)
+        }
+        fn import(
+            &self,
+            export: crate::GrantExport,
+            now: SystemTime,
+        ) -> BoxFut<'_, Result<crate::StoreImport, GrantStoreError>> {
+            self.inner.import(export, now)
+        }
     }
 
     /// An active grant `n` of `client` for `subject`, live until

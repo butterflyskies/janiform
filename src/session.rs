@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use crate::grants::export::DuplicateKey;
 use crate::principal::{IssuerId, Principal, SessionId, SubjectId};
-use crate::BoxFut;
+use crate::{BoxFut, StoreImport};
 
 pub(crate) mod contract;
 
@@ -175,6 +176,34 @@ pub trait SessionStore: Send + Sync + 'static {
         issuer: &'a IssuerId,
         subject: &'a SubjectId,
     ) -> BoxFut<'a, Result<Vec<SessionDigest>, StoreError>>;
+
+    /// Every session live at `now` ([`SessionRecord::is_live_at`]), read in
+    /// one consistent step and sorted by digest bytes, so two exports of
+    /// one state at one `now` are equal (ADR-0023 D100, D102, D103, D105).
+    /// An expired session is never in it, whether or not the store still
+    /// holds it. Each is under its digest, so an export is no set of
+    /// working cookies (D92). A store that holds no session live at `now`
+    /// is *empty* at `now`, the rule [`SessionStore::import`] checks.
+    ///
+    /// The SQL stores bound the read with one of their own, in place of
+    /// their short per-call bound (`SqliteConfig::with_export_deadline`,
+    /// `PostgresConfig::with_export_timeout`).
+    fn export(&self, now: SystemTime) -> BoxFut<'_, Result<Vec<SessionRecord>, StoreError>>;
+
+    /// Saves every record of `sessions` in one atomic step, if the store
+    /// is empty at `now` (ADR-0023 D104, step 4; D105): in the same step it
+    /// checks that [`SessionStore::export`] at `now` would answer nothing,
+    /// and answers [`StoreImport::NotEmpty`], writing nothing, if it would.
+    /// An expired session the store holds does not count, and may be
+    /// forgotten by the step. The step writes every record or none
+    /// (invariant 53): a failure part-way is an error and leaves the store
+    /// as it was, and two records under one digest are refused so, never
+    /// one kept over the other.
+    fn import(
+        &self,
+        sessions: Vec<SessionRecord>,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<StoreImport, StoreError>>;
 }
 
 /// An in-process session store for tests and examples. Sessions do not
@@ -225,6 +254,66 @@ impl SessionStore for MemorySessionStore {
             .collect();
         Box::pin(async move { Ok(found) })
     }
+
+    fn export(&self, now: SystemTime) -> BoxFut<'_, Result<Vec<SessionRecord>, StoreError>> {
+        // One read of the map, under its lock.
+        let found = live_sorted(&self.map(), now);
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn import(
+        &self,
+        sessions: Vec<SessionRecord>,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<StoreImport, StoreError>> {
+        // The check and the write under one hold of the lock. The map is
+        // built whole first, so a digest given twice writes nothing: this
+        // store has no write that can fail part-way (invariant 53).
+        let outcome = {
+            let mut held = self.map();
+            if held.values().any(|rec| rec.is_live_at(now)) {
+                Ok(StoreImport::NotEmpty)
+            } else {
+                let mut built = HashMap::with_capacity(sessions.len());
+                let mut refused = None;
+                for rec in sessions {
+                    if built.insert(rec.digest, rec).is_some() {
+                        refused = Some(DuplicateKey("sessions"));
+                        break;
+                    }
+                }
+                match refused {
+                    Some(e) => Err(StoreError::Backend(Box::new(e))),
+                    None => {
+                        // What the store held is expired, and may go.
+                        *held = built;
+                        Ok(StoreImport::Imported)
+                    }
+                }
+            }
+        };
+        Box::pin(async move { outcome })
+    }
+}
+
+/// The sessions of `held` live at `now`, sorted by digest bytes: what an
+/// export answers.
+fn live_sorted(
+    held: &HashMap<SessionDigest, SessionRecord>,
+    now: SystemTime,
+) -> Vec<SessionRecord> {
+    let mut found: Vec<SessionRecord> = held
+        .values()
+        .filter(|rec| rec.is_live_at(now))
+        .cloned()
+        .collect();
+    sort_sessions(&mut found);
+    found
+}
+
+/// Sorts `sessions` by digest bytes, the order an export answers them in.
+pub(crate) fn sort_sessions(sessions: &mut [SessionRecord]) {
+    sessions.sort_by(|a, b| a.digest.as_bytes().cmp(b.digest.as_bytes()));
 }
 
 #[cfg(test)]

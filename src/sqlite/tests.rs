@@ -312,9 +312,14 @@ async fn a_call_that_loses_the_connection_leaves_every_later_call_lost() {
 #[test]
 fn the_store_holds_one_connection_and_no_pool() {
     fn db(db: &Db) {
-        let Db { state, deadline } = db;
+        let Db {
+            state,
+            deadline,
+            export_deadline,
+        } = db;
         let _: &Arc<Mutex<State>> = state;
         let _: &Duration = deadline;
+        let _: &Duration = export_deadline;
     }
     fn state(state: &State) {
         let State { conn, open, gone } = state;
@@ -682,6 +687,153 @@ async fn a_call_past_its_deadline_for_the_connection_is_an_error() {
     );
     drop(held);
     assert_eq!(keys.load().await.unwrap(), KeyRing::default());
+    store.close().await.unwrap();
+}
+
+/// A grant or session store's export and import wait for the connection
+/// past the connection deadline, and are bounded instead by the export
+/// deadline, from that wait to their commit: one past it answers the
+/// backend error `timed out`, and the next call runs (ADR-0023 D105;
+/// invariant 53).
+#[tokio::test]
+async fn an_export_or_import_is_bounded_by_the_export_deadline_alone() {
+    let dir = Scratch::new();
+    let t0 = 2_000_000_000;
+
+    // The connection held past the connection deadline: an ordinary call
+    // gives up, an export waits for it.
+    let store = SqliteConfig::new(dir.file())
+        .with_connection_deadline(Duration::from_millis(100))
+        .with_export_deadline(Duration::from_secs(60))
+        .open()
+        .await
+        .unwrap();
+    let grants = store.grant_store();
+    let held = store.db.state.clone().lock_owned().await;
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(held);
+    });
+    let e = grants
+        .revocations_since(None, at(t0))
+        .await
+        .expect_err("an ordinary call past the connection deadline");
+    let source = std::error::Error::source(&e).map(|s| s.to_string());
+    assert_eq!(
+        source.as_deref(),
+        Some("sqlite store: revocations_since was not given the connection within its deadline")
+    );
+    let started = std::time::Instant::now();
+    let exported = grants.export(at(t0)).await.unwrap();
+    assert!(exported.is_empty());
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "the export did not wait"
+    );
+    release.await.unwrap();
+    store.close().await.unwrap();
+
+    // Held past the export deadline: export and import answer `timed
+    // out`, and the store answers once the connection is free.
+    let store = SqliteConfig::new(dir.file())
+        .with_connection_deadline(Duration::from_secs(60))
+        .with_export_deadline(Duration::from_millis(200))
+        .open()
+        .await
+        .unwrap();
+    let (grants, sessions) = (store.grant_store(), store.session_store());
+    let held = store.db.state.clone().lock_owned().await;
+    let shown = |e: &dyn std::error::Error| e.source().map(|s| s.to_string());
+    let e = grants
+        .export(at(t0))
+        .await
+        .expect_err("an export past its deadline");
+    assert_eq!(
+        shown(&e).as_deref(),
+        Some("sqlite store: export failed: timed out")
+    );
+    let e = crate::SessionStore::import(&sessions, Vec::new(), at(t0))
+        .await
+        .expect_err("an import past its deadline");
+    assert_eq!(
+        shown(&e).as_deref(),
+        Some("sqlite store: import failed: timed out")
+    );
+    drop(held);
+    assert!(grants.export(at(t0)).await.unwrap().is_empty());
+    assert_eq!(
+        crate::SessionStore::import(&sessions, Vec::new(), at(t0))
+            .await
+            .unwrap(),
+        crate::StoreImport::Imported
+    );
+    store.close().await.unwrap();
+}
+
+/// An import that fails part-way, on a full disk, is the backend error,
+/// `SQLITE_FULL`, after some of its rows were written, and leaves the
+/// store empty; once there is room the same import is written whole
+/// (ADR-0023 D104; invariant 53). Neither the error nor any log line
+/// carries a value of the export (54).
+#[tokio::test]
+async fn an_import_failing_part_way_on_a_full_disk_leaves_the_store_empty() {
+    let logged = Logged::default();
+    let _guard = capture(&logged);
+    let t0 = 2_000_000_000;
+    let source = crate::MemoryGrantStore::default();
+    let (issuer, client) = (IssuerId::new("https://idp.test"), ClientId::new("c"));
+    source
+        .issue_service(&issuer, &SubjectId::new("svc"), at(t0 + 400))
+        .await
+        .unwrap();
+    let wide = vec![format!("scope-not-to-be-logged-{}", "s".repeat(2000))];
+    for i in 0..40 {
+        source
+            .put_consent(
+                &issuer,
+                &SubjectId::new(format!("person-{i}")),
+                &client,
+                "https://app.test/mcp",
+                &wide,
+            )
+            .await
+            .unwrap();
+    }
+    let export = source.export(at(t0)).await.unwrap();
+
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let grants = store.grant_store();
+    fill_the_disk(&store).await;
+    let changes = scalar(&store, "SELECT total_changes()").await;
+    let e = grants
+        .import(export.clone(), at(t0))
+        .await
+        .expect_err("a full disk is an error, not Imported");
+    let wrote = scalar(&store, "SELECT total_changes()").await - changes;
+    assert!(wrote >= 1, "the import wrote {wrote} rows before it failed");
+    let shown = format!(
+        "{e} {e:?} {:?}",
+        std::error::Error::source(&e).map(|s| s.to_string())
+    );
+    assert!(shown.contains("import failed: sqlite code 13"), "{shown}");
+    assert!(
+        !shown.contains("scope-not") && !shown.contains("sssss"),
+        "{shown}"
+    );
+    assert!(grants.export(at(t0)).await.unwrap().is_empty());
+
+    free_the_disk(&store).await;
+    assert_eq!(
+        grants.import(export.clone(), at(t0)).await.unwrap(),
+        crate::StoreImport::Imported
+    );
+    assert_eq!(grants.export(at(t0)).await.unwrap(), export);
+    let text = logged.0.lock().unwrap().clone();
+    assert!(
+        !text.contains("scope-not") && !text.contains("sssss"),
+        "{text}"
+    );
     store.close().await.unwrap();
 }
 

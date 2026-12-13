@@ -340,6 +340,21 @@ macro_rules! wrapper {
             ) -> BoxFut<'a, Result<(), GrantStoreError>> {
                 self.0.revoke_consent(issuer, subject, client, resource)
             }
+
+            fn export(
+                &self,
+                now: SystemTime,
+            ) -> BoxFut<'_, Result<janiform::GrantExport, GrantStoreError>> {
+                self.0.export(now)
+            }
+
+            fn import(
+                &self,
+                export: janiform::GrantExport,
+                now: SystemTime,
+            ) -> BoxFut<'_, Result<janiform::StoreImport, GrantStoreError>> {
+                self.0.import(export, now)
+            }
         }
     };
 }

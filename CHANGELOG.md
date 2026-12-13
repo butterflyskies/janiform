@@ -8,6 +8,50 @@ release has to change.
 
 ### Added
 
+- `GrantStore::export(now)` and `GrantStore::import(export, now)`, and
+  `SessionStore::export(now)` and `SessionStore::import(sessions, now)`
+  (janiform#128; ADR-0023 D100, D102, D104, D105): the whole store, read
+  in one consistent step and written in one atomic step, on every store
+  janiform ships. `export` answers what invariant 52 requires a store
+  opened again to answer, as of `now`, less what the contract lets a
+  store forget by then: for grants, live codes, taken codes' tombstones,
+  `Pending` and `Active` grants still kept under D47 with every refresh
+  digest, subjects' generation records, the revocation list's live
+  entries oldest first, remembered consents and used assertions, by the
+  public digests; never the issuance limit's state, a revoked grant or
+  the caps. For sessions, every session live at `now`. Each section is
+  sorted by its key's bytes, so two exports of one state are equal.
+  `import` writes only into a store empty at `now` (what it may forget
+  and the issuance limit's state do not count), checks that inside its
+  own step, and answers `StoreImport::Imported` or
+  `StoreImport::NotEmpty`; it writes everything or nothing, and an export
+  holding two records under one key is refused with an error, never
+  merged. The handle's `export` and `import`, which call these, come in
+  a later change.
+- `GrantExport` and its records, `CodeTombstone`, `GrantRecord`,
+  `RefreshRecord`, `SubjectGeneration`, `ConsentRecord` and
+  `AssertionRecord`, all with public fields so that a host's store can
+  build one, and `StoreImport` (janiform#128; ADR-0023 D105).
+- `SqliteConfig::with_export_deadline` and
+  `DEFAULT_SQLITE_EXPORT_DEADLINE` (ten minutes), and
+  `PostgresConfig::with_export_timeout` and
+  `DEFAULT_POSTGRES_EXPORT_TIMEOUT` (ten minutes) (janiform#128;
+  ADR-0023 D105): the SQL stores' export and import are bounded by these
+  in place of the connection deadline, and of the statement and call
+  timeouts, since a whole store's read or write can outlast them. An
+  SQLite export or import past its bound answers `SqliteError::Backend`
+  with the code `timed out`.
+- The grant and session store contracts gain the export cases
+  (janiform#128; ADR-0023, "What proves it"), run on every store, the
+  memory store included: `export_is_canonical`,
+  `export_imported_answers_as_the_source`,
+  `import_into_a_store_holding_anything_is_not_empty`,
+  `import_failing_part_way_leaves_the_store_empty` and
+  `export_holds_nothing_the_store_may_forget` for grants, and
+  `session_export_imported_answers_as_the_source`,
+  `session_import_into_a_store_holding_anything_is_not_empty`,
+  `session_import_failing_part_way_leaves_the_store_empty` and
+  `session_export_holds_no_expired_session` for sessions.
 - `SubjectDigest::of(issuer, subject)`, `ConsentDigest::of(issuer,
   subject, client, resource)` and `AssertionDigest::of(client, jti)`
   (janiform#128; ADR-0023 D105): the digests a grant store keys a
@@ -863,6 +907,19 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+
+- `GrantStore` gains `export` and `import`, and `SessionStore` gains
+  `export` and `import`, all four required, with no default (janiform#128;
+  ADR-0023 D105, decided question 4). Every host store implementing
+  either trait implements them: `export(now)` answers what the store must
+  keep at `now` in canonical order, in one consistent read, and
+  `import(.., now)` writes into a store empty at `now` in one atomic
+  step, answering `StoreImport::NotEmpty` without writing otherwise, and
+  an error, writing nothing, for a record it cannot keep. The contracts'
+  new cases check those answers; they cannot show that a host store's
+  import is one atomic step (a store that checks, then writes in several
+  steps, passes them), so a host's adapter tests that itself. A wrapper that forwards every
+  call to an inner store forwards these two as well.
 
 - `AuditPoint` gains `Export` and `Import`, the points of the handle's
   export and import (janiform#128; ADR-0023 D99), which are not built

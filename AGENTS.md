@@ -427,7 +427,8 @@ src/lib.rs        Janiform handle: new(), with_clock(), layer(), resource_server
                   (with_policies() and check() are on the handle, in check.rs)
 src/principal.rs  Principal, SubjectId, IssuerId, SessionId (redacted Debug)
 src/session.rs    SessionStore trait (keyed by SessionDigest, never the id; ADR-0021
-                  D92; sessions_of, the lookup by person, D90), SessionRecord
+                  D92; sessions_of, the lookup by person, D90; export and import,
+                  the whole store in one step, ADR-0023 D105), SessionRecord
                   (is_live_at, principal(&id)), StoreError,
                   MemorySessionStore (in-process; tests and examples);
                   src/session/contract.rs: session_store_contract
@@ -455,7 +456,8 @@ src/issuer.rs     AuthorizationServer: config checks, the signer's ring read wit
 src/clients.rs    Client (private_key_jwt; scopes, resources, client_credentials),
                   Clients, ClientError: pre-registered clients (ADR-0016)
 src/grants.rs     GrantStore (use_assertion, charge_issuance; put_code, take_code,
-                  activate_grant, revoke_grant, consents), AssertionUse,
+                  activate_grant, revoke_grant, consents; export and import, the
+                  whole store in one step), AssertionUse,
                   IssuanceLimit, IssuanceBucket, IssuanceCharge,
                   InstanceId, TokenDigest, GrantId, GrantState, CodeRecord,
                   GrantStoreError, MemoryGrantStore and its admission caps
@@ -464,7 +466,11 @@ src/grants.rs     GrantStore (use_assertion, charge_issuance; put_code, take_cod
                   store janiform ships shares; src/grants/digest.rs holds key
                   (Kind, compiled in every build) and the public SubjectDigest,
                   ConsentDigest and AssertionDigest made with it, which every
-                  shipped store keys those records by (ADR-0023 D105)
+                  shipped store keys those records by (ADR-0023 D105);
+                  src/grants/export.rs holds GrantExport and its records,
+                  StoreImport, and the memory store's export and import
+                  (ADR-0023 D100, D105); src/grants/contract/ the contract's
+                  case files (export.rs: the export and import cases)
 src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   PostgresConfig (URL, schema, pool, timeouts; migrate),
                   PostgresError, one transaction per call (Db::transact);
@@ -482,7 +488,7 @@ src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   columns and JSON fields (sql_encode/pending.rs); Undecodable. Compiled
                   under either SQL store's feature, `postgres` or `sqlite`
 src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-0019 D78):
-                  SqliteConfig (path, deadline; open, migrate), SqliteStore (one
+                  SqliteConfig (path, deadlines; open, migrate), SqliteStore (one
                   connection, no pool; close), SqliteError, one BEGIN IMMEDIATE
                   transaction per call (Db::transact); src/sqlite/ holds
                   SqliteGrantStore, SqliteSigningKeyStore, SqliteSessionStore,

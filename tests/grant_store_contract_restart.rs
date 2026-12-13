@@ -29,10 +29,11 @@ use std::time::SystemTime;
 
 use janiform::{
     grant_store_contract, AssertionUse, BoxFut, ClientId, CodePut, CodeRecord, CodeTake,
-    ContractCaps, ContractRun, ContractStores, GrantActivation, GrantId, GrantStore,
+    ContractCaps, ContractRun, ContractStores, GrantActivation, GrantExport, GrantId, GrantStore,
     GrantStoreError, InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare, IssuerId,
     MemoryGrantStore, RefreshIssue, RefreshRotation, RefreshView, Revocation, RevocationCursor,
-    RevocationPage, SubjectId, SubjectRevocation, TokenDigest, DEFAULT_CODE_CAP, DEFAULT_GRANT_CAP,
+    RevocationPage, StoreImport, SubjectId, SubjectRevocation, TokenDigest, DEFAULT_CODE_CAP,
+    DEFAULT_GRANT_CAP,
 };
 
 const CAPS: ContractCaps = ContractCaps {
@@ -291,6 +292,54 @@ impl GrantStore for Families {
     ) -> BoxFut<'a, Result<(), GrantStoreError>> {
         self.of(CONSENTS)
             .revoke_consent(issuer, subject, client, resource)
+    }
+
+    /// Each family's own section; the entries kept beside them, for
+    /// [`Unkept::ListOnly`], are asked about only after a reopen, which no
+    /// export case makes.
+    fn export(&self, now: SystemTime) -> BoxFut<'_, Result<GrantExport, GrantStoreError>> {
+        Box::pin(async move {
+            let mut all = self.of(GRANTS).export(now).await?;
+            all.assertions = self.of(ASSERTIONS).export(now).await?.assertions;
+            all.consents = self.of(CONSENTS).export(now).await?.consents;
+            Ok(all)
+        })
+    }
+
+    /// Checked whole first, in a scratch store, so an export a store
+    /// refuses writes no family; then each family takes its own section.
+    fn import(
+        &self,
+        export: GrantExport,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<StoreImport, GrantStoreError>> {
+        Box::pin(async move {
+            if !self.export(now).await?.is_empty() {
+                return Ok(StoreImport::NotEmpty);
+            }
+            memory().import(export.clone(), now).await?;
+            let assertions = GrantExport {
+                assertions: export.assertions.clone(),
+                ..GrantExport::default()
+            };
+            let consents = GrantExport {
+                consents: export.consents.clone(),
+                ..GrantExport::default()
+            };
+            let grants = GrantExport {
+                assertions: Vec::new(),
+                consents: Vec::new(),
+                ..export
+            };
+            for (family, part) in [
+                (ASSERTIONS, assertions),
+                (CONSENTS, consents),
+                (GRANTS, grants),
+            ] {
+                self.of(family).import(part, now).await?;
+            }
+            Ok(StoreImport::Imported)
+        })
     }
 }
 
@@ -792,6 +841,23 @@ impl GrantStore for Mirrored {
             Some(Unkept::RevokeConsent),
             revoke_consent(issuer, subject, client, resource)
         )
+    }
+
+    fn export(&self, now: SystemTime) -> BoxFut<'_, Result<GrantExport, GrantStoreError>> {
+        self.live.export(now)
+    }
+
+    fn import(
+        &self,
+        export: GrantExport,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<StoreImport, GrantStoreError>> {
+        Box::pin(async move {
+            let got = self.live.import(export.clone(), now).await;
+            // The copy's answer is its own; the live one is answered.
+            let _ = self.durable.import(export, now).await;
+            got
+        })
     }
 }
 

@@ -104,6 +104,21 @@ impl SessionStore for Store {
         }
         self.inner.revoke(digest)
     }
+
+    fn export(
+        &self,
+        now: std::time::SystemTime,
+    ) -> BoxFut<'_, Result<Vec<SessionRecord>, StoreError>> {
+        self.inner.export(now)
+    }
+
+    fn import(
+        &self,
+        sessions: Vec<SessionRecord>,
+        now: std::time::SystemTime,
+    ) -> BoxFut<'_, Result<janiform::StoreImport, StoreError>> {
+        self.inner.import(sessions, now)
+    }
 }
 
 async fn whoami(who: Principal) -> String {

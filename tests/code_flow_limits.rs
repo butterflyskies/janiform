@@ -319,6 +319,21 @@ impl GrantStore for Failing {
     ) -> BoxFut<'a, Result<(), GrantStoreError>> {
         self.inner.revoke_consent(issuer, subject, client, resource)
     }
+
+    fn export(
+        &self,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<janiform::GrantExport, GrantStoreError>> {
+        self.inner.export(now)
+    }
+
+    fn import(
+        &self,
+        export: janiform::GrantExport,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<janiform::StoreImport, GrantStoreError>> {
+        self.inner.import(export, now)
+    }
 }
 
 #[tokio::test]

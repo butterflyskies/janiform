@@ -200,6 +200,13 @@ pub(crate) fn session_digest(bytes: Vec<u8>) -> Result<SessionDigest, Undecodabl
     Ok(SessionDigest::from_bytes(bytes))
 }
 
+/// A digest read back from a key column (a code's, a refresh token's, a
+/// subject's, a consent's or an assertion's): refused, as `what`, unless
+/// it is the 32 bytes a SHA-256 digest is.
+pub(crate) fn digest(bytes: Vec<u8>, what: &'static str) -> Result<[u8; 32], Undecodable> {
+    bytes.try_into().map_err(|_| Undecodable(what))
+}
+
 /// The generation a policy replacement writes: one past the stored one,
 /// added here and bound, never computed by SQL (ADR-0019 D80), and refused
 /// past what a `bigint` holds rather than wrapped.

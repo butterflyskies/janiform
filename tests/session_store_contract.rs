@@ -71,6 +71,21 @@ impl SessionStore for Handle {
     fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
         self.0.revoke(digest)
     }
+
+    fn export(
+        &self,
+        now: std::time::SystemTime,
+    ) -> BoxFut<'_, Result<Vec<SessionRecord>, StoreError>> {
+        self.0.export(now)
+    }
+
+    fn import(
+        &self,
+        sessions: Vec<SessionRecord>,
+        now: std::time::SystemTime,
+    ) -> BoxFut<'_, Result<janiform::StoreImport, StoreError>> {
+        self.0.import(sessions, now)
+    }
 }
 
 fn handles(data: &Arc<MemorySessionStore>) -> [Arc<dyn SessionStore>; 2] {
@@ -145,6 +160,21 @@ impl SessionStore for RevokeDoesNothing {
     fn revoke(&self, _digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn export(
+        &self,
+        now: std::time::SystemTime,
+    ) -> BoxFut<'_, Result<Vec<SessionRecord>, StoreError>> {
+        self.0.export(now)
+    }
+
+    fn import(
+        &self,
+        sessions: Vec<SessionRecord>,
+        now: std::time::SystemTime,
+    ) -> BoxFut<'_, Result<janiform::StoreImport, StoreError>> {
+        self.0.import(sessions, now)
+    }
 }
 
 /// A store whose revocation does nothing fails the two revocation cases,
@@ -198,6 +228,21 @@ impl SessionStore for LookupIgnoresIssuer {
             }
             Ok(all)
         })
+    }
+
+    fn export(
+        &self,
+        now: std::time::SystemTime,
+    ) -> BoxFut<'_, Result<Vec<SessionRecord>, StoreError>> {
+        self.0.export(now)
+    }
+
+    fn import(
+        &self,
+        sessions: Vec<SessionRecord>,
+        now: std::time::SystemTime,
+    ) -> BoxFut<'_, Result<janiform::StoreImport, StoreError>> {
+        self.0.import(sessions, now)
     }
 }
 

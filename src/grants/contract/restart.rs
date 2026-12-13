@@ -35,7 +35,7 @@ use super::{
 use crate::grants::{
     AssertionUse, CodePut, CodeTake, GrantActivation, GrantId, GrantStore, InstanceId,
     IssuanceBucket, IssuanceCharge, IssuanceLimit, IssuanceShare, RefreshRotation, Revocation,
-    TokenDigest,
+    RevocationPage, SubjectRevocation, TokenDigest,
 };
 use crate::principal::{ClientId, IssuerId, SubjectId};
 
@@ -92,6 +92,46 @@ fn ensure_dropped(given: &[Weak<dyn GrantStore>; 2], when: &str) -> Outcome {
     Ok(())
 }
 
+/// What [`write_everything`] wrote, for [`check_everything`] to ask about.
+pub(super) struct Written {
+    client: ClientId,
+    upstream: IssuerId,
+    own: IssuerId,
+    svc: SubjectId,
+    jti: &'static str,
+    live_digest: TokenDigest,
+    g1: GrantId,
+    r0: TokenDigest,
+    r1: TokenDigest,
+    g2: GrantId,
+    bob: SubjectRevocation,
+    before: RevocationPage,
+    scope: Vec<String>,
+    hana: SubjectId,
+    ines: SubjectId,
+    narrow: Vec<String>,
+    g5: GrantId,
+    g_lena: GrantId,
+    g_mona: GrantId,
+    docs_digest: TokenDigest,
+    bobs_digest: TokenDigest,
+}
+
+/// What came between [`write_everything`] and [`check_everything`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Between {
+    /// A restart onto the same data: every answer is the uninterrupted
+    /// store's, the issuance buckets, give-ways and the list's cursor
+    /// included.
+    Restart,
+    /// An export imported into an empty store of the same kind (ADR-0023
+    /// D100, D104): every answer is the source's but those of what no
+    /// export carries. The target's buckets are full, its instances
+    /// undisputed, and its list numbered anew, so a cursor the source
+    /// answered means nothing there and is not asked with.
+    Import,
+}
+
 /// Every operation answers after a restart as it would without one
 /// (invariant 52).
 pub(super) async fn restart(
@@ -99,6 +139,26 @@ pub(super) async fn restart(
     reopen: Reopen<dyn GrantStore>,
     caps: ContractCaps,
 ) -> Outcome {
+    let written = write_everything(&*a, &*b, caps).await?;
+
+    // ----- The restart -----
+
+    let given = [Arc::downgrade(&a), Arc::downgrade(&b)];
+    drop((a, b));
+    ensure_dropped(&given, "before reopen")?;
+    let [c, d] = reopen().await.map_err(|e| format!("reopen failed: {e}"))?;
+    ensure_dropped(&given, "after reopen")?;
+    check_everything(&*c, &*d, written, Between::Restart).await
+}
+
+/// Writes one of everything a store keeps, through `a` and `b`, two
+/// handles onto one store, at `T0` to `T0 + 2` (the issuance buckets at
+/// `T0 + 10_000`).
+pub(super) async fn write_everything(
+    a: &dyn GrantStore,
+    b: &dyn GrantStore,
+    caps: ContractCaps,
+) -> Result<Written, String> {
     let client = ClientId::new("contract-client");
     let upstream = IssuerId::new(UPSTREAM);
     let own = IssuerId::new(OWN);
@@ -125,7 +185,7 @@ pub(super) async fn restart(
         "a code left live"
     );
     // An active grant whose first token is used: its code is a tombstone.
-    let g1 = active(&*a, "rs-1", "contract-client-1", "alice", "contract-rs-r0").await?;
+    let g1 = active(a, "rs-1", "contract-client-1", "alice", "contract-rs-r0").await?;
     let r0 = TokenDigest::of("contract-rs-r0");
     let r1 = TokenDigest::of("contract-rs-r1");
     ensure_eq!(
@@ -154,7 +214,7 @@ pub(super) async fn restart(
     );
     // A subject revoked, with a grant and a live code: its generation has
     // advanced, and the code is forgotten.
-    active(&*a, "rs-3", "contract-client-3", "bob", "contract-rs-b0").await?;
+    active(a, "rs-3", "contract-client-3", "bob", "contract-rs-b0").await?;
     let bobs = code("rs-bob-live", "contract-client-6", "bob");
     let bobs_digest = bobs.digest;
     ensure_eq!(
@@ -186,23 +246,23 @@ pub(super) async fn restart(
     // clock behind, whose cooldown outlasts the restart.
     for i in 0..4 {
         ensure_eq!(
-            charge(&*a, "good", 10_000).await?,
+            charge(a, "good", 10_000).await?,
             IssuanceCharge::Charged,
             "charge {i} of the correct clock"
         );
     }
     ensure_eq!(
-        charge(&*a, "good", 10_000).await?,
+        charge(a, "good", 10_000).await?,
         exhausted(1000),
         "the correct clock, both buckets spent"
     );
     ensure_eq!(
-        charge(&*b, "x", 5_000).await?,
+        charge(b, "x", 5_000).await?,
         disputed(5_000_000, 60_000),
         "a clock behind"
     );
     ensure_eq!(
-        charge(&*b, "x", 5_060).await?,
+        charge(b, "x", 5_060).await?,
         exhausted(1000),
         "given way to the clock behind"
     );
@@ -247,7 +307,7 @@ pub(super) async fn restart(
     // A client revoked, with an Active grant and a live code, and another
     // with a Pending grant: the grants are revoked and the code forgotten.
     let doc = ClientId::new("https://meta.contract.test/restart");
-    let g_lena = active(&*a, "rs-doc-lena", doc.as_str(), "lena", "contract-rs-l0").await?;
+    let g_lena = active(a, "rs-doc-lena", doc.as_str(), "lena", "contract-rs-l0").await?;
     let doc2 = ClientId::new("https://meta.contract.test/restart-2");
     let monas = code("rs-doc-mona", doc2.as_str(), "mona");
     let monas_digest = monas.digest;
@@ -372,13 +432,63 @@ pub(super) async fn restart(
         );
     }
 
-    // ----- The restart -----
+    Ok(Written {
+        client,
+        upstream,
+        own,
+        svc,
+        jti,
+        live_digest,
+        g1,
+        r0,
+        r1,
+        g2,
+        bob,
+        before,
+        scope,
+        hana,
+        ines,
+        narrow,
+        g5,
+        g_lena,
+        g_mona,
+        docs_digest,
+        bobs_digest,
+    })
+}
 
-    let given = [Arc::downgrade(&a), Arc::downgrade(&b)];
-    drop((a, b));
-    ensure_dropped(&given, "before reopen")?;
-    let [c, d] = reopen().await.map_err(|e| format!("reopen failed: {e}"))?;
-    ensure_dropped(&given, "after reopen")?;
+/// Asks `c` and `d`, two handles onto the store [`write_everything`] wrote
+/// before `between`, from `T0 + 1` to `T0 + 6`, and expects every answer
+/// an uninterrupted store would give, but those `between` says.
+pub(super) async fn check_everything(
+    c: &dyn GrantStore,
+    d: &dyn GrantStore,
+    written: Written,
+    between: Between,
+) -> Outcome {
+    let Written {
+        client,
+        upstream,
+        own,
+        svc,
+        jti,
+        live_digest,
+        g1,
+        r0,
+        r1,
+        g2,
+        bob,
+        before,
+        scope,
+        hana,
+        ines,
+        narrow,
+        g5,
+        g_lena,
+        g_mona,
+        docs_digest,
+        bobs_digest,
+    } = written;
 
     // ----- After: as if uninterrupted -----
 
@@ -535,50 +645,71 @@ pub(super) async fn restart(
         grant: g_lena,
         until: at(T0 + 400),
     };
-    let after = ok(
-        "revocations_since",
-        d.revocations_since(Some(before.cursor), at(T0 + 6)).await,
-    )?;
-    ensure!(
-        after.cursor > before.cursor
-            && after.entries.contains(&token("contract-rs-token-2"))
-            && after.entries.contains(&svc_entry)
-            && after.entries.contains(&lena_entry)
-            && !after.entries.contains(&token("contract-rs-token"))
-            && !after.entries.iter().any(|e| before.entries.contains(e)),
-        "a poll from the cursor answered before the restart, {:?}: {after:?}",
-        before.cursor
-    );
+    if between == Between::Restart {
+        let after = ok(
+            "revocations_since",
+            d.revocations_since(Some(before.cursor), at(T0 + 6)).await,
+        )?;
+        ensure!(
+            after.cursor > before.cursor
+                && after.entries.contains(&token("contract-rs-token-2"))
+                && after.entries.contains(&svc_entry)
+                && after.entries.contains(&lena_entry)
+                && !after.entries.contains(&token("contract-rs-token"))
+                && !after.entries.iter().any(|e| before.entries.contains(e)),
+            "a poll from the cursor answered before the restart, {:?}: {after:?}",
+            before.cursor
+        );
+    }
     let all = ok(
         "revocations_since",
         c.revocations_since(None, at(T0 + 6)).await,
     )?;
     ensure!(
         before.entries.iter().all(|e| all.entries.contains(e)),
-        "the entries written before the restart, {:?}, in a poll from no cursor: {:?}",
+        "the entries written before the {}, {:?}, in a poll from no cursor: {:?}",
+        match between {
+            Between::Restart => "restart",
+            Between::Import => "import",
+        },
         before.entries,
         all.entries
     );
-    ensure_eq!(
-        charge(&*d, "x", 5_050).await?,
-        exhausted(11_000),
-        "the clock 10 s behind the give-way's, the buckets as it left them"
-    );
-    ensure_eq!(
-        charge(&*c, "good", 10_001).await?,
-        IssuanceCharge::Charged,
-        "the correct clock after the restart"
-    );
-    ensure_eq!(
-        charge(&*d, "x", 5_050).await?,
-        disputed(4_951_000, 60_000),
-        "the clock behind, disputed again"
-    );
-    ensure_eq!(
-        charge(&*d, "x", 5_110).await?,
-        disputed(4_891_000, 10_000),
-        "60 s into its dispute, still in the cooldown of its give-way before the restart"
-    );
+    if between == Between::Import {
+        // The target numbered the list anew, and no cursor the source
+        // answered is asked with: from no cursor, it answers what was
+        // written after the import with what came before it.
+        ensure!(
+            all.entries.contains(&token("contract-rs-token-2"))
+                && all.entries.contains(&svc_entry)
+                && all.entries.contains(&lena_entry),
+            "the entries written before and after the import, in a poll from no cursor: {:?}",
+            all.entries
+        );
+    } else {
+        // The issuance limit's state, which no export carries (ADR-0023
+        // D100, decided question 5).
+        ensure_eq!(
+            charge(d, "x", 5_050).await?,
+            exhausted(11_000),
+            "the clock 10 s behind the give-way's, the buckets as it left them"
+        );
+        ensure_eq!(
+            charge(c, "good", 10_001).await?,
+            IssuanceCharge::Charged,
+            "the correct clock after the restart"
+        );
+        ensure_eq!(
+            charge(d, "x", 5_050).await?,
+            disputed(4_951_000, 60_000),
+            "the clock behind, disputed again"
+        );
+        ensure_eq!(
+            charge(d, "x", 5_110).await?,
+            disputed(4_891_000, 10_000),
+            "60 s into its dispute, still in the cooldown of its give-way before the restart"
+        );
+    }
     ensure_eq!(
         ok(
             "consent",
