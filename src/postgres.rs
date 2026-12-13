@@ -2320,8 +2320,8 @@ mod tests {
             let want = person_oracle(&issuer, &subject);
             assert_eq!(person.as_ref(), Some(&want), "{issuer:?} {subject:?}");
             assert_eq!(
-                crate::sql_encode::person_key(&issuer, &subject),
                 want,
+                crate::sql_encode::person_key(&issuer, &subject),
                 "Rust and the migration's SQL"
             );
         }

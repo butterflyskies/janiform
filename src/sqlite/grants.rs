@@ -19,6 +19,7 @@ use std::time::SystemTime;
 use sqlx::sqlite::SqliteRow;
 use sqlx::SqliteConnection;
 
+use crate::grants::digest::{key, Kind};
 use crate::grants::{
     charge_step, grant_entry, grant_forget, window, AssertionUse, Charge, CodePut, CodeRecord,
     CodeTake, Forget, GrantActivation, GrantId, GrantState, GrantStore, GrantStoreError,
@@ -28,7 +29,7 @@ use crate::grants::{
     DEFAULT_PRINCIPAL_TOTAL_CODE_CAP, MAX_DISPUTES,
 };
 use crate::principal::{ClientId, IssuerId, SubjectId};
-use crate::sql_encode::{self as encode, key, split, split_opt, Kind};
+use crate::sql_encode::{self as encode, split, split_opt};
 use crate::BoxFut;
 
 use super::{col, Db, Fail, SqliteError};
@@ -156,17 +157,17 @@ fn id_col(row: &SqliteRow, i: usize) -> Result<String, Fail> {
     Ok(encode::id_text(col::<Vec<u8>>(row, i)?)?)
 }
 
-fn client_key(client: &str) -> Vec<u8> {
+fn client_key(client: &str) -> [u8; 32] {
     key(Kind::Client, &[client])
 }
 
 /// `pub(super)` so `super::tests` can check that a session's person digest
 /// is this key.
-pub(super) fn principal_key(issuer: &str, subject: &str) -> Vec<u8> {
+pub(super) fn principal_key(issuer: &str, subject: &str) -> [u8; 32] {
     key(Kind::Principal, &[issuer, subject])
 }
 
-fn grant_key(grant: &str) -> Vec<u8> {
+fn grant_key(grant: &str) -> [u8; 32] {
     key(Kind::Grant, &[grant])
 }
 
@@ -267,7 +268,7 @@ async fn write(c: &mut SqliteConnection, entries: &[Revocation]) -> Result<(), F
         if kind != 1 {
             sqlx::query("DELETE FROM revocations WHERE kind = $1 AND key = $2")
                 .bind(kind)
-                .bind(&k)
+                .bind(k)
                 .execute(&mut *c)
                 .await?;
         }
@@ -279,7 +280,7 @@ async fn write(c: &mut SqliteConnection, entries: &[Revocation]) -> Result<(), F
         )
         .bind(seq)
         .bind(kind)
-        .bind(&k)
+        .bind(k)
         .bind(issuer.map(str::as_bytes))
         .bind(subject.map(str::as_bytes))
         .bind(jti.map(str::as_bytes))
@@ -354,7 +355,7 @@ async fn revoke(
     let at = split(now)?;
     let id_h = grant_key(grant.as_str());
     let row = sqlx::query("SELECT state, until_s, until_ns FROM grants WHERE id_h = $1")
-        .bind(&id_h)
+        .bind(id_h)
         .fetch_optional(&mut *c)
         .await?;
     let held = match row {
@@ -370,7 +371,7 @@ async fn revoke(
             sqlx::query(
                 "UPDATE grants SET state = 2, forget_s = $2, forget_ns = $3 WHERE id_h = $1",
             )
-            .bind(&id_h)
+            .bind(id_h)
             .bind(AT_ONCE.0)
             .bind(AT_ONCE.1)
             .execute(&mut *c)
@@ -502,7 +503,7 @@ async fn charge_issuance(
     let clock = encode::join_opt(col(&row, 0)?, col(&row, 1)?)?;
     let deployment = encode::join_opt(col(&row, 2)?, col(&row, 3)?)?;
     let held_share = sqlx::query("SELECT full_s, full_ns FROM issuance_shares WHERE key = $1")
-        .bind(&share_key)
+        .bind(share_key)
         .fetch_optional(&mut *c)
         .await?;
     let held_share = match held_share {
@@ -513,7 +514,7 @@ async fn charge_issuance(
         "SELECT since_s, since_ns, gave_way_s, gave_way_ns FROM issuance_instances \
          WHERE key = $1",
     )
-    .bind(&instance_key)
+    .bind(instance_key)
     .fetch_optional(&mut *c)
     .await?;
     let (since, gave_way) = match held_instance {
@@ -541,7 +542,7 @@ async fn charge_issuance(
              since_s = excluded.since_s, since_ns = excluded.since_ns, \
              gave_way_s = excluded.gave_way_s, gave_way_ns = excluded.gave_way_ns",
         )
-        .bind(&instance_key)
+        .bind(instance_key)
         .bind(ss)
         .bind(sns)
         .bind(gs)
@@ -561,7 +562,7 @@ async fn charge_issuance(
              ORDER BY gave_way_s, gave_way_ns, key LIMIT 1) \
              AND (SELECT count(*) FROM issuance_instances WHERE gave_way_s IS NOT NULL) > $2",
         )
-        .bind(&instance_key)
+        .bind(instance_key)
         .bind(i64::try_from(MAX_DISPUTES).unwrap_or(i64::MAX))
         .execute(&mut *c)
         .await?;
@@ -619,7 +620,7 @@ async fn charge_issuance(
             "INSERT INTO issuance_shares (key, full_s, full_ns) VALUES ($1, $2, $3) \
              ON CONFLICT (key) DO UPDATE SET full_s = excluded.full_s, full_ns = excluded.full_ns",
         )
-        .bind(&share_key)
+        .bind(share_key)
         .bind(fs)
         .bind(fns)
         .execute(&mut *c)
@@ -658,8 +659,8 @@ async fn put_code(
     let principal_h = principal_key(code.issuer.as_str(), code.subject.as_str());
     forget_dead_codes(c, at).await?;
     let row = sqlx::query(LIVE_CODES)
-        .bind(&principal_h)
-        .bind(&client_h)
+        .bind(principal_h)
+        .bind(client_h)
         .bind(at.0)
         .bind(at.1)
         .bind(encode::limit(caps.principal_codes))
@@ -686,10 +687,10 @@ async fn put_code(
     )
     .bind(code.digest.as_bytes().as_slice())
     .bind(code.client_id.as_str().as_bytes())
-    .bind(&client_h)
+    .bind(client_h)
     .bind(code.issuer.as_str().as_bytes())
     .bind(code.subject.as_str().as_bytes())
-    .bind(&principal_h)
+    .bind(principal_h)
     .bind(code.redirect_uri.as_str())
     .bind(code.code_challenge.as_str())
     .bind(encode::scope_text(&code.scope))
@@ -828,7 +829,7 @@ async fn activate_grant(
 ) -> Result<GrantActivation, Fail> {
     let id_h = grant_key(grant.as_str());
     let state: Option<i16> = sqlx::query_scalar("SELECT state FROM grants WHERE id_h = $1")
-        .bind(&id_h)
+        .bind(id_h)
         .fetch_optional(&mut *c)
         .await?;
     if state.map(state_of).transpose()? != Some(GrantState::Pending) {
@@ -843,7 +844,7 @@ async fn activate_grant(
              VALUES ($1, $2, $3, $4, 0) ON CONFLICT (digest) DO NOTHING",
         )
         .bind(r.digest.as_bytes().as_slice())
-        .bind(&id_h)
+        .bind(id_h)
         .bind(es)
         .bind(ens)
         .execute(&mut *c)
@@ -861,7 +862,7 @@ async fn activate_grant(
         "UPDATE grants SET state = 1, until_s = $2, until_ns = $3, ends_s = $4, \
          ends_ns = $5, forget_s = $6, forget_ns = $7 WHERE id_h = $1",
     )
-    .bind(&id_h)
+    .bind(id_h)
     .bind(us)
     .bind(uns)
     .bind(es)
@@ -1147,7 +1148,7 @@ fn consent_key(
     subject: &SubjectId,
     client: &ClientId,
     resource: &str,
-) -> Vec<u8> {
+) -> [u8; 32] {
     key(
         Kind::Consent,
         &[issuer.as_str(), subject.as_str(), client.as_str(), resource],

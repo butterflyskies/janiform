@@ -457,10 +457,14 @@ src/clients.rs    Client (private_key_jwt; scopes, resources, client_credentials
 src/grants.rs     GrantStore (use_assertion, charge_issuance; put_code, take_code,
                   activate_grant, revoke_grant, consents), AssertionUse,
                   IssuanceLimit, IssuanceBucket, IssuanceCharge,
-                  InstanceId, TokenDigest, GrantId, CodeRecord, GrantStoreError,
-                  MemoryGrantStore and its admission caps (ADR-0012, D21, D35,
-                  D38, D47, D49, D54); charge_step, grant_forget and grant_entry,
-                  the crate-internal rules every store janiform ships shares
+                  InstanceId, TokenDigest, GrantId, GrantState, CodeRecord,
+                  GrantStoreError, MemoryGrantStore and its admission caps
+                  (ADR-0012, D21, D35, D38, D47, D49, D54); charge_step,
+                  grant_forget and grant_entry, the crate-internal rules every
+                  store janiform ships shares; src/grants/digest.rs holds key
+                  (Kind, compiled in every build) and the public SubjectDigest,
+                  ConsentDigest and AssertionDigest made with it, which every
+                  shipped store keys those records by (ADR-0023 D105)
 src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   PostgresConfig (URL, schema, pool, timeouts; migrate),
                   PostgresError, one transaction per call (Db::transact);
@@ -469,7 +473,8 @@ src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   (the database's now(); a ManualClock only under cfg(test)) and
                   the schema, versions 1 to 5 (ADR-0012, ADR-0021 D90, ADR-0024)
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
-                  instants as seconds and nanoseconds, keys as SHA-256 digests,
+                  instants as seconds and nanoseconds, keys as SHA-256 digests
+                  (grants::digest::key),
                   ids as their UTF-8 bytes (id_text), scopes as JSON text,
                   the key ring's generation as its 64 bits; a session's columns, its
                   person digest (person_key, the grant stores' principal key) and

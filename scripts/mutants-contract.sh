@@ -213,27 +213,27 @@ pmutant() {
 
 # The resource left out of a consent's key.
 mutant consent-no-resource grants.rs \
-    's#^        resource\.to_string(),$#        String::new(),#' \
+    's#ConsentDigest::of(issuer, subject, client, resource)#ConsentDigest::of(issuer, subject, client, "")#g' \
     grant_store_contract
 
 # Issuer and subject joined into one string, with no separator.
 mutant consent-joined grants.rs \
-    's#^        issuer\.as_str()\.to_string(),$#        format!("{}{}", issuer.as_str(), subject.as_str()),#; s#^        subject\.as_str()\.to_string(),$#        String::new(),#' \
+    's#ConsentDigest::of(issuer, subject, client, resource)#ConsentDigest::of(\&IssuerId::new(format!("{}{}", issuer.as_str(), subject.as_str())), \&SubjectId::new(""), client, resource)#g' \
     grant_store_contract
 
 # A put keeps what was remembered instead of replacing it.
 mutant consent-put-keeps grants.rs \
-    's#self\.codes()\.consents\.insert(#self.codes().consents.entry(#; s#^            scope\.to_vec(),$#        ).or_insert(scope.to_vec()#' \
+    's#self\.codes()\.consents\.insert(key, scope\.to_vec());#self.codes().consents.entry(key).or_insert(scope.to_vec());#' \
     grant_store_contract
 
 # A revocation forgets every consent.
 mutant consent-revoke-all grants.rs \
-    's#\.remove(&consent_key(issuer, subject, client, resource));#.clear();#' \
+    's#self\.codes()\.consents\.remove(&key);#self.codes().consents.clear();#' \
     grant_store_contract
 
 # An add replaces what was remembered instead of adding to it (#74).
 mutant consent-add-replaces grants.rs \
-    '/fn add_consent_scopes</,/^    }$/s#^                \.or_default();$#                .or_default();\n            names.clear();#' \
+    '/fn add_consent_scopes</,/^    }$/s#^            let names = held\.consents\.entry(key)\.or_default();$#            let names = held.consents.entry(key).or_default();\n            names.clear();#' \
     grant_store_contract
 
 # An add keeps a name it already holds twice (#74).
@@ -360,7 +360,7 @@ mutant view-end-wrong grants.rs \
 
 # A jti kept to its first 255 bytes, as a VARCHAR(255) would.
 mutant jti-255 grants.rs \
-    's#held\.entry((client\.as_str()\.to_string(), jti\.to_string()))#held.entry((client.as_str().to_string(), jti.get(..255).unwrap_or(jti).to_string()))#' \
+    's#let key = AssertionDigest::of(client, jti);#let key = AssertionDigest::of(client, jti.get(..255).unwrap_or(jti));#' \
     grant_store_contract
 
 # An assertion's exp kept to whole seconds.

@@ -1,7 +1,9 @@
 //! How the SQL stores keep values (invariant 55): instants as two
 //! columns, whole seconds and nanoseconds since the epoch, with `NULL` for
-//! never; long keys as SHA-256 digests, so a 2,048-byte client id beside an
-//! issuer and a subject stays far under the btree's row limit; ids as
+//! never; long keys as SHA-256 digests (`grants::digest::key`, which every
+//! build compiles, since the memory grant store keys by it too), so a
+//! 2,048-byte client id beside an issuer and a subject stays far under the
+//! btree's row limit; ids as
 //! their UTF-8 bytes, so one holding a NUL is kept; scopes as
 //! JSON text, in the order given; a `u64` compared only for equality as
 //! its 64 bits. Nothing here is Postgres's own: the SQLite store keeps
@@ -18,8 +20,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use sha2::Digest as _;
-
+use crate::grants::digest::{key_of_bytes, Kind};
 use crate::policy::Policies;
 use crate::principal::{IssuerId, SubjectId};
 use crate::session::{SessionDigest, SessionRecord};
@@ -32,50 +33,12 @@ pub(crate) mod pending;
 #[derive(Debug)]
 pub(crate) struct Undecodable(pub(crate) &'static str);
 
-/// The kinds of key, so two ids of different kinds that are the same
-/// string are never one key: a client's share and a principal's (D57)
-/// included.
-#[derive(Debug, Clone, Copy)]
-#[repr(u8)]
-pub(crate) enum Kind {
-    Assertion = 1,
-    ClientShare = 2,
-    PrincipalShare = 3,
-    Instance = 4,
-    Client = 5,
-    Principal = 6,
-    Grant = 7,
-    Consent = 8,
-    TokenEntry = 9,
-}
-
-/// The SHA-256 of `kind` and each of `parts`, each part preceded by its
-/// length, so no two lists of parts give one key but by a collision.
-pub(crate) fn key(kind: Kind, parts: &[&str]) -> Vec<u8> {
-    let parts: Vec<&[u8]> = parts.iter().map(|part| part.as_bytes()).collect();
-    key_of_bytes(kind, &parts)
-}
-
-/// [`key`] of parts given as bytes: the byte `kind`, then each part as
-/// its length in bytes, eight bytes big-endian, and the part itself, all
-/// hashed with SHA-256. Postgres's version 3 computes the same bytes in
-/// SQL (`src/postgres/schema.rs`, `V3`).
-pub(crate) fn key_of_bytes(kind: Kind, parts: &[&[u8]]) -> Vec<u8> {
-    let mut h = sha2::Sha256::new();
-    h.update([kind as u8]);
-    for part in parts {
-        h.update((part.len() as u64).to_be_bytes());
-        h.update(part);
-    }
-    h.finalize().to_vec()
-}
-
 /// The person digest a session is kept with, from its issuer's and
 /// subject's bytes: the key the grant stores keep a principal's grants,
 /// codes and generation under (`principal_h`), so a person has one digest
 /// in every table (ADR-0021 D90, card P2). The session lookup by person
 /// reads by it, through an index, and never by the ids in the clear.
-pub(crate) fn person_key(issuer: &[u8], subject: &[u8]) -> Vec<u8> {
+pub(crate) fn person_key(issuer: &[u8], subject: &[u8]) -> [u8; 32] {
     key_of_bytes(Kind::Principal, &[issuer, subject])
 }
 
@@ -191,7 +154,7 @@ pub(crate) struct SessionColumns<'a> {
     pub(crate) digest: &'a [u8],
     pub(crate) issuer: &'a [u8],
     pub(crate) subject: &'a [u8],
-    pub(crate) person: Vec<u8>,
+    pub(crate) person: [u8; 32],
     pub(crate) expires: (i64, i32),
     pub(crate) auth: (Option<i64>, Option<i32>),
 }
@@ -372,28 +335,13 @@ mod tests {
         assert!(join(0, -1).is_err());
     }
 
-    /// A client's share and a principal's never collide, nor two lists of
-    /// parts that join to one string (D57).
-    #[test]
-    fn keys_of_other_kinds_or_other_splits_differ() {
-        assert_ne!(
-            key(Kind::ClientShare, &["https://idp.test"]),
-            key(Kind::PrincipalShare, &["https://idp.test"])
-        );
-        assert_ne!(
-            key(Kind::Consent, &["ab", "c"]),
-            key(Kind::Consent, &["a", "bc"])
-        );
-        assert_eq!(key(Kind::Client, &["c"]).len(), 32);
-    }
-
     /// The person digest is SHA-256 of the byte 6, then the issuer and
     /// the subject, each after its length as eight big-endian bytes,
     /// computed here with `ring`, not the code under test; it is the grant
-    /// stores' key of the same principal; and an issuer and subject that
-    /// join to one string are two people. The byte 6 is written into
-    /// Postgres's version 3 (`src/postgres/schema.rs`), so `Kind::Principal`
-    /// keeps it.
+    /// stores' key of the same principal, the public `SubjectDigest`; and
+    /// an issuer and subject that join to one string are two people. The
+    /// byte 6 is written into Postgres's version 3
+    /// (`src/postgres/schema.rs`), so `Kind::Principal` keeps it.
     #[test]
     fn a_person_digest_is_the_grant_stores_principal_key() {
         assert_eq!(Kind::Principal as u8, 6);
@@ -410,7 +358,11 @@ mod tests {
             let want = ring::digest::digest(&ring::digest::SHA256, &framed);
             let got = person_key(issuer.as_bytes(), subject.as_bytes());
             assert_eq!(got.as_slice(), want.as_ref(), "{issuer:?} {subject:?}");
-            assert_eq!(got, key(Kind::Principal, &[issuer, subject]));
+            assert_eq!(
+                &got,
+                crate::SubjectDigest::of(&IssuerId::new(issuer), &SubjectId::new(subject))
+                    .as_bytes()
+            );
         }
         assert_ne!(
             person_key(b"https://idp.test", b"alice"),

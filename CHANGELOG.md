@@ -8,6 +8,19 @@ release has to change.
 
 ### Added
 
+- `SubjectDigest::of(issuer, subject)`, `ConsentDigest::of(issuer,
+  subject, client, resource)` and `AssertionDigest::of(client, jti)`
+  (janiform#128; ADR-0023 D105): the digests a grant store keys a
+  subject's generation record, a remembered consent and a used
+  assertion by, public as `SessionDigest::of` is (ADR-0021 D92), each
+  with `from_bytes` and `as_bytes`. Each is SHA-256 of a kind byte (6,
+  8 and 1), then each id after its length as eight big-endian bytes:
+  the bytes the SQLite and Postgres stores already keep, so no schema
+  changes. `MemoryGrantStore` now keys the same three by them,
+  as the SQL stores do, and answers every call as before.
+- `GrantState` (`Pending`, `Active`, `Revoked`), crate-internal until
+  now, is public (janiform#128; ADR-0023 D105), so that a host's own
+  store names a grant's state as the shipped stores do.
 - `Janiform::end_sessions(actor, issuer, subject)`, answering
   `SessionsEnded { ended }` or an `EndSessionsError` (janiform#126;
   ADR-0020 D84, D85, D86). It ends every browser session of one person:
@@ -850,6 +863,12 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+
+- `AuditPoint` gains `Export` and `Import`, the points of the handle's
+  export and import (janiform#128; ADR-0023 D99), which are not built
+  yet; their `janiform::audit` events will carry `point = "export"` and
+  `point = "import"`. A host that matches `AuditPoint` exhaustively adds
+  the arms.
 
 - `AuditPoint` gains `EndSessions`, the point of
   `Janiform::end_sessions`'s record (janiform#126); a host that matches

@@ -206,7 +206,7 @@ mutant 23-one-method token.rs \
 
 # 23, store: one client's jti replays another's.
 mutant 23-store grants.rs \
-    's#held\.entry((client\.as_str()\.to_string(), jti\.to_string()))#held.entry((String::new(), jti.to_string()))#' \
+    's#let key = AssertionDigest::of(client, jti);#let key = AssertionDigest::of(\&ClientId::new(""), jti);#' \
     grant_store_contract grant_store token_model
 
 # 23, store expiry: a use kept past its exp is still a replay.

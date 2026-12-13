@@ -134,8 +134,9 @@ pub use consent::{
 pub use grants::contract::{
     grant_store_contract, ContractCaps, ContractFailure, ContractRun, ContractStores,
 };
+pub use grants::digest::{AssertionDigest, ConsentDigest, SubjectDigest};
 pub use grants::{
-    AssertionUse, CodePut, CodeRecord, CodeTake, GrantActivation, GrantId, GrantStore,
+    AssertionUse, CodePut, CodeRecord, CodeTake, GrantActivation, GrantId, GrantState, GrantStore,
     GrantStoreError, InstanceId, IssuanceBucket, IssuanceCharge, IssuanceLimit, IssuanceShare,
     MemoryGrantStore, RefreshIssue, RefreshRotation, RefreshView, Revocation, RevocationCursor,
     RevocationPage, RevokeError, SubjectRevocation, TokenDigest, ASSERTION_KEPT_AFTER_EXP,

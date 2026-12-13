@@ -72,6 +72,14 @@ pub enum AuditPoint {
     /// cannot keep a session alive, or with outcome `Error` and reason
     /// `session_store` when the session store failed part way.
     EndSessions,
+    /// The handle's export of its stores, a lookup that reads what belongs
+    /// to people (ADR-0023 D99; ADR-0020 D85). Not built yet: no call
+    /// writes a record at this point.
+    Export,
+    /// The handle's import of an export into its stores, an act that
+    /// writes (ADR-0023 D99; ADR-0020 D85). Not built yet: no call writes
+    /// a record at this point.
+    Import,
 }
 
 /// Who performed an administrative act on the handle (ADR-0020 D86). Every

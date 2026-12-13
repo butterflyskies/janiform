@@ -324,7 +324,7 @@ pub(super) const V2: &[&str] = &[
 /// the migration's transaction; nothing version 2 reads or writes changes.
 pub(super) const V3: &[&str] = &[
     // `person_h` is the digest the grant stores already key a principal
-    // under (`principal_h`, `sql_encode::key(Kind::Principal, ..)`), so a
+    // under (`principal_h`, `grants::digest::key(Kind::Principal, ..)`), so a
     // person has one digest in every table and the lookup by person reads
     // one index.
     "ALTER TABLE sessions ADD COLUMN person_h BLOB",

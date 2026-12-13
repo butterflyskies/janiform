@@ -1,15 +1,17 @@
---- a/src/grants.rs	2026-11-07 19:47:36.749615802 -0800
-+++ b/src/grants.rs	2026-11-07 19:48:36.361856750 -0800
-@@ -1852,7 +1852,7 @@
-         subject: &'a SubjectId,
+diff --git a/src/grants.rs b/src/grants.rs
+index 8753284..a3492dd 100644
+--- a/src/grants.rs
++++ b/src/grants.rs
+@@ -2077,7 +2077,7 @@ impl GrantStore for MemoryGrantStore {
          now: SystemTime,
      ) -> BoxFut<'a, Result<SubjectRevocation, GrantStoreError>> {
+         let digest = SubjectDigest::of(issuer, subject);
 -        let outcome = {
 +        let (mut entries, key) = {
              let mut held = self.codes();
              held.forget_dead_entries(now);
              let key = (issuer.as_str().to_string(), subject.as_str().to_string());
-@@ -1862,10 +1862,15 @@
+@@ -2087,10 +2087,15 @@ impl GrantStore for MemoryGrantStore {
                  .filter(|(_, g)| g.principal == key && g.state != GrantState::Revoked)
                  .map(|(id, _)| id.clone())
                  .collect();
@@ -26,7 +28,7 @@
              // A code issued before this step is never redeemed after it:
              // its take would read the new generation (invariant 45).
              // Tombstones stay, so a replay still names its grant.
-@@ -1888,12 +1893,11 @@
+@@ -2113,12 +2118,11 @@ impl GrantStore for MemoryGrantStore {
                  held.write(entry.clone());
                  entries.push(entry);
              }

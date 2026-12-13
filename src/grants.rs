@@ -21,7 +21,10 @@ use std::time::{Duration, SystemTime};
 use crate::principal::{ClientId, IssuerId, SubjectId};
 use crate::BoxFut;
 
+use self::digest::{AssertionDigest, ConsentDigest, SubjectDigest};
+
 pub(crate) mod contract;
+pub(crate) mod digest;
 
 /// How long past its `exp` a store keeps an assertion's use: 60 s, the
 /// most the clocks of instances sharing a store may differ (the
@@ -1204,22 +1207,6 @@ struct Buckets {
     shares: HashMap<IssuanceShare, SystemTime>,
 }
 
-/// A remembered consent's key: principal (issuer and subject), client and
-/// resource (D13).
-fn consent_key(
-    issuer: &IssuerId,
-    subject: &SubjectId,
-    client: &ClientId,
-    resource: &str,
-) -> (String, String, String, String) {
-    (
-        issuer.as_str().to_string(),
-        subject.as_str().to_string(),
-        client.as_str().to_string(),
-        resource.to_string(),
-    )
-}
-
 /// Sets `instance`'s instant in `map` to `at`, keeping at most
 /// [`MAX_DISPUTES`] entries: when full, the one with the earliest instant
 /// is dropped. Those are read on different clocks, so "earliest" is only
@@ -1242,8 +1229,9 @@ fn insert_capped(map: &mut HashMap<String, SystemTime>, instance: &str, at: Syst
 /// not survive a restart and is not shared between processes.
 #[derive(Debug, Default)]
 pub struct MemoryGrantStore {
-    /// Each used assertion, by client and `jti`, with its `exp`.
-    assertions: Mutex<HashMap<(String, String), SystemTime>>,
+    /// Each used assertion, by the digest of its client and `jti`, with
+    /// its `exp`.
+    assertions: Mutex<HashMap<AssertionDigest, SystemTime>>,
     /// The issuance limit's buckets. A share's is forgotten at the first
     /// charge that finds it full at the store's clock, so the map holds
     /// only shares charged within one share window, `C × T` of the share,
@@ -1308,17 +1296,18 @@ struct Codes {
     grants: HashMap<GrantId, Grant>,
     /// The grant of each refresh token the store holds, current or used.
     refresh: HashMap<TokenDigest, GrantId>,
-    /// Each subject's generation record (D12, D12a), by issuer and
-    /// subject: a subject with none is at generation 0. Kept for good,
-    /// since a generation must never go back.
-    subjects: HashMap<PrincipalKey, SubjectRecord>,
+    /// Each subject's generation record (D12, D12a), by the digest of its
+    /// issuer and subject: a subject with none is at generation 0. Kept
+    /// for good, since a generation must never go back.
+    subjects: HashMap<SubjectDigest, SubjectRecord>,
     /// The revocation list (D12): each entry with the sequence number it
     /// was written at, oldest first.
     revocations: Vec<(u64, Revocation)>,
     /// The sequence number of the last entry written.
     written: u64,
-    /// Remembered consents, by issuer, subject, client and resource.
-    consents: HashMap<(String, String, String, String), Vec<String>>,
+    /// Remembered consents, by the digest of their issuer, subject, client
+    /// and resource.
+    consents: HashMap<ConsentDigest, Vec<String>>,
 }
 
 /// A subject's generation record.
@@ -1464,11 +1453,21 @@ pub(crate) fn grant_entry(
     }
 }
 
-/// Where a grant stands (D38, D47).
+/// Where a grant stands (D38, D47). Public so that a host's own store
+/// names a grant's state as the shipped stores do (ADR-0023 D105).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GrantState {
+pub enum GrantState {
+    /// Made by [`GrantStore::take_code`] from a redeemed code, and not yet
+    /// activated. It has issued nothing, so revoking it writes no
+    /// revocation entry.
     Pending,
+    /// Moved from `Pending` by [`GrantStore::activate_grant`], which set
+    /// its `live_until` and stored its first refresh token, if any.
     Active,
+    /// Revoked, for good, by [`GrantStore::revoke_grant`],
+    /// [`GrantStore::revoke_subject`], [`GrantStore::revoke_client`] or
+    /// the reuse of a refresh token ([`RefreshRotation::Reused`]): it
+    /// never activates, and none of its refresh tokens rotates.
     Revoked,
 }
 
@@ -1715,7 +1714,7 @@ impl MemoryGrantStore {
         self.buckets().shares.keys().cloned().collect()
     }
 
-    fn assertions(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), SystemTime>> {
+    fn assertions(&self) -> std::sync::MutexGuard<'_, HashMap<AssertionDigest, SystemTime>> {
         // A panic while holding the lock cannot leave the map half-written:
         // every critical section is one call of `use_assertion`, whose
         // writes are a `retain` and one `insert`.
@@ -1733,6 +1732,7 @@ impl GrantStore for MemoryGrantStore {
         exp: SystemTime,
         now: SystemTime,
     ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>> {
+        let key = AssertionDigest::of(client, jti);
         let outcome = {
             let mut held = self.assertions();
             // Forget a use only once `exp` plus the allowance has passed on
@@ -1744,7 +1744,7 @@ impl GrantStore for MemoryGrantStore {
                     .checked_add(ASSERTION_KEPT_AFTER_EXP)
                     .is_none_or(|end| end > now)
             });
-            match held.entry((client.as_str().to_string(), jti.to_string())) {
+            match held.entry(key) {
                 // A use whose `exp` is after `now` is live: a replay.
                 std::collections::hash_map::Entry::Occupied(slot) if *slot.get() > now => {
                     AssertionUse::Replayed
@@ -1890,7 +1890,10 @@ impl GrantStore for MemoryGrantStore {
                         // The generation is read in the take's own step,
                         // so the take and a `revoke_subject` are ordered
                         // by this lock (D12).
-                        let generation = held.subjects.get(&principal).map_or(0, |s| s.generation);
+                        let generation = held
+                            .subjects
+                            .get(&SubjectDigest::of(&rec.issuer, &rec.subject))
+                            .map_or(0, |s| s.generation);
                         held.grants.insert(
                             grant.clone(),
                             Grant {
@@ -2057,12 +2060,10 @@ impl GrantStore for MemoryGrantStore {
         subject: &'a SubjectId,
         live_until: SystemTime,
     ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+        let key = SubjectDigest::of(issuer, subject);
         let generation = {
             let mut held = self.codes();
-            let rec = held
-                .subjects
-                .entry((issuer.as_str().to_string(), subject.as_str().to_string()))
-                .or_default();
+            let rec = held.subjects.entry(key).or_default();
             rec.live_until = Some(rec.live_until.map_or(live_until, |u| u.max(live_until)));
             rec.generation
         };
@@ -2075,6 +2076,7 @@ impl GrantStore for MemoryGrantStore {
         subject: &'a SubjectId,
         now: SystemTime,
     ) -> BoxFut<'a, Result<SubjectRevocation, GrantStoreError>> {
+        let digest = SubjectDigest::of(issuer, subject);
         let outcome = {
             let mut held = self.codes();
             held.forget_dead_entries(now);
@@ -2098,7 +2100,7 @@ impl GrantStore for MemoryGrantStore {
                 }
                 CodeSlot::Redeemed { .. } => true,
             });
-            let rec = held.subjects.entry(key).or_default();
+            let rec = held.subjects.entry(digest).or_default();
             rec.generation += 1;
             let rec = *rec;
             if let Some(until) = rec.live_until.filter(|until| now < *until) {
@@ -2195,11 +2197,8 @@ impl GrantStore for MemoryGrantStore {
         client: &'a ClientId,
         resource: &'a str,
     ) -> BoxFut<'a, Result<Option<Vec<String>>, GrantStoreError>> {
-        let got = self
-            .codes()
-            .consents
-            .get(&consent_key(issuer, subject, client, resource))
-            .cloned();
+        let key = ConsentDigest::of(issuer, subject, client, resource);
+        let got = self.codes().consents.get(&key).cloned();
         Box::pin(async move { Ok(got) })
     }
 
@@ -2211,10 +2210,8 @@ impl GrantStore for MemoryGrantStore {
         resource: &'a str,
         scope: &'a [String],
     ) -> BoxFut<'a, Result<(), GrantStoreError>> {
-        self.codes().consents.insert(
-            consent_key(issuer, subject, client, resource),
-            scope.to_vec(),
-        );
+        let key = ConsentDigest::of(issuer, subject, client, resource);
+        self.codes().consents.insert(key, scope.to_vec());
         Box::pin(async move { Ok(()) })
     }
 
@@ -2226,14 +2223,12 @@ impl GrantStore for MemoryGrantStore {
         resource: &'a str,
         scope: &'a [String],
     ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+        let key = ConsentDigest::of(issuer, subject, client, resource);
         {
             // Read and written under one lock: a revocation is ordered
             // wholly before or after it (#74).
             let mut held = self.codes();
-            let names = held
-                .consents
-                .entry(consent_key(issuer, subject, client, resource))
-                .or_default();
+            let names = held.consents.entry(key).or_default();
             for s in scope {
                 if !names.contains(s) {
                     names.push(s.clone());
@@ -2250,9 +2245,8 @@ impl GrantStore for MemoryGrantStore {
         client: &'a ClientId,
         resource: &'a str,
     ) -> BoxFut<'a, Result<(), GrantStoreError>> {
-        self.codes()
-            .consents
-            .remove(&consent_key(issuer, subject, client, resource));
+        let key = ConsentDigest::of(issuer, subject, client, resource);
+        self.codes().consents.remove(&key);
         Box::pin(async move { Ok(()) })
     }
 }
@@ -2268,7 +2262,7 @@ mod tests {
     fn holds(store: &MemoryGrantStore, client: &str, jti: &str) -> bool {
         store
             .assertions()
-            .contains_key(&(client.to_string(), jti.to_string()))
+            .contains_key(&AssertionDigest::of(&ClientId::new(client), jti))
     }
 
     /// `revoke_token` forgets the entries dead at its `now`, as the other
@@ -2550,6 +2544,96 @@ mod tests {
             again.client_grant_cap(),
             7,
             "a later with_caps keeps the client cap"
+        );
+    }
+
+    /// Keyed by digests (ADR-0023 D105), the memory store still tells
+    /// apart every pair of ids it told apart when it keyed by the ids: a
+    /// subject at two issuers, an issuer and subject that join to one
+    /// string, a consent differing in any one of its four ids, and an
+    /// assertion's `jti` at two clients or split differently between
+    /// client and `jti`. Each control is the same ids again, which find
+    /// what was written.
+    #[tokio::test]
+    async fn digest_keys_keep_every_identity_the_ids_kept_apart() {
+        let store = MemoryGrantStore::default();
+        let t = at(2_000_000_000);
+        let live = at(2_000_000_600);
+        let (a, b) = (
+            IssuerId::new("https://a.test"),
+            IssuerId::new("https://b.test"),
+        );
+        let grace = SubjectId::new("grace");
+
+        // A subject's generation, at two issuers and across a joined split.
+        let revoked = store.revoke_subject(&a, &grace, t).await.unwrap();
+        assert_eq!(revoked.generation, 1);
+        assert_eq!(store.issue_service(&a, &grace, live).await.unwrap(), 1);
+        assert_eq!(store.issue_service(&b, &grace, live).await.unwrap(), 0);
+        let joined = (IssuerId::new("https://a.testg"), SubjectId::new("race"));
+        assert_eq!(
+            store
+                .issue_service(&joined.0, &joined.1, live)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // A consent, under each of its four ids.
+        let app = ClientId::new("https://app.test/client");
+        let read = vec!["read".to_string()];
+        store
+            .put_consent(&a, &grace, &app, "https://api.test/", &read)
+            .await
+            .unwrap();
+        let other_client = ClientId::new("https://other.test/client");
+        for (issuer, subject, client, resource) in [
+            (&b, &grace, &app, "https://api.test/"),
+            (&a, &SubjectId::new("ada"), &app, "https://api.test/"),
+            (&a, &grace, &other_client, "https://api.test/"),
+            (&a, &grace, &app, "https://api.test/other"),
+            (&joined.0, &joined.1, &app, "https://api.test/"),
+        ] {
+            assert_eq!(
+                store
+                    .consent(issuer, subject, client, resource)
+                    .await
+                    .unwrap(),
+                None,
+                "{issuer:?} {subject:?} {client:?} {resource:?}"
+            );
+        }
+        store
+            .revoke_consent(&a, &grace, &app, "https://api.test/other")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .consent(&a, &grace, &app, "https://api.test/")
+                .await
+                .unwrap(),
+            Some(read),
+            "another resource's revocation leaves this consent"
+        );
+
+        // A used assertion, at two clients and across a joined split.
+        let exp = at(2_000_000_060);
+        for (client, jti) in [("ab", "c"), ("a", "bc"), ("other", "c")] {
+            assert_eq!(
+                store
+                    .use_assertion(&ClientId::new(client), jti, exp, t)
+                    .await
+                    .unwrap(),
+                AssertionUse::Fresh,
+                "{client:?} {jti:?}"
+            );
+        }
+        assert_eq!(
+            store
+                .use_assertion(&ClientId::new("ab"), "c", exp, t)
+                .await
+                .unwrap(),
+            AssertionUse::Replayed
         );
     }
 }

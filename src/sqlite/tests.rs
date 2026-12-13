@@ -16,7 +16,8 @@
 //! version 2 migrates to 3, and each session it held is given its
 //! person digest, as an independent oracle computes it; a file at
 //! version 3 migrates to 4 and every row it held is as it was
-//! (ADR-0021 D91).
+//! (ADR-0021 D91); a subject, a consent and a used assertion are kept
+//! under the public digests of their ids (ADR-0023 D105).
 //! The cases a host's view reaches are in `tests/sqlite_store.rs`.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
@@ -29,7 +30,10 @@ use sqlx::AssertSqlSafe;
 use super::*;
 use crate::grants::contract::{ContractCaps, ContractStores};
 use crate::keys::{KeyState, SigningKey};
-use crate::{GrantStore, IssuerId, KeyRing, SigningKeyStore, SubjectId};
+use crate::{
+    AssertionDigest, AssertionUse, ClientId, ConsentDigest, GrantStore, IssuerId, KeyRing,
+    SigningKeyStore, SubjectDigest, SubjectId,
+};
 
 /// The connection deadline the contract stores open with. A racing case
 /// waits for the connection behind the other caller, and on a loaded runner
@@ -1028,6 +1032,63 @@ async fn a_negative_generation_is_an_error_at_issue_and_revoke() {
     store.close().await.unwrap();
 }
 
+/// Every key column `sql` answers on `store`'s connection.
+async fn keys(store: &SqliteStore, sql: &'static str) -> Vec<Vec<u8>> {
+    let mut state = store.db.state.lock().await;
+    let conn = state.conn.as_mut().expect("the store is open");
+    sqlx::query_scalar(sql).fetch_all(&mut *conn).await.unwrap()
+}
+
+/// The rows a subject's generation record, a remembered consent and a
+/// used assertion are written under hold the public `SubjectDigest`,
+/// `ConsentDigest` and `AssertionDigest` of the same ids, byte for byte,
+/// so an export can carry the one form every store keeps (ADR-0023 D100,
+/// D105). With the digests' framing pinned by an independent oracle in
+/// `grants::digest`, this is also what shows the stored bytes did not
+/// change when the key left `sql_encode`.
+#[tokio::test]
+async fn a_subject_a_consent_and_an_assertion_are_kept_under_the_public_digests() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let grants = store.grant_store();
+    let issuer = IssuerId::new("https://idp.test");
+    let subject = SubjectId::new("grace");
+    let client = ClientId::new("https://app.test/client");
+    let resource = "https://api.test/";
+    let t = at(2_000_000_000);
+    grants
+        .issue_service(&issuer, &subject, at(2_000_000_600))
+        .await
+        .unwrap();
+    grants
+        .put_consent(&issuer, &subject, &client, resource, &["read".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(
+        grants
+            .use_assertion(&client, "jti-1", at(2_000_000_060), t)
+            .await
+            .unwrap(),
+        AssertionUse::Fresh
+    );
+
+    assert_eq!(
+        keys(&store, "SELECT principal_h FROM subjects").await,
+        vec![SubjectDigest::of(&issuer, &subject).as_bytes().to_vec()]
+    );
+    assert_eq!(
+        keys(&store, "SELECT key FROM consents").await,
+        vec![ConsentDigest::of(&issuer, &subject, &client, resource)
+            .as_bytes()
+            .to_vec()]
+    );
+    assert_eq!(
+        keys(&store, "SELECT key FROM assertions").await,
+        vec![AssertionDigest::of(&client, "jti-1").as_bytes().to_vec()]
+    );
+    store.close().await.unwrap();
+}
+
 /// Whether `bytes` holds `text` anywhere.
 fn holds(bytes: &[u8], text: &str) -> bool {
     bytes.windows(text.len()).any(|w| w == text.as_bytes())
@@ -1426,7 +1487,7 @@ async fn a_file_at_version_2_migrates_to_3_and_its_sessions_get_their_person() {
                 String::from_utf8(issuer).unwrap(),
                 String::from_utf8(subject).unwrap(),
             );
-            assert_eq!(grants::principal_key(&issuer, &subject), want);
+            assert_eq!(want, grants::principal_key(&issuer, &subject));
         }
     }
     let sessions = store.session_store();

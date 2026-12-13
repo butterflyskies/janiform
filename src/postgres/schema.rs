@@ -303,7 +303,7 @@ pub(super) const V2: &[&str] = &[
 ];
 
 /// The person digest of a session's `issuer` and `subject` columns, in
-/// SQL: SHA-256 of the byte 6 (`sql_encode::Kind::Principal`), then each
+/// SQL: SHA-256 of the byte 6 (`grants::digest::Kind::Principal`), then each
 /// column's length in bytes as eight big-endian bytes (`int8send`) and its
 /// bytes, which is `sql_encode::person_key`. Every function is
 /// `pg_catalog`'s, named so (`migrate` runs with `search_path =
@@ -329,7 +329,7 @@ pub(super) const PERSON_KEY_SQL: &str = person_key_sql!();
 /// nothing version 2 reads or writes changes.
 pub(super) const V3: &[&str] = &[
     // `person_h` is the digest the grant stores already key a principal
-    // under (`principal_h`, `sql_encode::key(Kind::Principal, ..)`), so a
+    // under (`principal_h`, `grants::digest::key(Kind::Principal, ..)`), so a
     // person has one digest in every table and the lookup by person reads
     // one index.
     "ALTER TABLE $S.sessions ADD COLUMN person_h bytea",

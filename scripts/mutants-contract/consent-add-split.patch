@@ -1,22 +1,20 @@
+diff --git a/src/grants.rs b/src/grants.rs
+index 8753284..3894d83 100644
 --- a/src/grants.rs
 +++ b/src/grants.rs
-@@ -2055,21 +2055,18 @@
-         resource: &'a str,
+@@ -2224,18 +2224,17 @@ impl GrantStore for MemoryGrantStore {
          scope: &'a [String],
      ) -> BoxFut<'a, Result<(), GrantStoreError>> {
+         let key = ConsentDigest::of(issuer, subject, client, resource);
 -        {
 -            // Read and written under one lock: a revocation is ordered
 -            // wholly before or after it (#74).
 -            let mut held = self.codes();
--            let names = held
--                .consents
--                .entry(consent_key(issuer, subject, client, resource))
--                .or_default();
+-            let names = held.consents.entry(key).or_default();
 -            for s in scope {
 -                if !names.contains(s) {
 -                    names.push(s.clone());
 -                }
-+        let key = consent_key(issuer, subject, client, resource);
 +        let mut names = self.codes().consents.get(&key).cloned().unwrap_or_default();
 +        for s in scope {
 +            if !names.contains(s) {
