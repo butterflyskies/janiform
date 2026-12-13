@@ -45,10 +45,9 @@ working cookie (ADR-0021 D92). A session is kept until it is revoked
 (logout) or replaced; nothing forgets an expired one yet, so the
 `sessions` table grows by one row per sign-in. Every authenticated
 request loads its session, and takes its turn on the one connection
-with every other call. A person's sessions are found by
-`SessionStore::sessions_of(issuer, subject)`, which answers their
-digests, each of which `revoke` ends; `revoke_subject` does not end
-them (see [multi-instance.md, "Revoke a person"](multi-instance.md#revoke-a-person)).
+with every other call. `Janiform::end_sessions(actor, issuer, subject)`
+ends every session of one person and writes its audit record;
+`revoke_subject` does not end them (see [multi-instance.md, "Revoke a person"](multi-instance.md#revoke-a-person)).
 
 **Policies.** The file holds the two Cedar sources of the set in force,
 and a generation. `PolicyStore::replace(set)` on a store from

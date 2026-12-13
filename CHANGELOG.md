@@ -8,6 +8,23 @@ release has to change.
 
 ### Added
 
+- `Janiform::end_sessions(actor, issuer, subject)`, answering
+  `SessionsEnded { ended }` or an `EndSessionsError` (janiform#126;
+  ADR-0020 D84, D85, D86). It ends every browser session of one person:
+  one `SessionStore::sessions_of` read, then a `revoke` of each digest.
+  It needs no authorization server. Under `AuditMode::Required` it
+  writes exactly one `AuditPoint::EndSessions` record per call, naming
+  the act `end_sessions`, the actor (asserted) and the person: outcome
+  `Ok` after the revokes, or `Error` with reason `session_store` when the
+  store fails. `EndSessionsError::Store` and
+  `EndSessionsError::AuditUnacknowledged` both carry how many sessions
+  were ended; a failed write never undoes the revokes and does not
+  consult `OnAuditFailure`. A repeat ends nothing the first ended, but
+  does end any session the person signed in with since. Its
+  `janiform::audit` event carries `point = "end_sessions"`, `ended`, and
+  `revoke_subject`'s subject, issuer, act and actor fields. The
+  multi-instance runbook's "Revoke a person" now calls it beside
+  `revoke_subject`.
 - `Actor` and `ActorEvidence` (janiform#143; ADR-0020 D86). An `Actor` is
   who performed an administrative act: a person, `Actor::Person(Principal)`,
   or the host itself, `Actor::Host(label)`, under a short `&'static str`
@@ -833,6 +850,10 @@ release has to change.
   tracing stream and the sink agree about what the browser got.
 
 ### Breaks
+
+- `AuditPoint` gains `EndSessions`, the point of
+  `Janiform::end_sessions`'s record (janiform#126); a host that matches
+  it exhaustively adds the arm.
 
 - Every administrative act on the handle takes an `Actor` and names it in
   its audit record (janiform#143; ADR-0020 D86, decided: the actor is

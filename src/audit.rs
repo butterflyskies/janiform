@@ -66,6 +66,12 @@ pub enum AuditPoint {
     /// [`crate::Janiform::rotate_signing_key`] (ADR-0014; ADR-0020 D86).
     /// It is written after the rotation, so a failing sink cannot undo it.
     RotateSigningKey,
+    /// The host's own ending of every session of one person,
+    /// [`crate::Janiform::end_sessions`] (janiform#126; ADR-0020 D85,
+    /// D86). Written after the revokes with outcome `Ok`, so a failing sink
+    /// cannot keep a session alive, or with outcome `Error` and reason
+    /// `session_store` when the session store failed part way.
+    EndSessions,
 }
 
 /// Who performed an administrative act on the handle (ADR-0020 D86). Every

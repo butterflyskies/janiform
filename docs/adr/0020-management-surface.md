@@ -1,8 +1,8 @@
 # ADR-0020: The management surface: every administrative act goes through the handle, names its actor, and is audited
 
 ## Status
-Proposed (janiform#90, card F1). D86 is built (janiform#143, card P3);
-the rest is not. janiform#90 organizes the
+Proposed (janiform#90, card F1). D86 is built (janiform#143, card P3),
+and `end_sessions` (janiform#126, below); the rest is not. janiform#90 organizes the
 missing base functionality, and this is the first of the two
 foundations the other cards rest on. It put four choices, and they
 are made: three on 2026-11-12 (janiform#91, comments 17574, 17576 and
@@ -23,6 +23,24 @@ rotated, its `audit` carrying the write's outcome: a failed write is not
 an error, so no retry rotates twice. D85's other points for these two
 acts (a record of failure, the result carried in the error, the
 named-state forms) are not part of it.
+
+`end_sessions` as built (janiform#126): a third act on the handle, which
+ends every session of one person and needs no authorization server.
+It holds D84 (the store's `sessions_of` and `revoke` write no record;
+the handle's call does) and D85 points 2 to 5, but **departs from point
+1**: the store is read once (`sessions_of`, one consistent read) and
+then each digest is revoked as its own step, so there is no one atomic
+write, and a store failure part way leaves the earlier sessions ended.
+`EndSessionsError::Store { ended, .. }` reports how many, and calling
+again ends what is left. An atomic form would need a new `SessionStore`
+method that revokes a person's sessions in one step; it is not built.
+For the rest: the instance keeps no session copy to update (2); under
+`AuditMode::Required` it writes one `EndSessions` record per call, `Ok`
+after the revokes or `Error` (reason `session_store`) on a store
+failure, and both `EndSessionsError::Store` and `AuditUnacknowledged`
+carry the count ended (3); its documentation says it is relative to
+now: a repeat changes nothing for sessions already ended but ends any
+made since (4); the record names act and actor (5).
 
 ## Context
 `docs/design.md` said, until this change: "janiform is planned to have a management API of

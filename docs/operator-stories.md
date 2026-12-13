@@ -228,22 +228,25 @@ ends, and which access remains possible.
 revocation, by a client's `/revoke` or a store-direct
 `GrantStore::revoke_grant`, ends that OAuth grant. `revoke_subject`
 revokes a person's existing janiform grants and tokens; it does not end
-their browser sessions, and a new sign-in after it passes. A host ends a
-person's sessions on the session store: `sessions_of(issuer, subject)`
-answers their digests and `revoke` ends each, on every instance from its
-next request (ADR-0021 D90). Store-direct calls write no audit record and
-are not one step with `revoke_subject`; a grant revoked on the store
+their browser sessions, and a new sign-in after it passes.
+`end_sessions(actor, issuer, subject)` on the handle ends a person's
+sessions, on every instance from its next request, and writes one audit
+record (janiform#126; ADR-0021 D90). It needs no authorization server,
+and it is not one step with `revoke_subject`: grants and sessions are two
+stores with no shared transaction, so a host makes both calls. Store-direct
+calls write no audit record; a grant revoked on the store
 reaches validators through polling. Tokens an external issuer issued are a
 separate scope. No janiform call blocks a person's future sign-in: remove
 them at the provider, and never advertise subject revocation as an
 account-disable switch.
 
-**Decided, unbuilt:** grants and sessions get methods on the `Janiform`
-handle, each naming its actor (ADR-0020 choices 1 and 2).
+**Decided, partly built:** grants and sessions get methods on the
+`Janiform` handle, each naming its actor (ADR-0020 choices 1 and 2).
+`revoke_subject` and `end_sessions` are built; revoking a single grant or
+a single session on the handle is not.
 
-**Proposed:** revoking a grant and a session as audited handle acts
-(ADR-0020 D84, D85; card P3); ending a person's sessions as an audited act
-of its own, apart from revoking their grants (ADR-0021 status note, #126).
+**Proposed:** revoking a single grant and a single session as audited
+handle acts (ADR-0020 D84, D85; card P3).
 
 **Evidence:** [ADR-0005](adr/0005-oidc-routes-and-login-state.md),
 [runbook: revoke a person](runbooks/multi-instance.md#revoke-a-person),

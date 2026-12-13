@@ -99,6 +99,45 @@ pub enum StoreError {
     Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
+/// The sessions [`crate::Janiform::end_sessions`] ended (janiform#126).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "`ended` says how many sessions the call ended"]
+pub struct SessionsEnded {
+    /// How many sessions this call revoked: every one the session store
+    /// answered for the person in its one read.
+    pub ended: usize,
+}
+
+/// A host's [`crate::Janiform::end_sessions`] failed (janiform#126).
+#[derive(Debug, thiserror::Error)]
+pub enum EndSessionsError {
+    /// The session store failed, at the lookup or at one revoke. The first
+    /// `ended` sessions it answered are ended and the rest may not be; a
+    /// call again ends what is left. Its `EndSessions` record, outcome
+    /// `Error`, was written under [`crate::AuditMode::Required`], whether
+    /// or not the sink acknowledged it.
+    #[error("session store failed after ending {ended} sessions")]
+    Store {
+        /// How many sessions were ended before the store failed.
+        ended: usize,
+        /// The store's error.
+        #[source]
+        source: StoreError,
+    },
+    /// Every session was ended, and the `EndSessions` record was not
+    /// acknowledged under [`crate::AuditMode::Required`]. The write follows
+    /// the revokes and never undoes them (ADR-0020 D85, point 3), so there
+    /// is nothing to retry for.
+    #[error("{ended} sessions were ended, and the audit record was not acknowledged")]
+    AuditUnacknowledged {
+        /// How many sessions were ended.
+        ended: usize,
+        /// The sink's error.
+        #[source]
+        source: crate::audit::AuditError,
+    },
+}
+
 /// Host-supplied session storage, keyed by [`SessionDigest`]: no method
 /// takes or answers a session id (ADR-0021 D92).
 ///

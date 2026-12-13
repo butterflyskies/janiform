@@ -245,9 +245,8 @@ person's browser sessions: on the shipped session store each sign-in
 writes a row with their issuer and subject in the clear, kept until
 that session's logout, or for good when they never log out, since
 nothing deletes an expired session yet (#123). To end and erase them,
-call `sessions_of(issuer, subject)` on the session store and `revoke`
-each digest it answers: on the shipped stores `revoke` deletes the
-row. Policy sources are
+call `end_sessions(actor, issuer, subject)` on the handle: on the
+shipped stores each revoke deletes the row. Policy sources are
 kept as written, so a policy that names a subject keeps that name in
 the `policies` row until the next replacement. Janiform has no call
 that erases a person; WAL, replicas, backups and logs keep what they
@@ -409,30 +408,38 @@ provider's own controls (below).
 
 It does not end their browser sessions: `revoke_subject` does not touch
 the session store, and on the shipped stores a restart no longer ends
-them either. End them through the session store the host gave
-`Janiform::new` (`sessions` below), after `revoke_subject`:
+them either. End them with a second call on the handle,
+`end_sessions(actor, issuer, subject)`, which needs no authorization
+server:
 
 ```rust
-for digest in sessions.sessions_of(&issuer, &subject).await? {
-    sessions.revoke(digest).await?;
-}
+jf.revoke_subject(&actor, &issuer, &subject).await?;
+let ended = jf.end_sessions(&actor, &issuer, &subject).await?;
 ```
 
-`sessions_of` answers the digests of every session of that person, by
-issuer and subject together, in one read (ADR-0021 D90, card P2), and
-each `revoke` ends one on every instance from its next request, since
-each request loads its session from the store. Three things to know:
+`end_sessions` reads the digests of every session of that person, by
+issuer and subject together, with `sessions_of`, in one read (ADR-0021
+D90, card P2), and revokes each; each ends on every instance from its
+next request, since each request loads its session from the store. It
+answers how many it ended (janiform#126). Four things to know:
 
-- the calls are on the store, not the handle, so they write no `Revoke`
-  audit record: record the act in the host's own trail (ADR-0020,
-  fact 1);
-- they are not one step with `revoke_subject`, nor with each other: a
-  sign-in that lands after the lookup keeps its session, as any sign-in
-  after `revoke_subject` passes (above). To keep a person out, remove
-  them at the provider first;
-- if a `revoke` fails part way, the sessions before it are ended and
-  the rest are not. The loop is safe to run again: a digest already
-  revoked is not answered, and revoking one changes nothing.
+- under `AuditMode::Required` it writes one `EndSessions` record per
+  call, naming the act, the actor and the person: outcome `Ok` after the
+  revokes, or `Error`, reason `session_store`, when the store failed.
+  Calling `sessions_of` and `revoke` on the store yourself ends the same
+  sessions and writes no record (ADR-0020 D84);
+- the two calls are on separate stores with no shared transaction, and
+  neither is one step with a sign-in: a sign-in that lands after the
+  lookup keeps its session, as any sign-in after `revoke_subject` passes
+  (above). To keep a person out, remove them at the provider first;
+- if the store fails part way, `EndSessionsError::Store` carries how
+  many were ended, and the rest may not be. Calling again ends what is
+  left: a digest already revoked is not answered, and revoking one
+  changes nothing. A repeat also ends any session the person signed in
+  with since the first call: it ends every session of theirs as of now;
+- `EndSessionsError::AuditUnacknowledged` means every session was ended
+  and the record was not acknowledged, and carries how many: there is
+  nothing to call again for.
 
 ### Revoke one OAuth grant
 

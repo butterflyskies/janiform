@@ -176,7 +176,10 @@ pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOUR
 pub use revocations::{RevocationRefresher, RevocationsError};
 pub use scopes::{DefaultScopes, Scope, ScopeError, Scopes};
 pub use session::contract::session_store_contract;
-pub use session::{MemorySessionStore, SessionDigest, SessionRecord, SessionStore, StoreError};
+pub use session::{
+    EndSessionsError, MemorySessionStore, SessionDigest, SessionRecord, SessionStore,
+    SessionsEnded, StoreError,
+};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
     SqliteConfig, SqliteError, SqliteGrantStore, SqlitePendingStore, SqlitePolicyStore,
@@ -630,10 +633,8 @@ impl Janiform {
     /// revoked, as the host asserted it (ADR-0020 D86).
     ///
     /// It does not end the person's browser sessions: it never calls the
-    /// session store. A host that wants them ended finds them with
-    /// [`SessionStore::sessions_of`] and revokes each digest on the
-    /// session store itself, which writes no audit record (ADR-0021 D90;
-    /// ADR-0020, fact 1).
+    /// session store. [`Janiform::end_sessions`] does, as a call of its
+    /// own: the two stores share no transaction.
     ///
     /// # Errors
     ///
@@ -700,6 +701,132 @@ impl Janiform {
                 .map_err(RevokeError::AuditUnacknowledged)?;
         }
         Ok(())
+    }
+
+    /// Ends every browser session of the person `issuer` and `subject`, on
+    /// every instance that shares the session store, for example when a
+    /// person is deprovisioned (janiform#126; ADR-0020 D84, D85). It reads
+    /// the person's sessions with [`SessionStore::sessions_of`], one
+    /// consistent read, and revokes each digest it answered. Every instance
+    /// refuses each of them from its next request, since each request loads
+    /// its session from the store. It needs no authorization server: it
+    /// calls the session store only, and touches no grant or token;
+    /// [`Janiform::revoke_subject`] revokes those, as a separate call with
+    /// no shared transaction.
+    ///
+    /// This instance holds no copy of any session (ADR-0020 D85, point 2):
+    /// the principal layer and the logout route load each session from the
+    /// store, so there is nothing in process to update.
+    ///
+    /// Under [`AuditMode::Required`] the act is recorded whichever way it
+    /// went (D85, point 3): one `EndSessions` record per call, naming the
+    /// act `end_sessions`, `actor` as the host asserted it (D86), and the
+    /// person as `subject` and `issuer`. On success it is written after
+    /// the revokes, outcome `Ok`, and a failed write never undoes them. On
+    /// a store failure it is outcome `Error`, reason `session_store`. Not
+    /// an HTTP route, so no `OnAuditFailure` is asked. Calling
+    /// [`SessionStore::revoke`] on the store directly ends a session too,
+    /// but writes no record (D84).
+    ///
+    /// A repeat never undoes the first call, and changes nothing for the
+    /// sessions the first ended: the store no longer answers them, and
+    /// revoking a revoked digest changes nothing. But it is relative to
+    /// now, not a named-state act (D85, point 4): a repeat also ends every
+    /// session the person signed in with since the first call. It ends
+    /// every session of this person as of when it runs. A sign-in that
+    /// lands after the lookup keeps its session; to keep a person out,
+    /// remove them at the upstream provider first.
+    ///
+    /// # Errors
+    ///
+    /// [`EndSessionsError::Store`] when the session store fails, at the
+    /// lookup or at a revoke, carrying how many sessions were ended before
+    /// it; calling again ends what is left.
+    /// [`EndSessionsError::AuditUnacknowledged`] when every session was
+    /// ended and the record was not acknowledged, carrying how many: that
+    /// is no reason to call again.
+    pub async fn end_sessions(
+        &self,
+        actor: &Actor,
+        issuer: &IssuerId,
+        subject: &SubjectId,
+    ) -> Result<SessionsEnded, EndSessionsError> {
+        const ACT: &str = "end_sessions";
+        let mut ended = 0;
+        let failed = match self.sessions.sessions_of(issuer, subject).await {
+            Ok(digests) => {
+                let mut failed = None;
+                for digest in digests {
+                    if let Err(err) = self.sessions.revoke(digest).await {
+                        failed = Some(err);
+                        break;
+                    }
+                    ended += 1;
+                }
+                failed
+            }
+            Err(err) => Some(err),
+        };
+        let outcome = if let Some(source) = failed {
+            tracing::error!(
+                target: "janiform::audit",
+                point = "end_sessions",
+                outcome = "error",
+                reason = "session_store",
+                subject = subject.as_str(),
+                issuer = issuer.as_str(),
+                ended,
+                act = ACT,
+                actor_subject = actor.subject(),
+                actor_issuer = actor.issuer(),
+                actor_host = actor.host(),
+                actor_evidence = ActorEvidence::Asserted.as_str(),
+            );
+            Err(source)
+        } else {
+            tracing::info!(
+                target: "janiform::audit",
+                point = "end_sessions",
+                outcome = "ok",
+                subject = subject.as_str(),
+                issuer = issuer.as_str(),
+                ended,
+                act = ACT,
+                actor_subject = actor.subject(),
+                actor_issuer = actor.issuer(),
+                actor_host = actor.host(),
+                actor_evidence = ActorEvidence::Asserted.as_str(),
+            );
+            Ok(())
+        };
+        // Revoke, then write: the record follows the revokes and a failed
+        // write never undoes them.
+        let audit = match &self.audit {
+            AuditMode::Required { sink, .. } => {
+                let (rec_outcome, reason) = if outcome.is_ok() {
+                    (AuditOutcome::Ok, None)
+                } else {
+                    (AuditOutcome::Error, Some("session_store"))
+                };
+                let mut rec = AuditRecord::asserted_act(
+                    AuditPoint::EndSessions,
+                    rec_outcome,
+                    self.clock.now(),
+                    ACT,
+                    actor,
+                );
+                rec.reason = reason;
+                rec.subject = Some(subject.clone());
+                rec.issuer = Some(issuer.clone());
+                sink.write(rec).await
+            }
+            AuditMode::DiagnosticOnly => Ok(()),
+        };
+        match (outcome, audit) {
+            (Err(source), _) => Err(EndSessionsError::Store { ended, source }),
+            (Ok(()), Err(source)) => Err(EndSessionsError::AuditUnacknowledged { ended, source }),
+            (Ok(()), Ok(())) => Ok(SessionsEnded { ended }),
+        }
     }
 
     /// The driver of this handle's revocation list (#71, Decision 1),

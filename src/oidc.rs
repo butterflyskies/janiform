@@ -538,6 +538,7 @@ fn trace(point: AuditPoint, outcome: Outcome, who: Option<&Principal>) {
         AuditPoint::Authorize => "authorize",
         AuditPoint::Revoke => "revoke",
         AuditPoint::RotateSigningKey => "rotate_signing_key",
+        AuditPoint::EndSessions => "end_sessions",
     };
     let subject = who.map(|p| p.subject.as_str());
     let issuer = who.map(|p| p.issuer.as_str());
