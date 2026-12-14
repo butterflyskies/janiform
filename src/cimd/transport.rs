@@ -597,8 +597,17 @@ impl Transport for HttpTransport {
 /// The server below speaks just enough HTTP/1.1 to script each case; the
 /// resolver answers what each test tells it, and counts its calls.
 ///
-/// Time: these bounds are real time, since the fetch's timeouts are, so
-/// each is short (a second) and every timing assertion has a wide margin.
+/// Time: the fetch's timeouts are tokio timers, so each bound is short (a
+/// second) and every timing assertion has a wide margin. The four tests that
+/// assert an elapsed time run on a paused tokio clock and measure with
+/// `tokio::time::Instant` (#68): a stalled runner then costs no virtual
+/// time, so a bound fails only if the transport waited on its timers past
+/// it, which is what it proves. Their server runs on the test's own
+/// runtime and the resolver answers at once, so the only real waits are
+/// loopback I/O, which tokio does not treat as idle once its readiness is
+/// reported. `content_length_over_the_cap_is_refused_unread` is the one
+/// that an unreported read could still turn into `Timeout`; if it ever
+/// does, put that test back on the real clock rather than widen a bound.
 ///
 /// Mutants to record once the transport is built: the cap checked only
 /// on `Content-Length` (`chunked_over_the_cap_is_refused`); the name
@@ -1031,14 +1040,14 @@ mod tests {
         assert_eq!(got, Err(FetchError::TooLarge));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn content_length_over_the_cap_is_refused_unread() {
         // The head promises more than the cap and the body never comes:
         // only a transport that trusts the head's length answers before
         // its timeout.
         let head = format!("HTTP/1.1 200 OK\r\n{JSON}\r\nContent-Length: 100000\r\n\r\n");
         let s = Server::start(Script::ThenHang(head.into_bytes())).await;
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let got = transport(Scripted::loopback())
             .fetch(&s.url("/client"))
             .await;
@@ -1084,7 +1093,7 @@ mod tests {
         assert_eq!(got.body, body);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_body_hits_the_total_timeout() {
         // 40 bytes, one each 100 ms: four seconds, against a total of one.
         let body = json_of(40);
@@ -1095,7 +1104,7 @@ mod tests {
             Duration::from_millis(100),
         ))
         .await;
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let got = transport(Scripted::loopback())
             .fetch(&s.url("/client"))
             .await;
@@ -1107,10 +1116,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn hung_before_headers_hits_the_timeout() {
         let s = Server::start(Script::Hang).await;
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let got = transport(Scripted::loopback())
             .fetch(&s.url("/client"))
             .await;
@@ -1327,7 +1336,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_connect_timeout_ends_a_fetch_that_never_connects() {
         // The connect timeout, the lookup included, and not the total one,
         // ends a fetch that gets no connection: 300 ms against a total of
@@ -1337,7 +1346,7 @@ mod tests {
             connect: Duration::from_millis(300),
             total: Duration::from_secs(10),
         };
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let got = HttpTransport::allowing_loopback(bounds, Arc::new(Silent))
             .fetch(&Url::parse("http://doc.test:9/client").unwrap())
             .await;
