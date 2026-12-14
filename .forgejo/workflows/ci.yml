@@ -33,7 +33,7 @@ jobs:
           POSTGRES_PASSWORD: janiform-ci
         cmd: ["postgres", "-c", "max_connections=50", "-c", "shared_buffers=64MB", "-c", "fsync=off"]
         options: >-
-          --memory=512m
+          --memory=1g
           --tmpfs /var/lib/postgresql
           --health-cmd "pg_isready -U postgres"
           --health-interval 2s
