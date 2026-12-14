@@ -384,9 +384,8 @@ below; drawn from Dex, Authelia and Hydra, and ChatGPT's contract):
 
 In janiform the request lifetime is the pending authorization's
 `LOGIN_TTL` (the lifetimes table, below). Refreshes do not renew the
-authentication: it keeps ageing for the grant's whole life, so a
-grant's later tokens rest on an authentication up to `max_age` +
-`LOGIN_TTL` + the grant's absolute lifetime old. OIDC Core §3.1.2.1 does not say
+authentication; the original authentication continues ageing throughout
+the grant's life. OIDC Core §3.1.2.1 does not say
 what the elapsed time is measured to; this is the reading Authelia and
 Hydra implement.
 ADR-0005's session record gains the upstream `auth_time`, since neither
