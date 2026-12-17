@@ -147,7 +147,8 @@ points clients to the metadata. If you set a required scope with
 
 ## Status
 
-Early, and not yet published to crates.io (version `0.0.0`). Each part
+Early: version `0.1.0` on crates.io, and the API may still change
+before `1.0.0`. Each part
 below is either built, meaning it is on `main` with its tests, or
 planned, meaning it is designed or tracked and does not exist on `main`.
 

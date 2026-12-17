@@ -25,7 +25,8 @@ identity, sessions, policy and audit. A host app mounts its routes and its
 tower layer, and its handlers receive a verified `Principal` instead of
 tokens or claims (`README.md`, `src/lib.rs`). It is a library inside the
 host process, not a service (`docs/design.md`, "What janiform is").
-`publish = false` (`Cargo.toml`).
+Published to crates.io at version `0.1.0`; a `0.x` release may break the
+API (`Cargo.toml`, `CHANGELOG.md`).
 
 The design page splits the work into four concerns (`docs/design.md`,
 "Four concerns"):

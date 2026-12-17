@@ -6,6 +6,10 @@ release has to change.
 
 ## Unreleased
 
+## 0.1.0
+
+The first public release, on crates.io.
+
 ### Added
 
 - `Janiform::export(actor, scope)` and `Janiform::import(actor, export)`
