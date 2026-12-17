@@ -1,162 +1,149 @@
-# janiform
+# Janiform
 
-janiform is a Rust library that gives an MCP application identity,
-sessions, policy and audit, embedded in the application's own process. The
-host mounts janiform's routes and layer, and from then on its
-handlers receive a verified `Principal` instead of tokens or claims, and ask
-janiform for allow-or-deny decisions about the operations they guard.
+**Embedded authentication and authorization for Rust MCP servers and web apps.**
 
-There is no janiform server to deploy. It is a library with clear
-boundaries: janiform owns the protocol work, the session lifecycle and the
-policy decision; the host owns its storage, its domain facts, the
-enforcement of each decision and its audit pipeline.
+A user clicks **Edit** in your web app. An MCP client calls `edit_note`
+on their behalf. One request carries a session cookie and the other a
+bearer token. Both raise the same question: **Can this caller edit this note?**
 
-janiform is meant to be reusable by any MCP application, so each new Rust
-server can embed it instead of building its own sign-in, token checks and
-policy.
-[`docs/design.md`](docs/design.md) sets out what it is for and where it is
-headed.
+Janiform verifies the caller and gives your axum handler a typed
+`Principal`. You can use the same [Cedar](https://www.cedarpolicy.com/)
+policy for both requests. Change the policy and the next check sees it,
+even for someone already signed in.
 
-## What it does
+Janiform runs in your process. You mount its routes and Tower layers,
+choose your stores and supply the facts your app knows, like who owns a
+note. There's no separate Janiform service to deploy.
 
-- **Sign-in.** OpenID Connect login, callback and logout routes, using the
-  authorization code flow with PKCE (S256 only), served as an axum
-  `Router` to mount.
-- **Sessions.** A tower layer attaches a typed `Principal` to any request
-  that carries a live session, and an extractor hands it to a handler, or
-  answers 401 when there is none; a second layer gives the same answer
-  for a whole subtree, nested services included. Sessions expire and can be revoked;
-  storage sits behind a `SessionStore` trait, which janiform ships in
-  memory, SQLite and Postgres and a host may implement itself.
-- **Bearer tokens.** For an MCP endpoint or another OAuth resource server,
-  `resource_server(resource)` gives a layer that attaches the same `Principal` from an
-  `Authorization: Bearer` access token instead of a session: a JWT with
-  `typ: at+jwt`, signed by the provider's published keys, from the
-  configured issuer, for this resource, and unexpired. Service clients
-  with no user are accepted the same way. The token never reaches the
-  handler. `resource_server` also serves the resource's protected
-  resource metadata, so an MCP client can find where to sign in, and its
-  refusals carry the `WWW-Authenticate: Bearer` challenge, with 403 for a
-  token that lacks a required scope.
-- **Policy.** `Janiform::check` evaluates [Cedar](https://www.cedarpolicy.com/)
-  policies, validated against a schema, for a principal, an action, a
-  resource and the facts the host supplies. A policy that errors denies,
-  and a missing store or a request outside the schema returns an error,
-  never an allow. A policy change applies on the next check, with no new
-  login.
-- **Issuing tokens** (built through increment 6 of #25; see Status). With an authorization server
-  configured and mounted by `compose`, janiform issues its own access
-  tokens: to pre-registered service accounts that authenticate with a
-  signed JWT (`private_key_jwt`), and, by the authorization code flow
-  with PKCE, to clients acting for a person who signs in at the upstream
-  provider and consents. A client is pre-registered or named by its
-  client ID metadata document. Refresh tokens rotate, and grants can be
-  revoked. Its own `resource_server` accepts these tokens.
-- **Audit.** Every login, callback, logout, check, token request, consent
-  answer and revocation emits a `tracing`
-  event. A host that needs durable records can require each one to be
-  written to its own `AuditSink`, and decide what a failed write means at
-  login, callback, logout, the token endpoint, the consent answer and a
-  revocation made over HTTP. At a check, an Allow whose record was not
-  acknowledged is returned as an error, never as a decision.
+[Try it](#try-it) · [Protect a route](#protect-a-route) ·
+[Deployment](#deployment) · [Status](#status) · [Documentation](#documentation)
 
-No OpenID Connect type appears in the application-facing API, and no host
-application's types appear in janiform's.
+## Try it
 
-## In outline
+From a source checkout with Rust 1.95 or newer, run the
+[example host](tests/check_host.rs) as an integration test:
 
-A host builds one `Janiform` handle, mounts its routes and layer, requires
-a session for a subtree, and guards an operation with `check`:
+```sh
+cargo test --locked --test check_host
+```
+
+The three tests exercise the browser path. They sign in against a local
+test provider and count edits. No external account or database is
+needed. The host requires an audit record for each decision.
+
+| Request | Response from the example | Edit performed? |
+|---|---|---|
+| Owner edits their note | 200 OK | Yes |
+| Same user tries to edit someone else’s note | 403 Forbidden | No |
+| No session | 401 Unauthorized | No |
+| Policy store fails | 503 Service Unavailable | No |
+| Owner has permission, but the audit sink fails to acknowledge it | 503 Service Unavailable | No |
+
+Here's the entire policy:
+
+```cedar
+permit(principal, action == Action::"edit", resource is Notes::Note)
+when { resource.owner == principal };
+```
+
+The [schema](tests/common/policy.rs) gives each note an owner and a
+numeric level. The host supplies both from its own records, never from
+the request. In the handler, `who` is the verified caller. Here is the
+check from the example, with a counter standing in for the actual edit:
 
 ```rust
-use std::sync::Arc;
-use axum::{extract::{Path, State}, http::StatusCode, routing::post, Router};
-use janiform::{
-    require_principal, Action, AuditMode, Config, Decision, Facts, Janiform,
-    MemoryPolicyStore, MemorySessionStore, Policies, Principal, ProviderConfig, Resource,
-};
-
-async fn edit(
-    State(jf): State<Arc<Janiform>>,
-    who: Principal, // 401 if the request has no live session
-    Path(note): Path<String>,
-) -> StatusCode {
-    // Facts come from the host's own data; here, who owns the note.
-    let facts = Facts::new().attr("owner", Facts::entity_of(&owner_of(&note)));
-    let resource = Resource::new("Notes::Note", note);
-    match jf.check(&who, &Action::new("edit"), &resource, &facts).await {
-        Ok(c) if c.decision == Decision::Allow => {
-            // The host performs the operation and records its outcome.
-            StatusCode::OK
-        }
-        Ok(_) => StatusCode::FORBIDDEN,
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE, // an error is a refusal
+let facts = Facts::new()
+    .attr("owner", Facts::entity_of(&host.owner(&note)))
+    .attr("level", 1);
+let checked = host
+    .jf
+    .check(
+        &who,
+        &Action::new("edit"),
+        &Resource::new("Notes::Note", note),
+        &facts,
+    )
+    .await;
+// The host reads only the decision; it never looks at `audit`.
+match checked {
+    Ok(c) if c.decision == Decision::Allow => {
+        host.edits.fetch_add(1, Ordering::SeqCst);
+        StatusCode::OK
     }
-}
-
-async fn app(policy_src: &str, schema_src: &str) -> Router {
-    let provider = ProviderConfig::new(
-        "https://idp.example.com",
-        "my-client-id",
-        "https://app.example.com/auth/callback",
-    );
-    let config = Config { provider, session_ttl: std::time::Duration::from_secs(3600) };
-    let policies = Policies::parse(policy_src, schema_src).expect("valid policies");
-    let jf = Janiform::new(config, Arc::new(MemorySessionStore::default()), AuditMode::DiagnosticOnly)
-        .expect("valid config")
-        .with_policies(Arc::new(MemoryPolicyStore::new(policies)));
-    let routes = jf.routes().await.expect("provider discovery");
-    let layer = jf.layer();
-    // Nothing under /mcp is served without a session, though the MCP
-    // service never asks for a Principal. route_layer goes last: it wraps
-    // only the routes already added.
-    let guarded = Router::new()
-        .nest_service("/mcp", mcp_service())
-        .route_layer(require_principal());
-    Router::new()
-        .route("/notes/{note}/edit", post(edit))
-        .with_state(Arc::new(jf))
-        .merge(guarded)
-        .nest("/auth", routes)
-        .layer(layer)
+    Ok(_) => StatusCode::FORBIDDEN,
+    Err(_) => StatusCode::SERVICE_UNAVAILABLE,
 }
 ```
 
-`owner_of` stands for the host's own lookup, and `mcp_service` for the
-host's MCP endpoint, a tower service.
+**What if the audit sink goes down?** In `AuditMode::Required`,
+`check` returns an error if the sink fails to acknowledge an allow.
+The same error branch that handles a broken policy store catches it.
+In either audit mode, permission to edit is distinct from a successful
+edit. Your app enforces the decision and records what actually happened.
 
-A handler that takes `Principal` is protected by the extractor, but a
-route that never asks for one, such as a nested service, is served to
-anyone: janiform's layer attaches a principal and never refuses a request,
-so public routes like `/auth` need no allowlist. `require_principal()`
-closes that gap for a whole subtree. It answers the extractor's 401 to any
-request without a live session. Assemble the subtree completely, add
-`route_layer(require_principal())` as the last call on it, then merge it
-under `jf.layer()`, as above. A route added to the subtree after
-`route_layer` is not guarded, nor is a fallback set on the subtree, and
-the guard placed outside `jf.layer()` would refuse everyone. See ADR-0001
-and ADR-0009.
+## Protect a route
 
-A resource server, such as an MCP endpoint that clients reach with an
-access token, builds
-`let rs = jf.resource_server(&ProtectedResource::new("https://mcp.example.com/mcp")).await?`
-and mounts `rs.layer()` in place of `jf.layer()` on that subtree, with
-`require_principal()` inside it as before. It reads only the `Authorization: Bearer` header, never a
-cookie or the query string, and refuses an ID token presented as an access
-token. See ADR-0010. The test
-`tests/check_host.rs` runs the same shape end to end against a
-controlled fake OpenID Connect provider, with required audit delivery.
+**The layer identifies the caller. The extractor or guard requires one.**
+A layer alone leaves a route public. Take `Principal` in a protected
+handler, or use `require_principal()` for a whole subtree, including a
+nested service that doesn't know about Janiform.
 
-To let MCP clients discover where to sign in, the resource server
-optionally requires a scope with `.with_scope(scope)` on its
-`ProtectedResource`, and merges `rs.metadata()` at the root of the router,
-outside the guard. The metadata is served at the well-known path followed by the
-resource's path (at the well-known path alone only for a resource named
-by a bare origin), and the guard and the extractor answer with a
-`WWW-Authenticate` challenge that names it. See ADR-0011.
+| Entry point | What to mount | What the caller presents |
+|---|---|---|
+| [Browser sign-in](docs/sign-in-diagrams.md) | `jf.routes().await?` under your auth path and `jf.layer()` around the router | A live session after OpenID Connect sign-in with PKCE (S256) |
+| [MCP resource server](docs/adr/0010-bearer-resource-server-mode.md) | `rs.layer()` around the protected subtree and `rs.metadata()` at the root outside the guard | A signed JWT access token for this resource in the `Authorization: Bearer` header |
 
-`Decision::Allow` says the operation is permitted, not that it was
-performed: whether it happened is the host's to record.
+Janiform uses the issuer **and** subject to identify the caller in
+Cedar. A matching username alone is not enough. A bearer principal
+has no session ([ADR-0017](docs/adr/0017-principal-of-an-issued-token.md)).
+
+For example, given a configured `Janiform` handle `jf` and your own
+Tower service `mcp_service`, mount the bearer endpoint like this:
+
+```rust
+use axum::Router;
+use janiform::{require_principal, ProtectedResource};
+
+let resource = ProtectedResource::new("https://mcp.example.com/mcp");
+let rs = jf.resource_server(&resource).await?;
+let protected = Router::new()
+    .nest_service("/mcp", mcp_service)
+    .route_layer(require_principal())
+    .layer(rs.layer());
+let app: Router = protected.merge(rs.metadata());
+```
+
+Assemble every protected route **before** calling `route_layer`. It
+doesn't cover later additions or a fallback. Keep the identity layer
+outside the guard, as above, so it runs first
+([ADR-0009](docs/adr/0009-require-principal-for-a-subtree.md)).
+
+The bearer layer checks the signature, issuer, audience and time limits,
+rejects ID tokens as credentials and strips the authorization header
+before the handler runs. It doesn't use cookies or query parameters.
+On refusal, the guard's [challenge](docs/adr/0011-resource-metadata-and-bearer-challenge.md)
+points clients to the metadata. If you set a required scope with
+`with_scope`, a valid token without it gets a 403.
+
+## Deployment
+
+- **Use an existing issuer or issue tokens yourself.** The optional
+  [authorization server](docs/authorization-server.md) supports service
+  accounts using `private_key_jwt`, authorization codes with PKCE and
+  user consent, refresh token rotation and revocation.
+- **Choose where state lives.** Use memory for tests,
+  [SQLite for one instance](docs/runbooks/one-instance.md) (default
+  feature), or [Postgres for several](docs/runbooks/multi-instance.md)
+  (`postgres` feature). Sharing the pending store lets a different
+  instance finish a login. You can also implement the store traits.
+- **Check policy changes before they take effect.** Janiform validates
+  policies against your schema. Add [probes](docs/adr/0022-policy-store-write-side.md)
+  to a store handle to test proposed replacements. If a probe fails,
+  that handle leaves the current policies in place. Policy evaluation errors deny access.
+- **Choose how to audit.** Route `janiform::audit` events through your
+  `tracing` subscriber, or also require delivery to your own
+  [`AuditSink`](docs/adr/0006-required-audit-delivery.md). The sink
+  sets its own timeouts.
 
 ## Status
 
@@ -271,15 +258,16 @@ The repository is to be public, at
 
 ## Building and testing
 
-The minimum supported Rust version is 1.95.
+Run Janiform's tests from a repository checkout with Rust 1.95 or newer.
+The crate package omits the local model used by the pending-store tests.
 
     cargo build
 
-The sign-in tests run against a real identity provider, a pinned
-[Dex](https://dexidp.io/) binary started as a local process:
+The full suite also exercises sign-in against a real identity provider, a pinned
+[Dex](https://dexidp.io/) binary started as a local process. On Linux x86-64:
 
     export JANIFORM_DEX_BIN="$(scripts/fetch-dex.sh)"
-    cargo test
+    cargo test --locked
 
 ## Contributing
 
