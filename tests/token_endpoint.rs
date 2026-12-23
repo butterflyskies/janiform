@@ -578,9 +578,9 @@ fn the_routes_answer_alike_with_and_without_a_session_cookie() {
 // ----- Metadata and key set -----
 
 /// The metadata lists the endpoints that are built, and no other: the
-/// authorization endpoint (increment 3), the token endpoint and the key
-/// set. There is no registration endpoint, and the revocation endpoint is
-/// not listed yet (#102, item 3).
+/// authorization endpoint (increment 3), the token endpoint, the
+/// revocation endpoint (increment 5) and the key set. There is no
+/// registration endpoint.
 #[tokio::test]
 async fn the_metadata_lists_the_token_endpoint_and_the_key_set() {
     let k = known();
@@ -613,12 +613,23 @@ async fn the_metadata_lists_the_token_endpoint_and_the_key_set() {
         json!(["EdDSA"])
     );
     assert_eq!(
+        doc["revocation_endpoint"],
+        json!(format!("{ISSUER}/revoke"))
+    );
+    assert_eq!(
+        doc["revocation_endpoint_auth_methods_supported"],
+        json!(["private_key_jwt", "none"])
+    );
+    assert_eq!(
+        doc["revocation_endpoint_auth_signing_alg_values_supported"],
+        json!(["EdDSA"])
+    );
+    assert_eq!(
         doc["scopes_supported"],
         json!(["admin", "calendar:read", "notes:read", "notes:write"])
     );
     for absent in [
         "registration_endpoint",
-        "revocation_endpoint",
         "introspection_endpoint",
         "client_id_metadata_document_supported",
     ] {
