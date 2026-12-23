@@ -104,11 +104,45 @@ pub fn ev(point: &str, outcome: &str, reason: Option<&str>) -> (String, String, 
 /// Installs `collect` as the default subscriber for the current thread until
 /// the guard drops.
 pub fn install(collect: &Collect) -> tracing::subscriber::DefaultGuard {
-    tracing::subscriber::set_default(tracing_subscriber::registry().with(collect.clone()))
+    install_layer(collect.clone())
 }
 
 /// Installs `collect` as the default subscriber for the current thread until
 /// the guard drops.
 pub fn install_all(collect: &CollectAll) -> tracing::subscriber::DefaultGuard {
-    tracing::subscriber::set_default(tracing_subscriber::registry().with(collect.clone()))
+    install_layer(collect.clone())
+}
+
+/// Installs `layer` for the current thread, with a global subscriber
+/// beneath it so that no event is lost to a test running beside this one.
+///
+/// Why the global one (tracing-core 0.1.36, `callsite.rs`): a callsite's
+/// interest is cached process-wide the first time any thread reaches it.
+/// While exactly one dispatcher is live (this test's, with no other test's
+/// subscriber alive), `Dispatchers::rebuilder` takes its `JustOne` path,
+/// which asks only the registering thread's own default. Another test's
+/// thread has none, so it gets `NoSubscriber`, whose `register_callsite`
+/// is `never`, and the callsite is cached `never` for every thread: this
+/// thread's events there are then dropped before any subscriber sees them.
+/// Which lines a test saw then depended on scheduling (#221).
+///
+/// A global `Registry`, registered for good (its leaked `Arc` keeps its
+/// weak registration alive), answers `always` for every callsite. With it
+/// and this thread's subscriber both live, `has_just_one` is false and
+/// every rebuild asks every live dispatcher, this thread's included; on a
+/// `JustOne` rebuild (only the global live) a thread with no default of its
+/// own gets the global one. Either way no rebuild can answer `never`, and
+/// `sometimes` is then decided per event by this thread's subscriber, which
+/// takes everything. On other threads the global one drops what it gets.
+fn install_layer(
+    layer: impl Layer<tracing_subscriber::Registry> + Send + Sync,
+) -> tracing::subscriber::DefaultGuard {
+    static GLOBAL: std::sync::Once = std::sync::Once::new();
+    GLOBAL.call_once(|| {
+        // A binary that has set a global subscriber of its own keeps it: it
+        // is live as well, and the argument above holds if it too answers
+        // `always`.
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+    });
+    tracing::subscriber::set_default(tracing_subscriber::registry().with(layer))
 }
