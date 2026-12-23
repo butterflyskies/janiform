@@ -5,6 +5,13 @@ Accepted. Amended: "Required delivery withholds an unacknowledged Allow"
 replaces the first entry, which reported the failed write and left
 enforcement to the host.
 
+Note (janiform#243): `check` takes its caller as a `&VerifiedPrincipal`,
+which holds the `Principal` and which only janiform's authentication
+makes: a handler receives it from the extractor. A `Principal` the host
+builds still names a principal, through `Facts::entity_of`, and cannot be
+a check's caller. Where this ADR speaks of the verified issuer and
+subject, they are the `VerifiedPrincipal`'s.
+
 ## Context
 A protected handler receives a verified `Principal` (ADR-0001). It still has
 to decide whether that caller may perform an operation on a resource, and

@@ -5,6 +5,12 @@ Accepted. Adds a second way for the principal layer to authenticate a
 request. ADR-0001 stands: the layer still never rejects and is not an audit
 point.
 
+Note (janiform#243): the layer now attaches a `VerifiedPrincipal`, which
+holds the `Principal` and which only janiform's authentication makes, and
+the extractor is `VerifiedPrincipal`; `Principal` is no longer an
+extractor. Where this ADR names the `Principal` extractor or extension,
+read `VerifiedPrincipal`. The decision is unchanged.
+
 ## Context
 Janiform's layer authenticates a request by its session cookie, which the
 OpenID Connect callback set after a browser signed in (ADR-0005). That

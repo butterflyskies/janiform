@@ -7,7 +7,7 @@ on their behalf. One request carries a session cookie and the other a
 bearer token. Both raise the same question: **Can this caller edit this note?**
 
 Janiform verifies the caller and gives your axum handler a typed
-`Principal`. You can use the same [Cedar](https://www.cedarpolicy.com/)
+`VerifiedPrincipal`. You can use the same [Cedar](https://www.cedarpolicy.com/)
 policy for both requests. Change the policy and the next check sees it,
 even for someone already signed in.
 
@@ -84,9 +84,12 @@ edit. Your app enforces the decision and records what actually happened.
 ## Protect a route
 
 **The layer identifies the caller. The extractor or guard requires one.**
-A layer alone leaves a route public. Take `Principal` in a protected
+A layer alone leaves a route public. Take `VerifiedPrincipal` in a protected
 handler, or use `require_principal()` for a whole subtree, including a
-nested service that doesn't know about Janiform.
+nested service that doesn't know about Janiform. Only Janiform's layers
+make a `VerifiedPrincipal`, and `check` takes nothing else as the caller.
+A `Principal` you build yourself names someone, such as a note's owner in
+the facts, but doesn't compile as a caller.
 
 | Entry point | What to mount | What the caller presents |
 |---|---|---|
