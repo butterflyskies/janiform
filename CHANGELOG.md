@@ -4,37 +4,6 @@ Changes to janiform's public API, newest first. Each release lists what it
 adds, and under **Breaks** what a host that built against the previous
 release has to change.
 
-## Unreleased
-
-### Breaks
-
-- `ProviderConfig::issuer_url` must be `https`, or `http` with a loopback
-  host (`localhost`, `127.0.0.0/8` or `[::1]`) (janiform#102; OpenID
-  Connect Discovery 1.0, section 7.1). Discovery refuses any other with
-  `OidcError::InvalidUrl`. With an `https` issuer, discovery, the token
-  exchange and key set fetches also refuse an `http` endpoint the
-  provider's document names. A host that reaches its provider over plain
-  `http` on another machine or container has to put TLS in front of it.
-- An authorization server issuer or a resource URI that is not a URL as
-  written is refused at build (janiform#225): the issuer
-  (`ConfigError::InvalidIssuer`) when it holds a character a URL must
-  encode, such as a space, or a `%` without two hex digits after it; a
-  resource URI when it has whitespace around it, or a tab or newline in
-  it. Both were accepted before, by what the URL parser made of them,
-  and then used as written. An issuer whose host is not ASCII is now
-  written in punycode (`https://xn--…`).
-- `SessionStore::save` takes `now: SystemTime`, the handle's clock
-  (janiform#123). In the same step a store may forget sessions whose
-  expiry is at least `SESSION_KEPT_AFTER_EXPIRY` (60 s, new) before `now`,
-  and none sooner; `session_store_contract` checks the second in a new
-  case, `session_in_force_is_not_forgotten`. A host's store adds the
-  parameter, and may ignore it. The memory, SQLite and Postgres stores
-  each forget up to 100, the oldest first, where they kept an expired
-  session until it was logged out.
-- The SQLite and Postgres schemas are at version 6, which adds an index
-  on a session's expiry and keeps the floor at 5: run `migrate` once. A
-  release at version 5 still runs on it.
-
 ## 0.1.0
 
 The first public release, on crates.io.
@@ -199,8 +168,7 @@ The first public release, on crates.io.
   - schema versions, on SQLite and Postgres alike: version 4 adds the
     `pending` table (and Postgres's `pending_kinds`) and keeps the floor
     at 3 (#153, #154); version 5 adds a pending authorization's creation
-    time and raises the floor to 5 (#156). `SQLITE_SCHEMA_VERSION` and
-    `POSTGRES_SCHEMA_VERSION` are 5.
+    time and raises the floor to 5 (#156).
   - `MAX_PENDING_LOGINS` and `MAX_PENDING_AUTHORIZATIONS` (10,000 each)
     are the default caps of every shipped pending store, set otherwise by
     its `with_caps`, and count the live rows of a kind in the whole
@@ -270,7 +238,6 @@ The first public release, on crates.io.
   floor at 3, so a version-3 janiform still runs on a version-4 schema;
   a version-3 schema is refused by every store
   (`PostgresError::Behind`) until `migrate()` brings it up.
-  `POSTGRES_SCHEMA_VERSION` is 4.
 - `pending_store_contract(open, caps)`, the `PendingStore` contract a
   host runs against its own store (#151; ADR-0024 Consequences,
   ADR-0003), with `PendingContractCaps`, the caps the store was opened
@@ -291,8 +258,9 @@ The first public release, on crates.io.
 - `PendingStore`, a fifth host-supplied store trait, for pending logins
   and pending authorizations (#150; ADR-0024 Q4), and
   `MemoryPendingStore` behind it. A row is named by a `PendingKey`, a
-  kind and the SHA-256 of the login's `state` or the pending
-  authorization's id, never the value. `put(key, row, lifetime)`
+  kind and a SHA-256, never the value: of a login's `state`, or, for a
+  pending authorization, of its issuer's length in bytes, `:`, the
+  issuer and its id. `put(key, row, lifetime)`
   answers `Created`, `AtCapacity` or `Exists` (a live row is already
   held under the key, and is left unchanged; answered before the cap is
   checked); `take` answers `Taken(row)`,
@@ -309,8 +277,7 @@ The first public release, on crates.io.
   caps each kind at `MAX_PENDING_LOGINS` and
   `MAX_PENDING_AUTHORIZATIONS` unless `with_caps` sets others (Q1); a
   put at a cap is refused, and no live row is removed to make room.
-  Nothing calls the store yet: `/login`, `/authorize` and the consent
-  page keep their own tables. Provisional.
+  Provisional.
 - `SessionStore::sessions_of(issuer, subject)`, a lookup of a person's
   sessions (#122; ADR-0021 D90, card P2): the digests of every session
   stored for that person, in one read, never their ids (D92), so a host
@@ -338,10 +305,10 @@ The first public release, on crates.io.
   `policy_store()`, each on a pool of its own, so a host that names a
   file or a database keeps its people signed in and its policies across
   a restart. `SqliteSessionStore` and `PostgresSessionStore` keep a
-  session under the digest of its id, never the cookie (D92); a
-  session is kept until revoked or replaced, since the trait gives a
-  store no clock. `SqlitePolicyStore` and `PostgresPolicyStore` keep
-  the two sources of the set in force and a generation each
+  session under the digest of its id, never the cookie (D92), until it
+  is revoked, replaced, or forgotten by a later save once it is 60 s
+  past its expiry (#123, under **Breaks**). `SqlitePolicyStore` and
+  `PostgresPolicyStore` keep the two sources of the set in force and a generation each
   replacement moves; every `current` reads the generation, so a set
   replaced on one instance is decided on by every instance from its
   next check, and a handle parses the sources again only when it has
@@ -349,8 +316,7 @@ The first public release, on crates.io.
   decision), as any store error does. A fresh store answers
   `PolicyStoreError::Empty` until a set is put in force.
   `with_probes` gates a replacement through that handle, in that
-  process (ADR-0022). Both schemas move to version 2 (`SQLITE_SCHEMA_VERSION`,
-  `POSTGRES_SCHEMA_VERSION`): two tables added, nothing of version 1
+  process (ADR-0022). Both schemas move to version 2: two tables added, nothing of version 1
   touched, so version 1's floor stays and a version-1 janiform still
   runs on a version-2 schema. An existing file or schema is refused
   until `migrate()` brings it up (a SQLite file with every instance
@@ -391,8 +357,7 @@ The first public release, on crates.io.
   `DEFAULT_SQLITE_CONNECTION_DEADLINE` (5 s,
   `with_connection_deadline`) for the connection
   (`SqliteError::Deadline`). The file records its schema version and
-  floor as the Postgres schema does (`SQLITE_SCHEMA_VERSION`, 1 when
-  this entry was written, 2 since #108, 3 since #122);
+  floor as the Postgres schema does (`SQLITE_SCHEMA_VERSION`);
   `SqliteConfig::migrate()` is the upgrade, run with janiform stopped,
   and an open refuses a file behind it (`SqliteError::Behind`), one
   whose floor is above it (`SqliteError::BelowFloor`), and one holding
@@ -500,8 +465,8 @@ The first public release, on crates.io.
   (D76). `POST {issuer}/revoke` (RFC 7009) for refresh and access
   tokens: 200 with an empty body for any token, known or not, and
   `invalid_request` for a missing or empty `token`, after client
-  authentication. `Janiform::revoke_subject(issuer, subject)` answers
-  `Result<(), RevokeError>`. Each revocation writes an
+  authentication. `Janiform::revoke_subject(&actor, issuer, subject)`
+  answers `Result<(), RevokeError>`. Each revocation writes an
   `AuditPoint::Revoke` record after it is made (D27): `/revoke`,
   `revoke_subject`, and D74's below. Janiform's own validator refuses
   what its handle's revocation list holds (D12, D24).
@@ -664,8 +629,9 @@ The first public release, on crates.io.
   43 base64url characters with method `S256` is required; a missing
   method is refused), `invalid_target` and `invalid_scope`, the last two
   also for a resource or scope the client is not allowed (D37, D43).
-  The request waits in a bounded in-process table
-  (`MAX_PENDING_AUTHORIZATIONS`), bound to the browser by
+  The request waits in the handle's pending store, in process unless
+  `Janiform::with_pending_store` gives another, with room for
+  `MAX_PENDING_AUTHORIZATIONS` by default, bound to the browser by
   `AUTHORIZE_COOKIE`. A browser with a live session goes to `GET
   {issuer}/consent`; one without, or whose session is older than the
   host's `AuthorizationServerConfig::with_max_auth_age`, signs in
@@ -720,8 +686,9 @@ The first public release, on crates.io.
   `exp`, `nbf`, and a `jti` within the cap) is charged once, before the
   `jti` is recorded, to a token bucket shared by the deployment and to
   its client's share, through the new
-  `GrantStore::charge_issuance(client, limit, instance, now)`, a compare-and-set
-  that answers `IssuanceCharge::Charged` or `Exhausted { retry_after }`
+  `GrantStore::charge_issuance(share, limit, instance, now)`, where a
+  client's share is `IssuanceShare::Client(id)`: a compare-and-set that
+  answers `IssuanceCharge::Charged` or `Exhausted { retry_after }`
   and takes from both buckets or neither. A caller whose clock is more
   than `MAX_CLOCK_SKEW` (60 s) behind the store's clock (the time of its
   last charge) is answered `IssuanceCharge::ClockDisputed { behind,
@@ -822,7 +789,8 @@ The first public release, on crates.io.
   `point = "token"`.
 - The issuer core of janiform's own authorization server (#25, increment
   1). `Janiform::with_authorization_server(AuthorizationServerConfig,
-  Scopes, Arc<dyn SigningKeyStore>)` configures it and checks the
+  Scopes, Clients, Arc<dyn GrantStore>, Arc<dyn SigningKeyStore>)`
+  configures it and checks the
   configuration: an `https` issuer with no query or fragment, on the
   origin of `ProviderConfig::redirect_url` and not equal to the upstream
   issuer, at least one resource, each one `ProtectedResource::new`
@@ -852,8 +820,8 @@ The first public release, on crates.io.
   a publish lead before the period ends, then Next to Current and Current
   to Retired; a Retired key is published for at least one access token
   lifetime after its retirement, and is removed at the ring's first write
-  after that (an issuance or a rotation), not by the clock. `Janiform::rotate_signing_key(compromised)`
-  rotates at once. With `compromised` it drops the Current key and the
+  after that (an issuance or a rotation), not by the clock.
+  `Janiform::rotate_signing_key(&actor, compromised)` rotates at once. With `compromised` it drops the Current key and the
   Next key, whose seeds a compromise yields together, and makes a new
   Current key from the operating system's random number generator, so no
   key that was Next or Current when it ran signs again; that rule is
@@ -1000,6 +968,41 @@ The first public release, on crates.io.
 
 ### Breaks
 
+No release came before this one. These are for a host that built against
+janiform from its repository, before `0.1.0`.
+
+- `ProviderConfig::issuer_url` must be `https`, or `http` with a loopback
+  host (`localhost`, `127.0.0.0/8` or `[::1]`) (janiform#102; OpenID
+  Connect Discovery 1.0, section 7.1). Discovery refuses any other with
+  `OidcError::InvalidUrl`. With an `https` issuer, discovery, the token
+  exchange and key set fetches also refuse an `http` endpoint the
+  provider's document names. A host that reaches its provider over plain
+  `http` on another machine or container has to put TLS in front of it.
+
+- An authorization server issuer or a resource URI that is not a URL as
+  written is refused at build (janiform#225): the issuer
+  (`ConfigError::InvalidIssuer`) when it holds a character a URL must
+  encode, such as a space, or a `%` without two hex digits after it; a
+  resource URI when it has whitespace around it, or a tab or newline in
+  it. Both were accepted before, by what the URL parser made of them,
+  and then used as written. A non-ASCII host name in an issuer has to be
+  given in punycode (`https://xn--…`): janiform refuses it, and does not
+  convert it.
+
+- `SessionStore::save` takes `now: SystemTime`, the handle's clock
+  (janiform#123). In the same step a store may forget sessions whose
+  expiry is at least `SESSION_KEPT_AFTER_EXPIRY` (60 s, new) before `now`,
+  and none sooner; `session_store_contract` checks the second in a new
+  case, `session_in_force_is_not_forgotten`. A host's store adds the
+  parameter, and may ignore it. The memory, SQLite and Postgres stores
+  each forget up to 100, the oldest first, where they kept an expired
+  session until it was logged out.
+
+- The SQLite and Postgres schemas are at version 6, which adds an index
+  on a session's expiry and keeps the floor at 5: run `migrate` once. A
+  build at version 5 still runs on it. `SQLITE_SCHEMA_VERSION` and
+  `POSTGRES_SCHEMA_VERSION` are 6.
+
 - `GrantStore` gains `export` and `import`, and `SessionStore` gains
   `export` and `import`, all four required, with no default (janiform#128;
   ADR-0023 D105, decided question 4). Every host store implementing
@@ -1139,7 +1142,6 @@ The first public release, on crates.io.
   (`Behind`) until `migrate()` brings it up, with every instance
   stopped. The migration fills nothing: a pending authorization held at
   version 4 is refused as undecodable until it dies at `LOGIN_TTL`.
-  `SQLITE_SCHEMA_VERSION` and `POSTGRES_SCHEMA_VERSION` are 5.
 - A Postgres store creates an empty schema at its first connect (#132;
   ADR-0021 D91), as the SQLite store creates a file that is not there.
   `grant_store()`, `signing_key_store()`, `session_store()` and
@@ -1161,15 +1163,16 @@ The first public release, on crates.io.
   shared schema: use a schema of janiform's own), which every store and `migrate()` refuse, as
   `SqliteError::NotMigrated` does.
 - `SessionStore` is keyed by `SessionDigest`, never the session id
-  (#108; ADR-0021 D92): `load(digest)`, `save(rec)` and
+  (#108; ADR-0021 D92): `load(digest)`, `save(rec, now)` and
   `revoke(digest)`, and `SessionRecord` carries `digest` in place of
   `id`. `SessionRecord::principal` takes the id the request carried,
   `principal(&id)`, since the record no longer holds it. A host's own
   session store keys its rows by the digest it is given; a host or test
   that seeds a session writes `digest: SessionDigest::of(&id)` and
   `revoke(SessionDigest::of(&id))`. `load` may now answer `None` for a
-  session that has expired, so a store may forget one, and `revoke` of a
-  digest never saved must succeed and change nothing. A host whose own
+  session that has expired. A store may drop the record itself once it is
+  60 s past its expiry, and no sooner (#123). `revoke` of a digest never saved must succeed and change nothing.
+  A host whose own
   session store is durable and keyed its rows by the id finds none of
   them under the digest after the upgrade: every person signs in once
   more, the one-time cost ADR-0021 D92 names.

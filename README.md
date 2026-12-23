@@ -187,7 +187,7 @@ logins and authorizations) sit behind traits, and janiform ships each in
 memory, in an embedded SQLite file behind `sqlite`, and on Postgres
 behind `postgres` (ADR-0021 D90, ADR-0024).
 
-The repository is to be public, at
+The repository is public at
 [github.com/butterflyskies/janiform](https://github.com/butterflyskies/janiform).
 
 ## Documentation
