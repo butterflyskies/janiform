@@ -47,13 +47,18 @@ async fn case_12_an_acking_sink_gets_one_record_per_check() {
     let jf = jf(store(PERMIT_ALICE), required(&sink, &on_fail));
 
     let allowed = jf
-        .check(&caller("alice"), &read(), &folder("f1"), &Facts::new())
+        .check(
+            &caller("alice").await,
+            &read(),
+            &folder("f1"),
+            &Facts::new(),
+        )
         .await
         .unwrap();
     assert_eq!(allowed.decision, Decision::Allow);
     assert!(matches!(allowed.audit, Some(Ok(()))));
     let denied = jf
-        .check(&caller("bob"), &read(), &folder("f2"), &Facts::new())
+        .check(&caller("bob").await, &read(), &folder("f2"), &Facts::new())
         .await
         .unwrap();
     assert_eq!(denied.decision, Decision::Deny);
@@ -91,7 +96,7 @@ async fn case_12_a_deny_forced_by_a_policy_error_is_recorded_with_its_reason() {
         when {{ resource.level + 9223372036854775807 > 0 }};"
     );
     let jf = jf(store(&erroring), required(&sink, &on_fail));
-    let alice = caller("alice");
+    let alice = caller("alice").await;
     let facts = Facts::new()
         .attr("owner", Facts::entity_of(&alice))
         .attr("level", 1);
@@ -127,7 +132,12 @@ async fn case_13_an_allow_the_sink_did_not_acknowledge_is_an_error() {
     let on_fail = Decide::new(OnFail::Proceed);
     let jf = jf(store(PERMIT_ALICE), required(&sink, &on_fail));
     let err = jf
-        .check(&caller("alice"), &read(), &folder("f1"), &Facts::new())
+        .check(
+            &caller("alice").await,
+            &read(),
+            &folder("f1"),
+            &Facts::new(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -158,7 +168,7 @@ async fn case_13_a_deny_the_sink_did_not_acknowledge_is_still_a_deny() {
     let on_fail = Decide::new(OnFail::Proceed);
     let jf = jf(store(PERMIT_ALICE), required(&sink, &on_fail));
     let c = jf
-        .check(&caller("bob"), &read(), &folder("f1"), &Facts::new())
+        .check(&caller("bob").await, &read(), &folder("f1"), &Facts::new())
         .await
         .unwrap();
     assert_eq!(c.decision, Decision::Deny);
@@ -173,7 +183,12 @@ async fn case_13_an_allow_the_sink_acknowledged_is_returned() {
     let on_fail = Decide::new(OnFail::Proceed);
     let jf = jf(store(PERMIT_ALICE), required(&sink, &on_fail));
     let c = jf
-        .check(&caller("alice"), &read(), &folder("f1"), &Facts::new())
+        .check(
+            &caller("alice").await,
+            &read(),
+            &folder("f1"),
+            &Facts::new(),
+        )
         .await
         .unwrap();
     assert_eq!(c.decision, Decision::Allow);
@@ -210,10 +225,10 @@ fn seen(delivery: Delivery, alice: bool) -> Seen {
         _ => required(&sink, &Decide::new(OnFail::Proceed)),
     };
     let jf = jf(store(PERMIT_ALICE), audit);
-    let who = caller(if alice { "alice" } else { "bob" });
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
+    let who = rt.block_on(caller(if alice { "alice" } else { "bob" }));
     match rt.block_on(jf.check(&who, &read(), &folder("f1"), &Facts::new())) {
         Ok(c) => Seen::Decided(c.decision, c.audit.map(|r| r.is_ok())),
         Err(CheckError::AuditUnacknowledged { decision, .. }) => Seen::Unacknowledged(decision),
@@ -265,8 +280,13 @@ async fn case_14_check_does_not_return_while_its_write_is_held() {
     let check = tokio::spawn({
         let jf = jf.clone();
         async move {
-            jf.check(&caller("alice"), &read(), &folder("f1"), &Facts::new())
-                .await
+            jf.check(
+                &caller("alice").await,
+                &read(),
+                &folder("f1"),
+                &Facts::new(),
+            )
+            .await
         }
     });
     gate.entered().await;
@@ -305,7 +325,7 @@ async fn q8_a_failed_check_writes_one_error_record() {
             janiform::Resource::new(ty, "x")
         };
         let err = jf
-            .check(&caller("alice"), &read(), &resource, &Facts::new())
+            .check(&caller("alice").await, &read(), &resource, &Facts::new())
             .await
             .unwrap_err();
         let records = sink.records();
@@ -328,7 +348,12 @@ async fn q8_a_failed_error_record_write_still_returns_the_error() {
     let on_fail = Decide::new(OnFail::Reject(http::StatusCode::SERVICE_UNAVAILABLE));
     let jf = jf(None, required(&sink, &on_fail));
     let err = jf
-        .check(&caller("alice"), &read(), &folder("f1"), &Facts::new())
+        .check(
+            &caller("alice").await,
+            &read(),
+            &folder("f1"),
+            &Facts::new(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, CheckError::NotConfigured), "{err:?}");

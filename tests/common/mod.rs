@@ -24,8 +24,8 @@ use axum::routing::get;
 use axum::Router;
 use http::{header, Method, Request, Response, StatusCode};
 use janiform::{
-    AuditMode, BoxFut, Config, Janiform, ManualClock, MemorySessionStore, Principal,
-    ProviderConfig, SessionDigest, SessionRecord, SessionStore, StoreError,
+    AuditMode, BoxFut, Config, Janiform, ManualClock, MemorySessionStore, ProviderConfig,
+    SessionDigest, SessionRecord, SessionStore, StoreError, VerifiedPrincipal,
 };
 use tower::ServiceExt;
 
@@ -122,7 +122,7 @@ impl SessionStore for Store {
     }
 }
 
-async fn whoami(who: Principal) -> String {
+async fn whoami(who: VerifiedPrincipal) -> String {
     who.subject.as_str().to_string()
 }
 

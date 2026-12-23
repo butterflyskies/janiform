@@ -21,7 +21,7 @@ use http::{header, Request};
 use janiform::{
     Actor, AuditMode, Clock, GrantExport, GrantStore, IssuerId, KeyRing, MemoryGrantStore,
     MemoryPolicyStore, MemorySessionStore, MemorySigningKeyStore, PolicyStore, PolicyStoreError,
-    Principal, SessionRecord, SessionStore, SigningKeyStore, SubjectId, SESSION_COOKIE,
+    SessionRecord, SessionStore, SigningKeyStore, SubjectId, VerifiedPrincipal, SESSION_COOKIE,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -299,7 +299,7 @@ pub async fn signs_in(h: &AsHost, id: &str) -> Option<String> {
     let app = Router::new()
         .route(
             "/me",
-            get(|who: Principal| async move { who.subject.as_str().to_string() }),
+            get(|who: VerifiedPrincipal| async move { who.subject.as_str().to_string() }),
         )
         .layer(h.jf.layer());
     let res = app

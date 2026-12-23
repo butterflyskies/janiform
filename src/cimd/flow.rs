@@ -193,9 +193,9 @@ async fn host(opts: Opts) -> Flow {
     let app = Router::new()
         .route(
             "/mcp/whoami",
-            axum::routing::get(
-                |who: crate::Principal| async move { who.subject.as_str().to_string() },
-            ),
+            axum::routing::get(|who: crate::VerifiedPrincipal| async move {
+                who.subject.as_str().to_string()
+            }),
         )
         .route_layer(crate::require_principal())
         .layer(rs.layer());

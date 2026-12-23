@@ -17,7 +17,7 @@ use crate::bearer::{Bearer, Refusal};
 use crate::clock::{Clock, ManualClock};
 use crate::config::{AuthorizationServerConfig, Config, ProviderConfig};
 use crate::keys::{KeyState, SigningKey, SigningKeyStore};
-use crate::principal::Principal;
+use crate::principal::VerifiedPrincipal;
 use crate::resource::ProtectedResource;
 use crate::scopes::{DefaultScopes, Scope, Scopes};
 use crate::session::MemorySessionStore;
@@ -92,7 +92,7 @@ impl Default for Settings {
     }
 }
 
-async fn whoami(who: Principal) -> Result<String, StatusCode> {
+async fn whoami(who: VerifiedPrincipal) -> Result<String, StatusCode> {
     if who.session.is_some() {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }

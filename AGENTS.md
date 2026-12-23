@@ -22,7 +22,7 @@ Sources cited by short name:
 
 janiform is an embedded Rust library that gives MCP apps
 identity, sessions, policy and audit. A host app mounts its routes and its
-tower layer, and its handlers receive a verified `Principal` instead of
+tower layer, and its handlers receive a `VerifiedPrincipal` instead of
 tokens or claims (`README.md`, `src/lib.rs`). It is a library inside the
 host process, not a service (`docs/design.md`, "What janiform is").
 Published to crates.io at version `0.1.0`; a `0.x` release may break the
@@ -33,9 +33,9 @@ The design page splits the work into four concerns (`docs/design.md`,
 
 | Concern | In janiform | State on `main` |
 |---|---|---|
-| Authentication | OIDC code flow with PKCE S256, `Principal`; bearer access tokens for a resource server, its metadata and challenge | merged (ADR-0002, ADR-0005, ADR-0010, ADR-0011) |
+| Authentication | OIDC code flow with PKCE S256, `Principal` and `VerifiedPrincipal`; bearer access tokens for a resource server, its metadata and challenge | merged (ADR-0002, ADR-0005, ADR-0010, ADR-0011) |
 | Sessions | `SessionStore`, `PrincipalLayer`, expiry against a host clock | merged (ADR-0001, ADR-0004) |
-| Authorization | `Janiform::check(principal, action, resource, facts)`, Cedar policies | merged (ADR-0007) |
+| Authorization | `Janiform::check(caller, action, resource, facts)`, Cedar policies | merged (ADR-0007) |
 | Audit | `tracing` events, plus `AuditSink` under `AuditMode::Required` | merged (ADR-0006; at check, ADR-0007) |
 
 **Policy.** Policies are Cedar (`cedar-policy`). `Policies::parse`
@@ -57,24 +57,45 @@ agreement, and it cannot be slipped in as a refactor.
 ### 2.1 Identity
 
 1. **A handler only ever sees a principal that the layer authenticated.**
-   `PrincipalService` removes any `Principal` already on the request before
-   it resolves the session or the bearer token (ADR-0001, "The layer owns the `Principal`
-   extension"; `src/layer.rs`; test
+   `PrincipalService` removes any `VerifiedPrincipal` already on the
+   request before it resolves the session or the bearer token (ADR-0001,
+   "The layer owns the `Principal` extension", read as `VerifiedPrincipal`
+   since janiform#243; `src/layer.rs`; tests
    `unresolved_inner_session_drops_an_outer_principal` in
-   `tests/principal_layer.rs`).
+   `tests/principal_layer.rs`,
+   `a_principal_attached_before_janiforms_layer_does_not_get_through` in
+   `tests/require_principal.rs`).
 2. **The principal layer never rejects a request.** On a missing,
    ambiguous, unknown, revoked or expired session, or a store error, it
-   attaches nothing. Access is enforced by the `Principal` extractor, which
-   answers 401, or in bearer mode the challenge of 36 (ADR-0001, ADR-0011). A protected handler must take `Principal`. The
+   attaches nothing. Access is enforced by the `VerifiedPrincipal`
+   extractor, which answers 401, or in bearer mode the challenge of 36
+   (ADR-0001, ADR-0011). A protected handler must take
+   `VerifiedPrincipal`; `Principal` is not an extractor. The
    type system cannot catch one that forgets, so tests should hit protected
    routes without a session (ADR-0001, Consequences). For a whole subtree,
    nested services included, a host adds `require_principal()` with
    `route_layer`, as the last call on the assembled subtree (a route added
    after it is open), inside `layer()`: it refuses a request with no
-   `Principal` with the extractor's own rejection, from the same function
+   `VerifiedPrincipal` with the extractor's own rejection, from the same function
    (ADR-0009; `attached` in `src/layer.rs`; `tests/require_principal.rs`).
-3. **How a principal is encoded.** `Principal { subject, issuer, session }`
-   (`src/principal.rs`):
+3. **How a principal is encoded and handed over.** `Principal { subject,
+   issuer, session }` (`src/principal.rs`), inside a `VerifiedPrincipal`
+   (`src/principal/verified.rs`, janiform#243):
+   - The layer attaches a `VerifiedPrincipal`, the extractor hands it to
+     the handler, and `Janiform::check` takes it as the caller. Its field
+     is private to its module and its one constructor is `pub(crate)`,
+     called only on the session path after the live-session check
+     (`resolve` in `src/layer.rs`) and on the bearer path after every
+     check and the identity mapping (`Bearer::verify` in
+     `src/bearer.rs`). It reads as its `Principal` (`Deref`,
+     `principal()`, `into_principal()`); nothing converts a `Principal`
+     into one.
+   - `Principal`'s fields are public and building one verifies nothing.
+     A host builds one to name a person: `Actor::Person` (ADR-0020 D86),
+     an owner through `Facts::entity_of`, a `Probe`.
+     `SessionRecord::principal` returns a plain `Principal`. Doc-tests on
+     `VerifiedPrincipal` hold that a plain `Principal` does not compile as
+     a check's caller (E0308) and does not convert (E0277).
    - `subject` is the ID token's `sub`, verbatim, or in bearer mode the
      access token's `sub` (ADR-0010).
    - `issuer` is always a configured issuer, chosen by a claim janiform
@@ -308,7 +329,7 @@ here weakens what a refusal, a forged logout or a full table may change.
     `subject`, and its id is the issuer's byte length, `:`, the issuer, then
     the subject, so the mapping is injective (ADR-0007, "Principal mapping";
     `principal_ref` in `src/check.rs`). The caller's entity comes from the
-    verified issuer and subject, and a principal resource from what its uid
+    verified issuer and subject of the `VerifiedPrincipal` `check` takes, and a principal resource from what its uid
     decodes to. A fact can name a principal (`Facts::entity_of`) but cannot
     set its attributes: resource facts for a `Janiform::Principal`
     resource, or a principal resource whose id is not a principal uid, fail
@@ -408,7 +429,7 @@ here weakens what a refusal, a forged logout or a full table may change.
     token that passes every check of 34 but whose `scope` string lacks the
     required scope as a whole entry (403). The scope check runs last and
     outside the refetch precheck. Every principal layer removes a
-    challenge it did not set, as it removes a `Principal`; cookie mode
+    challenge it did not set, as it removes a `VerifiedPrincipal`; cookie mode
     answers a bare 401. The metadata (`resource` verbatim, the configured
     issuer, `bearer_methods_supported: ["header"]`, the scope if any) is
     served only at the metadata URL's path: the well-known path followed
@@ -426,7 +447,9 @@ src/lib.rs        Janiform handle: new(), with_clock(), layer(), resource_server
                   routes();
                   BoxFut; re-exports
                   (with_policies() and check() are on the handle, in check.rs)
-src/principal.rs  Principal, SubjectId, IssuerId, SessionId (redacted Debug)
+src/principal.rs  Principal, SubjectId, IssuerId, SessionId (redacted Debug);
+                  src/principal/verified.rs: VerifiedPrincipal, its private field
+                  and its crate-private constructor
 src/session.rs    SessionStore trait (keyed by SessionDigest, never the id; ADR-0021
                   D92; sessions_of, the lookup by person, D90; export and import,
                   the whole store in one step, ADR-0023 D105), SessionRecord
@@ -434,7 +457,7 @@ src/session.rs    SessionStore trait (keyed by SessionDigest, never the id; ADR-
                   MemorySessionStore (in-process; tests and examples);
                   src/session/contract.rs: session_store_contract
 src/layer.rs      PrincipalLayer/PrincipalService (session or bearer source), SESSION_COOKIE,
-                  Principal extractor (PrincipalRejection), require_principal():
+                  VerifiedPrincipal extractor (PrincipalRejection), require_principal():
                   RequirePrincipalLayer/RequirePrincipalService (ADR-0009)
 src/bearer.rs     Bearer: the Authorization header, access-token checks in order, the
                   required scope, refusal tags (ADR-0010, ADR-0011); Janiform::resource_server()
@@ -559,7 +582,9 @@ tests/common/     shared harness: mod.rs (host App, Browser, counting Store),
                   resource server in bearer mode), keys.rs (RSA and P-256 keys
                   made in the test), audit.rs (recording Sink, Gate,
                   Decide), trace.rs,
-                  policy.rs (a host Cedar schema, policies and callers for check tests),
+                  policy.rs (a host Cedar schema, policies, names (person) and
+                  callers signed in through a real principal layer (caller) for
+                  check tests),
                   export.rs (a source host holding one of everything an export
                   carries, targets on memory or SQLite stores, a read of a target's
                   four stores, an edit of an export's bytes)
@@ -880,8 +905,10 @@ review. An agent should not decide that question alone.
   ADR-0005).
 - Cookie names, attributes and parsing (`src/cookie.rs`, `cookie` in
   `src/oidc.rs`, `SESSION_COOKIE`; ADR-0005).
-- The layer's ownership of the `Principal` extension, and session expiry
-  (`src/layer.rs`, `src/session.rs`; ADR-0001, ADR-0004).
+- The layer's ownership of the `VerifiedPrincipal` extension, and session
+  expiry (`src/layer.rs`, `src/session.rs`; ADR-0001, ADR-0004).
+- `VerifiedPrincipal`'s constructor and its two callers, and the absence of
+  any public way to make one (`src/principal/verified.rs`; janiform#243).
 - `require_principal()`: its place inside `layer()`, and its rejection
   shared with the extractor (`src/layer.rs`; ADR-0009).
 - Logout's origin check and revoke order (ADR-0005).
@@ -914,8 +941,8 @@ review. An agent should not decide that question alone.
 
 Each item cites the file that rules it out.
 
-- **Never attach a `Principal` from anything except the layer's own
-  successful authentication**: in cookie mode a live session found by its
+- **Never attach a `VerifiedPrincipal`, or call its constructor, except on
+  the layer's own successful authentication**: in cookie mode a live session found by its
   cookie, in bearer mode an access token that passed every check of
   ADR-0010. Never let an earlier layer's value through (ADR-0001). Never make the layer reject a request, or make it an audit
   point (ADR-0001).
@@ -926,7 +953,10 @@ Each item cites the file that rules it out.
   request (ADR-0010; `src/bearer.rs`). Host facts such
   as tenant and ownership are inputs to a decision, not identity
   (`docs/design.md`, "What the host supplies and what janiform owns" and
-  "Identity"; `src/principal.rs`). In a check, a fact can name a principal
+  "Identity"; `src/principal.rs`). Never add a public constructor of
+  `VerifiedPrincipal`, a `From<Principal>` for it, a `Principal`
+  extractor, or any other way for a host's `Principal` to become a
+  check's caller (janiform#243). In a check, a fact can name a principal
   but never set its issuer or subject: janiform builds every
   `Janiform::Principal` entity, and facts given for one fail with
   `InvalidRequest` (ADR-0007, "Principal entities are janiform's"; `Facts`

@@ -23,9 +23,9 @@ use janiform::{
     require_principal, AssertionUse, AuditMode, AuthorizationServerConfig, BoxFut, Client,
     ClientId, Clients, CompareAndSet, Config, DefaultScopes, GrantStore, GrantStoreError,
     InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare, Janiform, KeyRing, KeyStoreError,
-    ManualClock, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore, Principal,
-    ProtectedResource, ProviderConfig, Scope, Scopes, SessionStore, SigningKeyStore,
-    StaleRevocations, DEFAULT_KEY_PUBLISH_LEAD,
+    ManualClock, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore, ProtectedResource,
+    ProviderConfig, Scope, Scopes, SessionStore, SigningKeyStore, StaleRevocations,
+    VerifiedPrincipal, DEFAULT_KEY_PUBLISH_LEAD,
 };
 use openidconnect::url::form_urlencoded;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -282,7 +282,7 @@ async fn app(jf: &Janiform) -> Router {
         .fallback(|| async { (StatusCode::IM_A_TEAPOT, "app fallback") })
 }
 
-async fn whoami(who: Principal) -> String {
+async fn whoami(who: VerifiedPrincipal) -> String {
     format!("{}\n{}", who.subject.as_str(), who.issuer.as_str())
 }
 

@@ -2,14 +2,18 @@
 
 #![allow(dead_code)] // each test binary uses a different part of this
 
+use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use http::{header, Request};
 use janiform::{
-    Action, AuditMode, BoxFut, Config, Decision, Facts, IssuerId, Janiform, MemoryPolicyStore,
-    MemorySessionStore, Policies, PolicyStore, PolicyStoreError, Principal, ProviderConfig,
-    Resource, SessionId, SubjectId,
+    Action, AuditMode, BoxFut, Config, Decision, Facts, IssuerId, Janiform, ManualClock,
+    MemoryPolicyStore, MemorySessionStore, Policies, PolicyStore, PolicyStoreError, Principal,
+    ProviderConfig, Resource, SessionDigest, SessionId, SessionRecord, SessionStore, SubjectId,
+    VerifiedPrincipal, SESSION_COOKIE,
 };
+use tower::{Layer, ServiceExt};
 
 /// Notes owned by a principal, with a numeric level, and folders, which
 /// have no attributes; `read` and `edit` act on both and carry an optional
@@ -33,17 +37,64 @@ pub fn policies(src: &str) -> Policies {
 
 pub const ISSUER: &str = "https://idp.test";
 
-/// A verified caller of [`ISSUER`] with session `s-<subject>`.
-pub fn caller(subject: &str) -> Principal {
-    caller_of(ISSUER, subject)
+/// The session id of every caller [`caller_of`] signs in.
+pub const CALLER_SESSION: &str = "s-caller";
+
+/// The person `subject` of [`ISSUER`], as the host names one: not signed
+/// in, so not a caller.
+pub fn person(subject: &str) -> Principal {
+    person_of(ISSUER, subject)
 }
 
-pub fn caller_of(issuer: &str, subject: &str) -> Principal {
+/// The person `subject` of `issuer`, as the host names one.
+pub fn person_of(issuer: &str, subject: &str) -> Principal {
     Principal {
         subject: SubjectId::new(subject),
         issuer: IssuerId::new(issuer),
-        session: Some(SessionId::new(format!("s-{subject}"))),
+        session: None,
     }
+}
+
+/// `subject` of [`ISSUER`], signed in; see [`caller_of`].
+pub async fn caller(subject: &str) -> VerifiedPrincipal {
+    caller_of(ISSUER, subject).await
+}
+
+/// `subject` of `issuer`, signed in, as a handler receives a caller: a live
+/// session for them is stored, and a request carrying its cookie passes
+/// through janiform's principal layer, which attaches the caller.
+pub async fn caller_of(issuer: &str, subject: &str) -> VerifiedPrincipal {
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let id = SessionId::new(CALLER_SESSION);
+    let sessions = Arc::new(MemorySessionStore::default());
+    sessions
+        .save(
+            SessionRecord {
+                digest: SessionDigest::of(&id),
+                subject: SubjectId::new(subject),
+                issuer: IssuerId::new(issuer),
+                expires_at: t0 + Duration::from_secs(3600),
+                auth_time: None,
+            },
+            t0,
+        )
+        .await
+        .expect("the memory store saves");
+    let jf =
+        janiform_on(sessions, AuditMode::DiagnosticOnly).with_clock(Arc::new(ManualClock::new(t0)));
+    let attached = tower::service_fn(|req: Request<()>| async move {
+        Ok::<_, Infallible>(req.extensions().get::<VerifiedPrincipal>().cloned())
+    });
+    let req = Request::builder()
+        .header(header::COOKIE, format!("{SESSION_COOKIE}={CALLER_SESSION}"))
+        .body(())
+        .expect("a valid request");
+    jf.layer()
+        .layer(attached)
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|never| match never {})
+        .expect("a live session's cookie authenticates")
 }
 
 pub fn read() -> Action {
@@ -62,7 +113,17 @@ pub fn folder(id: &str) -> Resource {
 /// A janiform handle with `audit` and the given policy store. Checks never
 /// talk to the provider, so it is a placeholder.
 pub fn janiform_audited(store: Option<Arc<dyn PolicyStore>>, audit: AuditMode) -> Janiform {
-    let jf = Janiform::new(
+    let jf = janiform_on(Arc::new(MemorySessionStore::default()), audit);
+    match store {
+        Some(store) => jf.with_policies(store),
+        None => jf,
+    }
+}
+
+/// A janiform handle on `sessions` with `audit`. Checks never talk to the
+/// provider, so it is a placeholder.
+fn janiform_on(sessions: Arc<MemorySessionStore>, audit: AuditMode) -> Janiform {
+    Janiform::new(
         Config {
             provider: ProviderConfig::new(
                 "https://idp.invalid",
@@ -71,14 +132,10 @@ pub fn janiform_audited(store: Option<Arc<dyn PolicyStore>>, audit: AuditMode) -
             ),
             session_ttl: Duration::from_secs(3600),
         },
-        Arc::new(MemorySessionStore::default()),
+        sessions,
         audit,
     )
-    .unwrap();
-    match store {
-        Some(store) => jf.with_policies(store),
-        None => jf,
-    }
+    .unwrap()
 }
 
 /// A janiform handle with diagnostic-only audit, checking against `store`.
@@ -93,7 +150,7 @@ pub fn janiform_with(src: &str) -> (Janiform, Arc<MemoryPolicyStore>) {
 }
 
 /// The decision for `who` reading folder `id`, with no facts.
-pub async fn decide(jf: &Janiform, who: &Principal, id: &str) -> Decision {
+pub async fn decide(jf: &Janiform, who: &VerifiedPrincipal, id: &str) -> Decision {
     jf.check(who, &read(), &folder(id), &Facts::new())
         .await
         .expect("check completes")

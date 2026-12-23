@@ -35,7 +35,7 @@ async fn case_11_diagnostic_only_one_event_with_the_decision_and_no_fact_values(
     let collect = Collect::default();
     let _guard = install(&collect);
     let (jf, _) = janiform_with(OWNER_READS);
-    let alice = caller("alice");
+    let alice = caller("alice").await;
     let facts = Facts::new()
         .attr("owner", Facts::entity_of(&alice))
         .attr("level", 4242)
@@ -76,7 +76,7 @@ async fn case_11_a_deny_forced_by_a_policy_error_says_so() {
         forbid(principal, action, resource is Notes::Note)
         when {{ resource.level + 9223372036854775807 > 0 }};"
     ));
-    let alice = caller("alice");
+    let alice = caller("alice").await;
     let c = jf
         .check(&alice, &read(), &note("n1"), &owned_by(&alice))
         .await
@@ -97,7 +97,7 @@ async fn case_10_the_session_id_and_fact_values_are_in_no_record_and_no_event() 
     let _guard = install_all(&collect);
     let sink = Sink::acking();
     let on_fail = Decide::new(OnFail::Proceed);
-    let alice = caller("alice");
+    let alice = caller("alice").await;
     let session = alice.session.as_ref().unwrap().as_str().to_string();
     let facts = Facts::new().context("tenant", MARKER);
     let store: Arc<dyn PolicyStore> = Arc::new(MemoryPolicyStore::new(policies(
@@ -159,7 +159,12 @@ async fn a_failed_record_write_on_a_decided_check_is_logged() {
     )));
     let jf = janiform_audited(Some(store), required(&sink, &on_fail));
     let err = jf
-        .check(&caller("alice"), &read(), &folder("f1"), &Facts::new())
+        .check(
+            &caller("alice").await,
+            &read(),
+            &folder("f1"),
+            &Facts::new(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -173,7 +178,7 @@ async fn a_failed_record_write_on_a_decided_check_is_logged() {
         "{err:?}"
     );
     let c = jf
-        .check(&caller("bob"), &read(), &folder("f1"), &Facts::new())
+        .check(&caller("bob").await, &read(), &folder("f1"), &Facts::new())
         .await
         .unwrap();
     assert_eq!(c.decision, Deny);

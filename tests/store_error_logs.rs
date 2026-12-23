@@ -877,7 +877,7 @@ fn alice_reads() -> Arc<SentinelPolicyStore> {
 /// `alice` reading folder `f1` at `jf`, with no facts.
 async fn alice_reads_f1(jf: &Janiform) -> Result<Checked, CheckError> {
     jf.check(
-        &caller("alice"),
+        &caller("alice").await,
         &common::policy::read(),
         &folder("f1"),
         &Facts::new(),

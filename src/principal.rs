@@ -1,6 +1,11 @@
-//! The verified caller identity a protected handler receives.
+//! Caller identities: the [`Principal`] that names one, and the
+//! [`VerifiedPrincipal`] a protected handler receives.
 
 use std::fmt;
+
+mod verified;
+
+pub use verified::VerifiedPrincipal;
 
 macro_rules! string_id {
     ($(#[$doc:meta])* $name:ident) => {
@@ -55,10 +60,17 @@ impl fmt::Debug for SessionId {
     }
 }
 
-/// A verified, protocol-independent caller identity.
+/// A caller identity: who, and which issuer vouched. Constructing one
+/// yourself verifies nothing; janiform's authentication layer hands
+/// handlers a [`VerifiedPrincipal`], and only that is a caller for
+/// [`Janiform::check`](crate::Janiform::check). A host builds a
+/// `Principal` to name a person: an actor
+/// ([`Actor::Person`](crate::Actor::Person), ADR-0020 D86), an owner in
+/// the facts ([`Facts::entity_of`](crate::Facts::entity_of)), a probe's
+/// principal.
 ///
-/// It carries no protocol claim types and no tenant: tenant membership is a
-/// host fact.
+/// It is protocol-independent. It carries no protocol claim types and no
+/// tenant: tenant membership is a host fact.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Principal {
     /// Who the caller is, according to `issuer`.

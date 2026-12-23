@@ -5,6 +5,12 @@ Accepted. Adds to ADR-0010, whose checks stand, and to ADR-0009, whose
 single rejection now carries a challenge in bearer mode. ADR-0001 stands:
 the principal layer never rejects.
 
+Note (janiform#243): the layer now attaches a `VerifiedPrincipal`, which
+holds the `Principal` and which only janiform's authentication makes, and
+the extractor is `VerifiedPrincipal`; `Principal` is no longer an
+extractor. Where this ADR names the `Principal` extractor or extension,
+read `VerifiedPrincipal`. The decision is unchanged.
+
 ## Context
 Under ADR-0010 a resource server accepts an MCP client's access token,
 but tells a client without one nothing: the refusal is a bare 401. A

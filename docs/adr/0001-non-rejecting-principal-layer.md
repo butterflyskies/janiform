@@ -3,6 +3,12 @@
 ## Status
 Accepted
 
+Note (janiform#243): the layer now attaches a `VerifiedPrincipal`, which
+holds the `Principal` and which only janiform's authentication makes, and
+the extractor is `VerifiedPrincipal`; `Principal` is no longer an
+extractor. Where this ADR names the `Principal` extractor or extension,
+read `VerifiedPrincipal`. The decision is unchanged.
+
 ## Context
 Janiform puts a tower layer in front of the host's router. On every request the
 layer reads the session cookie, loads the session from the host's store, and

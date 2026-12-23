@@ -4,6 +4,31 @@ Changes to janiform's public API, newest first. Each release lists what it
 adds, and under **Breaks** what a host that built against the previous
 release has to change.
 
+## Unreleased
+
+### Breaks
+
+- `Janiform::check` takes its caller as a `&VerifiedPrincipal`, where it
+  took a `&Principal` (janiform#243). `VerifiedPrincipal` is new: the
+  principal layer attaches one to a request it authenticated, from a live
+  session or from a bearer token that passed every check, and nothing
+  outside janiform can make one. It has no public constructor and no
+  conversion from a `Principal`. A handler takes `VerifiedPrincipal` as
+  its extractor, where it took `Principal`, and passes it to `check` as
+  before. It reads as the `Principal` it holds (`Deref`, `principal()`),
+  so borrowed field reads (`&caller.subject`) and
+  `Facts::entity_of(&caller)` are unchanged; moving a field out by value
+  (`caller.subject`) no longer compiles, and `into_principal()` or
+  `Principal::from` gives the plain value to move from, for
+  `Actor::Person` say. `Principal` is no longer an extractor, and janiform
+  no longer attaches a plain `Principal` to the request (a host's own
+  plain extension may still be there): a host that read janiform's from
+  the request extensions reads `VerifiedPrincipal` there, and the layers remove an earlier
+  `VerifiedPrincipal` as they removed an earlier `Principal`. A
+  `Principal` the host builds still names a person, as an actor, an owner
+  in the facts or a probe's principal; as a check's caller it no longer
+  compiles. `SessionRecord::principal` still returns a plain `Principal`.
+
 ## 0.1.0
 
 The first public release, on crates.io.

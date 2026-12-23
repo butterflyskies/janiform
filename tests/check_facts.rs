@@ -6,10 +6,10 @@ mod common;
 
 use std::sync::Arc;
 
-use common::policy::{caller, caller_of, janiform, janiform_with, note, read};
+use common::policy::{caller, janiform, janiform_with, note, person, person_of, read};
 use janiform::{
     Action, CheckError, Decision, EntityRef, FactValue, Facts, MemoryPolicyStore, Policies,
-    Principal, Resource,
+    Principal, Resource, VerifiedPrincipal,
 };
 
 use Decision::{Allow, Deny};
@@ -29,8 +29,8 @@ fn owned_by(owner: &Principal) -> Facts {
 #[tokio::test]
 async fn case_4_the_owner_fact_decides() {
     let (jf, _) = janiform_with(OWNER_READS);
-    let alice = caller("alice");
-    let bob = caller("bob");
+    let alice = caller("alice").await;
+    let bob = person("bob");
     // Two worlds that differ only in the owner fact.
     let mine = jf
         .check(&alice, &read(), &note("n1"), &owned_by(&alice))
@@ -50,7 +50,7 @@ async fn case_4_the_context_reaches_the_policies() {
         r#"{OWNER_READS}
         forbid(principal, action, resource) when {{ context has tenant && context.tenant == "frozen" }};"#
     ));
-    let alice = caller("alice");
+    let alice = caller("alice").await;
     let facts = owned_by(&alice);
     let open = jf
         .check(
@@ -77,7 +77,7 @@ async fn case_4_the_context_reaches_the_policies() {
 #[tokio::test]
 async fn case_9b_entity_of_names_the_request_principal() {
     let (jf, _) = janiform_with(OWNER_READS);
-    let alice = caller("alice");
+    let alice = caller("alice").await;
     let decide = |owner: EntityRef| {
         let jf = &jf;
         let alice = &alice;
@@ -97,7 +97,7 @@ async fn case_9b_entity_of_names_the_request_principal() {
         Deny
     );
     assert_eq!(
-        decide(Facts::entity_of(&caller_of("https://other.test", "alice"))).await,
+        decide(Facts::entity_of(&person_of("https://other.test", "alice"))).await,
         Deny
     );
 }
@@ -115,7 +115,7 @@ action inspect appliesTo {
 /// `facts`, under `src` and [`COLLISION_SCHEMA`].
 async fn inspect(
     src: &str,
-    who: &Principal,
+    who: &VerifiedPrincipal,
     target: &EntityRef,
     facts: &Facts,
 ) -> Result<Decision, CheckError> {
@@ -142,8 +142,8 @@ when { resource.issuer == principal.issuer && resource.subject == principal.subj
 
 #[tokio::test]
 async fn case_9d_another_principals_entity_carries_its_own_issuer_and_subject() {
-    let alice = caller("alice");
-    let bob = caller_of("https://other.test", "bob");
+    let alice = caller("alice").await;
+    let bob = person_of("https://other.test", "bob");
     let theirs = Facts::entity_of(&bob);
     // Janiform builds bob's attributes from his uid: they are not alice's.
     let got = inspect(SAME_AS_CALLER, &alice, &theirs, &Facts::new()).await;
@@ -156,8 +156,8 @@ async fn case_9d_another_principals_entity_carries_its_own_issuer_and_subject() 
 
 #[tokio::test]
 async fn case_9d_facts_cannot_describe_another_principals_entity() {
-    let alice = caller("alice");
-    let bob = Facts::entity_of(&caller_of("https://other.test", "bob"));
+    let alice = caller("alice").await;
+    let bob = Facts::entity_of(&person_of("https://other.test", "bob"));
     // Alice's issuer and subject offered as bob's attributes.
     let forged = Facts::new()
         .attr("issuer", alice.issuer.as_str())
@@ -172,7 +172,7 @@ async fn case_9d_facts_cannot_describe_the_callers_own_entity() {
         permit(principal, action, resource);
         forbid(principal, action, resource) when { resource.issuer == "https://evil.test" };
     "#;
-    let alice = caller("alice");
+    let alice = caller("alice").await;
     let own = Facts::entity_of(&alice);
     let forged = Facts::new()
         .attr("issuer", "https://evil.test")
@@ -197,7 +197,7 @@ async fn case_9d_facts_cannot_describe_the_callers_own_entity() {
 
 #[tokio::test]
 async fn case_9d_the_callers_own_entity_as_resource_is_the_caller() {
-    let alice = caller("alice");
+    let alice = caller("alice").await;
     let own = Facts::entity_of(&alice);
     let got = inspect(SAME_AS_CALLER, &alice, &own, &Facts::new()).await;
     assert!(matches!(got, Ok(Allow)), "{got:?}");
@@ -205,7 +205,7 @@ async fn case_9d_the_callers_own_entity_as_resource_is_the_caller() {
 
 #[tokio::test]
 async fn case_9d_a_principal_resource_whose_id_is_not_a_principal_uid_is_an_invalid_request() {
-    let alice = caller("alice");
+    let alice = caller("alice").await;
     let any = "permit(principal, action, resource);";
     for id in [
         "alice",
@@ -226,30 +226,30 @@ async fn case_9d_a_principal_resource_whose_id_is_not_a_principal_uid_is_an_inva
 async fn invalid(facts: Facts) -> CheckError {
     // A set that allows everything: any answer but an error would be Allow.
     let (jf, _) = janiform_with("permit(principal, action, resource);");
-    jf.check(&caller("alice"), &read(), &note("n1"), &facts)
+    jf.check(&caller("alice").await, &read(), &note("n1"), &facts)
         .await
         .expect_err("facts that do not fit the schema are not a decision")
 }
 
 #[tokio::test]
 async fn case_9e_a_missing_required_attribute_is_an_invalid_request() {
-    let facts = Facts::new().attr("owner", Facts::entity_of(&caller("alice")));
+    let facts = Facts::new().attr("owner", Facts::entity_of(&person("alice")));
     let err = invalid(facts).await;
     assert!(matches!(err, CheckError::InvalidRequest(_)), "{err:?}");
 }
 
 #[tokio::test]
 async fn case_9e_a_string_where_the_schema_says_long_is_an_invalid_request() {
-    let facts = owned_by(&caller("alice")).attr("level", "1");
+    let facts = owned_by(&person("alice")).attr("level", "1");
     let err = invalid(facts).await;
     assert!(matches!(err, CheckError::InvalidRequest(_)), "{err:?}");
 }
 
 #[tokio::test]
 async fn an_invalid_request_says_which_attribute_and_why() {
-    let missing = invalid(Facts::new().attr("owner", Facts::entity_of(&caller("alice")))).await;
-    let mistyped = invalid(owned_by(&caller("alice")).attr("level", "1")).await;
-    let undeclared = invalid(owned_by(&caller("alice")).attr("colour", "red")).await;
+    let missing = invalid(Facts::new().attr("owner", Facts::entity_of(&person("alice")))).await;
+    let mistyped = invalid(owned_by(&person("alice")).attr("level", "1")).await;
+    let undeclared = invalid(owned_by(&person("alice")).attr("colour", "red")).await;
     for (err, attr, why) in [
         (missing, "`level`", "does not"),
         (mistyped, "`level`", "type mismatch"),
@@ -262,7 +262,7 @@ async fn an_invalid_request_says_which_attribute_and_why() {
 
 #[tokio::test]
 async fn case_8_facts_that_do_not_fit_the_schema_are_an_invalid_request() {
-    let alice = caller("alice");
+    let alice = caller("alice").await;
     for facts in [
         // An attribute the schema does not declare.
         owned_by(&alice).attr("colour", "red"),
@@ -289,10 +289,10 @@ async fn case_8_control_facts_that_fit_are_decided() {
     let (jf, _) = janiform_with("permit(principal, action, resource);");
     let c = jf
         .check(
-            &caller("alice"),
+            &caller("alice").await,
             &read(),
             &note("n1"),
-            &owned_by(&caller("alice")).context("tenant", "t1"),
+            &owned_by(&person("alice")).context("tenant", "t1"),
         )
         .await
         .unwrap();

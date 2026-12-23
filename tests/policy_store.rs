@@ -8,7 +8,9 @@ mod common;
 use std::sync::Arc;
 
 use common::audit::Gate;
-use common::policy::{caller, decide, folder, janiform, janiform_with, policies, read, SCHEMA};
+use common::policy::{
+    caller, decide, folder, janiform, janiform_with, person, policies, read, SCHEMA,
+};
 use janiform::{
     Action, BoxFut, CheckError, Decision, Facts, MemoryPolicyStore, Policies, PolicyStore,
     PolicyStoreError, Probe, ReplaceError, Resource,
@@ -29,7 +31,7 @@ forbid(principal, action, resource) when { 9223372036854775807 + 1 > 0 };
 async fn case_5_a_replaced_policy_takes_effect_at_the_next_check() {
     let (jf, store) = janiform_with(PERMIT_ALICE);
     // One caller, one session, throughout: no new login.
-    let alice = caller("alice");
+    let alice = caller("alice").await;
     assert_eq!(decide(&jf, &alice, "n1").await, Allow);
     store.replace(policies("")).unwrap();
     assert_eq!(decide(&jf, &alice, "n1").await, Deny);
@@ -84,7 +86,7 @@ async fn case_5b_a_check_in_flight_decides_on_the_snapshot_it_read() {
         hold: true.into(),
     });
     let jf = janiform(held);
-    let alice = caller("alice");
+    let alice = caller("alice").await;
 
     let (action, resource, facts) = (read(), folder("n1"), Facts::new());
     let in_flight = jf.check(&alice, &action, &resource, &facts);
@@ -107,7 +109,7 @@ async fn case_5b_a_check_in_flight_decides_on_the_snapshot_it_read() {
     assert!(matches!(err, CheckError::InvalidRequest(_)), "{err:?}");
     let doc = jf
         .check(
-            &caller("bob"),
+            &caller("bob").await,
             &read(),
             &Resource::new("Notes::Doc", "d1"),
             &Facts::new(),
@@ -132,13 +134,13 @@ async fn case_5c_an_invalid_set_cannot_be_built_so_the_store_keeps_its_policies(
         }
         panic!("{bad} parsed");
     }
-    assert_eq!(decide(&jf, &caller("alice"), "n1").await, Allow);
+    assert_eq!(decide(&jf, &caller("alice").await, "n1").await, Allow);
     // Without probes, a validated set always goes in.
     assert_eq!(store.replace(policies("")), Ok(()));
 }
 
 fn probe(name: &str, who: &str) -> Probe {
-    Probe::new(name, caller(who), read(), folder("n1"), Facts::new())
+    Probe::new(name, person(who), read(), folder("n1"), Facts::new())
 }
 
 #[tokio::test]
@@ -154,7 +156,7 @@ async fn case_5d_a_candidate_that_errors_on_a_probe_is_refused() {
     assert!(matches!(err, ReplaceError::ProbeErrored { .. }), "{err:?}");
     assert!(Arc::ptr_eq(&before, &store.current().await.unwrap()));
     let jf = janiform(store);
-    assert_eq!(decide(&jf, &caller("alice"), "n1").await, Allow);
+    assert_eq!(decide(&jf, &caller("alice").await, "n1").await, Allow);
 }
 
 #[tokio::test]
@@ -232,7 +234,10 @@ async fn case_5f_an_erroring_candidate_cannot_pass_a_probe_that_expects_deny() {
     let live = Arc::new(MemoryPolicyStore::new(policies(&format!(
         "{PERMIT_ALICE}{ERRORING_FORBID}"
     ))));
-    assert_eq!(decide(&janiform(live), &caller("bob"), "n1").await, Deny);
+    assert_eq!(
+        decide(&janiform(live), &caller("bob").await, "n1").await,
+        Deny
+    );
 }
 
 #[test]
@@ -267,11 +272,11 @@ impl PolicyStore for HostStore {
 #[tokio::test]
 async fn case_5g_a_host_store_serves_validated_policies() {
     let jf = janiform(Arc::new(HostStore(Arc::new(policies(PERMIT_ALICE)))));
-    assert_eq!(decide(&jf, &caller("alice"), "n1").await, Allow);
-    assert_eq!(decide(&jf, &caller("bob"), "n1").await, Deny);
+    assert_eq!(decide(&jf, &caller("alice").await, "n1").await, Allow);
+    assert_eq!(decide(&jf, &caller("bob").await, "n1").await, Deny);
     let edit = jf
         .check(
-            &caller("alice"),
+            &caller("alice").await,
             &Action::new("edit"),
             &folder("n1"),
             &Facts::new(),
@@ -336,7 +341,7 @@ async fn a_check_on_an_empty_or_closed_sqlite_policy_store_makes_no_decision() {
         .unwrap();
     let store = Arc::new(file.policy_store());
     let jf = janiform(store.clone());
-    let alice = caller("alice");
+    let alice = caller("alice").await;
     let err = jf
         .check(&alice, &read(), &folder("n1"), &Facts::new())
         .await

@@ -12,10 +12,10 @@ use cedar_policy::{
 
 use crate::audit::{AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord};
 use crate::policy::{Policies, PolicyStore, PolicyStoreError};
-use crate::principal::Principal;
+use crate::principal::{Principal, VerifiedPrincipal};
 use crate::Janiform;
 
-/// The Cedar entity type a verified [`Principal`] is mapped to. Its
+/// The Cedar entity type a [`Principal`] is mapped to. Its
 /// attributes are `issuer` and `subject`.
 pub(crate) const PRINCIPAL_TYPE: &str = "Janiform::Principal";
 
@@ -192,7 +192,9 @@ impl Facts {
     /// A reference to `principal`'s Cedar entity, encoded exactly as the
     /// principal of a check is, so that a policy comparing a fact with
     /// `principal` matches the same caller. The host never builds this
-    /// reference itself.
+    /// reference itself. `principal` may be a [`Principal`] the host built,
+    /// such as a resource's owner, or the caller: a [`VerifiedPrincipal`]
+    /// reads as its [`Principal`], so `Facts::entity_of(&caller)` works.
     pub fn entity_of(principal: &Principal) -> EntityRef {
         principal_ref(principal)
     }
@@ -459,9 +461,15 @@ impl Janiform {
         self
     }
 
-    /// Decides whether `principal` may perform `action` on `resource`,
+    /// Decides whether `caller` may perform `action` on `resource`,
     /// given the host's `facts`, under the policies the store currently
     /// holds. The host enforces the answer.
+    ///
+    /// The caller is a [`VerifiedPrincipal`], which only janiform's
+    /// authentication makes: a handler receives it from the extractor
+    /// that [`PrincipalLayer`](crate::PrincipalLayer) feeds. A
+    /// [`Principal`] the host built names someone in the facts
+    /// ([`Facts::entity_of`]) but cannot be the caller.
     ///
     /// Cedar denies by default: the answer is [`Decision::Allow`] only when
     /// a policy permits the request and none forbids it. A policy whose
@@ -511,17 +519,17 @@ impl Janiform {
     /// None of them is a decision; a host treats each as a refusal.
     pub async fn check(
         &self,
-        principal: &Principal,
+        caller: &VerifiedPrincipal,
         action: &Action,
         resource: &Resource,
         facts: &Facts,
     ) -> Result<Checked, CheckError> {
         let event = Event {
-            principal,
+            principal: caller.principal(),
             action,
             resource,
         };
-        match self.decide(principal, action, resource, facts).await {
+        match self.decide(caller, action, resource, facts).await {
             Ok((decision, reason)) => {
                 event.decided(decision, reason);
                 let mut rec = event.record(AuditOutcome::Ok, reason, self.clock.now());
@@ -570,7 +578,7 @@ impl Janiform {
     /// or the error and its audit reason.
     async fn decide(
         &self,
-        principal: &Principal,
+        caller: &VerifiedPrincipal,
         action: &Action,
         resource: &Resource,
         facts: &Facts,
@@ -586,7 +594,7 @@ impl Janiform {
                 return Err((CheckError::PolicyStore(err), "policy_store"));
             }
         };
-        let eval = evaluate(&policies, principal, action, resource, facts)
+        let eval = evaluate(&policies, caller.principal(), action, resource, facts)
             .map_err(|msg| (CheckError::InvalidRequest(msg), "invalid_request"))?;
         if eval.errors.is_empty() {
             return Ok((eval.decision, None));

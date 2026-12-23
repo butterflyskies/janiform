@@ -29,8 +29,8 @@ use axum::Router;
 use common::bearer::{rs, rs_resource, rs_scoped, Answer, Rs, METADATA_URL, SCOPE, T0, USER};
 use http::{Request, StatusCode};
 use janiform::{
-    require_principal, AuditMode, Config, Janiform, MemorySessionStore, Principal,
-    ProtectedResource,
+    require_principal, AuditMode, Config, Janiform, MemorySessionStore, ProtectedResource,
+    VerifiedPrincipal,
 };
 use serde_json::json;
 use tower::ServiceExt;
@@ -274,13 +274,13 @@ async fn a_token_lacking_the_scope_from_a_new_key_is_fetched_for_and_answered_40
     assert_served(&rs, &bearer(&granted)).await;
 }
 
-async fn whoami(_who: Principal) -> &'static str {
+async fn whoami(_who: VerifiedPrincipal) -> &'static str {
     "ok"
 }
 
 #[tokio::test]
 async fn the_cookie_layer_drops_a_challenge_set_further_out() {
-    // Each principal layer owns the answer as it owns the Principal: under
+    // Each principal layer owns the answer as it owns the VerifiedPrincipal: under
     // a cookie layer the refusal is the cookie mode's bare 401, whatever a
     // bearer layer further out decided.
     let rs = rs().await;

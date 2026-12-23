@@ -47,7 +47,7 @@ use common::bearer::{expected, rs, Observed, Rs, RESOURCE, SERVICE, T0, USER};
 use common::fake_idp::By;
 use http::Request;
 use janiform::{
-    IssuerId, Principal, SessionDigest, SessionId, SessionRecord, SessionStore, SubjectId,
+    IssuerId, SessionDigest, SessionId, SessionRecord, SessionStore, SubjectId, VerifiedPrincipal,
 };
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
@@ -574,7 +574,7 @@ async fn send(rs: &Rs, s: &Step, t: &str) -> Observed {
         Place::CookieOnly => headers.push(("cookie".into(), cookie)),
         Place::Upstream => {
             headers.push(("authorization".into(), format!("Bearer {t}")));
-            router = router.layer(axum::Extension(forged()));
+            router = router.layer(axum::Extension(forged().await));
         }
     }
     let mut req = Request::get(&path);
@@ -595,13 +595,10 @@ async fn send(rs: &Rs, s: &Step, t: &str) -> Observed {
     observed[before].clone()
 }
 
-/// A principal a layer further out attached; janiform's layer drops it.
-fn forged() -> Principal {
-    Principal {
-        subject: SubjectId::new("forged"),
-        issuer: IssuerId::new("http://forged.test"),
-        session: Some(SessionId::new(SESSION)),
-    }
+/// A principal a layer further out attached, verified by another principal
+/// layer; janiform's layer drops it.
+async fn forged() -> VerifiedPrincipal {
+    common::policy::caller_of("http://forged.test", "forged").await
 }
 
 async fn run(rs: &Rs, steps: Vec<Step>) -> Result<(), TestCaseError> {

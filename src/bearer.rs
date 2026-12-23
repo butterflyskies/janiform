@@ -1,5 +1,5 @@
 //! Bearer access tokens for a resource server: the `Authorization: Bearer`
-//! header, verified into a [`Principal`] (ADR-0010).
+//! header, verified into a [`VerifiedPrincipal`] (ADR-0010).
 //!
 //! A token is a JWT access token (RFC 9068) from the configured issuer. The
 //! checks run in a fixed order: the JOSE header (an asymmetric algorithm,
@@ -43,7 +43,7 @@ use crate::config::ProviderConfig;
 use crate::jwks::{holds, KeySet};
 use crate::oidc::{discover, issuer_url, provider_client, OidcError, ASYMMETRIC_ALGS};
 use crate::own_keys::OwnKeys;
-use crate::principal::{IssuerId, Principal, SubjectId};
+use crate::principal::{IssuerId, Principal, SubjectId, VerifiedPrincipal};
 use crate::resource::{Challenge, Challenges, ProtectedResource};
 use crate::revocations::{Revocable, RevocationList, Verdict};
 use crate::scopes::Scopes;
@@ -354,7 +354,7 @@ impl Bearer {
         &self,
         headers: &HeaderMap,
         clock: &Arc<dyn Clock>,
-    ) -> Result<Principal, Challenge> {
+    ) -> Result<VerifiedPrincipal, Challenge> {
         let Some(token) = bearer_token(headers) else {
             return Err(self.challenges.missing());
         };
@@ -376,7 +376,7 @@ impl Bearer {
         &self,
         token: &str,
         clock: &Arc<dyn Clock>,
-    ) -> Result<Principal, Refusal> {
+    ) -> Result<VerifiedPrincipal, Refusal> {
         let jws = parse(token)?;
         let cached = match &self.keys {
             KeySource::Remote { keys, .. } => keys.load(),
@@ -480,11 +480,11 @@ impl Bearer {
                 .ok_or(Refusal::Upstream)?,
             (Mode::Own { .. }, Upstream::Other) => return Err(Refusal::Upstream),
         };
-        Ok(Principal {
+        Ok(VerifiedPrincipal::authenticated(Principal {
             subject: SubjectId::new(valid.subject),
             issuer: IssuerId::new(issuer),
             session: None,
-        })
+        }))
     }
 
     /// Checks the claims in order: issuer, audience, expiry, not-before,

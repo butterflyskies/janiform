@@ -4,6 +4,12 @@
 Accepted. Adds to ADR-0001, whose decision stands: the principal layer
 never rejects.
 
+Note (janiform#243): the layer now attaches a `VerifiedPrincipal`, which
+holds the `Principal` and which only janiform's authentication makes, and
+the extractor is `VerifiedPrincipal`; `Principal` is no longer an
+extractor. Where this ADR names the `Principal` extractor or extension,
+read `VerifiedPrincipal`. The decision is unchanged.
+
 ## Context
 Under ADR-0001, access is enforced where it is needed: a handler that
 requires a caller takes `Principal` as an extractor, which answers 401 when
