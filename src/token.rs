@@ -1362,9 +1362,7 @@ fn public_client(
         tracing::debug!(why, "client authentication failed");
         Failure::Refused(Refused::InvalidClient(None))
     };
-    if headers.contains_key(header::AUTHORIZATION) {
-        return Err(bad("an Authorization header"));
-    }
+    refuse_authorization(headers)?;
     if p.get("client_secret").is_some() {
         return Err(bad("a client secret"));
     }
@@ -1381,6 +1379,33 @@ fn public_client(
         None => return Err(bad("an unknown client")),
     };
     Ok((id.to_string(), taken))
+}
+
+/// Refuses a request with an `Authorization` header, which no client
+/// authenticates with here, public or confidential: `invalid_client`, with
+/// the scheme it used for `WWW-Authenticate` (RFC 6749, section 5.2).
+fn refuse_authorization(headers: &HeaderMap) -> Result<(), Failure> {
+    let Some(auth) = headers.get(header::AUTHORIZATION) else {
+        return Ok(());
+    };
+    let scheme = auth
+        .to_str()
+        .ok()
+        .and_then(|v| v.split(' ').next())
+        .and_then(|s| {
+            if s.eq_ignore_ascii_case("basic") {
+                Some(Scheme::Basic)
+            } else if s.eq_ignore_ascii_case("bearer") {
+                Some(Scheme::Bearer)
+            } else {
+                None
+            }
+        });
+    tracing::debug!(
+        why = "an Authorization header",
+        "client authentication failed"
+    );
+    Err(Refused::InvalidClient(scheme).into())
 }
 
 /// How `/token` took a client's id, which picks the issuance share its
@@ -1531,26 +1556,7 @@ async fn authenticate<'e>(
         tracing::debug!(why, "client authentication failed");
         Failure::Refused(Refused::InvalidClient(None))
     };
-    if let Some(auth) = headers.get(header::AUTHORIZATION) {
-        let scheme = auth
-            .to_str()
-            .ok()
-            .and_then(|v| v.split(' ').next())
-            .and_then(|s| {
-                if s.eq_ignore_ascii_case("basic") {
-                    Some(Scheme::Basic)
-                } else if s.eq_ignore_ascii_case("bearer") {
-                    Some(Scheme::Bearer)
-                } else {
-                    None
-                }
-            });
-        tracing::debug!(
-            why = "an Authorization header",
-            "client authentication failed"
-        );
-        return Err(Refused::InvalidClient(scheme).into());
-    }
+    refuse_authorization(headers)?;
     if p.get("client_secret").is_some() {
         return Err(bad("a client secret"));
     }

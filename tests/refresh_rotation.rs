@@ -374,6 +374,8 @@ async fn a_failed_client_authentication_leaves_the_token_unspent() {
     )
     .await;
     refused(&a, 401, "invalid_client");
+    // RFC 6749, section 5.2: the scheme the client used.
+    assert_eq!(a.header("www-authenticate"), Some("Basic"));
     tokens(&refresh(&s.h.router, WEB, &first.refresh).await);
 }
 

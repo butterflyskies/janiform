@@ -421,6 +421,8 @@ async fn a_public_client_with_a_secret_or_an_authorization_header_is_invalid_cli
     )
     .await;
     refused(&a, 401, "invalid_client");
+    // RFC 6749, section 5.2: the scheme the client used.
+    assert_eq!(a.header("www-authenticate"), Some("Basic"));
     assert_eq!(takes(&s.store), 0, "refused before the take");
     ok(&redeem(
         &s,
