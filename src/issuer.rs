@@ -47,8 +47,8 @@ pub enum SigningKeyError {
     /// could be made.
     #[error("the random number generator failed")]
     Random(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// Every attempt lost a compare-and-set to another writer or overran
-    /// the signing budget.
+    /// Every attempt lost a compare-and-set to another writer, overran the
+    /// signing budget, or outlasted the token it was to sign.
     #[error("the key ring could not be updated within {MAX_ATTEMPTS} attempts")]
     Contended,
 }
@@ -126,6 +126,40 @@ const MAX_REMAINING_SECS: u64 = 1 << 52;
 /// whole seconds; `None` when a `u64` cannot hold it.
 fn expiry(iat: u64, access_token_ttl: Duration) -> Option<u64> {
     iat.checked_add(access_token_ttl.as_secs())
+}
+
+/// A clock reading in whole seconds since the epoch, rounded down as a
+/// token's `iat` is; `None` before the epoch.
+fn unix_secs(at: SystemTime) -> Option<u64> {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// An access token as signed.
+#[derive(Debug)]
+pub(crate) struct Issued {
+    /// The compact JWS.
+    pub(crate) token: String,
+    /// Its `exp`.
+    exp: u64,
+    /// The access token lifetime it was given, in whole seconds.
+    ttl: u64,
+}
+
+impl Issued {
+    /// `expires_in` in an answer made at `now` (RFC 6749, section 5.1: the
+    /// lifetime from when the response was generated): the time to `exp`,
+    /// rounded down (#234). It is at most the lifetime, even if the host
+    /// clock was set back since the signing, and at least 1, for the last
+    /// part of a second: some clients read 0 as "never expires".
+    pub(crate) fn expires_in(&self, now: SystemTime) -> u64 {
+        now.duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(self.ttl, |now| {
+                Duration::from_secs(self.exp).saturating_sub(now).as_secs()
+            })
+            .clamp(1, self.ttl)
+    }
 }
 
 /// D12a's bound on the revocation list's live entries, 3 × (`I` × `T` +
@@ -322,7 +356,8 @@ impl AuthorizationServer {
     /// was loaded, which the token's `iat` is read from (ADR-0014): the
     /// ring is read from the store, lazy rotation writes its change by
     /// compare-and-set, and a writer that loses uses the ring that won. An
-    /// attempt that overran [`SIGNING_BUDGET`] is discarded and the ring
+    /// attempt that overran [`SIGNING_BUDGET`], or after which a token of
+    /// that `iat` has expired already (#234), is discarded and the ring
     /// read again. A failed store call is logged by its operation
     /// ([`key_store_failed`]).
     pub(crate) async fn signing_ring(
@@ -361,6 +396,11 @@ impl AuthorizationServer {
                 },
             };
             if clock.monotonic().saturating_sub(started) > SIGNING_BUDGET {
+                continue;
+            }
+            // A reading before the epoch is the caller's to refuse.
+            let exp = unix_secs(now).and_then(|iat| expiry(iat, self.config.access_token_ttl()));
+            if exp.is_some() && exp <= unix_secs(clock.now()) {
                 continue;
             }
             return Ok((ring, now));
@@ -518,7 +558,7 @@ impl AuthorizationServer {
         &self,
         req: &TokenRequest,
         clock: &Arc<dyn Clock>,
-    ) -> Result<String, IssueError> {
+    ) -> Result<Issued, IssueError> {
         if !self.config.resources().contains(&req.resource) {
             return Err(IssueError::UnknownResource);
         }
@@ -551,10 +591,7 @@ impl AuthorizationServer {
         let key = ring
             .current()
             .expect("the signing ring has a Current key: an empty one gains one first");
-        let iat = now
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|_| IssueError::Clock)?
-            .as_secs();
+        let iat = unix_secs(now).ok_or(IssueError::Clock)?;
         // The lifetime is at most 2^52 s (`MAX_REMAINING_SECS`), so this is
         // `None` only for a clock within 2^52 s of `u64::MAX`, which no
         // Unix `SystemTime` reads.
@@ -577,7 +614,11 @@ impl AuthorizationServer {
             b64.encode(serde_json::Value::Object(claims).to_string())
         );
         let signature = key.sign(input.as_bytes());
-        Ok(format!("{input}.{}", b64.encode(signature)))
+        Ok(Issued {
+            token: format!("{input}.{}", b64.encode(signature)),
+            exp,
+            ttl: self.config.access_token_ttl().as_secs(),
+        })
     }
 }
 

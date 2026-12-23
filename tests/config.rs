@@ -56,6 +56,24 @@ fn zero_session_ttl_is_rejected() {
 }
 
 #[test]
+fn a_session_ttl_below_one_second_is_rejected() {
+    // The browser would be told `Max-Age=0`, or keep the cookie of a
+    // session that is over (#233).
+    let second = Duration::from_secs(1);
+    for d in [
+        Duration::from_nanos(1),
+        Duration::from_millis(500),
+        second - Duration::from_nanos(1),
+    ] {
+        let err = build(config(d), AuditMode::DiagnosticOnly)
+            .err()
+            .expect("a session_ttl below one second must be rejected");
+        assert_eq!(err, ConfigError::SessionTtlBelowOneSecond, "{d:?}");
+    }
+    assert!(build(config(second), AuditMode::DiagnosticOnly).is_ok());
+}
+
+#[test]
 fn a_session_ttl_over_the_limit_is_rejected() {
     // 2^52 s is the most; it is added to a clock when a session is made
     // (#84), and anything longer was accepted before.

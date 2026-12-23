@@ -23,7 +23,9 @@
 //!   `scripts/mutants-authorize.sh` (`tests/token_code.rs`);
 //! - D19a, an issuer path over the app's own (`d19a-shadow`): `if url.origin() == issuer.origin() && reserves(path, url.path())` became `if false && url.origin() == …` in `src/lib.rs`;
 //! - the key set on a failing store (`jwks-failing`): in `jwks` in `src/token.rs`, `cors(StatusCode::INTERNAL_SERVER_ERROR.into_response())` became `cors(json(StatusCode::OK, &serde_json::json!({ "keys": [] })))`;
-//! - `expires_in` from another lifetime (`expires-in`): in `token` in `src/token.rs`, `e.server.config.access_token_ttl().as_secs()` became `MAX_ASSERTION_LIFETIME.as_secs()`;
+//! - `expires_in` from another lifetime (`expires-in`): in `token` in `src/token.rs`, `issued.expires_in(e.clock.now())` became `MAX_ASSERTION_LIFETIME.as_secs()`;
+//! - `expires_in` the whole lifetime, however long the signing took (`expires-in-full`): the same became `e.server.config.access_token_ttl().as_secs()`;
+//! - a token that expired while the ring was read (`expires-in-spent`): in `signing_ring` in `src/issuer.rs`, `if exp.is_some() && exp <= unix_secs(clock.now()) {` became `if false {`;
 //! - registration, a key with no `kid` beside another (`keys-kidless`): in `parse_keys` in `src/clients.rs`, `if keys.len() > 1 && keys.iter().any(|k| k.kid.is_none()) {` became `if false {`;
 //! - registration, a small-order key (`keys-weak`): in `parse_keys`, `.filter(|k| !k.is_weak())` became `.filter(|_| true)`;
 //! - 23, one key by `kid` (`23-key-choice`): in `authenticate` in `src/token.rs`, `(Some(k), None) => k,` became `(Some(k), _) => k,`, so an assertion with no `kid` takes a client's first key;
@@ -52,10 +54,10 @@ use serde_json::json;
 use common::audit::{Decide, Sink};
 use common::token::{
     assertion, call, claims, encode, form, header, host, jwks, known, parts, post_token, router_on,
-    router_on_clock, router_with_clients, router_with_lead, router_with_ttl, scopes, send,
-    session_cookie, sign, ClientKey, CountingGrantStore, CountingKeyStore, FailingKeyStore,
-    ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH, MAX_ASSERTION_LIFETIME, MCP, METADATA_PATH, REDIRECT,
-    T0, TOKEN_PATH, TTL, UPSTREAM,
+    router_on_clock, router_with_clients, router_with_lead, router_with_ttl, router_with_ttl_on,
+    scopes, send, session_cookie, sign, t0, ClientKey, CountingGrantStore, CountingKeyStore,
+    FailingKeyStore, SlowKeyStore, ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH,
+    MAX_ASSERTION_LIFETIME, MCP, METADATA_PATH, REDIRECT, T0, TOKEN_PATH, TTL, UPSTREAM,
 };
 
 // ----- End to end -----
@@ -286,6 +288,54 @@ async fn expires_in_and_exp_are_the_configured_lifetime() {
     let (_, token_claims) = parts(body["access_token"].as_str().unwrap());
     assert_eq!(token_claims["iat"], json!(T0));
     assert_eq!(token_claims["exp"], json!(T0 + SHORT));
+}
+
+/// `expires_in` is what is left of the token when `/token` answers (#234;
+/// RFC 6749, section 5.1), in whole seconds rounded down and at least 1,
+/// and a token that expired while the ring was read is never answered: the
+/// ring is read again, and if every read outlasts the lifetime the answer
+/// is a 500.
+#[tokio::test]
+async fn expires_in_is_what_is_left_when_the_answer_is_made() {
+    let ms = Duration::from_millis;
+    // The lifetime, how far past T0 the clock starts, how long each load
+    // takes, and the `iat` past T0 and `expires_in` answered.
+    for (ttl, start, takes, want) in [
+        (120, ms(0), vec![ms(15_000)], Some((0, 105))),
+        (120, ms(900), vec![], Some((0, 119))),
+        (120, ms(0), vec![ms(500)], Some((0, 119))),
+        // The last part of a second is answered as 1, not 0.
+        (10, ms(0), vec![ms(9_500)], Some((0, 1))),
+        // Expired at its `exp`, and after it: a second read serves.
+        (10, ms(0), vec![ms(10_000)], Some((10, 10))),
+        (10, ms(0), vec![ms(15_000), ms(2_000)], Some((15, 8))),
+        (1, ms(950), vec![ms(100)], Some((1, 1))),
+        (10, ms(0), vec![ms(15_000); 8], None),
+    ] {
+        let k = known();
+        let clock = Arc::new(ManualClock::new(t0() + start));
+        let keys = Arc::new(SlowKeyStore::new(clock.clone()));
+        let router = router_with_ttl_on(&k, ttl, keys.clone(), clock).await;
+        let case = format!("{ttl} s, from {start:?}, loads {takes:?}");
+        keys.takes.lock().unwrap().extend(takes);
+        let got = post_token(
+            &router,
+            &form(&assertion(&k[0], "left", T0), MCP, None),
+            &[],
+        )
+        .await;
+        assert!(keys.takes.lock().unwrap().is_empty(), "{case}");
+        let Some((iat, left)) = want else {
+            assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{case}");
+            continue;
+        };
+        assert_eq!(got.status, StatusCode::OK, "{case}: {}", got.text());
+        let body = got.json();
+        let (_, claims) = parts(body["access_token"].as_str().unwrap());
+        assert_eq!(claims["iat"], json!(T0 + iat), "{case}");
+        assert_eq!(claims["exp"], json!(T0 + iat + ttl), "{case}");
+        assert_eq!(body["expires_in"], json!(left), "{case}");
+    }
 }
 
 /// An optional assertion member given as `null` is present, not absent: an

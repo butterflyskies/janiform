@@ -127,7 +127,15 @@ async fn a_code_redeemed_by_its_public_client_gets_a_user_token() {
     ok(&a);
     let body = a.json();
     assert_eq!(body["token_type"], "Bearer");
-    assert_eq!(body["expires_in"], TTL);
+    // The host clock stands still at a real time, so partway through a
+    // second: the whole seconds left are the lifetime less that part.
+    let into_second =
+        s.h.clock
+            .now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+    let begun = u64::from(into_second.subsec_nanos() > 0);
+    assert_eq!(body["expires_in"], TTL - begun);
     assert_eq!(body["scope"], "notes:read");
     assert!(
         body.get("refresh_token").is_none(),

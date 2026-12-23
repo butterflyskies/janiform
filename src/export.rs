@@ -373,8 +373,9 @@ pub enum ImportError {
     /// not reached. The `failed` store may hold its section or not, since
     /// a step can fail with its outcome unknown (a deadline passed after
     /// its commit, say). There is no step across stores (D102): the target
-    /// is discarded, not repaired, and a second import onto it is refused
-    /// as not empty.
+    /// is discarded, not repaired. A second import onto it need not be
+    /// refused: when only the policies were written, the target can still
+    /// pass the check that it is empty (#235).
     #[error("the import failed at the {failed} store after writing {} stores; discard the target", written.len())]
     Partial {
         /// The stores written, in the order written; the policy store

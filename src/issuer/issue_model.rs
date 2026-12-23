@@ -237,7 +237,7 @@ async fn run(cases: Vec<Case>) -> Result<(), TestCaseError> {
                 prop_assert_eq!(kind(&e), Some(refused), "{:?}: {:?}", c, e);
                 continue;
             }
-            (Ok(t), Ok(w)) => (t, w),
+            (Ok(t), Ok(w)) => (t.token, w),
             (got, want) => {
                 return Err(TestCaseError::fail(format!(
                     "{c:?}: got {got:?}, want {want:?}"
@@ -333,7 +333,7 @@ async fn the_oracle_refuses_a_token_signed_by_an_unpublished_key_or_for_another_
         scope: vec![],
         generation: 0,
     };
-    let token = s.issue(&req, &clock).await.unwrap();
+    let token = s.issue(&req, &clock).await.unwrap().token;
     let ring = store.inner.load().await.unwrap();
     let kid = ring.current().unwrap().kid().to_string();
     let published = ring.published();
@@ -400,7 +400,7 @@ async fn a_paused_signer_signs_from_its_snapshot_within_the_budget_and_rereads_p
                 scope: vec![],
                 generation: 0,
             };
-            let token = s.issue(&req, &dyn_clock).await.unwrap();
+            let token = s.issue(&req, &dyn_clock).await.unwrap().token;
             let kid = segment(&token, 0)["kid"].as_str().unwrap().to_string();
             let ring = store.inner.load().await.unwrap();
             let validator = validator(&s);
@@ -484,3 +484,27 @@ pub(crate) fn inner_ring(inner: &crate::keys::MemorySigningKeyStore) -> crate::k
 }
 
 use std::future::Future as _;
+
+/// `expires_in` stays within 1 and the lifetime wherever the host clock
+/// stands when the answer is made, set back after the signing, before the
+/// epoch or past `exp` (#234).
+#[test]
+fn expires_in_never_leaves_the_lifetime() {
+    let issued = super::Issued {
+        token: String::new(),
+        exp: T0 + 300,
+        ttl: 300,
+    };
+    let epoch = SystemTime::UNIX_EPOCH;
+    for (now, want) in [
+        (epoch + Duration::from_secs(T0), 300),
+        (epoch + Duration::from_secs(T0 - 60), 300),
+        (epoch - Duration::from_secs(1), 300),
+        (epoch + Duration::new(T0 + 100, 1), 199),
+        (epoch + Duration::from_secs(T0 + 299), 1),
+        (epoch + Duration::from_secs(T0 + 300), 1),
+        (epoch + Duration::from_secs(T0 + 900), 1),
+    ] {
+        assert_eq!(issued.expires_in(now), want, "{now:?}");
+    }
+}

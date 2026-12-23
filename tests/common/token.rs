@@ -449,11 +449,27 @@ pub async fn router_with_lead(
 /// The router of a host at [`t0`], on fresh stores, whose access tokens
 /// live `ttl` seconds instead of [`TTL`].
 pub async fn router_with_ttl(known: &[Known], ttl: u64) -> Router {
+    router_with_ttl_on(
+        known,
+        ttl,
+        Arc::new(MemorySigningKeyStore::default()),
+        Arc::new(ManualClock::new(t0())),
+    )
+    .await
+}
+
+/// [`router_with_ttl`], on `clock` and any key store.
+pub async fn router_with_ttl_on(
+    known: &[Known],
+    ttl: u64,
+    keys: Arc<dyn SigningKeyStore>,
+    clock: Arc<ManualClock>,
+) -> Router {
     compose_on(
         known,
         AuditMode::DiagnosticOnly,
-        Arc::new(ManualClock::new(t0())),
-        Arc::new(MemorySigningKeyStore::default()),
+        clock,
+        keys,
         Arc::new(MemoryGrantStore::default()),
         Arc::new(MemorySessionStore::default()),
         Lifetimes::new(ttl, DEFAULT_KEY_PUBLISH_LEAD),
@@ -1005,6 +1021,43 @@ impl SigningKeyStore for FailingKeyStore {
         } else {
             self.inner.replace(expected_generation, ring)
         }
+    }
+}
+
+/// A memory key store whose next `load`s each take a time given in
+/// advance, by moving `clock` before they answer.
+#[derive(Debug)]
+pub struct SlowKeyStore {
+    inner: MemorySigningKeyStore,
+    clock: Arc<ManualClock>,
+    /// How long each load to come takes, the next one first.
+    pub takes: std::sync::Mutex<std::collections::VecDeque<Duration>>,
+}
+
+impl SlowKeyStore {
+    pub fn new(clock: Arc<ManualClock>) -> Self {
+        Self {
+            inner: MemorySigningKeyStore::default(),
+            clock,
+            takes: std::sync::Mutex::default(),
+        }
+    }
+}
+
+impl SigningKeyStore for SlowKeyStore {
+    fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
+        if let Some(took) = self.takes.lock().unwrap().pop_front() {
+            self.clock.advance(took);
+        }
+        self.inner.load()
+    }
+
+    fn replace(
+        &self,
+        expected_generation: u64,
+        ring: KeyRing,
+    ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
+        self.inner.replace(expected_generation, ring)
     }
 }
 

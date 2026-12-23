@@ -522,11 +522,14 @@ pub(crate) fn random_token() -> String {
 }
 
 /// A host-bound cookie (ADR-0005): `__Host-` named by its callers,
-/// `Path=/`, `HttpOnly`, `Secure`, `SameSite=Lax`, no `Domain`.
+/// `Path=/`, `HttpOnly`, `Secure`, `SameSite=Lax`, no `Domain`. `Max-Age`
+/// is `max_age` in whole seconds, rounded up, so the browser is never told
+/// to drop a cookie early (#233); what the cookie names is refused once it
+/// has expired, whatever the browser keeps.
 pub(crate) fn cookie(name: &str, value: &str, max_age: Duration) -> HeaderValue {
     let s = format!(
         "{name}={value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={}",
-        max_age.as_secs()
+        max_age.as_secs() + u64::from(max_age.subsec_nanos() > 0)
     );
     HeaderValue::from_str(&s).expect("cookie names and values are base64url")
 }
@@ -1239,5 +1242,26 @@ mod tests {
         // A plain login on the same handle signs in as before.
         let response = finish(&idp, &oidc, oidc.start(None, None).await).await;
         assert_eq!(response.headers()[header::LOCATION], "/");
+    }
+
+    /// A lifetime that is not whole seconds is told to the browser rounded
+    /// up, never cut short (#233).
+    #[test]
+    fn a_cookies_max_age_is_rounded_up() {
+        for (lifetime, max_age) in [
+            (Duration::ZERO, 0),
+            (Duration::from_secs(1), 1),
+            (Duration::new(1, 1), 2),
+            (Duration::from_millis(1_500), 2),
+            (Duration::from_secs(3_600), 3_600),
+        ] {
+            let got = super::cookie("__Host-c", "v", lifetime);
+            assert!(
+                got.to_str()
+                    .unwrap()
+                    .ends_with(&format!("; Max-Age={max_age}")),
+                "{lifetime:?}: {got:?}"
+            );
+        }
     }
 }

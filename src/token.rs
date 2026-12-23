@@ -640,11 +640,11 @@ async fn token(
         }
     };
     match e.server.issue(&req, &e.clock).await {
-        Ok(token) => {
+        Ok(issued) => {
             let mut body = serde_json::json!({
-                "access_token": token,
+                "access_token": issued.token,
                 "token_type": "Bearer",
-                "expires_in": e.server.config.access_token_ttl().as_secs(),
+                "expires_in": issued.expires_in(e.clock.now()),
                 "scope": req.scope.join(" "),
             });
             if let Some(refresh) = refresh {

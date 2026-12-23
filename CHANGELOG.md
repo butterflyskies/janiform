@@ -4,6 +4,27 @@ Changes to janiform's public API, newest first. Each release lists what it
 adds, and under **Breaks** what a host that built against the previous
 release has to change.
 
+## Unreleased
+
+### Breaks
+
+- A `Config::session_ttl` above zero and below one second is refused at
+  build with `ConfigError::SessionTtlBelowOneSecond` (new; janiform#233).
+  It was accepted before, and the browser dropped the session cookie at
+  once. A `match` on every `ConfigError` has to name the new variant.
+
+### Changed
+
+- A cookie's `Max-Age` is rounded up to a whole second, where it was cut
+  down (janiform#233), so a session of 1.5 s gets a cookie for 2 s. An
+  expired session is refused as before.
+- `expires_in` in the token endpoint's answer is the time left to the
+  token's `exp`, in whole seconds rounded down and at least 1, where it
+  was always the configured lifetime (janiform#234). It is often one
+  second less than before. A token that has expired by the time the key
+  ring is read is no longer answered: the ring is read again, and if every
+  attempt outlasts the lifetime the answer is a 500.
+
 ## 0.1.0
 
 The first public release, on crates.io.
