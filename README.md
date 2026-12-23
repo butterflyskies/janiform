@@ -132,6 +132,12 @@ need [extra settings](docs/runbooks/keycloak.md) before they are accepted.
   [authorization server](docs/authorization-server.md) supports service
   accounts using `private_key_jwt`, authorization codes with PKCE and
   user consent, refresh token rotation and revocation.
+- **Know which algorithms it relies on.** Janiform signs its own access
+  tokens with Ed25519, and that is the only choice today. By default a
+  key signs for 6 hours and a token lives 5 minutes. Tokens from an
+  outside issuer may use RSA, ECDSA or EdDSA. None of this is
+  post-quantum, and neither is the TLS that Janiform's own outgoing
+  connections use.
 - **Choose where state lives.** Use memory for tests,
   [SQLite for one instance](docs/runbooks/one-instance.md) (default
   feature), or [Postgres for several](docs/runbooks/multi-instance.md)
