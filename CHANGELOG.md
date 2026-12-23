@@ -21,9 +21,9 @@ release has to change.
 - `expires_in` in the token endpoint's answer is the time left to the
   token's `exp`, in whole seconds rounded down and at least 1, where it
   was always the configured lifetime (janiform#234). It is often one
-  second less than before. A token that has expired by the time the key
-  ring is read is no longer answered: the ring is read again, and if every
-  attempt outlasts the lifetime the answer is a 500.
+  second less than before. A token that has expired by the time it is
+  signed is no longer answered: the request gets a 500, recorded as
+  `Error` with the reason `expired`.
 
 ## 0.1.0
 

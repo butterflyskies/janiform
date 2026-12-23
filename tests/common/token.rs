@@ -1024,14 +1024,14 @@ impl SigningKeyStore for FailingKeyStore {
     }
 }
 
-/// A memory key store whose next `load`s each take a time given in
-/// advance, by moving `clock` before they answer.
+/// A memory key store whose next `load` takes a time given in advance, by
+/// moving `clock` before it answers.
 #[derive(Debug)]
 pub struct SlowKeyStore {
     inner: MemorySigningKeyStore,
     clock: Arc<ManualClock>,
-    /// How long each load to come takes, the next one first.
-    pub takes: std::sync::Mutex<std::collections::VecDeque<Duration>>,
+    /// How long the next load takes; `None` once it has.
+    pub takes: std::sync::Mutex<Option<Duration>>,
 }
 
 impl SlowKeyStore {
@@ -1046,7 +1046,7 @@ impl SlowKeyStore {
 
 impl SigningKeyStore for SlowKeyStore {
     fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
-        if let Some(took) = self.takes.lock().unwrap().pop_front() {
+        if let Some(took) = self.takes.lock().unwrap().take() {
             self.clock.advance(took);
         }
         self.inner.load()

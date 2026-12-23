@@ -155,9 +155,7 @@ it are still live.
   attempt and retries from a fresh `load()`, so it never signs from an
   over-budget snapshot. The budget is not needed for retention; it stops
   a signer using a key dropped for compromise within 30 s, and keeps a
-  stale `iat` out of issued tokens. An attempt that took so long that its
-  token would have expired is discarded the same way, which matters only
-  for an access token lifetime of about the budget or less (#234).
+  stale `iat` out of issued tokens.
 - **The publish lead does not guarantee preloading** (Janus). A
   validator refreshes on its own schedule (D28) or on an unknown `kid`
   (ADR-0008); an idle one meets the new key cold. For a key published

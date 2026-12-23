@@ -316,8 +316,9 @@ and optionally `scope`. Checks, in order:
 The response is RFC 6749 section 5.1 JSON (`access_token`, `token_type`
 `Bearer`, `expires_in`, `scope`) with `Cache-Control: no-store` and
 `Pragma: no-cache`. `expires_in` is the time left to the token's `exp`
-when the answer is made, in whole seconds rounded down and at least 1, so
-it can be a little under the configured lifetime (#234). An error
+once it is signed, in whole seconds rounded down and at least 1, so it can
+be a little under the configured lifetime; a token that has expired by then
+is not answered, and the request gets a 500 (#234). An error
 carries the RFC 6749 error code and no `error_description`: responses
 carry no detail, which goes to `tracing` at `debug` (AGENTS.md section
 5.3).

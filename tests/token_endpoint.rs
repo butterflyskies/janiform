@@ -23,9 +23,9 @@
 //!   `scripts/mutants-authorize.sh` (`tests/token_code.rs`);
 //! - D19a, an issuer path over the app's own (`d19a-shadow`): `if url.origin() == issuer.origin() && reserves(path, url.path())` became `if false && url.origin() == …` in `src/lib.rs`;
 //! - the key set on a failing store (`jwks-failing`): in `jwks` in `src/token.rs`, `cors(StatusCode::INTERNAL_SERVER_ERROR.into_response())` became `cors(json(StatusCode::OK, &serde_json::json!({ "keys": [] })))`;
-//! - `expires_in` from another lifetime (`expires-in`): in `token` in `src/token.rs`, `issued.expires_in(e.clock.now())` became `MAX_ASSERTION_LIFETIME.as_secs()`;
+//! - `expires_in` from another lifetime (`expires-in`): in `token` in `src/token.rs`, `issued.expires_in` became `MAX_ASSERTION_LIFETIME.as_secs()`;
 //! - `expires_in` the whole lifetime, however long the signing took (`expires-in-full`): the same became `e.server.config.access_token_ttl().as_secs()`;
-//! - a token that expired while the ring was read (`expires-in-spent`): in `signing_ring` in `src/issuer.rs`, `if exp.is_some() && exp <= unix_secs(clock.now()) {` became `if false {`;
+//! - a token that expired while the ring was read (`expires-in-spent`): in `issue` in `src/issuer.rs`, `.ok_or(IssueError::Expired)?` became `.unwrap_or(1)`;
 //! - registration, a key with no `kid` beside another (`keys-kidless`): in `parse_keys` in `src/clients.rs`, `if keys.len() > 1 && keys.iter().any(|k| k.kid.is_none()) {` became `if false {`;
 //! - registration, a small-order key (`keys-weak`): in `parse_keys`, `.filter(|k| !k.is_weak())` became `.filter(|_| true)`;
 //! - 23, one key by `kid` (`23-key-choice`): in `authenticate` in `src/token.rs`, `(Some(k), None) => k,` became `(Some(k), _) => k,`, so an assertion with no `kid` takes a client's first key;
@@ -290,50 +290,48 @@ async fn expires_in_and_exp_are_the_configured_lifetime() {
     assert_eq!(token_claims["exp"], json!(T0 + SHORT));
 }
 
-/// `expires_in` is what is left of the token when `/token` answers (#234;
+/// `expires_in` is what is left of the token once it is signed (#234;
 /// RFC 6749, section 5.1), in whole seconds rounded down and at least 1,
 /// and a token that expired while the ring was read is never answered: the
-/// ring is read again, and if every read outlasts the lifetime the answer
-/// is a 500.
+/// request gets a 500.
 #[tokio::test]
 async fn expires_in_is_what_is_left_when_the_answer_is_made() {
     let ms = Duration::from_millis;
-    // The lifetime, how far past T0 the clock starts, how long each load
-    // takes, and the `iat` past T0 and `expires_in` answered.
+    // The lifetime, how far past T0 the clock starts, how long the load
+    // takes, and the `expires_in` answered.
     for (ttl, start, takes, want) in [
-        (120, ms(0), vec![ms(15_000)], Some((0, 105))),
-        (120, ms(900), vec![], Some((0, 119))),
-        (120, ms(0), vec![ms(500)], Some((0, 119))),
+        (120, ms(0), ms(15_000), Some(105)),
+        (120, ms(900), ms(0), Some(119)),
+        (120, ms(0), ms(500), Some(119)),
         // The last part of a second is answered as 1, not 0.
-        (10, ms(0), vec![ms(9_500)], Some((0, 1))),
-        // Expired at its `exp`, and after it: a second read serves.
-        (10, ms(0), vec![ms(10_000)], Some((10, 10))),
-        (10, ms(0), vec![ms(15_000), ms(2_000)], Some((15, 8))),
-        (1, ms(950), vec![ms(100)], Some((1, 1))),
-        (10, ms(0), vec![ms(15_000); 8], None),
+        (10, ms(0), ms(9_500), Some(1)),
+        // Expired at its `exp`, and after it.
+        (10, ms(0), ms(10_000), None),
+        (10, ms(0), ms(15_000), None),
+        (1, ms(950), ms(100), None),
     ] {
         let k = known();
         let clock = Arc::new(ManualClock::new(t0() + start));
         let keys = Arc::new(SlowKeyStore::new(clock.clone()));
         let router = router_with_ttl_on(&k, ttl, keys.clone(), clock).await;
-        let case = format!("{ttl} s, from {start:?}, loads {takes:?}");
-        keys.takes.lock().unwrap().extend(takes);
+        let case = format!("{ttl} s, from {start:?}, a load of {takes:?}");
+        *keys.takes.lock().unwrap() = Some(takes);
         let got = post_token(
             &router,
             &form(&assertion(&k[0], "left", T0), MCP, None),
             &[],
         )
         .await;
-        assert!(keys.takes.lock().unwrap().is_empty(), "{case}");
-        let Some((iat, left)) = want else {
+        assert_eq!(*keys.takes.lock().unwrap(), None, "{case}: one load");
+        let Some(left) = want else {
             assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{case}");
             continue;
         };
         assert_eq!(got.status, StatusCode::OK, "{case}: {}", got.text());
         let body = got.json();
         let (_, claims) = parts(body["access_token"].as_str().unwrap());
-        assert_eq!(claims["iat"], json!(T0 + iat), "{case}");
-        assert_eq!(claims["exp"], json!(T0 + iat + ttl), "{case}");
+        assert_eq!(claims["iat"], json!(T0), "{case}");
+        assert_eq!(claims["exp"], json!(T0 + ttl), "{case}");
         assert_eq!(body["expires_in"], json!(left), "{case}");
     }
 }

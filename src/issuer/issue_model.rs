@@ -143,7 +143,7 @@ fn kind(e: &IssueError) -> Option<Refused> {
         IssueError::UndeclaredScope => Some(Refused::UndeclaredScope),
         IssueError::UnknownUpstream => Some(Refused::UnknownUpstream),
         IssueError::EmptyIdentifier => Some(Refused::EmptyIdentifier),
-        IssueError::Keys(_) | IssueError::Clock => None,
+        IssueError::Keys(_) | IssueError::Clock | IssueError::Expired => None,
     }
 }
 
@@ -486,25 +486,87 @@ pub(crate) fn inner_ring(inner: &crate::keys::MemorySigningKeyStore) -> crate::k
 use std::future::Future as _;
 
 /// `expires_in` stays within 1 and the lifetime wherever the host clock
-/// stands when the answer is made, set back after the signing, before the
-/// epoch or past `exp` (#234).
+/// stands, set back since the token's `iat` or before the epoch, and there
+/// is none from `exp` on (#234).
 #[test]
 fn expires_in_never_leaves_the_lifetime() {
-    let issued = super::Issued {
-        token: String::new(),
-        exp: T0 + 300,
-        ttl: 300,
-    };
     let epoch = SystemTime::UNIX_EPOCH;
     for (now, want) in [
-        (epoch + Duration::from_secs(T0), 300),
-        (epoch + Duration::from_secs(T0 - 60), 300),
-        (epoch - Duration::from_secs(1), 300),
-        (epoch + Duration::new(T0 + 100, 1), 199),
-        (epoch + Duration::from_secs(T0 + 299), 1),
-        (epoch + Duration::from_secs(T0 + 300), 1),
-        (epoch + Duration::from_secs(T0 + 900), 1),
+        (epoch + Duration::from_secs(T0), Some(300)),
+        (epoch + Duration::from_secs(T0 - 60), Some(300)),
+        (epoch - Duration::from_secs(1), Some(300)),
+        (epoch + Duration::new(T0 + 100, 1), Some(199)),
+        (epoch + Duration::from_secs(T0 + 299), Some(1)),
+        (epoch + Duration::new(T0 + 299, 999_999_999), Some(1)),
+        (epoch + Duration::from_secs(T0 + 300), None),
+        (epoch + Duration::from_secs(T0 + 900), None),
     ] {
-        assert_eq!(issued.expires_in(now), want, "{now:?}");
+        assert_eq!(super::expires_in(T0 + 300, 300, now), want, "{now:?}");
     }
+}
+
+/// A clock whose wall time moves on by `step` after every reading of it.
+#[derive(Debug)]
+struct Ticking {
+    now: std::sync::Mutex<SystemTime>,
+    step: Duration,
+}
+
+impl Clock for Ticking {
+    fn now(&self) -> SystemTime {
+        let mut now = self.now.lock().unwrap();
+        let read = *now;
+        *now += self.step;
+        read
+    }
+
+    fn monotonic(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+/// The check that a token has not expired and its `expires_in` rest on one
+/// reading of the clock (#234, found by Syne): on a clock that moves
+/// between any two readings, a token is refused once it has expired at that
+/// reading, and is otherwise answered with the time left at it, never with
+/// the 1 of a token that expired between a check and a later reading.
+#[tokio::test]
+async fn one_reading_decides_whether_a_token_is_answered_and_for_how_long() {
+    for (step, want) in [
+        (Duration::from_secs(TTL / 2), Some(TTL - TTL / 2)),
+        (Duration::from_secs(TTL - 1), Some(1)),
+        (Duration::from_secs(TTL) - Duration::from_nanos(1), Some(1)),
+        (Duration::from_secs(TTL), None),
+        (Duration::from_secs(TTL + 1), None),
+    ] {
+        let clock: Arc<dyn Clock> = Arc::new(Ticking {
+            now: std::sync::Mutex::new(SystemTime::UNIX_EPOCH + Duration::from_secs(T0)),
+            step,
+        });
+        let s = server(Arc::new(TestStore::default()));
+        let req = TokenRequest {
+            holder: Holder::Client,
+            client_id: "nightly-indexer".into(),
+            resource: RESOURCE.into(),
+            scope: vec![],
+            generation: 0,
+        };
+        let got = s.issue(&req, &clock).await;
+        match want {
+            Some(left) => assert_eq!(got.unwrap().expires_in, left, "{step:?}"),
+            None => assert!(matches!(got, Err(IssueError::Expired)), "{step:?}: {got:?}"),
+        }
+    }
+}
+
+/// An issued token's `Debug` does not show it (AGENTS.md, section 5.3).
+#[test]
+fn an_issued_tokens_debug_does_not_show_it() {
+    let issued = super::Issued {
+        token: "not-for-logs".into(),
+        expires_in: 300,
+    };
+    let shown = format!("{issued:?}");
+    assert!(!shown.contains("not-for-logs"), "{shown}");
+    assert!(shown.contains("<redacted>"), "{shown}");
 }

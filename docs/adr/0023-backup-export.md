@@ -413,8 +413,8 @@ Proposed, in this order:
    target is then discarded, not
    repaired: a new SQLite file, a new Postgres schema, a new process
    for memory. A second import onto it is refused at step 2 once the
-   grants, the sessions or the ring hold something. When only the
-   policies were written, it can pass, since step 2 does not read the
+   grants, the sessions or the ring hold something. When nothing but the
+   policies was written, it can pass, since step 2 does not read the
    policy store (#235). A host serves from no handle whose import did
    not answer `Ok`.
 6. **Generations and counters.**

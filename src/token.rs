@@ -644,7 +644,7 @@ async fn token(
             let mut body = serde_json::json!({
                 "access_token": issued.token,
                 "token_type": "Bearer",
-                "expires_in": issued.expires_in(e.clock.now()),
+                "expires_in": issued.expires_in,
                 "scope": req.scope.join(" "),
             });
             if let Some(refresh) = refresh {
@@ -692,7 +692,8 @@ fn issue_failed(err: &IssueError) {
         | IssueError::UndeclaredScope
         | IssueError::UnknownUpstream
         | IssueError::EmptyIdentifier
-        | IssueError::Clock => {
+        | IssueError::Clock
+        | IssueError::Expired => {
             tracing::warn!(
                 error = %crate::oidc::error_chain(err),
                 "access token could not be issued"
