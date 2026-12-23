@@ -269,31 +269,41 @@ impl AuthorizationServer {
     }
 
     /// The authorization server metadata (RFC 8414, section 2) as a value:
-    /// `issuer` verbatim, `scopes_supported` every declared name,
+    /// `issuer` verbatim, `scopes_supported` every declared name, left out
+    /// when none is declared (section 3.2),
     /// `code_challenge_methods_supported` `["S256"]` (ADR-0002) and
     /// `authorization_response_iss_parameter_supported` `true` (RFC 9207).
-    /// It lists the endpoints that exist, the authorization endpoint, the
-    /// token endpoint and the key set (#25 increment 3), with
-    /// `response_types_supported` `["code"]`, the two grants, and the
-    /// client authentication methods, `private_key_jwt` and `none` for a
-    /// public client, with the assertion algorithms; the revocation
-    /// endpoint and the others are added by the increments that build
-    /// them.
+    /// It lists the authorization endpoint, the token endpoint and the key
+    /// set, with `response_types_supported` `["code"]`,
+    /// `response_modes_supported` `["query"]`, since every redirect to a
+    /// client answers in the query, the three grants the token endpoint
+    /// serves, and the client authentication methods, `private_key_jwt`
+    /// and `none` for a public client, with the assertion algorithms. The
+    /// revocation endpoint exists but is not listed yet (#102, item 3).
     pub(crate) fn metadata(&self) -> serde_json::Value {
         let issuer = self.config.issuer();
-        serde_json::json!({
+        let mut doc = serde_json::json!({
             "issuer": issuer,
             "authorization_endpoint": format!("{issuer}/authorize"),
             "token_endpoint": format!("{issuer}/token"),
             "jwks_uri": format!("{issuer}/jwks"),
             "response_types_supported": ["code"],
-            "grant_types_supported": ["authorization_code", "client_credentials"],
+            "response_modes_supported": ["query"],
+            "grant_types_supported": [
+                "authorization_code",
+                "client_credentials",
+                "refresh_token",
+            ],
             "token_endpoint_auth_methods_supported": ["private_key_jwt", "none"],
             "token_endpoint_auth_signing_alg_values_supported": ["EdDSA"],
-            "scopes_supported": self.scopes.names().collect::<Vec<_>>(),
             "code_challenge_methods_supported": ["S256"],
             "authorization_response_iss_parameter_supported": true,
-        })
+        });
+        let scopes: Vec<_> = self.scopes.names().collect();
+        if !scopes.is_empty() {
+            doc["scopes_supported"] = serde_json::json!(scopes);
+        }
+        doc
     }
 
     pub(crate) fn rotation(&self) -> Rotation {

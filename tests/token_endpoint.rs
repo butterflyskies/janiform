@@ -579,7 +579,8 @@ fn the_routes_answer_alike_with_and_without_a_session_cookie() {
 
 /// The metadata lists the endpoints that are built, and no other: the
 /// authorization endpoint (increment 3), the token endpoint and the key
-/// set, and no registration or revocation endpoint before it exists.
+/// set. There is no registration endpoint, and the revocation endpoint is
+/// not listed yet (#102, item 3).
 #[tokio::test]
 async fn the_metadata_lists_the_token_endpoint_and_the_key_set() {
     let k = known();
@@ -598,9 +599,10 @@ async fn the_metadata_lists_the_token_endpoint_and_the_key_set() {
         json!(format!("{ISSUER}/authorize"))
     );
     assert_eq!(doc["response_types_supported"], json!(["code"]));
+    assert_eq!(doc["response_modes_supported"], json!(["query"]));
     assert_eq!(
         doc["grant_types_supported"],
-        json!(["authorization_code", "client_credentials"])
+        json!(["authorization_code", "client_credentials", "refresh_token"])
     );
     assert_eq!(
         doc["token_endpoint_auth_methods_supported"],

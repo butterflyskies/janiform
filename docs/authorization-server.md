@@ -1162,7 +1162,8 @@ impl Scopes {
   each); the token endpoint (unknown names refused, D10; no scope granted
   outside the declaration; a requested or default name granted when the
   client's allowed scopes satisfy it, D9); the
-  authorization server metadata (`scopes_supported`: every name); the
+  authorization server metadata (`scopes_supported`: every name, left out
+  when none is declared); the
   protected resource metadata (`scopes_supported`: the advertised names);
   the challenge and the 403 of ADR-0011 (the required scope, now checked
   with `satisfies`).

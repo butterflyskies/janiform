@@ -189,12 +189,12 @@ level = "OPTIONAL"
 applies = "yes"
 decisions = []
 code = ["src/issuer.rs::AuthorizationServer::metadata", "src/consent.rs::to_client"]
-test = []
-# Omitted, the default is query and fragment; every redirect to the client goes out in the
-# query (src/consent.rs::to_client). Publishing ["query"] would meet it.
-status = "not met"
+test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
+# ["query"] is published: every redirect to the client goes out in the query
+# (src/consent.rs::to_client), and omitted, the default would add fragment.
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = "Lain"
+checked_by = ""
 
 [[row]]
 id = "RFC8414-2-grant-types"
@@ -206,11 +206,9 @@ applies = "yes"
 decisions = ["D11"]
 code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::check"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set", "tests/authorize_endpoint.rs::the_metadata_advertises_the_authorization_endpoint_and_public_clients"]
-# The cited tests assert today's list, which leaves out refresh_token (served at
-# src/token.rs::check); they pin the gap, not the requirement.
-status = "partly"
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = "Lain"
+checked_by = ""
 
 [[row]]
 id = "RFC8414-2-token-auth-methods"
@@ -786,10 +784,10 @@ level = "MUST"
 applies = "yes"
 decisions = ["ADR-0015"]
 code = ["src/issuer.rs::AuthorizationServer::metadata"]
-test = []
-status = "not met"
+test = ["src/issuer/round_trip.rs::the_metadata_leaves_out_scopes_supported_when_no_scope_is_declared"]
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = "Lain"
+checked_by = ""
 
 # ----- 3.3 Authorization Server Metadata Validation -----
 

@@ -349,7 +349,12 @@ async fn the_metadata_and_the_key_set_are_the_documented_values() {
             "token_endpoint": format!("{ISSUER}/token"),
             "jwks_uri": format!("{ISSUER}/jwks"),
             "response_types_supported": ["code"],
-            "grant_types_supported": ["authorization_code", "client_credentials"],
+            "response_modes_supported": ["query"],
+            "grant_types_supported": [
+                "authorization_code",
+                "client_credentials",
+                "refresh_token",
+            ],
             "token_endpoint_auth_methods_supported": ["private_key_jwt", "none"],
             "token_endpoint_auth_signing_alg_values_supported": ["EdDSA"],
             "scopes_supported": ["admin", "calendar:read", "notes:read", "notes:write"],
@@ -372,6 +377,44 @@ async fn the_metadata_and_the_key_set_are_the_documented_values() {
         members.sort();
         assert_eq!(members, ["alg", "crv", "kid", "kty", "use", "x"]);
     }
+}
+
+/// RFC 8414, section 3.2: a claim with zero elements is left out, so a host
+/// that declares no scope publishes no `scopes_supported`, not `[]`. One
+/// declared scope brings it back.
+#[test]
+fn the_metadata_leaves_out_scopes_supported_when_no_scope_is_declared() {
+    let metadata = |declared: Vec<crate::Scope>| {
+        crate::Janiform::new(
+            crate::Config {
+                provider: crate::ProviderConfig::new(
+                    UPSTREAM,
+                    "app",
+                    "https://app.test/auth/callback",
+                ),
+                session_ttl: std::time::Duration::from_secs(3600),
+            },
+            Arc::new(crate::MemorySessionStore::default()),
+            crate::AuditMode::DiagnosticOnly,
+        )
+        .unwrap()
+        .with_authorization_server(
+            crate::AuthorizationServerConfig::new(ISSUER, RESOURCES),
+            crate::Scopes::new(declared, crate::DefaultScopes::None).unwrap(),
+            crate::clients::Clients::default(),
+            Arc::new(crate::grants::MemoryGrantStore::default()),
+            Arc::new(MemorySigningKeyStore::default()),
+        )
+        .unwrap()
+        .authorization_server
+        .as_deref()
+        .unwrap()
+        .metadata()
+    };
+    let none = metadata(vec![]);
+    assert!(none.get("scopes_supported").is_none(), "{none}");
+    let one = metadata(vec![crate::Scope::new("notes:read", "Read your notes")]);
+    assert_eq!(one["scopes_supported"], json!(["notes:read"]));
 }
 
 #[tokio::test]

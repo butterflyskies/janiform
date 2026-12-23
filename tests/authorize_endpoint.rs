@@ -622,7 +622,7 @@ async fn the_metadata_advertises_the_authorization_endpoint_and_public_clients()
         .collect();
     assert_eq!(
         grants,
-        HashSet::from(["authorization_code", "client_credentials"])
+        HashSet::from(["authorization_code", "client_credentials", "refresh_token"])
     );
     let methods: HashSet<&str> = m["token_endpoint_auth_methods_supported"]
         .as_array()
