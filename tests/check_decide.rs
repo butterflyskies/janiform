@@ -21,7 +21,7 @@ when { principal.issuer == "https://idp.test" && principal.subject == "alice" };
 #[tokio::test]
 async fn case_1_a_matching_permit_allows() {
     let (jf, _) = janiform_with(PERMIT_ALICE);
-    assert_eq!(decide(&jf, &caller("alice"), "n1").await, Allow);
+    assert_eq!(decide(&jf, &caller("alice").await, "n1").await, Allow);
 }
 
 #[tokio::test]
@@ -31,8 +31,8 @@ async fn case_1_a_permit_naming_the_principal_uid_allows() {
     let (jf, _) = janiform_with(
         r#"permit(principal == Janiform::Principal::"16:https://idp.testalice", action, resource);"#,
     );
-    assert_eq!(decide(&jf, &caller("alice"), "n1").await, Allow);
-    assert_eq!(decide(&jf, &caller("bob"), "n1").await, Deny);
+    assert_eq!(decide(&jf, &caller("alice").await, "n1").await, Allow);
+    assert_eq!(decide(&jf, &caller("bob").await, "n1").await, Deny);
 }
 
 #[tokio::test]
@@ -40,11 +40,11 @@ async fn case_2_no_matching_permit_denies() {
     let (jf, _) = janiform_with(PERMIT_ALICE);
     // Another caller, another resource, another action: each misses the
     // permit in exactly one place.
-    assert_eq!(decide(&jf, &caller("bob"), "n1").await, Deny);
-    assert_eq!(decide(&jf, &caller("alice"), "n2").await, Deny);
+    assert_eq!(decide(&jf, &caller("bob").await, "n1").await, Deny);
+    assert_eq!(decide(&jf, &caller("alice").await, "n2").await, Deny);
     let edit = jf
         .check(
-            &caller("alice"),
+            &caller("alice").await,
             &Action::new("edit"),
             &folder("n1"),
             &Facts::new(),
@@ -62,7 +62,7 @@ async fn case_2_an_empty_policy_set_denies_every_request() {
             for id in ["n1", "n2", ""] {
                 let c = jf
                     .check(
-                        &caller(who),
+                        &caller(who).await,
                         &Action::new(action),
                         &folder(id),
                         &Facts::new(),
@@ -81,7 +81,7 @@ async fn case_3_a_matching_forbid_beats_a_matching_permit() {
         r#"{PERMIT_ALICE}
         forbid(principal, action, resource == Notes::Folder::"n1");"#
     ));
-    assert_eq!(decide(&jf, &caller("alice"), "n1").await, Deny);
+    assert_eq!(decide(&jf, &caller("alice").await, "n1").await, Deny);
 }
 
 #[tokio::test]
@@ -90,7 +90,7 @@ async fn case_3_control_the_permit_alone_allows() {
         r#"{PERMIT_ALICE}
         forbid(principal, action, resource == Notes::Folder::"n2");"#
     ));
-    assert_eq!(decide(&jf, &caller("alice"), "n1").await, Allow);
+    assert_eq!(decide(&jf, &caller("alice").await, "n1").await, Allow);
 }
 
 /// A forbid whose condition overflows a Long, so its evaluation always
@@ -102,7 +102,7 @@ forbid(principal, action, resource) when { 9223372036854775807 + 1 > 0 };
 #[tokio::test]
 async fn case_6_an_erroring_forbid_with_a_matching_permit_denies() {
     let (jf, _) = janiform_with(&format!("{PERMIT_ALICE}{ERRORING_FORBID}"));
-    assert_eq!(decide(&jf, &caller("alice"), "n1").await, Deny);
+    assert_eq!(decide(&jf, &caller("alice").await, "n1").await, Deny);
 }
 
 #[tokio::test]
@@ -110,14 +110,19 @@ async fn case_6_an_erroring_permit_does_not_allow() {
     let (jf, _) = janiform_with(
         r#"permit(principal, action, resource) when { 9223372036854775807 + 1 > 0 };"#,
     );
-    assert_eq!(decide(&jf, &caller("alice"), "n1").await, Deny);
+    assert_eq!(decide(&jf, &caller("alice").await, "n1").await, Deny);
 }
 
 #[tokio::test]
 async fn case_8_a_failing_policy_store_is_an_error_not_a_decision() {
     let jf = janiform(Arc::new(BrokenStore));
     let err = jf
-        .check(&caller("alice"), &read(), &folder("n1"), &Facts::new())
+        .check(
+            &caller("alice").await,
+            &read(),
+            &folder("n1"),
+            &Facts::new(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, CheckError::PolicyStore(_)), "{err:?}");
@@ -132,7 +137,7 @@ async fn case_8_an_unknown_action_is_an_invalid_request() {
     let (jf, _) = janiform_with("permit(principal, action, resource);");
     let err = jf
         .check(
-            &caller("alice"),
+            &caller("alice").await,
             &Action::new("delete"),
             &folder("n1"),
             &Facts::new(),
@@ -148,7 +153,7 @@ async fn case_8_a_resource_type_outside_the_schema_is_an_invalid_request() {
     for ty in ["Notes::Drawer", "not a type"] {
         let err = jf
             .check(
-                &caller("alice"),
+                &caller("alice").await,
                 &read(),
                 &Resource::new(ty, "n1"),
                 &Facts::new(),
@@ -166,7 +171,12 @@ async fn case_8_a_resource_type_outside_the_schema_is_an_invalid_request() {
 async fn case_9c_without_a_policy_store_check_is_not_configured() {
     let jf = janiform_audited(None, AuditMode::DiagnosticOnly);
     let err = jf
-        .check(&caller("alice"), &read(), &folder("n1"), &Facts::new())
+        .check(
+            &caller("alice").await,
+            &read(),
+            &folder("n1"),
+            &Facts::new(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, CheckError::NotConfigured), "{err:?}");

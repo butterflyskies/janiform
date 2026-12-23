@@ -21,8 +21,8 @@ use ed25519_dalek::Signer as _;
 use http::{Request, StatusCode};
 use janiform::{
     require_principal, AuditMode, AuthorizationServerConfig, Config, DefaultScopes, Janiform,
-    KeyRing, KeyState, ManualClock, MemorySessionStore, MemorySigningKeyStore, Principal,
-    ProtectedResource, ProviderConfig, Scopes, SigningKeyStore,
+    KeyRing, KeyState, ManualClock, MemorySessionStore, MemorySigningKeyStore, ProtectedResource,
+    ProviderConfig, Scopes, SigningKeyStore, VerifiedPrincipal,
 };
 use serde_json::json;
 use tower::ServiceExt as _;
@@ -86,7 +86,7 @@ fn forged(b: u8, sub: &str) -> String {
     format!("{input}.{}", b64(&sig.to_bytes()))
 }
 
-async fn who(p: Principal) -> String {
+async fn who(p: VerifiedPrincipal) -> String {
     p.subject.as_str().to_string()
 }
 

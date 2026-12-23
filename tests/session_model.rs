@@ -41,7 +41,7 @@ use http::{header, Request, StatusCode};
 use janiform::{
     AuditMode, Config, IssuerId, Janiform, ManualClock, MemorySessionStore, Principal,
     ProviderConfig, SessionDigest, SessionId, SessionRecord, SessionStore, StoreImport, SubjectId,
-    SESSION_COOKIE,
+    VerifiedPrincipal, SESSION_COOKIE,
 };
 use proptest::prelude::*;
 use tower::ServiceExt;
@@ -154,8 +154,8 @@ fn expected_principal(i: usize) -> Principal {
 
 type Seen = Arc<Mutex<Option<Principal>>>;
 
-async fn protected(State(seen): State<Seen>, who: Principal) -> StatusCode {
-    *seen.lock().unwrap() = Some(who);
+async fn protected(State(seen): State<Seen>, who: VerifiedPrincipal) -> StatusCode {
+    *seen.lock().unwrap() = Some(who.into_principal());
     StatusCode::OK
 }
 

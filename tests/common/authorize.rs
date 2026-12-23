@@ -26,9 +26,9 @@ use janiform::{
     Clock, CodePut, CodeRecord, CodeTake, Config, ConsentRenderer, GrantActivation, GrantId,
     GrantStore, GrantStoreError, InstanceId, IssuanceCharge, IssuanceLimit, IssuanceShare,
     IssuerId, Janiform, ManualClock, MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore,
-    PendingStore, PolicyStore, Principal, ProtectedResource, ProviderConfig, SessionDigest,
-    SessionId, SessionRecord, SessionStore, SigningKeyStore, StoreError, SubjectId, TokenDigest,
-    AUTHORIZE_COOKIE, SESSION_COOKIE,
+    PendingStore, PolicyStore, ProtectedResource, ProviderConfig, SessionDigest, SessionId,
+    SessionRecord, SessionStore, SigningKeyStore, StoreError, SubjectId, TokenDigest,
+    VerifiedPrincipal, AUTHORIZE_COOKIE, SESSION_COOKIE,
 };
 use openidconnect::url::{form_urlencoded, Url};
 
@@ -295,7 +295,7 @@ pub async fn host(upstream: Upstream<'_>, opts: Opts) -> AsHost {
     }
 }
 
-async fn whoami(who: Principal) -> String {
+async fn whoami(who: VerifiedPrincipal) -> String {
     format!("{}\n{}", who.subject.as_str(), who.issuer.as_str())
 }
 

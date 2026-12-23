@@ -471,7 +471,7 @@ async fn a_set_the_target_s_probe_refuses_leaves_every_store_as_it_was() {
         .unwrap();
     let probe = Probe::new(
         "folders stay closed",
-        policy::caller("carol"),
+        policy::person("carol"),
         policy::read(),
         policy::folder("f"),
         Facts::new(),
@@ -533,11 +533,11 @@ async fn a_probe_refusal_holds_none_of_the_probe_s_values() {
         MemoryPolicyStore::new(policy::policies(TARGET_POLICY))
             .with_probes(vec![Probe::new(
                 NAME,
-                policy::caller(WHO),
+                policy::person(WHO),
                 policy::read(),
                 policy::note(NOTE),
                 Facts::new()
-                    .attr("owner", Facts::entity_of(&policy::caller(WHO)))
+                    .attr("owner", Facts::entity_of(&policy::person(WHO)))
                     .attr("level", LEVEL)
                     .context("tenant", TENANT),
             )])

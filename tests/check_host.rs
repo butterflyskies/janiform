@@ -24,6 +24,7 @@ use http::{Method, StatusCode};
 use janiform::{
     Action, AuditMode, AuditPoint, Config, Decision, Facts, IssuerId, Janiform, ManualClock,
     MemoryPolicyStore, OnFail, PolicyStore, Principal, ProviderConfig, Resource, SubjectId,
+    VerifiedPrincipal,
 };
 
 const OWNER_EDITS: &str = r#"
@@ -60,7 +61,7 @@ impl Host {
 /// The protected handler.
 async fn edit(
     State(host): State<Arc<Host>>,
-    who: Principal,
+    who: VerifiedPrincipal,
     Path(note): Path<String>,
 ) -> StatusCode {
     let facts = Facts::new()

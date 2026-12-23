@@ -1,4 +1,4 @@
-//! Bearer access tokens into a `Principal`, for a resource server
+//! Bearer access tokens into a `VerifiedPrincipal`, for a resource server
 //! (ADR-0010). Each refusal is paired, in the same test, with a correct
 //! token that is accepted, so a refusal shows that the one thing it changes
 //! is refused, not that the setup refuses everything.
@@ -628,7 +628,7 @@ async fn require_principal_guards_a_subtree_in_bearer_mode() {
 
 #[tokio::test]
 async fn the_inner_service_never_sees_the_token() {
-    // Handlers get a Principal, not a token they could pass on.
+    // Handlers get a VerifiedPrincipal, not a token they could pass on.
     let rs = rs().await;
     let auth = format!("Bearer {}", rs.good());
     assert_eq!(
@@ -679,11 +679,12 @@ async fn a_refused_token_is_removed_before_an_unguarded_route_too() {
 
 #[tokio::test]
 async fn a_principal_attached_further_out_is_dropped() {
-    // The layer owns the Principal extension in bearer mode as in cookie
-    // mode (ADR-0001): a value set by an outer layer never reaches the
-    // handler, with or without a token.
+    // The layer owns the VerifiedPrincipal extension in bearer mode as in
+    // cookie mode (ADR-0001): a value set by an outer layer never reaches
+    // the handler, with or without a token, even one another principal
+    // layer verified.
     let rs = rs().await;
-    let forged = common::bearer::expected(&rs.idp.issuer, "forged");
+    let forged = common::policy::caller_of(&rs.idp.issuer, "forged").await;
     let router = rs.router.clone().layer(axum::Extension(forged));
     let send = |auth: Option<String>| {
         let router = router.clone();

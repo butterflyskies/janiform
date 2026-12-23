@@ -2,7 +2,7 @@
 //! for Rust MCP apps.
 //!
 //! This release has the public types, the session store and audit
-//! contracts, the principal layer, the [`Principal`] extractor and
+//! contracts, the principal layer, the [`VerifiedPrincipal`] extractor and
 //! [`require_principal`], which gives a whole subtree its answer, a
 //! resource server's bearer layer and metadata
 //! ([`Janiform::resource_server`]), the OpenID
@@ -18,15 +18,16 @@
 //! A guarded request is identified one of two ways, then checked:
 //!
 //! - `layer.rs`: the principal layer reads the session cookie
-//!   (`session.rs`, `cookie.rs`) and builds a [`Principal`]
-//!   (`principal.rs`); `require_principal` answers 401 without one.
+//!   (`session.rs`, `cookie.rs`) and, for a live session, attaches a
+//!   [`VerifiedPrincipal`] (`principal.rs`); `require_principal` answers
+//!   401 without one.
 //! - `bearer.rs`: on a resource-server route, a bearer token is verified
 //!   against the issuer's key set (`jwks.rs`) and the revocation list
-//!   (`revocations.rs`), and also becomes a [`Principal`]; `resource.rs`
-//!   serves the protected-resource metadata.
+//!   (`revocations.rs`), and also becomes a [`VerifiedPrincipal`];
+//!   `resource.rs` serves the protected-resource metadata.
 //!
 //! Then `check.rs`: [`Janiform::check`] evaluates the Cedar policies
-//! (`policy.rs`) for the principal, action, resource and host facts.
+//! (`policy.rs`) for the verified caller, action, resource and host facts.
 //!
 //! Authorization-code sign-in, when janiform issues tokens:
 //!
@@ -179,7 +180,7 @@ pub use postgres::{
     DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA, DEFAULT_POSTGRES_STATEMENT_TIMEOUT,
     POSTGRES_SCHEMA_VERSION,
 };
-pub use principal::{ClientId, IssuerId, Principal, SessionId, SubjectId};
+pub use principal::{ClientId, IssuerId, Principal, SessionId, SubjectId, VerifiedPrincipal};
 pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH};
 pub use revocations::{RevocationRefresher, RevocationsError};
 pub use scopes::{DefaultScopes, Scope, ScopeError, Scopes};
@@ -925,8 +926,8 @@ impl Janiform {
         Ok(())
     }
 
-    /// The layer that attaches a [`Principal`] to requests carrying a valid
-    /// session cookie, and nothing otherwise. It never rejects.
+    /// The layer that attaches a [`VerifiedPrincipal`] to requests carrying
+    /// a valid session cookie, and nothing otherwise. It never rejects.
     pub fn layer(&self) -> PrincipalLayer {
         PrincipalLayer::new(self.sessions.clone(), self.clock.clone())
     }
@@ -935,10 +936,11 @@ impl Janiform {
     /// its principal layer in bearer mode, and its protected resource
     /// metadata (RFC 9728). See ADR-0010 and ADR-0011.
     ///
-    /// The layer attaches a [`Principal`] to a request whose `Authorization:
-    /// Bearer` header carries a valid access token for the resource, and
-    /// nothing otherwise; it never rejects. A token is accepted when its
-    /// header names an asymmetric algorithm and `typ` `at+jwt` (RFC 9068),
+    /// The layer attaches a [`VerifiedPrincipal`] to a request whose
+    /// `Authorization: Bearer` header carries a valid access token for the
+    /// resource, and nothing otherwise; it never rejects. A token is
+    /// accepted when its header names an asymmetric algorithm and `typ`
+    /// `at+jwt` (RFC 9068),
     /// its signature verifies against the provider's published keys
     /// (refetched on an unknown key id, as at the callback, ADR-0008), its
     /// `iss` is [`ProviderConfig::issuer_url`], its `aud` contains the
@@ -948,7 +950,7 @@ impl Janiform {
     /// configured issuer, with no session. The token is never passed on,
     /// and the session cookie and the query string are never read.
     ///
-    /// Inside the layer, [`require_principal`] and the [`Principal`]
+    /// Inside the layer, [`require_principal`] and the [`VerifiedPrincipal`]
     /// extractor refuse a request it did not authenticate with a
     /// `WWW-Authenticate: Bearer` challenge naming
     /// [`ResourceServer::metadata_url`]: 401 when there is no token, with
@@ -1091,7 +1093,7 @@ impl Janiform {
     /// Mount it where [`ProviderConfig::redirect_url`] points, for example
     /// with `Router::nest("/auth", routes)` for a redirect URL ending in
     /// `/auth/callback`. Handlers never see tokens or claims: once a
-    /// request carries a session, they receive a [`Principal`].
+    /// request carries a session, they receive a [`VerifiedPrincipal`].
     ///
     /// The provider is discovered once per handle, at the first call of
     /// `routes` or the first sign-in the authorization server starts

@@ -18,7 +18,7 @@ use axum::Router;
 use http::{header, Request, Response, StatusCode};
 use janiform::{
     require_principal, AuditMode, Config, IssuerId, Janiform, ManualClock, MemorySessionStore,
-    Principal, ProtectedResource, ProviderConfig, SubjectId,
+    Principal, ProtectedResource, ProviderConfig, SubjectId, VerifiedPrincipal,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -96,8 +96,11 @@ pub fn recorder(
     })
 }
 
-async fn whoami(State(seen): State<Arc<Mutex<Vec<Principal>>>>, who: Principal) -> StatusCode {
-    seen.lock().unwrap().push(who);
+async fn whoami(
+    State(seen): State<Arc<Mutex<Vec<Principal>>>>,
+    who: VerifiedPrincipal,
+) -> StatusCode {
+    seen.lock().unwrap().push(who.into_principal());
     StatusCode::OK
 }
 
@@ -158,7 +161,9 @@ async fn build(
         let log = log.clone();
         async move {
             log.lock().unwrap().push((
-                req.extensions().get::<Principal>().cloned(),
+                req.extensions()
+                    .get::<VerifiedPrincipal>()
+                    .map(|v| v.principal().clone()),
                 req.headers().contains_key(header::AUTHORIZATION),
             ));
             Ok::<_, Infallible>(Response::new(Body::empty()))

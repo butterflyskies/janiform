@@ -21,7 +21,7 @@ mod common;
 
 use std::sync::Arc;
 
-use common::policy::{caller_of, janiform, note, read, SCHEMA};
+use common::policy::{caller_of, janiform, note, person_of, read, SCHEMA};
 use janiform::{Decision, Facts, MemoryPolicyStore, Policies};
 use proptest::prelude::*;
 
@@ -158,7 +158,7 @@ fn decide(w: &World) -> Decision {
     let (issuer, subject) = PEOPLE[w.caller];
     let (o_issuer, o_subject) = PEOPLE[w.owner];
     let mut facts = Facts::new()
-        .attr("owner", Facts::entity_of(&caller_of(o_issuer, o_subject)))
+        .attr("owner", Facts::entity_of(&person_of(o_issuer, o_subject)))
         .attr("level", w.level);
     if let Some(t) = w.tenant {
         facts = facts.context("tenant", t);
@@ -166,9 +166,12 @@ fn decide(w: &World) -> Decision {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    rt.block_on(jf.check(&caller_of(issuer, subject), &read(), &note("n1"), &facts))
-        .expect("the generated request fits the schema")
-        .decision
+    rt.block_on(async {
+        let caller = caller_of(issuer, subject).await;
+        jf.check(&caller, &read(), &note("n1"), &facts).await
+    })
+    .expect("the generated request fits the schema")
+    .decision
 }
 
 proptest! {

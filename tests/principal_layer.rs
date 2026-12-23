@@ -13,15 +13,15 @@ use http::{header, Request, StatusCode};
 use janiform::{
     AuditMode, Config, IssuerId, Janiform, ManualClock, MemorySessionStore, Principal,
     ProviderConfig, SessionDigest, SessionId, SessionRecord, SessionStore, SubjectId,
-    SESSION_COOKIE,
+    VerifiedPrincipal, SESSION_COOKIE,
 };
 use tower::ServiceExt;
 
 /// What the protected handler observed, in call order.
 type Seen = Arc<Mutex<Vec<Principal>>>;
 
-async fn protected(State(seen): State<Seen>, who: Principal) -> StatusCode {
-    seen.lock().unwrap().push(who);
+async fn protected(State(seen): State<Seen>, who: VerifiedPrincipal) -> StatusCode {
+    seen.lock().unwrap().push(who.into_principal());
     StatusCode::OK
 }
 

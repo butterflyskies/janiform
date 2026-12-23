@@ -1,8 +1,8 @@
 //! `require_principal()`: a layer a host puts on a whole subtree so that
 //! nothing in it is served without a principal, whether or not its
 //! handlers ask for one. Placed inside `Janiform::layer()`, it refuses a
-//! request that carries no live session with the `Principal` extractor's own
-//! response, and passes every other request through, its principal
+//! request that carries no live session with the `VerifiedPrincipal`
+//! extractor's own response, and passes every other request through, its principal
 //! unchanged. Placed outside, it runs before any principal is attached and
 //! refuses everyone.
 //!
@@ -38,7 +38,7 @@
 //!   `a_subtree_fallback_is_guarded_only_when_wrapped_itself`,
 //!   `the_layer_and_the_extractor_agree_on_every_session_case` and
 //!   generated fail.
-//! - principal unchanged: the guard removes the `Principal` before the
+//! - principal unchanged: the guard removes the `VerifiedPrincipal` before the
 //!   inner call: `the_inner_handler_gets_the_sessions_principal_unchanged`,
 //!   `every_route_in_a_subtree_assembled_before_route_layer_is_guarded`
 //!   and generated fail. The guard sets the subject to another one:
@@ -70,7 +70,7 @@ use http::{header, Method, Request, StatusCode};
 use janiform::{
     require_principal, AuditMode, Config, IssuerId, Janiform, ManualClock, MemorySessionStore,
     Principal, ProviderConfig, SessionDigest, SessionId, SessionRecord, SessionStore, SubjectId,
-    SESSION_COOKIE,
+    VerifiedPrincipal, SESSION_COOKIE,
 };
 use proptest::prelude::*;
 use tower::{service_fn, Layer, ServiceExt};
@@ -106,13 +106,13 @@ async fn plain() -> &'static str {
 }
 
 /// A handler protected the opt-in way, by the extractor.
-async fn protected(_who: Principal) -> &'static str {
+async fn protected(_who: VerifiedPrincipal) -> &'static str {
     "protected"
 }
 
 /// A handler inside the guarded subtree that reports the principal it was
 /// handed, field by field.
-async fn whoami(who: Principal) -> String {
+async fn whoami(who: VerifiedPrincipal) -> String {
     describe(&who)
 }
 
@@ -530,21 +530,36 @@ async fn the_layer_and_the_extractor_agree_on_every_session_case() {
 #[tokio::test]
 async fn a_principal_attached_before_janiforms_layer_does_not_get_through() {
     // `layer()` strips a principal it did not authenticate, and the guard
-    // runs after it, so a value planted further out is refused.
-    let store = Arc::new(MemorySessionStore::default());
-    let jf = janiform(store);
+    // runs after it, so a value planted further out is refused, even one
+    // another principal layer verified from its own store.
+    let outer_store = Arc::new(MemorySessionStore::default());
+    outer_store
+        .save(record("s-forged", "mallory", in_an_hour()), t0())
+        .await
+        .unwrap();
+    let outer = janiform(outer_store);
+    let jf = janiform(Arc::new(MemorySessionStore::default()));
     let served = Served::default();
-    let forged = Principal {
-        subject: SubjectId::new("mallory"),
-        issuer: IssuerId::new(ISSUER),
-        session: Some(SessionId::new("s-forged")),
-    };
     let app = Router::new()
         .merge(subtree(served.clone()).route_layer(require_principal()))
         .layer(jf.layer())
-        .layer(axum::Extension(forged));
-    assert_eq!(status(&app, "/mcp", None).await, StatusCode::UNAUTHORIZED);
+        .layer(outer.layer());
+    let cookie = session_cookie("s-forged");
+    assert_eq!(
+        status(&app, "/mcp", Some(&cookie)).await,
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(served.load(Ordering::SeqCst), 0);
+    // The control: the outer layer alone does attach the principal, and the
+    // guard serves it.
+    let control = Router::new()
+        .merge(subtree(served.clone()).route_layer(require_principal()))
+        .layer(outer.layer());
+    assert_eq!(
+        status(&control, "/mcp", Some(&cookie)).await,
+        StatusCode::OK
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

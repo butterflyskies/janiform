@@ -1,5 +1,5 @@
-//! The principal layer, the `Principal` extractor, and the layer that
-//! requires a principal for a whole subtree.
+//! The principal layer, the `VerifiedPrincipal` extractor, and the layer
+//! that requires a principal for a whole subtree.
 
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -13,7 +13,7 @@ use tower::{Layer, Service};
 use crate::bearer::Bearer;
 use crate::clock::Clock;
 use crate::cookie::single_cookie;
-use crate::principal::{Principal, SessionId};
+use crate::principal::{SessionId, VerifiedPrincipal};
 use crate::resource::{Challenge, PrincipalRejection};
 use crate::session::{SessionDigest, SessionStore};
 use crate::BoxFut;
@@ -25,13 +25,14 @@ use crate::BoxFut;
 /// therefore cannot plant one for this host.
 pub const SESSION_COOKIE: &str = "__Host-janiform_session";
 
-/// A tower layer that attaches a [`Principal`] to the request extensions
-/// when the request authenticates, and attaches nothing otherwise. It never
-/// rejects a request; handlers that need a caller take [`Principal`] as an
-/// extractor. In cookie mode its rejection is a bare 401. In bearer mode it
-/// is the resource's challenge: 401 when the token is missing or refused,
-/// 403 with `insufficient_scope` when a valid token lacks the scope
-/// (ADR-0011).
+/// A tower layer that attaches a [`VerifiedPrincipal`] to the request
+/// extensions when the request authenticates, and attaches nothing
+/// otherwise. It never rejects a request; handlers that need a caller take
+/// [`VerifiedPrincipal`] as an extractor, and pass it to
+/// [`Janiform::check`](crate::Janiform::check). In cookie mode the
+/// extractor's rejection is a bare 401. In bearer mode it is the resource's
+/// challenge: 401 when the token is missing or refused, 403 with
+/// `insufficient_scope` when a valid token lacks the scope (ADR-0011).
 ///
 /// It runs in one of two modes, chosen by how it is made:
 ///
@@ -122,10 +123,11 @@ where
         let source = self.source.clone();
         let clock = self.clock.clone();
         Box::pin(async move {
-            // This layer owns the Principal extension: a principal attached by an
-            // earlier layer was not authenticated by this lookup, so it never survives.
-            // The same holds for the challenge a refusal answers with.
-            req.extensions_mut().remove::<Principal>();
+            // This layer owns the VerifiedPrincipal extension: one attached
+            // by an earlier layer was not authenticated by this lookup, so
+            // it never survives. The same holds for the challenge a refusal
+            // answers with.
+            req.extensions_mut().remove::<VerifiedPrincipal>();
             req.extensions_mut().remove::<Challenge>();
             let principal = match &source {
                 PrincipalSource::Sessions(sessions) => {
@@ -134,7 +136,7 @@ where
                 PrincipalSource::Bearer(bearer) => {
                     let outcome = bearer.principal(req.headers(), &clock).await;
                     // The token is janiform's to read and no one's to pass
-                    // on: the inner service gets the Principal instead.
+                    // on: the inner service gets the VerifiedPrincipal instead.
                     req.headers_mut().remove(http::header::AUTHORIZATION);
                     match outcome {
                         Ok(principal) => Some(principal),
@@ -157,7 +159,7 @@ async fn resolve(
     sessions: &dyn SessionStore,
     clock: &dyn Clock,
     headers: &HeaderMap,
-) -> Option<Principal> {
+) -> Option<VerifiedPrincipal> {
     let id = session_cookie(headers)?;
     // The store is handed the cookie's digest, never the cookie (ADR-0021
     // D92).
@@ -179,7 +181,7 @@ async fn resolve(
         tracing::debug!("stored session expired");
         return None;
     }
-    Some(rec.principal(&id))
+    Some(VerifiedPrincipal::authenticated(rec.principal(&id)))
 }
 
 /// The session id from the request's cookies, if there is exactly one.
@@ -190,13 +192,15 @@ pub(crate) fn session_cookie(headers: &HeaderMap) -> Option<SessionId> {
 /// The principal on a request, or the rejection both the extractor and
 /// [`RequirePrincipalLayer`] answer with, so the two cannot drift: a bare
 /// 401, or in bearer mode the challenge the layer left (ADR-0011).
-fn attached(extensions: &Extensions) -> Result<&Principal, PrincipalRejection> {
+fn attached(extensions: &Extensions) -> Result<&VerifiedPrincipal, PrincipalRejection> {
     extensions
-        .get::<Principal>()
+        .get::<VerifiedPrincipal>()
         .ok_or_else(|| PrincipalRejection::new(extensions.get::<Challenge>()))
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for Principal {
+/// The caller the layer attached, or the layer's rejection: a bare 401, or
+/// in bearer mode the resource's challenge (ADR-0011).
+impl<S: Send + Sync> FromRequestParts<S> for VerifiedPrincipal {
     type Rejection = PrincipalRejection;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
@@ -204,15 +208,16 @@ impl<S: Send + Sync> FromRequestParts<S> for Principal {
     }
 }
 
-/// The layer that refuses any request carrying no [`Principal`], with the
-/// [`Principal`] extractor's own response, a [`PrincipalRejection`], and
-/// passes every other request through unchanged. Under
+/// The layer that refuses any request carrying no [`VerifiedPrincipal`],
+/// with the [`VerifiedPrincipal`] extractor's own response, a
+/// [`PrincipalRejection`], and passes every other request through
+/// unchanged. Under
 /// [`Janiform::layer`](crate::Janiform::layer) that is a bare 401; under a
 /// bearer layer, the resource's `WWW-Authenticate` challenge, with 401, or
 /// 403 for a token that lacks the required scope (ADR-0011).
 ///
 /// A host puts it on a whole subtree, so that a nested service or a handler
-/// that never asks for a [`Principal`] is not served to anyone: a host
+/// that never asks for a [`VerifiedPrincipal`] is not served to anyone: a host
 /// should not be able to forget a route (ADR-0009). [`PrincipalLayer`]
 /// itself still never rejects (ADR-0001), and routes outside the subtree
 /// stay public.
@@ -260,9 +265,10 @@ impl<S: Send + Sync> FromRequestParts<S> for Principal {
 ///
 /// Placed outside `layer()`, it runs before any principal is attached and
 /// refuses every request, a live session included. Do not rely on that as a
-/// failure mode: if something further out attached a `Principal`, the guard
-/// would let the request through and the principal layer would then strip
-/// it, so the inner service would be served with no principal.
+/// failure mode: if something further out attached a `VerifiedPrincipal`
+/// (another principal layer), the guard would let the request through and
+/// the principal layer would then strip it, so the inner service would be
+/// served with no principal.
 ///
 /// [`require_principal`] is the only way to make one.
 #[derive(Clone, Copy, Debug)]
@@ -270,7 +276,7 @@ pub struct RequirePrincipalLayer {
     _private: (),
 }
 
-/// The layer that refuses requests carrying no [`Principal`]; see
+/// The layer that refuses requests carrying no [`VerifiedPrincipal`]; see
 /// [`RequirePrincipalLayer`] for where it goes.
 pub fn require_principal() -> RequirePrincipalLayer {
     RequirePrincipalLayer { _private: () }

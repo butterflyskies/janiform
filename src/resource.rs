@@ -85,8 +85,9 @@ pub struct ResourceServer {
 impl ResourceServer {
     /// The principal layer for this resource, in bearer mode (ADR-0010).
     /// It never rejects. Inside it, [`require_principal`](crate::require_principal)
-    /// and the [`Principal`](crate::Principal) extractor answer a request
-    /// it did not authenticate with this resource's challenge (ADR-0011).
+    /// and the [`VerifiedPrincipal`](crate::VerifiedPrincipal) extractor
+    /// answer a request it did not authenticate with this resource's
+    /// challenge (ADR-0011).
     pub fn layer(&self) -> PrincipalLayer {
         self.layer.clone()
     }
@@ -389,7 +390,8 @@ pub(crate) struct Challenge {
     pub(crate) sent: bool,
 }
 
-/// The answer to a request that carries no [`Principal`](crate::Principal):
+/// The answer to a request that carries no
+/// [`VerifiedPrincipal`](crate::VerifiedPrincipal):
 /// the rejection of both the extractor and
 /// [`require_principal`](crate::require_principal), so the two cannot
 /// drift (ADR-0009).
