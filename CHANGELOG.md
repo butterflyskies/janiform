@@ -15,6 +15,14 @@ release has to change.
   exchange and key set fetches also refuse an `http` endpoint the
   provider's document names. A host that reaches its provider over plain
   `http` on another machine or container has to put TLS in front of it.
+- An authorization server issuer or a resource URI that is not a URL as
+  written is refused at build (janiform#225): the issuer
+  (`ConfigError::InvalidIssuer`) when it holds a character a URL must
+  encode, such as a space, or a `%` without two hex digits after it; a
+  resource URI when it has whitespace around it, or a tab or newline in
+  it. Both were accepted before, by what the URL parser made of them,
+  and then used as written. An issuer whose host is not ASCII is now
+  written in punycode (`https://xn--…`).
 
 ## 0.1.0
 

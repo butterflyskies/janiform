@@ -36,9 +36,11 @@ applies = "yes"
 decisions = ["D19"]
 code = ["src/issuer.rs::check_issuer", "src/issuer.rs::AuthorizationServer::metadata"]
 test = ["src/issuer.rs::the_issuer_is_https_on_the_redirect_urls_origin_and_not_the_upstream", "tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
+# The issuer is published as written, so its text is checked as well as its parse: one with
+# a trailing space was accepted until #225.
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = "Lain"
+checked_by = ""
 
 [[row]]
 id = "RFC8414-2-authorization-endpoint"

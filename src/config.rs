@@ -197,7 +197,9 @@ pub enum ConfigError {
     #[error("jwks_refetch_interval must be shorter than half the key ring deadline")]
     RefetchIntervalNotBelowHalfDeadline,
     /// The authorization server's issuer is not an `https` URL with a host
-    /// and no user information, query or fragment (RFC 8414, section 2).
+    /// and no user information, query or fragment (RFC 8414, section 2),
+    /// or its text holds a character a URL must encode, such as a space,
+    /// or a `%` without two hex digits after it.
     #[error("invalid authorization server issuer: {reason}")]
     InvalidIssuer {
         /// Why the issuer was refused.

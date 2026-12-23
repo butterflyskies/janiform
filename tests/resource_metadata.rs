@@ -370,6 +370,11 @@ async fn a_bad_resource_is_refused_at_build() {
         "https://mcp.test/mcp#frag",
         "https://mcp.test/mcp?tenant=a",
         "https://user@mcp.test/mcp",
+        // The parser drops these characters; `aud` would keep them.
+        "https://mcp.test/mcp ",
+        " https://mcp.test/mcp",
+        "https://mcp.test/mcp\n",
+        "https://mcp.test/m\tcp",
         // A `"` in the host would end the challenge's quoted string.
         "https://x\",error=\"y/mcp",
         // http only for a loopback host; its https twin is accepted below.

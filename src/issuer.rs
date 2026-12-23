@@ -638,13 +638,33 @@ pub(crate) fn issuance_limit(
     })
 }
 
+/// Whether `text` holds only what a URI may (RFC 3986, section 2):
+/// reserved and unreserved characters, and `%` before two hex digits.
+fn is_uri_text(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().all(|(i, &b)| match b {
+        b'%' => {
+            matches!(bytes.get(i + 1..i + 3), Some(hex) if hex.iter().all(u8::is_ascii_hexdigit))
+        }
+        _ => b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=".contains(&b),
+    })
+}
+
 /// Checks the issuer: an `https` URL with a host and no user information,
 /// query or fragment (RFC 8414, section 2), on the origin of the redirect
-/// URL. Answers both, parsed.
+/// URL. Answers both, parsed. The text itself holds only what a URI may:
+/// the parser strips or encodes anything else, but the metadata and each
+/// token's `iss` carry the text (#225).
 fn check_issuer(issuer: &str, redirect_url: &str) -> Result<(Url, Url), ConfigError> {
     let invalid = |reason: &str| ConfigError::InvalidIssuer {
         reason: reason.to_string(),
     };
+    if !is_uri_text(issuer) {
+        return Err(invalid(
+            "an issuer has no whitespace or other character a URL must encode, and two hex \
+             digits after each %",
+        ));
+    }
     let url = Url::parse(issuer).map_err(|e| invalid(&e.to_string()))?;
     if url.scheme() != "https" || url.host().is_none() {
         return Err(invalid("an issuer is an https URL with a host"));
@@ -879,6 +899,18 @@ mod tests {
             "https://app.test/oauth#f",
             "https://u@app.test/oauth",
             "not a url",
+            // The parser strips or encodes these; the metadata would not.
+            "https://app.test/oauth ",
+            " https://app.test/oauth",
+            "https://app.test/oauth\n",
+            "https://app.test/oa\tuth",
+            "https://app.test/oa uth",
+            "https://app.test/oa\"uth",
+            "https://app.test/oäuth",
+            "https://bücher.test/oauth",
+            "https://app.test/o%zz",
+            "https://app.test/oauth%2",
+            "https://app.test/oauth%",
         ] {
             let got = build(AuthorizationServerConfig::new(
                 bad,
@@ -889,6 +921,11 @@ mod tests {
                 "{bad}"
             );
         }
+        assert!(build(AuthorizationServerConfig::new(
+            "https://app.test/o%20a%C3%a4uth",
+            ["https://app.test/mcp"],
+        ))
+        .is_ok());
         for other_origin in [
             "https://other.test/oauth",
             "https://app.test:8443/oauth",
@@ -929,7 +966,12 @@ mod tests {
             .err(),
             Some(ConfigError::NoResource)
         );
-        for bad in ["http://app.test/mcp", "https://app.test/mcp?x", "urn:x"] {
+        for bad in [
+            "http://app.test/mcp",
+            "https://app.test/mcp?x",
+            "https://app.test/mcp ",
+            "urn:x",
+        ] {
             let got = build(AuthorizationServerConfig::new(
                 "https://app.test/oauth",
                 ["https://app.test/ok", bad],

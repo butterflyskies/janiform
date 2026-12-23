@@ -143,6 +143,14 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
         field: "resource",
         reason: reason.to_string(),
     };
+    // The parser drops a space or control character at either end, and a
+    // tab or newline anywhere, but `aud` and the document carry the text:
+    // no client's `resource` would equal it (#225).
+    if resource.trim_matches(|c| c <= ' ') != resource || resource.contains(['\t', '\n', '\r']) {
+        return Err(invalid(
+            "a resource URI has no whitespace around it, and no tab or newline",
+        ));
+    }
     let url = Url::parse(resource).map_err(|e| invalid(&e.to_string()))?;
     if url.fragment().is_some() {
         return Err(invalid("a resource URI has no fragment"));

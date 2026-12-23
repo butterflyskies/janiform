@@ -42,9 +42,11 @@ function (ADR-0009), which must stay true when the answer grows a header.
   way to build bearer mode: a layer-only constructor would answer with a
   challenge naming metadata the host does not serve.
 - **The resource URI must have a metadata URL.** It must be an `https`
-  URL with a host and no user information, query or fragment; otherwise
-  building fails with `OidcError::InvalidUrl { field:
-  "resource" }`. The metadata URL is the URI's scheme and authority, then
+  URL with a host and no user information, query or fragment, with no
+  whitespace around it and no tab or newline in it, which parsing would
+  drop while `aud` kept it (janiform#225); otherwise building fails with
+  `OidcError::InvalidUrl { field: "resource" }`. The metadata URL is the
+  URI's scheme and authority, then
   `/.well-known/oauth-protected-resource`, then its path, a path of `/`
   counting as none (RFC 9728, section 3.1). It is built from the parsed
   URL, so its path is percent-encoded. The resource URI itself is still
