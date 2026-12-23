@@ -1176,7 +1176,7 @@ checked_by = "Lain"
 id = "OIDCDisc-4.1-get"
 clause = "§4.1"
 text = "An OpenID Provider's configuration information MUST be retrieved using an HTTP GET request at the previously specified path."
-requirement = "The RP fetches the provider's configuration by GET; janiform does, through openidconnect 4.0.1's discovery"
+requirement = "The RP fetches the provider's configuration by GET; janiform does, through openidconnect 4.1.0's discovery"
 level = "MUST"
 applies = "yes"
 decisions = []
@@ -1190,7 +1190,7 @@ checked_by = "Lain"
 id = "OIDCDisc-4.1-trailing-slash"
 clause = "§4.1"
 text = "If the Issuer value contains a path component, any terminating / MUST be removed before appending /.well-known/openid-configuration."
-requirement = "The RP's discovery URL never holds a doubled slash; openidconnect 4.0.1's IssuerUrl::join appends without one"
+requirement = "The RP adds no second slash before the well-known path; openidconnect 4.1.0's IssuerUrl::join adds one only when the issuer does not end in / (types/mod.rs:306-311)"
 level = "MUST"
 applies = "yes"
 decisions = []
@@ -1264,7 +1264,7 @@ checked_by = "Lain"
 id = "OIDCDisc-4.3-issuer"
 clause = "§4.3"
 text = "The issuer value returned MUST be identical to the Issuer URL that was used as the prefix to /.well-known/openid-configuration to retrieve the configuration information."
-requirement = "The configuration's issuer is the configured issuer, exactly; openidconnect 4.0.1 refuses another (discovery/mod.rs:383)"
+requirement = "The configuration's issuer is the configured issuer, exactly; openidconnect 4.1.0 refuses another (discovery/mod.rs:383)"
 level = "MUST"
 applies = "yes"
 decisions = []
@@ -1300,7 +1300,7 @@ applies = "yes"
 decisions = []
 code = ["src/oidc.rs::discover"]
 test = []
-# openidconnect 4.0.1 compares issuers by plain string equality (macros.rs:423,
+# openidconnect 4.1.0 compares issuers by plain string equality (macros.rs:431,
 # discovery/mod.rs:383); nothing in src normalises.
 status = "met"
 read_by = "Taliesin (builder)"
@@ -1316,7 +1316,7 @@ applies = "yes"
 decisions = []
 code = ["src/oidc.rs::discover"]
 test = []
-# No Unicode normalisation in src or Cargo.toml; openidconnect 4.0.1 compares the strings as given.
+# No Unicode normalisation in src or Cargo.toml; openidconnect 4.1.0 compares the strings as given.
 status = "met"
 read_by = "Taliesin (builder)"
 checked_by = "Lain"
@@ -1331,7 +1331,7 @@ applies = "yes"
 decisions = []
 code = ["src/oidc.rs::discover"]
 test = []
-# openidconnect 4.0.1's PartialEq on its URL newtypes is String equality (macros.rs:423).
+# openidconnect 4.1.0's PartialEq on its URL newtypes is String equality (macros.rs:431).
 status = "met"
 read_by = "Taliesin (builder)"
 checked_by = "Lain"
@@ -1350,7 +1350,7 @@ code = []
 test = []
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 7 Security Considerations -----
 
@@ -1397,7 +1397,7 @@ test = ["src/oidc.rs::an_http_issuer_is_accepted_only_on_a_loopback_host", "src/
 # the machine unless that issuer's own document names an http endpoint elsewhere.
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "OIDCDisc-7.1-cert-check"

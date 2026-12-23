@@ -1229,7 +1229,7 @@ mod strict {
     }
 
     /// Whether openidconnect's check, ed25519-dalek's plain `verify`
-    /// (openidconnect 4.0.1, `core/crypto.rs`, line 164), accepts it.
+    /// (openidconnect 4.1.0, `core/crypto.rs`, line 164), accepts it.
     fn plain(key: &CoreJsonWebKey, input: &str, sig: &[u8]) -> bool {
         key.verify_signature(&CoreJwsSigningAlgorithm::EdDsa, input.as_bytes(), sig)
             .is_ok()

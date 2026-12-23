@@ -40,7 +40,7 @@ test = ["src/issuer.rs::the_issuer_is_https_on_the_redirect_urls_origin_and_not_
 # a trailing space was accepted until #225.
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-authorization-endpoint"
@@ -378,7 +378,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::issuer_ro
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-revocation-auth-methods"
@@ -394,7 +394,7 @@ test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_
 # by the third.
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-revocation-auth-signing-algs"
@@ -408,7 +408,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::revocatio
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set", "tests/revoke.rs::a_confidential_client_revokes_with_its_assertion"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-revocation-auth-signing-present"
@@ -422,7 +422,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-revocation-auth-signing-none"
@@ -437,7 +437,7 @@ test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_
 # The list is ["EdDSA"], the one assertion algorithm /revoke accepts.
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-introspection-endpoint"
