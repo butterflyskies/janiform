@@ -194,7 +194,7 @@ test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_
 # (src/consent.rs::to_client), and omitted, the default would add fragment.
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-grant-types"
@@ -208,7 +208,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::check"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set", "tests/authorize_endpoint.rs::the_metadata_advertises_the_authorization_endpoint_and_public_clients"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-token-auth-methods"
@@ -781,7 +781,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = ["src/issuer/round_trip.rs::the_metadata_leaves_out_scopes_supported_when_no_scope_is_declared"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 3.3 Authorization Server Metadata Validation -----
 
