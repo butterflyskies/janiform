@@ -639,7 +639,7 @@ async fn token(
             (Some(token), Some(grant.clone()))
         }
     };
-    match e.server.issue(&req, &e.clock).await {
+    match e.server.issue(&req, &e.clock, now).await {
         Ok(issued) => {
             let mut body = serde_json::json!({
                 "access_token": issued.token,

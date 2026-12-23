@@ -893,7 +893,7 @@ ADR-0013 records this. Header and claims, exactly:
 | claims | `aud` | one string: the resource the request named (RFC 8707) |
 | claims | `client_id` | the client the token was issued to |
 | claims | `scope` | granted names, space-separated, not expanded (D8) |
-| claims | `iat` | host clock at issuance, whole seconds |
+| claims | `iat` | host clock at the start of the issuance, whole seconds: the reading `live_until` is counted from, or the one before the key ring's load if the clock was set back in between (#245) |
 | claims | `exp` | `iat` + access token lifetime |
 | claims | `jti` | 16 random bytes (128 bits), base64url; required, not tracked |
 | claims | `jf_idp` | user tokens only: the upstream issuer (ADR-0017) |
@@ -1573,7 +1573,9 @@ rule ends it.
    that resource is configured. A request with none, several or an
    unconfigured one is refused with `invalid_target`.
 5. `exp − iat` equals the configured access token lifetime, and `iat` is
-   the host clock at issuance.
+   the host clock at the start of the issuance, before the grant's or
+   subject's record is written, so `exp` + 60 s is never past the
+   `live_until` written there (#245).
 6. A token's scope is within the declaration, within what the client may
    have, and within what was requested (or the default); a refreshed
    token's scope is within the grant's.

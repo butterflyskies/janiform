@@ -350,7 +350,7 @@ impl AuthorizationServer {
     }
 
     /// The ring to sign with, and the host clock's reading taken before it
-    /// was loaded, which the token's `iat` is read from (ADR-0014): the
+    /// was loaded, which the token's `iat` is not later than (ADR-0014): the
     /// ring is read from the store, lazy rotation writes its change by
     /// compare-and-set, and a writer that loses uses the ring that won. An
     /// attempt that overran [`SIGNING_BUDGET`] is discarded and the ring
@@ -552,15 +552,22 @@ impl AuthorizationServer {
     ///
     /// The clock is read once more after the signing, and that one reading
     /// decides both whether the token is answered and its `expires_in`, so
-    /// the two never disagree (#234). An expired token is an error, not
-    /// another attempt: a later `iat` would move `exp` further past the
-    /// `live_until` the grant's or subject's record already holds (D12a).
+    /// the two never disagree (#234). An expired token is an error.
+    ///
+    /// `from` is the clock's reading that the `live_until` of the grant's or
+    /// subject's record was counted from. `iat` is that reading, however long
+    /// the store and the attempts to read the ring took since, so
+    /// `exp` + 60 s never passes `live_until` (D12a, #245). It is never later
+    /// than the ring's own reading, which it would be if the clock was set
+    /// back meanwhile: `exp` stays within the Retired window of the key
+    /// (ADR-0014).
     ///
     /// Crate-internal: no public function mints a token (D26).
     pub(crate) async fn issue(
         &self,
         req: &TokenRequest,
         clock: &Arc<dyn Clock>,
+        from: SystemTime,
     ) -> Result<Issued, IssueError> {
         if !self.config.resources().contains(&req.resource) {
             return Err(IssueError::UnknownResource);
@@ -594,7 +601,8 @@ impl AuthorizationServer {
         let key = ring
             .current()
             .expect("the signing ring has a Current key: an empty one gains one first");
-        let iat = now
+        let iat = from
+            .min(now)
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_err(|_| IssueError::Clock)?
             .as_secs();

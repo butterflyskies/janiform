@@ -231,7 +231,7 @@ async fn run(cases: Vec<Case>) -> Result<(), TestCaseError> {
     for c in cases {
         clock.set(SystemTime::UNIX_EPOCH + Duration::from_secs(T0) + Duration::from_nanos(c.at));
         let want = expected(&c);
-        let got = s.issue(&request(&c), &dyn_clock).await;
+        let got = s.issue(&request(&c), &dyn_clock, dyn_clock.now()).await;
         let token = match (got, want) {
             (Err(e), Err(refused)) => {
                 prop_assert_eq!(kind(&e), Some(refused), "{:?}: {:?}", c, e);
@@ -315,7 +315,7 @@ async fn a_host_clock_before_the_epoch_refuses_issuance_as_a_clock_error() {
         scope: vec![],
         generation: 0,
     };
-    let got = s.issue(&req, &clock).await;
+    let got = s.issue(&req, &clock, clock.now()).await;
     assert!(matches!(got, Err(IssueError::Clock)), "{got:?}");
 }
 
@@ -333,7 +333,7 @@ async fn the_oracle_refuses_a_token_signed_by_an_unpublished_key_or_for_another_
         scope: vec![],
         generation: 0,
     };
-    let token = s.issue(&req, &clock).await.unwrap().token;
+    let token = s.issue(&req, &clock, clock.now()).await.unwrap().token;
     let ring = store.inner.load().await.unwrap();
     let kid = ring.current().unwrap().kid().to_string();
     let published = ring.published();
@@ -400,7 +400,11 @@ async fn a_paused_signer_signs_from_its_snapshot_within_the_budget_and_rereads_p
                 scope: vec![],
                 generation: 0,
             };
-            let token = s.issue(&req, &dyn_clock).await.unwrap().token;
+            let token = s
+                .issue(&req, &dyn_clock, dyn_clock.now())
+                .await
+                .unwrap()
+                .token;
             let kid = segment(&token, 0)["kid"].as_str().unwrap().to_string();
             let ring = store.inner.load().await.unwrap();
             let validator = validator(&s);
@@ -409,6 +413,9 @@ async fn a_paused_signer_signs_from_its_snapshot_within_the_budget_and_rereads_p
                 None,
                 "rotations {rotations}, pause {pause}: refused when signed"
             );
+            // Read again past the budget, the ring's key is younger than the
+            // token's `iat`, which stays the issuance's start (#245).
+            assert_eq!(segment(&token, 1)["iat"], json!(T0));
             let exp = segment(&token, 1)["exp"].as_u64().unwrap();
             let at_exp = SystemTime::UNIX_EPOCH + Duration::from_secs(exp);
             // One second before `exp`: lazy rotation has dropped every
@@ -551,7 +558,8 @@ async fn one_reading_decides_whether_a_token_is_answered_and_for_how_long() {
             scope: vec![],
             generation: 0,
         };
-        let got = s.issue(&req, &clock).await;
+        let from = SystemTime::UNIX_EPOCH + Duration::from_secs(T0);
+        let got = s.issue(&req, &clock, from).await;
         match want {
             Some(left) => assert_eq!(got.unwrap().expires_in, left, "{step:?}"),
             None => assert!(matches!(got, Err(IssueError::Expired)), "{step:?}: {got:?}"),
@@ -569,4 +577,33 @@ fn an_issued_tokens_debug_does_not_show_it() {
     let shown = format!("{issued:?}");
     assert!(!shown.contains("not-for-logs"), "{shown}");
     assert!(shown.contains("<redacted>"), "{shown}");
+}
+
+/// `iat` is the reading the record's `live_until` was counted from, not one
+/// taken as the ring is read (#245), and never later than the latter: a
+/// clock set back meanwhile must not carry `exp` past the key's Retired
+/// window (ADR-0014).
+#[tokio::test]
+async fn iat_is_the_reading_the_record_was_given_or_an_earlier_one() {
+    let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(at(T0)));
+    let s = server(Arc::new(TestStore::default()));
+    let req = TokenRequest {
+        holder: Holder::Client,
+        client_id: "nightly-indexer".into(),
+        resource: RESOURCE.into(),
+        scope: vec![],
+        generation: 0,
+    };
+    for (from, iat, left) in [
+        (T0, T0, TTL),
+        (T0 - 20, T0 - 20, TTL - 20),
+        (T0 + 20, T0, TTL),
+    ] {
+        let issued = s.issue(&req, &clock, at(from)).await.unwrap();
+        let claims = segment(&issued.token, 1);
+        assert_eq!(claims["iat"], json!(iat), "from {from}");
+        assert_eq!(claims["exp"], json!(iat + TTL), "from {from}");
+        assert_eq!(issued.expires_in, left, "from {from}");
+    }
 }

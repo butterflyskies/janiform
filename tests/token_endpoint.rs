@@ -26,6 +26,7 @@
 //! - `expires_in` from another lifetime (`expires-in`): in `token` in `src/token.rs`, `issued.expires_in` became `MAX_ASSERTION_LIFETIME.as_secs()`;
 //! - `expires_in` the whole lifetime, however long the signing took (`expires-in-full`): the same became `e.server.config.access_token_ttl().as_secs()`;
 //! - a token that expired while the ring was read (`expires-in-spent`): in `issue` in `src/issuer.rs`, `.ok_or(IssueError::Expired)?` became `.unwrap_or(1)`;
+//! - D12a, `iat` read as the ring is, not when the record's `live_until` was (`iat-late`): in `issue` in `src/issuer.rs`, `let iat = from` became `let iat = now`;
 //! - registration, a key with no `kid` beside another (`keys-kidless`): in `parse_keys` in `src/clients.rs`, `if keys.len() > 1 && keys.iter().any(|k| k.kid.is_none()) {` became `if false {`;
 //! - registration, a small-order key (`keys-weak`): in `parse_keys`, `.filter(|k| !k.is_weak())` became `.filter(|_| true)`;
 //! - 23, one key by `kid` (`23-key-choice`): in `authenticate` in `src/token.rs`, `(Some(k), None) => k,` became `(Some(k), _) => k,`, so an assertion with no `kid` takes a client's first key;
@@ -43,9 +44,10 @@ use axum::Router;
 use http::{header, Request, StatusCode};
 use janiform::{
     AuditMode, AuditOutcome, AuditPoint, AuthorizationServerConfig, Client, ClientError, Clients,
-    Config, ConfigError, Janiform, ManualClock, MemoryGrantStore, MemorySessionStore,
-    MemorySigningKeyStore, OnFail, ProviderConfig, DEFAULT_ACCESS_TOKEN_TTL,
-    DEFAULT_JWKS_REFETCH_INTERVAL, DEFAULT_KEY_PUBLISH_LEAD, MAX_JTI_BYTES,
+    Clock, Config, ConfigError, GrantStore, IssuerId, Janiform, ManualClock, MemoryGrantStore,
+    MemorySessionStore, MemorySigningKeyStore, OnFail, ProviderConfig, Revocation, SubjectId,
+    DEFAULT_ACCESS_TOKEN_TTL, DEFAULT_JWKS_REFETCH_INTERVAL, DEFAULT_KEY_PUBLISH_LEAD,
+    MAX_JTI_BYTES,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
@@ -56,7 +58,7 @@ use common::token::{
     assertion, call, claims, encode, form, header, host, jwks, known, parts, post_token, router_on,
     router_on_clock, router_with_clients, router_with_lead, router_with_ttl, router_with_ttl_on,
     scopes, send, session_cookie, sign, t0, ClientKey, CountingGrantStore, CountingKeyStore,
-    FailingKeyStore, SlowKeyStore, ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH,
+    FailingKeyStore, SlowGrantStore, SlowKeyStore, ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH,
     MAX_ASSERTION_LIFETIME, MCP, METADATA_PATH, REDIRECT, T0, TOKEN_PATH, TTL, UPSTREAM,
 };
 
@@ -313,7 +315,8 @@ async fn expires_in_is_what_is_left_when_the_answer_is_made() {
         let k = known();
         let clock = Arc::new(ManualClock::new(t0() + start));
         let keys = Arc::new(SlowKeyStore::new(clock.clone()));
-        let router = router_with_ttl_on(&k, ttl, keys.clone(), clock).await;
+        let grants = Arc::new(MemoryGrantStore::default());
+        let router = router_with_ttl_on(&k, ttl, keys.clone(), grants, clock).await;
         let case = format!("{ttl} s, from {start:?}, a load of {takes:?}");
         *keys.takes.lock().unwrap() = Some(takes);
         let got = post_token(
@@ -333,6 +336,62 @@ async fn expires_in_is_what_is_left_when_the_answer_is_made() {
         assert_eq!(claims["iat"], json!(T0), "{case}");
         assert_eq!(claims["exp"], json!(T0 + ttl), "{case}");
         assert_eq!(body["expires_in"], json!(left), "{case}");
+    }
+}
+
+/// However long an issuance takes, its token's `exp` + 60 s is within the
+/// `live_until` its subject's record was given (D12a, #245), so a revocation
+/// while the token lives writes an entry that outlasts it. Each case delays
+/// one step after that record's time was read: the grant store's (Syne), or
+/// the ring's load, within the 30 s signing budget and over it, where the
+/// ring is read again (Ari).
+#[tokio::test]
+async fn a_slow_issuance_never_outlives_what_its_record_covers() {
+    let s = Duration::from_secs;
+    for (grant, ring) in [
+        (s(0), s(0)),
+        (s(5), s(0)),
+        (s(70), s(0)),
+        (s(0), s(15)),
+        (s(0), s(31)),
+        (s(31), s(31)),
+    ] {
+        let case = format!("grant step {grant:?}, ring load {ring:?}");
+        let k = known();
+        let clock = Arc::new(ManualClock::new(t0()));
+        let keys = Arc::new(SlowKeyStore::new(clock.clone()));
+        let grants = Arc::new(MemoryGrantStore::default());
+        let slow = Arc::new(SlowGrantStore::new(grants.clone(), clock.clone(), grant));
+        let router = router_with_ttl_on(&k, TTL, keys.clone(), slow, clock.clone()).await;
+        *keys.takes.lock().unwrap() = Some(ring);
+        let got = post_token(
+            &router,
+            &form(&assertion(&k[0], "slow", T0), MCP, None),
+            &[],
+        )
+        .await;
+        assert_eq!(got.status, StatusCode::OK, "{case}: {}", got.text());
+        let body = got.json();
+        let (_, claims) = parts(body["access_token"].as_str().unwrap());
+        let exp = claims["exp"].as_u64().unwrap();
+        assert_eq!(exp, T0 + TTL, "{case}");
+        assert_eq!(
+            body["expires_in"],
+            json!(TTL - (grant + ring).as_secs()),
+            "{case}"
+        );
+        let revoked = grants
+            .revoke_subject(
+                &IssuerId::new(ISSUER),
+                &SubjectId::new(claims["sub"].as_str().unwrap()),
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        let [Revocation::Subject { until, .. }] = revoked.entries[..] else {
+            panic!("{case}: {:?}", revoked.entries);
+        };
+        assert!(t0() + s(TTL + 60) <= until, "{case}: {until:?}");
     }
 }
 

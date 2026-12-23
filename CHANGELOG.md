@@ -4,27 +4,6 @@ Changes to janiform's public API, newest first. Each release lists what it
 adds, and under **Breaks** what a host that built against the previous
 release has to change.
 
-## Unreleased
-
-### Breaks
-
-- A `Config::session_ttl` above zero and below one second is refused at
-  build with `ConfigError::SessionTtlBelowOneSecond` (new; janiform#233).
-  It was accepted before, and the browser dropped the session cookie at
-  once. A `match` on every `ConfigError` has to name the new variant.
-
-### Changed
-
-- A cookie's `Max-Age` is rounded up to a whole second, where it was cut
-  down (janiform#233), so a session of 1.5 s gets a cookie for 2 s. An
-  expired session is refused as before.
-- `expires_in` in the token endpoint's answer is the time left to the
-  token's `exp`, in whole seconds rounded down and at least 1, where it
-  was always the configured lifetime (janiform#234). It is often one
-  second less than before. A token that has expired by the time it is
-  signed is no longer answered: the request gets a 500, recorded as
-  `Error` with the reason `expired`.
-
 ## 0.1.0
 
 The first public release, on crates.io.
@@ -802,9 +781,10 @@ The first public release, on crates.io.
   `unauthorized_client`, `invalid_target`, `invalid_scope`; error tags
   `grant_store`, and for issuance that fails after the request was
   allowed, a second record tagged by what failed: `key_store` (the key
-  ring could not be read or written), `random` (no key could be made) or
-  `clock` (the host clock reads before 1970), or, should an invariant
-  the endpoint checked break, that check's tag (`unknown_resource`,
+  ring could not be read or written), `random` (no key could be made),
+  `clock` (the host clock reads before 1970) or `expired` (the token had
+  expired once it was signed), or, should an invariant the endpoint
+  checked break, that check's tag (`unknown_resource`,
   `undeclared_scope`, `unknown_upstream`, `empty_identifier`,
   `not_configured`). The `janiform::audit` event carries
   `point = "token"`.
@@ -1233,6 +1213,18 @@ janiform from its repository, before `0.1.0`.
   `SystemTime + Duration`, which panics when the sum does not fit; the
   limit is the one #41 set for the access token lifetime. A host that
   matches `ConfigError` exhaustively adds the arm.
+- `ConfigError` gains `SessionTtlBelowOneSecond` (#233): `Janiform::new`
+  refuses a `session_ttl` above zero and below one second, whose cookie
+  the browser would drop at once. A cookie's `Max-Age` is rounded up to a
+  whole second.
+- `expires_in` in the token endpoint's answer is the time left to the
+  token's `exp` once it is signed, in whole seconds rounded down and at
+  least 1, so it is often one less than the access token lifetime (#234).
+  A token that has expired by then is not answered: the request gets a
+  500, recorded as `Error` with the reason `expired`. `iat` is the host
+  clock before the grant's or subject's record is written, so `exp` + 60 s
+  is within the `live_until` written there however long the issuance takes
+  (#245).
 - `GrantStore` gains a required method, `add_consent_scopes(issuer,
   subject, client, resource, scope)` (#74): in one step, the consent
   then holds every name it held and every name of `scope`, each once.

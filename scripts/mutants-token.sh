@@ -495,6 +495,11 @@ mutant expires-in-spent issuer.rs \
     's#\.ok_or(IssueError::Expired)?#.unwrap_or(1)#' \
     token_endpoint
 
+# D12a, iat read as the ring is, not when the record's live_until was (#245).
+mutant iat-late issuer.rs \
+    's#^        let iat = from$#        let iat = now#' \
+    token_endpoint
+
 # 23, one key by kid: an assertion with no kid takes the first key.
 mutant 23-key-choice token.rs \
     's#^        (Some(k), None) => k,$#        (Some(k), _) => k,#' \

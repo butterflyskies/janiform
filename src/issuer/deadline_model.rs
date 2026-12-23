@@ -204,7 +204,11 @@ async fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
             Step::Issue => {
                 let got = a
                     .server()
-                    .issue(&client("nightly-indexer", RESOURCES[1], &[]), &a.clock)
+                    .issue(
+                        &client("nightly-indexer", RESOURCES[1], &[]),
+                        &a.clock,
+                        a.clock.now(),
+                    )
                     .await;
                 prop_assert_eq!(got.is_ok(), !model.fail, "{:?}", s);
                 if let Ok(Issued { token, .. }) = got {

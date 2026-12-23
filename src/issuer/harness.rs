@@ -164,7 +164,11 @@ impl Host {
     }
 
     pub(crate) async fn issue(&self, req: &TokenRequest) -> String {
-        self.server().issue(req, &self.clock).await.unwrap().token
+        self.server()
+            .issue(req, &self.clock, self.clock.now())
+            .await
+            .unwrap()
+            .token
     }
 
     /// The key set `/jwks` answers now, from its snapshot (#45).
