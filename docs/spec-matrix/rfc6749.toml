@@ -1,0 +1,996 @@
+# RFC 6749, The OAuth 2.0 Authorization Framework: one row per sentence
+# that carries a BCP 14 keyword. The shape is in README.md beside this file;
+# the fields are docs/spec-validation.md's.
+#
+# So far the table covers sections 2.3, 2.3.1 and 2.3.2, 3.2 and 3.2.1,
+# 4.1.3, 5.1, 5.2 and 6 only. The rest of RFC 6749 is not yet read, so a
+# sentence outside those sections has no row here, whatever it says.
+
+[source]
+title = "RFC 6749: The OAuth 2.0 Authorization Framework"
+url = "https://www.rfc-editor.org/rfc/rfc6749.txt"
+sha256 = "f204fc8661d6c92d2ec6e0b54808f961a9ad26e792f57f312d9528335519bd71"
+fetched = 2026-12-23
+
+# ----- 2.3 Client Authentication -----
+
+[[row]]
+id = "RFC6749-2.3-any-method"
+clause = "§2.3"
+text = "The authorization server MAY accept any form of client authentication meeting its security requirements."
+requirement = "The server picks the client authentication it accepts; janiform accepts private_key_jwt for a confidential client, and none for a public one"
+level = "MAY"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::authenticate", "src/token.rs::public_client"]
+test = ["tests/token_code.rs::a_confidential_client_redeems_with_its_assertion", "tests/token_code.rs::a_code_redeemed_by_its_public_client_gets_a_user_token"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-2.3-public-method"
+clause = "§2.3"
+text = "The authorization server MAY establish a client authentication method with public clients."
+requirement = "The server may give a public client an authentication method"
+level = "MAY"
+applies = "no: a permission janiform does not use; a public client's method is none"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-2.3-public-not-identity"
+clause = "§2.3"
+text = "However, the authorization server MUST NOT rely on public client authentication for the purpose of identifying the client."
+requirement = "A public client's authentication is never taken as proof of which client it is"
+level = "MUST NOT"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::public_client"]
+test = ["tests/token_code.rs::a_public_client_with_a_secret_or_an_authorization_header_is_invalid_client"]
+# There is no public client authentication to rely on: public_client takes the client_id
+# alone and refuses a secret or an Authorization header beside it; the code's binding to
+# that id and PKCE do the rest.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-2.3-one-method"
+clause = "§2.3"
+text = "The client MUST NOT use more than one authentication method in each request."
+requirement = "A request carries at most one client authentication method; janiform refuses a second (an Authorization header, a client_secret, or a second assertion) beside the first"
+level = "MUST NOT"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::authenticate", "src/token.rs::public_client", "src/token.rs::refuse_authorization", "src/token.rs::params"]
+test = ["tests/token_endpoint.rs::an_authorization_header_is_refused_with_its_scheme", "tests/token_code.rs::a_public_client_with_a_secret_or_an_authorization_header_is_invalid_client", "tests/token_endpoint.rs::a_malformed_request_is_invalid_request"]
+# A client's duty, read here as the server's refusal of a request that breaks it, as
+# rfc8414.toml reads §3.1's GET.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+# ----- 2.3.1 Client Password -----
+
+[[row]]
+id = "RFC6749-2.3.1-basic-may"
+clause = "§2.3.1"
+text = "Clients in possession of a client password MAY use the HTTP Basic authentication scheme as defined in [RFC2617] to authenticate with the authorization server."
+requirement = "A client with a password may authenticate by HTTP Basic"
+level = "MAY"
+applies = "no: janiform issues no client passwords; client authentication is private_key_jwt only (D21)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-2.3.1-basic-must"
+clause = "§2.3.1"
+text = "The authorization server MUST support the HTTP Basic authentication scheme for authenticating clients that were issued a client password."
+requirement = "A server that issues client passwords accepts them by HTTP Basic"
+level = "MUST (conditional)"
+applies = "no: the condition never holds, since janiform issues no client passwords (D21)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-2.3.1-body-may"
+clause = "§2.3.1"
+text = "Alternatively, the authorization server MAY support including the client credentials in the request-body using the following parameters:"
+requirement = "A server may accept client_id and client_secret in the body"
+level = "MAY"
+applies = "no: janiform issues no client passwords, and refuses a client_secret (D21)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-2.3.1-body-client-id"
+clause = "§2.3.1, `client_id`"
+text = "REQUIRED. The client identifier issued to the client during the registration process described by Section 2.2."
+requirement = "Body credentials name the client"
+level = "REQUIRED"
+applies = "no: janiform accepts no client password in the body (D21)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-2.3.1-body-client-secret"
+clause = "§2.3.1, `client_secret`"
+text = "REQUIRED. The client secret."
+requirement = "Body credentials carry the client secret"
+level = "REQUIRED"
+applies = "no: janiform accepts no client password in the body (D21)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-2.3.1-empty-secret"
+clause = "§2.3.1, `client_secret`"
+text = "The client MAY omit the parameter if the client secret is an empty string."
+requirement = "An empty secret may be left out"
+level = "MAY"
+applies = "no: janiform issues no client secrets (D21)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-2.3.1-body-not-recommended"
+clause = "§2.3.1"
+text = "Including the client credentials in the request-body using the two parameters is NOT RECOMMENDED and SHOULD be limited to clients unable to directly utilize the HTTP Basic authentication scheme (or other password-based HTTP authentication schemes)."
+requirement = "Body credentials only for clients that cannot use Basic"
+level = "NOT RECOMMENDED; SHOULD"
+applies = "no: janiform accepts no client password, in the body or by Basic (D21)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-2.3.1-not-in-uri"
+clause = "§2.3.1"
+text = "The parameters can only be transmitted in the request-body and MUST NOT be included in the request URI."
+requirement = "Body credentials never travel in the URI"
+level = "MUST NOT"
+applies = "no: janiform accepts no client password (D21)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-2.3.1-password-tls"
+clause = "§2.3.1"
+text = "The authorization server MUST require the use of TLS as described in Section 1.6 when sending requests using password authentication."
+requirement = "Password authentication runs only over TLS"
+level = "MUST"
+applies = "no: janiform has no password authentication (D21); TLS at the token endpoint is RFC6749-3.2-tls"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-2.3.1-brute-force"
+clause = "§2.3.1"
+text = "Since this client authentication method involves a password, the authorization server MUST protect any endpoint utilizing it against brute force attacks."
+requirement = "An endpoint that takes client passwords resists guessing"
+level = "MUST"
+applies = "no: janiform has no password authentication (D21)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+# ----- 2.3.2 Other Authentication Methods -----
+
+[[row]]
+id = "RFC6749-2.3.2-http-schemes"
+clause = "§2.3.2"
+text = "The authorization server MAY support any suitable HTTP authentication scheme matching its security requirements."
+requirement = "The server may accept further HTTP authentication schemes for clients"
+level = "MAY"
+applies = "no: janiform accepts no HTTP authentication scheme from a client and refuses any Authorization header at /token; its one method, private_key_jwt, travels in the request body (RFC 7523, D21)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-2.3.2-mapping"
+clause = "§2.3.2"
+text = "When using other authentication methods, the authorization server MUST define a mapping between the client identifier (registration record) and authentication scheme."
+requirement = "Each client's registration fixes its one authentication method; janiform's constructors give a confidential client its key set for private_key_jwt and a public client none, and a client presenting another method is refused"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/clients.rs::Client::private_key_jwt", "src/clients.rs::Client::public", "src/clients.rs::Clients::new", "src/token.rs::authenticate", "src/token.rs::public_client"]
+test = ["tests/token_endpoint.rs::a_client_with_two_keys_is_verified_with_the_key_its_kid_names", "tests/token_code.rs::a_confidential_client_redeems_with_its_assertion", "tests/token_endpoint.rs::an_authorization_header_is_refused_with_its_scheme"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+# ----- 3.2 Token Endpoint -----
+
+[[row]]
+id = "RFC6749-3.2-query"
+clause = "§3.2"
+text = "The endpoint URI MAY include an \"application/x-www-form-urlencoded\" formatted (per Appendix B) query component ([RFC3986] Section 3.4), which MUST be retained when adding additional query parameters."
+requirement = "A token endpoint URI may carry a query, which is kept when parameters are added"
+level = "MAY; MUST (conditional)"
+applies = "no: janiform's token endpoint has no query; it is the issuer followed by /token, and an issuer with a query is refused (D19)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-3.2-no-fragment"
+clause = "§3.2"
+text = "The endpoint URI MUST NOT include a fragment component."
+requirement = "The token endpoint URI has no fragment"
+level = "MUST NOT"
+applies = "yes"
+decisions = []
+code = ["src/issuer.rs::check_issuer", "src/issuer.rs::AuthorizationServer::metadata"]
+test = ["src/issuer.rs::the_issuer_is_https_on_the_redirect_urls_origin_and_not_the_upstream"]
+# The endpoint is the issuer followed by /token, and check_issuer refuses an issuer with a
+# fragment, so none can reach the endpoint's URI.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-3.2-tls"
+clause = "§3.2"
+text = "Since requests to the token endpoint result in the transmission of clear-text credentials (in the HTTP request and response), the authorization server MUST require the use of TLS as described in Section 1.6 when sending requests to the token endpoint."
+requirement = "The token endpoint is reached over TLS; janiform requires an https issuer, and TLS itself is terminated by the host"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/issuer.rs::check_issuer"]
+test = ["src/issuer.rs::the_issuer_is_https_on_the_redirect_urls_origin_and_not_the_upstream"]
+# Open: TLS is terminated by the host, outside janiform.
+status = "open"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-3.2-post"
+clause = "§3.2"
+text = "The client MUST use the HTTP \"POST\" method when making access token requests."
+requirement = "Token requests are POSTs: at /token only POST reaches the token handler; OPTIONS is the CORS preflight, 204 with no token, and any other method is 405"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::issuer_router", "src/token.rs::preflight"]
+test = ["tests/token_endpoint.rs::methods_and_preflights_on_the_endpoints"]
+# The route is post(token).options(preflight); the test sends GET and PUT (405) and an
+# OPTIONS preflight (204), so the other methods' 405 is the router's, not a test's.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-3.2-empty-omitted"
+clause = "§3.2"
+text = "Parameters sent without a value MUST be treated as if they were omitted from the request."
+requirement = "An empty parameter counts as absent"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::params"]
+test = ["tests/token_endpoint.rs::an_empty_parameter_is_treated_as_omitted"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-3.2-ignore-unknown"
+clause = "§3.2"
+text = "The authorization server MUST ignore unrecognized request parameters."
+requirement = "An unknown parameter changes nothing"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::params"]
+test = ["tests/token_endpoint.rs::an_unrecognised_parameter_is_ignored"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-3.2-once"
+clause = "§3.2"
+text = "Request and response parameters MUST NOT be included more than once."
+requirement = "A parameter given twice is refused, and the response names each member once"
+level = "MUST NOT"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::params", "src/token.rs::token"]
+test = ["tests/token_endpoint.rs::a_malformed_request_is_invalid_request", "tests/token_endpoint.rs::the_success_response_is_rfc_6749_json_and_no_store"]
+# resource alone may repeat (RFC 8707); more than one is then refused as invalid_target, not
+# invalid_request, at each grant's resource check.
+# Partly: the request half is tested. The response is built as a serde_json map, which cannot
+# hold a key twice, but no test reads the raw body: the second test counts keys after
+# parsing into a map, which would hide a repeated key on the wire.
+status = "partly"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+# ----- 3.2.1 Client Authentication -----
+
+[[row]]
+id = "RFC6749-3.2.1-must-authenticate"
+clause = "§3.2.1"
+text = "Confidential clients or other clients issued client credentials MUST authenticate with the authorization server as described in Section 2.3 when making requests to the token endpoint."
+requirement = "A confidential client authenticates at /token; janiform refuses one that sends only its client_id"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::public_client", "src/token.rs::authenticate"]
+test = ["tests/token_code.rs::a_confidential_client_redeems_with_its_assertion"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-3.2.1-client-id-may"
+clause = "§3.2.1"
+text = "A client MAY use the \"client_id\" request parameter to identify itself when sending requests to the token endpoint."
+requirement = "A client may name itself by client_id; janiform reads it, and with an assertion it must equal the assertion's sub"
+level = "MAY"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::public_client", "src/token.rs::authenticate"]
+test = ["tests/token_code.rs::a_code_redeemed_by_its_public_client_gets_a_user_token", "tests/token_code.rs::a_confidential_client_redeems_with_its_assertion"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-3.2.1-unauthenticated-client-id"
+clause = "§3.2.1"
+text = "In the \"authorization_code\" \"grant_type\" request to the token endpoint, an unauthenticated client MUST send its \"client_id\" to prevent itself from inadvertently accepting a code intended for a client with a different \"client_id\"."
+requirement = "A public client's code redemption names its client_id; janiform refuses one without it as invalid_client"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::public_client"]
+test = ["tests/token_code.rs::an_unknown_client_is_invalid_client_and_spends_nothing"]
+# The test's empty client_id is read as omitted (RFC6749-3.2-empty-omitted), so it is the
+# missing case.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+# ----- 4.1.3 Access Token Request -----
+
+[[row]]
+id = "RFC6749-4.1.3-grant-type"
+clause = "§4.1.3, `grant_type`"
+text = "REQUIRED. Value MUST be set to \"authorization_code\"."
+requirement = "A code redemption says grant_type authorization_code"
+level = "REQUIRED; MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::check"]
+test = ["tests/token_code.rs::a_code_redeemed_by_its_public_client_gets_a_user_token", "tests/token_model.rs::token_requests_match_the_model"]
+# The first test sends the value; the model test's Grant::Missing omits grant_type and
+# expects invalid_request. It is a property test: the case is drawn at random, not a fixed
+# corner.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-4.1.3-code"
+clause = "§4.1.3, `code`"
+text = "REQUIRED. The authorization code received from the authorization server."
+requirement = "A code redemption carries the code; without it, invalid_request"
+level = "REQUIRED"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::authorization_code"]
+test = ["tests/token_model.rs::token_requests_match_the_model"]
+# Its Grant::AuthorizationCode sends no code, from a client that authenticates by assertion,
+# and expects invalid_request when that authentication succeeds (a failed one is answered 401
+# first); drawn at random, as for grant_type, and no fixed test omits
+# code, for a public client or any other.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-4.1.3-redirect-uri"
+clause = "§4.1.3, `redirect_uri`"
+text = "REQUIRED, if the \"redirect_uri\" parameter was included in the authorization request as described in Section 4.1.1, and their values MUST be identical."
+requirement = "The redemption repeats the authorization request's redirect_uri exactly; janiform requires one at /authorize, so always"
+level = "REQUIRED (conditional); MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::after_take", "src/consent.rs::authorize"]
+test = ["tests/token_code.rs::the_redirect_uri_must_be_present_and_the_codes"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-4.1.3-client-id"
+clause = "§4.1.3, `client_id`"
+text = "REQUIRED, if the client is not authenticating with the authorization server as described in Section 3.2.1."
+requirement = "An unauthenticated client's redemption names its client_id"
+level = "REQUIRED (conditional)"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::public_client"]
+test = ["tests/token_code.rs::an_unknown_client_is_invalid_client_and_spends_nothing"]
+# The test's empty client_id is read as omitted (RFC6749-3.2-empty-omitted), so it is the
+# missing case.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-4.1.3-client-must-authenticate"
+clause = "§4.1.3"
+text = "If the client type is confidential or the client was issued client credentials (or assigned other authentication requirements), the client MUST authenticate with the authorization server as described in Section 3.2.1."
+requirement = "A confidential client authenticates when it redeems a code"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::authorization_code", "src/token.rs::public_client"]
+test = ["tests/token_code.rs::a_confidential_client_redeems_with_its_assertion"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+# The sentence "The authorization server MUST:" governs five bullets. Each bullet is its own
+# row below, quoted as the source prints it, so each holds its own verdict; the level is
+# the lead sentence's MUST.
+
+[[row]]
+id = "RFC6749-4.1.3-server-require-auth"
+clause = "§4.1.3, server checks, first bullet"
+text = "require client authentication for confidential clients or for any client that was issued client credentials (or with other authentication requirements),"
+requirement = "The server refuses a confidential client's redemption that does not authenticate"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::public_client"]
+test = ["tests/token_code.rs::a_confidential_client_redeems_with_its_assertion"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-4.1.3-server-authenticate"
+clause = "§4.1.3, server checks, second bullet"
+text = "authenticate the client if client authentication is included,"
+requirement = "Authentication a request carries is checked"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::authenticate", "src/token.rs::refuse_authorization"]
+test = ["tests/token_code.rs::a_confidential_client_redeems_with_its_assertion", "tests/token_code.rs::a_public_client_with_a_secret_or_an_authorization_header_is_invalid_client"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-4.1.3-server-code-client"
+clause = "§4.1.3, server checks, third bullet"
+text = "ensure that the authorization code was issued to the authenticated confidential client, or if the client is public, ensure that the code was issued to \"client_id\" in the request,"
+requirement = "A code is redeemed only by the client it was issued to"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::after_take"]
+test = ["tests/token_code.rs::a_code_presented_by_another_client_is_refused_and_spent"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-4.1.3-server-code-valid"
+clause = "§4.1.3, server checks, fourth bullet"
+text = "verify that the authorization code is valid, and"
+requirement = "An unknown, used or expired code, or one whose PKCE verifier fails, is refused"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::authorization_code", "src/token.rs::after_take"]
+test = ["tests/token_code.rs::an_unknown_code_is_invalid_grant", "tests/token_code.rs::a_code_presented_by_another_client_is_refused_and_spent", "tests/token_code.rs::a_code_is_dead_at_its_expiry_on_the_host_clock", "tests/token_code.rs::the_verifier_must_hash_to_the_challenge"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-4.1.3-server-redirect-uri"
+clause = "§4.1.3, server checks, fifth bullet"
+text = "ensure that the \"redirect_uri\" parameter is present if the \"redirect_uri\" parameter was included in the initial authorization request as described in Section 4.1.1, and if included ensure that their values are identical."
+requirement = "The redemption's redirect_uri is present and equals the authorization request's"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::after_take"]
+test = ["tests/token_code.rs::the_redirect_uri_must_be_present_and_the_codes"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+# ----- 5.1 Successful Response -----
+
+[[row]]
+id = "RFC6749-5.1-access-token"
+clause = "§5.1, `access_token`"
+text = "REQUIRED. The access token issued by the authorization server."
+requirement = "A successful answer carries the access token"
+level = "REQUIRED"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::token"]
+test = ["tests/token_endpoint.rs::the_success_response_is_rfc_6749_json_and_no_store"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.1-token-type"
+clause = "§5.1, `token_type`"
+text = "REQUIRED. The type of the token issued as described in Section 7.1."
+requirement = "A successful answer names the token type, Bearer"
+level = "REQUIRED"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::token"]
+test = ["tests/token_endpoint.rs::the_success_response_is_rfc_6749_json_and_no_store", "tests/token_code.rs::a_code_redeemed_by_its_public_client_gets_a_user_token"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.1-expires-in"
+clause = "§5.1, `expires_in`"
+text = "RECOMMENDED. The lifetime in seconds of the access token."
+requirement = "A successful answer gives the access token's lifetime in seconds, counted from when the answer is made"
+level = "RECOMMENDED"
+applies = "yes"
+decisions = []
+code = ["src/issuer.rs::expires_in", "src/issuer.rs::AuthorizationServer::issue", "src/token.rs::token"]
+test = ["tests/token_endpoint.rs::expires_in_is_what_is_left_when_the_answer_is_made", "tests/token_endpoint.rs::expires_in_and_exp_are_the_configured_lifetime"]
+# The clause's example counts from "the time the response was generated", so expires_in is
+# the time left to exp at one clock reading after the signing, rounded down and at least 1,
+# not the configured lifetime: a slow key ring load would otherwise overstate it.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.1-expires-in-omitted"
+clause = "§5.1, `expires_in`"
+text = "If omitted, the authorization server SHOULD provide the expiration time via other means or document the default value."
+requirement = "Without expires_in, the lifetime is given another way"
+level = "SHOULD (conditional)"
+applies = "no: the condition never holds, since every successful answer carries expires_in"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.1-refresh-token"
+clause = "§5.1, `refresh_token`"
+text = "OPTIONAL. The refresh token, which can be used to obtain new access tokens using the same authorization grant as described in Section 6."
+requirement = "A successful answer may carry a refresh token; janiform's does for a code or refresh grant the client is registered for"
+level = "OPTIONAL"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::token", "src/token.rs::authorization_code"]
+test = ["tests/refresh_rotation.rs::a_refresh_rotates_and_the_new_token_refreshes_again"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.1-scope"
+clause = "§5.1, `scope`"
+text = "OPTIONAL, if identical to the scope requested by the client; otherwise, REQUIRED."
+requirement = "The answer names the granted scope whenever it differs from the request; janiform always names it"
+level = "OPTIONAL; REQUIRED (conditional)"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::token"]
+test = ["tests/token_endpoint.rs::the_success_response_is_rfc_6749_json_and_no_store", "tests/token_endpoint.rs::no_scope_grants_only_the_default_names_the_client_is_allowed"]
+# An empty grant is answered as scope "" (tests/refresh_allowance.rs pins it on a refresh),
+# which §3.3's scope-token grammar does not produce; §3.3 is not yet read into rows.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.1-no-store"
+clause = "§5.1"
+text = "The authorization server MUST include the HTTP \"Cache-Control\" response header field [RFC2616] with a value of \"no-store\" in any response containing tokens, credentials, or other sensitive information, as well as the \"Pragma\" response header field [RFC2616] with a value of \"no-cache\"."
+requirement = "Every answer of the token handler, a token, a refusal, a 500 or a 503, carries Cache-Control: no-store and Pragma: no-cache"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::finish", "src/token.rs::token"]
+test = ["tests/token_endpoint.rs::the_success_response_is_rfc_6749_json_and_no_store", "tests/token_endpoint.rs::the_handlers_answers_carry_cors_and_the_token_endpoints_no_store"]
+# Every return of the token handler passes through finish. The OPTIONS preflight and a 405
+# at /token do not, and carry no Cache-Control; neither holds a token or a credential.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.1-client-ignore"
+clause = "§5.1"
+text = "The client MUST ignore unrecognized value names in the response."
+requirement = "A client ignores response members it does not know"
+level = "MUST"
+applies = "no: a client's duty; janiform is not an OAuth client of a token endpoint"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.1-document-sizes"
+clause = "§5.1"
+text = "The authorization server SHOULD document the size of any value it issues."
+requirement = "The sizes of the access token, refresh token and other values janiform issues are documented"
+level = "SHOULD"
+applies = "yes"
+decisions = []
+code = ["src/oidc.rs::random_token"]
+test = []
+# Partly: authorization-server.md, invariant 13, says refresh tokens and codes are 256 bits;
+# no size is given for the access token, a JWS whose length follows its claims.
+status = "partly"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+# ----- 5.2 Error Response -----
+
+[[row]]
+id = "RFC6749-5.2-error"
+clause = "§5.2, `error`"
+text = "REQUIRED. A single ASCII [USASCII] error code from the following:"
+requirement = "A refusal's body names one error code"
+level = "REQUIRED"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::Refused::response", "src/token.rs::Refused::code"]
+test = ["tests/token_endpoint.rs::a_malformed_request_is_invalid_request", "tests/token_endpoint.rs::the_echoed_scheme_is_the_clients_own_and_only_a_known_one"]
+# The 503 over the issuance limit and the store's 500 have no body: neither is an RFC 6749
+# refusal, since the request was not wrong.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.2-invalid-client-401"
+clause = "§5.2, `invalid_client`"
+text = "The authorization server MAY return an HTTP 401 (Unauthorized) status code to indicate which HTTP authentication schemes are supported."
+requirement = "invalid_client may be answered 401; janiform answers every invalid_client 401"
+level = "MAY"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::Refused::response"]
+test = ["tests/token_code.rs::an_unknown_client_is_invalid_client_and_spends_nothing"]
+# Met as RFC 6749 reads it, a permission used. A 401 with no Authorization header sent (an
+# unknown client, a failed assertion) carries no WWW-Authenticate, which HTTP requires of
+# every 401: RFC9110-11.6.1-401-challenge in rfc9110.toml.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.2-www-authenticate"
+clause = "§5.2, `invalid_client`"
+text = "If the client attempted to authenticate via the \"Authorization\" request header field, the authorization server MUST respond with an HTTP 401 (Unauthorized) status code and include the \"WWW-Authenticate\" response header field matching the authentication scheme used by the client."
+requirement = "A client refused after sending an Authorization header gets 401 and a WWW-Authenticate challenge in the scheme it used"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::refuse_authorization", "src/token.rs::Refused::response", "src/token.rs::public_client", "src/token.rs::authenticate"]
+test = ["tests/token_endpoint.rs::an_authorization_header_is_refused_with_its_scheme", "tests/token_endpoint.rs::the_echoed_scheme_is_the_clients_own_and_only_a_known_one", "tests/token_code.rs::a_public_client_with_a_secret_or_an_authorization_header_is_invalid_client", "tests/refresh_rotation.rs::a_failed_client_authentication_leaves_the_token_unspent", "tests/revoke.rs::an_unauthenticated_client_gets_invalid_client_and_revokes_nothing"]
+# Partly: a Basic or Bearer header is answered 401 with WWW-Authenticate naming that scheme,
+# on both client paths and at /revoke. Any other scheme (the second test sends Digest) is
+# answered 401 with no WWW-Authenticate at all, so for it the header the sentence requires
+# is missing. The Basic challenge also lacks its realm (RFC7617-2-realm in rfc7617.toml).
+status = "partly"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.2-error-charset"
+clause = "§5.2, `error`"
+text = "Values for the \"error\" parameter MUST NOT include characters outside the set %x20-21 / %x23-5B / %x5D-7E."
+requirement = "Error codes are printable ASCII with no quote or backslash"
+level = "MUST NOT"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::Refused::code"]
+test = ["tests/token_endpoint.rs::a_malformed_request_is_invalid_request"]
+# Every code is a fixed lower-case ASCII string in Refused::code; invalid_target is RFC
+# 8707's.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.2-error-description"
+clause = "§5.2, `error_description`"
+text = "OPTIONAL. Human-readable ASCII [USASCII] text providing additional information, used to assist the client developer in understanding the error that occurred."
+requirement = "A refusal may explain itself in text"
+level = "OPTIONAL"
+applies = "no: janiform does not send it; a refusal's body is {\"error\": code} alone"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.2-error-description-charset"
+clause = "§5.2, `error_description`"
+text = "Values for the \"error_description\" parameter MUST NOT include characters outside the set %x20-21 / %x23-5B / %x5D-7E."
+requirement = "An error description is printable ASCII with no quote or backslash"
+level = "MUST NOT"
+applies = "no: janiform sends no error_description"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.2-error-uri"
+clause = "§5.2, `error_uri`"
+text = "OPTIONAL. A URI identifying a human-readable web page with information about the error, used to provide the client developer with additional information about the error."
+requirement = "A refusal may link a page about the error"
+level = "OPTIONAL"
+applies = "no: janiform does not send it"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-5.2-error-uri-charset"
+clause = "§5.2, `error_uri`"
+text = "Values for the \"error_uri\" parameter MUST conform to the URI-reference syntax and thus MUST NOT include characters outside the set %x21 / %x23-5B / %x5D-7E."
+requirement = "An error URI is a URI-reference in the allowed characters"
+level = "MUST; MUST NOT"
+applies = "no: janiform sends no error_uri"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+# ----- 6 Refreshing an Access Token -----
+
+[[row]]
+id = "RFC6749-6-grant-type"
+clause = "§6, `grant_type`"
+text = "REQUIRED. Value MUST be set to \"refresh_token\"."
+requirement = "A refresh says grant_type refresh_token"
+level = "REQUIRED; MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::check"]
+test = ["tests/refresh_rotation.rs::a_refresh_rotates_and_the_new_token_refreshes_again", "tests/token_model.rs::token_requests_match_the_model"]
+# As RFC6749-4.1.3-grant-type: the missing case is the model test's Grant::Missing, drawn at
+# random; check refuses a missing grant_type before any grant's code runs.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-6-refresh-token"
+clause = "§6, `refresh_token`"
+text = "REQUIRED. The refresh token issued to the client."
+requirement = "A refresh carries the refresh token; without it, invalid_request"
+level = "REQUIRED"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::refresh_token"]
+# The code answers a refresh with no refresh_token as invalid_request, but no test sends one;
+# the tests that send an unknown or revoked token are a different case (invalid_grant).
+test = []
+status = "open"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-6-scope"
+clause = "§6, `scope`"
+text = "OPTIONAL. The scope of the access request as described by Section 3.3."
+requirement = "A refresh may ask a scope"
+level = "OPTIONAL"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::refresh_token"]
+test = ["tests/refresh_rotation.rs::a_refresh_never_widens_its_grant_and_a_refusal_leaves_the_token_unspent"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-6-scope-within-grant"
+clause = "§6, `scope`"
+text = "The requested scope MUST NOT include any scope not originally granted by the resource owner, and if omitted is treated as equal to the scope originally granted by the resource owner."
+requirement = "A refresh asking a name outside the grant is refused; one asking none is read as asking the grant's scope"
+level = "MUST NOT"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::refresh_token"]
+test = ["tests/refresh_rotation.rs::a_refresh_never_widens_its_grant_and_a_refusal_leaves_the_token_unspent", "tests/refresh_allowance.rs::a_widened_client_never_widens_its_grant"]
+# An omitted scope is read as the grant's, and may then be issued narrower when the host has
+# since narrowed the client's allowance or the declaration (D76, proposed;
+# tests/refresh_allowance.rs::a_narrowed_client_refreshes_to_the_scope_it_may_still_have).
+# That is the server issuing less than asked, which the answer's scope reports, not a
+# different reading of the request.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-6-client-must-authenticate"
+clause = "§6"
+text = "If the client type is confidential or the client was issued client credentials (or assigned other authentication requirements), the client MUST authenticate with the authorization server as described in Section 3.2.1."
+requirement = "A confidential client authenticates when it refreshes"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::refresh_token", "src/token.rs::public_client", "src/token.rs::authenticate"]
+test = ["tests/refresh_limits.rs::a_confidential_refresh_is_charged_at_authentication", "tests/token_code.rs::a_confidential_client_redeems_with_its_assertion"]
+# No test refuses a confidential client's refresh without its assertion. The refusal is
+# public_client's, which the code grant shares and the second test shows there.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+# The sentence "The authorization server MUST:" governs three bullets, each a row below, as
+# in §4.1.3.
+
+[[row]]
+id = "RFC6749-6-server-require-auth"
+clause = "§6, server checks, first bullet"
+text = "require client authentication for confidential clients or for any client that was issued client credentials (or with other authentication requirements),"
+requirement = "The server refuses a confidential client's refresh that does not authenticate"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::refresh_token", "src/token.rs::public_client"]
+test = ["tests/token_code.rs::a_confidential_client_redeems_with_its_assertion"]
+# As RFC6749-6-client-must-authenticate: the test shows public_client's refusal on the code
+# grant.
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-6-server-token-client"
+clause = "§6, server checks, second bullet"
+text = "authenticate the client if client authentication is included and ensure that the refresh token was issued to the authenticated client, and"
+requirement = "Included authentication is checked, and a refresh token is honoured only for the client it was issued to"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::refresh_token", "src/token.rs::authenticate"]
+test = ["tests/refresh_rotation.rs::another_clients_token_is_invalid_grant_and_left_as_it_was", "tests/refresh_rotation.rs::a_failed_client_authentication_leaves_the_token_unspent", "tests/refresh_limits.rs::a_confidential_refresh_is_charged_at_authentication"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-6-server-validate"
+clause = "§6, server checks, third bullet"
+text = "validate the refresh token."
+requirement = "An unknown, revoked, used or expired refresh token is refused"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::refresh_token"]
+test = ["tests/refresh_rotation.rs::an_unknown_token_and_one_of_a_revoked_grant_are_invalid_grant", "tests/refresh_rotation.rs::a_refresh_token_is_dead_at_its_own_expiry", "tests/refresh_rotation.rs::a_used_token_presented_again_revokes_its_grant"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-6-new-refresh-token"
+clause = "§6"
+text = "The authorization server MAY issue a new refresh token, in which case the client MUST discard the old refresh token and replace it with the new refresh token."
+requirement = "The server may rotate the refresh token, and the client then uses the new one; janiform rotates at every refresh"
+level = "MAY; MUST (client)"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::token", "src/token.rs::new_refresh"]
+test = ["tests/refresh_rotation.rs::a_refresh_rotates_and_the_new_token_refreshes_again"]
+# The MAY is janiform's and is used; the MUST is the client's, which janiform holds it to
+# by refusing the old token (RFC6749-6-revoke-old).
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-6-revoke-old"
+clause = "§6"
+text = "The authorization server MAY revoke the old refresh token after issuing a new refresh token to the client."
+requirement = "The server may revoke the replaced token; janiform spends it, and its reuse revokes the whole grant"
+level = "MAY"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::refresh_token", "src/token.rs::token"]
+test = ["tests/refresh_rotation.rs::a_used_token_presented_again_revokes_its_grant", "tests/refresh_rotation.rs::n_refreshes_of_one_token_race_and_exactly_one_succeeds"]
+status = "met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC6749-6-same-scope"
+clause = "§6"
+text = "If a new refresh token is issued, the refresh token scope MUST be identical to that of the refresh token included by the client in the request."
+requirement = "A rotated refresh token keeps the scope of the one it replaces, whatever the refresh asked"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::refresh_token", "src/grants.rs::GrantStore::rotate_refresh"]
+test = []
+# Open: the code reads as meeting it (rotate_refresh takes no scope), but no test shows it.
+status = "open"
+read_by = "Taliesin (builder)"
+checked_by = ""

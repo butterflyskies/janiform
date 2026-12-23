@@ -12,6 +12,9 @@ describes the files.
 |---|---|
 | [`rfc8414.toml`](rfc8414.toml) | RFC 8414, OAuth 2.0 Authorization Server Metadata |
 | [`oidc-discovery.toml`](oidc-discovery.toml) | OpenID Connect Discovery 1.0 |
+| [`rfc6749.toml`](rfc6749.toml) | RFC 6749, The OAuth 2.0 Authorization Framework (sections 2.3 to 2.3.2, 3.2, 4.1.3, 5.1, 5.2 and 6 so far) |
+| [`rfc7617.toml`](rfc7617.toml) | RFC 7617, The 'Basic' HTTP Authentication Scheme (section 2 so far) |
+| [`rfc9110.toml`](rfc9110.toml) | RFC 9110, HTTP Semantics (section 11.6.1 so far) |
 
 ## Shape
 

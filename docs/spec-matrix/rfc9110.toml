@@ -1,0 +1,63 @@
+# RFC 9110, HTTP Semantics: one row per sentence that carries a BCP 14
+# keyword. The shape is in README.md beside this file; the fields are
+# docs/spec-validation.md's.
+#
+# Only section 11.6.1 (WWW-Authenticate) is read so far, for the 401
+# answers of janiform's token and revocation endpoints. The rest of RFC 9110
+# is not yet read.
+
+[source]
+title = "RFC 9110: HTTP Semantics"
+url = "https://www.rfc-editor.org/rfc/rfc9110.txt"
+sha256 = "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a"
+fetched = 2026-12-23
+
+# ----- 11.6.1 WWW-Authenticate -----
+
+[[row]]
+id = "RFC9110-11.6.1-401-challenge"
+clause = "§11.6.1"
+# The source breaks "WWW-Authenticate" across two lines after its hyphen; collapsing that
+# line break, the one change allowed, leaves "WWW- Authenticate".
+text = "A server generating a 401 (Unauthorized) response MUST send a WWW- Authenticate header field containing at least one challenge."
+requirement = "Every 401 from /token and /revoke carries a WWW-Authenticate header with a challenge"
+level = "MUST"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::Refused::response", "src/token.rs::refuse_authorization"]
+test = ["tests/revoke.rs::an_unauthenticated_client_gets_invalid_client_and_revokes_nothing", "tests/token_endpoint.rs::the_echoed_scheme_is_the_clients_own_and_only_a_known_one"]
+# Not met: invalid_client is always 401, and only a request that sent a Basic or Bearer
+# Authorization header gets a challenge. An unknown client, a failed assertion, or an
+# Authorization header in another scheme gets 401 with none; both tests assert that absence.
+# 401s elsewhere in janiform (the resource server's) are not read into this row.
+status = "not met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC9110-11.6.1-other-responses"
+clause = "§11.6.1"
+text = "A server MAY generate a WWW-Authenticate header field in other response messages to indicate that supplying credentials (or different credentials) might affect the response."
+requirement = "A server may send a challenge on answers other than 401"
+level = "MAY"
+applies = "no: a permission janiform's token and revocation endpoints do not use; they send WWW-Authenticate only on a 401"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC9110-11.6.1-proxy"
+clause = "§11.6.1"
+text = "A proxy forwarding a response MUST NOT modify any WWW-Authenticate header fields in that response."
+requirement = "A proxy passes WWW-Authenticate through unchanged"
+level = "MUST NOT"
+applies = "no: a proxy's duty; janiform is not a proxy"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""

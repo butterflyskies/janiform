@@ -1,0 +1,73 @@
+# RFC 7617, The 'Basic' HTTP Authentication Scheme: one row per sentence
+# that carries a BCP 14 keyword. The shape is in README.md beside this file;
+# the fields are docs/spec-validation.md's.
+#
+# Only section 2 is read so far. It is here because janiform answers a
+# client that sent a Basic Authorization header with a Basic challenge
+# (RFC6749-5.2-www-authenticate in rfc6749.toml). The rest of RFC 7617,
+# section 2.1 included, is not yet read.
+
+[source]
+title = "RFC 7617: The 'Basic' HTTP Authentication Scheme"
+url = "https://www.rfc-editor.org/rfc/rfc7617.txt"
+sha256 = "bc941321da9912fbb1bc92ad1820848ddfd3283dbfbc30f26ea2800bdaf541db"
+fetched = 2026-12-23
+
+# ----- 2 The 'Basic' Authentication Scheme -----
+
+[[row]]
+id = "RFC7617-2-realm"
+clause = "§2, challenges"
+text = "The authentication parameter 'realm' is REQUIRED ([RFC7235], Section 2.2)."
+requirement = "A Basic challenge carries a realm parameter"
+level = "REQUIRED"
+applies = "yes"
+decisions = []
+code = ["src/token.rs::Refused::response"]
+test = ["tests/token_endpoint.rs::an_authorization_header_is_refused_with_its_scheme", "tests/token_endpoint.rs::the_echoed_scheme_is_the_clients_own_and_only_a_known_one"]
+# Both tests assert the bare WWW-Authenticate value "Basic", the gap, not the requirement.
+status = "not met"
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC7617-2-charset"
+clause = "§2, challenges"
+text = "The authentication parameter 'charset' is OPTIONAL (see Section 2.1)."
+requirement = "A Basic challenge may carry a charset parameter"
+level = "OPTIONAL"
+applies = "no: a permission janiform does not use; its Basic challenge names no charset"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC7617-2-unknown-parameters"
+clause = "§2, challenges"
+text = "No other authentication parameters are defined -- unknown parameters MUST be ignored by recipients, and new parameters can only be defined by revising this specification."
+requirement = "A recipient of a Basic challenge ignores parameters it does not know"
+level = "MUST"
+applies = "no: a duty of whoever receives a Basic challenge; janiform sends one and receives none"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
+
+[[row]]
+id = "RFC7617-2-no-control-characters"
+clause = "§2, credentials"
+text = "The user-id and password MUST NOT contain any control characters (see \"CTL\" in Appendix B.1 of [RFC5234])."
+requirement = "Basic credentials hold no control characters"
+level = "MUST NOT"
+applies = "no: janiform issues no client passwords and reads no Basic credentials; any Authorization header at /token or /revoke is refused (D21)"
+decisions = []
+code = []
+test = []
+status = ""
+read_by = "Taliesin (builder)"
+checked_by = ""
