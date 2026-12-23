@@ -639,12 +639,12 @@ async fn token(
             (Some(token), Some(grant.clone()))
         }
     };
-    match e.server.issue(&req, &e.clock).await {
-        Ok(token) => {
+    match e.server.issue(&req, &e.clock, now).await {
+        Ok(issued) => {
             let mut body = serde_json::json!({
-                "access_token": token,
+                "access_token": issued.token,
                 "token_type": "Bearer",
-                "expires_in": e.server.config.access_token_ttl().as_secs(),
+                "expires_in": issued.expires_in,
                 "scope": req.scope.join(" "),
             });
             if let Some(refresh) = refresh {
@@ -692,7 +692,8 @@ fn issue_failed(err: &IssueError) {
         | IssueError::UndeclaredScope
         | IssueError::UnknownUpstream
         | IssueError::EmptyIdentifier
-        | IssueError::Clock => {
+        | IssueError::Clock
+        | IssueError::Expired => {
             tracing::warn!(
                 error = %crate::oidc::error_chain(err),
                 "access token could not be issued"

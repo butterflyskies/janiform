@@ -109,7 +109,8 @@ impl std::fmt::Debug for ProviderConfig {
 pub struct Config {
     /// Identity provider settings.
     pub provider: ProviderConfig,
-    /// How long a new session stays valid.
+    /// How long a new session stays valid: at least one second, since a
+    /// cookie's `Max-Age` counts whole seconds.
     pub session_ttl: Duration,
 }
 
@@ -133,6 +134,10 @@ pub enum ConfigError {
     /// `session_ttl` is zero, so every session would be born expired.
     #[error("session_ttl must be greater than zero")]
     ZeroSessionTtl,
+    /// `session_ttl` is above zero and below one second, so a session
+    /// would be over about when the browser first sends its cookie (#233).
+    #[error("session_ttl must be at least one second")]
+    SessionTtlBelowOneSecond,
     /// A lifetime or interval of [`AuthorizationServerConfig`] is zero.
     #[error("{setting} must be greater than zero")]
     ZeroDuration {

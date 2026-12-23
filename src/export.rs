@@ -368,13 +368,14 @@ pub enum ImportError {
     /// after any replacement that failed, and a retry replaces it again.
     #[error("the policy store failed its replacement; no other store was written")]
     PolicyStore(#[source] PolicyStoreError),
-    /// A store failed its own step after the import began writing: the
-    /// stores in `written` acknowledged their sections, and the rest were
-    /// not reached. The `failed` store may hold its section or not, since
+    /// The grant, session or key store failed its own step: the stores in
+    /// `written`, which may be none, acknowledged their sections, and the
+    /// rest were not reached. The `failed` store may hold its section or not, since
     /// a step can fail with its outcome unknown (a deadline passed after
     /// its commit, say). There is no step across stores (D102): the target
-    /// is discarded, not repaired, and a second import onto it is refused
-    /// as not empty.
+    /// is discarded, not repaired. A second import onto it need not be
+    /// refused: when nothing but the policies was written, the target can
+    /// still pass the check that it is empty (#235).
     #[error("the import failed at the {failed} store after writing {} stores; discard the target", written.len())]
     Partial {
         /// The stores written, in the order written; the policy store
@@ -698,8 +699,9 @@ impl Janiform {
     /// [`ImportError::SessionStore`] when a store fails its read.
     /// [`ImportError::PolicyStore`] when the policy store fails its
     /// replacement: no other store was written. [`ImportError::Partial`]
-    /// when a store fails its own step after the first write, the target
-    /// to be discarded. [`ImportError::AuditUnacknowledged`] when every
+    /// when a grant, session or key store fails its own step, whether or
+    /// not another store was written before it, the target to be
+    /// discarded. [`ImportError::AuditUnacknowledged`] when every
     /// store was written and, under [`AuditMode::Required`], the record was
     /// not acknowledged, carrying the [`Imported`]: that is no reason to
     /// import again.

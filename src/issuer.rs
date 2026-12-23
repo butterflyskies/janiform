@@ -128,6 +128,37 @@ fn expiry(iat: u64, access_token_ttl: Duration) -> Option<u64> {
     iat.checked_add(access_token_ttl.as_secs())
 }
 
+/// An access token as signed.
+pub(crate) struct Issued {
+    /// The compact JWS, a bearer secret.
+    pub(crate) token: String,
+    /// `expires_in` for the answer that carries it, by [`expires_in`].
+    pub(crate) expires_in: u64,
+}
+
+impl std::fmt::Debug for Issued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Issued")
+            .field("token", &"<redacted>")
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
+}
+
+/// `expires_in` (RFC 6749, section 5.1: the lifetime from when the response
+/// was generated) at `now`, for a token that expires at `exp` with a
+/// lifetime of `ttl` seconds: the time left, in whole seconds rounded down
+/// (#234). `None` once the token has expired. It is at most the lifetime,
+/// even if the host clock was set back since `iat`, and at least 1, for the
+/// last part of a second: some clients read 0 as "never expires".
+fn expires_in(exp: u64, ttl: u64, now: SystemTime) -> Option<u64> {
+    let Ok(now) = now.duration_since(SystemTime::UNIX_EPOCH) else {
+        return Some(ttl);
+    };
+    let left = Duration::from_secs(exp).checked_sub(now)?;
+    (!left.is_zero()).then(|| left.as_secs().clamp(1, ttl))
+}
+
 /// D12a's bound on the revocation list's live entries, 3 × (`I` × `T` +
 /// `B`), with `T` the access token lifetime + 60 s, in whole requests and
 /// seconds; saturating, so a bound too large to count is never reached.
@@ -319,7 +350,7 @@ impl AuthorizationServer {
     }
 
     /// The ring to sign with, and the host clock's reading taken before it
-    /// was loaded, which the token's `iat` is read from (ADR-0014): the
+    /// was loaded, which the token's `iat` is not later than (ADR-0014): the
     /// ring is read from the store, lazy rotation writes its change by
     /// compare-and-set, and a writer that loses uses the ring that won. An
     /// attempt that overran [`SIGNING_BUDGET`] is discarded and the ring
@@ -482,6 +513,11 @@ pub(crate) enum IssueError {
     /// The host clock reads before the epoch.
     #[error("the host clock reads before 1970")]
     Clock,
+    /// The token had expired once it was signed: the key ring took longer
+    /// to read than the token lives, or the host clock was set forward
+    /// meanwhile (#234).
+    #[error("the token expired before it could be answered")]
+    Expired,
 }
 
 impl IssueError {
@@ -495,6 +531,7 @@ impl IssueError {
             IssueError::Keys(SigningKeyError::Random(_)) => "random",
             IssueError::Keys(SigningKeyError::NotConfigured) => "not_configured",
             IssueError::Clock => "clock",
+            IssueError::Expired => "expired",
             IssueError::UnknownResource => "unknown_resource",
             IssueError::UndeclaredScope => "undeclared_scope",
             IssueError::UnknownUpstream => "unknown_upstream",
@@ -513,12 +550,25 @@ impl AuthorizationServer {
     /// token only. The ring is read, and lazily rotated, before the
     /// signing (ADR-0014).
     ///
+    /// The clock is read once more after the signing, and that one reading
+    /// decides both whether the token is answered and its `expires_in`, so
+    /// the two never disagree (#234). An expired token is an error.
+    ///
+    /// `from` is the clock's reading that the `live_until` of the grant's or
+    /// subject's record was counted from. `iat` is that reading, however long
+    /// the store and the attempts to read the ring took since, so
+    /// `exp` + 60 s never passes `live_until` (D12a, #245). It is never later
+    /// than the ring's own reading, which it would be if the clock was set
+    /// back meanwhile: `exp` stays within the Retired window of the key
+    /// (ADR-0014).
+    ///
     /// Crate-internal: no public function mints a token (D26).
     pub(crate) async fn issue(
         &self,
         req: &TokenRequest,
         clock: &Arc<dyn Clock>,
-    ) -> Result<String, IssueError> {
+        from: SystemTime,
+    ) -> Result<Issued, IssueError> {
         if !self.config.resources().contains(&req.resource) {
             return Err(IssueError::UnknownResource);
         }
@@ -551,7 +601,8 @@ impl AuthorizationServer {
         let key = ring
             .current()
             .expect("the signing ring has a Current key: an empty one gains one first");
-        let iat = now
+        let iat = from
+            .min(now)
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_err(|_| IssueError::Clock)?
             .as_secs();
@@ -577,7 +628,11 @@ impl AuthorizationServer {
             b64.encode(serde_json::Value::Object(claims).to_string())
         );
         let signature = key.sign(input.as_bytes());
-        Ok(format!("{input}.{}", b64.encode(signature)))
+        let ttl = self.config.access_token_ttl().as_secs();
+        Ok(Issued {
+            token: format!("{input}.{}", b64.encode(signature)),
+            expires_in: expires_in(exp, ttl, clock.now()).ok_or(IssueError::Expired)?,
+        })
     }
 }
 

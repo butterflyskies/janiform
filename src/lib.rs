@@ -229,7 +229,9 @@ impl Janiform {
     /// # Errors
     ///
     /// [`ConfigError::ZeroSessionTtl`] when `cfg.session_ttl` is zero;
-    /// [`ConfigError::DurationTooLong`] when it is more than 2^52 seconds.
+    /// [`ConfigError::SessionTtlBelowOneSecond`] when it is any other
+    /// time below one second; [`ConfigError::DurationTooLong`] when it is
+    /// more than 2^52 seconds.
     pub fn new(
         cfg: Config,
         sessions: Arc<dyn SessionStore>,
@@ -237,6 +239,9 @@ impl Janiform {
     ) -> Result<Self, ConfigError> {
         if cfg.session_ttl.is_zero() {
             return Err(ConfigError::ZeroSessionTtl);
+        }
+        if cfg.session_ttl < std::time::Duration::from_secs(1) {
+            return Err(ConfigError::SessionTtlBelowOneSecond);
         }
         // It is added to a clock reading when a session is made (#84).
         if crate::config::too_long(cfg.session_ttl) {

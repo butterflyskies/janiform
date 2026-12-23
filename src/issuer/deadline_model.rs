@@ -51,6 +51,7 @@ use proptest::test_runner::TestRunner;
 
 use super::harness::{client, current_key, host, t0, Host, Settings, RESOURCES};
 use super::ring_model::TestStore;
+use super::Issued;
 use crate::bearer::Refusal;
 use crate::clock::ManualClock;
 use crate::keys::SigningKeyStore;
@@ -203,10 +204,14 @@ async fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
             Step::Issue => {
                 let got = a
                     .server()
-                    .issue(&client("nightly-indexer", RESOURCES[1], &[]), &a.clock)
+                    .issue(
+                        &client("nightly-indexer", RESOURCES[1], &[]),
+                        &a.clock,
+                        a.clock.now(),
+                    )
                     .await;
                 prop_assert_eq!(got.is_ok(), !model.fail, "{:?}", s);
-                if let Ok(token) = got {
+                if let Ok(Issued { token, .. }) = got {
                     let kid = current_key(&store.inner).await.kid().to_string();
                     tokens.push(Token {
                         token,

@@ -146,16 +146,20 @@ it are still live.
   key, so a store whose load hangs cannot hold such requests open. No HTTP request is made. This cache is the
   validator's alone; the signer has none.
 - **Retention follows from `load()`; a signing budget bounds staleness**
-  (#30 design thread, Ari, Lain and Gwydion). The signer fixes `iat` and
-  `exp` from the clock at `load()`. The key was Current at `load()`, so
+  (#30 design thread, Ari, Lain and Gwydion). The signer's `iat` is no
+  later than the clock at `load()`, and `exp` counts from it. The key was Current at `load()`, so
   `load()` came before its retirement, and every token it signed expires
   by retirement plus the access token lifetime, however long the signer
   pauses: that window is the Retired state's. If more than a fixed
   budget (30 s) has passed by the time it signs, the signer discards the
   attempt and retries from a fresh `load()`, so it never signs from an
   over-budget snapshot. The budget is not needed for retention; it stops
-  a signer using a key dropped for compromise within 30 s, and keeps a
-  stale `iat` out of issued tokens.
+  a signer using a key dropped for compromise within 30 s. It bounds the
+  age of the ring, not of `iat`: that is the earlier of the clock at
+  `load()` and the reading the record's `live_until` was counted from
+  (D12a, #245), so after a slow issuance or a retry it can be older than 30 s, and older than the key that signs. No
+  validator compares `iat` with either. The token is then shorter-lived,
+  and one that has expired once it is signed is not answered (#234).
 - **The publish lead does not guarantee preloading** (Janus). A
   validator refreshes on its own schedule (D28) or on an unknown `kid`
   (ADR-0008); an idle one meets the new key cold. For a key published

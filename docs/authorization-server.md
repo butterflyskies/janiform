@@ -315,7 +315,10 @@ and optionally `scope`. Checks, in order:
 
 The response is RFC 6749 section 5.1 JSON (`access_token`, `token_type`
 `Bearer`, `expires_in`, `scope`) with `Cache-Control: no-store` and
-`Pragma: no-cache`. An error
+`Pragma: no-cache`. `expires_in` is the time left to the token's `exp`
+once it is signed, in whole seconds rounded down and at least 1, so it can
+be a little under the configured lifetime; a token that has expired by then
+is not answered, and the request gets a 500 (#234). An error
 carries the RFC 6749 error code and no `error_description`: responses
 carry no detail, which goes to `tracing` at `debug` (AGENTS.md section
 5.3).
@@ -890,7 +893,7 @@ ADR-0013 records this. Header and claims, exactly:
 | claims | `aud` | one string: the resource the request named (RFC 8707) |
 | claims | `client_id` | the client the token was issued to |
 | claims | `scope` | granted names, space-separated, not expanded (D8) |
-| claims | `iat` | host clock at issuance, whole seconds |
+| claims | `iat` | host clock at the start of the issuance, whole seconds: the reading `live_until` is counted from, or the one before the key ring's load if the clock was set back in between (#245) |
 | claims | `exp` | `iat` + access token lifetime |
 | claims | `jti` | 16 random bytes (128 bits), base64url; required, not tracked |
 | claims | `jf_idp` | user tokens only: the upstream issuer (ADR-0017) |
@@ -1570,7 +1573,10 @@ rule ends it.
    that resource is configured. A request with none, several or an
    unconfigured one is refused with `invalid_target`.
 5. `exp − iat` equals the configured access token lifetime, and `iat` is
-   the host clock at issuance.
+   the earlier of two readings of the host clock: the one the `live_until`
+   of the grant's or subject's record was counted from, and the one before
+   the key ring's successful load. So `exp` + 60 s is never past that
+   `live_until` (#245).
 6. A token's scope is within the declaration, within what the client may
    have, and within what was requested (or the default); a refreshed
    token's scope is within the grant's.

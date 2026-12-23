@@ -311,7 +311,8 @@ grant store's constructor sets it, not `Config`.
 | Grant absolute lifetime | 30 days | `src/config.rs:314` | `src/token.rs:575` |
 
 Session lifetime (`session_ttl`, `src/config.rs:110`): no default constant
-found in code; it is a required field of `Config`, not checked further.
+found in code; it is a required field of `Config`, from one second to
+2^52 seconds.
 
 Where the earlier notes pointed: `src/config.rs:273-284` at `140ef09` is
 the end of the `ConfigError` enum and the access-token and key-rotation

@@ -482,7 +482,22 @@ mutant jwks-failing token.rs \
 
 # expires_in from the assertion maximum, not the configured lifetime.
 mutant expires-in token.rs \
-    's#e\.server\.config\.access_token_ttl()\.as_secs(),#MAX_ASSERTION_LIFETIME.as_secs(),#' \
+    's#issued\.expires_in,#MAX_ASSERTION_LIFETIME.as_secs(),#' \
+    token_endpoint
+
+# expires_in the configured lifetime, however long the signing took (#234).
+mutant expires-in-full token.rs \
+    's#issued\.expires_in,#e.server.config.access_token_ttl().as_secs(),#' \
+    token_endpoint
+
+# A token that expired while the ring was read is answered all the same (#234).
+mutant expires-in-spent issuer.rs \
+    's#\.ok_or(IssueError::Expired)?#.unwrap_or(1)#' \
+    token_endpoint
+
+# D12a, iat read as the ring is, not when the record's live_until was (#245).
+mutant iat-late issuer.rs \
+    's#^        let iat = from$#        let iat = now#' \
     token_endpoint
 
 # 23, one key by kid: an assertion with no kid takes the first key.

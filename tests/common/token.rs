@@ -449,12 +449,30 @@ pub async fn router_with_lead(
 /// The router of a host at [`t0`], on fresh stores, whose access tokens
 /// live `ttl` seconds instead of [`TTL`].
 pub async fn router_with_ttl(known: &[Known], ttl: u64) -> Router {
+    router_with_ttl_on(
+        known,
+        ttl,
+        Arc::new(MemorySigningKeyStore::default()),
+        Arc::new(MemoryGrantStore::default()),
+        Arc::new(ManualClock::new(t0())),
+    )
+    .await
+}
+
+/// [`router_with_ttl`], on `clock` and any key and grant stores.
+pub async fn router_with_ttl_on(
+    known: &[Known],
+    ttl: u64,
+    keys: Arc<dyn SigningKeyStore>,
+    grants: Arc<dyn GrantStore>,
+    clock: Arc<ManualClock>,
+) -> Router {
     compose_on(
         known,
         AuditMode::DiagnosticOnly,
-        Arc::new(ManualClock::new(t0())),
-        Arc::new(MemorySigningKeyStore::default()),
-        Arc::new(MemoryGrantStore::default()),
+        clock,
+        keys,
+        grants,
         Arc::new(MemorySessionStore::default()),
         Lifetimes::new(ttl, DEFAULT_KEY_PUBLISH_LEAD),
     )
@@ -1005,6 +1023,116 @@ impl SigningKeyStore for FailingKeyStore {
         } else {
             self.inner.replace(expected_generation, ring)
         }
+    }
+}
+
+/// A memory grant store whose `issue_service` takes `takes`, by moving
+/// `clock` before it answers.
+#[derive(Debug)]
+pub struct SlowGrantStore {
+    slow: SlowIssue,
+}
+
+/// What [`SlowGrantStore`] delegates to: its own `issue_service`, and every
+/// other call of `store`, by `Deref`.
+#[derive(Debug)]
+struct SlowIssue {
+    store: Arc<MemoryGrantStore>,
+    clock: Arc<ManualClock>,
+    takes: Duration,
+}
+
+impl SlowGrantStore {
+    pub fn new(store: Arc<MemoryGrantStore>, clock: Arc<ManualClock>, takes: Duration) -> Self {
+        Self {
+            slow: SlowIssue {
+                store,
+                clock,
+                takes,
+            },
+        }
+    }
+}
+
+impl std::ops::Deref for SlowIssue {
+    type Target = MemoryGrantStore;
+
+    fn deref(&self) -> &MemoryGrantStore {
+        &self.store
+    }
+}
+
+impl SlowIssue {
+    fn issue_service<'a>(
+        &'a self,
+        issuer: &'a janiform::IssuerId,
+        subject: &'a janiform::SubjectId,
+        live_until: SystemTime,
+    ) -> BoxFut<'a, Result<u64, GrantStoreError>> {
+        self.clock.advance(self.takes);
+        self.store.issue_service(issuer, subject, live_until)
+    }
+}
+
+impl GrantStore for SlowGrantStore {
+    fn use_assertion<'a>(
+        &'a self,
+        client: &'a ClientId,
+        jti: &'a str,
+        exp: SystemTime,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<AssertionUse, GrantStoreError>> {
+        self.slow.use_assertion(client, jti, exp, now)
+    }
+
+    fn charge_issuance<'a>(
+        &'a self,
+        share: &'a IssuanceShare,
+        limit: &'a IssuanceLimit,
+        instance: &'a InstanceId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<IssuanceCharge, GrantStoreError>> {
+        self.slow.charge_issuance(share, limit, instance, now)
+    }
+
+    crate::delegate_code_ops!(slow);
+    crate::delegate_refresh_ops!(slow);
+}
+
+/// A memory key store whose next `load` takes a time given in advance, by
+/// moving `clock` before it answers.
+#[derive(Debug)]
+pub struct SlowKeyStore {
+    inner: MemorySigningKeyStore,
+    clock: Arc<ManualClock>,
+    /// How long the next load takes; `None` once it has.
+    pub takes: std::sync::Mutex<Option<Duration>>,
+}
+
+impl SlowKeyStore {
+    pub fn new(clock: Arc<ManualClock>) -> Self {
+        Self {
+            inner: MemorySigningKeyStore::default(),
+            clock,
+            takes: std::sync::Mutex::default(),
+        }
+    }
+}
+
+impl SigningKeyStore for SlowKeyStore {
+    fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
+        if let Some(took) = self.takes.lock().unwrap().take() {
+            self.clock.advance(took);
+        }
+        self.inner.load()
+    }
+
+    fn replace(
+        &self,
+        expected_generation: u64,
+        ring: KeyRing,
+    ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
+        self.inner.replace(expected_generation, ring)
     }
 }
 
