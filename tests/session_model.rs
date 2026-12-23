@@ -169,7 +169,7 @@ async fn run(expiries: Vec<u64>, steps: Vec<Step>) -> Result<(), TestCaseError> 
         .with_state(seen.clone());
 
     for (i, &e) in expiries.iter().enumerate() {
-        store.save(record(i, e)).await.unwrap();
+        store.save(record(i, e), at(0)).await.unwrap();
     }
 
     // The model.

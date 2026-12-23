@@ -91,12 +91,12 @@ impl SessionStore for Store {
         self.inner.sessions_of(issuer, subject)
     }
 
-    fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
+    fn save(&self, rec: SessionRecord, now: SystemTime) -> BoxFut<'_, Result<(), StoreError>> {
         if self.fail_saves.load(Ordering::SeqCst) {
             return Box::pin(async { Err(sentinel::session_error()) });
         }
         self.saves.fetch_add(1, Ordering::SeqCst);
-        self.inner.save(rec)
+        self.inner.save(rec, now)
     }
 
     fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {

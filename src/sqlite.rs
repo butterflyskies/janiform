@@ -78,8 +78,10 @@ pub use sessions::SqliteSessionStore;
 /// janiform still opens a file at version 4. Version 5 gives each pending
 /// authorization its creation time (D18b) and raises the floor to 5, as
 /// version 3 did: an older janiform could put a pending authorization with
-/// none, so no older janiform opens a file at version 5.
-pub const SQLITE_SCHEMA_VERSION: i32 = 5;
+/// none, so no older janiform opens a file at version 5. Version 6 adds an
+/// index on a session's expiry (janiform#123) and nothing else, so it keeps
+/// version 5's floor.
+pub const SQLITE_SCHEMA_VERSION: i32 = 6;
 
 /// How long a store's call waits for the one connection, behind the calls
 /// queued before it, unless the host sets it

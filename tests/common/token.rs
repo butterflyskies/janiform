@@ -1134,13 +1134,16 @@ pub async fn current_kid(store: &MemorySigningKeyStore) -> String {
 pub async fn session_cookie(sessions: &MemorySessionStore, subject: &str) -> String {
     let id = janiform::SessionId::new(format!("session-of-{subject}"));
     sessions
-        .save(janiform::SessionRecord {
-            digest: janiform::SessionDigest::of(&id),
-            subject: janiform::SubjectId::new(subject),
-            issuer: janiform::IssuerId::new(UPSTREAM),
-            expires_at: t0() + Duration::from_secs(86_400),
-            auth_time: None,
-        })
+        .save(
+            janiform::SessionRecord {
+                digest: janiform::SessionDigest::of(&id),
+                subject: janiform::SubjectId::new(subject),
+                issuer: janiform::IssuerId::new(UPSTREAM),
+                expires_at: t0() + Duration::from_secs(86_400),
+                auth_time: None,
+            },
+            t0(),
+        )
         .await
         .unwrap();
     format!("{}={}", janiform::SESSION_COOKIE, id.as_str())

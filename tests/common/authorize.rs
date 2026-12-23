@@ -351,9 +351,9 @@ impl SessionStore for Sessions {
         self.inner.sessions_of(issuer, subject)
     }
 
-    fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
+    fn save(&self, rec: SessionRecord, now: SystemTime) -> BoxFut<'_, Result<(), StoreError>> {
         self.saved.lock().unwrap().push(rec.clone());
-        self.inner.save(rec)
+        self.inner.save(rec, now)
     }
 
     fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
@@ -378,13 +378,16 @@ impl SessionStore for Sessions {
 pub async fn session(h: &AsHost, subject: &str, auth_time: Option<SystemTime>) -> String {
     let id = format!("session-of-{subject}-{}", rand::random::<u64>());
     h.sessions
-        .save(SessionRecord {
-            digest: SessionDigest::of(&SessionId::new(id.clone())),
-            subject: SubjectId::new(subject),
-            issuer: IssuerId::new(&h.upstream),
-            expires_at: h.clock.now() + Duration::from_secs(86_400),
-            auth_time,
-        })
+        .save(
+            SessionRecord {
+                digest: SessionDigest::of(&SessionId::new(id.clone())),
+                subject: SubjectId::new(subject),
+                issuer: IssuerId::new(&h.upstream),
+                expires_at: h.clock.now() + Duration::from_secs(86_400),
+                auth_time,
+            },
+            h.clock.now(),
+        )
         .await
         .unwrap();
     id

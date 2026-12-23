@@ -6,7 +6,10 @@ use std::time::SystemTime;
 use sqlx::PgConnection;
 
 use crate::principal::{IssuerId, SubjectId};
-use crate::session::{sort_sessions, SessionDigest, SessionRecord, SessionStore, StoreError};
+use crate::session::{
+    forgettable_by, sort_sessions, SessionDigest, SessionRecord, SessionStore, StoreError,
+    FORGOTTEN_PER_SAVE,
+};
 use crate::sql_encode as encode;
 use crate::{BoxFut, StoreImport};
 
@@ -16,12 +19,15 @@ use super::{col, Db, Fail, Mode, PostgresError};
 /// [`super::PostgresConfig::session_store`], on a pool of its own. A
 /// session is one row under the digest of its id: the database, and every
 /// backup of it, holds no working cookie (ADR-0021 D92). Each call is one
-/// transaction, as the grant store's are, and locks no row but the
+/// transaction, as the grant store's are, and waits for no row but the
 /// session's own.
 ///
-/// A session is kept until it is revoked or replaced: the trait gives a
-/// store no clock, so an expired session is kept, and its load answered,
-/// until then; the caller checks its expiry.
+/// A session is kept until it is revoked, replaced or forgotten: each save
+/// deletes, in its transaction, up to 100 sessions
+/// [`crate::SESSION_KEPT_AFTER_EXPIRY`] past their expiry, the oldest
+/// first, through an index on the expiry (schema version 6). A row another
+/// call holds is left for a later save. Until a save deletes it, an
+/// expired session's load is answered, and the caller checks its expiry.
 ///
 /// Each row also carries the person digest of its issuer and subject,
 /// the grant store's key of that principal, which
@@ -85,14 +91,33 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
-    fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
+    fn save(&self, rec: SessionRecord, now: SystemTime) -> BoxFut<'_, Result<(), StoreError>> {
         let db = &self.db;
         Box::pin(async move {
-            let row = encode::session_columns(&rec)
-                .map_err(|e| session_error(super::backend("save", Fail::from(e))))?;
+            let undecodable = |e| session_error(super::backend("save", Fail::from(e)));
+            let row = encode::session_columns(&rec).map_err(undecodable)?;
+            let by = forgettable_by(now)
+                .map(encode::split)
+                .transpose()
+                .map_err(undecodable)?;
             let row = &row;
             db.transact("save", Mode::Write, move |mut tx| async move {
                 let got: Result<(), Fail> = async {
+                    // Before the write, so the record saved stays. Two
+                    // saves at once each skip the rows the other holds, as
+                    // the grant store's sweeps do.
+                    if let Some(by) = by {
+                        sqlx::query(db.sql(
+                            "DELETE FROM $S.sessions WHERE digest IN (SELECT digest \
+                             FROM $S.sessions WHERE (expires_s, expires_ns) <= ($1, $2) \
+                             ORDER BY expires_s, expires_ns LIMIT $3 FOR UPDATE SKIP LOCKED)",
+                        ))
+                        .bind(by.0)
+                        .bind(by.1)
+                        .bind(FORGOTTEN_PER_SAVE as i64)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                     sqlx::query(db.sql(
                         "INSERT INTO $S.sessions \
                          (digest, issuer, subject, person_h, expires_s, expires_ns, auth_s, \

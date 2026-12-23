@@ -103,8 +103,9 @@ pub use sessions::PostgresSessionStore;
 /// keeps the floor at 3. Version 5 gives each pending authorization its
 /// creation time (D18b) and raises the floor to 5, as version 3 did: an
 /// older janiform could put a pending authorization with none, so no older
-/// janiform runs on a schema at version 5.
-pub const POSTGRES_SCHEMA_VERSION: i32 = 5;
+/// janiform runs on a schema at version 5. Version 6 adds an index on a
+/// session's expiry (janiform#123) and keeps the floor at 5.
+pub const POSTGRES_SCHEMA_VERSION: i32 = 6;
 
 /// The schema janiform's tables live in unless the host names another
 /// ([`PostgresConfig::with_schema`]).
@@ -2568,7 +2569,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let config = rt.block_on(pg_made_at(5));
+        let config = rt.block_on(pg_made_at(6));
         let db = rt.block_on(config.connect()).unwrap();
         let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
         let clock = Arc::new(crate::ManualClock::new(t));
@@ -2698,9 +2699,80 @@ mod tests {
         );
     }
 
+    /// A schema at version 5 migrates to version 6 with its floor, 5, and
+    /// the Postgres store then forgets the expired as the shipped stores
+    /// do, on two pools (janiform#123; ADR-0021 D91).
+    #[tokio::test]
+    async fn pg_a_schema_at_version_5_migrates_and_a_save_forgets_expired_sessions() {
+        let config = pg_made_at(5).await;
+        let schema = Schema::new(&config.schema).unwrap();
+        let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+        // The floor version 5 records, as a version-5 janiform made it.
+        sqlx::query(schema.sql("UPDATE $S.schema_version SET floor = 5"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let got = config.session_store().await.map(|_| ()).unwrap_err();
+        assert!(
+            matches!(got, PostgresError::Behind { version: 5, .. }),
+            "{got:?}"
+        );
+        config.migrate().await.unwrap();
+        let recorded: (i32, i32) =
+            sqlx::query_as(schema.sql("SELECT version, floor FROM $S.schema_version"))
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(recorded, (POSTGRES_SCHEMA_VERSION, 5));
+        crate::session::contract::a_save_forgets_the_oldest_expired([
+            std::sync::Arc::new(config.session_store().await.unwrap()),
+            std::sync::Arc::new(config.session_store().await.unwrap()),
+        ])
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    /// A save skips an expired session another transaction holds, and does
+    /// not wait for it; a later save forgets it (janiform#123).
+    #[tokio::test]
+    async fn pg_a_save_does_not_wait_for_an_expired_session_another_call_holds() {
+        use crate::SessionStore as _;
+        let config = pg_made_at(5).await;
+        config.migrate().await.unwrap();
+        let schema = Schema::new(&config.schema).unwrap();
+        let store = config.session_store().await.unwrap();
+        let at = |secs| std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let rec = |name: &str, expires_at| crate::SessionRecord {
+            digest: crate::SessionDigest::of(&crate::SessionId::new(name)),
+            subject: crate::SubjectId::new("erin"),
+            issuer: crate::IssuerId::new("https://idp.test"),
+            expires_at,
+            auth_time: None,
+        };
+        let (old, new) = (rec("old", at(1_000)), rec("new", at(9_000)));
+        store.save(old.clone(), at(0)).await.unwrap();
+        let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+        let mut held = conn.begin().await.unwrap();
+        sqlx::query(schema.sql("SELECT 1 FROM $S.sessions WHERE digest = $1 FOR UPDATE"))
+            .bind(old.digest.as_bytes().as_slice())
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), store.save(new.clone(), at(5_000)))
+            .await
+            .expect("the save waited for a row another call holds")
+            .unwrap();
+        assert_eq!(store.load(old.digest).await.unwrap(), Some(old.clone()));
+        held.rollback().await.unwrap();
+        store.save(new, at(5_000)).await.unwrap();
+        assert_eq!(store.load(old.digest).await.unwrap(), None);
+        conn.close().await.unwrap();
+    }
+
     /// A schema at version 4 holding a pending login and a pending
     /// authorization is refused by every store until `migrate` brings it
-    /// to version 5, with its floor, 5. The login is then taken as it was
+    /// to the latest version, with version 5's floor. The login is then taken as it was
     /// put. The authorization has no creation time, which nothing on the
     /// row can supply, so its take is an error and it stays held, to die
     /// at its `expires_at` like any row (ADR-0021 D91; ADR-0024 Q4; D18b).
@@ -2768,7 +2840,7 @@ mod tests {
                 .fetch_one(&mut conn)
                 .await
                 .unwrap();
-        assert_eq!(recorded, (5, 5));
+        assert_eq!(recorded, (POSTGRES_SCHEMA_VERSION, 5));
         let pending = config.pending_store().await.unwrap();
         assert_eq!(
             pending.take(login_key).await.unwrap(),

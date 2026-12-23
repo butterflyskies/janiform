@@ -91,6 +91,17 @@ the floor to 5 (D91). `MAX_PENDING_LOGINS` and
 `MAX_PENDING_AUTHORIZATIONS` are the stores' default caps, counted
 across every instance sharing a store.
 
+**Status note, janiform#123, not an amendment of the decisions below:**
+a session no longer stays for good when its person never logs out.
+`SessionStore::save` takes the handle's `now`, and each shipped store
+forgets, in the same step, up to 100 sessions
+`SESSION_KEPT_AFTER_EXPIRY` (60 s) past their expiry, the oldest first.
+Both SQL backends gained an index on the expiry as schema version 6,
+which only adds and keeps the floor at 5 (D91). The contract requires
+that a session is not forgotten sooner, and does not require that one is
+forgotten: a host's store may expire records by itself, on its own
+clock.
+
 One rule runs under all of it: until janiform is announced and
 recorded as live, a change breaks nothing for anyone, because
 janiform is not released or published and has no users. So a change

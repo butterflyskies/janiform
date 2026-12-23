@@ -115,7 +115,7 @@ async fn unknown_session_cookie_is_401() {
 async fn handler_sees_the_stored_principal() {
     let h = harness();
     let rec = record("s-alice", "alice", in_an_hour());
-    h.store.save(rec.clone()).await.unwrap();
+    h.store.save(rec.clone(), SystemTime::now()).await.unwrap();
 
     let cookie = format!("theme=dark; {}", session_cookie("s-alice"));
     assert_eq!(get_protected(&h.app, Some(&cookie)).await, StatusCode::OK);
@@ -128,8 +128,11 @@ async fn two_sessions_yield_two_principals() {
     let h = harness();
     let alice = record("s-alice", "alice", in_an_hour());
     let bob = record("s-bob", "bob", in_an_hour());
-    h.store.save(alice.clone()).await.unwrap();
-    h.store.save(bob.clone()).await.unwrap();
+    h.store
+        .save(alice.clone(), SystemTime::now())
+        .await
+        .unwrap();
+    h.store.save(bob.clone(), SystemTime::now()).await.unwrap();
 
     let a = get_protected(&h.app, Some(&session_cookie("s-alice"))).await;
     let b = get_protected(&h.app, Some(&session_cookie("s-bob"))).await;
@@ -147,7 +150,10 @@ async fn two_sessions_yield_two_principals() {
 async fn expired_session_is_401() {
     let h = harness();
     let past = SystemTime::now() - Duration::from_secs(1);
-    h.store.save(record("s-old", "alice", past)).await.unwrap();
+    h.store
+        .save(record("s-old", "alice", past), SystemTime::now())
+        .await
+        .unwrap();
 
     let status = get_protected(&h.app, Some(&session_cookie("s-old"))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -158,7 +164,7 @@ async fn expired_session_is_401() {
 async fn revoked_session_is_401() {
     let h = harness();
     h.store
-        .save(record("s-alice", "alice", in_an_hour()))
+        .save(record("s-alice", "alice", in_an_hour()), SystemTime::now())
         .await
         .unwrap();
     let cookie = session_cookie("s-alice");
@@ -180,11 +186,11 @@ async fn revoked_session_is_401() {
 async fn ambiguous_session_cookies_are_401() {
     let h = harness();
     h.store
-        .save(record("s-alice", "alice", in_an_hour()))
+        .save(record("s-alice", "alice", in_an_hour()), SystemTime::now())
         .await
         .unwrap();
     h.store
-        .save(record("s-bob", "bob", in_an_hour()))
+        .save(record("s-bob", "bob", in_an_hour()), SystemTime::now())
         .await
         .unwrap();
 
@@ -201,7 +207,7 @@ async fn unresolved_inner_session_drops_an_outer_principal() {
     // principal the outer layer attached.
     let outer_store = Arc::new(MemorySessionStore::default());
     outer_store
-        .save(record("s-alice", "alice", in_an_hour()))
+        .save(record("s-alice", "alice", in_an_hour()), SystemTime::now())
         .await
         .unwrap();
     let inner_store = Arc::new(MemorySessionStore::default());
@@ -237,7 +243,7 @@ async fn a_valid_and_an_empty_session_cookie_are_ambiguous() {
     // Two session cookies are ambiguous whatever their values or order.
     let h = harness();
     h.store
-        .save(record("s-alice", "alice", in_an_hour()))
+        .save(record("s-alice", "alice", in_an_hour()), SystemTime::now())
         .await
         .unwrap();
     for cookie in [
@@ -286,7 +292,7 @@ async fn session_is_dead_at_its_expiry_instant() {
     let h = clocked_harness(clock.clone());
     let expires_at = t0() + Duration::from_secs(60);
     h.store
-        .save(record("s-alice", "alice", expires_at))
+        .save(record("s-alice", "alice", expires_at), t0())
         .await
         .unwrap();
     let cookie = session_cookie("s-alice");
@@ -307,7 +313,10 @@ async fn a_live_session_expires_as_the_host_clock_advances() {
     let clock = Arc::new(ManualClock::new(t0()));
     let h = clocked_harness(clock.clone());
     h.store
-        .save(record("s-alice", "alice", t0() + Duration::from_secs(60)))
+        .save(
+            record("s-alice", "alice", t0() + Duration::from_secs(60)),
+            t0(),
+        )
         .await
         .unwrap();
     let cookie = session_cookie("s-alice");
@@ -328,15 +337,14 @@ async fn the_principal_layer_never_writes_audit_records() {
     let on_fail = common::audit::Decide::new(janiform::OnFail::Proceed);
     let h = harness_audited(common::audit::required(&sink, &on_fail));
     h.store
-        .save(record("s-alice", "alice", in_an_hour()))
+        .save(record("s-alice", "alice", in_an_hour()), t0())
         .await
         .unwrap();
     h.store
-        .save(record(
-            "s-old",
-            "alice",
-            SystemTime::now() - Duration::from_secs(1),
-        ))
+        .save(
+            record("s-old", "alice", SystemTime::now() - Duration::from_secs(1)),
+            t0(),
+        )
         .await
         .unwrap();
     let cookies = [
@@ -371,7 +379,7 @@ async fn a_stored_digest_presented_as_the_cookie_signs_nobody_in() {
     use base64::Engine as _;
     let h = harness();
     let rec = record("s-alice", "alice", in_an_hour());
-    h.store.save(rec.clone()).await.unwrap();
+    h.store.save(rec.clone(), t0()).await.unwrap();
     let bytes = rec.digest.as_bytes();
     let lower: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let upper: String = bytes.iter().map(|b| format!("{b:02X}")).collect();

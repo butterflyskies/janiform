@@ -23,6 +23,17 @@ release has to change.
   it. Both were accepted before, by what the URL parser made of them,
   and then used as written. An issuer whose host is not ASCII is now
   written in punycode (`https://xn--…`).
+- `SessionStore::save` takes `now: SystemTime`, the handle's clock
+  (janiform#123). In the same step a store may forget sessions whose
+  expiry is at least `SESSION_KEPT_AFTER_EXPIRY` (60 s, new) before `now`,
+  and none sooner; `session_store_contract` checks the second in a new
+  case, `session_in_force_is_not_forgotten`. A host's store adds the
+  parameter, and may ignore it. The memory, SQLite and Postgres stores
+  each forget up to 100, the oldest first, where they kept an expired
+  session until it was logged out.
+- The SQLite and Postgres schemas are at version 6, which adds an index
+  on a session's expiry and keeps the floor at 5: run `migrate` once. A
+  release at version 5 still runs on it.
 
 ## 0.1.0
 

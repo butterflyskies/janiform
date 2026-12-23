@@ -42,8 +42,9 @@ and `/authorize` answer 503.
 **Sessions.** A session is kept under the SHA-256 of its id, never the
 id, which is the session cookie: the file and its backups hold no
 working cookie (ADR-0021 D92). A session is kept until it is revoked
-(logout) or replaced; nothing forgets an expired one yet, so the
-`sessions` table grows by one row per sign-in. Every authenticated
+(logout), replaced or forgotten: each sign-in deletes up to 100 sessions
+60 s or more past their expiry, the oldest first, so a backlog drains
+over the next sign-ins; with no sign-ins nothing is deleted. Every authenticated
 request loads its session, and takes its turn on the one connection
 with every other call. `Janiform::end_sessions(actor, issuer, subject)`
 ends every session of one person and writes its audit record;
@@ -128,8 +129,8 @@ is refused (`SqliteError::BelowFloor`) and left as it is. Version 2
 adds the `sessions` and `policies` tables, version 3 a person
 digest on each session, filled in by `migrate` for the sessions already
 there, version 4 the `pending` table for pending logins and
-authorizations, and version 5 a creation time on each pending
-authorization. A file at an older version is refused until `migrate`
+authorizations, version 5 a creation time on each pending
+authorization, and version 6 an index on a session's expiry. A file at an older version is refused until `migrate`
 brings it up. A version that only adds, and needs nothing kept that an
 older release cannot keep, keeps the floor (ADR-0021 D91): version 2
 keeps it at 1. Version 3 raises it to 3, since a release
@@ -141,7 +142,9 @@ version-3 release still runs on a version-4 file. Version 5 raises the
 floor to 5, since a release before it could put a pending authorization
 with no creation time: a release before version 5 refuses a version-5
 file. A pending authorization made before the upgrade is refused after
-it, and the person starts the sign-in again. Take a backup of
+it, and the person starts the sign-in again. Version 6 only adds, and
+keeps the floor at 5, so a version-5 release still runs on a version-6
+file, and forgets no expired session. Take a backup of
 the file, with janiform stopped, before `migrate`: it writes no
 snapshot of its own yet.
 

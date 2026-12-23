@@ -9,6 +9,8 @@
 //!   only it; so does one that says nothing of a restart;
 //! - a store whose `revoke` does nothing fails the two revocation cases,
 //!   and no other the memory store's handles reach (invariant 8);
+//! - a store that forgets a session at its expiry, with no allowance for a
+//!   clock behind, fails that case, and no other (janiform#123);
 //! - a store whose lookup by person matches the subject alone fails the
 //!   lookup's own case, and no other (ADR-0021 D90);
 //! - an `open` that fails fails every case with its error.
@@ -18,6 +20,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use janiform::{
     session_store_contract, BoxFut, ContractRun, ContractStores, MemorySessionStore, SessionDigest,
@@ -64,8 +67,8 @@ impl SessionStore for Handle {
         self.0.sessions_of(issuer, subject)
     }
 
-    fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
-        self.0.save(rec)
+    fn save(&self, rec: SessionRecord, now: SystemTime) -> BoxFut<'_, Result<(), StoreError>> {
+        self.0.save(rec, now)
     }
 
     fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
@@ -153,8 +156,8 @@ impl SessionStore for RevokeDoesNothing {
         self.0.sessions_of(issuer, subject)
     }
 
-    fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
-        self.0.save(rec)
+    fn save(&self, rec: SessionRecord, now: SystemTime) -> BoxFut<'_, Result<(), StoreError>> {
+        self.0.save(rec, now)
     }
 
     fn revoke(&self, _digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
@@ -197,6 +200,80 @@ async fn the_contract_fails_a_store_whose_revoke_does_nothing() {
     );
 }
 
+/// A session store whose save forgets every session expired at `now`, with
+/// no allowance for an instance whose clock is behind.
+#[derive(Default)]
+struct ForgetsAtExpiry {
+    inner: MemorySessionStore,
+    saved: std::sync::Mutex<Vec<(SystemTime, SessionDigest)>>,
+}
+
+impl SessionStore for ForgetsAtExpiry {
+    fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
+        self.inner.load(digest)
+    }
+
+    fn sessions_of<'a>(
+        &'a self,
+        issuer: &'a janiform::IssuerId,
+        subject: &'a janiform::SubjectId,
+    ) -> BoxFut<'a, Result<Vec<SessionDigest>, StoreError>> {
+        self.inner.sessions_of(issuer, subject)
+    }
+
+    fn save(&self, rec: SessionRecord, now: SystemTime) -> BoxFut<'_, Result<(), StoreError>> {
+        let mut dead = Vec::new();
+        {
+            let mut saved = self.saved.lock().unwrap();
+            saved.retain(|(_, digest)| *digest != rec.digest);
+            saved.push((rec.expires_at, rec.digest));
+            saved.retain(|(expires_at, digest)| {
+                let live = now < *expires_at;
+                if !live {
+                    dead.push(*digest);
+                }
+                live
+            });
+        }
+        Box::pin(async move {
+            self.inner.save(rec, now).await?;
+            for digest in dead {
+                self.inner.revoke(digest).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
+        self.inner.revoke(digest)
+    }
+
+    fn export(&self, now: SystemTime) -> BoxFut<'_, Result<Vec<SessionRecord>, StoreError>> {
+        self.inner.export(now)
+    }
+
+    fn import(
+        &self,
+        sessions: Vec<SessionRecord>,
+        now: SystemTime,
+    ) -> BoxFut<'_, Result<janiform::StoreImport, StoreError>> {
+        self.inner.import(sessions, now)
+    }
+}
+
+/// A store that forgets a session the moment it expires on the saving
+/// instance's clock fails that case, and no other: an instance behind it
+/// would end the session early.
+#[tokio::test]
+async fn the_contract_fails_a_store_that_forgets_at_expiry() {
+    let failures =
+        session_store_contract(|| async { opened(Arc::new(ForgetsAtExpiry::default())) })
+            .await
+            .expect_err("a store that forgets at expiry passed");
+    let cases: Vec<_> = failures.iter().map(|f| f.case).collect();
+    assert_eq!(cases, ["session_in_force_is_not_forgotten"], "{failures:?}");
+}
+
 /// A session store whose lookup by person matches the subject and not the
 /// issuer.
 #[derive(Default)]
@@ -207,8 +284,8 @@ impl SessionStore for LookupIgnoresIssuer {
         self.0.load(digest)
     }
 
-    fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
-        self.0.save(rec)
+    fn save(&self, rec: SessionRecord, now: SystemTime) -> BoxFut<'_, Result<(), StoreError>> {
+        self.0.save(rec, now)
     }
 
     fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {

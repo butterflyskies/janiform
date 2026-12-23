@@ -1348,11 +1348,11 @@ use base64::Engine as _;
 /// rows of every version up to it, recording it and the highest floor
 /// among them, made on a plain connection that is closed before the test
 /// opens the file. Version 3's Rust step fills the sessions already there,
-/// and a file made fresh has none, so it is not run; version 5 is the one
+/// and a file made fresh has none, so it is not run; the latest is the one
 /// this janiform makes itself, and is never made here.
 async fn made_at(path: &std::path::Path, version: i32) {
     use std::os::unix::fs::OpenOptionsExt as _;
-    assert!((1..=4).contains(&version), "{version}");
+    assert!((1..SQLITE_SCHEMA_VERSION).contains(&version), "{version}");
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1562,6 +1562,92 @@ async fn save_as_version_2(
     .execute(&mut *conn)
     .await
     .unwrap();
+}
+
+/// The SQLite store forgets the expired as the shipped stores do
+/// (janiform#123).
+#[tokio::test]
+async fn a_save_forgets_expired_sessions() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    crate::session::contract::a_save_forgets_the_oldest_expired([
+        Arc::new(store.session_store()),
+        Arc::new(store.session_store()),
+    ])
+    .await
+    .unwrap();
+    store.close().await.unwrap();
+}
+
+/// A file at version 5 holding an expired session and a live one is
+/// refused at open until `migrate` brings it to version 6, with its floor,
+/// 5, so a version-5 janiform still opens it. The index is there, the
+/// sessions are as they were, and the first save forgets the expired one
+/// (janiform#123; ADR-0021 D91).
+#[tokio::test]
+async fn a_file_at_version_5_migrates_and_its_expired_sessions_go_at_the_next_save() {
+    use crate::SessionStore as _;
+    let dir = Scratch::new();
+    let path = dir.file();
+    made_at(&path, 5).await;
+    let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    let row = |name: &str, expires_at| crate::SessionRecord {
+        digest: crate::SessionDigest::of(&crate::SessionId::new(name)),
+        subject: SubjectId::new("erin"),
+        issuer: IssuerId::new("https://idp.test"),
+        expires_at,
+        auth_time: None,
+    };
+    let (old, live) = (row("old", at(1_000)), row("live", at(9_000)));
+    {
+        // Each row as a version-5 janiform wrote it.
+        let mut conn = plain(&path).await;
+        for rec in [&old, &live] {
+            let columns = crate::sql_encode::session_columns(rec).unwrap();
+            sqlx::query(
+                "INSERT INTO sessions (digest, issuer, subject, person_h, expires_s, expires_ns) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(columns.digest)
+            .bind(columns.issuer)
+            .bind(columns.subject)
+            .bind(columns.person.as_slice())
+            .bind(columns.expires.0)
+            .bind(columns.expires.1)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        conn.close().await.unwrap();
+    }
+    let config = SqliteConfig::new(&path);
+    let e = config.open().await.map(|_| ()).unwrap_err();
+    assert!(matches!(e, SqliteError::Behind { version: 5 }), "{e:?}");
+    config.migrate().await.unwrap();
+    let store = config.open().await.unwrap();
+    assert_eq!(
+        (
+            scalar(&store, "SELECT version FROM schema_version").await,
+            scalar(&store, "SELECT floor FROM schema_version").await,
+            scalar(
+                &store,
+                "SELECT count(*) FROM sqlite_master WHERE name = 'sessions_expires'"
+            )
+            .await,
+        ),
+        (i64::from(SQLITE_SCHEMA_VERSION), 5, 1)
+    );
+    let sessions = store.session_store();
+    for rec in [&old, &live] {
+        assert_eq!(sessions.load(rec.digest).await.unwrap().as_ref(), Some(rec));
+    }
+    sessions
+        .save(row("new", at(9_000)), at(2_000))
+        .await
+        .unwrap();
+    assert_eq!(sessions.load(old.digest).await.unwrap(), None);
+    assert_eq!(sessions.load(live.digest).await.unwrap(), Some(live));
+    store.close().await.unwrap();
 }
 
 /// The digests of the sessions `sessions_of` answers for a person.
@@ -1955,7 +2041,11 @@ async fn a_file_at_version_3_migrates_to_the_latest_and_keeps_what_it_held() {
                 .unwrap(),
             crate::CompareAndSet::Replaced
         );
-        store.session_store().save(session.clone()).await.unwrap();
+        store
+            .session_store()
+            .save(session.clone(), t)
+            .await
+            .unwrap();
         store
             .policy_store()
             .replace(
@@ -1969,7 +2059,7 @@ async fn a_file_at_version_3_migrates_to_the_latest_and_keeps_what_it_held() {
     {
         let mut conn = plain(&path).await;
         sqlx::raw_sql(
-            "DROP INDEX pending_expires; DROP TABLE pending; \
+            "DROP INDEX sessions_expires; DROP INDEX pending_expires; DROP TABLE pending; \
              UPDATE schema_version SET version = 3",
         )
         .execute(&mut conn)
@@ -2086,8 +2176,8 @@ async fn the_pending_contract_passes_on_a_file_migrated_from_version_3_or_4() {
 }
 
 /// A file at version 4 holding a pending login and a pending
-/// authorization is refused at open until `migrate` brings it to version
-/// 5, with its floor, 5. The login is then taken as it was put. The
+/// authorization is refused at open until `migrate` brings it to the latest
+/// version, with version 5's floor. The login is then taken as it was put. The
 /// authorization has no creation time, which nothing on the row can
 /// supply, so its take is an error and it stays held, to die at its
 /// `expires_at` like any row (ADR-0021 D91; ADR-0024 Q4; D18b).
@@ -2149,7 +2239,7 @@ async fn a_file_at_version_4_migrates_and_a_pending_authorization_with_no_creati
             scalar(&store, "SELECT version FROM schema_version").await,
             scalar(&store, "SELECT floor FROM schema_version").await,
         ),
-        (5, 5)
+        (i64::from(SQLITE_SCHEMA_VERSION), 5)
     );
     let pending = store.pending_store();
     assert_eq!(

@@ -9,13 +9,33 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::grants::export::DuplicateKey;
 use crate::principal::{IssuerId, Principal, SessionId, SubjectId};
 use crate::{BoxFut, StoreImport};
 
 pub(crate) mod contract;
+
+/// How long past its expiry a store keeps a session: 60 s, the most the
+/// clocks of instances sharing a store may differ (as
+/// [`crate::ASSERTION_KEPT_AFTER_EXP`]). A session is in force at each
+/// instance by that instance's clock, so one forgotten when the earliest
+/// clock reached its expiry could still be in force at an instance behind
+/// it, and end there early.
+pub const SESSION_KEPT_AFTER_EXPIRY: Duration = crate::bearer::EXP_ALLOWANCE;
+
+/// The most expired sessions one [`SessionStore::save`] of a shipped store
+/// forgets (janiform#123). A save adds one row, so a backlog, such as the
+/// first save after a migration finds, drains over the next saves and no
+/// one of them pays for it all.
+pub(crate) const FORGOTTEN_PER_SAVE: usize = 100;
+
+/// The last expiry a store may forget at `now`: `None` when `now` is too
+/// early to have one.
+pub(crate) fn forgettable_by(now: SystemTime) -> Option<SystemTime> {
+    now.checked_sub(SESSION_KEPT_AFTER_EXPIRY)
+}
 
 /// The SHA-256 digest of a session id: the only form in which a session
 /// id reaches a [`SessionStore`] (ADR-0021 D92). It revokes a session and
@@ -151,10 +171,18 @@ pub trait SessionStore: Send + Sync + 'static {
     /// Loads the session stored under `digest`. A revoked or unknown
     /// session is `Ok(None)`. An expired one may be answered or not: the
     /// caller checks [`SessionRecord::is_live_at`] against its own clock,
-    /// and a store may forget a session once it has expired.
+    /// and a store may forget a session once it is
+    /// [`SESSION_KEPT_AFTER_EXPIRY`] past its expiry.
     fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>>;
-    /// Inserts or replaces the session stored under `rec.digest`.
-    fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>>;
+    /// Inserts or replaces the session stored under `rec.digest`. `now` is
+    /// the handle's clock. In the same step a store may forget sessions
+    /// whose expiry is at least [`SESSION_KEPT_AFTER_EXPIRY`] before `now`,
+    /// and no other: every sign-in saves once, so a store that forgets some
+    /// here does not grow with the sign-ins that never log out
+    /// (janiform#123). The shipped stores forget up to 100, the oldest
+    /// first. A store that expires records by itself may ignore `now`, and
+    /// keeps each that long past its expiry too.
+    fn save(&self, rec: SessionRecord, now: SystemTime) -> BoxFut<'_, Result<(), StoreError>>;
     /// Revokes the session stored under `digest`, so later loads return
     /// `Ok(None)`. Revoking a session not stored succeeds and changes
     /// nothing.
@@ -207,7 +235,8 @@ pub trait SessionStore: Send + Sync + 'static {
 }
 
 /// An in-process session store for tests and examples. Sessions do not
-/// survive a restart and are not shared between processes.
+/// survive a restart and are not shared between processes. It has no index
+/// on the expiry, so each save reads every session to find the expired.
 #[derive(Debug, Default)]
 pub struct MemorySessionStore {
     sessions: Mutex<HashMap<SessionDigest, SessionRecord>>,
@@ -216,8 +245,9 @@ pub struct MemorySessionStore {
 impl MemorySessionStore {
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<SessionDigest, SessionRecord>> {
         // A panic while holding the lock cannot leave the map half-updated:
-        // every critical section is a single HashMap call, or a read that
-        // changes nothing.
+        // every critical section is a read that changes nothing, a single
+        // HashMap call, or a save, whose removals are each of a session
+        // that may go on its own.
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -230,8 +260,11 @@ impl SessionStore for MemorySessionStore {
         Box::pin(async move { Ok(rec) })
     }
 
-    fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
-        self.map().insert(rec.digest, rec);
+    fn save(&self, rec: SessionRecord, now: SystemTime) -> BoxFut<'_, Result<(), StoreError>> {
+        let mut held = self.map();
+        forget_expired(&mut held, now);
+        held.insert(rec.digest, rec);
+        drop(held);
         Box::pin(async { Ok(()) })
     }
 
@@ -296,6 +329,23 @@ impl SessionStore for MemorySessionStore {
     }
 }
 
+/// Forgets up to [`FORGOTTEN_PER_SAVE`] of the sessions a store may forget
+/// at `now`, the oldest first.
+fn forget_expired(held: &mut HashMap<SessionDigest, SessionRecord>, now: SystemTime) {
+    let Some(by) = forgettable_by(now) else {
+        return;
+    };
+    let mut dead: Vec<(SystemTime, SessionDigest)> = held
+        .values()
+        .filter(|rec| rec.expires_at <= by)
+        .map(|rec| (rec.expires_at, rec.digest))
+        .collect();
+    dead.sort_unstable_by_key(|(expires_at, _)| *expires_at);
+    for (_, digest) in dead.into_iter().take(FORGOTTEN_PER_SAVE) {
+        held.remove(&digest);
+    }
+}
+
 /// The sessions of `held` live at `now`, sorted by digest bytes: what an
 /// export answers.
 fn live_sorted(
@@ -319,6 +369,16 @@ pub(crate) fn sort_sessions(sessions: &mut [SessionRecord]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The in-memory store forgets the expired as the shipped stores do.
+    #[tokio::test]
+    async fn the_memory_store_forgets_expired_sessions() {
+        let store: std::sync::Arc<dyn SessionStore> =
+            std::sync::Arc::new(MemorySessionStore::default());
+        contract::a_save_forgets_the_oldest_expired([store.clone(), store])
+            .await
+            .unwrap();
+    }
 
     /// The digest is SHA-256 of the id's bytes, computed here with `ring`,
     /// not the code under test, and it is not the id (ADR-0021 D92).

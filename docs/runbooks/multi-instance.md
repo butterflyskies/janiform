@@ -5,7 +5,7 @@ this page deploys is built through increment 6b of #25, and CI runs the
 Postgres store's contract tests against Postgres 18 (increment 6, D30).
 ADR-0021 D93 is built (janiform#155, #156; ADR-0024): pending logins
 and pending authorizations live in one pending store every instance
-shares, `PostgresPendingStore` at schema version 5, so any instance can
+shares, `PostgresPendingStore` at schema version 6, so any instance can
 finish a flow another started, and no route needs sticky routing
 (item 1 below). This runbook
 describes deploying janiform's authorization server ([the #25
@@ -51,7 +51,7 @@ N instances of one host application, each embedding janiform with its own
 issuer, behind one load balancer, sharing one `GrantStore` and one
 `SigningKeyStore` (ADR-0012), one `PendingStore` (ADR-0024), and, for
 cookie sessions and checks, one `SessionStore` and one `PolicyStore`
-(ADR-0021 D90): on Postgres, all five in one schema at schema version 5
+(ADR-0021 D90): on Postgres, all five in one schema at schema version 6
 (`POSTGRES_SCHEMA_VERSION`). The load balancer may send any request to
 any instance. Clients reach every instance at the same
 issuer URL. That URL has a path (`https://example.com/oauth`): `compose`
@@ -124,7 +124,9 @@ composed.
    every instance is stopped before version 5's `migrate`. A pending
    authorization made before the upgrade is a failed store call after
    it (503, `pending_store`) and holds its slot under the cap until its
-   `expires_at`; the person starts the sign-in again. A breaking version
+   `expires_at`; the person starts the sign-in again. Version 6 adds an
+   index on a session's expiry and keeps the floor at 5, so a version-5
+   release still runs on it, and forgets no expired session. A breaking version
    raises the floor, and its changelog entry says so. A store reads the
    floor when it connects, not after: an instance already running does
    not see a floor raised under it, so stop every instance before a
@@ -176,8 +178,11 @@ composed.
    and `policy_store()` share both through the database, beside the
    grant and key stores (ADR-0021 D90). A session is kept under the
    SHA-256 of its id, never the id, which is the cookie (D92), until it
-   is revoked or replaced: nothing forgets an expired one yet (#123), so the
-   `sessions` table grows by one row per sign-in. A person's sessions
+   is revoked, replaced or forgotten. Each sign-in, on any instance,
+   deletes up to 100 sessions 60 s or more past their expiry, the oldest
+   first, so a backlog drains over the next sign-ins; with no sign-ins
+   nothing is deleted. The 60 s is item 4's bound on the clocks: no
+   instance within it still has a deleted session in force. A person's sessions
    are found on any instance by `SessionStore::sessions_of(issuer,
    subject)`, which answers their digests, never their ids, through an
    index on the person digest (schema version 3). A policy set put in
@@ -194,7 +199,7 @@ composed.
 
 ## What the store holds, and where it ends up
 
-For the Postgres stores, schema version 5. "In the clear" means the
+For the Postgres stores, schema version 6. "In the clear" means the
 value itself; "digest" means only its SHA-256, which keys the row.
 
 | What | Table | Kept in the clear | Kept until |
@@ -208,7 +213,7 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Client assertions used | `assertions` | nothing (digest of client id and `jti`) | their `exp` plus 60 s, then deleted by the next `use_assertion` |
 | Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: until it is the earliest of 65 (at most 64 are kept) |
 | Signing keys | `key_ring` | the private Ed25519 seeds, unencrypted | the next rotation that drops them |
-| Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id; the person digest of issuer and subject, the key `grants` and `subjects` keep the person under) | `revoke` (logout, or each digest `sessions_of` answers) or a save under the same digest; an expired one is not forgotten yet (#123) |
+| Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id; the person digest of issuer and subject, the key `grants` and `subjects` keep the person under) | `revoke` (logout, or each digest `sessions_of` answers) or a save under the same digest; an expired one, the first sign-ins at least 60 s past its expiry, each deleting up to 100, the oldest first |
 | Policies in force | `policies` | the Cedar policy and schema sources, as written: a policy that names a subject keeps the name | the next replacement |
 | Pending logins | `pending` | the OIDC `nonce` and the PKCE verifier; the key of the pending authorization it serves (the login's state value only as a digest, which keys the row) | taken by its callback, or its expiry, then deleted by the next call of the pending store on any instance |
 | Pending authorizations | `pending` | issuer and subject once bound, the issuer of the authorization server that holds it, when the request was made, client id, redirect URI, the client's `state`, PKCE challenge, resource, scope, and a client document's name, redirect URIs and refresh flag (the request id only as a digest, with the authorization server's issuer) | taken by its consent, removed, or its expiry, then deleted by the next call of the pending store on any instance |
@@ -243,8 +248,8 @@ their tokens' `exp` plus 60 s, their generation record for good, and
 their remembered consents until `revoke_consent`. It does not touch the
 person's browser sessions: on the shipped session store each sign-in
 writes a row with their issuer and subject in the clear, kept until
-that session's logout, or for good when they never log out, since
-nothing deletes an expired session yet (#123). To end and erase them,
+that session's logout, or, when they never log out, until a sign-in by
+anyone at least 60 s past its expiry deletes it. To end and erase them,
 call `end_sessions(actor, issuer, subject)` on the handle: on the
 shipped stores each revoke deletes the row. Policy sources are
 kept as written, so a policy that names a subject keeps that name in

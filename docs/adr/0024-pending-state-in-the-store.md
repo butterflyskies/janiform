@@ -33,7 +33,7 @@ that issuer and its id together, so in a store every composition of a
 host shares it stays with that composition (D3): another composition's
 consent page and answer, handed the same id, find nothing. The Postgres
 store, `PostgresPendingStore`, is built too (#168, at Postgres schema
-version 4), and both SQL stores hold schema version 5. The routes on
+version 4), and both SQL stores hold its columns since schema version 5. The routes on
 three handles sharing one store agree with the model
 (`tests/pending_model.rs`, janiform#157), and the multi-instance
 runbook has lost its sticky-routing rule (janiform#158), as the

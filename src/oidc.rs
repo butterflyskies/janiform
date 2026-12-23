@@ -911,7 +911,7 @@ async fn callback(
             }
         }
     }
-    if oidc.sessions.save(record).await.is_err() {
+    if oidc.sessions.save(record, oidc.clock.now()).await.is_err() {
         tracing::warn!(operation = "save", "session store save failed");
         let decision = oidc
             .audit(

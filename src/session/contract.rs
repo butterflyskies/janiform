@@ -9,9 +9,10 @@
 //! exactly through the other handle, its instants to the nanosecond, ids
 //! holding a NUL and non-ASCII text included, with and without an
 //! `auth_time` (invariant 55's round trip); a second save under one digest
-//! replaces the first; a revoked session loads nothing through either
-//! handle, revoking one not stored succeeds, and a revocation touches no
-//! other session (invariant 8); sessions saved at once through both
+//! replaces the first; no save forgets a session until 60 s past its
+//! expiry, or one renewed since (janiform#123); a revoked session loads
+//! nothing through either handle, revoking one not stored succeeds, and a
+//! revocation touches no other session (invariant 8); sessions saved at once through both
 //! handles are each kept, apart; a lookup by person (`sessions_of`,
 //! ADR-0021 D90, card P2) answers exactly that person's digests, by issuer
 //! and subject together, ids holding a NUL included, each digest it
@@ -43,6 +44,9 @@
 //!   `tests/session_store_contract.rs` fails the first and no other);
 //! - `save` keeping the first record under a digest:
 //!   `session_save_replaces`;
+//! - `save` forgetting a session at its expiry, with no allowance for a
+//!   clock behind: `session_in_force_is_not_forgotten` (`ForgetsAtExpiry`
+//!   in `tests/session_store_contract.rs` fails it and no other);
 //! - a store keyed by subject, not digest: `sessions_are_kept_apart`;
 //! - a store that keeps instants to the second:
 //!   `session_saved_is_loaded_exactly`;
@@ -75,8 +79,10 @@ const RESTART: &str = "session_restart";
 /// Runs every case of the `SessionStore` contract against a host's store
 /// (ADR-0003). The cases: a digest never saved loads nothing; a saved
 /// record is loaded exactly through the other handle (invariant 55); a
-/// second save under one digest replaces the first; a revoked session
-/// loads nothing and a revocation touches no other (invariant 8);
+/// second save under one digest replaces the first; no save forgets a
+/// session until [`crate::SESSION_KEPT_AFTER_EXPIRY`] past its expiry; a
+/// revoked session loads nothing and a revocation touches no other
+/// (invariant 8);
 /// sessions saved at once are each kept, apart; `sessions_of` answers
 /// exactly a person's digests, each of which revokes its session, and
 /// follows a record saved again as another person's (ADR-0021 D90); and a
@@ -179,6 +185,9 @@ fn cases() -> Vec<(&'static str, Case)> {
         ("session_save_replaces", |s| {
             Box::pin(session_save_replaces(s))
         }),
+        ("session_in_force_is_not_forgotten", |s| {
+            Box::pin(session_in_force_is_not_forgotten(s))
+        }),
         ("session_revoked_is_gone", |s| {
             Box::pin(session_revoked_is_gone(s))
         }),
@@ -245,8 +254,13 @@ async fn load(
     ok("load", store.load(digest).await)
 }
 
+/// Saves `rec` at an instant before any session here expires.
 async fn save(store: &dyn SessionStore, rec: SessionRecord) -> Outcome {
-    ok("save", store.save(rec).await)
+    save_at(store, rec, at(0, 0)).await
+}
+
+async fn save_at(store: &dyn SessionStore, rec: SessionRecord, now: SystemTime) -> Outcome {
+    ok("save", store.save(rec, now).await)
 }
 
 async fn revoke(store: &dyn SessionStore, digest: SessionDigest) -> Outcome {
@@ -368,6 +382,127 @@ async fn session_save_replaces([a, b]: [Arc<dyn SessionStore>; 2]) -> Outcome {
     Ok(())
 }
 
+/// No save forgets a session until [`crate::SESSION_KEPT_AFTER_EXPIRY`]
+/// past its expiry, since an instance whose clock is that far behind the
+/// saving one's still has it in force: one is loaded exactly, through
+/// either handle, and found by person, after saves through both a
+/// nanosecond before then. Nor does one forget a session by an expiry a
+/// later save under its digest replaced (janiform#123). That a store
+/// forgets anything is not asked: it may.
+async fn session_in_force_is_not_forgotten([a, b]: [Arc<dyn SessionStore>; 2]) -> Outcome {
+    let idp = "https://idp.test";
+    let held = record("held", idp, "alice", Some(at(5, 6)));
+    save(&*a, held.clone()).await?;
+    save(&*b, record("renewed", idp, "bob", None)).await?;
+    let mut renewed = record("renewed", idp, "bob", None);
+    renewed.expires_at = at(90_000, 42);
+    save(&*a, renewed.clone()).await?;
+    let last = held.expires_at + crate::SESSION_KEPT_AFTER_EXPIRY - Duration::from_nanos(1);
+    for (i, s) in [&a, &b].into_iter().enumerate() {
+        let mut other = record(&format!("other-{i}"), idp, "carol", None);
+        other.expires_at = at(90_000, 0);
+        save_at(&**s, other, last).await?;
+    }
+    for (h, s) in [("first", &a), ("second", &b)] {
+        let got = load(&**s, held.digest).await?;
+        ensure!(
+            got.as_ref() == Some(&held),
+            "a session a clock 60 s behind still has in force, after two later saves, through \
+             the {h} handle: {got:?}, not {held:?}"
+        );
+        let got = sessions_of(&**s, idp, "alice").await?;
+        ensure!(
+            got == digests(&["held"]),
+            "the sessions of a person with one a clock 60 s behind still has in force, through \
+             the {h} handle: {got:?}"
+        );
+    }
+    let mut other = record("other-2", idp, "carol", None);
+    other.expires_at = at(90_000, 0);
+    save_at(&*b, other, at(80_000, 0)).await?;
+    for (h, s) in [("first", &a), ("second", &b)] {
+        let got = load(&**s, renewed.digest).await?;
+        ensure!(
+            got.as_ref() == Some(&renewed),
+            "a session saved again with a later expiry, after a save past its first one, \
+             through the {h} handle: {got:?}, not {renewed:?}"
+        );
+    }
+    Ok(())
+}
+
+/// What the shipped stores do beside the contract, which only lets a store
+/// forget (janiform#123): each save forgets up to
+/// [`super::FORGOTTEN_PER_SAVE`] sessions at least
+/// [`crate::SESSION_KEPT_AFTER_EXPIRY`] past their expiry, the oldest
+/// first, through either handle, and nothing else. Two and a half times
+/// that many drain in three saves; a session expiring exactly then goes,
+/// and one a nanosecond later stays. Each shipped store's tests run it on
+/// a fresh store.
+#[cfg(test)]
+pub(crate) async fn a_save_forgets_the_oldest_expired(
+    [a, b]: [Arc<dyn SessionStore>; 2],
+) -> Outcome {
+    let idp = "https://idp.test";
+    let expiring = |name: &str, expires_at| {
+        let mut rec = record(name, idp, "alice", None);
+        rec.expires_at = expires_at;
+        rec
+    };
+    let now = at(10_000, 0);
+    let edge = now - crate::SESSION_KEPT_AFTER_EXPIRY;
+    // Saved newest first, so the order they go in is their expiry's.
+    let old = super::FORGOTTEN_PER_SAVE * 5 / 2;
+    let name = |i: usize| format!("old-{i}");
+    for i in (0..old - 1).rev() {
+        save(&*a, expiring(&name(i), at(i as u64, 7))).await?;
+    }
+    save(&*a, expiring(&name(old - 1), edge)).await?;
+    let kept = expiring("kept", edge + Duration::from_nanos(1));
+    let live = expiring("live", at(20_000, 0));
+    save(&*b, kept.clone()).await?;
+    save(&*b, live.clone()).await?;
+    let mut expected: HashSet<SessionDigest> = (0..old).map(|i| digest(&name(i))).collect();
+    expected.extend([kept.digest, live.digest]);
+    ensure!(
+        sessions_of(&*a, idp, "alice").await? == expected,
+        "a save before any session may be forgotten forgot one"
+    );
+    for (n, s) in [&a, &b, &a].into_iter().enumerate() {
+        let new = expiring(&format!("new-{n}"), at(20_000, 0));
+        save_at(&**s, new.clone(), now).await?;
+        expected.insert(new.digest);
+        let from = n * super::FORGOTTEN_PER_SAVE;
+        for i in from..old.min(from + super::FORGOTTEN_PER_SAVE) {
+            expected.remove(&digest(&name(i)));
+        }
+        let got = sessions_of(&*b, idp, "alice").await?;
+        ensure!(
+            got == expected,
+            "after save {n}: {} sessions held, not {}; {} forgotten that should be held, {} \
+             held that should be forgotten",
+            got.len(),
+            expected.len(),
+            expected.difference(&got).count(),
+            got.difference(&expected).count()
+        );
+    }
+    for rec in [&kept, &live] {
+        let got = load(&*a, rec.digest).await?;
+        ensure!(got.as_ref() == Some(rec), "{got:?}, not {rec:?}");
+    }
+    // One already past the bound is kept by its own save, and goes with
+    // the next.
+    let late = expiring("late", at(1, 0));
+    save_at(&*a, late.clone(), now).await?;
+    let got = load(&*b, late.digest).await?;
+    ensure!(got.as_ref() == Some(&late), "its own save forgot it");
+    save_at(&*b, live, now).await?;
+    let got = load(&*a, late.digest).await?;
+    ensure!(got.is_none(), "the next save kept it: {got:?}");
+    Ok(())
+}
+
 /// A revoked session loads nothing through either handle, and a
 /// revocation touches no other session; revoking a digest never saved
 /// succeeds (invariant 8).
@@ -409,7 +544,7 @@ async fn sessions_are_kept_apart([a, b]: [Arc<dyn SessionStore>; 2]) -> Outcome 
                 format!("user-{i}")
             };
             let mut rec = record(&format!("s-{i}"), "https://idp.test", &subject, None);
-            rec.expires_at = at(u64::from(i), i);
+            rec.expires_at = at(1 + u64::from(i), i);
             rec
         })
         .collect();
@@ -419,7 +554,7 @@ async fn sessions_are_kept_apart([a, b]: [Arc<dyn SessionStore>; 2]) -> Outcome 
         .map(|(i, rec)| {
             let s = if i % 2 == 0 { a.clone() } else { b.clone() };
             let rec = rec.clone();
-            Box::pin(async move { s.save(rec).await }) as BoxFut<'static, _>
+            Box::pin(async move { s.save(rec, at(0, 0)).await }) as BoxFut<'static, _>
         })
         .collect();
     for got in join_all(racing).await {

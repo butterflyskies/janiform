@@ -636,13 +636,16 @@ fn bearer_validation_matches_the_model() {
         // A live session, for the steps that send its cookie: in bearer
         // mode it never authenticates.
         rs.sessions
-            .save(SessionRecord {
-                digest: SessionDigest::of(&SessionId::new(SESSION)),
-                subject: SubjectId::new(USER),
-                issuer: IssuerId::new(&rs.idp.issuer),
-                expires_at: common::bearer::t0() + Duration::from_secs(1 << 30),
-                auth_time: None,
-            })
+            .save(
+                SessionRecord {
+                    digest: SessionDigest::of(&SessionId::new(SESSION)),
+                    subject: SubjectId::new(USER),
+                    issuer: IssuerId::new(&rs.idp.issuer),
+                    expires_at: common::bearer::t0() + Duration::from_secs(1 << 30),
+                    auth_time: None,
+                },
+                common::bearer::t0(),
+            )
             .await
             .unwrap();
         rs

@@ -68,6 +68,12 @@
 //! was made, so a pending authorization a janiform below 5 put is refused
 //! as undecodable until it dies at `LOGIN_TTL`, and is then deleted with
 //! the other dead.
+//!
+//! Version 6 adds an index on a session's expiry, so the delete of the
+//! expired each `save` makes reads only them (janiform#123). It only adds,
+//! and nothing of it needs keeping by an older janiform: it keeps version
+//! 5's floor, and a version-5 janiform still runs on a file at version 6,
+//! deleting no expired session.
 
 /// The tables of every version, by name: a file that holds any of them
 /// and records no version is neither new nor migrated (ADR-0021 D91).
@@ -152,6 +158,12 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
         version: 5,
         floor: 5,
         statements: V5,
+        backfill: None,
+    },
+    SchemaVersion {
+        version: 6,
+        floor: 5,
+        statements: V6,
         backfill: None,
     },
 ];
@@ -365,6 +377,11 @@ pub(super) const V5: &[&str] = &[
     "ALTER TABLE pending ADD COLUMN created_ns INTEGER",
 ];
 
+/// Version 6, one statement: an index on a session's expiry, through which
+/// each `save` deletes the oldest of the expired (janiform#123).
+pub(super) const V6: &[&str] =
+    &["CREATE INDEX sessions_expires ON sessions (expires_s, expires_ns)"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,6 +587,21 @@ mod tests {
                 "ALTER TABLE pending ADD COLUMN created_s INTEGER",
                 "ALTER TABLE pending ADD COLUMN created_ns INTEGER",
             ]
+        );
+    }
+
+    /// Version 6 only adds an index, and so keeps version 5's floor: a
+    /// store at version 5 still opens a file at version 6 (ADR-0021 D91;
+    /// janiform#123).
+    #[test]
+    fn version_6_adds_an_index_and_keeps_the_floor() {
+        use super::super::admits_at;
+        assert_eq!((VERSIONS[5].version, VERSIONS[5].floor), (6, 5));
+        assert!(admits_at(5, 6, 5).is_ok());
+        assert_eq!(VERSIONS[5].backfill, None);
+        assert_eq!(
+            V6,
+            ["CREATE INDEX sessions_expires ON sessions (expires_s, expires_ns)"]
         );
     }
 }

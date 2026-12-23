@@ -186,7 +186,7 @@ pub use scopes::{DefaultScopes, Scope, ScopeError, Scopes};
 pub use session::contract::session_store_contract;
 pub use session::{
     EndSessionsError, MemorySessionStore, SessionDigest, SessionRecord, SessionStore,
-    SessionsEnded, StoreError,
+    SessionsEnded, StoreError, SESSION_KEPT_AFTER_EXPIRY,
 };
 #[cfg(feature = "sqlite")]
 pub use sqlite::{

@@ -276,7 +276,7 @@ async fn a_nested_service_is_refused_without_a_session() {
 async fn a_nested_service_is_served_with_a_live_session() {
     let h = harness();
     h.store
-        .save(record("s-alice", "alice", in_an_hour()))
+        .save(record("s-alice", "alice", in_an_hour()), t0())
         .await
         .unwrap();
     for path in MCP_PATHS {
@@ -306,7 +306,7 @@ async fn a_nested_service_is_served_with_a_live_session() {
 async fn a_plain_handler_in_the_subtree_is_guarded_too() {
     let h = harness();
     h.store
-        .save(record("s-alice", "alice", in_an_hour()))
+        .save(record("s-alice", "alice", in_an_hour()), t0())
         .await
         .unwrap();
     for method in [Method::GET, Method::POST] {
@@ -337,7 +337,7 @@ async fn the_inner_handler_gets_the_sessions_principal_unchanged() {
     // it. A guard that removed or replaced the extension would fail here.
     let h = harness();
     h.store
-        .save(record("s-alice", "alice", in_an_hour()))
+        .save(record("s-alice", "alice", in_an_hour()), t0())
         .await
         .unwrap();
     let want = Principal {
@@ -368,7 +368,7 @@ async fn every_route_in_a_subtree_assembled_before_route_layer_is_guarded() {
     // them, by each method, is refused without a session and served with one.
     let h = harness();
     h.store
-        .save(record("s-alice", "alice", in_an_hour()))
+        .save(record("s-alice", "alice", in_an_hour()), t0())
         .await
         .unwrap();
     let alice = session_cookie("s-alice");
@@ -443,7 +443,7 @@ async fn a_subtree_fallback_is_guarded_only_when_wrapped_itself() {
     // recipe for a guarded fallback wraps the fallback service itself.
     let store = Arc::new(MemorySessionStore::default());
     store
-        .save(record("s-alice", "alice", in_an_hour()))
+        .save(record("s-alice", "alice", in_an_hour()), t0())
         .await
         .unwrap();
     let jf = janiform(store);
@@ -474,15 +474,18 @@ async fn the_layer_and_the_extractor_agree_on_every_session_case() {
     // extractor's response, byte for byte.
     let h = harness();
     h.store
-        .save(record("s-alice", "alice", in_an_hour()))
+        .save(record("s-alice", "alice", in_an_hour()), t0())
         .await
         .unwrap();
     h.store
-        .save(record("s-old", "alice", t0() - Duration::from_secs(1)))
+        .save(
+            record("s-old", "alice", t0() - Duration::from_secs(1)),
+            t0(),
+        )
         .await
         .unwrap();
     h.store
-        .save(record("s-gone", "alice", in_an_hour()))
+        .save(record("s-gone", "alice", in_an_hour()), t0())
         .await
         .unwrap();
     h.store
@@ -551,7 +554,7 @@ async fn outside_janiforms_layer_it_refuses_everyone() {
     // closed, which is why it is the order to get wrong.
     let store = Arc::new(MemorySessionStore::default());
     store
-        .save(record("s-alice", "alice", in_an_hour()))
+        .save(record("s-alice", "alice", in_an_hour()), t0())
         .await
         .unwrap();
     let jf = janiform(store);
@@ -659,16 +662,20 @@ async fn agree(
         let id = format!("s-{i}");
         let subject = format!("user-{i}");
         match st {
-            State::Live => h.store.save(record(&id, &subject, in_an_hour())).await,
-            State::Expired => {
+            State::Live => {
                 h.store
-                    .save(record(&id, &subject, t0() - Duration::from_secs(1)))
+                    .save(record(&id, &subject, in_an_hour()), t0())
                     .await
             }
-            State::ExpiresNow => h.store.save(record(&id, &subject, t0())).await,
+            State::Expired => {
+                h.store
+                    .save(record(&id, &subject, t0() - Duration::from_secs(1)), t0())
+                    .await
+            }
+            State::ExpiresNow => h.store.save(record(&id, &subject, t0()), t0()).await,
             State::Revoked => {
                 h.store
-                    .save(record(&id, &subject, in_an_hour()))
+                    .save(record(&id, &subject, in_an_hour()), t0())
                     .await
                     .unwrap();
                 h.store.revoke(SessionDigest::of(&SessionId::new(id))).await

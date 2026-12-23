@@ -238,13 +238,16 @@ impl Browser {
     async fn signed_in(f: &Flow, subject: &str) -> Self {
         let id = format!("session-of-{subject}");
         f.sessions
-            .save(SessionRecord {
-                digest: SessionDigest::of(&SessionId::new(id.clone())),
-                subject: SubjectId::new(subject),
-                issuer: IssuerId::new(UPSTREAM),
-                expires_at: f.clock.now() + Duration::from_secs(86_400),
-                auth_time: None,
-            })
+            .save(
+                SessionRecord {
+                    digest: SessionDigest::of(&SessionId::new(id.clone())),
+                    subject: SubjectId::new(subject),
+                    issuer: IssuerId::new(UPSTREAM),
+                    expires_at: f.clock.now() + Duration::from_secs(86_400),
+                    auth_time: None,
+                },
+                f.clock.now(),
+            )
             .await
             .unwrap();
         let mut b = Self::default();
@@ -2082,13 +2085,16 @@ async fn a_failed_client_revocation_is_logged_without_the_stores_text() {
         .unwrap();
     let id = "session-of-alice";
     sessions
-        .save(SessionRecord {
-            digest: SessionDigest::of(&SessionId::new(id)),
-            subject: SubjectId::new(ALICE),
-            issuer: IssuerId::new(UPSTREAM),
-            expires_at: clock.now() + Duration::from_secs(86_400),
-            auth_time: None,
-        })
+        .save(
+            SessionRecord {
+                digest: SessionDigest::of(&SessionId::new(id)),
+                subject: SubjectId::new(ALICE),
+                issuer: IssuerId::new(UPSTREAM),
+                expires_at: clock.now() + Duration::from_secs(86_400),
+                auth_time: None,
+            },
+            clock.now(),
+        )
         .await
         .unwrap();
     let mut alice = Browser::default();

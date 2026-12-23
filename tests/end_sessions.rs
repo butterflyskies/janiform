@@ -45,13 +45,16 @@ fn ash() -> SubjectId {
 async fn seed(store: &dyn SessionStore, issuer: &str, subject: &str, id: &str) -> SessionDigest {
     let digest = SessionDigest::of(&SessionId::new(id));
     store
-        .save(SessionRecord {
-            digest,
-            subject: SubjectId::new(subject),
-            issuer: IssuerId::new(issuer),
-            expires_at: t0() + Duration::from_secs(3600),
-            auth_time: None,
-        })
+        .save(
+            SessionRecord {
+                digest,
+                subject: SubjectId::new(subject),
+                issuer: IssuerId::new(issuer),
+                expires_at: t0() + Duration::from_secs(3600),
+                auth_time: None,
+            },
+            t0(),
+        )
         .await
         .unwrap();
     digest
@@ -138,8 +141,8 @@ impl SessionStore for Logged {
     fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
         self.inner.load(digest)
     }
-    fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
-        self.inner.save(rec)
+    fn save(&self, rec: SessionRecord, now: SystemTime) -> BoxFut<'_, Result<(), StoreError>> {
+        self.inner.save(rec, now)
     }
     fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
         self.log.lock().unwrap().push("revoke".into());
@@ -236,8 +239,8 @@ impl SessionStore for FailsAfter {
     fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
         self.inner.load(digest)
     }
-    fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
-        self.inner.save(rec)
+    fn save(&self, rec: SessionRecord, now: SystemTime) -> BoxFut<'_, Result<(), StoreError>> {
+        self.inner.save(rec, now)
     }
     fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
         if self.revokes.fetch_add(1, Ordering::SeqCst) < self.ok {
@@ -307,8 +310,8 @@ impl SessionStore for LookupFails {
     fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
         self.inner.load(digest)
     }
-    fn save(&self, rec: SessionRecord) -> BoxFut<'_, Result<(), StoreError>> {
-        self.inner.save(rec)
+    fn save(&self, rec: SessionRecord, now: SystemTime) -> BoxFut<'_, Result<(), StoreError>> {
+        self.inner.save(rec, now)
     }
     fn revoke(&self, digest: SessionDigest) -> BoxFut<'_, Result<(), StoreError>> {
         self.inner.revoke(digest)

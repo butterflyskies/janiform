@@ -1457,7 +1457,7 @@ async fn the_sessions_table_has_its_columns_and_is_keyed_by_the_digest() {
         expires_at: at(2_000_003_600),
         auth_time: Some(at(2_000_000_000)),
     };
-    store.save(rec.clone()).await.unwrap();
+    store.save(rec.clone(), at(2_000_000_000)).await.unwrap();
     assert_eq!(
         store.load(SessionDigest::of(&cookie)).await.unwrap(),
         Some(rec)

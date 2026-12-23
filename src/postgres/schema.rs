@@ -69,6 +69,12 @@
 //! a row says when its request was made, so a pending authorization a
 //! janiform below 5 put is refused as undecodable until it dies at
 //! `LOGIN_TTL`, and is then deleted with the other dead.
+//!
+//! Version 6 adds an index on a session's expiry, the SQLite store's
+//! version 6, so the delete of the expired each `save` makes reads only
+//! them (janiform#123). It only adds, and nothing of it needs keeping by an
+//! older janiform: it keeps version 5's floor, and a version-5 janiform
+//! still runs on a schema at version 6, deleting no expired session.
 
 /// The tables of every version, by name: a schema that holds a relation
 /// of any of these names and records no version is neither new nor
@@ -140,6 +146,11 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
         version: 5,
         floor: 5,
         statements: V5,
+    },
+    SchemaVersion {
+        version: 6,
+        floor: 5,
+        statements: V6,
     },
 ];
 
@@ -383,6 +394,11 @@ pub(super) const V5: &[&str] = &[
     "ALTER TABLE $S.pending ADD COLUMN created_ns integer",
 ];
 
+/// Version 6, one statement: an index on a session's expiry, through which
+/// each `save` deletes the oldest of the expired (janiform#123).
+pub(super) const V6: &[&str] =
+    &["CREATE INDEX sessions_expires ON $S.sessions (expires_s, expires_ns)"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,6 +582,20 @@ mod tests {
                 "ALTER TABLE $S.pending ADD COLUMN created_s bigint",
                 "ALTER TABLE $S.pending ADD COLUMN created_ns integer",
             ]
+        );
+    }
+
+    /// Version 6 only adds an index, and so keeps version 5's floor: a
+    /// store at version 5 still runs on a schema at version 6 (ADR-0021
+    /// D91; janiform#123).
+    #[test]
+    fn version_6_adds_an_index_and_keeps_the_floor() {
+        use super::super::admits_at;
+        assert_eq!((VERSIONS[5].version, VERSIONS[5].floor), (6, 5));
+        assert!(admits_at(5, "jf", 6, 5).is_ok());
+        assert_eq!(
+            V6,
+            ["CREATE INDEX sessions_expires ON $S.sessions (expires_s, expires_ns)"]
         );
     }
 }
