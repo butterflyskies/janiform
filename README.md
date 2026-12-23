@@ -123,7 +123,8 @@ rejects ID tokens as credentials and strips the authorization header
 before the handler runs. It doesn't use cookies or query parameters.
 On refusal, the guard's [challenge](docs/adr/0011-resource-metadata-and-bearer-challenge.md)
 points clients to the metadata. If you set a required scope with
-`with_scope`, a valid token without it gets a 403.
+`with_scope`, a valid token without it gets a 403. Tokens from Keycloak
+need [extra settings](docs/runbooks/keycloak.md) before they are accepted.
 
 ## Deployment
 

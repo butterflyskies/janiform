@@ -15,3 +15,6 @@ design questions.
 | One instance, janiform's own issuer | [one-instance.md](one-instance.md) (its SQLite store section only) |
 | Several instances on a shared store | [multi-instance.md](multi-instance.md) |
 | Embedded in a multitenant application, behind its own configuration | not yet written |
+
+[keycloak.md](keycloak.md) covers access tokens from Keycloak that
+janiform refuses with a 401.
