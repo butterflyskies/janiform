@@ -273,19 +273,21 @@ impl AuthorizationServer {
     /// when none is declared (section 3.2),
     /// `code_challenge_methods_supported` `["S256"]` (ADR-0002) and
     /// `authorization_response_iss_parameter_supported` `true` (RFC 9207).
-    /// It lists the authorization endpoint, the token endpoint and the key
-    /// set, with `response_types_supported` `["code"]`,
+    /// It lists the authorization, token and revocation endpoints and the
+    /// key set, with `response_types_supported` `["code"]`,
     /// `response_modes_supported` `["query"]`, since every redirect to a
     /// client answers in the query, the three grants the token endpoint
-    /// serves, and the client authentication methods, `private_key_jwt`
-    /// and `none` for a public client, with the assertion algorithms. The
-    /// revocation endpoint exists but is not listed yet (#102, item 3).
+    /// serves, and, for the token and the revocation endpoint each, the
+    /// client authentication methods, `private_key_jwt` and `none` for a
+    /// public client, with the assertion algorithms. Left out, a client
+    /// would read them as `client_secret_basic`, which neither accepts.
     pub(crate) fn metadata(&self) -> serde_json::Value {
         let issuer = self.config.issuer();
         let mut doc = serde_json::json!({
             "issuer": issuer,
             "authorization_endpoint": format!("{issuer}/authorize"),
             "token_endpoint": format!("{issuer}/token"),
+            "revocation_endpoint": format!("{issuer}/revoke"),
             "jwks_uri": format!("{issuer}/jwks"),
             "response_types_supported": ["code"],
             "response_modes_supported": ["query"],
@@ -296,6 +298,8 @@ impl AuthorizationServer {
             ],
             "token_endpoint_auth_methods_supported": ["private_key_jwt", "none"],
             "token_endpoint_auth_signing_alg_values_supported": ["EdDSA"],
+            "revocation_endpoint_auth_methods_supported": ["private_key_jwt", "none"],
+            "revocation_endpoint_auth_signing_alg_values_supported": ["EdDSA"],
             "code_challenge_methods_supported": ["S256"],
             "authorization_response_iss_parameter_supported": true,
         });

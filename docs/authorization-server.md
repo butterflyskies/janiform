@@ -626,7 +626,9 @@ lifetime, and `MemoryGrantStore` holds them in process memory.
 ### Revocation (increment 5)
 
 `POST {issuer}/revoke` (RFC 7009) with `token` and optionally
-`token_type_hint`. The client authenticates as at the token endpoint.
+`token_type_hint`. The client authenticates as at the token endpoint, and
+the metadata lists the endpoint with the same methods and assertion
+algorithms.
 
 - A refresh token of this client: its grant is revoked, with every
   refresh token in it.

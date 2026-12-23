@@ -194,7 +194,7 @@ test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_
 # (src/consent.rs::to_client), and omitted, the default would add fragment.
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-grant-types"
@@ -208,7 +208,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::check"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set", "tests/authorize_endpoint.rs::the_metadata_advertises_the_authorization_endpoint_and_public_clients"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 [[row]]
 id = "RFC8414-2-token-auth-methods"
@@ -368,19 +368,15 @@ checked_by = "Lain"
 id = "RFC8414-2-revocation-endpoint"
 clause = "§2, `revocation_endpoint`"
 text = "OPTIONAL. URL of the authorization server's OAuth 2.0 revocation endpoint [RFC7009]."
-requirement = "The metadata names the revocation endpoint janiform serves; /revoke is routed but not advertised"
+requirement = "The metadata names the revocation endpoint janiform serves"
 level = "OPTIONAL"
 applies = "yes"
 decisions = ["D12"]
 code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::issuer_router"]
 test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
-# If revocation_endpoint is advertised, RFC8414-2-revocation-auth-methods and
-# -revocation-auth-signing-algs become not met as they stand: omitted, the methods default
-# to client_secret_basic, which /revoke refuses (src/token.rs::authenticate), and no
-# algorithm list says EdDSA. tests/token_endpoint.rs asserts the absence today.
-status = "not met"
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = "Lain"
+checked_by = ""
 
 [[row]]
 id = "RFC8414-2-revocation-auth-methods"
@@ -390,13 +386,13 @@ requirement = "The metadata may list the revocation endpoint's client authentica
 level = "OPTIONAL"
 applies = "yes"
 decisions = []
-code = ["src/token.rs::revocation", "src/token.rs::authenticate"]
-test = []
-# Met only while revocation_endpoint is unadvertised: then no client reads the default.
-# See RFC8414-2-revocation-endpoint.
+code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::revocation", "src/token.rs::authenticate"]
+test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set", "tests/revoke.rs::a_confidential_client_revokes_with_its_assertion", "tests/revoke.rs::revoking_a_refresh_token_revokes_its_grant_and_every_token_in_it"]
+# Both listed methods are exercised at /revoke: private_key_jwt by the second test, none
+# by the third.
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = "Lain"
+checked_by = ""
 
 [[row]]
 id = "RFC8414-2-revocation-auth-signing-algs"
@@ -406,12 +402,11 @@ requirement = "The metadata may list the algorithms accepted for client assertio
 level = "OPTIONAL"
 applies = "yes"
 decisions = []
-code = ["src/token.rs::revocation", "src/token.rs::authenticate"]
-test = []
-# Met only while revocation_endpoint is unadvertised. See RFC8414-2-revocation-endpoint.
+code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::revocation", "src/token.rs::authenticate"]
+test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set", "tests/revoke.rs::a_confidential_client_revokes_with_its_assertion"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = "Lain"
+checked_by = ""
 
 [[row]]
 id = "RFC8414-2-revocation-auth-signing-present"
@@ -422,11 +417,10 @@ level = "MUST"
 applies = "yes"
 decisions = []
 code = ["src/issuer.rs::AuthorizationServer::metadata"]
-test = []
-# Vacuous today: no revocation methods are listed, so the condition never holds.
+test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = "Lain"
+checked_by = ""
 
 [[row]]
 id = "RFC8414-2-revocation-auth-signing-none"
@@ -437,11 +431,11 @@ level = "MUST NOT"
 applies = "yes"
 decisions = []
 code = ["src/issuer.rs::AuthorizationServer::metadata", "src/token.rs::authenticate"]
-test = []
-# No list is published; /revoke refuses any assertion algorithm but EdDSA.
+test = ["tests/token_endpoint.rs::the_metadata_lists_the_token_endpoint_and_the_key_set"]
+# The list is ["EdDSA"], the one assertion algorithm /revoke accepts.
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = "Lain"
+checked_by = ""
 
 [[row]]
 id = "RFC8414-2-introspection-endpoint"
@@ -787,7 +781,7 @@ code = ["src/issuer.rs::AuthorizationServer::metadata"]
 test = ["src/issuer/round_trip.rs::the_metadata_leaves_out_scopes_supported_when_no_scope_is_declared"]
 status = "met"
 read_by = "Taliesin (builder)"
-checked_by = ""
+checked_by = "Lain"
 
 # ----- 3.3 Authorization Server Metadata Validation -----
 

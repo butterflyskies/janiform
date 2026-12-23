@@ -16,13 +16,16 @@
 mod common;
 
 use common::audit::{required, Decide, Sink};
-use common::authorize::{whoami_with, Opts, CONFIDENTIAL_ID};
-use common::refresh::{
-    post_revoke, refresh, refused, revoke, revoke_form, revoked_answer, setup, tokens, web_grant,
-    DESKTOP, WEB,
+use common::authorize::{
+    code_for, redeem_form, verifier, whoami_with, Opts, Req, CONFIDENTIAL_ID, CONFIDENTIAL_REDIRECT,
 };
+use common::refresh::{
+    post_revoke, refresh, refresh_form, refused, revoke, revoke_form, revoked_answer, setup,
+    tokens, web_grant, with_assertion, DESKTOP, WEB,
+};
+use common::token::post_token;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use ed25519_dalek::Signer as _;
@@ -136,6 +139,50 @@ async fn revoking_an_access_token_refuses_that_token_only() {
     assert_eq!(whoami_with(&s.h, &first.access).await, Err(401));
     let second = tokens(&refresh(&s.h.router, WEB, &first.refresh).await);
     assert!(whoami_with(&s.h, &second.access).await.is_ok());
+}
+
+/// A confidential client revokes with its assertion, `private_key_jwt`,
+/// which the metadata lists for this endpoint beside `none` (RFC 8414,
+/// section 2): its grant no longer refreshes.
+#[tokio::test]
+async fn a_confidential_client_revokes_with_its_assertion() {
+    // Invariants 21 and 22.
+    let mut s = setup(Opts::default()).await;
+    let v = verifier(1);
+    let req = Req::new(CONFIDENTIAL_ID, CONFIDENTIAL_REDIRECT, &v).scope("notes:read");
+    let code = code_for(&s.h, &mut s.b, &req).await;
+    let now =
+        s.h.clock
+            .now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+    let redeem = redeem_form(
+        CONFIDENTIAL_ID,
+        &code,
+        Some(CONFIDENTIAL_REDIRECT),
+        Some(&v),
+        None,
+    );
+    let first = tokens(&post_token(&s.h.router, &with_assertion(redeem, "r1", now), &[]).await);
+    assert!(whoami_with(&s.h, &first.access).await.is_ok());
+    let form = with_assertion(
+        revoke_form(CONFIDENTIAL_ID, &first.refresh, None),
+        "r2",
+        now,
+    );
+    revoked_answer(&post_revoke(&s.h.router, &form, &[]).await);
+    assert_eq!(whoami_with(&s.h, &first.access).await, Err(401));
+    let again = with_assertion(
+        refresh_form(CONFIDENTIAL_ID, &first.refresh, None, None),
+        "r3",
+        now,
+    );
+    refused(
+        &post_token(&s.h.router, &again, &[]).await,
+        400,
+        "invalid_grant",
+    );
 }
 
 /// Another client's tokens are left as they were: `desktop` revoking
