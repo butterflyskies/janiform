@@ -1573,9 +1573,10 @@ rule ends it.
    that resource is configured. A request with none, several or an
    unconfigured one is refused with `invalid_target`.
 5. `exp − iat` equals the configured access token lifetime, and `iat` is
-   the host clock at the start of the issuance, before the grant's or
-   subject's record is written, so `exp` + 60 s is never past the
-   `live_until` written there (#245).
+   the earlier of two readings of the host clock: the one the `live_until`
+   of the grant's or subject's record was counted from, and the one before
+   the key ring's successful load. So `exp` + 60 s is never past that
+   `live_until` (#245).
 6. A token's scope is within the declaration, within what the client may
    have, and within what was requested (or the default); a refreshed
    token's scope is within the grant's.

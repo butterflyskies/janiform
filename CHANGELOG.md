@@ -1221,10 +1221,10 @@ janiform from its repository, before `0.1.0`.
   token's `exp` once it is signed, in whole seconds rounded down and at
   least 1, so it is often one less than the access token lifetime (#234).
   A token that has expired by then is not answered: the request gets a
-  500, recorded as `Error` with the reason `expired`. `iat` is the host
-  clock before the grant's or subject's record is written, so `exp` + 60 s
-  is within the `live_until` written there however long the issuance takes
-  (#245).
+  500, recorded as `Error` with the reason `expired`. `iat` is the
+  earlier of the reading the grant's or subject's `live_until` was counted
+  from and the one before the key ring's load, so `exp` + 60 s is within
+  that `live_until` however long the issuance takes (#245).
 - `GrantStore` gains a required method, `add_consent_scopes(issuer,
   subject, client, resource, scope)` (#74): in one step, the consent
   then holds every name it held and every name of `scope`, each once.

@@ -155,9 +155,9 @@ it are still live.
   attempt and retries from a fresh `load()`, so it never signs from an
   over-budget snapshot. The budget is not needed for retention; it stops
   a signer using a key dropped for compromise within 30 s. It bounds the
-  age of the ring, not of `iat`: that is the reading the record's
-  `live_until` was counted from (D12a, #245), so after a slow issuance or
-  a retry it can be older than 30 s, and older than the key that signs. No
+  age of the ring, not of `iat`: that is the earlier of the clock at
+  `load()` and the reading the record's `live_until` was counted from
+  (D12a, #245), so after a slow issuance or a retry it can be older than 30 s, and older than the key that signs. No
   validator compares `iat` with either. The token is then shorter-lived,
   and one that has expired once it is signed is not answered (#234).
 - **The publish lead does not guarantee preloading** (Janus). A
