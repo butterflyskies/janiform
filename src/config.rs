@@ -8,7 +8,10 @@ use std::time::Duration;
 pub struct ProviderConfig {
     /// The issuer identifier. Discovery reads
     /// `{issuer_url}/.well-known/openid-configuration`, and ID tokens must
-    /// name exactly this issuer.
+    /// name exactly this issuer. An `https` URL, or an `http` one whose
+    /// host is loopback (`localhost`, `127.0.0.0/8` or `[::1]`), for
+    /// development; discovery refuses any other. With an `https` issuer,
+    /// no request to the provider goes over plain `http`.
     pub issuer_url: String,
     /// The client id this app is registered under.
     pub client_id: String,

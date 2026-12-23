@@ -217,7 +217,7 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
 /// in `127.0.0.0/8`, or `::1`. Parsing has already lowercased a domain and
 /// turned numeric hosts into addresses; no other name, such as
 /// `localhost.example.com`, counts.
-fn is_loopback(host: &Host<&str>) -> bool {
+pub(crate) fn is_loopback(host: &Host<&str>) -> bool {
     match host {
         Host::Domain(d) => *d == "localhost",
         Host::Ipv4(a) => a.is_loopback(),

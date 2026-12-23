@@ -36,6 +36,7 @@ use crate::pending::{
     PendingSecret, PendingStore, PendingTake,
 };
 use crate::principal::{IssuerId, Principal, SessionId, SubjectId};
+use crate::resource::is_loopback;
 use crate::session::{SessionDigest, SessionRecord, SessionStore};
 
 /// The cookie that binds a login attempt to the browser that started it.
@@ -115,9 +116,9 @@ impl ConsentRoutes {
 /// itself is unusable.
 #[derive(Debug, thiserror::Error)]
 pub enum OidcError {
-    /// `issuer_url` or `redirect_url` is not a valid URL, or a resource
-    /// URI is not one a resource server can be named by (ADR-0010,
-    /// ADR-0011).
+    /// `issuer_url` or `redirect_url` is not a valid URL, `issuer_url` is
+    /// `http` with a host that is not loopback, or a resource URI is not
+    /// one a resource server can be named by (ADR-0010, ADR-0011).
     #[error("invalid {field}: {reason}")]
     InvalidUrl {
         /// Which [`ProviderConfig`] field.
@@ -238,21 +239,41 @@ pub(crate) fn log_auth_time_claim(max_auth_age: Option<Duration>, claim: AuthTim
     }
 }
 
-/// The configured issuer as an [`IssuerUrl`].
+/// The configured issuer as an [`IssuerUrl`]: an `https` URL, or an `http`
+/// one whose host is loopback, as a resource URI may be (OpenID Connect
+/// Discovery 1.0, section 7.1). Over plain `http` anyone on the path could
+/// answer discovery with keys of their own.
 pub(crate) fn issuer_url(provider: &ProviderConfig) -> Result<IssuerUrl, OidcError> {
-    IssuerUrl::new(provider.issuer_url.clone()).map_err(|e| OidcError::InvalidUrl {
+    let invalid = |reason: String| OidcError::InvalidUrl {
         field: "issuer_url",
-        reason: e.to_string(),
-    })
+        reason,
+    };
+    let issuer = IssuerUrl::new(provider.issuer_url.clone()).map_err(|e| invalid(e.to_string()))?;
+    let url = issuer.url();
+    match url.scheme() {
+        "https" => Ok(issuer),
+        "http" if url.host().is_some_and(|h| is_loopback(&h)) => Ok(issuer),
+        _ => Err(invalid(
+            "an issuer uses https, or http only with a loopback host \
+             (localhost, 127.0.0.0/8 or [::1])"
+                .into(),
+        )),
+    }
 }
 
 /// The HTTP client every request to the provider goes through: discovery,
-/// the token exchange and key set fetches.
-pub(crate) fn provider_client(provider: &ProviderConfig) -> Result<reqwest::Client, OidcError> {
+/// the token exchange and key set fetches. With an `https` issuer it sends
+/// nothing over plain `http`, whatever endpoints the discovery document
+/// names; only a loopback `http` issuer's may be `http`.
+pub(crate) fn provider_client(
+    provider: &ProviderConfig,
+    issuer: &IssuerUrl,
+) -> Result<reqwest::Client, OidcError> {
     // Redirects are never followed: a token endpoint that redirects could
     // otherwise send the authorization code somewhere else.
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .https_only(issuer.url().scheme() == "https")
         .connect_timeout(provider.connect_timeout)
         .timeout(provider.request_timeout)
         .build()
@@ -377,7 +398,7 @@ impl Oidc {
                 field: "redirect_url",
                 reason: e.to_string(),
             })?;
-        let http = provider_client(provider)?;
+        let http = provider_client(provider, &issuer_url)?;
         let metadata = discover(issuer_url, &http).await?;
         if metadata.token_endpoint().is_none() {
             return Err(OidcError::NoTokenEndpoint);
@@ -991,7 +1012,9 @@ mod tests {
     use http::{header, Request, StatusCode};
     use tower::ServiceExt;
 
-    use super::{supports_s256, ConsentRoutes, Oidc, LOGIN_COOKIE};
+    use super::{
+        issuer_url, provider_client, supports_s256, ConsentRoutes, Oidc, OidcError, LOGIN_COOKIE,
+    };
     use crate::{AuditMode, MemorySessionStore, ProviderConfig, SystemClock};
 
     use super::test_dex as dex;
@@ -1005,6 +1028,60 @@ mod tests {
         assert!(supports_s256(Some(&s(&["plain", "S256"]))));
         assert!(!supports_s256(Some(&s(&["plain"]))));
         assert!(!supports_s256(Some(&s(&[]))));
+    }
+
+    fn upstream(issuer: &str) -> ProviderConfig {
+        ProviderConfig::new(issuer, "app", "https://app.test/auth/callback")
+    }
+
+    #[test]
+    fn an_http_issuer_is_accepted_only_on_a_loopback_host() {
+        for ok in [
+            "https://idp.test",
+            "https://idp.test/realms/a",
+            "http://localhost:5556/dex",
+            "http://127.0.0.1:5556/dex",
+            "http://[::1]:5556/dex",
+        ] {
+            assert!(issuer_url(&upstream(ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://idp.test",
+            "http://localhost.idp.test/dex",
+            "http://10.0.0.1:5556/dex",
+            "ftp://127.0.0.1/dex",
+            "not a url",
+        ] {
+            assert!(
+                matches!(
+                    issuer_url(&upstream(bad)),
+                    Err(OidcError::InvalidUrl {
+                        field: "issuer_url",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    /// The endpoints come from the discovery document, so an `https`
+    /// issuer's client refuses an `http` one before it connects. A
+    /// loopback `http` issuer's client reaches the same listener.
+    #[tokio::test]
+    async fn the_client_of_an_https_issuer_sends_nothing_over_http() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let client = |issuer: &str| {
+            let provider = upstream(issuer);
+            provider_client(&provider, &issuer_url(&provider).unwrap()).unwrap()
+        };
+        let refused = client("https://idp.test").get(&endpoint).send().await;
+        assert!(refused.unwrap_err().is_builder());
+        let sent = tokio::spawn(client("http://127.0.0.1:5556").get(&endpoint).send());
+        let connected = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+        assert!(connected.unwrap().is_ok());
+        sent.abort();
     }
 
     /// Runs one login through Dex. When `expect_nonce` is given, the pending

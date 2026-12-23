@@ -1269,7 +1269,7 @@ level = "MUST"
 applies = "yes"
 decisions = []
 code = ["src/oidc.rs::discover"]
-test = []
+test = ["tests/oidc_negative.rs::a_provider_that_names_another_issuer_is_refused"]
 status = "met"
 read_by = "Taliesin (builder)"
 checked_by = "Lain"
@@ -1348,10 +1348,9 @@ applies = "yes"
 decisions = []
 code = []
 test = []
-# Not met while OIDCDisc-7.1-confidentiality is.
-status = "not met"
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = "Lain"
+checked_by = ""
 
 # ----- 7 Security Considerations -----
 
@@ -1393,13 +1392,12 @@ level = "MUST"
 applies = "yes"
 decisions = []
 code = ["src/oidc.rs::issuer_url", "src/oidc.rs::provider_client"]
-test = []
-# An http upstream issuer is accepted: issuer_url has no scheme check and provider_client
-# sets no https_only, unlike src/issuer.rs::check_issuer and the CIMD transport. The tests
-# discover over plain http, so a fix wants CIMD's loopback allowance.
-status = "not met"
+test = ["src/oidc.rs::an_http_issuer_is_accepted_only_on_a_loopback_host", "src/oidc.rs::the_client_of_an_https_issuer_sends_nothing_over_http"]
+# The one exception is an http issuer on a loopback host, for development: nothing leaves
+# the machine unless that issuer's own document names an http endpoint elsewhere.
+status = "met"
 read_by = "Taliesin (builder)"
-checked_by = "Lain"
+checked_by = ""
 
 [[row]]
 id = "OIDCDisc-7.1-cert-check"

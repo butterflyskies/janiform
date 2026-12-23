@@ -6,6 +6,16 @@ release has to change.
 
 ## Unreleased
 
+### Breaks
+
+- `ProviderConfig::issuer_url` must be `https`, or `http` with a loopback
+  host (`localhost`, `127.0.0.0/8` or `[::1]`) (janiform#102; OpenID
+  Connect Discovery 1.0, section 7.1). Discovery refuses any other with
+  `OidcError::InvalidUrl`. With an `https` issuer, discovery, the token
+  exchange and key set fetches also refuse an `http` endpoint the
+  provider's document names. A host that reaches its provider over plain
+  `http` on another machine or container has to put TLS in front of it.
+
 ## 0.1.0
 
 The first public release, on crates.io.

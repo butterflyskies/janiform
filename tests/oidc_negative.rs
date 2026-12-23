@@ -10,7 +10,9 @@ mod common;
 use common::fake_idp::{FakeIdp, Mode, APP_SECRET, CLIENT_ID, REDIRECT_URL, SUBJECT};
 use common::{app_with, App, Browser};
 use http::StatusCode;
-use janiform::ProviderConfig;
+use janiform::{
+    AuditMode, Config, Janiform, MemorySessionStore, OidcError, ProtectedResource, ProviderConfig,
+};
 
 async fn setup() -> (FakeIdp, App) {
     let idp = FakeIdp::start().await;
@@ -33,6 +35,47 @@ async fn control_a_correct_token_signs_in() {
     let mut b = Browser::default();
     assert_eq!(login(&idp, &app, &mut b).await, StatusCode::SEE_OTHER);
     assert_eq!(b.whoami(&app).await, Ok(SUBJECT.to_string()));
+}
+
+/// The discovery document must name the configured issuer exactly (OpenID
+/// Connect Discovery 1.0, section 4.3). Each spelling here reaches the same
+/// provider, whose document names `idp.issuer`, and is refused for sign-in
+/// and for a resource server alike.
+#[tokio::test]
+async fn a_provider_that_names_another_issuer_is_refused() {
+    let idp = FakeIdp::start().await;
+    let host = |issuer: &str| {
+        Janiform::new(
+            Config {
+                provider: ProviderConfig::new(issuer, CLIENT_ID, REDIRECT_URL),
+                session_ttl: common::SESSION_TTL,
+            },
+            std::sync::Arc::new(MemorySessionStore::default()),
+            AuditMode::DiagnosticOnly,
+        )
+        .unwrap()
+    };
+    let resource = ProtectedResource::new("https://app.test/mcp");
+    let good = host(&idp.issuer);
+    assert!(good.routes().await.is_ok());
+    assert!(good.resource_server(&resource).await.is_ok());
+    for other in [
+        format!("{}/", idp.issuer),
+        idp.issuer.replace("127.0.0.1", "127.1"),
+    ] {
+        let jf = host(&other);
+        for err in [
+            jf.routes().await.err(),
+            jf.resource_server(&resource).await.err(),
+        ] {
+            // `openidconnect`'s text for the comparison, so a failed
+            // connection does not pass for it.
+            assert!(
+                matches!(&err, Some(OidcError::Discovery(why)) if why.contains("unexpected issuer")),
+                "{other}: {err:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

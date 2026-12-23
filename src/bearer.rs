@@ -284,7 +284,7 @@ impl Bearer {
         challenges: Challenges,
     ) -> Result<Self, OidcError> {
         let issuer = issuer_url(provider)?;
-        let http = provider_client(provider)?;
+        let http = provider_client(provider, &issuer)?;
         let metadata = discover(issuer, &http).await?;
         Ok(Self {
             keys: KeySource::Remote {

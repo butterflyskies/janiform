@@ -995,8 +995,9 @@ impl Janiform {
     ///
     /// # Errors
     ///
-    /// [`OidcError::InvalidUrl`] when `issuer_url` is not a valid URL, or
-    /// the resource URI is not one [`ProtectedResource::new`] describes; [`OidcError::InvalidScope`]
+    /// [`OidcError::InvalidUrl`] when `issuer_url` is not one
+    /// [`ProviderConfig::issuer_url`] describes, or the resource URI is not
+    /// one [`ProtectedResource::new`] describes; [`OidcError::InvalidScope`]
     /// when the required scope is not one scope token or is
     /// `offline_access`; [`OidcError`] when discovery fails. With an
     /// authorization server: [`OidcError::InvalidUrl`] when the resource is
