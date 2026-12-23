@@ -429,7 +429,7 @@ here weakens what a refusal, a forged logout or a full table may change.
     token that passes every check of 34 but whose `scope` string lacks the
     required scope as a whole entry (403). The scope check runs last and
     outside the refetch precheck. Every principal layer removes a
-    challenge it did not set, as it removes a `Principal`; cookie mode
+    challenge it did not set, as it removes a `VerifiedPrincipal`; cookie mode
     answers a bare 401. The metadata (`resource` verbatim, the configured
     issuer, `bearer_methods_supported: ["header"]`, the scope if any) is
     served only at the metadata URL's path: the well-known path followed

@@ -96,7 +96,7 @@ pre-registered clients (ADR-0016), the lifetimes, the clock, the audit
 sink, and optionally a consent renderer (D14). Janiform owns the protocol,
 the order of checks, issuance, rotation and the audit records of its own
 decisions. As elsewhere, no OAuth or OIDC type appears in the
-application-facing API: handlers still receive a `Principal`.
+application-facing API: handlers still receive a `VerifiedPrincipal`.
 
 **Where things are mounted** (**Decided (D19)**). The
 authorization server has one issuer, an `https` URL the host configures.
@@ -957,7 +957,7 @@ names. An external issuer cannot name a configured upstream and claim
 its users, because external mode never reads the claim.
 
 All three kinds of credential, a cookie session, an ID token at login
-(ADR-0005) and an access token, end in a verified `Principal`, and the
+(ADR-0005) and an access token, end in a `VerifiedPrincipal`, and the
 same authorization checks run after that. They share crypto and parsing
 helpers, but the token profiles they accept stay distinct: the ID token
 path at the callback is deliberately separate from the access token path

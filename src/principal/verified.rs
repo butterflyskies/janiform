@@ -15,6 +15,12 @@ use super::Principal;
 /// its cookie, or a bearer access token that passed every check (ADR-0001,
 /// ADR-0010, ADR-0017).
 ///
+/// Use the caller extracted for the request in hand. The value is owned and
+/// can be cloned and kept, but [`Janiform::check`](crate::Janiform::check)
+/// does not revalidate the session or token behind it, nor tie a caller
+/// saved from one request to a later one: kept past its request, it may
+/// outlive the session that produced it.
+///
 /// The path is [`PrincipalLayer`](crate::PrincipalLayer), which attaches
 /// one to the request, then this type's extractor, which hands it to the
 /// handler or answers with a [`PrincipalRejection`](crate::PrincipalRejection),
