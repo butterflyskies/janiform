@@ -83,22 +83,82 @@ edit. Your app enforces the decision and records what actually happened.
 
 ## Protect a route
 
-**The layer identifies the caller. The extractor or guard requires one.**
-A layer alone leaves a route public. Take `VerifiedPrincipal` in a protected
-handler, or use `require_principal()` for a whole subtree, including a
-nested service that doesn't know about Janiform. Only Janiform's layers
-make a `VerifiedPrincipal`, and `check` takes nothing else as the caller.
-A `Principal` you build yourself names someone, such as a note's owner in
-the facts, but doesn't compile as a caller.
+Take the notes app from the opening. Each note has a public read link
+and an **Edit** button. Alice and Bob are two users of the app. Four
+requests show what each part of Janiform does.
+
+### 1. Alice opens the link signed out
+
+Alice can still read the note. The app wraps its router in Janiform's
+*layer*, `jf.layer()`. The layer looks for a caller on every request.
+When the layer finds a live session, the layer attaches the caller to
+the request. When the layer finds none, the layer attaches nothing and
+lets the request through. The read handler doesn't ask for a caller, so
+the read handler serves Alice signed out.
+
+> **A layer alone leaves a route public.** The layer identifies a
+> caller. Only the extractor or the guard, below, requires one.
+
+### 2. Alice clicks Edit
+
+The edit handler takes a `VerifiedPrincipal` argument. Axum fills that
+argument with Janiform's *extractor* before the handler runs. Signed
+out, Alice gets 401 Unauthorized, and the edit handler doesn't run.
+Signed in, Alice reaches the edit handler, and she can edit her own
+note. The app checks that she owns the note before it lets her edit.
+
+A `VerifiedPrincipal` names Alice by *issuer* and *subject*. The issuer
+is the identity provider that vouched for Alice. The subject is the id
+that provider gave her. Janiform uses the issuer **and** subject to
+identify the caller in Cedar. A matching username alone is not enough.
+
+### 3. Bob clicks Edit on Alice's note
+
+Bob signs in, and his login is good. Bob doesn't own the note, so the
+app refuses the edit with 403 Forbidden. Three questions decide the
+request:
+
+- **Who's asking?** Janiform verifies Bob's login. That check is
+  *authentication*. The `VerifiedPrincipal` the edit handler receives
+  says Bob.
+- **Whose note is it?** The app looks up the note's owner in its own
+  records: Alice. The app names Alice with a plain `Principal`, one the
+  app builds to name someone in the facts, through `Facts::entity_of`.
+- **Can Bob edit Alice's note?** The app calls Janiform's `check` with
+  Bob as the caller and Alice as the owner. The owner-only policy in
+  [Try it](#try-it) says no. That check is *authorization*.
+
+Janiform does the authentication. The app writes the authorization as
+Cedar policy, and the app enforces the decision that `check` returns.
+Only Janiform's layers make a `VerifiedPrincipal`, and `check` takes
+nothing else as the caller. A `Principal` verifies nothing, so a
+`Principal` doesn't compile as a caller.
+
+### 4. An MCP client calls `edit_note`
+
+The app also serves its tools, `edit_note` among them, from an MCP
+service. The *guard*, `require_principal()`, puts every tool behind the
+same sign-in requirement, with no change to the MCP service. The guard
+refuses any request that carries no `VerifiedPrincipal`, with the
+extractor's own response. The MCP client presents a bearer access token
+instead of a cookie. The bearer layer, `rs.layer()`, verifies the token
+and attaches a `VerifiedPrincipal` for the token's subject, under an
+issuer Janiform is configured to trust. A bearer principal has no
+session ([ADR-0017](docs/adr/0017-principal-of-an-issued-token.md)).
+The `edit_note` tool calls `check` with that caller, and the same edit
+policy decides.
+
+> **A guard alone lets any signed-in caller in.** The guard can turn
+> away an anonymous request. The guard can't tell whose note Bob is
+> editing. `edit_note` must still call `check` and refuse to edit
+> Alice's note for Bob.
+
+### What to mount
 
 | Entry point | What to mount | What the caller presents |
 |---|---|---|
 | [Browser sign-in](docs/sign-in-diagrams.md) | `jf.routes().await?` under your auth path and `jf.layer()` around the router | A live session after OpenID Connect sign-in with PKCE (S256) |
 | [MCP resource server](docs/adr/0010-bearer-resource-server-mode.md) | `rs.layer()` around the protected subtree and `rs.metadata()` at the root outside the guard | A signed JWT access token for this resource in the `Authorization: Bearer` header |
-
-Janiform uses the issuer **and** subject to identify the caller in
-Cedar. A matching username alone is not enough. A bearer principal
-has no session ([ADR-0017](docs/adr/0017-principal-of-an-issued-token.md)).
 
 For example, given a configured `Janiform` handle `jf` and your own
 Tower service `mcp_service`, mount the bearer endpoint like this:
