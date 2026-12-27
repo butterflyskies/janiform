@@ -134,6 +134,15 @@ Only Janiform's layers make a `VerifiedPrincipal`, and `check` takes
 nothing else as the caller. A `Principal` verifies nothing, so a
 `Principal` doesn't compile as a caller.
 
+<details open>
+<summary>Editing Alice’s note (19-second screencast)</summary>
+
+![Anyone can read the note. A signed-out edit gets 401. Alice saves her edit. Bob gets 403 and her edit stays.](docs/notes.gif)
+
+[Replay the screencast](docs/notes.gif)
+
+</details>
+
 ### 4. An MCP client calls `edit_note`
 
 The app also serves its tools, `edit_note` among them, from an MCP
