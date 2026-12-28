@@ -11,12 +11,13 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
-use openidconnect::core::{CoreEdDsaPrivateSigningKey, CoreJsonWebKey, CoreJwsSigningAlgorithm};
+use openidconnect::core::{CoreEdDsaPrivateSigningKey, CoreJwsSigningAlgorithm};
 use openidconnect::PrivateSigningKey as _;
 use rand::TryRngCore as _;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
+use crate::bearer::verify_ed25519_strict;
 use crate::BoxFut;
 
 pub(crate) mod contract;
@@ -44,6 +45,17 @@ impl SigningAlgorithm {
             SigningAlgorithm::Ed25519 => "EdDSA",
         }
     }
+
+    /// Whether a token signed by a key of this algorithm may have `alg` in
+    /// its header.
+    pub(crate) fn accepts(self, alg: &str) -> bool {
+        alg == self.name()
+    }
+
+    /// Whether any algorithm janiform has keys for accepts `alg`.
+    pub(crate) fn any_accepts(alg: &str) -> bool {
+        [SigningAlgorithm::Ed25519].iter().any(|a| a.accepts(alg))
+    }
 }
 
 /// The public half of a [`SigningKey`], with its key id: what is published,
@@ -62,7 +74,7 @@ enum PublicMaterial {
 }
 
 impl PublicKey {
-    fn ed25519(public: ed25519_dalek::VerifyingKey) -> Self {
+    pub(crate) fn ed25519(public: ed25519_dalek::VerifyingKey) -> Self {
         Self {
             kid: thumbprint(&ed25519_x(&public)),
             material: PublicMaterial::Ed25519(public),
@@ -77,6 +89,14 @@ impl PublicKey {
     pub(crate) fn algorithm(&self) -> SigningAlgorithm {
         match self.material {
             PublicMaterial::Ed25519(_) => SigningAlgorithm::Ed25519,
+        }
+    }
+
+    /// Whether `signature` is this key's signature of `input`. Ed25519 is
+    /// checked with `verify_strict` (D32).
+    pub(crate) fn verifies(&self, input: &[u8], signature: &[u8]) -> bool {
+        match &self.material {
+            PublicMaterial::Ed25519(public) => verify_ed25519_strict(public, input, signature),
         }
     }
 
@@ -193,11 +213,6 @@ impl SigningKey {
     /// The public half as a published JWK ([`PublicKey::jwk`]).
     pub(crate) fn public_jwk(&self) -> serde_json::Value {
         self.public.jwk()
-    }
-
-    /// The public half as the validator reads it.
-    pub(crate) fn verification_key(&self) -> CoreJsonWebKey {
-        serde_json::from_value(self.public_jwk()).expect("a written-out OKP JWK parses")
     }
 
     /// The signature of `input` with this key, by its own algorithm.

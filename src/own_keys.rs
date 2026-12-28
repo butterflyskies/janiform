@@ -35,11 +35,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwapOption;
-use openidconnect::core::CoreJsonWebKeySet;
 
 use crate::clock::Clock;
-use crate::jwks::holds;
-use crate::keys::{KeyRing, SigningKeyStore};
+use crate::keys::{KeyRing, PublicKey, SigningKeyStore};
 
 /// The last attempt of each kind of reload, on the host clock.
 #[derive(Default)]
@@ -52,7 +50,7 @@ struct Attempts {
 
 /// One loaded copy of the published keys.
 struct Snapshot {
-    set: Arc<CoreJsonWebKeySet>,
+    set: Arc<[PublicKey]>,
     /// The ring's generation: the copy only moves forward in it.
     generation: u64,
     /// The monotonic reading when it was loaded.
@@ -92,14 +90,14 @@ impl OwnKeys {
     /// A copy holding `set`, loaded now, over an empty store: for a test of
     /// a key no ring could publish, such as a small-order public key (D32).
     #[cfg(test)]
-    pub(crate) fn holding(set: CoreJsonWebKeySet, clock: &Arc<dyn Clock>) -> Self {
+    pub(crate) fn holding(set: Vec<PublicKey>, clock: &Arc<dyn Clock>) -> Self {
         let own = Self::new(
             Arc::new(crate::keys::MemorySigningKeyStore::default()),
             Duration::from_secs(60),
             Duration::from_secs(3600),
         );
         own.snapshot.store(Some(Arc::new(Snapshot {
-            set: Arc::new(set),
+            set: set.into(),
             generation: 0,
             loaded_at: clock.monotonic(),
         })));
@@ -120,7 +118,7 @@ impl OwnKeys {
     /// it.
     pub(crate) fn take(&self, ring: &KeyRing, clock: &Arc<dyn Clock>) -> bool {
         let fresh = Arc::new(Snapshot {
-            set: Arc::new(published(ring)),
+            set: ring.keys().iter().map(|k| k.public().clone()).collect(),
             generation: ring.generation(),
             loaded_at: clock.monotonic(),
         });
@@ -166,7 +164,7 @@ impl OwnKeys {
     /// The copy to verify against, reloaded first when it is half its
     /// deadline old or more, or `None` when it is past its deadline: then
     /// every token is refused.
-    pub(crate) async fn fresh(&self, clock: &Arc<dyn Clock>) -> Option<Arc<CoreJsonWebKeySet>> {
+    pub(crate) async fn fresh(&self, clock: &Arc<dyn Clock>) -> Option<Arc<[PublicKey]>> {
         let due = self.age(clock).is_none_or(|age| age >= self.deadline / 2);
         if due {
             // A request never waits behind a reload another request is
@@ -208,7 +206,7 @@ impl OwnKeys {
             own.snapshot
                 .load()
                 .as_ref()
-                .is_some_and(|s| holds(&s.set, kid))
+                .is_some_and(|s| key_named(&s.set, kid).is_some())
         };
         // Both `held` checks below matter only on a multi-thread runtime,
         // where another request's reload can bring `kid` in between the
@@ -229,7 +227,7 @@ impl OwnKeys {
     }
 
     /// The copy as it is, for the key lookup after a refresh.
-    pub(crate) fn current(&self) -> Option<Arc<CoreJsonWebKeySet>> {
+    pub(crate) fn current(&self) -> Option<Arc<[PublicKey]>> {
         self.snapshot.load().as_ref().map(|s| s.set.clone())
     }
 
@@ -241,9 +239,10 @@ impl OwnKeys {
     }
 }
 
-/// The ring's published keys, as the validator reads them.
-fn published(ring: &KeyRing) -> CoreJsonWebKeySet {
-    CoreJsonWebKeySet::new(ring.keys().iter().map(|k| k.verification_key()).collect())
+/// The key of `set` with id `kid`. A ring holds no key id twice
+/// ([`KeyRing::checked`]), so there is at most one.
+pub(crate) fn key_named<'s>(set: &'s [PublicKey], kid: &str) -> Option<&'s PublicKey> {
+    set.iter().find(|key| key.kid() == kid)
 }
 
 #[cfg(test)]
@@ -251,13 +250,16 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
-    use super::OwnKeys;
+    use super::{key_named, OwnKeys};
     use crate::clock::{Clock, ManualClock};
-    use crate::jwks::holds;
-    use crate::keys::{KeyRing, KeyState, MemorySigningKeyStore, SigningKey};
+    use crate::keys::{KeyRing, KeyState, MemorySigningKeyStore, PublicKey, SigningKey};
 
     fn t0() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)
+    }
+
+    fn holds(set: &[PublicKey], kid: &str) -> bool {
+        key_named(set, kid).is_some()
     }
 
     /// A reload brings in generation N+1, in which a compromise rotation
