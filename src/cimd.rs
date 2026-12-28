@@ -241,6 +241,7 @@ impl Cimd {
     pub(crate) fn client(&self, document: &document::Document) -> Registered {
         Registered {
             keys: Vec::new(),
+            jwt_svid: None,
             scopes: self.ceiling.scopes.clone(),
             resources: self.ceiling.resources.clone(),
             client_credentials: false,

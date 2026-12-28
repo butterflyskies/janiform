@@ -21,7 +21,8 @@ behaviour; the label follows main, not the ADR's status line.
 Baseline: main `cfb84bf`, with [ADR-0021][store-design] and
 [ADR-0019][sqlite-design] as merged there; the pending store in OP-05,
 OP-06 and OP-11 is read at main `9a990d6`, after
-[ADR-0024](adr/0024-pending-state-in-the-store.md) was built. Janiform is prerelease:
+[ADR-0024](adr/0024-pending-state-in-the-store.md) was built. OP-15
+reflects the JWT-SVID implementation in #253. Janiform is prerelease:
 there are no users until a live announcement and record explicitly change
 that status. A story here is not a release gate or a claim that a test passes.
 The gap map remains [issue #90][gap-map]; story ids are references, not a
@@ -412,18 +413,20 @@ token from a workload token.
 **Story:** As an integrator/operator, I need to know what janiform accepts
 from SPIFFE and how trust and credential rotation are maintained.
 
-**Decided, unbuilt:** janiform supports SPIFFE, a requirement the
-maintainer stated ([issue #96][spiffe-issue]).
+**Current contract:** A static service client can present a JWT-SVID
+for the client credentials grant. Register its exact SPIFFE ID and ask
+the workload agent for janiform's issuer as the only audience. Protect
+the form as a bearer credential. The host must supply authenticated
+trust updates and choose both a freshness limit and a maximum remaining
+SVID lifetime. A failed update does not extend the last good snapshot.
+An access token cannot outlive the SVID that authenticated its client.
 
-**Open:** no ADR decides what that support means. JWT-SVID authentication,
-X.509-SVID/mTLS, token issuance/exchange and acting as an identity issuer
-are different roles, not interchangeable meanings of “supports SPIFFE”.
-Choose the roles, SVID profiles, audience/identity mapping and
-trust-bundle rotation/failure contract. Existing `private_key_jwt` support
-is not evidence that issuer-signed JWT-SVID bearer tokens are accepted.
-No new issuer role is approved by listing it here.
+This does not implement X.509-SVID authentication, token exchange or
+SVID issuance. The host, not janiform, connects to the Workload API.
 
 **Evidence:** [issue #96][spiffe-issue],
+[ADR-0025](adr/0025-spiffe-workload-identity.md),
+[endpoint tests](../tests/spiffe.rs),
 [ADR-0016](adr/0016-client-registration-order.md),
 [SPIFFE JWT-SVID specification §7.1](https://github.com/spiffe/spiffe/blob/main/standards/JWT-SVID.md#71-replay-protection).
 

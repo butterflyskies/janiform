@@ -246,7 +246,10 @@ no consent, no refresh token.
 `POST {issuer}/token` with `grant_type=client_credentials`, `resource`,
 and optionally `scope`. Checks, in order:
 
-1. The client authenticates by `private_key_jwt` (RFC 7523 section 3,
+1. A static SPIFFE client sends its `client_id` and `janiform_jwt_svid`
+   instead of an assertion. Verify it under [ADR-0025](adr/0025-spiffe-workload-identity.md).
+   This client cannot use any other grant or authentication method.
+   Otherwise the service authenticates by `private_key_jwt` (RFC 7523 section 3,
    **Decided (D21)**) and is a registered service account. The request
    carries `client_assertion_type`
    `urn:ietf:params:oauth:client-assertion-type:jwt-bearer` and
@@ -283,7 +286,8 @@ and optionally `scope`. Checks, in order:
    The metadata advertises `token_endpoint_auth_methods_supported`
    `["private_key_jwt", "none"]` (`none` for public clients, from
    increment 3; increment 2 lists `private_key_jwt` alone, since no
-   public client exists yet) and, in
+   public client exists yet), plus `janiform_jwt_svid` only when enabled.
+   It lists in
    `token_endpoint_auth_signing_alg_values_supported`, the assertion
    algorithms accepted. **Decision for review (D33)**, proposed in
    increment 2: `EdDSA` (Ed25519) only, verified with `verify_strict`
@@ -629,9 +633,15 @@ lifetime, and `MemoryGrantStore` holds them in process memory.
 ### Revocation (increment 5)
 
 `POST {issuer}/revoke` (RFC 7009) with `token` and optionally
-`token_type_hint`. The client authenticates as at the token endpoint, and
-the metadata lists the endpoint with the same methods and assertion
-algorithms.
+`token_type_hint`. The endpoint accepts `private_key_jwt` (EdDSA)
+and `none` for public clients. Discovery lists these methods separately
+from those for the token endpoint.
+
+A client registered for `janiform_jwt_svid` cannot revoke its own token
+here. The host can call `Janiform::revoke_subject` with janiform's issuer
+and the OAuth client ID (not the SPIFFE ID). That revokes the subject's
+outstanding tokens, not the workload credential. To stop new logins too,
+withdraw the registration or its trust before revoking the subject.
 
 - A refresh token of this client: its grant is revoked, with every
   refresh token in it.
@@ -1648,7 +1658,12 @@ rule ends it.
 
 **Clients**
 
-23. A confidential client authenticates only by a `private_key_jwt`
+23. A confidential client authenticates only by its registered method.
+    A SPIFFE client presents a reusable JWT-SVID for its exact registered
+    identity and the issuer alone, under current host-supplied trust
+    (ADR-0025). Each successful authentication costs one issuance charge.
+    The issued access token cannot outlive the SVID. Other confidential
+    clients authenticate by a `private_key_jwt`
     assertion signed with one of its own registered keys, with `iss` =
     `sub` = its `client_id`, `aud` exactly the issuer and nothing else,
     `exp` present and within the maximum lifetime, and `jti` present. An

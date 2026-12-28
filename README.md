@@ -202,7 +202,8 @@ need [extra settings](docs/runbooks/keycloak.md) before they are accepted.
 
 - **Use an existing issuer or issue tokens yourself.** The optional
   [authorization server](docs/authorization-server.md) supports service
-  accounts using `private_key_jwt`, authorization codes with PKCE and
+  accounts using `private_key_jwt` or a [SPIFFE JWT-SVID](docs/adr/0025-spiffe-workload-identity.md),
+  authorization codes with PKCE and
   user consent, refresh token rotation and revocation.
 - **Know which algorithms it relies on.** Janiform signs its own access
   tokens with Ed25519, and that is the only choice today. By default a

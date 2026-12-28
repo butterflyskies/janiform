@@ -91,7 +91,7 @@ fn holder() -> impl Strategy<Value = Holder> {
                 upstream: upstream.into(),
                 grant: grant.into(),
             }),
-        1 => Just(Holder::Client),
+        1 => Just(Holder::Client { expires_by: None }),
     ]
 }
 
@@ -186,7 +186,7 @@ fn expected(c: &Case) -> Result<Map<String, Value>, Refused> {
             claims["jf_idp"] = json!(UPSTREAM);
             claims["jf_grant"] = json!(grant);
         }
-        Holder::Client => claims["sub"] = json!(c.client_id),
+        Holder::Client { .. } => claims["sub"] = json!(c.client_id),
     }
     match claims {
         Value::Object(m) => Ok(m),
@@ -309,7 +309,7 @@ async fn a_host_clock_before_the_epoch_refuses_issuance_as_a_clock_error() {
     ));
     let s = server(store);
     let req = TokenRequest {
-        holder: Holder::Client,
+        holder: Holder::Client { expires_by: None },
         client_id: "nightly-indexer".into(),
         resource: RESOURCE.into(),
         scope: vec![],
@@ -327,7 +327,7 @@ async fn the_oracle_refuses_a_token_signed_by_an_unpublished_key_or_for_another_
     ));
     let s = server(store.clone());
     let req = TokenRequest {
-        holder: Holder::Client,
+        holder: Holder::Client { expires_by: None },
         client_id: "nightly-indexer".into(),
         resource: RESOURCE.into(),
         scope: vec![],
@@ -394,7 +394,7 @@ async fn a_paused_signer_signs_from_its_snapshot_within_the_budget_and_rereads_p
                 inner.set(ring);
             }));
             let req = TokenRequest {
-                holder: Holder::Client,
+                holder: Holder::Client { expires_by: None },
                 client_id: "nightly-indexer".into(),
                 resource: RESOURCE.into(),
                 scope: vec![],
@@ -552,7 +552,7 @@ async fn one_reading_decides_whether_a_token_is_answered_and_for_how_long() {
         });
         let s = server(Arc::new(TestStore::default()));
         let req = TokenRequest {
-            holder: Holder::Client,
+            holder: Holder::Client { expires_by: None },
             client_id: "nightly-indexer".into(),
             resource: RESOURCE.into(),
             scope: vec![],
@@ -589,7 +589,7 @@ async fn iat_is_the_reading_the_record_was_given_or_an_earlier_one() {
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(at(T0)));
     let s = server(Arc::new(TestStore::default()));
     let req = TokenRequest {
-        holder: Holder::Client,
+        holder: Holder::Client { expires_by: None },
         client_id: "nightly-indexer".into(),
         resource: RESOURCE.into(),
         scope: vec![],

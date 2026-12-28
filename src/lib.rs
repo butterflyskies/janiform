@@ -106,6 +106,7 @@ mod resource;
 mod revocations;
 mod scopes;
 mod session;
+mod spiffe;
 // The value shapes the SQL stores share: compiled with either SQL store's
 // feature.
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
@@ -189,6 +190,7 @@ pub use session::{
     EndSessionsError, MemorySessionStore, SessionDigest, SessionRecord, SessionStore,
     SessionsEnded, StoreError, SESSION_KEPT_AFTER_EXPIRY,
 };
+pub use spiffe::{SpiffeError, SpiffeTrust};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
     SqliteConfig, SqliteError, SqliteGrantStore, SqlitePendingStore, SqlitePolicyStore,

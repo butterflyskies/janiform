@@ -1,11 +1,11 @@
-<!-- design-meta: status=proposed; last-updated=2026-12-17; phase=architecture -->
+<!-- design-meta: status=proposed; last-updated=2026-12-28; phase=architecture -->
 # ADR-0025: Authenticate a registered workload with a JWT-SVID
 
 ## Status
 
-Proposed for [#96](https://forgejo.svc.echoes/lacuna/janiform/issues/96).
-The maintainer has asked for SPIFFE support but has not yet chosen the
-role or credential. Nothing here enables a method or changes the shipped API.
+Implementation for review under [#96](https://forgejo.svc.echoes/lacuna/janiform/issues/96).
+The choices below describe the opt-in implementation, not a requirement
+for existing hosts. No Workload API transport is built into janiform.
 
 ## Context
 
@@ -47,7 +47,7 @@ client's permissions, limits and audit identity.
 
 ### Select the method before validating the credential
 
-Proposed private wire profile: a TLS-protected form POST with
+Private wire profile: a TLS-protected form POST with
 `grant_type=client_credentials`, `client_id=nightly-indexer`, exactly one
 `janiform_jwt_svid` field containing the compact JWT-SVID, and the usual
 `resource` and optional `scope`. The field selects only this method;
@@ -69,8 +69,9 @@ not hold a signing key. [RFC 7523 §3](https://www.rfc-editor.org/rfc/rfc7523.ht
 requires `iss` and, for client authentication, `sub` equal to the OAuth
 client ID. SPIFFE does not require `iss` and its `sub` is the SPIFFE ID.
 Do not use the JWT bearer assertion type or advertise this as an existing
-method. Leave discovery unchanged when disabled; agree a distinct method
-name and discovery contract before advertising the extension.
+method. Only when a client enables this grant does discovery add
+`janiform_jwt_svid` to `token_endpoint_auth_methods_supported`. It is not a
+revocation method or a signing algorithm for client assertions.
 
 ### Trust and rotation
 
@@ -81,9 +82,59 @@ fetches a URL from a request. For a full [SPIFFE bundle](https://github.com/spif
 retain only `use=jwt-svid` keys with key IDs. Neither the client's JWKS
 nor another domain's keys are candidates.
 
+There are two distinct inputs. Do not infer the source from a missing
+field in a key.
+
+- `SpiffeTrust::replace` takes bare domain names and full SPIFFE bundle
+  JSON strings. A key without `use=jwt-svid` cannot verify a credential.
+- `SpiffeTrust::replace_jwt_bundles` takes an authenticated
+  [FetchJWTBundles](https://github.com/spiffe/spiffe/blob/main/standards/SPIFFE_Workload_API.md)
+  response: trust-domain IDs like `spiffe://example.org` and JWKS bytes.
+  [SPIRE](https://github.com/spiffe/spire/blob/main/pkg/common/bundleutil/marshal.go)
+  omits `use` here. Only this JWT-only source permits that omission.
+
+For example, the host chooses two positive durations: how long it trusts
+a snapshot, then how much lifetime a presented SVID may have left. Neither
+has a default. Account for the domain's issuance policy and clock accuracy.
+
+```rust
+use janiform::{Client, SpiffeError, SpiffeTrust};
+use std::time::{Duration, SystemTime};
+
+fn register(
+    max_age: Duration,
+    max_remaining: Duration,
+    bundles: Vec<(String, Vec<u8>)>,
+    received_at: SystemTime,
+) -> Result<(Client, SpiffeTrust), SpiffeError> {
+    let trust = SpiffeTrust::new(["example.org".to_owned()], max_age, max_remaining)?;
+    trust.replace_jwt_bundles(bundles, received_at)?;
+    let client = Client::jwt_svid(
+        "nightly-indexer", "spiffe://example.org/jobs/indexer", trust.clone(),
+    ).client_credentials().resources(["https://api.example.org/"]).scopes(["notes:read"]);
+    Ok((client, trust))
+}
+```
+
+Register the client with the server. Keep the returned trust handle for
+updates. One host task supplies complete updates in order, filtering out
+unconfigured domains. Re-fetch before the deadline if the stream is quiet;
+never advance the timestamp just because the cached keys still exist.
+One invalid update leaves all domains on their old deadline. Use separate
+handles if unrelated domains must refresh independently. Each handle allows
+up to 256 domains, each with at most 256 KiB of JSON and 16 usable keys
+including rotation overlap. This bounds verification work without a key ID.
+The compact credential is limited to 8 KiB. Only ES256 (P-256) and RS256
+(RSA, at least 2048 bits) are supported.
+
 Replace complete snapshots atomically. Honor removals, including a missing
 domain in a full update. During rotation accept both keys only while both
-are trusted. On a failed refresh, retain the last good snapshot only until
+are trusted. If [FetchJWTBundles §6.2.2](https://github.com/spiffe/spiffe/blob/main/standards/SPIFFE_Workload_API.md#622-fetchjwtbundles)
+returns `PermissionDenied`, the host should call
+`trust.replace_jwt_bundles([], now)?` immediately. The server has withdrawn
+all bundles; do not wait for the freshness deadline or a reconnect.
+
+On a transient refresh failure, retain the last good snapshot only until
 its configured freshness deadline; failure does not renew it. No initial
 snapshot, withdrawn trust or deadline reached means no authentication.
 A refresh hint schedules work, not an extension of trust.
@@ -122,8 +173,7 @@ Without `iat` this only bounds remaining time,
 not original lifetime. Anyone holding a copy can request tokens as that
 client until expiry or loss of trust. TLS, one audience and charging
 each authenticated request to the existing issuance limit reduce exposure;
-none identifies the original presenter. Propose capping the access token's
-expiry at the SVID's expiry too. Withdrawing a key stops new issuance,
+none identifies the original presenter. Cap the access token's expiry at the SVID's expiry. Withdrawing a key stops new issuance,
 not previously issued access tokens.
 
 Return the authenticated registration to `client_credentials` in
@@ -153,7 +203,8 @@ unrelated methods. A compromised trusted domain can impersonate its mapped
 clients. The private form requires client integration, not just a different
 key in an existing OAuth library.
 
-Proposed acceptance cases alongside [the endpoint tests](../../tests/token_endpoint.rs):
+Acceptance cases in [the endpoint tests](../../tests/spiffe.rs) and
+[the verifier tests](../../src/spiffe/tests.rs):
 
 - A valid mapped workload gets only its registered resource and scopes.
   Change just the client, ID path, audience or grant and issuance fails.
@@ -170,13 +221,6 @@ Proposed acceptance cases alongside [the endpoint tests](../../tests/token_endpo
   before `nbf`, at `exp` and above the limit.
   A rejected request leaves no SVID in the response, logs or audit.
   A token issued just before SVID expiry ends no later than the SVID
-  under the proposed cap.
+  under the cap.
 - Mixed methods and SVIDs sent as resource tokens fail. With no SPIFFE
   configuration, existing discovery and authentication tests stay green.
-
-**Maintainer choices before implementation:** Is client authentication
-the intended role? Is reusable JWT-SVID acceptable, or should #215 come
-first? Confirm the private wire and discovery names, exact one-to-one
-mapping and host-fed trust model. Set the freshness and lifetime limits
-and decide whether to cap issued tokens as proposed. Record those choices
-before opening an implementation card.

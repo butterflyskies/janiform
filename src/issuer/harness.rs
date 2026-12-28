@@ -216,7 +216,7 @@ impl Host {
 /// A client's token request.
 pub(crate) fn client(client_id: &str, resource: &str, scope: &[&str]) -> TokenRequest {
     TokenRequest {
-        holder: Holder::Client,
+        holder: Holder::Client { expires_by: None },
         client_id: client_id.into(),
         resource: resource.into(),
         scope: scope.iter().map(|s| s.to_string()).collect(),

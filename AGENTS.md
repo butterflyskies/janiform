@@ -477,7 +477,8 @@ src/issuer.rs     AuthorizationServer: config checks, the signer's ring read wit
                   30 s budget, rotate, crate-internal issue (D26), the RFC 8414
                   metadata as a value, SigningKeyError;
                   src/issuer/ holds its in-crate tests (models, oracle, round trip)
-src/clients.rs    Client (private_key_jwt; scopes, resources, client_credentials),
+src/spiffe.rs     SpiffeTrust: host-fed JWT-SVID trust bundles and verification (ADR-0025)
+src/clients.rs    Client (private_key_jwt, jwt_svid; scopes, resources, client_credentials),
                   Clients, ClientError: pre-registered clients (ADR-0016)
 src/grants.rs     GrantStore (use_assertion, charge_issuance; put_code, take_code,
                   activate_grant, revoke_grant, consents; export and import, the

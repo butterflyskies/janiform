@@ -6,7 +6,8 @@
 //! [`issuer_router`] also mounts `/authorize` and the consent routes,
 //! whose handlers live in [`crate::consent`]; [`Endpoint`] holds the state
 //! they all share. A confidential client authenticates with
-//! `private_key_jwt` (RFC 7523, D21).
+//! `private_key_jwt` (RFC 7523, D21) or, for client credentials only,
+//! `janiform_jwt_svid` (ADR-0025).
 //!
 //! A token request is checked in this order, and the first failure answers:
 //!
@@ -14,10 +15,10 @@
 //!    (`invalid_request`, answered with the status axum gives the failure:
 //!    413 over the limit), a form body, no parameter twice, a `grant_type`
 //!    (`invalid_request`), and one janiform serves (`unsupported_grant_type`);
-//! 1. client authentication ([`authenticate`]; `invalid_client`, 401),
-//!    which charges every request whose assertion verifies to the
-//!    issuance limit before its `jti` is recorded (D35; over the limit,
-//!    503 with `Retry-After` and no body);
+//! 1. client authentication ([`authenticate`] or [`authenticate_workload`];
+//!    `invalid_client`, 401), which charges every verified request to the
+//!    issuance limit (D35; over the limit, 503 with `Retry-After` and no
+//!    body). Only `private_key_jwt` then records the assertion's `jti`;
 //! 2. the client is registered for the grant (`unauthorized_client`);
 //! 3. exactly one `resource`, configured and allowed to the client
 //!    (`invalid_target`);
@@ -69,7 +70,7 @@ use openidconnect::url::form_urlencoded;
 use serde::Deserialize;
 
 use crate::audit::{AuditMode, AuditOutcome, AuditPoint, AuditRecord, OnFail};
-use crate::clients::Registered;
+use crate::clients::{Registered, JWT_SVID};
 use crate::clock::Clock;
 use crate::grants::{
     AssertionUse, CodeRecord, CodeTake, GrantActivation, GrantId, IssuanceCharge, IssuanceShare,
@@ -414,17 +415,43 @@ fn finish(resp: Response) -> Response {
     resp
 }
 
+/// Log only a fixed diagnostic. The client sees the same refusal for
+/// every failure, regardless of the method or whether its ID exists.
+fn bad_credentials(why: &'static str) -> Failure {
+    tracing::debug!(why, "client authentication failed");
+    Failure::Refused(Refused::InvalidClient(None))
+}
+
+/// A bearer credential. Keep it out of the ordinary parameter lookup
+/// and never derive `Debug` for it.
+struct JwtSvid(String);
+
 /// The request's parameters: each name once, except `resource`, which RFC
 /// 8707 lets repeat and whose count is checked at step 3. A parameter sent
-/// with no value is omitted (RFC 6749, section 3.2).
+/// with no value is omitted (RFC 6749, section 3.2), except for method
+/// selection under ADR-0025: an empty SVID must not fall back to another
+/// method, and even an empty assertion or secret conflicts with an SVID.
 struct Params {
     one: HashMap<String, String>,
     resources: Vec<String>,
+    jwt_svid: Option<JwtSvid>,
+    mixed_svid: bool,
 }
 
 impl Params {
     fn get(&self, name: &str) -> Option<&str> {
         self.one.get(name).map(String::as_str)
+    }
+
+    /// The only choices for code redemption, refresh and revocation:
+    /// `none` or `private_key_jwt`. Reject the SVID before either path can
+    /// charge, consume an assertion or change a grant.
+    fn is_public_request(&self, headers: &HeaderMap) -> Result<bool, Failure> {
+        if self.jwt_svid.is_some() {
+            refuse_authorization(headers)?;
+            return Err(Refused::InvalidClient(None).into());
+        }
+        Ok(self.get("client_assertion").is_none() && self.get("client_assertion_type").is_none())
     }
 }
 
@@ -442,12 +469,17 @@ fn params(headers: &HeaderMap, body: &[u8]) -> Result<Params, Refused> {
     }
     let mut one = HashMap::new();
     let mut resources = Vec::new();
+    let mut jwt_svid = None;
     let mut seen = std::collections::HashSet::new();
     for (name, value) in form_urlencoded::parse(body) {
         // A name given twice is refused even when one copy is empty: the
         // two copies disagree, whichever is read.
         if name != "resource" && !seen.insert(name.to_string()) {
             return Err(Refused::InvalidRequest);
+        }
+        if name == JWT_SVID {
+            jwt_svid = Some(JwtSvid(value.into_owned()));
+            continue;
         }
         if value.is_empty() {
             continue;
@@ -458,7 +490,16 @@ fn params(headers: &HeaderMap, body: &[u8]) -> Result<Params, Refused> {
             one.insert(name.into_owned(), value.into_owned());
         }
     }
-    Ok(Params { one, resources })
+    let mixed_svid = jwt_svid.is_some()
+        && ["client_secret", "client_assertion", "client_assertion_type"]
+            .iter()
+            .any(|name| seen.contains(*name));
+    Ok(Params {
+        one,
+        resources,
+        jwt_svid,
+        mixed_svid,
+    })
 }
 
 /// What a token request has proved so far, for its audit record.
@@ -843,7 +884,7 @@ async fn refresh_token(
 ) -> Result<Granted, Failure> {
     // 1. As for the authorization code grant; a client no longer
     // registered is `invalid_client` here (D76).
-    let public = p.get("client_assertion").is_none() && p.get("client_assertion_type").is_none();
+    let public = p.is_public_request(headers)?;
     let (id, taken) = if public {
         public_client(e, headers, p)?
     } else {
@@ -1065,7 +1106,7 @@ async fn revocation(
     facts: &mut Seen,
 ) -> Result<(), Failure> {
     let p = params(headers, body)?;
-    let public = p.get("client_assertion").is_none() && p.get("client_assertion_type").is_none();
+    let public = p.is_public_request(headers)?;
     let (id, taken) = if public {
         public_client(e, headers, &p)?
     } else {
@@ -1189,7 +1230,7 @@ async fn authorization_code(
     facts: &mut Seen,
 ) -> Result<Granted, Failure> {
     // 1.
-    let public = p.get("client_assertion").is_none() && p.get("client_assertion_type").is_none();
+    let public = p.is_public_request(headers)?;
     let (id, taken) = if public {
         public_client(e, headers, p)?
     } else {
@@ -1359,10 +1400,7 @@ fn public_client(
     headers: &HeaderMap,
     p: &Params,
 ) -> Result<(String, TakenAs), Failure> {
-    let bad = |why: &'static str| {
-        tracing::debug!(why, "client authentication failed");
-        Failure::Refused(Refused::InvalidClient(None))
-    };
+    let bad = bad_credentials;
     refuse_authorization(headers)?;
     if p.get("client_secret").is_some() {
         return Err(bad("a client secret"));
@@ -1426,7 +1464,16 @@ async fn client_credentials(
     p: &Params,
     facts: &mut Seen,
 ) -> Result<TokenRequest, Failure> {
-    let (id, client) = authenticate(e, headers, p).await?;
+    let (id, client, expires_by) = match &p.jwt_svid {
+        Some(svid) => {
+            let (id, client, expiry) = authenticate_workload(e, headers, p, svid).await?;
+            (id, client, Some(expiry))
+        }
+        None => {
+            let (id, client) = authenticate(e, headers, p).await?;
+            (id, client, None)
+        }
+    };
     facts.client = Some(id.clone());
     if !client.client_credentials {
         return Err(Refused::UnauthorizedClient.into());
@@ -1441,7 +1488,7 @@ async fn client_credentials(
     facts.scope = Some(scope.join(" "));
     facts.audience = Some(resource.clone());
     Ok(TokenRequest {
-        holder: Holder::Client,
+        holder: Holder::Client { expires_by },
         client_id: id,
         resource: resource.clone(),
         scope,
@@ -1449,6 +1496,46 @@ async fn client_credentials(
         // the step that raises the subject's `live_until` (D12a).
         generation: 0,
     })
+}
+
+/// ADR-0025: only the static registration selects a domain and maps its
+/// verified identity to a client. Each use costs one issuance charge,
+/// but unlike an assertion, a cached SVID is not consumed.
+async fn authenticate_workload<'e>(
+    e: &'e Endpoint,
+    headers: &HeaderMap,
+    p: &Params,
+    svid: &JwtSvid,
+) -> Result<(String, &'e Registered, SystemTime), Failure> {
+    refuse_authorization(headers)?;
+    if p.mixed_svid {
+        return Err(bad_credentials("mixed SVID credentials"));
+    }
+    let id = p
+        .get("client_id")
+        .ok_or_else(|| bad_credentials("no client_id"))?;
+    let client = e
+        .server
+        .clients
+        .get(id)
+        .ok_or_else(|| bad_credentials("an unknown client"))?;
+    let binding = client
+        .jwt_svid
+        .as_ref()
+        .ok_or_else(|| bad_credentials("not an SVID client"))?;
+    let (now, expiry) = binding
+        .trust
+        .verify(
+            &binding.spiffe_id,
+            e.server.config.issuer(),
+            &svid.0,
+            || e.clock.now(),
+        )
+        .ok_or(Refused::InvalidClient(None))?;
+    let client_id = ClientId::new(id);
+    let share = IssuanceShare::Client(client_id.clone());
+    charge(e, &client_id, &share, now).await?;
+    Ok((id.to_owned(), client, expiry))
 }
 
 /// Step 4: the granted names, in the order asked, each once. A name is
@@ -1553,10 +1640,7 @@ async fn authenticate<'e>(
     headers: &HeaderMap,
     p: &Params,
 ) -> Result<(String, &'e Registered), Failure> {
-    let bad = |why: &'static str| {
-        tracing::debug!(why, "client authentication failed");
-        Failure::Refused(Refused::InvalidClient(None))
-    };
+    let bad = bad_credentials;
     refuse_authorization(headers)?;
     if p.get("client_secret").is_some() {
         return Err(bad("a client secret"));

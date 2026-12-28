@@ -6,6 +6,13 @@ release has to change.
 
 ## Unreleased
 
+### Added
+
+- A service account can use a SPIFFE JWT-SVID for the client credentials
+  grant (#96). Register it with `Client::jwt_svid` and provide fresh
+  trust bundles through `SpiffeTrust`. The access token expires no later
+  than the SVID. Existing clients need no configuration changes.
+
 ### Breaks
 
 - `Janiform::check` takes its caller as a `&VerifiedPrincipal`, where it

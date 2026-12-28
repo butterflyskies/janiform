@@ -21,6 +21,10 @@ base64 = "0.22"
 chrono = { version = "0.4.38", default-features = false, features = ["std"] }
 cedar-policy = { version = "4.14.0", default-features = false, features = ["decimal", "ipaddr", "datetime"] }
 arc-swap = "1.9.3"
+# JWT-SVID verification (ADR-0025): ES256 and RS256, already in the
+# dependency graph through rustls. Also the independent Ed25519 test
+# oracle for tokens signed by ed25519-dalek. No TLS provider selection.
+ring = { version = "=0.17.14", default-features = false, features = ["alloc"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # `time`: the revocation list's refresher sleeps between polls (#71).
 tokio = { version = "1.33", default-features = false, features = ["sync", "time"] }
@@ -92,11 +96,6 @@ curve25519-dalek = { version = "5.1", default-features = false }
 # property classes are the oracle the consent page's strip table is swept
 # against (D67).
 regex = { version = "1.13", default-features = false, features = ["std", "unicode-gencat", "unicode-bool"] }
-# The independent oracle for issued access tokens verifies their EdDSA
-# signatures with `ring`'s Ed25519, not the ed25519-dalek code janiform
-# signs with. Pinned to the version already in the tree through rustls, so
-# the lockfile gains nothing. Dev-only: janiform's own code never calls it.
-ring = { version = "=0.17.14", default-features = false }
 # The checked model of pending rows (ADR-0024), a workspace member with no
 # dependencies: its `Store` is the oracle `tests/pending_store_model.rs`
 # drives a `PendingStore` against. Dev-only, so no published code depends

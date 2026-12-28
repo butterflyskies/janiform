@@ -1,12 +1,21 @@
 //! Pre-registered clients (ADR-0016, D15, D21): a value the host passes
-//! when it wires janiform in, not a store. Increment 2 of #25 builds the
-//! one kind client credentials needs, a confidential client that
-//! authenticates by `private_key_jwt` (RFC 7523, section 2.2) with public
-//! keys registered inline.
+//! when it wires janiform in, not a store. Confidential clients use
+//! inline public keys or an exact workload identity (ADR-0025).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
+
+use crate::SpiffeTrust;
+
+/// Both the private token endpoint method name and its form field (ADR-0025).
+pub(crate) const JWT_SVID: &str = "janiform_jwt_svid";
+
+#[derive(Clone)]
+pub(crate) struct Workload {
+    pub(crate) spiffe_id: String,
+    pub(crate) trust: SpiffeTrust,
+}
 
 /// How a client authenticates at the token endpoint. Private, so that a
 /// further method is a new constructor of [`Client`], an addition and not
@@ -15,6 +24,8 @@ use base64::Engine as _;
 enum Method {
     /// RFC 7523, section 2.2: a JWT signed with one of these keys.
     PrivateKeyJwt { jwks: String },
+    /// A domain authority signs for the workload, not the client itself.
+    JwtSvid(Workload),
     /// A public client: no authentication beyond its `client_id`
     /// (`token_endpoint_auth_method` `none`; #25 increment 3).
     Public,
@@ -110,6 +121,34 @@ impl Client {
         }
     }
 
+    /// A workload that authenticates only by JWT-SVID (ADR-0025).
+    /// `spiffe_id` is the exact SPIFFE ID, not a prefix. The host supplies
+    /// and refreshes the trust domain's keys through [`SpiffeTrust`].
+    ///
+    /// Enable [`Client::client_credentials`] explicitly and allow scopes
+    /// and resources as for [`Client::private_key_jwt`]. This method does
+    /// not support redirect URIs or refresh tokens. The workload sends its
+    /// `client_id` and `janiform_jwt_svid` in the token request form over
+    /// TLS. Treat the entire form as secret: the SVID is reusable.
+    pub fn jwt_svid(
+        id: impl Into<String>,
+        spiffe_id: impl Into<String>,
+        trust: SpiffeTrust,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            method: Method::JwtSvid(Workload {
+                spiffe_id: spiffe_id.into(),
+                trust,
+            }),
+            scopes: Vec::new(),
+            resources: Vec::new(),
+            client_credentials: false,
+            redirect_uris: Vec::new(),
+            refresh_token: false,
+        }
+    }
+
     /// The scopes this client may be granted, each a declared one
     /// (ADR-0015), with every scope they imply: a client allowed `admin`,
     /// where `admin` implies `notes:read`, may ask for `notes:read`, and
@@ -167,6 +206,7 @@ impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let method = match self.method {
             Method::PrivateKeyJwt { .. } => "private_key_jwt",
+            Method::JwtSvid(_) => JWT_SVID,
             Method::Public => "none",
         };
         f.debug_struct("Client")
@@ -196,8 +236,10 @@ pub enum ClientError {
     /// A client's key set could not verify an assertion: it is not a
     /// set of Ed25519 public keys of more than small order, or, though
     /// each key is valid, it gives a key id twice, or holds a key with no
-    /// key id beside another key, which no assertion could choose.
-    #[error("client {id:?} has an invalid key set: {reason}")]
+    /// key id beside another key, which no assertion could choose. For
+    /// JWT-SVID, the binding to the domain's keys is invalid, duplicated
+    /// or used for an unsupported grant.
+    #[error("client {id:?} has an invalid key set or binding: {reason}")]
     InvalidKeys {
         /// The client.
         id: String,
@@ -235,6 +277,7 @@ pub(crate) struct ClientKey {
 #[derive(Clone)]
 pub(crate) struct Registered {
     pub(crate) keys: Vec<ClientKey>,
+    pub(crate) jwt_svid: Option<Workload>,
     pub(crate) scopes: Vec<String>,
     pub(crate) resources: Vec<String>,
     pub(crate) client_credentials: bool,
@@ -275,13 +318,18 @@ impl Clients {
     /// [`Client::private_key_jwt`] describes, a private member, a key id
     /// twice, or, beside another key, a key with no key id: a set no
     /// assertion could verify against is refused here, not at every
-    /// request. [`ClientError::InvalidRedirectUri`] for a redirect URI that
+    /// request. Also [`ClientError::InvalidKeys`] for an invalid SPIFFE ID,
+    /// a domain not configured in the supplied trust, a second registration
+    /// of the same SPIFFE ID, or a JWT-SVID client with redirect URIs or
+    /// the refresh token grant.
+    /// [`ClientError::InvalidRedirectUri`] for a redirect URI that
     /// is not an absolute URI, carries a fragment (RFC 6749, section
     /// 3.1.2), or is not written exactly as it parses. Whether each client's scopes are declared and its resources
     /// configured is checked by
     /// [`Janiform::with_authorization_server`](crate::Janiform::with_authorization_server).
     pub fn new(clients: impl IntoIterator<Item = Client>) -> Result<Self, ClientError> {
         let mut by_id = HashMap::new();
+        let mut workloads = HashSet::new();
         for client in clients {
             if client.id.is_empty() {
                 return Err(ClientError::EmptyId);
@@ -295,26 +343,44 @@ impl Clients {
                     uri: uri.clone(),
                 });
             }
-            let keys = match &client.method {
+            let (keys, jwt_svid, public) = match client.method {
                 Method::PrivateKeyJwt { jwks } => {
-                    parse_keys(jwks).map_err(|reason| ClientError::InvalidKeys {
+                    let keys = parse_keys(&jwks).map_err(|reason| ClientError::InvalidKeys {
                         id: client.id.clone(),
                         reason,
-                    })?
+                    })?;
+                    (keys, None, false)
+                }
+                Method::JwtSvid(binding) => {
+                    let bad = |reason: &str| ClientError::InvalidKeys {
+                        id: client.id.clone(),
+                        reason: reason.into(),
+                    };
+                    if !binding.trust.accepts(&binding.spiffe_id) {
+                        return Err(bad("invalid SPIFFE ID or unconfigured trust domain"));
+                    }
+                    if !workloads.insert(binding.spiffe_id.clone()) {
+                        return Err(bad("SPIFFE ID already registered"));
+                    }
+                    if !client.redirect_uris.is_empty() || client.refresh_token {
+                        return Err(bad("JWT-SVID supports only client credentials"));
+                    }
+                    (Vec::new(), Some(binding), false)
                 }
                 // A public client has no key: it cannot authenticate by an
                 // assertion, so client credentials stays closed to it.
-                Method::Public => Vec::new(),
+                Method::Public => (Vec::new(), None, true),
             };
             by_id.insert(
                 client.id,
                 Registered {
                     keys,
+                    jwt_svid,
                     scopes: client.scopes,
                     resources: client.resources,
                     client_credentials: client.client_credentials,
                     redirect_uris: client.redirect_uris,
-                    public: matches!(client.method, Method::Public),
+                    public,
                     refresh_token: client.refresh_token,
                 },
             );

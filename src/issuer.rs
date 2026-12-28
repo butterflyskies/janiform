@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use base64::Engine as _;
 use openidconnect::url::Url;
 
-use crate::clients::Clients;
+use crate::clients::{Clients, JWT_SVID};
 use crate::clock::Clock;
 use crate::config::{AuthorizationServerConfig, ConfigError, ProviderConfig};
 use crate::grants::{GrantStore, IssuanceBucket, IssuanceLimit, MemoryGrantStore};
@@ -310,10 +310,20 @@ impl AuthorizationServer {
     /// client answers in the query, the three grants the token endpoint
     /// serves, and, for the token and the revocation endpoint each, the
     /// client authentication methods, `private_key_jwt` and `none` for a
-    /// public client, with the assertion algorithms. Left out, a client
-    /// would read them as `client_secret_basic`, which neither accepts.
+    /// public client, with the assertion algorithms. Only the token
+    /// endpoint also lists `janiform_jwt_svid` when enabled (ADR-0025).
+    /// Without these lists a client would assume `client_secret_basic`,
+    /// which neither endpoint accepts.
     pub(crate) fn metadata(&self) -> serde_json::Value {
         let issuer = self.config.issuer();
+        let mut token_methods = vec!["private_key_jwt", "none"];
+        if self
+            .clients
+            .iter()
+            .any(|(_, c)| c.jwt_svid.is_some() && c.client_credentials)
+        {
+            token_methods.push(JWT_SVID);
+        }
         let mut doc = serde_json::json!({
             "issuer": issuer,
             "authorization_endpoint": format!("{issuer}/authorize"),
@@ -327,7 +337,7 @@ impl AuthorizationServer {
                 "client_credentials",
                 "refresh_token",
             ],
-            "token_endpoint_auth_methods_supported": ["private_key_jwt", "none"],
+            "token_endpoint_auth_methods_supported": token_methods,
             "token_endpoint_auth_signing_alg_values_supported": ["EdDSA"],
             "revocation_endpoint_auth_methods_supported": ["private_key_jwt", "none"],
             "revocation_endpoint_auth_signing_alg_values_supported": ["EdDSA"],
@@ -473,7 +483,11 @@ pub(crate) enum Holder {
     },
     /// A client acting for itself: `sub` is its `client_id`, and the token
     /// carries no `jf_idp` and no `jf_grant`.
-    Client,
+    Client {
+        /// A JWT-SVID caps the issued token's lifetime (ADR-0025).
+        /// The lifetime of a one-use client assertion does not.
+        expires_by: Option<SystemTime>,
+    },
 }
 
 /// What one access token is issued for. Every value comes from the grant
@@ -545,7 +559,8 @@ impl AuthorizationServer {
     /// exactly `alg` `EdDSA`, `typ` `at+jwt` and the Current key's `kid`,
     /// and whose claims are exactly `iss`, `sub`, `aud` (one string),
     /// `client_id`, `scope`, `iat` (the host clock, whole seconds), `exp`
-    /// (`iat` plus the access token lifetime), `jti` (16 random bytes,
+    /// (`iat` plus the access token lifetime, capped at the JWT-SVID's
+    /// expiry when present), `jti` (16 random bytes,
     /// base64url) and `jf_gen`, with `jf_idp` and `jf_grant` on a user's
     /// token only. The ring is read, and lazily rotated, before the
     /// signing (ADR-0014).
@@ -595,7 +610,7 @@ impl AuthorizationServer {
                 claims.insert("jf_grant".into(), grant.clone().into());
                 subject.clone()
             }
-            Holder::Client => req.client_id.clone(),
+            Holder::Client { .. } => req.client_id.clone(),
         };
         let (ring, now) = self.signing_ring(clock).await?;
         let key = ring
@@ -610,6 +625,24 @@ impl AuthorizationServer {
         // `None` only for a clock within 2^52 s of `u64::MAX`, which no
         // Unix `SystemTime` reads.
         let exp = expiry(iat, self.config.access_token_ttl()).ok_or(IssueError::Clock)?;
+        let exp = match req.holder {
+            Holder::Client {
+                expires_by: Some(limit),
+            } => {
+                // The audit, service generation and signing ring reads
+                // can outlive the credential. Check again before signing,
+                // as well as the common check after signing (#234).
+                let cap = limit
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_err(|_| IssueError::Clock)?
+                    .as_secs();
+                if from >= limit || now >= limit || clock.now() >= limit || cap <= iat {
+                    return Err(IssueError::Expired);
+                }
+                exp.min(cap)
+            }
+            _ => exp,
+        };
         let jti: [u8; 16] = rand::random();
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         claims.insert("iss".into(), self.config.issuer().into());
@@ -628,7 +661,7 @@ impl AuthorizationServer {
             b64.encode(serde_json::Value::Object(claims).to_string())
         );
         let signature = key.sign(input.as_bytes());
-        let ttl = self.config.access_token_ttl().as_secs();
+        let ttl = exp - iat;
         Ok(Issued {
             token: format!("{input}.{}", b64.encode(signature)),
             expires_in: expires_in(exp, ttl, clock.now()).ok_or(IssueError::Expired)?,
