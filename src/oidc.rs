@@ -271,13 +271,18 @@ pub(crate) fn provider_client(
 ) -> Result<reqwest::Client, OidcError> {
     // Redirects are never followed: a token endpoint that redirects could
     // otherwise send the authorization code somewhere else.
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .https_only(issuer.url().scheme() == "https")
         .connect_timeout(provider.connect_timeout)
-        .timeout(provider.request_timeout)
-        .build()
-        .map_err(|e| OidcError::HttpClient(e.to_string()))
+        .timeout(provider.request_timeout);
+    crate::tls::configure(
+        builder,
+        provider.tls_policy,
+        issuer.url().scheme() == "https",
+    )
+    .map_err(OidcError::HttpClient)?
+    .build()
+    .map_err(|e| OidcError::HttpClient(e.to_string()))
 }
 
 /// Reads the provider's discovery document and its key set. The issuer it
@@ -1004,7 +1009,7 @@ mod test_dex;
 /// tests.
 #[cfg(test)]
 #[path = "../tests/common/fake_idp.rs"]
-mod test_fake_idp;
+pub(crate) mod test_fake_idp;
 
 #[cfg(test)]
 mod tests {

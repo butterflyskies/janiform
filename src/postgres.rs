@@ -186,7 +186,11 @@ const ATTEMPTS: usize = 3;
 /// the platform's roots, and any root the URL's `sslrootcert` or
 /// `PGSSLROOTCERT` names, and against the host name. A Unix socket gets
 /// `PGSSLMODE`'s mode, or `prefer`. A URL that names `sslmode` gets what
-/// it names, `disable` included.
+/// it names, `disable` included, except that effective `verify-ca` needs
+/// a rustls provider already installed by the host. Without one,
+/// [`PostgresError::VerifyCaProviderMissing`] is returned before any
+/// connection, on TCP or Unix sockets. Select `verify-full`, or explicitly
+/// configure the host's provider for intentional chain-only verification.
 ///
 /// A query parameter sqlx does not read (libpq's `sslpassword`, say) is
 /// refused, [`PostgresError::UrlParameter`]: sqlx would log its value.
@@ -258,6 +262,14 @@ pub enum PostgresError {
     /// The URL is not a Postgres connection URL sqlx can read.
     #[error("postgres store: the connection URL could not be read")]
     Url,
+    /// The effective `verify-ca` mode needs a rustls provider already
+    /// installed by the host. SQLx uses that provider for its chain-only
+    /// verifier; Janiform refuses before connecting rather than letting
+    /// SQLx install a provider or panic on ambiguous provider features.
+    /// Select `verify-full`, or explicitly install the host's provider
+    /// before constructing stores. This guard also covers Unix sockets.
+    #[error("postgres store: verify-ca requires the host to install its rustls provider; use verify-full or configure the host provider explicitly")]
+    VerifyCaProviderMissing,
     /// The URL's query names a parameter sqlx does not read, libpq's
     /// `sslpassword` for one. sqlx would log it, with its value, at
     /// `warn`, so it is refused before sqlx reads the URL. It carries the
@@ -660,6 +672,16 @@ impl PostgresConfig {
         } else {
             options.ssl_mode(PgSslMode::VerifyFull)
         };
+        // SQLx's chain-only verifier calls rustls's ambient-provider
+        // builder, unlike verify-full's explicit-provider builder. Read
+        // only the presence of the host's choice; never install one.
+        // Check after all URL/environment/default resolution, for both
+        // TCP and Unix sockets: SQLx upgrades either kind of stream.
+        if matches!(options.get_ssl_mode(), PgSslMode::VerifyCa)
+            && rustls::crypto::CryptoProvider::get_default().is_none()
+        {
+            return Err(PostgresError::VerifyCaProviderMissing);
+        }
         // sqlx's statement log carries no bound value, but the store's
         // statements are its own business, not the host's log's.
         Ok(options.disable_statement_logging())

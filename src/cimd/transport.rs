@@ -392,11 +392,11 @@ impl HttpTransport {
     /// started them: fetches of other compositions, fetches cancelled
     /// while their lookups still run, or fetches whose lookup has sent its
     /// answer and whose thread has not yet ended.
-    pub(crate) fn new(bounds: Bounds) -> Self {
+    pub(crate) fn new(bounds: Bounds, policy: crate::TlsPolicy) -> Self {
         let resolver = SystemResolver::bounded();
         Self {
             bounds,
-            client: client(bounds, Arc::new(resolver), false),
+            client: client(bounds, Arc::new(resolver), false, policy),
             #[cfg(test)]
             allow_loopback: false,
         }
@@ -407,9 +407,18 @@ impl HttpTransport {
     /// not exist outside `cfg(test)`.
     #[cfg(test)]
     pub(crate) fn allowing_loopback(bounds: Bounds, resolver: Arc<dyn Resolve>) -> Self {
+        Self::allowing_loopback_with_policy(bounds, resolver, crate::TlsPolicy::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allowing_loopback_with_policy(
+        bounds: Bounds,
+        resolver: Arc<dyn Resolve>,
+        policy: crate::TlsPolicy,
+    ) -> Self {
         Self {
             bounds,
-            client: client(bounds, resolver, true),
+            client: client(bounds, resolver, true, policy),
             allow_loopback: true,
         }
     }
@@ -431,8 +440,9 @@ fn client(
     bounds: Bounds,
     resolver: Arc<dyn Resolve>,
     allow_loopback: bool,
+    policy: crate::TlsPolicy,
 ) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .referer(false)
@@ -441,13 +451,13 @@ fn client(
         .no_deflate()
         .no_zstd()
         .pool_max_idle_per_host(0)
-        .https_only(!allow_loopback)
         .connect_timeout(bounds.connect)
         .timeout(bounds.total)
         .dns_resolver(Arc::new(Checked {
             resolver,
             allow_loopback,
-        }))
+        }));
+    crate::tls::configure(builder, policy, !allow_loopback)?
         .build()
         .map_err(|e| crate::oidc::error_chain(&e))
 }

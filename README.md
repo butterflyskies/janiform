@@ -230,9 +230,20 @@ describe the boundaries, revocation and rollback.
 - **Know which algorithms it relies on.** Janiform signs its own access
   tokens with Ed25519, and that is the only choice today. By default a
   key signs for 6 hours and a token lives 5 minutes. Tokens from an
-  outside issuer may use RSA, ECDSA or EdDSA. None of this is
-  post-quantum, and neither is the TLS that Janiform's own outgoing
-  connections use.
+  outside issuer may use RSA, ECDSA or EdDSA. Those signatures are not
+  post-quantum. Janiform's outgoing TLS prefers hybrid key exchange;
+  that does not change its certificates or token signatures.
+- **Choose outbound HTTP compatibility.** The default `TlsPolicy::PreferHybrid`
+  offers X25519MLKEM768 first but permits classical key exchange and
+  TLS 1.2. The peer selects the group, so this is not proof of hybrid
+  protection. Classical connections lack that protection, including for
+  traffic recorded for later decryption. Call `ProviderConfig::require_hybrid()`
+  to require TLS 1.3 hybrid exchange for discovery, token exchange and
+  signing-key fetches; configure `ClientMetadataDocuments::require_hybrid()`
+  separately for CIMD. Strict mode refuses legacy peers and plain HTTP,
+  including loopback development issuers. It disables TLS resumption.
+  PostgreSQL and the host's incoming TLS have separate policies. See
+  [outbound TLS](docs/runbooks/outbound-tls.md) for setup and build implications.
 - **Choose where state lives.** Use memory for tests,
   [SQLite for one instance](docs/runbooks/one-instance.md) (default
   feature), or [Postgres for several](docs/runbooks/multi-instance.md)

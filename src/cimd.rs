@@ -122,6 +122,7 @@ pub(crate) const MAX_REDIRECT_URI_BYTES: usize = 2_048;
 /// and resources named here, whatever its document says (invariant 39).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientMetadataDocuments {
+    pub(crate) tls_policy: crate::TlsPolicy,
     pub(crate) scopes: Vec<String>,
     pub(crate) resources: Vec<String>,
     pub(crate) max_document_bytes: usize,
@@ -132,10 +133,24 @@ impl ClientMetadataDocuments {
     /// request is refused until the host names some.
     pub fn new() -> Self {
         Self {
+            tls_policy: crate::TlsPolicy::default(),
             scopes: Vec::new(),
             resources: Vec::new(),
             max_document_bytes: DEFAULT_MAX_DOCUMENT_BYTES,
         }
+    }
+
+    /// Selects the TLS policy for metadata-document fetches. This is
+    /// independent of [`crate::ProviderConfig::tls_policy`].
+    pub fn with_tls_policy(mut self, policy: crate::TlsPolicy) -> Self {
+        self.tls_policy = policy;
+        self
+    }
+
+    /// Requires TLS 1.3 hybrid key exchange from metadata-document hosts.
+    /// Classical-only hosts cannot register through CIMD under this policy.
+    pub fn require_hybrid(self) -> Self {
+        self.with_tls_policy(crate::TlsPolicy::RequireHybrid)
     }
 
     /// The scopes any CIMD client may be granted. Each must be declared.
@@ -188,15 +203,31 @@ pub(crate) struct Setup {
 impl Setup {
     /// The real transport under `policy`'s size cap and D60's timeouts.
     pub(crate) fn new(policy: ClientMetadataDocuments) -> Self {
+        Self::build(policy, transport::HttpTransport::new)
+    }
+
+    /// Exercise the same policy handoff on a loopback peer (D70).
+    #[cfg(test)]
+    pub(crate) fn allowing_loopback(
+        policy: ClientMetadataDocuments,
+        resolver: Arc<dyn transport::Resolve>,
+    ) -> Self {
+        Self::build(policy, |bounds, tls| {
+            transport::HttpTransport::allowing_loopback_with_policy(bounds, resolver, tls)
+        })
+    }
+
+    fn build(
+        policy: ClientMetadataDocuments,
+        make: impl FnOnce(transport::Bounds, crate::TlsPolicy) -> transport::HttpTransport,
+    ) -> Self {
         let bounds = transport::Bounds {
             max_bytes: policy.max_document_bytes,
             connect: CONNECT_TIMEOUT,
             total: TOTAL_TIMEOUT,
         };
-        Self {
-            policy,
-            transport: Arc::new(transport::HttpTransport::new(bounds)),
-        }
+        let transport = Arc::new(make(bounds, policy.tls_policy));
+        Self { policy, transport }
     }
 }
 

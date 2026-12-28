@@ -114,6 +114,7 @@ mod spiffe;
 mod sql_encode;
 #[cfg(feature = "sqlite")]
 mod sqlite;
+mod tls;
 mod token;
 
 pub use audit::{
@@ -199,6 +200,7 @@ pub use sqlite::{
     SqliteSessionStore, SqliteSigningKeyStore, SqliteStore, DEFAULT_SQLITE_CONNECTION_DEADLINE,
     DEFAULT_SQLITE_EXPORT_DEADLINE, SQLITE_SCHEMA_VERSION,
 };
+pub use tls::TlsPolicy;
 
 /// A boxed, sendable future. Trait methods return it so the traits stay
 /// dyn-compatible (`async fn` in a trait is not).

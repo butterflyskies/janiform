@@ -12,6 +12,7 @@ fn a_host_matches_postgres_error_with_no_wildcard() {
         match e {
             PostgresError::Backend { .. } => "backend",
             PostgresError::Url => "url",
+            PostgresError::VerifyCaProviderMissing => "verify-ca provider missing",
             PostgresError::UrlParameter { .. } => "url parameter",
             PostgresError::SchemaName => "schema name",
             PostgresError::NotMigrated { .. } => "not migrated",
@@ -21,4 +22,8 @@ fn a_host_matches_postgres_error_with_no_wildcard() {
         }
     }
     assert_eq!(name(&PostgresError::Url), "url");
+    assert_eq!(
+        name(&PostgresError::VerifyCaProviderMissing),
+        "verify-ca provider missing"
+    );
 }

@@ -540,6 +540,9 @@ src/token.rs      the authorization server's routes for compose(), built through
                   (client credentials, private_key_jwt, the issuance charge and
                   its 503, D35; the authorization code grant), /jwks, the RFC
                   8414 metadata route, the Token audit point (#25 increments 2, 3)
+src/tls.rs        explicit per-client AWS-LC TLS configuration for provider
+                  and CIMD HTTP; TlsPolicy (default hybrid preference,
+                  opt-in hybrid-only TLS 1.3 with no resumption; ADR-0028)
 src/consent.rs    /authorize, its PendingStore calls (put, bind, mark_stale,
                   unmark_stale, take, remove; ADR-0024), GET and POST
                   /consent, ConsentRenderer and the default page, remembered
@@ -899,6 +902,16 @@ cargo deny check                                      # advisories, bans, licens
   the crate allows it (`Cargo.toml`: axum, tower, openidconnect, reqwest,
   chrono, cedar-policy, proptest). **Recommendation:** follow that, and
   justify each new dependency in the commit body.
+- **Outbound TLS (ADR-0028).** Both internal HTTP builders use `tls::configure`,
+  never a global provider installation. Keep provider and CIMD policies
+  independent and retain native trust, hostname checks and existing transport
+  bounds. Strict mode refuses cleartext, including loopback. PostgreSQL uses
+  SQLx's AWS-LC feature but cannot honor the HTTP strict policy; SQLx ring
+  features elsewhere in the host graph take precedence, and native TLS
+  takes precedence over either rustls backend. Hosts must explicitly select
+  providers for their own rustls configs when features unify. Effective
+  PostgreSQL `verify-ca` without a preinstalled host provider is refused
+  before I/O, including on Unix sockets; Janiform never installs a provider.
 
 ## 6. Security-sensitive areas
 

@@ -8,6 +8,13 @@ release has to change.
 
 ### Added
 
+- Outbound HTTP clients prefer X25519MLKEM768 hybrid key exchange by
+  default. `ProviderConfig::require_hybrid()` and
+  `ClientMetadataDocuments::require_hybrid()` independently require
+  TLS 1.3 hybrid exchange and disable resumption, refusing classical-only
+  peers and plain HTTP. The optional PostgreSQL driver uses AWS-LC TLS
+  with hybrid preference, not the HTTP strict policy. See ADR-0028.
+
 - A service account can use a SPIFFE JWT-SVID for the client credentials
   grant (#96). Register it with `Client::jwt_svid` and provide fresh
   trust bundles through `SpiffeTrust`. The access token expires no later
@@ -24,6 +31,21 @@ release has to change.
   opting in. See the ADR for rollback and renewal behavior.
 
 ### Breaks
+
+- PostgreSQL `sslmode=verify-ca` without a rustls provider already installed
+  by the host returns the new `PostgresError::VerifyCaProviderMissing`
+  before connecting, including on Unix sockets. Use `verify-full`, or
+  explicitly install the host's provider for intentional chain-only
+  verification. This avoids SQLx's implicit installation or panic; no
+  mode is silently changed. Exhaustive error matches need the new variant.
+
+- `ProviderConfig` has a new public `tls_policy` field. Struct literals
+  must add `tls_policy: TlsPolicy::PreferHybrid` to keep the existing
+  compatibility policy; `ProviderConfig::new` supplies that default.
+  AWS-LC adds native build requirements. Hosts that also enable rustls's
+  ring provider must select their own TLS provider explicitly rather
+  than relying on rustls's automatic provider choice. See the outbound
+  TLS runbook.
 
 - Resource servers now refuse unsupported, malformed or unfulfilled `cnf`
   claims, including `null`, duplicate members and methods other than

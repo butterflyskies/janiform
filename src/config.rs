@@ -6,6 +6,9 @@ use std::time::Duration;
 /// app is registered with it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProviderConfig {
+    /// TLS policy for discovery, token exchange and signing-key fetches,
+    /// including an external resource server's provider. See [`crate::TlsPolicy`].
+    pub tls_policy: crate::TlsPolicy,
     /// The issuer identifier. Discovery reads
     /// `{issuer_url}/.well-known/openid-configuration`, and ID tokens must
     /// name exactly this issuer. An `https` URL, or an `http` one whose
@@ -56,6 +59,7 @@ impl ProviderConfig {
         redirect_url: impl Into<String>,
     ) -> Self {
         Self {
+            tls_policy: crate::TlsPolicy::default(),
             issuer_url: issuer_url.into(),
             client_id: client_id.into(),
             secret: None,
@@ -64,6 +68,18 @@ impl ProviderConfig {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             jwks_refetch_interval: DEFAULT_JWKS_REFETCH_INTERVAL,
         }
+    }
+
+    /// Selects the TLS policy for every HTTP request to this provider.
+    pub fn with_tls_policy(mut self, policy: crate::TlsPolicy) -> Self {
+        self.tls_policy = policy;
+        self
+    }
+
+    /// Requires hybrid key exchange, including for development providers:
+    /// a plain HTTP loopback provider is refused.
+    pub fn require_hybrid(self) -> Self {
+        self.with_tls_policy(crate::TlsPolicy::RequireHybrid)
     }
 
     /// Replaces the least time between two fetches of the provider's signing
@@ -93,6 +109,7 @@ impl ProviderConfig {
 impl std::fmt::Debug for ProviderConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderConfig")
+            .field("tls_policy", &self.tls_policy)
             .field("issuer_url", &self.issuer_url)
             .field("client_id", &self.client_id)
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
