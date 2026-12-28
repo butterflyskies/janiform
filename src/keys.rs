@@ -27,6 +27,75 @@ const PKCS8_ED25519_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
 
+/// A signature algorithm of janiform's own keys. The key decides it, never
+/// the token (RFC 8725, section 3.1). Another issuer's keys and tokens are
+/// not read through this type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SigningAlgorithm {
+    /// Ed25519 (RFC 8032).
+    Ed25519,
+}
+
+impl SigningAlgorithm {
+    /// The `alg` janiform writes, in a token's header and in the published
+    /// key.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            SigningAlgorithm::Ed25519 => "EdDSA",
+        }
+    }
+}
+
+/// The public half of a [`SigningKey`], with its key id: what is published,
+/// and what janiform's own validator verifies with.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PublicKey {
+    /// The RFC 7638 thumbprint of the key.
+    kid: String,
+    material: PublicMaterial,
+}
+
+/// The public key itself, one variant for each [`SigningAlgorithm`].
+#[derive(Clone, PartialEq, Eq)]
+enum PublicMaterial {
+    Ed25519(ed25519_dalek::VerifyingKey),
+}
+
+impl PublicKey {
+    fn ed25519(public: ed25519_dalek::VerifyingKey) -> Self {
+        Self {
+            kid: thumbprint(&ed25519_x(&public)),
+            material: PublicMaterial::Ed25519(public),
+        }
+    }
+
+    pub(crate) fn kid(&self) -> &str {
+        &self.kid
+    }
+
+    /// The one algorithm this key is used with.
+    pub(crate) fn algorithm(&self) -> SigningAlgorithm {
+        match self.material {
+            PublicMaterial::Ed25519(_) => SigningAlgorithm::Ed25519,
+        }
+    }
+
+    /// The key as a published JWK (RFC 8037): `kty` `OKP`, `crv`
+    /// `Ed25519`, `x`, `use` `sig`, `alg` `EdDSA` and `kid`. Never `d`.
+    pub(crate) fn jwk(&self) -> serde_json::Value {
+        match &self.material {
+            PublicMaterial::Ed25519(public) => serde_json::json!({
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": ed25519_x(public),
+                "use": "sig",
+                "alg": self.algorithm().name(),
+                "kid": self.kid,
+            }),
+        }
+    }
+}
+
 /// Where a key stands in its ring (ADR-0014).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -55,10 +124,7 @@ pub struct SigningKey {
     seed: [u8; 32],
     created_at: SystemTime,
     state: KeyState,
-    /// The public key, base64url, as the published key set's `x`.
-    x: String,
-    /// The RFC 7638 thumbprint of the public key.
-    kid: String,
+    public: PublicKey,
 }
 
 /// A [`SigningKey`] as it is stored: its seed base64url.
@@ -95,20 +161,18 @@ impl From<SigningKey> for StoredKey {
 
 impl SigningKey {
     pub(crate) fn new(seed: [u8; 32], created_at: SystemTime, state: KeyState) -> Self {
-        let x = public_x(&seed);
-        let kid = thumbprint(&x);
+        let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
         Self {
             seed,
             created_at,
             state,
-            x,
-            kid,
+            public: PublicKey::ed25519(public),
         }
     }
 
     /// The key id: the RFC 7638 thumbprint of the public key, base64url.
     pub fn kid(&self) -> &str {
-        &self.kid
+        self.public.kid()
     }
 
     /// The key's state.
@@ -121,17 +185,14 @@ impl SigningKey {
         self.created_at
     }
 
-    /// The public half as a published JWK (RFC 8037): `kty` `OKP`, `crv`
-    /// `Ed25519`, `x`, `use` `sig`, `alg` `EdDSA` and `kid`. Never `d`.
+    /// The public half, with the algorithm the key signs with.
+    pub(crate) fn public(&self) -> &PublicKey {
+        &self.public
+    }
+
+    /// The public half as a published JWK ([`PublicKey::jwk`]).
     pub(crate) fn public_jwk(&self) -> serde_json::Value {
-        serde_json::json!({
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": self.x,
-            "use": "sig",
-            "alg": "EdDSA",
-            "kid": self.kid,
-        })
+        self.public.jwk()
     }
 
     /// The public half as the validator reads it.
@@ -139,11 +200,13 @@ impl SigningKey {
         serde_json::from_value(self.public_jwk()).expect("a written-out OKP JWK parses")
     }
 
-    /// The EdDSA signature of `input` with this key.
+    /// The signature of `input` with this key, by its own algorithm.
     pub(crate) fn sign(&self, input: &[u8]) -> Vec<u8> {
-        private_key(&self.seed)
-            .sign(&CoreJwsSigningAlgorithm::EdDsa, input)
-            .expect("an Ed25519 key signs with EdDSA")
+        match self.public.algorithm() {
+            SigningAlgorithm::Ed25519 => private_key(&self.seed)
+                .sign(&CoreJwsSigningAlgorithm::EdDsa, input)
+                .expect("an Ed25519 key signs with EdDSA"),
+        }
     }
 
     /// The private seed, for an export that asks for it (ADR-0023 D101).
@@ -155,7 +218,7 @@ impl SigningKey {
 impl std::fmt::Debug for SigningKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SigningKey")
-            .field("kid", &self.kid)
+            .field("kid", &self.kid())
             .field("state", &self.state)
             .field("created_at", &self.created_at)
             .field("seed", &"<redacted>")
@@ -198,7 +261,7 @@ impl KeyRing {
     /// The ring, if its keys are a valid ring: none, or exactly one
     /// Current, at most one Next, and no key id twice.
     pub(crate) fn checked(generation: u64, keys: Vec<SigningKey>) -> Result<Self, String> {
-        check_shape(keys.iter().map(|k| (k.kid.as_str(), k.state)))?;
+        check_shape(keys.iter().map(|k| (k.kid(), k.state)))?;
         Ok(Self { generation, keys })
     }
 
@@ -444,7 +507,7 @@ pub(crate) fn rotate_away<E>(
     r: &Rotation,
     seed: impl FnOnce() -> Result<[u8; 32], E>,
 ) -> Result<Option<KeyRing>, E> {
-    let Some(held) = ring.keys.iter().find(|k| k.kid == from) else {
+    let Some(held) = ring.keys.iter().find(|k| k.kid() == from) else {
         return Ok(None);
     };
     if !matches!(held.state, KeyState::Current { .. }) {
@@ -483,11 +546,12 @@ pub(crate) fn drop_compromised<E>(
     r: &Rotation,
     seed: impl FnOnce() -> Result<[u8; 32], E>,
 ) -> Result<Option<KeyRing>, E> {
-    if !ring.keys.iter().any(|k| leaked.contains(&k.kid)) {
+    let has_leaked = |k: &SigningKey| leaked.iter().any(|kid| kid == k.kid());
+    if !ring.keys.iter().any(has_leaked) {
         return Ok(None);
     }
     let mut keys = unexpired(ring, now, r);
-    keys.retain(|k| !leaked.contains(&k.kid));
+    keys.retain(|k| !has_leaked(k));
     if !keys
         .iter()
         .any(|k| matches!(k.state, KeyState::Current { .. }))
@@ -551,15 +615,9 @@ fn private_key(seed: &[u8; 32]) -> CoreEdDsaPrivateSigningKey {
         .expect("the PKCS#8 wrapper of a 32-byte seed is a valid Ed25519 key")
 }
 
-/// The public key of `seed`, base64url, read from the verification key
-/// openidconnect derives.
-fn public_x(seed: &[u8; 32]) -> String {
-    let jwk =
-        serde_json::to_value(private_key(seed).as_verification_key()).expect("a JWK serializes");
-    jwk["x"]
-        .as_str()
-        .expect("an Ed25519 verification key has x")
-        .to_string()
+/// An Ed25519 public key as a JWK's `x`: its 32 bytes, base64url.
+fn ed25519_x(public: &ed25519_dalek::VerifyingKey) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.as_bytes())
 }
 
 /// The RFC 7638 thumbprint of an Ed25519 public key: SHA-256 over its
@@ -607,7 +665,10 @@ mod tests {
             0x1c, 0xae, 0x7f, 0x60,
         ];
         let key = SigningKey::new(seed, t0(), KeyState::Next);
-        assert_eq!(key.x, "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo");
+        assert_eq!(
+            key.public_jwk()["x"],
+            "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        );
         assert_eq!(key.kid(), "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k");
     }
 
