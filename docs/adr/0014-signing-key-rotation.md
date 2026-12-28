@@ -11,7 +11,9 @@ half its deadline and on an unknown `kid`, each on its own stamp of the
 interval, refused past its hard deadline on the monotonic reading (D28),
 and moving only forward in generation. The own validator verifies
 EdDSA with ed25519-dalek's `verify_strict` (D32, RFC 8725 section 3.4;
-`src/bearer.rs`), refusing a small-order public key or `R`; an external
+`src/bearer.rs`), refusing a small-order public key or `R`, finds the key
+by the token's `kid`, which must be there, and requires an `alg` that key
+accepts: `EdDSA`, or `Ed25519`, its name in RFC 9864 (#256); an external
 authorization server's tokens stay on openidconnect's plain `verify`.
 Increment 2 serves the published key set at `GET {issuer}/jwks`, from a
 snapshot that reads the key store at most once per refresh period
