@@ -77,6 +77,24 @@ fn a_ring_reads_back_from_its_stored_form_and_refuses_an_invalid_one() {
     assert!(serde_json::from_value::<KeyRing>(short_seed).is_err());
 }
 
+/// The stored form of an Ed25519 ring, as text: a host's store may already
+/// hold it, and every instance sharing the store reads it, so it reads back
+/// and is written again byte for byte.
+#[test]
+fn a_stored_ed25519_ring_is_written_back_byte_for_byte() {
+    let stored = concat!(
+        r#"{"generation":4,"keys":["#,
+        r#"{"seed":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","created_at":{"secs_since_epoch":1999990000,"nanos_since_epoch":5},"state":{"state":"current","since":{"secs_since_epoch":1999993600,"nanos_since_epoch":0}}},"#,
+        r#"{"seed":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI","created_at":{"secs_since_epoch":1999999000,"nanos_since_epoch":0},"state":{"state":"next"}},"#,
+        r#"{"seed":"AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM","created_at":{"secs_since_epoch":1999960000,"nanos_since_epoch":0},"state":{"state":"retired","at":{"secs_since_epoch":1999993600,"nanos_since_epoch":999999999}}}"#,
+        "]}",
+    );
+    let ring: KeyRing = serde_json::from_str(stored).unwrap();
+    assert_eq!(ring.generation(), 4);
+    assert_eq!(ring.keys().len(), 3);
+    assert_eq!(serde_json::to_string(&ring).unwrap(), stored);
+}
+
 #[test]
 fn a_rings_debug_output_never_shows_a_seed() {
     use base64::Engine as _;
