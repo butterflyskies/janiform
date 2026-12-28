@@ -1793,7 +1793,7 @@ async fn authenticate<'e>(
     };
     let signature = b64.decode(s).map_err(|_| bad("the signature"))?;
     let signing_input = &assertion.as_bytes()[..h.len() + 1 + c.len()];
-    if !crate::bearer::verify_ed25519_strict(&key.public, signing_input, &signature) {
+    if !crate::keys::verify_ed25519_strict(&key.public, signing_input, &signature) {
         return Err(bad("the signature"));
     }
     let issuer = e.server.config.issuer();

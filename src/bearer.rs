@@ -1059,19 +1059,6 @@ async fn verify_own(
     Ok(())
 }
 
-/// Whether `signature` is a valid Ed25519 signature of `signing_input`
-/// under `public`, by ed25519-dalek's `verify_strict`, which refuses a
-/// small-order public key or `R` (D32; RFC 8725, section 3.4). Janiform's
-/// own tokens and client assertions are both verified here.
-pub(crate) fn verify_ed25519_strict(
-    public: &ed25519_dalek::VerifyingKey,
-    signing_input: &[u8],
-    signature: &[u8],
-) -> bool {
-    ed25519_dalek::Signature::from_slice(signature)
-        .is_ok_and(|signature| public.verify_strict(signing_input, &signature).is_ok())
-}
-
 /// Whether `key` may verify a signature made with `alg`.
 fn fits(key: &CoreJsonWebKey, alg: &CoreJwsSigningAlgorithm) -> bool {
     if key.key_use().is_some_and(|u| !u.allows_signature()) {

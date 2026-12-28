@@ -17,7 +17,6 @@ use rand::TryRngCore as _;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
-use crate::bearer::verify_ed25519_strict;
 use crate::BoxFut;
 
 pub(crate) mod contract;
@@ -117,6 +116,19 @@ impl PublicKey {
             }),
         }
     }
+}
+
+/// Whether `signature` is a valid Ed25519 signature of `signing_input`
+/// under `public`, by ed25519-dalek's `verify_strict`, which refuses a
+/// small-order public key or `R` (D32; RFC 8725, section 3.4). Janiform's
+/// own tokens and client assertions are both verified here.
+pub(crate) fn verify_ed25519_strict(
+    public: &ed25519_dalek::VerifyingKey,
+    signing_input: &[u8],
+    signature: &[u8],
+) -> bool {
+    ed25519_dalek::Signature::from_slice(signature)
+        .is_ok_and(|signature| public.verify_strict(signing_input, &signature).is_ok())
 }
 
 /// Where a key stands in its ring (ADR-0014).
