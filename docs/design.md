@@ -187,7 +187,7 @@ change it records, is in [ADR-0006](adr/0006-required-audit-delivery.md).
 - **Policy changes.** A change takes effect on the next check, without a
   new login: a session does not freeze permissions.
 
-## Authorization server (built through increment 6; increment 7 planned)
+## Authorization server (built through increment 6; first binding slice of 7)
 
 janiform issues its own OAuth 2.1 access tokens for its
 host's MCP resources (#25), with the company's identity provider still
@@ -201,7 +201,7 @@ decisions it rests on are proposed as ADR-0012 to ADR-0017.
 | 1 to 5: issuer core, client credentials, authorization code with consent, Client ID Metadata Documents, refresh and revocation | built |
 | 6: the backend-neutral store contract (#73) and the Postgres grant and signing-key stores behind `postgres` (janiform#88) | built |
 | 6b: the embedded SQLite grant and signing-key stores behind `sqlite`, on by default (janiform#72) | built |
-| 7: mTLS and certificate-bound tokens | planned |
+| 7: certificate-bound tokens | static assertion-client binding implemented; certificate authentication and durable public binding deferred; [ADR-0026](adr/0026-certificate-bound-tokens.md) |
 
 An owner task that refreshes each key set (ADR-0018, janiform#50) is
 planned.

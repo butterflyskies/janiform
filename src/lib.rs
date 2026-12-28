@@ -96,6 +96,7 @@ mod keys;
 mod layer;
 mod oidc;
 mod own_keys;
+mod peer;
 mod pending;
 mod policy;
 #[cfg(feature = "postgres")]
@@ -162,6 +163,7 @@ pub use layer::{
     RequirePrincipalService, SESSION_COOKIE,
 };
 pub use oidc::{OidcError, LOGIN_COOKIE, LOGIN_TTL, MAX_PENDING_LOGINS};
+pub use peer::{PeerError, PeerLeaf};
 pub use pending::contract::{pending_store_contract, PendingContractCaps};
 pub use pending::{
     AuthorizationRequest, ClientDocument, MemoryPendingStore, PendingAuthorization, PendingBind,

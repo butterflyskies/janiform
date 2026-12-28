@@ -4,7 +4,7 @@
 //! Its field is private to this module and its one constructor is
 //! `pub(crate)`. The constructor's callers are the session path, after the
 //! session is found live (`resolve` in `src/layer.rs`), and the bearer
-//! path, after every check and the identity mapping (`Bearer::verify` in
+//! path, after every check and the identity mapping (`Bearer::verify_with_peer` in
 //! `src/bearer.rs`).
 
 use std::ops::Deref;

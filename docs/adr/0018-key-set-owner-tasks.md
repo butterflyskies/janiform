@@ -28,7 +28,7 @@ anonymous requests:
   unknown `kid` that passed the precheck) each take
   `last_attempt.try_lock()`, stamp their own field of `Attempts`
   (`periodic` or `unknown_kid`, on the host clock), then await
-  `load_now`, which awaits `self.store.load()`. `Bearer::verify`
+  `load_now`, which awaits `self.store.load()`. `Bearer::verify_with_peer`
   (`src/bearer.rs`) calls both.
 
 Each stamps before it awaits the load, as ADR-0008 does, so that
@@ -308,7 +308,7 @@ from the code shape this decision:
   at `self.store.load().await` in `PublishedKeys::current`, and at
   `self.load_now(clock).await` in `OwnKeys::fresh` and in
   `OwnKeys::refresh` (reached through `token::jwks` and
-  `Bearer::verify`). Each is after its stamp, so each spends an
+  `Bearer::verify_with_peer`). Each is after its stamp, so each spends an
   interval and loads nothing. After this change:
   - a waiter's timed `wait_for(..).await`, the claim holder's included,
     drops only its receiver and its timer; the claim stays with the

@@ -28,6 +28,17 @@ added; the MCP specification's pages still cite -00, whose section
 numbers differ. Increment 4's details are D55 to D71.
 
 ## Context
+
+First-slice amendment for [ADR-0026](0026-certificate-bound-tokens.md):
+`Client::with_certificate_binding()` is allowed only on an explicit
+`private_key_jwt` registration, not public, CIMD or another authentication
+method. It adds possession for binding, not another way to authenticate.
+Authentication, assertion replay charging and grant ownership keep their
+order; missing binding proof refuses issuance with `invalid_request` before
+spending a code. Refresh reuse is still detected before expiry and proof.
+Revocation asks for current authentication, not the old or a binding-only
+leaf. No certificate authentication method is advertised by this slice.
+
 A client needs a `client_id` the authorization server recognizes. The MCP
 specification (revision 2026-07-28) names three ways:
 

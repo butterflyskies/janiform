@@ -424,6 +424,12 @@ An access token cannot outlive the SVID that authenticated its client.
 This does not implement X.509-SVID authentication, token exchange or
 SVID issuance. The host, not janiform, connects to the Workload API.
 
+**Related, not SPIFFE authentication:** the first certificate-binding slice
+of [ADR-0026](adr/0026-certificate-bound-tokens.md) lets static assertion
+clients bind access tokens to the host's proven TLS leaf. It does not map a
+SPIFFE ID, validate a trust-domain bundle or authenticate an X.509-SVID.
+Do not infer those capabilities from the presence of mTLS binding.
+
 **Evidence:** [issue #96][spiffe-issue],
 [ADR-0025](adr/0025-spiffe-workload-identity.md),
 [endpoint tests](../tests/spiffe.rs),

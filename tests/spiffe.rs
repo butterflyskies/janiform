@@ -1350,3 +1350,87 @@ fn a_trust_domain_that_is_not_a_bare_name_is_refused() {
         assert!(new(bad).is_err(), "{bad:?}");
     }
 }
+
+#[test]
+fn joint_registration_refuses_svid_certificate_binding() {
+    let spiffe = trust_of(&[DOMAIN]);
+    assert!(Clients::new([indexer(&spiffe)]).is_ok());
+    assert!(
+        matches!(Clients::new([indexer(&spiffe).with_certificate_binding()]),
+        Err(janiform::ClientError::CertificateBindingUnsupported {id}) if id == INDEXER)
+    );
+}
+
+#[tokio::test]
+async fn joint_mixed_credentials_cannot_choose_either_method_even_with_proof() {
+    use common::token::{encode, TOKEN_PATH};
+    use janiform::PeerLeaf;
+    let authority = Authority::new("a");
+    let k = known();
+    let store = Arc::new(CountingGrantStore::default());
+    let router = compose(
+        vec![
+            indexer(&trusting(&[&authority])),
+            key_client(&k[0]).with_certificate_binding(),
+        ],
+        Setup {
+            grants: store.clone(),
+            ..Setup::new()
+        },
+    )
+    .await;
+    let metadata = call(&router, "GET", METADATA_PATH).await.json();
+    assert_eq!(metadata["tls_client_certificate_bound_access_tokens"], true);
+    assert!(metadata["token_endpoint_auth_methods_supported"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(METHOD)));
+    assert!(!metadata["revocation_endpoint_auth_methods_supported"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(METHOD)));
+    let peer = PeerLeaf::from_possession(include_bytes!("common/tls/a.der")).unwrap();
+    let issue = async |params: &Form| {
+        let mut req = Request::post(TOKEN_PATH)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(encode(params)))
+            .unwrap();
+        PeerLeaf::install(&mut req, Some(&peer));
+        send(&router, req).await
+    };
+    let svid = authority.svid(&claims(INDEXER_ID, T0));
+    let signed = assertion(&k[0], "combined", T0);
+    let alone = form(&signed, MCP, None);
+    let mixed = plus(&alone, METHOD, &svid);
+    for f in [
+        &mixed,
+        &plus(&mixed, "client_id", INDEXER),
+        &plus(&mixed, "client_id", k[0].id),
+    ] {
+        assert_refused_shape(&issue(f).await, "both with TLS");
+    }
+    assert_eq!(store.calls(), Vec::<String>::new());
+    let service = issue(&alone).await;
+    assert_ok(&service, "assertion after mixed");
+    assert_eq!(
+        access_claims(&service)["cnf"]["x5t#S256"],
+        "m0vwE7QLnsfadxhCknqvTClpAJP-_EVZwC0cswcEPP4"
+    );
+    assert_eq!(
+        open_resource(&router, service.json()["access_token"].as_str().unwrap())
+            .await
+            .status,
+        401
+    );
+    let workload = issue(&svid_form(INDEXER, &svid)).await;
+    assert_ok(&workload, "svid with incidental TLS");
+    let claims = access_claims(&workload);
+    assert!(claims.get("cnf").is_none());
+    assert_eq!(claims["exp"], T0 + SVID_TTL);
+    assert_eq!(
+        open_resource(&router, workload.json()["access_token"].as_str().unwrap())
+            .await
+            .status,
+        200
+    );
+}

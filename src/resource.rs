@@ -24,6 +24,7 @@ pub const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource"
 pub struct ProtectedResource {
     resource: String,
     scope: Option<String>,
+    certificate_binding: bool,
 }
 
 impl ProtectedResource {
@@ -45,6 +46,7 @@ impl ProtectedResource {
         Self {
             resource: resource.into(),
             scope: None,
+            certificate_binding: false,
         }
     }
 
@@ -61,6 +63,20 @@ impl ProtectedResource {
         self
     }
 
+    /// Requires every token to be bound to the TLS client certificate it is
+    /// presented with (RFC 8705, section 3; ADR-0026): a token with no
+    /// `cnf` is refused with `error="invalid_token"`. Off by default, and
+    /// then an unbound token is accepted as before.
+    ///
+    /// A token that does carry `cnf` is held to it either way: it is
+    /// accepted only on a request whose [`crate::PeerLeaf`], which the host
+    /// put there for the connection, is the certificate it names. Turn this
+    /// on only once every caller presents bound tokens.
+    pub fn require_certificate_binding(mut self) -> Self {
+        self.certificate_binding = true;
+        self
+    }
+
     /// The resource's canonical URI, as given.
     pub fn resource(&self) -> &str {
         &self.resource
@@ -69,6 +85,11 @@ impl ProtectedResource {
     /// The scope a token must grant, if one is required.
     pub fn scope(&self) -> Option<&str> {
         self.scope.as_deref()
+    }
+
+    /// Whether a token bound to no certificate is refused.
+    pub(crate) fn requires_certificate_binding(&self) -> bool {
+        self.certificate_binding
     }
 }
 

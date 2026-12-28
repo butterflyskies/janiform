@@ -15,6 +15,12 @@ permissions: {}
 jobs:
   linux:
     runs-on: docker
+    # The runners expose more CPUs than their memory can support at link
+    # time. Limit concurrent builds and omit debug symbols in CI only.
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     permissions:
       contents: read
     # The Postgres store's contract tests (#25 increment 6; D30), against

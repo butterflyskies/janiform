@@ -6,7 +6,8 @@ proposal. Increments 1 to 6b of the [increment plan](#increment-plan) are
 built on `main`: increment 6 is the backend-neutral store contract
 (#73) and the Postgres store behind the `postgres` feature
 (janiform#88), and 6b the SQLite store behind the `sqlite` feature
-(janiform#72). Increment 7 is planned. Like
+(janiform#72). Increment 7 has its first certificate-binding slice; the
+remaining certificate-authentication and public-binding work is planned. Like
 [the design page](design.md) it is design direction, not a record. The decisions it rests on are proposed as
 [ADR-0012](adr/0012-host-supplied-authorization-server-stores.md) to
 [ADR-0017](adr/0017-principal-of-an-issued-token.md). Where this page and
@@ -315,7 +316,11 @@ and optionally `scope`. Checks, in order:
    `notes:read`, may ask for `notes:read`. No `scope` gives the names of
    the declared default that the client's allowed scopes satisfy (D9).
    The token carries the names granted, unexpanded (D8).
-5. Issue: `sub` = `client_id`, no `jf_idp` claim (ADR-0017).
+5. For an opted-in static assertion client, require this connection's
+   possession proof (`invalid_request` if absent), after the resource and
+   scope checks. An invalid requested scope therefore remains `invalid_scope`
+   even without proof. Then issue: `sub` = `client_id`, no `jf_idp` claim
+   (ADR-0017), with this leaf's `cnf` when opted in (ADR-0026).
 
 The response is RFC 6749 section 5.1 JSON (`access_token`, `token_type`
 `Bearer`, `expires_in`, `scope`) with `Cache-Control: no-store` and
@@ -512,6 +517,10 @@ order:
    the issuance limit as there (D35); a public client by `client_id`
    alone, charged nothing yet (**Decided (D49)**). Otherwise
    `invalid_client`.
+   For a static assertion client opting in to certificate binding, require
+   this connection's possession proof now, before step 2 (ADR-0026 D112).
+   Missing proof answers `invalid_request`: the assertion is consumed but
+   the code is not inspected or spent, even if it was previously redeemed.
 2. `take_code(digest, grant, now)` (ADR-0012), with a new grant id
    janiform made. In one atomic step the code moves to `Redeemed { grant
    }` and a grant record with that id appears as `Pending`. `Unknown`:
@@ -598,6 +607,10 @@ OAuth 2.1 draft, section 4.3.1).
    holding a stolen descendant is cut off when the ancestor turns up
    late.
 4. The token's own expiry, on the host clock: expired, `invalid_grant`.
+   For an opted-in static assertion client, require this connection's
+   possession proof next, before scope or resource checks (ADR-0026).
+   Missing proof is `invalid_request`, leaves this unused refresh unspent,
+   and wins over an invalid requested scope. Reuse has already been checked.
 5. `scope`, if present, is within the grant's scopes; `resource`, if
    present, is the grant's; otherwise `invalid_scope` or `invalid_target`.
    A refresh never widens a grant.
@@ -1612,6 +1625,11 @@ rule ends it.
     redemption revokes the grant the first reserved. If that happens
     before the first redemption activates its grant, the activation fails:
     no live grant remains, and neither redemption returns a token.
+    For a certificate-binding client, missing possession proof is refused
+    before the take (ADR-0026 D112), so a fresh code is not spent and a
+    spent-code replay without proof does not reach or revoke the grant.
+    With valid client authentication and any proven leaf, a replay that
+    reaches the tombstone still revokes it.
 12. A code is redeemed only by its client, with its redirect URI, for its
     resource, with a verifier whose S256 hash is its challenge, before its
     expiry on the host clock. The checks run in the order listed in
@@ -1853,7 +1871,8 @@ in its model test's module doc.
     rotation": client authentication; the token's digest read (unknown,
     another client's, or of a revoked grant: `invalid_grant`); reuse (a
     used token revokes its grant, `refresh_reused`); the token's own
-    expiry; scope and resource; then the audit write; then
+    expiry; required certificate-binding proof for an opted-in static
+    assertion client (`invalid_request` if absent); scope and resource; then the audit write; then
     `rotate_refresh`. Reuse is found before expiry, so a used token
     that has expired still revokes. The write comes before the
     rotation, so a refresh the audit rejects leaves the presented token
@@ -2465,9 +2484,12 @@ passes the increment 5 contract tests with nothing left unrun, the
 restart case against the same file included, in CI with no service
 container. It makes no claim about many instances: that is increment 6.
 
-**7. mTLS and certificate-bound tokens** (**Decided (D21)**: planned,
-not yet designed). Mutual-TLS client authentication and
-certificate-bound access tokens (RFC 8705). With TLS passthrough the host
+**7. mTLS and certificate-bound tokens** (**Decided (D21)**: first binding
+slice implemented; certificate authentication and durable public binding
+deferred). [ADR-0026](adr/0026-certificate-bound-tokens.md) records the first
+slice and the remaining D107–D113 proposals. Static `private_key_jwt`
+clients may opt in to certificate-bound access tokens (RFC 8705), and both
+resource-server modes enforce them. With TLS passthrough the host
 terminates TLS, so janiform needs a seam: the host's acceptor puts the
 verified peer certificate into the request, and janiform reads it only
 from there, never from a header. Bound tokens also need the check on the

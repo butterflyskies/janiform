@@ -5,6 +5,16 @@ Accepted. Adds a second way for the principal layer to authenticate a
 request. ADR-0001 stands: the layer still never rejects and is not an audit
 point.
 
+Amended for the first slice of [ADR-0026](0026-certificate-bound-tokens.md):
+after the signature, claims and applicable revocations, and before scope or
+identity mapping, both modes enforce every present `cnf` against the host's
+connection-specific `PeerLeaf`. Only the exact DER leaf thumbprint
+`x5t#S256` is supported; malformed or unsupported confirmation is refused,
+not ignored. Required-binding mode also refuses absent confirmation.
+Binding failure gives the ordinary `invalid_token` challenge, never a
+principal. The layer still strips `Authorization`, never rejects and never
+audits. No request header supplies certificate proof.
+
 Note (janiform#243): the layer now attaches a `VerifiedPrincipal`, which
 holds the `Principal` and which only janiform's authentication makes, and
 the extractor is `VerifiedPrincipal`; `Principal` is no longer an

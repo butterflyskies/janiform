@@ -130,6 +130,12 @@ pub async fn rs_resource(scope: Option<&str>) -> Rs {
     build(FakeIdp::start().await, |p| p, Some(resource)).await
 }
 
+/// An external issuer whose tokens must all be certificate-bound here.
+pub async fn rs_bound() -> Rs {
+    let resource = ProtectedResource::new(RESOURCE).require_certificate_binding();
+    build(FakeIdp::start().await, |p| p, Some(resource)).await
+}
+
 /// [`rs_resource`] requiring [`SCOPE`].
 pub async fn rs_scoped() -> Rs {
     rs_resource(Some(SCOPE)).await

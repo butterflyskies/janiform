@@ -36,6 +36,16 @@
 //! issuance. A redemption answers a refresh token beside the access token
 //! when its code may (D11, D74), and every refresh answers a new one.
 //!
+//! A client registered with certificate binding (ADR-0026) must also come
+//! over a connection whose certificate the host proved, by the request's
+//! [`PeerLeaf`]: without one it is `invalid_request`, after client
+//! authentication, which charges the issuance limit and spends the
+//! assertion's `jti`. Retry with a fresh assertion after supplying proof.
+//! A missing proof leaves a fresh code and a live unused refresh token
+//! unspent, and prevents service issuance. A spent refresh is different:
+//! reuse revokes its grant before proof is checked. An issued token carries
+//! this request's certificate thumbprint. Revocation asks for no such proof.
+//!
 //! None of these routes reads a cookie (design invariant 27): the route
 //! table removes the `Cookie` headers before they run (D45). Every answer
 //! of the metadata, key set and token handlers, and of the preflights,
@@ -55,12 +65,14 @@
 //! `tracing` at `debug` (AGENTS.md section 5.3).
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, MethodRouter};
@@ -77,6 +89,7 @@ use crate::grants::{
     RefreshIssue, RefreshRotation, Revocation, TokenDigest,
 };
 use crate::issuer::{AuthorizationServer, Holder, IssueError, SigningKeyError, TokenRequest};
+use crate::peer::PeerLeaf;
 use crate::principal::{ClientId, IssuerId, SubjectId};
 
 /// The longest an assertion may still have to live when it arrives: its
@@ -515,23 +528,40 @@ struct Seen {
     audience: Option<String>,
 }
 
+/// The certificate the host proved for the request's connection, if any:
+/// the [`PeerLeaf`] extension only, never a header (ADR-0026).
+struct Peer(Option<PeerLeaf>);
+
+impl<S: Send + Sync> FromRequestParts<S> for Peer {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(parts.extensions.get::<PeerLeaf>().cloned()))
+    }
+}
+
 /// The body is taken as a `Result`, so that a body axum could not read, one
 /// over its limit included, is refused here and audited like any other
 /// refusal, instead of answered by axum before this handler runs.
 async fn token(
     State(e): State<Arc<Endpoint>>,
+    Peer(peer): Peer,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let mut facts = Seen::default();
     let checked = match &body {
-        Ok(body) => check(&e, &headers, body, &mut facts).await,
+        Ok(body) => check(&e, &headers, body, peer.as_ref(), &mut facts).await,
         Err(rejection) => {
             tracing::debug!(error = %rejection, "token request body could not be read");
             Err(Refused::Body(rejection.status()).into())
         }
     };
-    let Granted { mut req, then } = match checked {
+    let Granted {
+        mut req,
+        then,
+        leaf,
+    } = match checked {
         Ok(ok) => ok,
         Err(Failure::Refused(r)) => {
             tracing::debug!(reason = r.tag(), "token request refused");
@@ -680,7 +710,7 @@ async fn token(
             (Some(token), Some(grant.clone()))
         }
     };
-    match e.server.issue(&req, &e.clock, now).await {
+    match e.server.issue_bound(&req, &e.clock, now, leaf).await {
         Ok(issued) => {
             let mut body = serde_json::json!({
                 "access_token": issued.token,
@@ -795,6 +825,9 @@ impl From<Refused> for Failure {
 struct Granted {
     req: TokenRequest,
     then: AfterAudit,
+    /// The thumbprint of the certificate to bind the token to, for a client
+    /// registered with certificate binding (ADR-0026).
+    leaf: Option<[u8; 32]>,
 }
 
 /// The store step between the audit write and the signing.
@@ -826,11 +859,33 @@ fn new_refresh(expires: SystemTime, ends_at: SystemTime) -> (String, RefreshIssu
     (token, issue)
 }
 
+/// The thumbprint the token of the authenticated client `id` is bound to
+/// (ADR-0026): none for a client without certificate binding, whatever
+/// certificate its connection has, and `invalid_request` for one with it
+/// whose request carries no proven certificate.
+fn leaf_to_bind(
+    e: &Endpoint,
+    id: &str,
+    peer: Option<&PeerLeaf>,
+) -> Result<Option<[u8; 32]>, Refused> {
+    if !e.server.clients.is_certificate_bound(id) {
+        return Ok(None);
+    }
+    match peer {
+        Some(peer) => Ok(Some(peer.thumbprint())),
+        None => {
+            tracing::debug!("no proven certificate to bind the token to");
+            Err(Refused::InvalidRequest)
+        }
+    }
+}
+
 /// Step 0, then the grant's own steps.
 async fn check(
     e: &Endpoint,
     headers: &HeaderMap,
     body: &[u8],
+    peer: Option<&PeerLeaf>,
     facts: &mut Seen,
 ) -> Result<Granted, Failure> {
     let p = params(headers, body)?;
@@ -839,18 +894,20 @@ async fn check(
         Some("client_credentials") => {
             facts.grant = Some("client_credentials");
             let req = client_credentials(e, headers, &p, facts).await?;
+            let leaf = leaf_to_bind(e, &req.client_id, peer)?;
             Ok(Granted {
                 req,
                 then: AfterAudit::Sign,
+                leaf,
             })
         }
         Some("authorization_code") => {
             facts.grant = Some("authorization_code");
-            authorization_code(e, headers, &p, facts).await
+            authorization_code(e, headers, &p, peer, facts).await
         }
         Some("refresh_token") => {
             facts.grant = Some("refresh_token");
-            refresh_token(e, headers, &p, facts).await
+            refresh_token(e, headers, &p, peer, facts).await
         }
         Some(_) => Err(Refused::UnsupportedGrantType.into()),
     }
@@ -876,10 +933,17 @@ async fn check(
 ///
 /// A pre-registered client no longer registered for the grant is
 /// `unauthorized_client` at step 1 (RFC 6749, section 5.2).
+///
+/// A client with certificate binding needs its proven certificate after
+/// step 4 (ADR-0026): a reuse revokes its grant with or without one, and a
+/// live token presented without one is `invalid_request` and unspent. The
+/// new access token is bound to this request's certificate, which need not
+/// be the one an earlier token was bound to.
 async fn refresh_token(
     e: &Endpoint,
     headers: &HeaderMap,
     p: &Params,
+    peer: Option<&PeerLeaf>,
     facts: &mut Seen,
 ) -> Result<Granted, Failure> {
     // 1. As for the authorization code grant; a client no longer
@@ -951,6 +1015,8 @@ async fn refresh_token(
     if now >= view.expires_at {
         return Err(invalid());
     }
+    // The certificate to bind to, before anything is spent (ADR-0026).
+    let leaf = leaf_to_bind(e, &id, peer)?;
     // 5. Never wider than the grant: an asked name outside it is
     // `invalid_scope`, another resource `invalid_target`.
     let mut scope: Vec<String> = Vec::new();
@@ -1016,6 +1082,7 @@ async fn refresh_token(
             grant: view.grant,
             ends_at: view.grant_ends_at,
         },
+        leaf,
     })
 }
 
@@ -1223,10 +1290,16 @@ async fn revocation(
 ///
 /// The code is taken before checks 3 to 7, so a code presented wrongly is
 /// spent; its grant is revoked, best-effort, and never activated (D48).
+///
+/// A client with certificate binding needs its proven certificate between
+/// steps 1 and 2 (ADR-0026). Without one it is `invalid_request` and the
+/// code is not looked up: a fresh code survives, and a spent one replayed
+/// so revokes nothing.
 async fn authorization_code(
     e: &Endpoint,
     headers: &HeaderMap,
     p: &Params,
+    peer: Option<&PeerLeaf>,
     facts: &mut Seen,
 ) -> Result<Granted, Failure> {
     // 1.
@@ -1237,6 +1310,7 @@ async fn authorization_code(
         (authenticate(e, headers, p).await?.0, TakenAs::PreRegistered)
     };
     facts.client = Some(id.clone());
+    let leaf = leaf_to_bind(e, &id, peer)?;
     let Some(code) = p.get("code") else {
         return Err(Refused::InvalidRequest.into());
     };
@@ -1319,6 +1393,7 @@ async fn authorization_code(
             generation,
         },
         then: AfterAudit::Activate { grant, refresh },
+        leaf,
     })
 }
 

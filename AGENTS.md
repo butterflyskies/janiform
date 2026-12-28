@@ -86,7 +86,7 @@ agreement, and it cannot be slipped in as a refactor.
      is private to its module and its one constructor is `pub(crate)`,
      called only on the session path after the live-session check
      (`resolve` in `src/layer.rs`) and on the bearer path after every
-     check and the identity mapping (`Bearer::verify` in
+     check and the identity mapping (`Bearer::verify_with_peer` in
      `src/bearer.rs`). It reads as its `Principal` (`Deref`,
      `principal()`, `into_principal()`); nothing converts a `Principal`
      into one.
@@ -109,7 +109,7 @@ agreement, and it cannot be slipped in as a refactor.
      `ProviderConfig::issuer_url`; any other value is refused with
      `upstream`), and a client's token, which carries none, gives the
      authorization server's issuer, `AuthorizationServerConfig::issuer`
-     (`Bearer::verify` in `src/bearer.rs`).
+     (`Bearer::verify_with_peer` in `src/bearer.rs`).
    - `session` is `Some` for a principal from a session and `None` for one
      from a bearer access token, which has no session (ADR-0010).
    - A subject means something only together with its issuer: the field doc
@@ -396,6 +396,14 @@ here weakens what a refusal, a forged logout or a full table may change.
     (`src/jwks.rs`; `tests/oidc_jwks_refresh.rs`).
 
 ### 2.7 Bearer access tokens (ADR-0010)
+
+ADR-0026's first slice adds certificate binding: both issuer modes enforce
+every present `cnf` after signature, claims and revocations, before scope and
+identity mapping. A token with absent confirmation is ordinary unless the
+resource requires binding. Only the host's connection-specific `PeerLeaf`
+supplies proof, never a header. Static `private_key_jwt` clients alone may opt
+in; public-client binding and certificate client authentication are deferred.
+See ADR-0026 for rollout, refresh and replay ordering.
 
 34. **A bearer request yields a principal exactly when its token passes
     every check, in order.** The layer from `Janiform::resource_server(resource)` reads only

@@ -13,6 +13,7 @@ use tower::{Layer, Service};
 use crate::bearer::Bearer;
 use crate::clock::Clock;
 use crate::cookie::single_cookie;
+use crate::peer::PeerLeaf;
 use crate::principal::{SessionId, VerifiedPrincipal};
 use crate::resource::{Challenge, PrincipalRejection};
 use crate::session::{SessionDigest, SessionStore};
@@ -42,6 +43,10 @@ pub const SESSION_COOKIE: &str = "__Host-janiform_session";
 ///   [`Janiform::resource_server`](crate::Janiform::resource_server): the
 ///   `Authorization: Bearer` header must carry a valid access token for
 ///   this resource (ADR-0010, ADR-0011). The session cookie is not read.
+///   A token bound to a TLS client certificate is valid only on a request
+///   whose [`PeerLeaf`](crate::PeerLeaf) extension, put there by the host
+///   outside this layer, is that certificate (ADR-0026). No header is ever
+///   read as proof of one.
 #[derive(Clone)]
 pub struct PrincipalLayer {
     source: PrincipalSource,
@@ -134,7 +139,10 @@ where
                     resolve(&**sessions, &*clock, req.headers()).await
                 }
                 PrincipalSource::Bearer(bearer) => {
-                    let outcome = bearer.principal(req.headers(), &clock).await;
+                    // The host's proof for this connection, never a header
+                    // (ADR-0026).
+                    let peer = req.extensions().get::<PeerLeaf>();
+                    let outcome = bearer.principal(req.headers(), peer, &clock).await;
                     // The token is janiform's to read and no one's to pass
                     // on: the inner service gets the VerifiedPrincipal instead.
                     req.headers_mut().remove(http::header::AUTHORIZATION);

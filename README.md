@@ -198,6 +198,28 @@ points clients to the metadata. If you set a required scope with
 `with_scope`, a valid token without it gets a 403. Tokens from Keycloak
 need [extra settings](docs/runbooks/keycloak.md) before they are accepted.
 
+## Certificate-bound access tokens
+
+For static assertion clients, `Client::with_certificate_binding()` keeps
+`private_key_jwt` authentication and also requires proof of the TLS client
+certificate at issuance. A copied token works only with the exact same leaf,
+not another trusted certificate or a same-key renewal. A confidential refresh
+may obtain a fresh token bound to the newly presented leaf.
+
+The terminating host supplies `PeerLeaf::from_possession` only after a
+completed full handshake and calls `PeerLeaf::install` on every request before
+Janiform's routes and layers. See the host example in
+[`src/peer.rs`](src/peer.rs). Neither a header nor a resumed session supplies
+proof. Upgrade every resource validator and issuer before opting a client in.
+
+Both resource modes enforce every token's `cnf` independently of the client's
+current registration. `ProtectedResource::require_certificate_binding()` also
+refuses ordinary unbound tokens. Without that switch, ordinary tokens keep
+working. Public-client binding, certificate client authentication and SPIFFE
+X.509 identity mapping are not included. The [ADR and rollout
+notes](docs/adr/0026-certificate-bound-tokens.md#first-implementation-slice)
+describe the boundaries, revocation and rollback.
+
 ## Deployment
 
 - **Use an existing issuer or issue tokens yourself.** The optional
@@ -251,7 +273,7 @@ planned, meaning it is designed or tracked and does not exist on `main`.
 | Pending logins and pending authorizations in the stores: one pending store every instance shares, so no route needs sticky routing | built | #147, ADR-0021 D93, ADR-0024 |
 | Backup: export and import over the store traits (`export`, `import` on the handle), which also moves an instance between backends | built | #109, #128, ADR-0023 |
 | An owner task that refreshes each key set | planned | #50, ADR-0018 |
-| Authorization server, increment 7: mTLS and certificate-bound tokens | planned | authorization-server.md |
+| Authorization server, increment 7: certificate-bound tokens | first static-assertion binding slice; certificate authentication and durable public binding deferred | [ADR-0026](docs/adr/0026-certificate-bound-tokens.md) |
 | A management API and admin router | planned | #90, ADR-0020 |
 | Every administrative act on the handle names its actor (`Actor`), asserted by the host | built | #143, ADR-0020 D86 |
 

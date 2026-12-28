@@ -596,7 +596,7 @@ requirement = "A successful answer gives the access token's lifetime in seconds,
 level = "RECOMMENDED"
 applies = "yes"
 decisions = []
-code = ["src/issuer.rs::expires_in", "src/issuer.rs::AuthorizationServer::issue", "src/token.rs::token"]
+code = ["src/issuer.rs::expires_in", "src/issuer.rs::AuthorizationServer::issue_bound", "src/token.rs::token"]
 test = ["tests/token_endpoint.rs::expires_in_is_what_is_left_when_the_answer_is_made", "tests/token_endpoint.rs::expires_in_and_exp_are_the_configured_lifetime"]
 # The clause's example counts from "the time the response was generated", so expires_in is
 # the time left to exp at one clock reading after the signing, rounded down and at least 1,

@@ -12,9 +12,25 @@ release has to change.
   grant (#96). Register it with `Client::jwt_svid` and provide fresh
   trust bundles through `SpiffeTrust`. The access token expires no later
   than the SVID. Existing clients need no configuration changes.
+- Certificate-bound access tokens (janiform#215; ADR-0026, first slice).
+  Static `private_key_jwt` clients opt in with
+  `Client::with_certificate_binding()`. The host supplies `PeerLeaf` from
+  the completed full TLS handshake and calls `PeerLeaf::install` for each
+  request. Code, service and confidential-refresh issuance bind the token
+  to that request's exact leaf. Public clients cannot opt in yet; no grant
+  store or persisted format changes. Both resource-server modes enforce a
+  token's `cnf`; `ProtectedResource::require_certificate_binding()` also
+  refuses unbound tokens. Upgrade all validators and issuers before
+  opting in. See the ADR for rollback and renewal behavior.
 
 ### Breaks
 
+- Resource servers now refuse unsupported, malformed or unfulfilled `cnf`
+  claims, including `null`, duplicate members and methods other than
+  `x5t#S256`, even without required-binding mode. Previously these claims
+  were ignored. Hosts accepting bound tokens must install the actual TLS
+  connection's `PeerLeaf`; a proxy header is not proof. `ClientError` gains
+  `CertificateBindingUnsupported` and exhaustive matches must handle it.
 - `Janiform::check` takes its caller as a `&VerifiedPrincipal`, where it
   took a `&Principal` (janiform#243). `VerifiedPrincipal` is new: the
   principal layer attaches one to a request it authenticated, from a live

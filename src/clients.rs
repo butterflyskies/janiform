@@ -45,6 +45,7 @@ pub struct Client {
     client_credentials: bool,
     redirect_uris: Vec<String>,
     refresh_token: bool,
+    certificate_binding: bool,
 }
 
 impl Client {
@@ -72,6 +73,7 @@ impl Client {
             client_credentials: false,
             redirect_uris: redirect_uris.into_iter().map(Into::into).collect(),
             refresh_token: false,
+            certificate_binding: false,
         }
     }
 
@@ -118,6 +120,7 @@ impl Client {
             client_credentials: false,
             redirect_uris: Vec::new(),
             refresh_token: false,
+            certificate_binding: false,
         }
     }
 
@@ -146,6 +149,7 @@ impl Client {
             client_credentials: false,
             redirect_uris: Vec::new(),
             refresh_token: false,
+            certificate_binding: false,
         }
     }
 
@@ -195,6 +199,27 @@ impl Client {
         self
     }
 
+    /// Binds every access token this client is issued to the TLS client
+    /// certificate its token request came over (RFC 8705, section 3;
+    /// ADR-0026): the token carries the SHA-256 thumbprint of that leaf in
+    /// `cnf`, and a resource accepts it only beside the same leaf. Off by
+    /// default, and then a certificate on the connection changes nothing.
+    ///
+    /// The client still authenticates by its assertion. The certificate
+    /// comes only from the [`crate::PeerLeaf`] the host put on the request;
+    /// a token request without one is `invalid_request`. A refresh binds
+    /// the new token to the leaf of the refresh request, so a renewed
+    /// certificate needs no new sign-in.
+    ///
+    /// Only a [`Client::private_key_jwt`] client may be bound:
+    /// [`Clients::new`] refuses any other. Upgrade every resource server
+    /// that accepts this client's tokens first, since an older one ignores
+    /// `cnf`.
+    pub fn with_certificate_binding(mut self) -> Self {
+        self.certificate_binding = true;
+        self
+    }
+
     /// The client id.
     pub fn id(&self) -> &str {
         &self.id
@@ -216,6 +241,7 @@ impl std::fmt::Debug for Client {
             .field("resources", &self.resources)
             .field("client_credentials", &self.client_credentials)
             .field("refresh_token", &self.refresh_token)
+            .field("certificate_binding", &self.certificate_binding)
             .field("redirect_uris", &self.redirect_uris)
             .finish()
     }
@@ -263,6 +289,14 @@ pub enum ClientError {
         /// The redirect URI, as given.
         uri: String,
     },
+    /// A client asks for certificate-bound tokens
+    /// ([`Client::with_certificate_binding`]) but does not authenticate by
+    /// `private_key_jwt`, the one method binding supports (ADR-0026).
+    #[error("client {id:?} cannot have certificate-bound tokens: it does not use private_key_jwt")]
+    CertificateBindingUnsupported {
+        /// The client.
+        id: String,
+    },
 }
 
 /// One registered Ed25519 public key.
@@ -296,6 +330,10 @@ pub(crate) struct Registered {
 #[derive(Clone, Default)]
 pub struct Clients {
     by_id: HashMap<String, Registered>,
+    /// The ids whose tokens are bound to a certificate (ADR-0026). Only a
+    /// pre-registered client can be here, so it is not a field of
+    /// [`Registered`], which also describes a CIMD client.
+    certificate_bound: HashSet<String>,
 }
 
 impl std::fmt::Debug for Clients {
@@ -327,15 +365,25 @@ impl Clients {
     /// 3.1.2), or is not written exactly as it parses. Whether each client's scopes are declared and its resources
     /// configured is checked by
     /// [`Janiform::with_authorization_server`](crate::Janiform::with_authorization_server).
+    /// [`ClientError::CertificateBindingUnsupported`] for
+    /// [`Client::with_certificate_binding`] on a client that does not use
+    /// `private_key_jwt`.
     pub fn new(clients: impl IntoIterator<Item = Client>) -> Result<Self, ClientError> {
         let mut by_id = HashMap::new();
         let mut workloads = HashSet::new();
+        let mut certificate_bound = HashSet::new();
         for client in clients {
             if client.id.is_empty() {
                 return Err(ClientError::EmptyId);
             }
             if by_id.contains_key(&client.id) {
                 return Err(ClientError::DuplicateId { id: client.id });
+            }
+            // Named as the one method allowed, so that a further method is
+            // refused until it is decided on.
+            if client.certificate_binding && !matches!(client.method, Method::PrivateKeyJwt { .. })
+            {
+                return Err(ClientError::CertificateBindingUnsupported { id: client.id });
             }
             if let Some(uri) = client.redirect_uris.iter().find(|u| !redirect_uri_ok(u)) {
                 return Err(ClientError::InvalidRedirectUri {
@@ -371,6 +419,9 @@ impl Clients {
                 // assertion, so client credentials stays closed to it.
                 Method::Public => (Vec::new(), None, true),
             };
+            if client.certificate_binding {
+                certificate_bound.insert(client.id.clone());
+            }
             by_id.insert(
                 client.id,
                 Registered {
@@ -385,12 +436,25 @@ impl Clients {
                 },
             );
         }
-        Ok(Self { by_id })
+        Ok(Self {
+            by_id,
+            certificate_bound,
+        })
     }
 
     /// The registered client with this id.
     pub(crate) fn get(&self, id: &str) -> Option<&Registered> {
         self.by_id.get(id)
+    }
+
+    /// Whether the client with this id has certificate-bound tokens.
+    pub(crate) fn is_certificate_bound(&self, id: &str) -> bool {
+        self.certificate_bound.contains(id)
+    }
+
+    /// Whether any client has certificate-bound tokens.
+    pub(crate) fn any_certificate_bound(&self) -> bool {
+        !self.certificate_bound.is_empty()
     }
 
     /// Every client, by id.

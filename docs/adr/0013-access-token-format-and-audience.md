@@ -3,7 +3,7 @@
 ## Status
 Proposed (#25). Increment 1 built issuance, crate-internal (D26): the
 header and claims below, exactly, for one configured resource
-(`AuthorizationServer::issue`, `src/issuer.rs`), and the round trip
+(`AuthorizationServer::issue_bound`, `src/issuer.rs`), and the round trip
 through `resource_server`'s validator for janiform's own tokens (D22),
 which also refuses an `exp` more than the access token lifetime plus 60 s
 after the host clock (D28). Increment 2 issues them at the token endpoint for the client
@@ -13,6 +13,14 @@ validator requires a valid `iat` (its shape only, not against the host
 clock), a non-empty `jti` and a non-empty `client_id` (janiform#32).
 
 ## Context
+
+The first slice of [ADR-0026](0026-certificate-bound-tokens.md) adds exactly
+`"cnf":{"x5t#S256":"..."}` to tokens issued for an opted-in static
+assertion client. Its value is canonical unpadded base64url of SHA-256 over
+the current request's proven DER leaf. This applies to client credentials,
+code redemption and confidential refresh, without changing subject, issuer,
+audience or revocation claims. Other registrations keep the existing format.
+
 Janiform already validates JWT access tokens as a resource server
 (ADR-0010, `src/bearer.rs`): an asymmetric algorithm from
 `ASYMMETRIC_ALGS`, `typ` `at+jwt`, no `crit` or `cty`, one fitting key,

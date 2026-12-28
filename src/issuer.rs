@@ -314,6 +314,9 @@ impl AuthorizationServer {
     /// endpoint also lists `janiform_jwt_svid` when enabled (ADR-0025).
     /// Without these lists a client would assume `client_secret_basic`,
     /// which neither endpoint accepts.
+    /// `tls_client_certificate_bound_access_tokens` is `true` when a
+    /// registered client has certificate-bound tokens, and left out
+    /// otherwise (RFC 8705, section 3.3; ADR-0026).
     pub(crate) fn metadata(&self) -> serde_json::Value {
         let issuer = self.config.issuer();
         let mut token_methods = vec!["private_key_jwt", "none"];
@@ -347,6 +350,9 @@ impl AuthorizationServer {
         let scopes: Vec<_> = self.scopes.names().collect();
         if !scopes.is_empty() {
             doc["scopes_supported"] = serde_json::json!(scopes);
+        }
+        if self.clients.any_certificate_bound() {
+            doc["tls_client_certificate_bound_access_tokens"] = serde_json::Value::Bool(true);
         }
         doc
     }
@@ -577,12 +583,17 @@ impl AuthorizationServer {
     /// back meanwhile: `exp` stays within the Retired window of the key
     /// (ADR-0014).
     ///
+    /// With `leaf`, the SHA-256 thumbprint of the client's proven
+    /// certificate, the token also carries `cnf` with that thumbprint as
+    /// its one member, `x5t#S256` (RFC 8705, section 3.1; ADR-0026).
+    ///
     /// Crate-internal: no public function mints a token (D26).
-    pub(crate) async fn issue(
+    pub(crate) async fn issue_bound(
         &self,
         req: &TokenRequest,
         clock: &Arc<dyn Clock>,
         from: SystemTime,
+        leaf: Option<[u8; 32]>,
     ) -> Result<Issued, IssueError> {
         if !self.config.resources().contains(&req.resource) {
             return Err(IssueError::UnknownResource);
@@ -654,6 +665,12 @@ impl AuthorizationServer {
         claims.insert("exp".into(), exp.into());
         claims.insert("jti".into(), b64.encode(jti).into());
         claims.insert("jf_gen".into(), req.generation.into());
+        if let Some(leaf) = leaf {
+            claims.insert(
+                "cnf".into(),
+                serde_json::json!({ "x5t#S256": b64.encode(leaf) }),
+            );
+        }
         let header = serde_json::json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": key.kid() });
         let input = format!(
             "{}.{}",
@@ -666,6 +683,18 @@ impl AuthorizationServer {
             token: format!("{input}.{}", b64.encode(signature)),
             expires_in: expires_in(exp, ttl, clock.now()).ok_or(IssueError::Expired)?,
         })
+    }
+
+    /// [`AuthorizationServer::issue_bound`] for a token bound to no
+    /// certificate.
+    #[cfg(test)]
+    pub(crate) async fn issue(
+        &self,
+        req: &TokenRequest,
+        clock: &Arc<dyn Clock>,
+        from: SystemTime,
+    ) -> Result<Issued, IssueError> {
+        self.issue_bound(req, clock, from, None).await
     }
 }
 

@@ -22,6 +22,13 @@
 //! claim check is judged against the handle's revocation list, in memory
 //! (D12, D24): one an entry names is refused, and a stale list the host
 //! chose to fail closed answers 503 (invariant 47).
+//!
+//! In either mode, a token that carries `cnf` is bound to a TLS client
+//! certificate (RFC 8705, section 3; ADR-0026): after the claims and the
+//! revocation list, and before the scope, it is refused unless the
+//! request's [`PeerLeaf`] is the certificate it names. A resource may also
+//! refuse every token without `cnf`.
+//!
 //! After every other check the principal is mapped by `jf_idp` (ADR-0017):
 //! a configured upstream gives the user's principal, no claim gives the
 //! client's, and anything else is refused.
@@ -43,6 +50,7 @@ use crate::config::ProviderConfig;
 use crate::jwks::{holds, KeySet};
 use crate::oidc::{discover, issuer_url, provider_client, OidcError, ASYMMETRIC_ALGS};
 use crate::own_keys::OwnKeys;
+use crate::peer::PeerLeaf;
 use crate::principal::{IssuerId, Principal, SubjectId, VerifiedPrincipal};
 use crate::resource::{Challenge, Challenges, ProtectedResource};
 use crate::revocations::{Revocable, RevocationList, Verdict};
@@ -101,6 +109,11 @@ pub(crate) enum Refusal {
     /// The revocation list is past its maximum trusted age and the host
     /// chose fail-closed (invariant 47): 503, never `invalid_token`.
     RevocationsStale,
+    /// The token's `cnf` is not one janiform accepts, names another
+    /// certificate than the request's, or came with no proven certificate;
+    /// or the resource requires a bound token and this one has no `cnf`
+    /// (ADR-0026).
+    Binding,
 }
 
 impl Refusal {
@@ -126,6 +139,7 @@ impl Refusal {
             Refusal::Lifetime => "lifetime",
             Refusal::Revoked => "revoked",
             Refusal::RevocationsStale => "revocations_stale",
+            Refusal::Binding => "binding",
         }
     }
 }
@@ -186,6 +200,152 @@ struct Claims {
     /// The subject's generation in one of janiform's own tokens (D12);
     /// read only for janiform's own tokens, and of any type.
     jf_gen: Option<serde_json::Value>,
+    /// The certificate the token is bound to (RFC 8705, section 3.1), read
+    /// from every issuer's tokens. A wrong shape is not malformed: it is
+    /// refused at the binding check, in its place in the order.
+    #[serde(default)]
+    cnf: Confirmation,
+}
+
+/// The `cnf` claim (RFC 7800, section 3.1), read strictly (ADR-0026): the
+/// one form accepted is an object whose only member, given once, is
+/// `x5t#S256`, the unpadded canonical base64url of 32 bytes.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Confirmation {
+    /// No such claim: the token is bound to nothing.
+    #[default]
+    Absent,
+    /// The SHA-256 thumbprint of the leaf certificate's DER.
+    Leaf([u8; 32]),
+    /// Present with any other value, `null` included.
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for Confirmation {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Confirmation;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a confirmation claim")
+            }
+            fn visit_unit<E>(self) -> Result<Confirmation, E> {
+                Ok(Confirmation::Invalid)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Confirmation, E> {
+                Ok(Confirmation::Invalid)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Confirmation, E> {
+                Ok(Confirmation::Invalid)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Confirmation, E> {
+                Ok(Confirmation::Invalid)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Confirmation, E> {
+                Ok(Confirmation::Invalid)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Confirmation, E> {
+                Ok(Confirmation::Invalid)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Confirmation, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(Confirmation::Invalid)
+            }
+            // Member names are compared after their escapes are decoded, so
+            // a second copy is seen however it is written.
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Confirmation, A::Error> {
+                let mut read = Confirmation::Absent;
+                while let Some(name) = map.next_key::<String>()? {
+                    if name == "x5t#S256" && read == Confirmation::Absent {
+                        read = map.next_value::<WireThumbprint>()?.0;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        read = Confirmation::Invalid;
+                    }
+                }
+                // An empty object names no certificate.
+                Ok(match read {
+                    Confirmation::Absent => Confirmation::Invalid,
+                    read => read,
+                })
+            }
+        }
+        d.deserialize_any(Visit)
+    }
+}
+
+/// The 32 bytes `text` encodes in unpadded base64url, which is 43
+/// characters. The engine refuses padding and non-zero trailing bits, so
+/// each value has one accepted spelling.
+fn thumbprint(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 43 {
+        return None;
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(text)
+        .ok()?
+        .try_into()
+        .ok()
+}
+
+/// Read the JSON wire type directly. Going through `serde_json::Value` can
+/// interpret its private raw-value marker instead of preserving an object.
+struct WireThumbprint(Confirmation);
+
+impl<'de> Deserialize<'de> for WireThumbprint {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = WireThumbprint;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a certificate thumbprint string")
+            }
+            fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(WireThumbprint(
+                    thumbprint(text).map_or(Confirmation::Invalid, Confirmation::Leaf),
+                ))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(WireThumbprint(Confirmation::Invalid))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(WireThumbprint(Confirmation::Invalid))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(WireThumbprint(Confirmation::Invalid))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(WireThumbprint(Confirmation::Invalid))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(WireThumbprint(Confirmation::Invalid))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(WireThumbprint(Confirmation::Invalid))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(WireThumbprint(Confirmation::Invalid))
+            }
+        }
+        d.deserialize_any(Visit)
+    }
 }
 
 /// What the claims checks pass on: the subject, the `scope` claim, and,
@@ -201,6 +361,8 @@ struct Valid {
     /// `jf_gen`, when an unsigned integer; otherwise 0, the lowest, which
     /// any subject cutoff refuses.
     generation: u64,
+    /// The `cnf` claim, not yet compared with the request's certificate.
+    confirmation: Confirmation,
 }
 
 /// The `jf_idp` claim of one of janiform's own tokens. It is never read
@@ -271,6 +433,8 @@ pub(crate) struct Bearer {
     resource: String,
     /// The scope a token must grant, if any.
     scope: Option<String>,
+    /// Whether a token with no `cnf` is refused (ADR-0026).
+    certificate_binding: bool,
     /// What a refusal answers with.
     challenges: Challenges,
 }
@@ -299,6 +463,7 @@ impl Bearer {
             issuer: provider.issuer_url.clone(),
             resource: resource.resource().to_string(),
             scope: resource.scope().map(str::to_string),
+            certificate_binding: resource.requires_certificate_binding(),
             challenges,
         })
     }
@@ -329,6 +494,7 @@ impl Bearer {
             issuer: issuer.to_string(),
             resource: resource.resource().to_string(),
             scope: resource.scope().map(str::to_string),
+            certificate_binding: resource.requires_certificate_binding(),
             challenges,
         }
     }
@@ -350,15 +516,20 @@ impl Bearer {
     /// error code when there was no token (RFC 6750, section 3.1),
     /// `insufficient_scope` for a valid token without the required scope,
     /// and `invalid_token` for any other refusal.
+    ///
+    /// `peer` is the certificate the host proved for the request's
+    /// connection, if any; it only confirms a bound token, and never
+    /// authenticates a request by itself.
     pub(crate) async fn principal(
         &self,
         headers: &HeaderMap,
+        peer: Option<&PeerLeaf>,
         clock: &Arc<dyn Clock>,
     ) -> Result<VerifiedPrincipal, Challenge> {
         let Some(token) = bearer_token(headers) else {
             return Err(self.challenges.missing());
         };
-        match self.verify(token, clock).await {
+        match self.verify_with_peer(token, peer, clock).await {
             Ok(principal) => Ok(principal),
             Err(refusal) => {
                 tracing::debug!(reason = refusal.tag(), "bearer token refused");
@@ -371,10 +542,23 @@ impl Bearer {
         }
     }
 
-    /// Verifies `token` and returns its principal.
+    /// [`Bearer::verify_with_peer`] for a request with no proven
+    /// certificate.
+    #[cfg(test)]
     pub(crate) async fn verify(
         &self,
         token: &str,
+        clock: &Arc<dyn Clock>,
+    ) -> Result<VerifiedPrincipal, Refusal> {
+        self.verify_with_peer(token, None, clock).await
+    }
+
+    /// Verifies `token`, presented over a connection with the proven
+    /// certificate `peer`, if any, and returns its principal.
+    pub(crate) async fn verify_with_peer(
+        &self,
+        token: &str,
+        peer: Option<&PeerLeaf>,
         clock: &Arc<dyn Clock>,
     ) -> Result<VerifiedPrincipal, Refusal> {
         let jws = parse(token)?;
@@ -450,6 +634,13 @@ impl Bearer {
                 Verdict::Stale => return Err(Refusal::RevocationsStale),
             }
         }
+        // The certificate, before the scope, so a token presented without
+        // its certificate is `invalid_token` whatever it grants. Not part
+        // of `claims`, so the precheck before a refetch asks for no proof
+        // (ADR-0026).
+        if !self.confirmed(valid.confirmation, peer) {
+            return Err(Refusal::Binding);
+        }
         // Last, so that 403 means the token is valid in every other way.
         // Not part of `claims`, so a token signed by a new key that lacks
         // only the scope still triggers a refetch, and is answered 403.
@@ -487,9 +678,20 @@ impl Bearer {
         }))
     }
 
+    /// Whether a token's `cnf` allows it on a request with the certificate
+    /// `peer`: a bound token needs the very leaf it names, and an unbound
+    /// one passes unless the resource requires binding (ADR-0026).
+    fn confirmed(&self, confirmation: Confirmation, peer: Option<&PeerLeaf>) -> bool {
+        match confirmation {
+            Confirmation::Absent => !self.certificate_binding,
+            Confirmation::Leaf(leaf) => peer.is_some_and(|peer| peer.thumbprint() == leaf),
+            Confirmation::Invalid => false,
+        }
+    }
+
     /// Checks the claims in order: issuer, audience, expiry, not-before,
     /// subject, issued-at, token id, client id. Returns the subject and
-    /// the `scope` claim.
+    /// the `scope` claim, and the `cnf` claim unchecked.
     fn claims(&self, payload: &[u8], now: SystemTime) -> Result<Valid, Refusal> {
         let (claims, names): (Claims, _) = object(payload).ok_or(Refusal::Malformed)?;
         if claims.iss.as_deref() != Some(self.issuer.as_str()) {
@@ -559,6 +761,7 @@ impl Bearer {
                 .filter(|_| own)
                 .and_then(|g| g.as_u64())
                 .unwrap_or(0),
+            confirmation: claims.cnf,
         })
     }
 }
@@ -869,7 +1072,7 @@ fn fits(key: &CoreJsonWebKey, alg: &CoreJwsSigningAlgorithm) -> bool {
 mod tests {
     use http::{header, HeaderMap, HeaderValue};
 
-    use super::{bearer_token, grants, is_access_token_type, object, Claims, Header};
+    use super::{bearer_token, grants, is_access_token_type, object, Claims, Confirmation, Header};
 
     fn headers(values: &[&str]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -995,6 +1198,53 @@ mod tests {
             assert!(!grants(Some(&bad), "mcp"), "{bad}");
         }
         assert!(!grants(None, "mcp"));
+    }
+
+    /// ADR-0026: only an object whose one member, given once, is a
+    /// canonical `x5t#S256` names a certificate; every other value that is
+    /// present, `null` included, is invalid and never absent.
+    #[test]
+    fn a_confirmation_is_exactly_one_canonical_thumbprint() {
+        let read = |cnf: &str| {
+            object::<Claims>(format!("{{\"cnf\":{cnf}}}").as_bytes())
+                .expect("a confirmation of any shape is read")
+                .0
+                .cnf
+        };
+        let zero = "A".repeat(43);
+        assert!(object::<Claims>(b"{}").unwrap().0.cnf == Confirmation::Absent);
+        for ok in [
+            format!(r#"{{"x5t#S256":"{zero}"}}"#),
+            format!(r#"{{"x5t\u0023S256":"{zero}"}}"#),
+        ] {
+            assert!(read(&ok) == Confirmation::Leaf([0; 32]), "{ok}");
+        }
+        for bad in [
+            "null".to_string(),
+            "true".to_string(),
+            "1".to_string(),
+            "-1".to_string(),
+            "1.5".to_string(),
+            format!("\"{zero}\""),
+            "[]".to_string(),
+            format!(r#"[{{"x5t#S256":"{zero}"}}]"#),
+            "{}".to_string(),
+            r#"{"x5t#S256":null}"#.to_string(),
+            format!(r#"{{"x5t#S256":["{zero}"]}}"#),
+            format!(r#"{{"jkt":"{zero}"}}"#),
+            format!(r#"{{"x5t#S256":"{zero}","jkt":"x"}}"#),
+            format!(r#"{{"jkt":"x","x5t#S256":"{zero}"}}"#),
+            format!(r#"{{"x5t#S256":"{zero}","x5t#S256":"{zero}"}}"#),
+            format!(r#"{{"x5t#S256":"{zero}","x5t\u0023S256":"{zero}"}}"#),
+            format!(r#"{{"x5t#S256":null,"x5t#S256":"{zero}"}}"#),
+            // Padded, too short, and with a trailing bit set.
+            format!(r#"{{"x5t#S256":"{zero}="}}"#),
+            format!(r#"{{"x5t#S256":"{}"}}"#, "A".repeat(42)),
+            format!(r#"{{"x5t#S256":"{}B"}}"#, "A".repeat(42)),
+            format!(r#"{{"x5t#S256":"{}+"}}"#, "A".repeat(42)),
+        ] {
+            assert!(read(&bad) == Confirmation::Invalid, "{bad}");
+        }
     }
 
     mod header_property {
