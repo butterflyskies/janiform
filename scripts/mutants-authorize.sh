@@ -42,7 +42,7 @@
 
 set -u
 
-FILES="consent.rs token.rs grants.rs bearer.rs clients.rs oidc.rs pending.rs"
+FILES="consent.rs token.rs grants.rs bearer.rs clients.rs oidc.rs pending.rs keys.rs"
 
 for f in Cargo.toml $(for x in $FILES; do echo "src/$x"; done); do
     if [ ! -f "$f" ]; then
@@ -682,6 +682,26 @@ mutant rt-scope-exact bearer.rs \
 # Any non-empty scope taken as satisfying (fails on calendar:read).
 mutant rt-scope-any bearer.rs \
     's#scopes\.satisfies(&names, &\[required\.as_str()\])#!names.is_empty()#' \
+    lib:issuer::round_trip
+
+# An own token may have any `alg` at all.
+mutant rt-own-alg-any keys.rs \
+    's#matches!(alg, "EdDSA" | "Ed25519")#!alg.is_empty()#' \
+    lib:issuer::round_trip
+
+# An own token that says Ed25519 for EdDSA refused.
+mutant rt-own-alg-eddsa-only keys.rs \
+    's#matches!(alg, "EdDSA" | "Ed25519")#alg == "EdDSA"#' \
+    lib:issuer::round_trip
+
+# An own token with no `kid` checked with the ring's first key.
+mutant rt-own-kid-optional bearer.rs \
+    's#let kid = jws\.kid\.as_deref()\.ok_or(Refusal::NoKey)?;#let first = set.first().map(|k| k.kid().to_string());\n    let kid = jws.kid.as_deref().or(first.as_deref()).ok_or(Refusal::NoKey)?;#' \
+    lib:issuer::round_trip
+
+# The ring's copy asked for, and so reloaded when due, before `alg` is read.
+mutant rt-own-alg-after-copy bearer.rs \
+    's#^    if !SigningAlgorithm::any_accepts(&jws\.alg) {#    let _ = keys.fresh(clock).await;\n&#' \
     lib:issuer::round_trip
 
 # ----- Review 2815 -----

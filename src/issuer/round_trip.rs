@@ -20,6 +20,14 @@
 //! - `jf_idp` honoured in external mode (`tests/bearer_upstream_claim.rs`);
 //! - the scope check reverted to an exact match (fails on `admin`);
 //! - any non-empty scope taken as satisfying (fails on `calendar:read`).
+//!
+//! And of an own token's `kid` and `alg` (invariant 34), in the same script
+//! (`rt-own-*`), seen to fail in runner job
+//! `20261228T234415Z-taliesin-jf261-r3-mutants-6003af5f`:
+//! - any `alg` accepted;
+//! - `Ed25519` refused;
+//! - a missing `kid` taken as the ring's first key;
+//! - the ring's copy reloaded, when due, before `alg` is read.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
