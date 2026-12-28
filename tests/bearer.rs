@@ -192,6 +192,16 @@ async fn an_unsigned_alg_none_token_is_refused() {
 }
 
 #[tokio::test]
+async fn an_external_token_that_names_ed25519_is_refused() {
+    // Janiform's own tokens may say `Ed25519` for `EdDSA`; another issuer's
+    // are held to `ASYMMETRIC_ALGS`, which doesn't have that name.
+    let rs = rs().await;
+    rs.accepted(rs.bearer(&rs.good()).await, USER);
+    let token = rs.with(|h, _| h["alg"] = json!("Ed25519"));
+    assert_eq!(rs.bearer(&token).await, REFUSED);
+}
+
+#[tokio::test]
 async fn an_hs256_token_keyed_with_the_public_key_is_refused() {
     // Key confusion: HS256 keyed with the published public key's bytes,
     // which a verifier that trusts the header's `alg` would accept.

@@ -69,6 +69,9 @@ pub enum Mode {
     /// Names a published key id with an ES256 header, an asymmetric
     /// algorithm that the published Ed25519 key cannot verify.
     WrongKeyType,
+    /// Correct but for its header's `alg`: `Ed25519`, the RFC 9864 name of
+    /// what the published key and discovery call `EdDSA`.
+    NamedEd25519,
 }
 
 /// Which key signs a token from [`FakeIdp::mint`]. The header is the
@@ -488,7 +491,11 @@ async fn token(State(idp): State<Arc<Inner>>, body: String) -> axum::response::R
     if mode == Mode::WrongKeyType {
         return token_response(es256_under_published_kid(&claims));
     }
-    let signer = &idp.keys[*idp.signer.lock().unwrap()];
+    let signer_index = *idp.signer.lock().unwrap();
+    let signer = &idp.keys[signer_index];
+    if mode == Mode::NamedEd25519 {
+        return token_response(named_ed25519(&claims, signer, KIDS[signer_index]));
+    }
     let id_token = match mode {
         Mode::ForeignKey => CoreIdToken::new(
             claims,
@@ -518,6 +525,27 @@ fn token_response(id_token: String) -> axum::response::Response {
         "id_token": id_token,
     }))
     .into_response()
+}
+
+/// A compact JWS of `claims` whose header names `kid` with `Ed25519`, and
+/// whose signature by `key` is good.
+fn named_ed25519(
+    claims: &CoreIdTokenClaims,
+    key: &CoreEdDsaPrivateSigningKey,
+    kid: &str,
+) -> String {
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let input = format!(
+        "{}.{}",
+        b64(json!({ "alg": "Ed25519", "kid": kid })
+            .to_string()
+            .as_bytes()),
+        b64(&serde_json::to_vec(claims).unwrap()),
+    );
+    let sig = key
+        .sign(&CoreJwsSigningAlgorithm::EdDsa, input.as_bytes())
+        .unwrap();
+    format!("{input}.{}", b64(&sig))
 }
 
 /// A compact JWS whose header names the published key id with ES256. The

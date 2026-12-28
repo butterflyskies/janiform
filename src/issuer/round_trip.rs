@@ -255,7 +255,7 @@ async fn revocable(h: &Host, token: &str) -> bool {
 
 /// The `alg` names a token signed by an Ed25519 key of janiform's may have,
 /// written out.
-const OWN_ALGS: [&str; 1] = ["EdDSA"];
+const OWN_ALGS: [&str; 2] = ["EdDSA", "Ed25519"];
 
 /// The `kid` a token is re-signed with.
 #[derive(Debug, Clone, Copy, PartialEq)]

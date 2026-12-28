@@ -47,9 +47,12 @@ impl SigningAlgorithm {
     }
 
     /// Whether a token signed by a key of this algorithm may have `alg` in
-    /// its header.
+    /// its header. An Ed25519 key's may say `Ed25519`, the name RFC 9864
+    /// gives the algorithm, as well as the `EdDSA` janiform writes.
     pub(crate) fn accepts(self, alg: &str) -> bool {
-        alg == self.name()
+        match self {
+            SigningAlgorithm::Ed25519 => matches!(alg, "EdDSA" | "Ed25519"),
+        }
     }
 
     /// Whether any algorithm janiform has keys for accepts `alg`.

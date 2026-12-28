@@ -157,6 +157,18 @@ async fn a_symmetric_token_is_refused_even_when_advertised() {
     assert_eq!(b.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
 }
 
+/// Janiform's own tokens may say `Ed25519` for `EdDSA`; a provider's ID
+/// token may not. The token response that carries it can't be read, so the
+/// answer is 502 rather than the 400 of an ID token that fails a check.
+#[tokio::test]
+async fn an_id_token_that_names_ed25519_is_refused() {
+    let (idp, app) = setup().await;
+    idp.set_mode(Mode::NamedEd25519);
+    let mut b = Browser::default();
+    assert_eq!(login(&idp, &app, &mut b).await, StatusCode::BAD_GATEWAY);
+    assert_eq!(b.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
+}
+
 #[tokio::test]
 async fn a_hung_token_endpoint_times_out() {
     use std::time::Duration;

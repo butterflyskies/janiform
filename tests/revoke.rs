@@ -247,7 +247,7 @@ async fn seed_of(keys: &MemorySigningKeyStore, kid: &str) -> [u8; 32] {
     unb64(stored["seed"].as_str().unwrap()).try_into().unwrap()
 }
 
-/// `claims` with `name` set to `value`.
+/// `claims`, or a header, with `name` set to `value`.
 fn with(claims: &Value, name: &str, value: Value) -> Value {
     let mut c = claims.clone();
     c[name] = value;
@@ -322,6 +322,28 @@ async fn revoke_lists_no_jti_from_a_token_that_fails_a_check() {
         Err(401),
         "control: janiform's own signature over the same claims revokes"
     );
+}
+
+/// RFC 9864 names `Ed25519` what RFC 8037 named `EdDSA`. An own token whose
+/// header says `Ed25519` opens the resource, and `/revoke` recognizes it as
+/// its client's: revoked, it is refused from the next request on.
+#[tokio::test]
+async fn an_own_token_that_names_ed25519_is_accepted_and_can_be_revoked() {
+    // Invariants 21 and 22.
+    let keys = Arc::new(MemorySigningKeyStore::default());
+    let mut s = setup(Opts {
+        keys: Some(keys.clone()),
+        ..Opts::default()
+    })
+    .await;
+    let live = web_grant(&mut s, 1).await;
+    let (header, claims) = parts(&live.access);
+    assert_eq!(header["alg"], "EdDSA", "what janiform writes");
+    let seed = seed_of(&keys, header["kid"].as_str().unwrap()).await;
+    let token = sign(&with(&header, "alg", json!("Ed25519")), &claims, &seed);
+    assert!(whoami_with(&s.h, &token).await.is_ok());
+    revoked_answer(&revoke(&s.h.router, WEB, &token).await);
+    assert_eq!(whoami_with(&s.h, &token).await, Err(401));
 }
 
 /// A confidential client that does not authenticate gets `invalid_client`
