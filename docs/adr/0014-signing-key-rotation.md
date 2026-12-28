@@ -1,7 +1,8 @@
 # ADR-0014: Ed25519 signing keys, rotated through the key store with overlap
 
 ## Status
-Proposed (#25). Increment 1 built the Ed25519 keys from 32-byte seeds
+Proposed (#25). [ADR-0027](0027-signature-algorithms.md) proposes to
+replace D4 (Ed25519 only) and to keep the rest. Increment 1 built the Ed25519 keys from 32-byte seeds
 with RFC 7638 key ids, the three-state ring, lazy rotation by
 compare-and-set before each signing with the 30 s signing budget, and
 `rotate_signing_key(compromised)` (`src/keys.rs`, `src/issuer.rs`); and
