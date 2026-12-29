@@ -581,16 +581,19 @@ Once it has rotated:
 - every instance signs with the new key from its next issuance;
 - the instance that made the call reloads its validator and the key set it
   publishes at once when the call answers `Ok` (ADR-0014). After
-  `SigningKeyError::Store` don't count on it: until its next reload it may
-  still accept tokens the leaked key signed, as the others do;
+  `SigningKeyError::Store` don't count on it: until its first reload that
+  observes the rotation it may still accept tokens the leaked key signed,
+  as the others do;
 - a signer that loaded the old ring under 30 s ago may still sign one
   token with it (the signing budget, ADR-0014);
-- each instance's validator drops the old keys at its next ring reload.
-  Its hard deadline (`with_key_ring_deadline`, 5 minutes by default)
-  bounds how long the old ring is trusted, not when a reload succeeds:
+- each instance's validator drops the old keys at the first reload that
+  observes the rotation. One already running when the keys rotated can
+  still return the old ring. Its hard deadline (`with_key_ring_deadline`, 5 minutes by default)
+  bounds how long the old ring is trusted, counted from before the read
+  that returned it began, not when a reload succeeds:
   at the deadline the instance refuses every bearer token until one does
   (D28);
-- a remote validator drops them at its next key set refresh. One that is a
+- a remote validator drops them once it fetches a key set without them. One that is a
   janiform resource server has no deadline for that yet: it fetches only
   for a token whose `kid` it lacks (janiform#292), so it needs a restart.
   **Before each restart, check every path it can fetch `/jwks` through:**

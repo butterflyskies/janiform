@@ -946,5 +946,11 @@ async fn a_host_rotation_that_conflicts_ages_its_set_from_the_second_read() {
             39,
             "compromised: {compromised}"
         );
+        // This handle's validators take the same ring, of the same age (#304).
+        assert_eq!(
+            s.own_keys.age(&dyn_clock),
+            Some(Duration::from_secs(10)),
+            "compromised: {compromised}"
+        );
     }
 }

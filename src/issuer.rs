@@ -439,8 +439,9 @@ impl AuthorizationServer {
         compromised: bool,
         clock: &Arc<dyn Clock>,
     ) -> Result<Option<KeyRing>, SigningKeyError> {
-        // The monotonic reading before each read, for the published key
-        // set's age (#45).
+        // The monotonic reading before each read, for the ages of the
+        // published key set (#45) and of this handle's validators' copy
+        // (#304).
         let mut read_at = clock.monotonic();
         let first = self.keys.load().await?;
         let Some(from) = first.current().map(|k| k.kid().to_string()) else {
@@ -458,6 +459,7 @@ impl AuthorizationServer {
             let Some(next) = planned else {
                 // Another rotation already moved off the key.
                 self.published.take(&ring, read_at);
+                self.own_keys.take(&ring, read_at);
                 return Ok(Some(ring));
             };
             match self.keys.replace(ring.generation(), next.clone()).await? {
@@ -468,9 +470,10 @@ impl AuthorizationServer {
                         compromised,
                         "signing key ring rotated by the host"
                     );
-                    // Published at once, as the caller's validator takes it
-                    // at once (`Janiform::rotate_signing_key`).
+                    // Published, and taken by this handle's validators, at
+                    // once (`Janiform::rotate_signing_key`).
                     self.published.take(&next, read_at);
+                    self.own_keys.take(&next, read_at);
                     return Ok(Some(next));
                 }
                 CompareAndSet::Conflict => {

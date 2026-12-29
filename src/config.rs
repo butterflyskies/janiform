@@ -609,9 +609,11 @@ impl AuthorizationServerConfig {
 
     /// Replaces the hard deadline of janiform's own validator's copy of the
     /// key ring ([`DEFAULT_KEY_RING_DEADLINE`] by default): measured on the
-    /// clock's monotonic reading from the last successful load, it refuses
-    /// every bearer token once the copy is that old, until a reload
-    /// succeeds, and it reloads from half that age (D28). Not zero, and
+    /// clock's monotonic reading from before the last successful load
+    /// began, it refuses every bearer token once the copy is that old, until
+    /// a reload succeeds, and it reloads from half that age (D28). A load
+    /// that takes as long as the deadline leaves no copy to accept with. Not
+    /// zero, and
     /// more than twice [`ProviderConfig::jwks_refetch_interval`], which
     /// spaces those reloads.
     pub fn with_key_ring_deadline(mut self, deadline: Duration) -> Self {

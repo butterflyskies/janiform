@@ -50,11 +50,12 @@ use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 
 use super::harness::{client, current_key, host, t0, Host, Settings, RESOURCES};
-use super::ring_model::TestStore;
+use super::issue_model::inner_ring;
+use super::ring_model::{Stall, TestStore};
 use super::Issued;
 use crate::bearer::Refusal;
-use crate::clock::ManualClock;
-use crate::keys::SigningKeyStore;
+use crate::clock::{Clock, ManualClock};
+use crate::keys::{KeyRing, KeyState, SigningKey, SigningKeyStore};
 use crate::Actor;
 
 /// Who rotates in these tests: the host, as a job (ADR-0020 D86).
@@ -326,6 +327,100 @@ async fn a_dropped_key_is_refused_by_another_instance_by_its_deadline() {
     store.fail.store(true, Ordering::SeqCst);
     clock.advance(Duration::from_secs(D as u64));
     assert_eq!(b.refusal(1, &old).await, Some(Refusal::StaleKeys));
+}
+
+/// The next load of `store` takes `by`, and a compromise rotation drops
+/// every key of the ring it read before it returns: the read answers with
+/// a ring whose keys are no longer in the store.
+fn hang_across_a_compromise(store: &TestStore, clock: &Arc<ManualClock>, by: Duration) {
+    *store.stall.lock().unwrap() = Some(Stall {
+        clock: clock.clone(),
+        by,
+        times: 1,
+    });
+    let since = clock.now();
+    *store.after_load.lock().unwrap() = Some(Box::new(move |inner| {
+        let read = inner_ring(inner);
+        let new_key = SigningKey::new([92; 32], since, KeyState::Current { since });
+        inner.set(KeyRing::checked(read.generation() + 1, vec![new_key]).unwrap());
+    }));
+}
+
+/// #304: a periodic reload that hangs across a compromise rotation returns
+/// the ring from before it. The copy counts its age from before the read,
+/// so a read as long as the deadline leaves nothing to trust: the dropped
+/// key's token is refused. One second shorter, it is still accepted, which
+/// is the window D28 bounds.
+#[tokio::test]
+async fn a_reload_hung_across_a_compromise_never_extends_the_dropped_keys_window() {
+    for (hung, refused) in [(D, Some(Refusal::StaleKeys)), (D - 1, None)] {
+        let store = Arc::new(TestStore::default());
+        let clock = Arc::new(ManualClock::new(t0()));
+        let a = host(store.clone(), clock.clone(), settings()).await;
+        let b = host(store.clone(), clock.clone(), settings()).await;
+        let old = a.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
+        assert!(b.send(1, &old).await.is_ok());
+        clock.advance(Duration::from_secs(D as u64 / 2));
+
+        hang_across_a_compromise(&store, &clock, Duration::from_secs(hung as u64));
+        assert_eq!(b.refusal(1, &old).await, refused, "hung for {hung} s");
+        assert!(
+            store.after_load.lock().unwrap().is_none(),
+            "no reload ran, so none hung"
+        );
+        // The next reload brings in the ring without the key.
+        clock.advance(Duration::from_secs(D as u64));
+        assert_eq!(b.refusal(1, &old).await, Some(Refusal::NoKey));
+    }
+}
+
+/// #304: the same for the reload an unknown `kid` causes, which runs after
+/// the copy's age was checked: it is checked again once the read returns.
+#[tokio::test]
+async fn an_unknown_kid_reload_hung_across_a_compromise_is_held_to_the_deadline() {
+    for (hung, refused) in [(D, Some(Refusal::StaleKeys)), (D - 1, None)] {
+        let store = Arc::new(TestStore::default());
+        let clock = Arc::new(ManualClock::new(t0()));
+        let a = host(store.clone(), clock.clone(), settings()).await;
+        let b = host(store.clone(), clock.clone(), settings()).await;
+        // B's copy is the empty ring it was built with, well within its
+        // deadline, so only the unknown `kid` reloads it.
+        let old = a.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
+
+        hang_across_a_compromise(&store, &clock, Duration::from_secs(hung as u64));
+        assert_eq!(b.refusal(1, &old).await, refused, "hung for {hung} s");
+        assert!(
+            store.after_load.lock().unwrap().is_none(),
+            "no reload ran, so none hung"
+        );
+    }
+}
+
+/// #304: a host rotation hands this handle's validators the ring it wrote,
+/// aged from before the read it was planned from.
+#[tokio::test]
+async fn a_slow_host_rotation_ages_the_validators_copy_from_before_its_read() {
+    for compromised in [false, true] {
+        let store = Arc::new(TestStore::default());
+        let clock = Arc::new(ManualClock::new(t0()));
+        let a = host(store.clone(), clock.clone(), settings()).await;
+        a.issue(&client("nightly-indexer", RESOURCES[1], &[])).await;
+        clock.advance(Duration::from_secs(20));
+        *store.stall.lock().unwrap() = Some(Stall {
+            clock: clock.clone(),
+            by: Duration::from_secs(10),
+            times: 1,
+        });
+        let _ =
+            a.jf.rotate_signing_key(&ROTATOR, compromised)
+                .await
+                .unwrap();
+        assert_eq!(
+            a.server().own_keys.age(&a.clock),
+            Some(Duration::from_secs(10)),
+            "compromised: {compromised}"
+        );
+    }
 }
 
 /// An idle validator's first token signed by a new key triggers the

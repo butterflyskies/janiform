@@ -592,8 +592,9 @@ impl Janiform {
     /// issuance. When the call answers
     /// `Ok`, this handle's own validators, and the key set its `GET
     /// {issuer}/jwks` serves, take the new ring at once; other instances'
-    /// take it at their next reload or refresh, and so do this handle's
-    /// after an error. A store with no key yet is left as it is.
+    /// take it once they load the rotated ring, and so do this handle's
+    /// after an error. A remote validator drops the old keys once it fetches
+    /// a key set without them. A store with no key yet is left as it is.
     ///
     /// A new key has the algorithm
     /// [`AuthorizationServerConfig::with_signing_algorithm`] selects, and a
@@ -623,8 +624,8 @@ impl Janiform {
     /// After `Random` or `Contended` this call has written nothing. After
     /// `Store` it may have rotated the key: a store can apply a write and
     /// still answer an error. This handle may then still accept tokens the old
-    /// key signed, and may still publish it, until its next reload or refresh.
-    /// A call again then rotates away from the key this one made, and with
+    /// key signed, and may still publish it, until it loads the rotated
+    /// ring. A call again then rotates away from the key this one made, and with
     /// `compromised` drops it. The Current key of the ring
     /// [`SigningKeyStore::load`] answers, compared with the one from before
     /// the call, says whether the key changed.
@@ -647,10 +648,7 @@ impl Janiform {
             .ok_or(SigningKeyError::NotConfigured)?;
         let rotated = server.rotate(compromised, &self.clock).await;
         let (outcome, reason) = match &rotated {
-            Ok(ring) => {
-                if let Some(ring) = ring {
-                    server.own_keys.take(ring, &self.clock);
-                }
+            Ok(_) => {
                 tracing::info!(
                     target: "janiform::audit",
                     point = "rotate_signing_key",

@@ -1091,7 +1091,8 @@ async fn verify_own(
         if !keys.refresh(kid, clock).await {
             return Err(Refusal::NoKey);
         }
-        set = keys.current().ok_or(Refusal::NoKey)?;
+        // The reload may have taken longer than the deadline (#304).
+        set = keys.within_deadline(clock).ok_or(Refusal::StaleKeys)?;
     }
     let key = key_named(&set, kid).ok_or(Refusal::NoKey)?;
     if !key.algorithm().accepts(&jws.alg) {

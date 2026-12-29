@@ -243,22 +243,20 @@ from the code shape this decision:
   the load stays (ADR-0008; AGENTS.md section 7). The stamp is now safe
   against cancellation, because only stop cancels the owner, and the
   load's timer, which ends only the load, fires after the stamp. Each
-  snapshot's age keeps today's origin: for `PublishedKeys`, the reading
-  taken before the load; for `OwnKeys`, the reading `take` makes once
-  the load has returned (`loaded_at` in `OwnKeys::take`). Moving
-  `OwnKeys` to the earlier reading would change slow-load behaviour
-  (review 2835). The case raised there, a 60-second deadline and a load that
-  takes 70 seconds, no longer arrives: the load is cut at the deadline
-  (below). It holds for a shorter one: with a load that takes 50
-  seconds, the copy arrives with age 0, where a copy aged from before
-  the load would arrive 10 seconds from refusing valid own tokens, and
-  already due again. The two `OwnKeys` stamps stay separate, so forged unknown-`kid` tokens
+  snapshot's age keeps today's origin, the reading taken before the load,
+  for both key sets. For `OwnKeys` this ADR first kept the reading taken
+  once the load had returned, because the earlier one costs a slow store
+  (review 2835): with a 60-second deadline and a load that takes 50
+  seconds, the copy arrives 10 seconds from refusing valid own tokens,
+  and already due again. janiform#304 takes that cost. A load that began
+  before a compromise rotation can return the ring from before it, and a
+  copy aged from the load's end would trust the dropped keys for the
+  load's length beyond the deadline. The two `OwnKeys` stamps stay separate, so forged unknown-`kid` tokens
   cannot hold back the periodic reload.
 - **The older-generation guard stays in `take`.** The owner hands every
   ring it loads to the same `take` the signer and the rotation call:
-  `PublishedKeys::take` ignores an older generation and keeps the
-  later reading for the same one, and `OwnKeys::take` ignores an older
-  one and refreshes the age for the same one. The check stays in the
+  `PublishedKeys::take` and `OwnKeys::take` both ignore an older
+  generation, and both keep the later reading for the same one. The check stays in the
   `rcu` on the snapshot, not in the owner's memory of what it last
   took, because the owner is not the only writer. `take` gains a
   three-way result (taken, same, older) for the answer; its rules do
@@ -531,7 +529,7 @@ from the code shape this decision:
   load answered as "taken"; the
   owner's load left running after stop (a detached task, as a dropped
   `JoinHandle` detaches); the aborts removed from `Drop`; `OwnKeys`
-  aged from before the load; the guard in `take` removed; the deadline's
+  aged from the load's end (janiform#304); the guard in `take` removed; the deadline's
   round tag not checked (the leftover-wake test: the load is cut at the
   stale deadline).
 - **Decided.** Two entries were open here (review 2835, for the

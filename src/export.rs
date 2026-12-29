@@ -886,7 +886,7 @@ impl Janiform {
                         // As after `rotate_signing_key`: this handle's
                         // validators and its published key set take the
                         // ring at once.
-                        server.own_keys.take(&ring, &self.clock);
+                        server.own_keys.take(&ring, read_at);
                         server.published.take(&ring, read_at);
                         written.push(ExportSection::SigningKeys);
                     }

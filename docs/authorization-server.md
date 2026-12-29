@@ -1179,7 +1179,9 @@ ADR-0014 records this.
   compromise rotation or a host rotation with no Next key) is refused
   with 401 if it arrives while another request's reload is running,
   even when that reload brings the key in. It verifies once that reload
-  has finished. The refused request spends no interval. Waiting for the
+  has finished, if the resulting copy is still within its deadline: the
+  age counts from before the load, so a slow one can use the deadline up.
+  The refused request spends no interval. Waiting for the
   reload instead would let a store whose load hangs hold every such
   request open; a bounded wait needs a timer, which janiform's
   dependencies do not carry.
@@ -2186,8 +2188,8 @@ that bear on it. A row with no test yet is marked open.
   instance signing with the key, and with the Next key that leaked
   beside it, from its next issuance (invariant 10), and
   stops janiform's validators accepting either, or a Retired key from the
-  same ring, at their next reload; remote validators stop at their next
-  refetch.
+  same ring, once they load the rotated ring; remote validators stop once
+  they fetch a key set without the dropped keys.
 - **Denial of service, storage.** The pending authorizations are
   bounded, as pending logins are, so a flood at `/authorize` cannot grow
   the pending store past the cap. The cap counts the whole deployment,

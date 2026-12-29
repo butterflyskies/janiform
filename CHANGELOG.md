@@ -909,8 +909,9 @@ The first public release, on crates.io.
   `compromised` it drops every key in the ring, Current, Next and Retired,
   whose seeds a compromise yields together, and makes a new Current key from
   the operating system's random number generator. Honest tokens the dropped
-  keys signed stop verifying too, at each validator's next reload or
-  refresh (ADR-0014, #291). It returns
+  keys signed stop verifying too: at janiform's own validators once they
+  load the rotated ring, at remote ones once they fetch a key set without
+  the dropped keys (ADR-0014, #291). It returns
   `SigningKeyError` on failure.
 - `Scopes::new(entries, DefaultScopes)` declares the host's scopes, with
   `Scope::new(name, description)`, `implies` and `advertised`, and
@@ -936,7 +937,8 @@ The first public release, on crates.io.
   it is, so a token whose key id the copy lacks is refused. That
   includes a valid token signed by a new key with no publish lead that
   arrives while another request's reload for it runs; it verifies once
-  that reload has finished. A key store
+  that reload has finished, if the resulting copy is still within its
+  deadline. A key store
   whose `load` hangs therefore holds open only the request running that
   load, not every request after it; that request still waits with no
   limit, and a store that can stall bounds its own reads. The

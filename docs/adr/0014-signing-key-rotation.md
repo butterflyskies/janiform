@@ -10,6 +10,7 @@ compare-and-set before each signing with the 30 s signing budget, and
 the own validator's copy of the ring (`src/own_keys.rs`): reloaded from
 half its deadline and on an unknown `kid`, each on its own stamp of the
 interval, refused past its hard deadline on the monotonic reading (D28),
+its age counted from before the read that returned it (#304),
 and moving only forward in generation. The own validator verifies
 EdDSA with ed25519-dalek's `verify_strict` (D32, RFC 8725 section 3.4;
 `src/bearer.rs`), refusing a small-order public key or `R`, finds the key
@@ -121,13 +122,14 @@ it are still live.
   `src/own_keys.rs`) hold every key in the ring with no time check, and
   an expired Retired key leaves the ring only when the ring is next
   written. The cost is that live tokens the Retired keys signed are
-  refused from each validator's next reload or refresh, as the Current
-  key's are; their clients refresh or sign in again. Dropping expired Retired keys by the clock instead would
+  refused as the Current key's are: at janiform's own validators once they
+  load the rotated ring, at remote ones once they fetch a key set without
+  the dropped keys. Their clients refresh or sign in again. Dropping expired Retired keys by the clock instead would
   have kept those tokens, and left the attacker one access token lifetime
   from the key's retirement.
 
   Tokens the dropped keys signed stop verifying at
-  janiform's own validator at its next reload; the call reloads the calling handle's
+  janiform's own validator once it loads the rotated ring; the call reloads the calling handle's
   validator itself (other instances: Consequences, D28). Because every signing starts from
   `load()`, every instance sharing the store, not only the one the host
   called, signs with the new key from its next issuance. A signer that
@@ -211,7 +213,8 @@ it are still live.
   request waits behind another's reload (`src/own_keys.rs`). That
   refusal covers only the requests that arrive during the reload, and
   spends no interval; the same token verifies once the reload has
-  finished. And while an earlier unknown `kid` has spent the instance's
+  finished, if the resulting copy is still within its deadline (a slow
+  load can use the deadline up). And while an earlier unknown `kid` has spent the instance's
   unknown-`kid` interval, a token signed by a key its copy lacks is refused
   until a successful reload supplies the key: a periodic one, on an interval
   of its own, or an unknown-`kid` one once the interval has passed.
@@ -246,8 +249,8 @@ it are still live.
   an attacker keeps spending may refuse new-key tokens for up to an
   interval after a rotation (ADR-0010, Consequences). The publish lead
   helps only a validator that happens to refetch during it.
-- A compromised key keeps verifying at remote validators until they next
-  refetch. The short access token lifetime bounds the harm only for tokens
+- A compromised key keeps verifying at remote validators until they fetch
+  a key set without it. The short access token lifetime bounds the harm only for tokens
   the compromised key signed before the rotation: whoever holds the key can
   sign new tokens with any `exp`. A refetch from an instance other than
   the one the host called may still get the compromised key: that
@@ -268,7 +271,11 @@ it are still live.
   the in-process key source gets a bounded cache age, measured on a
   monotonic reading (not the host's wall clock, so stepping the clock
   back cannot extend it): a reload once the ring is older than the age,
-  whatever the `kid`, and fail closed past the hard deadline. It costs a
+  whatever the `kid`, and fail closed past the hard deadline. The age
+  counts from before the read of the store began, not from when it
+  answered: a read that hangs across a compromise rotation can return the
+  old ring, and would otherwise have it trusted for a full deadline more
+  (#304). It costs a
   periodic store read per instance. Accepting the window was the
   alternative. The full shape is on the design page (Signing keys and
   rotation).
