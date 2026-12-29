@@ -58,8 +58,15 @@ The first public release, on crates.io.
 
 - A service account can use a SPIFFE JWT-SVID for the client credentials
   grant (#96). Register it with `Client::jwt_svid` and provide fresh
-  trust bundles through `SpiffeTrust`. The access token expires no later
-  than the SVID. Other clients need no configuration for it.
+  trust bundles through `SpiffeTrust`. The workload sends the request of
+  the IETF draft "OAuth SPIFFE Client Authentication",
+  draft-ietf-oauth-spiffe-client-auth-03: the SVID as `client_assertion`,
+  with the `client_assertion_type`
+  `urn:ietf:params:oauth:client-assertion-type:jwt-spiffe`. It may leave out
+  `client_id` when it is registered under its SPIFFE ID. The metadata lists
+  the method as `spiffe_jwt`. This is a draft and may change; ADR-0025 lists
+  the parts janiform does not have. The access token expires no later than
+  the SVID. Other clients need no configuration for it.
 - Certificate-bound access tokens (janiform#215; ADR-0026, first slice).
   Static `private_key_jwt` clients opt in with
   `Client::with_certificate_binding()`. The host supplies `PeerLeaf` from

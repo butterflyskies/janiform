@@ -1,14 +1,18 @@
 //! JWT-SVID client authentication (ADR-0025) through the real token
 //! endpoint, as `compose` mounts it: a workload registered under one SPIFFE
-//! ID presents an SVID its trust domain signed, in the form field
-//! `janiform_jwt_svid`, and gets an access token for itself.
+//! ID presents an SVID its trust domain signed, in the request format of
+//! draft-ietf-oauth-spiffe-client-auth-03, and gets an access token for
+//! itself.
 //!
 //! It holds these properties:
 //!
 //! - the issued token is the registered client's, within its registered
 //!   grant, resource and scopes, whatever the SVID claims;
 //! - the SVID is the request's only credential, and no other method is
-//!   tried beside it or after it;
+//!   tried beside it or after it: the assertion type alone picks the
+//!   verifier;
+//! - with no `client_id` the client is the one registered under the SPIFFE
+//!   ID, and a client registered under another name must send it;
 //! - only the registered ID's own trust domain can sign for it, though
 //!   another trusted domain publishes a key under the same `kid`;
 //! - `sub`, `aud`, `exp`, `nbf`, the header and the signature are each
@@ -17,7 +21,8 @@
 //! - trust follows the last complete snapshot, until its freshness deadline;
 //! - an SVID may be used again until it expires, each use charged;
 //! - the access token ends no later than the SVID;
-//! - no SVID, claim or key id reaches an answer, a log or an audit record.
+//! - no SVID, claim or key id reaches an answer, a log or an audit record,
+//!   except that a verified client registered under its SPIFFE ID is named by it.
 //!
 //! These are example tests. The SVIDs are signed here with `ring`, or for
 //! RS256 the `rsa` crate, over JSON written out in this file, and every
@@ -25,8 +30,8 @@
 //! from janiform. Each refusal runs beside a control that is accepted.
 //!
 //! Mutations seen to fail, then discarded: select example.org for every
-//! domain (the shared-kid case), ignore mixed form credentials (the other
-//! method beside the SVID), and omit the expiry cap (the token lifetime).
+//! domain (the shared-kid case), ignore mixed form credentials, and omit
+//! the expiry cap (the token lifetime).
 
 mod common;
 
@@ -57,13 +62,21 @@ use common::token::{
 };
 use common::trace::{install_all, CollectAll};
 
-/// The form field, and the name the method is advertised under.
-const METHOD: &str = "janiform_jwt_svid";
+/// The `client_assertion_type` of an SVID (the draft, section 3.2).
+const SVID_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-spiffe";
+/// The name the method is advertised under (the draft, section 4), whose
+/// words are in the other order.
+const METHOD: &str = "spiffe_jwt";
+/// The private form field that the draft's format replaced.
+const OLD_FIELD: &str = "janiform_jwt_svid";
 const DOMAIN: &str = "example.org";
 const PARTNER_DOMAIN: &str = "partner.test";
 /// The registered workload, and its client id.
 const INDEXER_ID: &str = "spiffe://example.org/jobs/indexer";
 const INDEXER: &str = "nightly-indexer";
+/// A second workload of the first trust domain, and its client id.
+const REPORTER_ID: &str = "spiffe://example.org/jobs/reporter";
+const REPORTER: &str = "nightly-reporter";
 /// The workload of the second trust domain, and its client id.
 const PARTNER_ID: &str = "spiffe://partner.test/jobs/sync";
 const PARTNER: &str = "partner-sync";
@@ -194,11 +207,17 @@ fn indexer(trust: &SpiffeTrust) -> Client {
         .client_credentials()
 }
 
-fn partner(trust: &SpiffeTrust) -> Client {
-    Client::jwt_svid(PARTNER, PARTNER_ID, trust.clone())
+/// The client `id` for the workload `spiffe_id`: `notes:read` at the MCP
+/// resource, by client credentials.
+fn workload(id: &str, spiffe_id: &str, trust: &SpiffeTrust) -> Client {
+    Client::jwt_svid(id, spiffe_id, trust.clone())
         .scopes(["notes:read"])
         .resources([MCP])
         .client_credentials()
+}
+
+fn partner(trust: &SpiffeTrust) -> Client {
+    workload(PARTNER, PARTNER_ID, trust)
 }
 
 /// The registration of a `private_key_jwt` client of the shared fixtures.
@@ -296,7 +315,8 @@ fn svid_form(client: &str, svid: &str) -> Form {
     vec![
         ("grant_type".into(), "client_credentials".into()),
         ("client_id".into(), client.into()),
-        (METHOD.into(), svid.into()),
+        ("client_assertion_type".into(), SVID_TYPE.into()),
+        ("client_assertion".into(), svid.into()),
         ("resource".into(), MCP.into()),
     ]
 }
@@ -306,6 +326,28 @@ fn plus(base: &Form, name: &str, value: &str) -> Form {
     let mut f = base.clone();
     f.push((name.into(), value.into()));
     f
+}
+
+/// `base` without the parameter `name`.
+fn minus(base: &Form, name: &str) -> Form {
+    let mut f = base.clone();
+    f.retain(|(n, _)| n != name);
+    assert_ne!(f.len(), base.len(), "{name} was not in the form");
+    f
+}
+
+/// `base` with the assertion type `value` in place of its own.
+fn labelled(base: &Form, value: &str) -> Form {
+    plus(
+        &minus(base, "client_assertion_type"),
+        "client_assertion_type",
+        value,
+    )
+}
+
+/// The request of `ask`, with no `client_id`.
+async fn ask_unnamed(router: &Router, svid: &str) -> Answer {
+    post_token(router, &minus(&svid_form("", svid), "client_id"), &[]).await
 }
 
 async fn ask(router: &Router, client: &str, svid: &str) -> Answer {
@@ -340,15 +382,15 @@ fn assert_invalid_client(got: &Answer, what: &str) {
     assert_eq!(got.json(), json!({ "error": "invalid_client" }), "{what}");
 }
 
-/// A request whose shape is refused. RFC 6749, section 5.2, allows either
-/// code for more than one method, and ADR-0025 does not choose.
-fn assert_refused_shape(got: &Answer, what: &str) {
-    let want = match got.status {
-        StatusCode::BAD_REQUEST => "invalid_request",
-        StatusCode::UNAUTHORIZED => "invalid_client",
-        other => panic!("{what}: {other}: {}", got.text()),
-    };
-    assert_eq!(got.json(), json!({ "error": want }), "{what}");
+/// The answer to a parameter given twice.
+fn assert_invalid_request(got: &Answer, what: &str) {
+    assert_eq!(
+        got.status,
+        StatusCode::BAD_REQUEST,
+        "{what}: {}",
+        got.text()
+    );
+    assert_eq!(got.json(), json!({ "error": "invalid_request" }), "{what}");
 }
 
 fn access_claims(got: &Answer) -> Value {
@@ -440,6 +482,322 @@ async fn an_rs256_svid_is_accepted_and_a_ps256_one_refused() {
     assert_invalid_client(&ask(&router, INDEXER, &ps256).await, "PS256");
 }
 
+// ----- The request format -----
+
+/// The assertion and its type are read together, whichever comes first and
+/// wherever they are in the form.
+#[tokio::test]
+async fn the_two_assertion_fields_work_in_either_order() {
+    let key = Authority::new("a");
+    let (router, _clock) = indexer_host(&trusting(&[&key])).await;
+    let svid = key.svid(&claims(INDEXER_ID, T0));
+    let type_first = svid_form(INDEXER, &svid);
+    let names: Vec<&str> = type_first.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names[2..4],
+        ["client_assertion_type", "client_assertion"],
+        "the order under test"
+    );
+    let assertion_first: Form = type_first.iter().rev().cloned().collect();
+    for (what, f) in [
+        ("the type first", type_first),
+        ("the assertion first", assertion_first),
+    ] {
+        let got = post_token(&router, &f, &[]).await;
+        assert_ok(&got, what);
+        assert_eq!(access_claims(&got)["sub"], json!(INDEXER), "{what}");
+    }
+}
+
+/// A workload registered under its SPIFFE ID may leave `client_id` out, or
+/// send it. Either way it is that client, which is charged and named in the
+/// token and the audit record. Leaving it out relaxes no check: an SVID
+/// nothing trusted signed, one that has expired and one of an unregistered
+/// workload are refused.
+#[tokio::test]
+async fn a_workload_registered_under_its_spiffe_id_needs_no_client_id() {
+    let key = Authority::new("a");
+    let trust = trusting(&[&key]);
+    let sink = Sink::acking();
+    let store = Arc::new(CountingGrantStore::default());
+    let router = compose(
+        vec![
+            workload(INDEXER_ID, INDEXER_ID, &trust),
+            workload(REPORTER, REPORTER_ID, &trust),
+        ],
+        Setup {
+            audit: required(&sink, &Decide::new(OnFail::Proceed)),
+            grants: store.clone(),
+            ..Setup::new()
+        },
+    )
+    .await;
+    let c = claims(INDEXER_ID, T0);
+    let svid = key.svid(&c);
+
+    for (what, bad) in [
+        ("a stranger's signature", Authority::new("a").svid(&c)),
+        ("expired", key.svid(&with(&c, "exp", json!(T0)))),
+        ("another audience", key.svid(&with(&c, "aud", json!(MCP)))),
+        (
+            "an unregistered workload",
+            key.svid(&claims("spiffe://example.org/jobs/other", T0)),
+        ),
+        ("no sub", key.svid(&without(&c, "sub"))),
+        ("not a JWS", "not-a-jws".to_string()),
+    ] {
+        assert_invalid_client(&ask_unnamed(&router, &bad).await, what);
+    }
+    assert_eq!(store.calls(), Vec::<String>::new(), "nothing was charged");
+    assert!(sink.records().iter().all(|r| r.client_id.is_none()));
+
+    for named in [false, true] {
+        let before = sink.records().len();
+        let got = if named {
+            ask(&router, INDEXER_ID, &svid).await
+        } else {
+            ask_unnamed(&router, &svid).await
+        };
+        assert_ok(&got, &format!("client_id sent: {named}"));
+        assert_eq!(access_claims(&got)["sub"], json!(INDEXER_ID), "{named}");
+        let records = sink.records();
+        assert_eq!(records.len(), before + 1, "client_id sent: {named}");
+        assert_eq!(
+            records[before].client_id.as_ref().map(|id| id.as_str()),
+            Some(INDEXER_ID),
+            "client_id sent: {named}"
+        );
+    }
+    assert_eq!(store.calls(), vec![format!("charge {INDEXER_ID}"); 2]);
+}
+
+/// With no `client_id`, the client is picked by its registered id, never by
+/// the SPIFFE ID it is bound to, even when it is the only client. Nor does
+/// an SVID that puts the client's name in `sub` become that client.
+#[tokio::test]
+async fn a_workload_registered_under_another_name_must_send_its_client_id() {
+    let key = Authority::new("a");
+    let store = Arc::new(CountingGrantStore::default());
+    let router = compose(
+        vec![indexer(&trusting(&[&key]))],
+        Setup {
+            grants: store.clone(),
+            ..Setup::new()
+        },
+    )
+    .await;
+    let svid = key.svid(&claims(INDEXER_ID, T0));
+
+    let got = ask_unnamed(&router, &svid).await;
+    assert_invalid_client(&got, "no client_id");
+    let got = ask(&router, "", &svid).await;
+    assert_invalid_client(&got, "an empty client_id");
+    let got = ask_unnamed(&router, &key.svid(&claims(INDEXER, T0))).await;
+    assert_invalid_client(&got, "the client id as sub");
+    assert_eq!(store.calls(), Vec::<String>::new(), "nothing was charged");
+
+    assert_ok(&ask(&router, INDEXER, &svid).await, "control");
+}
+
+/// The client an unverified `sub` picks is held to its own binding: one
+/// registered under a SPIFFE ID, but bound to another, takes only the SVID
+/// it is bound to.
+#[tokio::test]
+async fn a_client_picked_by_sub_is_held_to_its_registered_binding() {
+    let key = Authority::new("a");
+    let crossed = workload(INDEXER_ID, REPORTER_ID, &trusting(&[&key]));
+    let router = compose(vec![crossed], Setup::new()).await;
+    let named = key.svid(&claims(INDEXER_ID, T0));
+    let bound = key.svid(&claims(REPORTER_ID, T0));
+    let got = ask_unnamed(&router, &named).await;
+    assert_invalid_client(&got, "the SVID of its name");
+    let got = ask_unnamed(&router, &bound).await;
+    assert_invalid_client(&got, "the SVID it is bound to, unnamed");
+    assert_ok(&ask(&router, INDEXER_ID, &bound).await, "control");
+}
+
+/// A `client_id` decides the client, and `sub` never overrides it: naming a
+/// client that is not the SVID's is refused, though `sub` alone would have
+/// picked a registered client.
+#[tokio::test]
+async fn a_client_id_that_names_another_client_than_sub_is_refused() {
+    let key = Authority::new("a");
+    let trust = trusting(&[&key]);
+    let store = Arc::new(CountingGrantStore::default());
+    let router = compose(
+        vec![
+            workload(INDEXER_ID, INDEXER_ID, &trust),
+            workload(REPORTER, REPORTER_ID, &trust),
+        ],
+        Setup {
+            grants: store.clone(),
+            ..Setup::new()
+        },
+    )
+    .await;
+    let indexers = key.svid(&claims(INDEXER_ID, T0));
+    let reporters = key.svid(&claims(REPORTER_ID, T0));
+    let got = ask(&router, REPORTER, &indexers).await;
+    assert_invalid_client(&got, "the indexer's SVID as the reporter");
+    let got = ask(&router, INDEXER_ID, &reporters).await;
+    assert_invalid_client(&got, "the reporter's SVID as the indexer");
+    assert_eq!(store.calls(), Vec::<String>::new(), "nothing was charged");
+
+    assert_ok(&ask_unnamed(&router, &indexers).await, "control: indexer");
+    let got = ask(&router, REPORTER, &reporters).await;
+    assert_ok(&got, "control: reporter");
+}
+
+/// A valid SVID under the JWT bearer type goes to the `private_key_jwt`
+/// verifier alone, which refuses it. The same SVID under its own type works.
+#[tokio::test]
+async fn an_svid_labelled_as_a_jwt_bearer_assertion_is_refused() {
+    let key = Authority::new("a");
+    let trust = trusting(&[&key]);
+    let store = Arc::new(CountingGrantStore::default());
+    let router = compose(
+        vec![
+            workload(INDEXER_ID, INDEXER_ID, &trust),
+            key_client(&known()[0]),
+        ],
+        Setup {
+            grants: store.clone(),
+            ..Setup::new()
+        },
+    )
+    .await;
+    let right = svid_form(INDEXER_ID, &key.svid(&claims(INDEXER_ID, T0)));
+    let wrong = labelled(&right, ASSERTION_TYPE);
+    for (what, f) in [
+        ("with its client_id", wrong.clone()),
+        ("with no client_id", minus(&wrong, "client_id")),
+    ] {
+        assert_invalid_client(&post_token(&router, &f, &[]).await, what);
+    }
+    assert_eq!(store.calls(), Vec::<String>::new(), "nothing was charged");
+    assert_ok(&post_token(&router, &right, &[]).await, "control");
+}
+
+/// A valid private key assertion under the SPIFFE type goes to the SVID
+/// verifier alone, which refuses it without charging it or using its `jti`:
+/// the same assertion under its own type then works, exactly once.
+#[tokio::test]
+async fn a_private_key_assertion_labelled_as_an_svid_is_refused_and_its_jti_is_unused() {
+    let key = Authority::new("a");
+    let k = known();
+    let store = Arc::new(CountingGrantStore::default());
+    let router = compose(
+        vec![indexer(&trusting(&[&key])), key_client(&k[0])],
+        Setup {
+            grants: store.clone(),
+            ..Setup::new()
+        },
+    )
+    .await;
+    let right = form(&assertion(&k[0], "relabelled", T0), MCP, None);
+    let wrong = labelled(&right, SVID_TYPE);
+    for (what, f) in [
+        ("with no client_id", wrong.clone()),
+        ("with its client_id", plus(&wrong, "client_id", k[0].id)),
+        (
+            "with a workload's client_id",
+            plus(&wrong, "client_id", INDEXER),
+        ),
+    ] {
+        assert_invalid_client(&post_token(&router, &f, &[]).await, what);
+    }
+    assert_eq!(
+        store.calls(),
+        Vec::<String>::new(),
+        "neither charged nor used"
+    );
+
+    assert_ok(&post_token(&router, &right, &[]).await, "its own type");
+    let again = post_token(&router, &right, &[]).await;
+    assert_invalid_client(&again, "a second use");
+}
+
+/// The SPIFFE type with an empty assertion, or with none, is a failed SVID
+/// login. It never falls back to a public client's `none`: with the code
+/// and refresh grants that would get as far as the unknown code or token.
+#[tokio::test]
+async fn the_spiffe_type_with_an_empty_or_no_assertion_is_a_failed_login() {
+    const PUBLIC: &str = "desktop";
+    let key = Authority::new("a");
+    let router = compose(
+        vec![
+            indexer(&trusting(&[&key])),
+            Client::public(PUBLIC, ["https://client.example/callback"]).refresh_token(),
+        ],
+        Setup::new(),
+    )
+    .await;
+    for (grant, client, credential) in [
+        ("client_credentials", INDEXER, "resource"),
+        ("client_credentials", PUBLIC, "resource"),
+        ("authorization_code", PUBLIC, "code"),
+        ("refresh_token", PUBLIC, "refresh_token"),
+    ] {
+        let none: Form = vec![
+            ("grant_type".into(), grant.into()),
+            ("client_id".into(), client.into()),
+            (credential.into(), "unknown".into()),
+            ("client_assertion_type".into(), SVID_TYPE.into()),
+        ];
+        let empty = plus(&none, "client_assertion", "");
+        for (what, f) in [
+            ("none, unnamed", minus(&none, "client_id")),
+            ("empty, unnamed", minus(&empty, "client_id")),
+            ("none", none),
+            ("empty", empty),
+        ] {
+            let got = post_token(&router, &f, &[]).await;
+            assert_invalid_client(&got, &format!("{grant}, {client}: {what}"));
+        }
+    }
+    // Without the type the public client is known, and its code is not.
+    let public: Form = vec![
+        ("grant_type".into(), "authorization_code".into()),
+        ("client_id".into(), PUBLIC.into()),
+        ("code".into(), "unknown".into()),
+    ];
+    let got = post_token(&router, &public, &[]).await;
+    assert_eq!(got.error().as_deref(), Some("invalid_grant"), "control");
+}
+
+/// The private form field the draft's format replaced has no alias: a valid
+/// SVID in it is answered as a request with no credential is.
+#[tokio::test]
+async fn an_svid_in_the_replaced_private_field_is_refused_as_no_credential() {
+    let key = Authority::new("a");
+    let trust = trusting(&[&key]);
+    let store = Arc::new(CountingGrantStore::default());
+    let router = compose(
+        vec![indexer(&trust), workload(REPORTER_ID, REPORTER_ID, &trust)],
+        Setup {
+            grants: store.clone(),
+            ..Setup::new()
+        },
+    )
+    .await;
+    for (client, id) in [(INDEXER, INDEXER_ID), (REPORTER_ID, REPORTER_ID)] {
+        let svid = key.svid(&claims(id, T0));
+        let right = svid_form(client, &svid);
+        let bare = minus(&minus(&right, "client_assertion"), "client_assertion_type");
+        let nothing = post_token(&router, &bare, &[]).await;
+        assert_invalid_client(&nothing, "no credential");
+        let old = plus(&bare, OLD_FIELD, &svid);
+        for f in [old.clone(), minus(&old, "client_id")] {
+            let got = post_token(&router, &f, &[]).await;
+            assert_invalid_client(&got, "the replaced field");
+            assert_eq!(got.headers, nothing.headers);
+        }
+        assert_eq!(store.calls(), Vec::<String>::new(), "nothing was charged");
+    }
+    let svid = key.svid(&claims(INDEXER_ID, T0));
+    assert_ok(&ask(&router, INDEXER, &svid).await, "control");
+}
+
 // ----- One credential -----
 
 /// An SVID beside any other credential is refused, though each is valid:
@@ -463,42 +821,42 @@ async fn an_svid_beside_another_credential_is_refused_and_neither_is_tried() {
     let base = svid_form(INDEXER, &svid);
     let signed = assertion(&k[0], "mixed", T0);
 
-    // Valid for `indexer` by its assertion alone, were the SVID ignored.
-    let other_method = plus(&form(&signed, MCP, None), METHOD, &svid);
-    let both = plus(
-        &plus(&base, "client_assertion_type", ASSERTION_TYPE),
-        "client_assertion",
-        &signed,
-    );
     for (what, f) in [
         ("a client secret", plus(&base, "client_secret", "s")),
         ("an empty secret", plus(&base, "client_secret", "")),
+    ] {
+        assert_invalid_client(&post_token(&router, &f, &[]).await, what);
+    }
+    for value in ["Basic aW5kZXhlcjpz".to_string(), format!("Bearer {svid}")] {
+        let got = post_token(&router, &base, &[("authorization", &value)]).await;
+        assert_invalid_client(&got, "an Authorization header");
+    }
+    // Both methods use the same two fields, so a second credential repeats
+    // one. Each first copy here is valid alone.
+    let other_method = form(&signed, MCP, None);
+    for (what, f) in [
+        ("the SVID twice", plus(&base, "client_assertion", &svid)),
         ("an empty assertion", plus(&base, "client_assertion", "")),
+        ("an assertion", plus(&base, "client_assertion", &signed)),
         (
             "an empty assertion type",
             plus(&base, "client_assertion_type", ""),
         ),
-        ("an assertion", plus(&base, "client_assertion", &signed)),
         (
-            "an assertion type",
+            "another assertion type",
             plus(&base, "client_assertion_type", ASSERTION_TYPE),
         ),
-        ("an assertion and its type", both),
-        ("another client's assertion", other_method.clone()),
         (
-            "another client's assertion and id",
-            plus(&other_method, "client_id", k[0].id),
+            "an SVID beside another client's assertion",
+            plus(&other_method, "client_assertion", &svid),
+        ),
+        (
+            "the SVID type beside another client's assertion",
+            plus(&other_method, "client_assertion_type", SVID_TYPE),
         ),
     ] {
-        assert_refused_shape(&post_token(&router, &f, &[]).await, what);
+        assert_invalid_request(&post_token(&router, &f, &[]).await, what);
     }
-    for value in ["Basic aW5kZXhlcjpz".to_string(), format!("Bearer {svid}")] {
-        let got = post_token(&router, &base, &[("authorization", &value)]).await;
-        assert_refused_shape(&got, "an Authorization header");
-    }
-    let twice = post_token(&router, &plus(&base, METHOD, &svid), &[]).await;
-    assert_eq!(twice.status, StatusCode::BAD_REQUEST);
-    assert_eq!(twice.json(), json!({ "error": "invalid_request" }));
     assert_eq!(store.calls(), Vec::<String>::new(), "neither was tried");
 
     assert_ok(&post_token(&router, &base, &[]).await, "the SVID alone");
@@ -507,8 +865,7 @@ async fn an_svid_beside_another_credential_is_refused_and_neither_is_tried() {
 }
 
 /// Each client authenticates by its registered method only: an SVID for a
-/// `private_key_jwt` client, an SVID sent as a JWT bearer assertion, and no
-/// credential at all are refused, as is an SVID with no `client_id`.
+/// `private_key_jwt` client and no credential at all are refused.
 #[tokio::test]
 async fn a_client_uses_only_its_registered_method() {
     let key = Authority::new("a");
@@ -519,23 +876,20 @@ async fn a_client_uses_only_its_registered_method() {
 
     let got = ask(&router, k[0].id, &svid).await;
     assert_invalid_client(&got, "an SVID for a private_key_jwt client");
-    let as_assertion = plus(&form(&svid, MCP, None), "client_id", INDEXER);
-    let got = post_token(&router, &as_assertion, &[]).await;
-    assert_invalid_client(&got, "an SVID as an assertion");
-    let mut bare = svid_form(INDEXER, &svid);
-    bare.retain(|(name, _)| name != METHOD);
+    let bare = minus(
+        &minus(&svid_form(INDEXER, &svid), "client_assertion"),
+        "client_assertion_type",
+    );
     assert_invalid_client(&post_token(&router, &bare, &[]).await, "no credential");
-    let mut unnamed = svid_form(INDEXER, &svid);
-    unnamed.retain(|(name, _)| name != "client_id");
-    assert_refused_shape(&post_token(&router, &unnamed, &[]).await, "no client_id");
 
     assert_ok(&ask(&router, INDEXER, &svid).await, "control");
 }
 
-/// An extra SVID must not be ignored on either revocation path. The same
-/// valid assertion works afterwards: the refusal did not consume it.
+/// The SPIFFE type is refused on both revocation paths, whatever assertion
+/// it labels, and a public client's request does not fall back to `none`.
+/// The same valid assertion works afterwards: the refusal did not use it.
 #[tokio::test]
-async fn revocation_never_falls_back_when_the_svid_field_is_present() {
+async fn revocation_never_falls_back_when_the_spiffe_type_is_present() {
     use common::refresh::{post_revoke, revoke_form};
     let k = known();
     let router = compose(
@@ -556,13 +910,24 @@ async fn revocation_never_falls_back_when_the_svid_field_is_present() {
         "client_assertion",
         &signed,
     );
-    for clean in [revoke_form("desktop", "unknown", None), private] {
-        for extra in ["", "unexpected"] {
-            assert_invalid_client(
-                &post_revoke(&router, &plus(&clean, METHOD, extra), &[]).await,
-                "mixed revocation",
-            );
-        }
+    let public = revoke_form("desktop", "unknown", None);
+    let typed = plus(&public, "client_assertion_type", SVID_TYPE);
+    for (clean, refused) in [
+        (public, typed.clone()),
+        (private.clone(), labelled(&private, SVID_TYPE)),
+        (
+            revoke_form("desktop", "unknown", None),
+            plus(&typed, "client_assertion", ""),
+        ),
+        (
+            revoke_form("desktop", "unknown", None),
+            plus(&typed, "client_assertion", "unexpected"),
+        ),
+    ] {
+        assert_invalid_client(
+            &post_revoke(&router, &refused, &[]).await,
+            "the SPIFFE type at revocation",
+        );
         assert_eq!(
             post_revoke(&router, &clean, &[]).await.status,
             StatusCode::OK
@@ -571,15 +936,19 @@ async fn revocation_never_falls_back_when_the_svid_field_is_present() {
 }
 
 /// The method is for client credentials only: with another grant, and at
-/// the revocation endpoint, a valid SVID authenticates nobody, so the
-/// request is refused before it is charged or its client recorded.
+/// the revocation endpoint, a valid SVID authenticates nobody, whether the
+/// `client_id` names its own client, a public client or none, so the request
+/// is refused before it is charged or its client recorded.
 #[tokio::test]
 async fn an_svid_authenticates_only_the_client_credentials_grant() {
     let key = Authority::new("a");
     let sink = Sink::acking();
     let store = Arc::new(CountingGrantStore::default());
     let router = compose(
-        vec![indexer(&trusting(&[&key]))],
+        vec![
+            indexer(&trusting(&[&key])),
+            Client::public("desktop", ["https://client.example/callback"]).refresh_token(),
+        ],
         Setup {
             audit: required(&sink, &Decide::new(OnFail::Proceed)),
             grants: store.clone(),
@@ -588,36 +957,37 @@ async fn an_svid_authenticates_only_the_client_credentials_grant() {
     )
     .await;
     let svid = key.svid(&claims(INDEXER_ID, T0));
+    let credentials: Form = vec![
+        ("client_assertion_type".into(), SVID_TYPE.into()),
+        ("client_assertion".into(), svid.clone()),
+    ];
     for (grant, credential) in [
         ("authorization_code", "code"),
         ("refresh_token", "refresh_token"),
     ] {
-        let f: Form = vec![
-            ("grant_type".into(), grant.into()),
-            ("client_id".into(), INDEXER.into()),
-            (METHOD.into(), svid.clone()),
-            (credential.into(), "unknown".into()),
-        ];
-        let got = post_token(&router, &f, &[]).await;
-        assert!(got.status.is_client_error(), "{grant}: {}", got.status);
-        // An authenticated client would get as far as its unknown code or
-        // refresh token.
-        assert_ne!(got.error().as_deref(), Some("invalid_grant"), "{grant}");
+        let base = plus(
+            &plus(&credentials, "grant_type", grant),
+            credential,
+            "unknown",
+        );
+        for (what, f) in [
+            ("its own client", plus(&base, "client_id", INDEXER)),
+            ("a public client", plus(&base, "client_id", "desktop")),
+            ("no client", base),
+        ] {
+            let got = post_token(&router, &f, &[]).await;
+            assert_invalid_client(&got, &format!("{grant}, naming {what}"));
+        }
     }
-    let revoke: Form = vec![
-        ("client_id".into(), INDEXER.into()),
-        (METHOD.into(), svid.clone()),
-        ("token".into(), "unknown".into()),
-    ];
-    let got = send(
-        &router,
-        Request::post("/oauth/revoke")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(common::token::encode(&revoke)))
-            .unwrap(),
-    )
-    .await;
-    assert!(got.status.is_client_error(), "revoke: {}", got.status);
+    let base = plus(&credentials, "token", "unknown");
+    for (what, f) in [
+        ("its own client", plus(&base, "client_id", INDEXER)),
+        ("a public client", plus(&base, "client_id", "desktop")),
+        ("no client", base),
+    ] {
+        let got = common::refresh::post_revoke(&router, &f, &[]).await;
+        assert_invalid_client(&got, &format!("revoke, naming {what}"));
+    }
     assert_eq!(store.calls(), Vec::<String>::new());
     assert!(sink.records().iter().all(|r| r.client_id.is_none()));
 
@@ -1115,9 +1485,10 @@ async fn a_slow_issuance_does_not_outlive_the_svid() {
 /// the key id, claims beside and in place of the correct ones, and the
 /// malformed inputs. Accepted or refused, no answer, `tracing` event or
 /// audit record holds the word, or any segment of an SVID sent; nor does
-/// the error of a refused update.
+/// the error of a refused update. The accepted request is recorded under its
+/// registered client id.
 #[tokio::test]
-async fn no_svid_claim_or_key_id_reaches_an_answer_a_log_or_the_audit() {
+async fn no_svid_data_but_a_registered_client_id_reaches_an_answer_a_log_or_the_audit() {
     let logs = CollectAll::default();
     let _guard = install_all(&logs);
     let key = Authority::new("kid-canary");
@@ -1156,6 +1527,13 @@ async fn no_svid_claim_or_key_id_reaches_an_answer_a_log_or_the_audit() {
         assert_invalid_client(&got, "a refused SVID");
         answers.push(got);
     }
+    // With no client_id the claimed `sub` is read, to find a client.
+    let unnamed: Vec<&String> = refused.iter().chain([&good]).collect();
+    for svid in &unnamed {
+        let got = ask_unnamed(&router, svid).await;
+        assert_invalid_client(&got, "an SVID with no client_id");
+        answers.push(got);
+    }
     let base = svid_form(INDEXER, &good);
     let mixed = plus(&base, "client_secret", "secret-canary");
     answers.push(post_token(&router, &mixed, &[]).await);
@@ -1174,7 +1552,7 @@ async fn no_svid_claim_or_key_id_reaches_an_answer_a_log_or_the_audit() {
         records[0].client_id.as_ref().map(|id| id.as_str()),
         Some(INDEXER)
     );
-    for r in &records[1..=refused.len()] {
+    for r in &records[1..=refused.len() + unnamed.len()] {
         assert_eq!(r.outcome, AuditOutcome::Rejected);
         assert_eq!(r.reason, Some("invalid_client"));
         assert_eq!(r.client_id, None, "a claimed id is not recorded");
@@ -1224,8 +1602,9 @@ async fn no_svid_claim_or_key_id_reaches_an_answer_a_log_or_the_audit() {
 }
 
 /// The method is advertised at the token endpoint exactly when a client is
-/// registered for it, and never for revocation. A host with no such client
-/// refuses the field as it refuses any request with no credential.
+/// registered for it, and never for revocation, and it adds no algorithm to
+/// the lists for `private_key_jwt`. A host with no such client refuses an
+/// SVID as it refuses any request with no credential.
 #[tokio::test]
 async fn the_method_is_advertised_only_where_a_client_has_it() {
     const TOKEN_METHODS: &str = "token_endpoint_auth_methods_supported";
@@ -1241,7 +1620,7 @@ async fn the_method_is_advertised_only_where_a_client_has_it() {
     let shipped = json!(["private_key_jwt", "none"]);
     assert_eq!(without_it.json()[TOKEN_METHODS], shipped);
     let got = ask(&off, k[0].id, &svid).await;
-    assert_invalid_client(&got, "the field where it is off");
+    assert_invalid_client(&got, "an SVID where it is off");
 
     // Registered for the method, but not for the one grant that takes it.
     let trust = trusting(&[&key]);
@@ -1260,8 +1639,14 @@ async fn the_method_is_advertised_only_where_a_client_has_it() {
         .map(|m| m.as_str().unwrap())
         .collect();
     methods.sort_unstable();
-    assert_eq!(methods, [METHOD, "none", "private_key_jwt"]);
+    assert_eq!(methods, ["none", "private_key_jwt", METHOD]);
     assert_eq!(doc[REVOKE_METHODS], shipped);
+    for list in [
+        "token_endpoint_auth_signing_alg_values_supported",
+        "revocation_endpoint_auth_signing_alg_values_supported",
+    ] {
+        assert_eq!(doc[list], json!(["EdDSA"]), "{list}");
+    }
 }
 
 // ----- Registration -----
@@ -1401,13 +1786,17 @@ async fn joint_mixed_credentials_cannot_choose_either_method_even_with_proof() {
     let svid = authority.svid(&claims(INDEXER_ID, T0));
     let signed = assertion(&k[0], "combined", T0);
     let alone = form(&signed, MCP, None);
-    let mixed = plus(&alone, METHOD, &svid);
-    for f in [
-        &mixed,
-        &plus(&mixed, "client_id", INDEXER),
-        &plus(&mixed, "client_id", k[0].id),
-    ] {
-        assert_refused_shape(&issue(f).await, "both with TLS");
+    let mixed = plus(
+        &plus(&alone, "client_assertion_type", SVID_TYPE),
+        "client_assertion",
+        &svid,
+    );
+    let relabelled = labelled(&alone, SVID_TYPE);
+    for named in [None, Some(INDEXER), Some(k[0].id)] {
+        let name = |f: &Form| named.map_or(f.clone(), |id| plus(f, "client_id", id));
+        assert_invalid_request(&issue(&name(&mixed)).await, "both with TLS");
+        let got = issue(&name(&relabelled)).await;
+        assert_invalid_client(&got, "the other type with TLS");
     }
     assert_eq!(store.calls(), Vec::<String>::new());
     let service = issue(&alone).await;

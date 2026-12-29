@@ -247,8 +247,13 @@ no consent, no refresh token.
 `POST {issuer}/token` with `grant_type=client_credentials`, `resource`,
 and optionally `scope`. Checks, in order:
 
-1. A static SPIFFE client sends its `client_id` and `janiform_jwt_svid`
-   instead of an assertion. Verify it under [ADR-0025](adr/0025-spiffe-workload-identity.md).
+1. A static SPIFFE client sends its JWT-SVID as `client_assertion`, with
+   `client_assertion_type`
+   `urn:ietf:params:oauth:client-assertion-type:jwt-spiffe`
+   ([draft-ietf-oauth-spiffe-client-auth-03](https://www.ietf.org/archive/id/draft-ietf-oauth-spiffe-client-auth-03.txt)
+   section 3.2, a working draft). `client_id` is optional when the client is
+   registered under its SPIFFE ID (section 3.1). The type alone selects this
+   method. Verify the SVID under [ADR-0025](adr/0025-spiffe-workload-identity.md).
    This client cannot use any other grant or authentication method.
    Otherwise the service authenticates by `private_key_jwt` (RFC 7523 section 3,
    **Decided (D21)**) and is a registered service account. The request
@@ -287,7 +292,8 @@ and optionally `scope`. Checks, in order:
    The metadata advertises `token_endpoint_auth_methods_supported`
    `["private_key_jwt", "none"]` (`none` for public clients, from
    increment 3; increment 2 lists `private_key_jwt` alone, since no
-   public client exists yet), plus `janiform_jwt_svid` only when enabled.
+   public client exists yet), plus `spiffe_jwt`
+   (section 4 of the SPIFFE draft) only when enabled.
    It lists in
    `token_endpoint_auth_signing_alg_values_supported`, the assertion
    algorithms accepted. **Decision for review (D33)**, proposed in
@@ -650,10 +656,10 @@ lifetime, and `MemoryGrantStore` holds them in process memory.
 and `none` for public clients. Discovery lists these methods separately
 from those for the token endpoint.
 
-A client registered for `janiform_jwt_svid` cannot revoke its own token
+A client registered for `spiffe_jwt` cannot revoke its own token
 here. The host can call `Janiform::revoke_subject` with janiform's issuer
-and the OAuth client ID (not the SPIFFE ID). That revokes the subject's
-outstanding tokens, not the workload credential. To stop new logins too,
+and the registered OAuth client ID, which is the SPIFFE ID only when the
+client is registered under it. That revokes the subject's outstanding tokens, not the workload credential. To stop new logins too,
 withdraw the registration or its trust before revoking the subject.
 
 - A refresh token of this client: its grant is revoked, with every

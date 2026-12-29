@@ -8,8 +8,9 @@ use base64::Engine as _;
 
 use crate::SpiffeTrust;
 
-/// Both the private token endpoint method name and its form field (ADR-0025).
-pub(crate) const JWT_SVID: &str = "janiform_jwt_svid";
+/// The token endpoint method name of
+/// draft-ietf-oauth-spiffe-client-auth-03, section 4 (ADR-0025).
+pub(crate) const SPIFFE_JWT: &str = "spiffe_jwt";
 
 #[derive(Clone)]
 pub(crate) struct Workload {
@@ -130,9 +131,14 @@ impl Client {
     ///
     /// Enable [`Client::client_credentials`] explicitly and allow scopes
     /// and resources as for [`Client::private_key_jwt`]. This method does
-    /// not support redirect URIs or refresh tokens. The workload sends its
-    /// `client_id` and `janiform_jwt_svid` in the token request form over
-    /// TLS. Treat the entire form as secret: the SVID is reusable.
+    /// not support redirect URIs or refresh tokens.
+    ///
+    /// The workload sends the token request form of
+    /// draft-ietf-oauth-spiffe-client-auth-03, section 3.2, over TLS: the
+    /// SVID as `client_assertion`, with the `client_assertion_type`
+    /// `urn:ietf:params:oauth:client-assertion-type:jwt-spiffe`. It also
+    /// sends its `client_id`, unless `id` is the SPIFFE ID itself. Treat
+    /// the entire form as secret: the SVID is reusable.
     pub fn jwt_svid(
         id: impl Into<String>,
         spiffe_id: impl Into<String>,
@@ -231,7 +237,7 @@ impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let method = match self.method {
             Method::PrivateKeyJwt { .. } => "private_key_jwt",
-            Method::JwtSvid(_) => JWT_SVID,
+            Method::JwtSvid(_) => SPIFFE_JWT,
             Method::Public => "none",
         };
         f.debug_struct("Client")

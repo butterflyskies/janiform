@@ -7,7 +7,8 @@
 //! whose handlers live in [`crate::consent`]; [`Endpoint`] holds the state
 //! they all share. A confidential client authenticates with
 //! `private_key_jwt` (RFC 7523, D21) or, for client credentials only,
-//! `janiform_jwt_svid` (ADR-0025).
+//! `spiffe_jwt` (draft-ietf-oauth-spiffe-client-auth-03; ADR-0025). The
+//! request's `client_assertion_type` alone selects between the two.
 //!
 //! A token request is checked in this order, and the first failure answers:
 //!
@@ -82,7 +83,7 @@ use openidconnect::url::form_urlencoded;
 use serde::Deserialize;
 
 use crate::audit::{AuditMode, AuditOutcome, AuditPoint, AuditRecord, OnFail};
-use crate::clients::{Registered, JWT_SVID};
+use crate::clients::Registered;
 use crate::clock::Clock;
 use crate::grants::{
     AssertionUse, CodeRecord, CodeTake, GrantActivation, GrantId, IssuanceCharge, IssuanceShare,
@@ -103,6 +104,9 @@ pub(crate) const MAX_ASSERTION_LIFETIME: Duration = Duration::from_secs(300);
 
 /// RFC 7523, section 2.2.
 const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+
+/// draft-ietf-oauth-spiffe-client-auth-03, section 3.2.
+const JWT_SPIFFE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-spiffe";
 
 /// The RFC 8414 well-known path; the issuer's path follows it (section 3.1).
 pub(crate) const AUTHORIZATION_SERVER_METADATA_PATH: &str =
@@ -442,11 +446,13 @@ struct JwtSvid(String);
 /// The request's parameters: each name once, except `resource`, which RFC
 /// 8707 lets repeat and whose count is checked at step 3. A parameter sent
 /// with no value is omitted (RFC 6749, section 3.2), except for method
-/// selection under ADR-0025: an empty SVID must not fall back to another
-/// method, and even an empty assertion or secret conflicts with an SVID.
+/// selection under ADR-0025: an empty or missing SVID must not fall back to
+/// another method, and even an empty secret conflicts with an SVID.
 struct Params {
     one: HashMap<String, String>,
     resources: Vec<String>,
+    /// The `client_assertion` of a request whose `client_assertion_type` is
+    /// [`JWT_SPIFFE`], empty when it sent none. It is not in `one`.
     jwt_svid: Option<JwtSvid>,
     mixed_svid: bool,
 }
@@ -482,17 +488,12 @@ fn params(headers: &HeaderMap, body: &[u8]) -> Result<Params, Refused> {
     }
     let mut one = HashMap::new();
     let mut resources = Vec::new();
-    let mut jwt_svid = None;
     let mut seen = std::collections::HashSet::new();
     for (name, value) in form_urlencoded::parse(body) {
         // A name given twice is refused even when one copy is empty: the
         // two copies disagree, whichever is read.
         if name != "resource" && !seen.insert(name.to_string()) {
             return Err(Refused::InvalidRequest);
-        }
-        if name == JWT_SVID {
-            jwt_svid = Some(JwtSvid(value.into_owned()));
-            continue;
         }
         if value.is_empty() {
             continue;
@@ -503,10 +504,10 @@ fn params(headers: &HeaderMap, body: &[u8]) -> Result<Params, Refused> {
             one.insert(name.into_owned(), value.into_owned());
         }
     }
-    let mixed_svid = jwt_svid.is_some()
-        && ["client_secret", "client_assertion", "client_assertion_type"]
-            .iter()
-            .any(|name| seen.contains(*name));
+    // Only once the form is read whole: the two fields come in any order.
+    let jwt_svid = (one.get("client_assertion_type").map(String::as_str) == Some(JWT_SPIFFE))
+        .then(|| JwtSvid(one.remove("client_assertion").unwrap_or_default()));
+    let mixed_svid = jwt_svid.is_some() && seen.contains("client_secret");
     Ok(Params {
         one,
         resources,
@@ -1576,6 +1577,11 @@ async fn client_credentials(
 /// ADR-0025: only the static registration selects a domain and maps its
 /// verified identity to a client. Each use costs one issuance charge,
 /// but unlike an assertion, a cached SVID is not consumed.
+///
+/// With no `client_id`, the client is the one registered under the SVID's
+/// SPIFFE ID (draft-ietf-oauth-spiffe-client-auth-03, section 3.1). The
+/// unverified `sub` only picks it: the SVID is then checked against that
+/// client's own binding, as for a client the request names.
 async fn authenticate_workload<'e>(
     e: &'e Endpoint,
     headers: &HeaderMap,
@@ -1586,13 +1592,15 @@ async fn authenticate_workload<'e>(
     if p.mixed_svid {
         return Err(bad_credentials("mixed SVID credentials"));
     }
-    let id = p
-        .get("client_id")
-        .ok_or_else(|| bad_credentials("no client_id"))?;
+    let id = match p.get("client_id") {
+        Some(id) => id.to_owned(),
+        None => crate::spiffe::unverified_subject(&svid.0)
+            .ok_or_else(|| bad_credentials("no client_id and no SVID subject"))?,
+    };
     let client = e
         .server
         .clients
-        .get(id)
+        .get(&id)
         .ok_or_else(|| bad_credentials("an unknown client"))?;
     let binding = client
         .jwt_svid
@@ -1607,10 +1615,10 @@ async fn authenticate_workload<'e>(
             || e.clock.now(),
         )
         .ok_or(Refused::InvalidClient(None))?;
-    let client_id = ClientId::new(id);
+    let client_id = ClientId::new(id.as_str());
     let share = IssuanceShare::Client(client_id.clone());
     charge(e, &client_id, &share, now).await?;
-    Ok((id.to_owned(), client, expiry))
+    Ok((id, client, expiry))
 }
 
 /// Step 4: the granted names, in the order asked, each once. A name is

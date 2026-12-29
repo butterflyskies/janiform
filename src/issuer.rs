@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use base64::Engine as _;
 use openidconnect::url::Url;
 
-use crate::clients::{Clients, JWT_SVID};
+use crate::clients::{Clients, SPIFFE_JWT};
 use crate::clock::Clock;
 use crate::config::{AuthorizationServerConfig, ConfigError, ProviderConfig};
 use crate::grants::{GrantStore, IssuanceBucket, IssuanceLimit, MemoryGrantStore};
@@ -323,7 +323,7 @@ impl AuthorizationServer {
     /// serves, and, for the token and the revocation endpoint each, the
     /// client authentication methods, `private_key_jwt` and `none` for a
     /// public client, with the assertion algorithms. Only the token
-    /// endpoint also lists `janiform_jwt_svid` when enabled (ADR-0025).
+    /// endpoint also lists `spiffe_jwt` when enabled (ADR-0025).
     /// Without these lists a client would assume `client_secret_basic`,
     /// which neither endpoint accepts.
     /// `tls_client_certificate_bound_access_tokens` is `true` when a
@@ -337,7 +337,7 @@ impl AuthorizationServer {
             .iter()
             .any(|(_, c)| c.jwt_svid.is_some() && c.client_credentials)
         {
-            token_methods.push(JWT_SVID);
+            token_methods.push(SPIFFE_JWT);
         }
         let mut doc = serde_json::json!({
             "issuer": issuer,

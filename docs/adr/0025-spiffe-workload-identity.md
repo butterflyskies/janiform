@@ -1,4 +1,4 @@
-<!-- design-meta: status=proposed; last-updated=2026-12-28; phase=architecture -->
+<!-- design-meta: status=proposed; last-updated=2026-12-29; phase=architecture -->
 # ADR-0025: Authenticate a registered workload with a JWT-SVID
 
 ## Status
@@ -47,31 +47,77 @@ client's permissions, limits and audit identity.
 
 ### Select the method before validating the credential
 
-Private wire profile: a TLS-protected form POST with
-`grant_type=client_credentials`, `client_id=nightly-indexer`, exactly one
-`janiform_jwt_svid` field containing the compact JWT-SVID, and the usual
-`resource` and optional `scope`. The field selects only this method;
-the named client must have registered it. Reject duplicates, other grants,
-an Authorization header, a secret or either client assertion parameter
-in combination with it. Never retry failed authentication as another
-method. Preserve the endpoint's malformed-form errors and give the same
-`invalid_client` for unknown clients and failed credentials.
+The request follows the IETF draft "OAuth SPIFFE Client Authentication",
+[draft-ietf-oauth-spiffe-client-auth-03](https://www.ietf.org/archive/id/draft-ietf-oauth-spiffe-client-auth-03.txt)
+of 2 November 2026 (§3.2). It is a TLS-protected form POST with:
 
-This deliberately departs from [JWT-SVID §5.2](https://github.com/spiffe/spiffe/blob/main/standards/JWT-SVID.md#52-http)'s
+- `grant_type=client_credentials`, the usual `resource` and an optional
+  `scope`;
+- `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-spiffe`;
+- `client_assertion`, one compact JWT-SVID;
+- `client_id=nightly-indexer`, which is optional as described below.
+
+This is a working draft, not an RFC. It may change or expire. Janiform
+follows version 03 until this record names another.
+
+The assertion type alone selects the method, in whichever order the fields
+come. The client must have registered that method. An empty or missing
+`client_assertion` with this type is a failed login. Reject a repeated
+field, other grants, an Authorization header, and a `client_secret` beside
+the SVID, even an empty one. Never retry failed authentication as another
+method: an SVID sent with the JWT bearer type, or a private key assertion
+sent with this one, is refused and not consumed. Preserve the endpoint's
+malformed-form errors and give the same `invalid_client` for unknown
+clients and failed credentials.
+
+**`client_id` is optional (§3.1).** When it is absent, the client is the one
+whose registered `client_id` equals the SVID's SPIFFE ID exactly. Janiform
+reads `sub` from the unverified SVID to find that client, and takes nothing
+else from it. It then verifies the SVID against that client's registered
+identity, as for a client the request names. A workload registered as
+`nightly-indexer` has to send that name, even when it is the only client
+bound to its SPIFFE ID. To leave `client_id` out, register the SPIFFE ID as
+the client id too. The issued token and the audit record then name the
+SPIFFE ID as the client.
+
+An earlier form of this decision used a private form field,
+`janiform_jwt_svid`. The draft replaced it before the first release, so that
+a client written for the draft works with janiform unchanged. The private
+field has no alias: a request that sends its SVID there has sent no
+credential.
+
+Janiform has only the JWT-SVID part of the draft. It does not have:
+
+- X509-SVID (§3.3) or WIT-SVID (§3.4) client authentication;
+- the authorization code and refresh token grants, or revocation, with an
+  SVID;
+- wildcards in `spiffe_id` (§5.1): a registered SPIFFE ID is exact;
+- SPIFFE clients in a Client ID Metadata Document (§5.1): each is registered
+  by the host;
+- `spiffe_bundle_endpoint` (§5.1), or any fetch of a bundle. The draft
+  recommends the SPIFFE bundle endpoint and not the Workload API or manual
+  configuration (§6). Janiform leaves that choice to the host, which supplies
+  the keys (see "Trust and rotation").
+
+Like the draft, this departs from [JWT-SVID §5.2](https://github.com/spiffe/spiffe/blob/main/standards/JWT-SVID.md#52-http)'s
 Bearer header recommendation: [the token endpoint](../../src/token.rs)
 rejects that header, and an SVID is not a janiform resource access token.
 Redact the form as credential material, including at the TLS terminator.
-No raw SVID, decoded claims or key IDs in errors, traces or audit.
+No raw SVID, decoded claims or key IDs in errors, traces or audit. The one
+identifier recorded is the registered client ID, and only once the SVID is
+verified. It equals `sub` for a client registered under its SPIFFE ID.
 
 This is **not** `private_key_jwt`. That client signs with its own
 registered key. Here a domain authority signs, and the workload need
 not hold a signing key. [RFC 7523 §3](https://www.rfc-editor.org/rfc/rfc7523.html#section-3)
 requires `iss` and, for client authentication, `sub` equal to the OAuth
 client ID. SPIFFE does not require `iss` and its `sub` is the SPIFFE ID.
+The two share the names of the form fields, not the assertion type or the
+verifier.
 Do not use the JWT bearer assertion type or advertise this as an existing
 method. Only when a client enables this grant does discovery add
-`janiform_jwt_svid` to `token_endpoint_auth_methods_supported`. It is not a
-revocation method or a signing algorithm for client assertions.
+`spiffe_jwt` (§4 of the draft) to `token_endpoint_auth_methods_supported`.
+It is not a revocation method or a signing algorithm for client assertions.
 
 ### Trust and rotation
 
@@ -200,8 +246,10 @@ no `jf_idp` or session. The resource server never needs the SVID.
 
 The host must keep trust current. A stale domain stops its clients, not
 unrelated methods. A compromised trusted domain can impersonate its mapped
-clients. The private form requires client integration, not just a different
-key in an existing OAuth library.
+clients. A client library that supports the draft's JWT-SVID method needs no
+code written for janiform. One that supports only `private_key_jwt` needs a
+different assertion type, and the SVID in place of an assertion it signs. If
+the draft changes, janiform and its clients have to move together.
 
 Acceptance cases in [the endpoint tests](../../tests/spiffe.rs) and
 [the verifier tests](../../src/spiffe/tests.rs):
@@ -209,6 +257,10 @@ Acceptance cases in [the endpoint tests](../../tests/spiffe.rs) and
 - A valid mapped workload gets only its registered resource and scopes.
   Change just the client, ID path, audience or grant and issuance fails.
   A second trusted domain with the same key ID cannot sign for the first.
+- The two assertion fields work in either order. With no `client_id`, a
+  client registered under its SPIFFE ID gets a token, and one registered
+  under another name does not. A valid credential sent with the other
+  method's type is refused, and a private key assertion is still unused.
 - Replay an unexpired cached SVID concurrently under sufficient quota:
   both uses authenticate and both count. At expiry neither works. The
   existing repeated `private_key_jwt` assertion still fails on second use.

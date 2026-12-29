@@ -165,6 +165,7 @@ mod tests {
             // The draft, section 3.
             ("http://client.example/app", Some(NotHttps)),
             ("ftp://client.example/app", Some(NotHttps)),
+            ("spiffe://client.example/app", Some(NotHttps)),
             ("https://user@client.example/app", Some(Userinfo)),
             ("https://user:pw@client.example/app", Some(Userinfo)),
             ("https://:pw@client.example/app", Some(Userinfo)), // a password alone

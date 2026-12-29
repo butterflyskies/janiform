@@ -554,6 +554,14 @@ fn parse_svid(compact: &str) -> Result<Svid<'_>, Refusal> {
     })
 }
 
+/// The `sub` of the JWT-SVID `compact`, which nothing has verified. It may
+/// only pick the registered client that [`SpiffeTrust::verify`] then checks
+/// the credential against.
+pub(crate) fn unverified_subject(compact: &str) -> Option<String> {
+    let claims = members(&parse_svid(compact).ok()?.payload)?;
+    claims.get("sub")?.as_str().map(str::to_owned)
+}
+
 /// A JWK Set (RFC 7517, section 5). Its other members, such as the SPIFFE
 /// refresh hint, are the host's to act on.
 #[derive(Deserialize)]
