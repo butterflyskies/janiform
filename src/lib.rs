@@ -1042,6 +1042,14 @@ impl Janiform {
     /// configured issuer, with no session. The token is never passed on,
     /// and the session cookie and the query string are never read.
     ///
+    /// The provider's keys have no age limit yet: they are fetched here,
+    /// and again only for a token whose key id they lack. A key the
+    /// provider withdraws is still accepted until such a token brings the
+    /// new set in, or the host replaces this resource server with a newly
+    /// built one, as at a restart. Calling this again does not refresh one
+    /// already built: each has its own keys. After a compromise at the
+    /// provider, restart the host once the provider has withdrawn the key.
+    ///
     /// Inside the layer, [`require_principal`] and the [`VerifiedPrincipal`]
     /// extractor refuse a request it did not authenticate with a
     /// `WWW-Authenticate: Bearer` challenge naming
