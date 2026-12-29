@@ -23,7 +23,8 @@ audience or revocation claims. Other registrations keep the existing format.
 
 Janiform already validates JWT access tokens as a resource server
 (ADR-0010, `src/bearer.rs`): an asymmetric algorithm from
-`ASYMMETRIC_ALGS`, `typ` `at+jwt`, no `crit` or `cty`, one fitting key,
+`ASYMMETRIC_ALGS` (or, since ADR-0027, ML-DSA), `typ` `at+jwt`, no `crit`
+or `cty`, one fitting key,
 then `iss`, `aud` containing the resource verbatim, `exp` and `nbf` on the
 host clock, and a non-empty `sub`. As an authorization server it now
 issues them. The two halves have to agree exactly, and a token for one

@@ -16,11 +16,19 @@ release has to change.
   first key of an empty store is Ed25519. With ML-DSA the `Authorization`
   header is at least about 4.8 KB or 6.6 KB, and it grows with the token's
   scopes. Measure it against your proxies' limits. A server that checks the
-  tokens must support ML-DSA. A janiform resource server that checks another
-  janiform's tokens does not support it yet. A change can take two rotations to reach
+  tokens must support ML-DSA. A change can take two rotations to reach
   the key that signs. Upgrade every instance before selecting ML-DSA on an
   existing key store: from the first ML-DSA key written, an older janiform
   fails to read the ring.
+- A resource server that checks another issuer's tokens accepts ones
+  signed with ML-DSA-65 or ML-DSA-87 (#257; ADR-0027 D119). It reads that
+  issuer's `AKP` keys (RFC 9964) at discovery and when a token names an
+  unknown `kid`, under the same limits as before. A host changes nothing.
+  The issuer still has to serve an OpenID Connect discovery document, which
+  janiform's own authorization server does not (ADR-0010). Upgrade such a
+  server before the issuer selects ML-DSA: an older one refuses every ML-DSA
+  token. ID tokens at sign-in are unchanged, and one signed with ML-DSA is
+  still refused.
 - `SigningKey::algorithm` says which algorithm a key of the ring signs
   with, and `KeyRing::current` gives the key that signs now (ADR-0027
   D122). They, not the setting, say what is in use.
