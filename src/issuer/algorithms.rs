@@ -10,6 +10,12 @@
 //! host's (D116): the one the host selects, which may take two rotations to
 //! reach the Current key, or with no selection the Current key's own. The
 //! ring model (`ring_model.rs`) runs the same rule over random steps.
+//!
+//! Mutants (ADR-0003), in `scripts/mutants-authorize.sh`:
+//! - the key's own `alg` check removed (`rt-own-alg-per-key`);
+//! - with nothing selected, a new key Ed25519 whatever the Current key is
+//!   (`new-alg-unset-ed25519`);
+//! - the selection ignored (`new-alg-selection-ignored`).
 
 use std::sync::Arc;
 use std::time::Duration;
