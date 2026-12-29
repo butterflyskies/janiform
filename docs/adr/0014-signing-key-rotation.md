@@ -16,7 +16,8 @@ EdDSA with ed25519-dalek's `verify_strict` (D32, RFC 8725 section 3.4;
 by the token's `kid`, which must be there, and requires an `alg` that key
 accepts: `EdDSA`, or `Ed25519`, its name in RFC 9864 (#256), and for an
 ML-DSA key its algorithm's one name; an external
-authorization server's tokens stay on openidconnect's plain `verify`.
+authorization server's Ed25519 tokens stay on openidconnect's plain
+`verify`.
 Increment 2 serves the published key set at `GET {issuer}/jwks`, from a
 snapshot that reads the key store at most once per refresh period
 (`jwks_refetch_interval`, at most half the publish lead and half the key

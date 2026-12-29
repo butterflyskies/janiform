@@ -189,7 +189,10 @@ agreement, and it cannot be slipped in as a refactor.
     `a_symmetric_token_is_refused_even_when_advertised`). An external
     authorization server's bearer access tokens use the same list, whatever
     the key set holds (ADR-0010; test
-    `an_hmac_token_is_refused_even_with_a_published_symmetric_key`). For
+    `an_hmac_token_is_refused_even_with_a_published_symmetric_key`), and
+    `ML-DSA-65` and `ML-DSA-87` beside it, which an ID token may not name
+    even when the provider publishes the key (ADR-0027 D119; test
+    `an_id_token_signed_with_a_published_ml_dsa_key_is_refused_for_its_algorithm`). For
     janiform's own tokens the key decides (34).
 12. **Input callback refusals answer 400 (baseline status, see the note after 16) with no detail** and emit an audit
     event with a stable reason tag (ADR-0005). The tags in use are
@@ -414,8 +417,9 @@ See ADR-0026 for rollout, refresh and replay ordering.
     cookie or the session cookie. The token's header must name `typ`
     `at+jwt` or `application/at+jwt` (any case), and carry no `crit` or
     `cty`, with any value. An external authorization server's token must
-    name an algorithm in `ASYMMETRIC_ALGS`, and exactly one published key
-    must fit it and verify its signature, refetched on an unknown `kid`
+    name an algorithm in `ASYMMETRIC_ALGS`, `ML-DSA-65` or `ML-DSA-87`, and
+    exactly one published key must fit it, its own algorithm included, and
+    verify its signature, refetched on an unknown `kid`
     under ADR-0008's rules. For one of janiform's own tokens the key comes
     first: it is the ring's key with the token's `kid`, which must be
     there, and the token's `alg` must be one that key accepts, `EdDSA` or
@@ -577,6 +581,9 @@ src/audit.rs      AuditMode, AuditPoint, AuditOutcome, AuditRecord, AuditSink,
                   OnAuditFailure, OnFail, AuditError
 src/jwks.rs       KeySet: the cached signing key set (ArcSwap) and its refetch on an
                   unknown header kid (ADR-0008); Keys: ID token verification over it
+src/remote_keys.rs  RemoteKeys: the KeySet of an external server's bearer tokens,
+                  openidconnect's keys and the ML-DSA ones it can't read, from one
+                  response (ADR-0027 D119)
 src/oidc.rs       discovery (once per handle, SharedOidc), /login and Oidc::start,
                   /callback (and its continuation to consent, D17), /logout,
                   PendingStore login calls and the callback's bind,
@@ -1041,7 +1048,8 @@ Each item cites the file that rules it out.
   (ADR-0003).
 - **Never accept a bearer token without `typ` `at+jwt`**, from the query
   string or a cookie, or with an algorithm its key does not accept: for an
-  external authorization server's token, any outside `ASYMMETRIC_ALGS`; never
+  external authorization server's token, any but those in `ASYMMETRIC_ALGS`,
+  `ML-DSA-65` and `ML-DSA-87`; never
   pass the token on to the host or log it (ADR-0010).
 - **Never let the key refresh loosen verification or its bounds.** Never
   refetch on the error variant instead of an unknown header `kid`, let the

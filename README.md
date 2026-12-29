@@ -235,8 +235,9 @@ describe the boundaries, revocation and rollback.
   scopes, and every server that checks it must support ML-DSA
   ([ADR-0027](docs/adr/0027-signature-algorithms.md)). By default a
   key signs for 6 hours and a token lives 5 minutes. Tokens from an
-  outside issuer may use RSA, ECDSA or EdDSA, and those signatures are not
-  post-quantum. Janiform's outgoing TLS prefers hybrid key exchange;
+  outside issuer may use RSA, ECDSA or EdDSA, which are not post-quantum,
+  or ML-DSA-65 or ML-DSA-87, which are. An upstream provider's ID tokens may
+  not use ML-DSA yet. Janiform's outgoing TLS prefers hybrid key exchange;
   that does not change its certificates or token signatures.
 - **Choose outbound HTTP compatibility.** The default `TlsPolicy::PreferHybrid`
   offers X25519MLKEM768 first but permits classical key exchange and
@@ -291,6 +292,7 @@ planned, meaning it is designed or tracked and does not exist on `main`.
 | An owner task that refreshes each key set | planned | #50, ADR-0018 |
 | Authorization server, increment 7: certificate-bound tokens | first static-assertion binding slice; certificate authentication and durable public binding deferred | [ADR-0026](docs/adr/0026-certificate-bound-tokens.md) |
 | Signing janiform's own tokens with ML-DSA-65 or ML-DSA-87, selected by the host | built; the default for a new ring is still Ed25519 | #256, ADR-0027 |
+| Accepting another issuer's ML-DSA-65 and ML-DSA-87 access tokens at a resource server | built | #257, ADR-0027 |
 | A management API and admin router | planned | #90, ADR-0020 |
 | Every administrative act on the handle names its actor (`Actor`), asserted by the host | built | #143, ADR-0020 D86 |
 

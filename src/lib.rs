@@ -22,9 +22,9 @@
 //!   [`VerifiedPrincipal`] (`principal.rs`); `require_principal` answers
 //!   401 without one.
 //! - `bearer.rs`: on a resource-server route, a bearer token is verified
-//!   against the issuer's key set (`jwks.rs`) and the revocation list
-//!   (`revocations.rs`), and also becomes a [`VerifiedPrincipal`];
-//!   `resource.rs` serves the protected-resource metadata.
+//!   against the issuer's key set (`jwks.rs`, `remote_keys.rs`) and the
+//!   revocation list (`revocations.rs`), and also becomes a
+//!   [`VerifiedPrincipal`]; `resource.rs` serves the protected-resource metadata.
 //!
 //! Then `check.rs`: [`Janiform::check`] evaluates the Cedar policies
 //! (`policy.rs`) for the verified caller, action, resource and host facts.
@@ -103,6 +103,7 @@ mod policy;
 mod postgres;
 mod principal;
 mod published_keys;
+mod remote_keys;
 mod resource;
 mod revocations;
 mod scopes;
@@ -951,8 +952,8 @@ impl Janiform {
     /// The layer attaches a [`VerifiedPrincipal`] to a request whose
     /// `Authorization: Bearer` header carries a valid access token for the
     /// resource, and nothing otherwise; it never rejects. A token is
-    /// accepted when its header names an asymmetric algorithm and `typ`
-    /// `at+jwt` (RFC 9068),
+    /// accepted when its header names an asymmetric algorithm, ML-DSA-65 and
+    /// ML-DSA-87 included (RFC 9964), and `typ` `at+jwt` (RFC 9068),
     /// its signature verifies against the provider's published keys
     /// (refetched on an unknown key id, as at the callback, ADR-0008), its
     /// `iss` is [`ProviderConfig::issuer_url`], its `aud` contains the

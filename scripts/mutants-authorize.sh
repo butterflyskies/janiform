@@ -8,7 +8,8 @@
 # list; the route mutants of tests/pending_model.rs (ADR-0024, #157);
 # and the mutants of
 # src/issuer/round_trip.rs and tests/bearer_upstream_claim.rs (ADR-0017);
-# the mutants src/issuer/algorithms.rs lists (ADR-0027);
+# the mutants src/issuer/algorithms.rs and tests/remote_ml_dsa.rs list
+# (ADR-0027);
 # and the default admission caps, pinned by src/grants.rs's unit tests.
 # The token endpoint's are in scripts/mutants-token.sh.
 #
@@ -44,7 +45,7 @@
 
 set -u
 
-FILES="consent.rs token.rs grants.rs bearer.rs clients.rs oidc.rs pending.rs keys.rs"
+FILES="consent.rs token.rs grants.rs bearer.rs clients.rs oidc.rs pending.rs keys.rs remote_keys.rs"
 
 for f in Cargo.toml $(for x in $FILES; do echo "src/$x"; done); do
     if [ ! -f "$f" ]; then
@@ -107,7 +108,7 @@ else
     for t in authorize_model code_replay code_abandon grant_store_codes token_code consent consent_pending authorize_audit \
         authorize_endpoint authorize_location authorize_cors authorize_upstream token_endpoint \
         bearer_upstream_claim code_flow_limits authorize_trace discovery_auth_time pending_model lib:consent::tests \
-        lib:issuer::round_trip lib:grants::tests lib:issuer::algorithms lib:keys::tests signing_keys; do
+        lib:issuer::round_trip lib:grants::tests lib:issuer::algorithms lib:keys::tests signing_keys remote_ml_dsa remote_rollover; do
         cargo_target baseline "$t"
         if [ "$rc" -ne 0 ]; then
             baseline="FAIL ($t, exit $rc, $log)"
@@ -747,6 +748,65 @@ mutant new-alg-selection-ignored keys.rs \
 mutant stored-alg-with-old-seed keys.rs \
     's#(None, Some(seed), None) => (SigningAlgorithm::Ed25519, seed),#(_, Some(seed), None) => (SigningAlgorithm::Ed25519, seed),#' \
     signing_keys
+
+# ----- ADR-0027 D118, D119: src/remote_keys.rs, tests/remote_ml_dsa.rs -----
+# ML-DSA let into the ID token list is not here: ASYMMETRIC_ALGS is of
+# openidconnect's type, which has no value for it, so no edit of the list
+# builds.
+
+# Another issuer's ML-DSA key verifies whichever ML-DSA `alg` the token
+# names.
+mutant remote-alg-per-key remote_keys.rs \
+    's#&& self\.material\.algorithm() == algorithm#\&\& (true || self.material.algorithm() == algorithm)#' \
+    remote_ml_dsa
+
+# And whatever its `use` says.
+mutant remote-use-ignored remote_keys.rs \
+    's#self\.key_use\.as_ref()\.is_none_or(|u| u\.allows_signature())#self.key_use.as_ref().is_none_or(|u| true || u.allows_signature())#' \
+    remote_ml_dsa
+
+# And whatever its `key_ops` hold.
+mutant remote-key-ops-ignored remote_keys.rs \
+    's#o\.contains("verify")#true || o.contains("verify")#' \
+    remote_ml_dsa
+
+# A `key_ops` of null read as absent.
+mutant remote-key-ops-null remote_keys.rs \
+    's#let given = Vec::<String>::deserialize(d)?;#let Some(given) = Option::<Vec<String>>::deserialize(d)? else { return Ok(None) };#' \
+    remote_ml_dsa
+
+# An operation given twice in `key_ops` read as given once.
+mutant remote-key-ops-twice remote_keys.rs \
+    's#if operations\.len() < count {#if false \&\& operations.len() < count {#' \
+    remote_ml_dsa
+
+# A list of an AKP key's values read as the key.
+mutant remote-key-from-list remote_keys.rs \
+    's|MlDsa(#\[serde(deserialize_with = "object")\] Box<MlDsaKey>)|MlDsa(Box<MlDsaKey>)|' \
+    remote_ml_dsa
+
+# A key with the members of an AKP key read as one, whatever its `kty`.
+mutant remote-any-kty remote_keys.rs \
+    's#if jwk\.kty != "AKP" {#if jwk.kty.is_empty() {#' \
+    remote_ml_dsa
+
+# A `pub` of any length taken as the key its `alg` names.
+mutant remote-pub-any-length keys.rs \
+    's#(SigningAlgorithm::MlDsa65, 1952) =>#(SigningAlgorithm::MlDsa65, _) =>#; s#(SigningAlgorithm::MlDsa87, 2592) =>#(SigningAlgorithm::MlDsa87, _) =>#' \
+    remote_ml_dsa
+
+# The first key that fits a token taken when several do.
+mutant remote-first-of-several bearer.rs \
+    's#^        (Some(key), None) => Ok(key),#        (Some(key), _) => Ok(key),#' \
+    remote_ml_dsa
+
+# Discovery, and then a refetch, keep only the keys openidconnect reads.
+mutant remote-discovery-core-only remote_keys.rs \
+    's#Self::read(metadata\.jwks()\.clone(), &http\.into_body())#Self::read(metadata.jwks().clone(), b"{}")#' \
+    remote_ml_dsa remote_rollover
+mutant remote-refetch-core-only remote_keys.rs \
+    's#Self::read(core, &http\.into_body())#Self::read(core, b"{}")#' \
+    remote_ml_dsa remote_rollover
 
 # ----- Review 2815 -----
 

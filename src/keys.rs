@@ -35,7 +35,8 @@ const PKCS8_ED25519_PREFIX: [u8; 16] = [
 /// [`AuthorizationServerConfig::with_signing_algorithm`] selects for new
 /// ones (ADR-0027 D114). A key keeps the algorithm it was made with, and
 /// decides the `alg` of its tokens, never the token (RFC 8725, section
-/// 3.1). Another issuer's keys and tokens are not read through this type.
+/// 3.1). Another issuer's ML-DSA keys are told apart by it too (D119); the
+/// rest of that issuer's algorithms are openidconnect's to name.
 ///
 /// [`AuthorizationServerConfig::with_signing_algorithm`]: crate::AuthorizationServerConfig::with_signing_algorithm
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,13 @@ impl SigningAlgorithm {
         }
     }
 
+    /// The ML-DSA algorithm whose name is `alg`, if janiform knows it.
+    pub(crate) fn ml_dsa(alg: &str) -> Option<Self> {
+        [Self::MlDsa65, Self::MlDsa87]
+            .into_iter()
+            .find(|a| a.name() == alg)
+    }
+
     /// Whether any algorithm janiform has keys for accepts `alg`.
     pub(crate) fn any_accepts(alg: &str) -> bool {
         Self::ALL.iter().any(|a| a.accepts(alg))
@@ -95,7 +103,7 @@ pub(crate) struct PublicKey {
 
 /// The public key itself, one variant for each [`SigningAlgorithm`].
 #[derive(Clone, PartialEq, Eq)]
-enum PublicMaterial {
+pub(crate) enum PublicMaterial {
     Ed25519(ed25519_dalek::VerifyingKey),
     /// The 1,952 bytes FIPS 204 encodes the key in.
     MlDsa65(Box<[u8]>),
@@ -104,11 +112,34 @@ enum PublicMaterial {
 }
 
 impl PublicMaterial {
-    fn algorithm(&self) -> SigningAlgorithm {
+    /// The key of the ML-DSA `algorithm` that `public` encodes. `None` when
+    /// `public` is not exactly as long as that algorithm's keys, and for an
+    /// algorithm that isn't ML-DSA.
+    pub(crate) fn ml_dsa(algorithm: SigningAlgorithm, public: Vec<u8>) -> Option<Self> {
+        match (algorithm, public.len()) {
+            (SigningAlgorithm::MlDsa65, 1952) => Some(PublicMaterial::MlDsa65(public.into())),
+            (SigningAlgorithm::MlDsa87, 2592) => Some(PublicMaterial::MlDsa87(public.into())),
+            _ => None,
+        }
+    }
+
+    /// The one algorithm this key is used with.
+    pub(crate) fn algorithm(&self) -> SigningAlgorithm {
         match self {
             PublicMaterial::Ed25519(_) => SigningAlgorithm::Ed25519,
             PublicMaterial::MlDsa65(_) => SigningAlgorithm::MlDsa65,
             PublicMaterial::MlDsa87(_) => SigningAlgorithm::MlDsa87,
+        }
+    }
+
+    /// Whether `signature` is this key's signature of `input`. Ed25519 is
+    /// checked with `verify_strict` (D32), ML-DSA under the empty context
+    /// string (RFC 9964, section 5).
+    pub(crate) fn verifies(&self, input: &[u8], signature: &[u8]) -> bool {
+        match self {
+            PublicMaterial::Ed25519(public) => verify_ed25519_strict(public, input, signature),
+            PublicMaterial::MlDsa65(public) => verify_ml_dsa(&ML_DSA_65, public, input, signature),
+            PublicMaterial::MlDsa87(public) => verify_ml_dsa(&ML_DSA_87, public, input, signature),
         }
     }
 
@@ -153,15 +184,10 @@ impl PublicKey {
         self.material.algorithm()
     }
 
-    /// Whether `signature` is this key's signature of `input`. Ed25519 is
-    /// checked with `verify_strict` (D32), ML-DSA under the empty context
-    /// string (RFC 9964, section 5).
+    /// Whether `signature` is this key's signature of `input`
+    /// ([`PublicMaterial::verifies`]).
     pub(crate) fn verifies(&self, input: &[u8], signature: &[u8]) -> bool {
-        match &self.material {
-            PublicMaterial::Ed25519(public) => verify_ed25519_strict(public, input, signature),
-            PublicMaterial::MlDsa65(public) => verify_ml_dsa(&ML_DSA_65, public, input, signature),
-            PublicMaterial::MlDsa87(public) => verify_ml_dsa(&ML_DSA_87, public, input, signature),
-        }
+        self.material.verifies(input, signature)
     }
 
     /// The key as a published JWK, with `use` `sig`, `alg` and `kid`. An
@@ -290,9 +316,7 @@ impl TryFrom<StoredKey> for SigningKey {
         let (algorithm, seed) = match (stored.alg, stored.seed, stored.ml_dsa_seed) {
             (None, Some(seed), None) => (SigningAlgorithm::Ed25519, seed),
             (Some(alg), None, Some(seed)) => {
-                let algorithm = [SigningAlgorithm::MlDsa65, SigningAlgorithm::MlDsa87]
-                    .into_iter()
-                    .find(|a| a.name() == alg)
+                let algorithm = SigningAlgorithm::ml_dsa(&alg)
                     .ok_or("a key's alg is not one this version of janiform stores")?;
                 (algorithm, seed)
             }

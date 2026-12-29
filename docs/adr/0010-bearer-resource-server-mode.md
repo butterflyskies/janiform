@@ -15,6 +15,13 @@ Binding failure gives the ordinary `invalid_token` challenge, never a
 principal. The layer still strips `Authorization`, never rejects and never
 audits. No request header supplies certificate proof.
 
+Amended by [ADR-0027](0027-signature-algorithms.md) (D118, D119): in
+check 1 a token may also name `ML-DSA-65` or `ML-DSA-87`, which are not in
+`ASYMMETRIC_ALGS` and which an ID token may not name; in check 3 the key set
+also holds the provider's `AKP` keys (RFC 9964), each of which fits only a
+token whose `alg` is its own, and only when the key's `use` and `key_ops`,
+where given, both allow verifying (RFC 7517, sections 4.2 and 4.3).
+
 Note (janiform#243): the layer now attaches a `VerifiedPrincipal`, which
 holds the `Principal` and which only janiform's authentication makes, and
 the extractor is `VerifiedPrincipal`; `Principal` is no longer an

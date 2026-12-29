@@ -16,11 +16,17 @@ D118, D120, D122; `src/keys.rs`, `src/export/format.rs`,
 `AuthorizationServerConfig::with_signing_algorithm`,
 `SigningKey::algorithm`, `KeyRing::current`), and a token's `alg` named
 `Ed25519` (D121).
-**Not built:** the default of D115, which waits for
-[#257](https://forgejo.svc.echoes/lacuna/janiform/issues/257)'s tests: until
-then the first key of an empty ring is Ed25519 when the setting is unset; and
-a resource server that checks another janiform's ML-DSA tokens (D119:
-`Bearer::discover` and `KeySet` still read openidconnect's types).
+**Built for a separate resource server**
+([#257](https://forgejo.svc.echoes/lacuna/janiform/issues/257)): it accepts
+another issuer's ML-DSA tokens (D118, D119; `src/remote_keys.rs`,
+`verify_with` in `src/bearer.rs`). Its key set holds the keys openidconnect
+reads, as it reads them, and the `AKP` keys janiform reads from the same
+response, so an outside issuer's Ed25519 tokens stay on openidconnect's plain
+`verify` (D32). Upstream ID tokens keep openidconnect's set and list. Such a
+server fetches the set again only for an unknown `kid` (ADR-0008); the periodic
+refresh is janiform's own validator's.
+**Not built:** the default of D115: with the setting unset, the first key of an
+empty ring is Ed25519.
 
 The maintainer has decided that post-quantum work starts now, that janiform
 should take the strongest default it can, and that an administrator must be
@@ -124,12 +130,14 @@ Three facts in the code shape the design (`16ce6976`):
   string RFC 9964 §5 requires. It is the library #239 proposes for TLS, so if
   #255 adopts it this adds no second one. Ed25519 stays on `ed25519-dalek` and
   `verify_strict` (D32).
-- **D121. The name `Ed25519` is accepted, and not yet sent.**
-  [RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html) deprecates the `alg`
-  value `EdDSA` in favour of `Ed25519`. Both bearer validators accept
-  either name for an Ed25519 key. The upstream ID token list doesn't change
-  (D119). Janiform goes on sending `EdDSA`; a later change can switch it,
-  with a new key.
+- **D121. The name `Ed25519` is accepted on janiform's own tokens, and not yet
+  sent.** [RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html) deprecates
+  the `alg` value `EdDSA` in favour of `Ed25519`. For an Ed25519 key, the
+  validator of janiform's own tokens and `/revoke` accept both names; the
+  validator of another issuer's tokens accepts `EdDSA` only. The upstream ID
+  token list doesn't change (D119). Janiform goes on sending `EdDSA`; a later
+  change can switch it, with a new key. Whether to accept `Ed25519` from
+  another issuer is decided before anything changes what is sent.
 - **D122. The host can see both, and the tradeoff.** Janiform reports the
   algorithm of the Current key and of every key in the ring, not only the
   setting. The setting's documentation says what each choice costs. The sizes
