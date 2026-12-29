@@ -289,6 +289,11 @@ async fn neither_version_is_read_with_the_others_members() {
             &malformed,
         ),
         (
+            "version 2 with an object for alg",
+            alg(&two, Some(json!({ "Ed25519": null }))),
+            &malformed,
+        ),
+        (
             "an unknown alg",
             alg(&two, Some(json!("ML-DSA-44"))),
             &malformed,

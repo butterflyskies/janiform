@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
+use serde::de::IntoDeserializer as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Digest as _;
 
@@ -474,9 +475,11 @@ enum AlgorithmWire {
     MlDsa87,
 }
 
-/// An algorithm where one is given: `null` is refused, not read as absent.
+/// An algorithm where one is given, as a string: `null` is refused, not read
+/// as absent, and so is `{"Ed25519": null}`, which serde takes for the name.
 fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AlgorithmWire>, D::Error> {
-    AlgorithmWire::deserialize(d).map(Some)
+    let name = String::deserialize(d)?;
+    AlgorithmWire::deserialize(name.into_deserializer()).map(Some)
 }
 
 impl From<SigningAlgorithm> for AlgorithmWire {
