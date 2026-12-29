@@ -148,6 +148,10 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.ring]
 opt-level = 3
+[profile.dev.package.aws-lc-rs]
+opt-level = 3
+[profile.dev.package.aws-lc-sys]
+opt-level = 3
 [profile.dev.package.rustls-webpki]
 opt-level = 3
 [profile.dev.package.rustls]
