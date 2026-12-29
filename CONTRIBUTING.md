@@ -150,7 +150,8 @@ pinned by example tests. See `tests/session_model.rs` and
   in [`CHANGELOG.md`](CHANGELOG.md), under `### Added` for new behaviour or
   `### Breaks` for anything a host built against the previous release has
   to change. Write the entry for a host author: what they can now do, or
-  what they must change.
+  what they must change. Until `0.1.0` is on crates.io, the entry goes
+  under `## 0.1.0` instead.
 
 The maintainer reviews pull requests and merges them. Expect review
 comments to be addressed with further commits on the same branch.

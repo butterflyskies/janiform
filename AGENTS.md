@@ -860,7 +860,8 @@ cargo deny check                                      # advisories, bans, licens
   `## Unreleased` in `CHANGELOG.md`, under `### Added`, or `### Breaks` with
   what a host has to change ("Each release lists what it adds, and under
   **Breaks** what a host that built against the previous release has to
-  change").
+  change"). Until `0.1.0` is on crates.io, the entry goes under
+  `## 0.1.0` instead.
 - **Keep `new()` stable** (Recommendation, from the pattern in §3.1 and
   ADR-0004's rejected "every host would have to supply one"). Add optional
   settings as defaulted `with_*` builders rather than new parameters to

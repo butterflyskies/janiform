@@ -6,6 +6,10 @@ release has to change.
 
 ## Unreleased
 
+## 0.1.0
+
+The first public release, on crates.io.
+
 ### Added
 
 - Janiform can sign its own access tokens with ML-DSA-65 or ML-DSA-87,
@@ -23,12 +27,12 @@ release has to change.
 - A resource server that checks another issuer's tokens accepts ones
   signed with ML-DSA-65 or ML-DSA-87 (#257; ADR-0027 D119). It reads that
   issuer's `AKP` keys (RFC 9964) at discovery and when a token names an
-  unknown `kid`, under the same limits as before. A host changes nothing.
+  unknown `kid`, under the same limits as its other keys. A host sets nothing.
   The issuer still has to serve an OpenID Connect discovery document, which
   janiform's own authorization server does not (ADR-0010). Upgrade such a
   server before the issuer selects ML-DSA: an older one refuses every ML-DSA
-  token. ID tokens at sign-in are unchanged, and one signed with ML-DSA is
-  still refused.
+  token. ID tokens at sign-in are not affected, and one signed with ML-DSA is
+  refused.
 - `SigningKey::algorithm` says which algorithm a key of the ring signs
   with, and `KeyRing::current` gives the key that signs now (ADR-0027
   D122). They, not the setting, say what is in use.
@@ -47,95 +51,17 @@ release has to change.
 - A service account can use a SPIFFE JWT-SVID for the client credentials
   grant (#96). Register it with `Client::jwt_svid` and provide fresh
   trust bundles through `SpiffeTrust`. The access token expires no later
-  than the SVID. Existing clients need no configuration changes.
+  than the SVID. Other clients need no configuration for it.
 - Certificate-bound access tokens (janiform#215; ADR-0026, first slice).
   Static `private_key_jwt` clients opt in with
   `Client::with_certificate_binding()`. The host supplies `PeerLeaf` from
   the completed full TLS handshake and calls `PeerLeaf::install` for each
   request. Code, service and confidential-refresh issuance bind the token
-  to that request's exact leaf. Public clients cannot opt in yet; no grant
-  store or persisted format changes. Both resource-server modes enforce a
+  to that request's exact leaf. Public clients cannot opt in yet; nothing is
+  added to a grant store or a persisted format. Both resource-server modes enforce a
   token's `cnf`; `ProtectedResource::require_certificate_binding()` also
   refuses unbound tokens. Upgrade all validators and issuers before
   opting in. See the ADR for rollback and renewal behavior.
-
-### Breaks
-
-- With no signing algorithm selected, the first signing key of an empty key
-  store is ML-DSA-65, where it was Ed25519 (#266; ADR-0027 D115). In a
-  store that holds keys, each keeps its algorithm and a new one takes the
-  Current key's. On a new store:
-  - the `Authorization` header of every request is at least about 4.8 KB
-    and grows with the token's scopes, and every proxy on the path must
-    accept it;
-  - a resource server must be able to check ML-DSA. A janiform one is
-    upgraded first (#257);
-  - every instance that shares the store is upgraded before the first token
-    is issued, since an older one cannot read an ML-DSA key.
-
-  Where one of these does not hold yet, call
-  `with_signing_algorithm(SigningAlgorithm::Ed25519)`: the first key is then
-  Ed25519, as before.
-
-- An export is written as format version 2, which names each signing
-  key's algorithm (ADR-0027 D117). Version 1 is still read, each of its
-  keys as Ed25519. A janiform that reads version 1 alone refuses version 2,
-  so going back to one needs an export it took itself.
-
-- A `SigningKeyStore` that persists a `KeyRing` through its `Serialize` and
-  `Deserialize` must keep the field names (ADR-0027 D117). A ring stored by
-  position, such as each key as a JSON array, was readable before and is
-  not now. Such a host reads its ring with the version it runs, and writes
-  it again with the names, before it upgrades. The SQLite and PostgreSQL
-  stores keep the names and need nothing.
-
-- PostgreSQL `sslmode=verify-ca` without a rustls provider already installed
-  by the host returns the new `PostgresError::VerifyCaProviderMissing`
-  before connecting, including on Unix sockets. Use `verify-full`, or
-  explicitly install the host's provider for intentional chain-only
-  verification. This avoids SQLx's implicit installation or panic; no
-  mode is silently changed. Exhaustive error matches need the new variant.
-
-- `ProviderConfig` has a new public `tls_policy` field. Struct literals
-  must add `tls_policy: TlsPolicy::PreferHybrid` to keep the existing
-  compatibility policy; `ProviderConfig::new` supplies that default.
-  AWS-LC adds native build requirements. Hosts that also enable rustls's
-  ring provider must select their own TLS provider explicitly rather
-  than relying on rustls's automatic provider choice. See the outbound
-  TLS runbook.
-
-- Resource servers now refuse unsupported, malformed or unfulfilled `cnf`
-  claims, including `null`, duplicate members and methods other than
-  `x5t#S256`, even without required-binding mode. Previously these claims
-  were ignored. Hosts accepting bound tokens must install the actual TLS
-  connection's `PeerLeaf`; a proxy header is not proof. `ClientError` gains
-  `CertificateBindingUnsupported` and exhaustive matches must handle it.
-- `Janiform::check` takes its caller as a `&VerifiedPrincipal`, where it
-  took a `&Principal` (janiform#243). `VerifiedPrincipal` is new: the
-  principal layer attaches one to a request it authenticated, from a live
-  session or from a bearer token that passed every check, and nothing
-  outside janiform can make one. It has no public constructor and no
-  conversion from a `Principal`. A handler takes `VerifiedPrincipal` as
-  its extractor, where it took `Principal`, and passes it to `check` as
-  before. It reads as the `Principal` it holds (`Deref`, `principal()`),
-  so borrowed field reads (`&caller.subject`) and
-  `Facts::entity_of(&caller)` are unchanged; moving a field out by value
-  (`caller.subject`) no longer compiles, and `into_principal()` or
-  `Principal::from` gives the plain value to move from, for
-  `Actor::Person` say. `Principal` is no longer an extractor, and janiform
-  no longer attaches a plain `Principal` to the request (a host's own
-  plain extension may still be there): a host that read janiform's from
-  the request extensions reads `VerifiedPrincipal` there, and the layers remove an earlier
-  `VerifiedPrincipal` as they removed an earlier `Principal`. A
-  `Principal` the host builds still names a person, as an actor, an owner
-  in the facts or a probe's principal; as a check's caller it no longer
-  compiles. `SessionRecord::principal` still returns a plain `Principal`.
-
-## 0.1.0
-
-The first public release, on crates.io.
-
-### Added
 
 - `Janiform::export(actor, scope)` and `Janiform::import(actor, export)`
   (janiform#128; ADR-0023 D99 to D106), administrative acts on the
@@ -174,7 +100,7 @@ The first public release, on crates.io.
 - `Export::encode()`, `Export::decode(bytes)` and `Export::contents()`
   (janiform#128; ADR-0023 D103), with `Contents`, `GrantCounts`,
   `SigningKeyCounts`, `ExportSection` and `DecodeError`. The bytes are
-  one JSON header line (`format` `"janiform-export"`, `version` 1, the
+  one JSON header line (`format` `"janiform-export"`, `version` 2, the
   `janiform` version, `exported_at`, `signing_key_seeds`, `sections`
   with each count, `body_length` and `body_sha256`), then the body, each
   section sorted by its key's bytes, so two exports of one state at one
@@ -247,11 +173,10 @@ The first public release, on crates.io.
   assertion by, public as `SessionDigest::of` is (ADR-0021 D92), each
   with `from_bytes` and `as_bytes`. Each is SHA-256 of a kind byte (6,
   8 and 1), then each id after its length as eight big-endian bytes:
-  the bytes the SQLite and Postgres stores already keep, so no schema
-  changes. `MemoryGrantStore` now keys the same three by them,
-  as the SQL stores do, and answers every call as before.
-- `GrantState` (`Pending`, `Active`, `Revoked`), crate-internal until
-  now, is public (janiform#128; ADR-0023 D105), so that a host's own
+  the bytes the SQLite and Postgres stores keep. `MemoryGrantStore` keys
+  the same three by them, as the SQL stores do.
+- `GrantState` (`Pending`, `Active`, `Revoked`) is public
+  (janiform#128; ADR-0023 D105), so that a host's own
   store names a grant's state as the shipped stores do.
 - `Janiform::end_sessions(actor, issuer, subject)`, answering
   `SessionsEnded { ended }` or an `EndSessionsError` (janiform#126;
@@ -415,7 +340,7 @@ The first public release, on crates.io.
   saved again as another person's follows that person), with the
   restart case reading it after the reopen. `Janiform::revoke_subject`
   does not call it: revoking a person still leaves their sessions, which
-  a host ends through the store (the runbooks, "Revoke a person"). The
+  `Janiform::end_sessions` ends (the runbooks, "Revoke a person"). The
   call on the store writes no audit record. Provisional.
 - Schema version 3, on both SQL backends (#122; ADR-0021 D90, D91):
   each session row carries a person digest, `person_h`, the key the
@@ -473,8 +398,8 @@ The first public release, on crates.io.
   until `SqliteStore::close()`, which a host awaits before it opens the
   file again in the same process; a second janiform, a `sqlite3` shell
   or a file-level backup is refused at its open, at once
-  (`SqliteError::HeldElsewhere`), so a backup is taken with janiform
-  stopped. A path that begins `file:` is refused (`SqliteError::NotAPath`):
+  (`SqliteError::HeldElsewhere`), so a file-level backup is taken with
+  janiform stopped. A path that begins `file:` is refused (`SqliteError::NotAPath`):
   SQLite would read it as a URI, and `immutable=1` reads past the lock.
   A file not there is created at mode 0600, only where its directory
   exists, and its creation logged once at `info`; an existing file, or
@@ -500,8 +425,8 @@ The first public release, on crates.io.
   does not read is refused (`PostgresError::UrlParameter`, naming the
   parameter, never its value). Where the URL leaves a field out, sqlx
   fills it from the `PG*` environment variables and `~/.pgpass`, as libpq
-  clients do: the one place janiform reads the environment or a file, and only
-  with this feature. The schema is janiform's own: a schema that holds
+  clients do, and only with this feature. The schema is janiform's own: a
+  schema that holds
   no janiform table, or is not there, is given it by the first store
   that connects, which logs one line at `info` naming the database, the
   schema and the version (since #132, under Breaks); after that,
@@ -942,9 +867,9 @@ The first public release, on crates.io.
   `KeyRing::keys`, and each key through `SigningKey::kid`,
   `SigningKey::state` and `SigningKey::created_at`, for example to confirm
   that a compromise rotation left no key it meant to drop; none of them
-  shows a seed. Keys are Ed25519, made from 32-byte seeds from the
-  operating system's random number generator, with RFC 7638 thumbprints
-  as key ids. The ring rotates lazily at issuance (ADR-0014): a Next key
+  shows a seed. A key is ML-DSA-65, ML-DSA-87 or Ed25519, made from a
+  32-byte seed from the operating system's random number generator, with
+  its RFC 7638 thumbprint as key id. The ring rotates lazily at issuance (ADR-0014): a Next key
   a publish lead before the period ends, then Next to Current and Current
   to Retired; a Retired key is published for at least one access token
   lifetime after its retirement, and is removed at the ring's first write
@@ -1015,7 +940,7 @@ The first public release, on crates.io.
   every token, listed in `scopes_supported`; a scope that is not one scope
   token, or is `offline_access`, fails with `OidcError::InvalidScope`.
   `RESOURCE_METADATA_PATH` is the well-known path. See ADR-0011.
-- Under a bearer layer, `require_principal()` and the `Principal`
+- Under a bearer layer, `require_principal()` and the `VerifiedPrincipal`
   extractor answer with `WWW-Authenticate: Bearer
   resource_metadata="<metadata URL>"`, plus `scope="<scope>"` when one is
   required: 401 when the request has no bearer token, 401 with
@@ -1024,7 +949,8 @@ The first public release, on crates.io.
   the required scope. Cookie mode still answers a bare 401. See ADR-0011.
 - `Janiform::resource_server(&ProtectedResource::new(resource))` discovers
   the provider, and its `layer()` is a `PrincipalLayer` for a resource
-  server, such as an MCP endpoint. It attaches a `Principal` when the request's one `Authorization: Bearer`
+  server, such as an MCP endpoint. It attaches a `VerifiedPrincipal` when
+  the request's one `Authorization: Bearer`
   header (one or more spaces before the token) carries a JWT access token whose header names an asymmetric
   algorithm and `typ` `at+jwt` (or `application/at+jwt`, in any case),
   whose signature verifies against the provider's published keys
@@ -1041,22 +967,22 @@ The first public release, on crates.io.
 - `require_principal()` returns `RequirePrincipalLayer` (its service is
   `RequirePrincipalService`), a layer a host puts on a whole subtree,
   inside `Janiform::layer()`. It refuses a request that carries no
-  `Principal` with the extractor's own 401 and passes every other request
-  through, so a nested service or handler that never asks for a principal
-  is not served to anyone. `PrincipalLayer` still never rejects. Add it
-  with `route_layer` as the last call on the assembled subtree: a route
+  `VerifiedPrincipal` with the extractor's own 401 and passes every other
+  request through, so a nested service or handler that never asks for a
+  principal is served only to authenticated callers. `PrincipalLayer` itself
+  never rejects. Add it with `route_layer` as the last call on the assembled subtree: a route
   added after it, or the subtree's fallback, is not guarded. Placed
   outside `layer()`, it refuses every request. See ADR-0009.
 - The callback refetches the provider's signing keys when an ID token's
   header names a key id the cached set lacks and its unverified claims
-  could pass, so a key rotation at the provider no longer needs a restart.
+  could pass, so a key rotation at the provider needs no restart.
   The fetched set replaces the cached one. Fetches run one at a time, at
   most once per `ProviderConfig::jwks_refetch_interval` on the host clock
   (default `DEFAULT_JWKS_REFETCH_INTERVAL`, 60 s; set with
   `ProviderConfig::with_jwks_refetch_interval`), and each emits a
   `tracing` info event, "signing key set refetched", with its outcome and
   key counts. Refusals keep the `id_token_invalid` tag. See ADR-0008.
-- `Janiform::check(&principal, &action, &resource, &facts)` evaluates the
+- `Janiform::check(&caller, &action, &resource, &facts)` evaluates the
   host's Cedar policies and returns `Checked` with `Decision::Allow` or
   `Decision::Deny`; the host enforces it. Any policy evaluation error makes
   the decision `Deny`. `CheckError` reports a check that could not be
@@ -1098,6 +1024,76 @@ The first public release, on crates.io.
 
 No release came before this one. These are for a host that built against
 janiform from its repository, before `0.1.0`.
+
+- With no signing algorithm selected, the first signing key of an empty key
+  store is ML-DSA-65, where it was Ed25519 (#266; ADR-0027 D115). In a
+  store that holds keys, each keeps its algorithm and a new one takes the
+  Current key's. On a new store:
+  - the `Authorization` header of every request is at least about 4.8 KB
+    and grows with the token's scopes, and every proxy on the path must
+    accept it;
+  - a resource server must be able to check ML-DSA. A janiform one is
+    upgraded first (#257);
+  - every instance that shares the store is upgraded before the first token
+    is issued, since an older one cannot read an ML-DSA key.
+
+  Where one of these does not hold yet, call
+  `with_signing_algorithm(SigningAlgorithm::Ed25519)`: the first key is then
+  Ed25519, as before.
+
+- An export is written as format version 2, which names each signing
+  key's algorithm (ADR-0027 D117). Version 1 is still read, each of its
+  keys as Ed25519. A janiform that reads version 1 alone refuses version 2,
+  so going back to one needs an export it took itself.
+
+- A `SigningKeyStore` that persists a `KeyRing` through its `Serialize` and
+  `Deserialize` must keep the field names (ADR-0027 D117). A ring stored by
+  position, such as each key as a JSON array, was readable before and is
+  not now. Such a host reads its ring with the version it runs, and writes
+  it again with the names, before it upgrades. The SQLite and PostgreSQL
+  stores keep the names and need nothing.
+
+- PostgreSQL `sslmode=verify-ca` without a rustls provider already installed
+  by the host returns the new `PostgresError::VerifyCaProviderMissing`
+  before connecting, including on Unix sockets. Use `verify-full`, or
+  explicitly install the host's provider for intentional chain-only
+  verification. This avoids SQLx's implicit installation or panic; no
+  mode is silently changed. Exhaustive error matches need the new variant.
+
+- `ProviderConfig` has a new public `tls_policy` field. Struct literals
+  must add `tls_policy: TlsPolicy::PreferHybrid` to keep the existing
+  compatibility policy; `ProviderConfig::new` supplies that default.
+  AWS-LC adds native build requirements. Hosts that also enable rustls's
+  ring provider must select their own TLS provider explicitly rather
+  than relying on rustls's automatic provider choice. See the outbound
+  TLS runbook.
+
+- Resource servers now refuse unsupported, malformed or unfulfilled `cnf`
+  claims, including `null`, duplicate members and methods other than
+  `x5t#S256`, even without required-binding mode. Previously these claims
+  were ignored. Hosts accepting bound tokens must install the actual TLS
+  connection's `PeerLeaf`; a proxy header is not proof. `ClientError` gains
+  `CertificateBindingUnsupported` and exhaustive matches must handle it.
+- `Janiform::check` takes its caller as a `&VerifiedPrincipal`, where it
+  took a `&Principal` (janiform#243). `VerifiedPrincipal` is new: the
+  principal layer attaches one to a request it authenticated, from a live
+  session or from a bearer token that passed every check, and nothing
+  outside janiform can make one. It has no public constructor and no
+  conversion from a `Principal`. A handler takes `VerifiedPrincipal` as
+  its extractor, where it took `Principal`, and passes it to `check` as
+  before. It reads as the `Principal` it holds (`Deref`, `principal()`),
+  so borrowed field reads (`&caller.subject`) and
+  `Facts::entity_of(&caller)` are unchanged; moving a field out by value
+  (`caller.subject`) no longer compiles, and `into_principal()` or
+  `Principal::from` gives the plain value to move from, for
+  `Actor::Person` say. `Principal` is no longer an extractor, and janiform
+  no longer attaches a plain `Principal` to the request (a host's own
+  plain extension may still be there): a host that read janiform's from
+  the request extensions reads `VerifiedPrincipal` there, and the layers remove an earlier
+  `VerifiedPrincipal` as they removed an earlier `Principal`. A
+  `Principal` the host builds still names a person, as an actor, an owner
+  in the facts or a probe's principal; as a check's caller it no longer
+  compiles. `SessionRecord::principal` still returns a plain `Principal`.
 
 - `ProviderConfig::issuer_url` must be `https`, or `http` with a loopback
   host (`localhost`, `127.0.0.0/8` or `[::1]`) (janiform#102; OpenID
@@ -1169,9 +1165,9 @@ janiform from its repository, before `0.1.0`.
   asked, `&Actor::Person(principal)`, or, for an act no person asked
   for, a label of its own, `&Actor::Host("deprovisioning-job")`.
   - `AuditRecord` gains `act` (`Option<&'static str>`, the method's
-    name: `revoke_subject` or `rotate_signing_key`), `actor`
+    name, such as `revoke_subject`), `actor`
     (`Option<Actor>`) and `actor_evidence` (`Option<ActorEvidence>`).
-    Both acts set all three, with `ActorEvidence::Asserted`;
+    Each act sets all three, with `ActorEvidence::Asserted`;
     `AuditRecord::new` and every other record leave them `None`. A
     person's `session` is always `None` in a record: the session id is
     a bearer secret and never reaches the sink. A host that builds an
@@ -1622,10 +1618,10 @@ janiform from its repository, before `0.1.0`.
 - A host's own `Clock` that drives `now()` in its tests and wants
   janiform's key cache ages to follow implements `Clock::monotonic`;
   without it the default reads `Instant`.
-- The `Principal` extractor's rejection is `PrincipalRejection`, not
+- The principal extractor's rejection is `PrincipalRejection`, not
   `StatusCode`, so that it can carry the bearer challenge. A host that
   extracts `Result<Principal, StatusCode>` takes
-  `Result<Principal, PrincipalRejection>` and reads `status()`. See
+  `Result<VerifiedPrincipal, PrincipalRejection>` and reads `status()`. See
   ADR-0011.
 - `bearer_layer(resource)` is removed: build
   `resource_server(&ProtectedResource::new(resource))` and mount its
