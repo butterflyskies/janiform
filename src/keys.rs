@@ -238,32 +238,84 @@ pub struct SigningKey {
     public: PublicKey,
 }
 
-/// A [`SigningKey`] as it is stored: its seed base64url.
+/// A [`SigningKey`] as it is stored, its seed base64url (ADR-0027 D117). An
+/// Ed25519 key has `seed` and no `alg`; an ML-DSA key has `alg` and
+/// `ml_dsa_seed`. A version that knows Ed25519 alone ignores `alg`, so only
+/// the missing `seed` keeps it from reading an ML-DSA seed as an Ed25519
+/// one. No error here quotes a value: one could be a seed.
 #[derive(Serialize, Deserialize)]
 struct StoredKey {
-    seed: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    alg: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    seed: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    ml_dsa_seed: Option<String>,
     created_at: SystemTime,
     state: KeyState,
+}
+
+/// A member that may be left out, and is a string where it is given: `null`
+/// is refused, not read as absent.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 impl TryFrom<StoredKey> for SigningKey {
     type Error = String;
 
     fn try_from(stored: StoredKey) -> Result<Self, String> {
+        let (algorithm, seed) = match (stored.alg, stored.seed, stored.ml_dsa_seed) {
+            (None, Some(seed), None) => (SigningAlgorithm::Ed25519, seed),
+            (Some(alg), None, Some(seed)) => {
+                let algorithm = [SigningAlgorithm::MlDsa65, SigningAlgorithm::MlDsa87]
+                    .into_iter()
+                    .find(|a| a.name() == alg)
+                    .ok_or("a key's alg is not one this version of janiform stores")?;
+                (algorithm, seed)
+            }
+            _ => return Err("a key has seed alone, or alg and ml_dsa_seed".into()),
+        };
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&stored.seed)
+            .decode(&seed)
             .map_err(|_| "a key's seed is base64url".to_string())?;
         let seed: [u8; 32] = bytes
             .try_into()
             .map_err(|_| "a key's seed is 32 bytes".to_string())?;
-        Ok(SigningKey::new(seed, stored.created_at, stored.state))
+        Ok(SigningKey::with_algorithm(
+            algorithm,
+            seed,
+            stored.created_at,
+            stored.state,
+        ))
     }
 }
 
 impl From<SigningKey> for StoredKey {
     fn from(key: SigningKey) -> Self {
+        let encoded = b64url(&key.seed);
+        let (alg, seed, ml_dsa_seed) = match key.public.algorithm() {
+            SigningAlgorithm::Ed25519 => (None, Some(encoded), None),
+            ml_dsa @ (SigningAlgorithm::MlDsa65 | SigningAlgorithm::MlDsa87) => {
+                (Some(ml_dsa.name().to_string()), None, Some(encoded))
+            }
+        };
         StoredKey {
-            seed: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.seed),
+            alg,
+            seed,
+            ml_dsa_seed,
             created_at: key.created_at,
             state: key.state,
         }

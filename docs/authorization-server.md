@@ -1066,7 +1066,10 @@ ADR-0014 records this.
   refresh period, so a client that honours it holds no older set than
   the instance serves. The 500 carries `no-store`.
 - **Key material**: the ring stores each private key as its 32-byte
-  Ed25519 seed. Generating one moves the PKCS#8 wrapper `ed25519_pem` from
+  seed. An Ed25519 key is stored with `seed` and no `alg`; an ML-DSA key
+  with `alg` and `ml_dsa_seed`, so a version that knows Ed25519 alone
+  fails to read the ring rather than misreading the key (ADR-0027 D117).
+  Generating an Ed25519 key moves the PKCS#8 wrapper `ed25519_pem` from
   `tests/common/fake_idp.rs` into `src`: a seed from the OS random number
   generator (RFC 8725 section 3.5) behind the fixed
   16-byte DER prefix of an Ed25519 private key, as PEM, which

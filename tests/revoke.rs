@@ -31,7 +31,8 @@ use base64::Engine as _;
 use ed25519_dalek::Signer as _;
 use http::StatusCode;
 use janiform::{
-    AuditOutcome, AuditPoint, Clock, MemorySigningKeyStore, OnFail, Revocation, SigningKeyStore,
+    Actor, AuditOutcome, AuditPoint, Clock, KeyState, MemorySigningKeyStore, OnFail, Revocation,
+    SigningKeyStore,
 };
 use serde_json::{json, Value};
 
@@ -344,6 +345,115 @@ async fn an_own_token_that_names_ed25519_is_accepted_and_can_be_revoked() {
     assert!(whoami_with(&s.h, &token).await.is_ok());
     revoked_answer(&revoke(&s.h.router, WEB, &token).await);
     assert_eq!(whoami_with(&s.h, &token).await, Err(401));
+}
+
+/// A signature algorithm by the `alg` janiform writes for it.
+const ALGS: [&str; 3] = ["EdDSA", "ML-DSA-65", "ML-DSA-87"];
+
+/// A key of `alg` made from `seed` as a store holds it, in `state`.
+fn stored_key(alg: &str, seed: u8, state: Value) -> Value {
+    let t = json!({ "secs_since_epoch": 1_700_000_000u64, "nanos_since_epoch": 0 });
+    let mut key = json!({ "created_at": t, "state": state });
+    if alg == "EdDSA" {
+        key["seed"] = json!(b64(&[seed; 32]));
+    } else {
+        key["alg"] = json!(alg);
+        key["ml_dsa_seed"] = json!(b64(&[seed; 32]));
+    }
+    key
+}
+
+/// A store whose ring holds a Current key of `current`, new enough that no
+/// rotation is due, and a Next key of `next` when given.
+async fn stored(current: &str, next: Option<&str>) -> Arc<MemorySigningKeyStore> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let since = json!({ "secs_since_epoch": now, "nanos_since_epoch": 0 });
+    let mut held = vec![stored_key(
+        current,
+        1,
+        json!({ "state": "current", "since": since }),
+    )];
+    held.extend(next.map(|alg| stored_key(alg, 2, json!({ "state": "next" }))));
+    let ring = serde_json::from_value(json!({ "generation": 1, "keys": held })).unwrap();
+    let keys = Arc::new(MemorySigningKeyStore::default());
+    keys.replace(0, ring).await.unwrap();
+    keys
+}
+
+/// The `alg` of `token`'s header.
+fn alg_of(token: &str) -> String {
+    parts(token).0["alg"].as_str().unwrap().to_string()
+}
+
+/// `/revoke` answers 200 for a token it does not recognize too (RFC 7009,
+/// section 2.2), so each algorithm's token is shown accepted before the
+/// call and refused after it, and its grant's next token accepted.
+#[tokio::test]
+async fn an_access_token_of_each_algorithm_is_refused_once_revoked() {
+    // Invariants 21 and 22; ADR-0027 D119.
+    for alg in ALGS {
+        let mut s = setup(Opts {
+            keys: Some(stored(alg, None).await),
+            ..Opts::default()
+        })
+        .await;
+        let live = web_grant(&mut s, 1).await;
+        assert_eq!(alg_of(&live.access), alg);
+        assert!(whoami_with(&s.h, &live.access).await.is_ok(), "{alg}");
+        revoked_answer(&revoke(&s.h.router, WEB, &live.access).await);
+        assert_eq!(whoami_with(&s.h, &live.access).await, Err(401), "{alg}");
+        let next = tokens(&refresh(&s.h.router, WEB, &live.refresh).await);
+        assert!(whoami_with(&s.h, &next.access).await.is_ok(), "{alg}");
+    }
+}
+
+/// A rotation from a key of one algorithm to one of another, each way: a
+/// token the now Retired key signed is accepted until `/revoke` is given
+/// it, and refused from then on, while the new key's token is accepted.
+#[tokio::test]
+async fn a_live_token_of_a_retired_key_is_revoked_across_a_rollover() {
+    // Invariants 21 and 22; ADR-0027 D119.
+    for (from, to) in [
+        ("EdDSA", "ML-DSA-65"),
+        ("ML-DSA-65", "EdDSA"),
+        ("EdDSA", "ML-DSA-87"),
+        ("ML-DSA-87", "EdDSA"),
+        ("ML-DSA-65", "ML-DSA-87"),
+    ] {
+        let keys = stored(from, Some(to)).await;
+        let mut s = setup(Opts {
+            keys: Some(keys.clone()),
+            ..Opts::default()
+        })
+        .await;
+        let what = format!("{from} to {to}");
+        let old = web_grant(&mut s, 1).await;
+        assert_eq!(alg_of(&old.access), from, "{what}");
+        let _ =
+            s.h.jf
+                .rotate_signing_key(&Actor::Host("key-rotation-job"), false)
+                .await
+                .unwrap();
+        let new = web_grant(&mut s, 2).await;
+        assert_eq!(alg_of(&new.access), to, "{what}");
+        let retired = parts(&old.access).0["kid"].clone();
+        assert!(
+            keys.load()
+                .await
+                .unwrap()
+                .keys()
+                .iter()
+                .any(|k| *k.kid() == retired && matches!(k.state(), KeyState::Retired { .. })),
+            "{what}: the old token's key is Retired"
+        );
+        assert!(whoami_with(&s.h, &old.access).await.is_ok(), "{what}");
+        revoked_answer(&revoke(&s.h.router, WEB, &old.access).await);
+        assert_eq!(whoami_with(&s.h, &old.access).await, Err(401), "{what}");
+        assert!(whoami_with(&s.h, &new.access).await.is_ok(), "{what}");
+    }
 }
 
 /// A confidential client that does not authenticate gets `invalid_client`

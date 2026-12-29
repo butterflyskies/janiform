@@ -59,7 +59,9 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use super::{CompareAndSet, KeyRing, KeyState, KeyStoreError, SigningKey, SigningKeyStore};
+use super::{
+    CompareAndSet, KeyRing, KeyState, KeyStoreError, SigningAlgorithm, SigningKey, SigningKeyStore,
+};
 use crate::grants::contract::{
     join_all, ContractFailure, ContractRun, ContractStores, Reopen, Restart, RESTART_UNSAID,
 };
@@ -208,7 +210,9 @@ fn at(secs: u64, nanos: u32) -> SystemTime {
 /// A ring at `generation` whose Current key's seed is all `seed`: with a
 /// Next key and a Retired one when `full`. Every instant has
 /// nanoseconds, so a store that keeps less than a `SystemTime` holds
-/// answers another ring.
+/// answers another ring, and the Retired key is an ML-DSA one, whose stored
+/// form has other members than an Ed25519 key's (ADR-0027 D117), so a store
+/// that keeps only the members it knows does too, or answers none.
 fn ring(generation: u64, seed: u8, full: bool) -> KeyRing {
     let mut keys = vec![SigningKey::new(
         [seed; 32],
@@ -223,7 +227,8 @@ fn ring(generation: u64, seed: u8, full: bool) -> KeyRing {
             at(3, 1),
             KeyState::Next,
         ));
-        keys.push(SigningKey::new(
+        keys.push(SigningKey::with_algorithm(
+            SigningAlgorithm::MlDsa65,
             [seed.wrapping_add(2); 32],
             at(0, 999_999_999),
             KeyState::Retired { at: at(4, 5) },

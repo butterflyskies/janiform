@@ -153,7 +153,7 @@ composed.
    (`charge_issuance`, D35), so the limit holds across instances. Run
    janiform's store contract tests against the backend before it carries
    traffic (ADR-0012, Consequences). The store holds private signing keys
-   as Ed25519 seeds; protect it at rest (ADR-0012).
+   as 32-byte seeds; protect it at rest (ADR-0012).
 3. **The revocation refresher, running on every instance.** Revocations
    made on one instance reach the others only by each one's poll of the
    store, which the handle's refresher drives (#71, Decision 1): the
@@ -212,7 +212,7 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Revocation list entries | `revocations` | issuer, subject, a token's `jti`, a grant id | the revoked tokens' `exp` plus 60 s, then deleted by the next revocation, or refresh token reuse, on any instance |
 | Client assertions used | `assertions` | nothing (digest of client id and `jti`) | their `exp` plus 60 s, then deleted by the next `use_assertion` |
 | Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: until it is the earliest of 65 (at most 64 are kept) |
-| Signing keys | `key_ring` | the private Ed25519 seeds, unencrypted | the next rotation that drops them |
+| Signing keys | `key_ring` | the private seeds, unencrypted | the next rotation that drops them |
 | Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id; the person digest of issuer and subject, the key `grants` and `subjects` keep the person under) | `revoke` (logout, or each digest `sessions_of` answers) or a save under the same digest; an expired one, the first sign-ins at least 60 s past its expiry, each deleting up to 100, the oldest first |
 | Policies in force | `policies` | the Cedar policy and schema sources, as written: a policy that names a subject keeps the name | the next replacement |
 | Pending logins | `pending` | the OIDC `nonce` and the PKCE verifier; the key of the pending authorization it serves (the login's state value only as a digest, which keys the row) | taken by its callback, or its expiry, then deleted by the next call of the pending store on any instance |
