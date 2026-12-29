@@ -14,7 +14,8 @@ release has to change.
   which decides what a new signing key gets. **With nothing selected,
   nothing changes:** a new key has the Current key's algorithm, and the
   first key of an empty store is Ed25519. With ML-DSA the `Authorization`
-  header is about 4.8 KB or 6.6 KB, and a server that checks the tokens
+  header is at least about 4.8 KB or 6.6 KB, more with the token's scopes,
+  so measure it against your proxies' limits; and a server that checks the tokens
   must support ML-DSA; a janiform resource server that checks another
   janiform's tokens does not yet. A change can take two rotations to reach
   the key that signs. Upgrade every instance before selecting ML-DSA on an

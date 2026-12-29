@@ -231,8 +231,8 @@ describe the boundaries, revocation and rollback.
   tokens with Ed25519 unless the host selects ML-DSA-65 or ML-DSA-87,
   which are post-quantum signatures, with
   `AuthorizationServerConfig::with_signing_algorithm`. An ML-DSA token
-  puts about 4.8 KB or more in the header of every request, and every
-  server that checks it must support ML-DSA
+  puts at least about 4.8 KB in the header of every request, more with its
+  scopes, and every server that checks it must support ML-DSA
   ([ADR-0027](docs/adr/0027-signature-algorithms.md)). By default a
   key signs for 6 hours and a token lives 5 minutes. Tokens from an
   outside issuer may use RSA, ECDSA or EdDSA, and those signatures are not

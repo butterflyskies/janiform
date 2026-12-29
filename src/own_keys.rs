@@ -23,10 +23,12 @@
 //! The periodic reload and
 //! the unknown-`kid` reload are each limited to one attempt per interval,
 //! on stamps of their own: a routine reload does not spend the unknown-`kid`
-//! interval, so every instance accepts a new key from its first token
-//! unless forged unknown-`kid` tokens have spent it, or the token arrives
-//! while another request's reload runs (ADR-0014), and forged tokens
-//! cannot hold back the periodic reload.
+//! interval, and forged tokens cannot hold back the periodic reload. An
+//! instance accepts a new key's token if its copy holds the key or this
+//! request's reload brings it in. It refuses one while its copy lacks the
+//! key and either an earlier unknown `kid`, forged or not, has spent the
+//! interval, until a reload after it succeeds, or another request's reload
+//! runs (ADR-0014).
 //!
 //! The copy only moves forward in the ring's generation: a ring older than
 //! the one it holds is never taken (see [`OwnKeys::take`]).

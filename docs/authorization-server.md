@@ -1010,6 +1010,31 @@ ADR-0014 records this.
   RSA or ECDSA signing through `rsa` or `p256` would reopen the two
   advisory ignores in `deny.toml`, each of which rests on janiform doing
   no private-key operation with those crates.
+- **The header's size grows with the token's scopes.** The whole
+  `Authorization` line, in bytes, for a client's token:
+
+  | Scope | Ed25519 | ML-DSA-65 | ML-DSA-87 |
+  |---|---|---|---|
+  | 10 bytes | 484 | 4,815 | 6,573 |
+  | 64 workspaces, 1,599 bytes | 2,602 | 6,933 | 8,691, refused |
+  | 3,199 bytes | 4,736 | 9,067, refused | 10,825, refused |
+
+  The 64 workspaces are `workspace:000:notes:read` to
+  `workspace:063:notes:read`; certificate binding adds about 87 bytes.
+  "Refused" is by nginx 1.28.3 on its defaults, over loopback, with a 400
+  before the request reached the API. No other proxy was tested, so test
+  the ones on your path. The number of scopes alone doesn't say whether a
+  token fits. To measure without logging the token, log only this number
+  where the request is sent: `"Authorization: Bearer ".len() +
+  token.len() + 2`. A request a proxy refuses never reaches janiform's
+  logs.
+- **During a rollover,** of the algorithm or of the key alone, an otherwise
+  valid token passes if the reader already has its signing key or fetches
+  it successfully on that request. A reader whose last load held the Next
+  key accepts its first token with no reload. One that lacks the key and is
+  free to refresh fetches it on that token. One that lacks it while its
+  refresh is on cooldown answers 401 until it successfully refreshes its
+  keys after the cooldown.
 - **States**: Next (published, not signing; at most one), Current
   (published, signing; exactly one), Retired (published for at least
   `retired_at` + access token lifetime, and removed at the ring's first
@@ -1113,10 +1138,12 @@ ADR-0014 records this.
   unknown `kid`, under ADR-0008's rules: reject-only precheck first, at
   most once per interval on the host clock, one reload at a time (a
   request that finds one running does not wait for it, and is refused
-  if the copy lacks the key), the reload replaces the cache. Every instance sharing the store accepts a
-  new key from its first token, with two exceptions. An attacker may
-  have spent that instance's interval with forged unknown-`kid` tokens,
-  which ADR-0010 already accepts as a bound. And a valid token signed by
+  if the copy lacks the key), the reload replaces the cache. An instance
+  whose copy lacks a new key fetches it on that key's first token, with two
+  exceptions. An earlier unknown `kid` may have spent that instance's
+  interval: a forged token's, which ADR-0010 already accepts as a bound, or
+  another new key's, whether its reload succeeded or not. The new key's
+  tokens are then refused until a reload after the interval succeeds. And a valid token signed by
   a key the copy lacks (a new key with no publish lead, after a
   compromise rotation or a host rotation with no Next key) is refused
   with 401 if it arrives while another request's reload is running,

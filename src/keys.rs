@@ -41,15 +41,16 @@ const PKCS8_ED25519_PREFIX: [u8; 16] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SigningAlgorithm {
     /// Ed25519 (RFC 8032). It does not protect against a quantum computer.
-    /// A token's `Authorization` header is about 0.5 KB, and older servers
-    /// can check it.
+    /// A token's `Authorization` header is at least about 0.5 KB, more with
+    /// its scopes, and older servers can check it.
     Ed25519,
     /// ML-DSA-65 (FIPS 204; RFC 9964), which protects against a quantum
-    /// computer. The header is about 4.8 KB on every request, and a server
-    /// that checks the tokens must support ML-DSA.
+    /// computer. The header is at least about 4.8 KB on every request, more
+    /// with the token's scopes, and a server that checks the tokens must
+    /// support ML-DSA.
     MlDsa65,
     /// ML-DSA-87 (FIPS 204; RFC 9964), as ML-DSA-65 with a larger margin.
-    /// The header is about 6.6 KB, which some proxies refuse.
+    /// The header is at least about 6.6 KB, which some proxies refuse.
     MlDsa87,
 }
 

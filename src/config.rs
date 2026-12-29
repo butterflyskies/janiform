@@ -551,17 +551,33 @@ impl AuthorizationServerConfig {
     ///
     /// | Algorithm | Protects against a quantum computer | Cost |
     /// |---|---|---|
-    /// | [`SigningAlgorithm::MlDsa65`] | yes | about 4.8 KB on every request, the `Authorization` header; a server that checks the tokens must support ML-DSA |
-    /// | [`SigningAlgorithm::MlDsa87`] | yes, with a larger margin | about 6.6 KB, which some proxies refuse: 8 KiB for one header is a common limit |
-    /// | [`SigningAlgorithm::Ed25519`] | **no** | about 0.5 KB; older servers can check the tokens |
+    /// | [`SigningAlgorithm::MlDsa65`] | yes | at least about 4.8 KB on every request, the `Authorization` header; a server that checks the tokens must support ML-DSA |
+    /// | [`SigningAlgorithm::MlDsa87`] | yes, with a larger margin | at least about 6.6 KB, which some proxies refuse |
+    /// | [`SigningAlgorithm::Ed25519`] | **no** | at least about 0.5 KB; older servers can check the tokens |
+    ///
+    /// **The token grows with its scopes**, and those sizes are for a scope
+    /// of a few bytes. With 64 workspace scopes, `workspace:000:notes:read`
+    /// to `workspace:063:notes:read` (1,599 bytes), the header line is 6,933
+    /// bytes with ML-DSA-65, which nginx accepts by default, and 8,691 with
+    /// ML-DSA-87, which it refuses with 400. That was tested with nginx
+    /// 1.28.3 on its defaults, over loopback; test the proxies you run. To
+    /// measure your own without logging a token, log only this number where
+    /// the request is sent: `"Authorization: Bearer ".len() + token.len() +
+    /// 2`. A request a proxy refuses never reaches janiform's logs.
     ///
     /// **A change can take two rotations to reach the Current key.** A
     /// rotation promotes the Next key whatever its algorithm, so a Next key
     /// made before the change signs for one period first, and the key made
     /// after it has the new algorithm. That holds for rotation by the clock
     /// and for [`Janiform::rotate_signing_key`], except with `compromised`,
-    /// which drops the Next key and makes the Current one at once. Both
-    /// algorithms' tokens verify throughout.
+    /// which drops the Next key and makes the Current one at once.
+    ///
+    /// **During a rollover** an otherwise valid token passes if the reader
+    /// already has its signing key or fetches it successfully on that
+    /// request. A reader that lacks the Next key when it starts to sign, and
+    /// whose refresh is on cooldown
+    /// ([`ProviderConfig::jwks_refetch_interval`]), answers 401 to the new
+    /// tokens until it successfully refreshes its keys after the cooldown.
     ///
     /// **Upgrade every instance before selecting ML-DSA on an existing key
     /// store.** From the first ML-DSA key written, as Next already, a

@@ -351,9 +351,9 @@ async fn a_new_keys_first_token_reloads_an_idle_copy_and_a_failed_reload_refuses
     assert!(b.send(1, &first).await.is_ok(), "the copy is unchanged");
 }
 
-/// A routine reload does not spend the unknown-`kid` interval (ADR-0014:
-/// every instance accepts a new key from its first token unless forged
-/// tokens have spent that instance's interval). B reloads from half its
+/// A routine reload does not spend the unknown-`kid` interval (ADR-0014), so
+/// it does not keep an instance that lacks a new key from fetching it for
+/// that key's first token. B reloads from half its
 /// deadline at 150 s; A rotates, with no Next key, at 160 s; B accepts the
 /// new key's first token at 170 s, inside the interval since its routine
 /// reload.
