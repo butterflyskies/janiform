@@ -130,12 +130,14 @@ Three facts in the code shape the design (`16ce6976`):
   string RFC 9964 §5 requires. It is the library #239 proposes for TLS, so if
   #255 adopts it this adds no second one. Ed25519 stays on `ed25519-dalek` and
   `verify_strict` (D32).
-- **D121. The name `Ed25519` is accepted, and not yet sent.**
-  [RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html) deprecates the `alg`
-  value `EdDSA` in favour of `Ed25519`. Both bearer validators accept
-  either name for an Ed25519 key. The upstream ID token list doesn't change
-  (D119). Janiform goes on sending `EdDSA`; a later change can switch it,
-  with a new key.
+- **D121. The name `Ed25519` is accepted on janiform's own tokens, and not yet
+  sent.** [RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html) deprecates
+  the `alg` value `EdDSA` in favour of `Ed25519`. For an Ed25519 key, the
+  validator of janiform's own tokens and `/revoke` accept both names; the
+  validator of another issuer's tokens accepts `EdDSA` only. The upstream ID
+  token list doesn't change (D119). Janiform goes on sending `EdDSA`; a later
+  change can switch it, with a new key. Whether to accept `Ed25519` from
+  another issuer is decided before anything changes what is sent.
 - **D122. The host can see both, and the tradeoff.** Janiform reports the
   algorithm of the Current key and of every key in the ring, not only the
   setting. The setting's documentation says what each choice costs. The sizes
