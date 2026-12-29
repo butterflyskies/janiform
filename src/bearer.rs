@@ -3,8 +3,9 @@
 //!
 //! A token is a JWT access token (RFC 9068) from the configured issuer. The
 //! checks run in a fixed order: the JOSE header (an asymmetric algorithm,
-//! `typ` of `at+jwt`, no `crit` or `cty`), the signature against the
-//! issuer's key set (refetched on an unknown key id, ADR-0008), then `iss`,
+//! ML-DSA-65 and ML-DSA-87 included, `typ` of `at+jwt`, no `crit` or
+//! `cty`), the signature against the issuer's key set (refetched on an
+//! unknown key id, ADR-0008; ADR-0027 D119), then `iss`,
 //! then `aud`, then `exp` and `nbf` on the host clock, then `sub`, then
 //! `iat`, `jti` and `client_id`, and, when the resource requires one, the
 //! scope (ADR-0011). A token that fails any of them yields no principal,
@@ -41,7 +42,7 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use http::{header, HeaderMap};
-use openidconnect::core::{CoreJsonWebKey, CoreJsonWebKeySet, CoreJwsSigningAlgorithm};
+use openidconnect::core::{CoreJsonWebKey, CoreJwsSigningAlgorithm};
 use openidconnect::{
     JsonWebKey as _, JsonWebKeyAlgorithm, JsonWebKeyUse as _, JwsSigningAlgorithm,
 };
@@ -51,10 +52,11 @@ use crate::clock::Clock;
 use crate::config::ProviderConfig;
 use crate::jwks::{FetchedKeys as _, KeySet};
 use crate::keys::SigningAlgorithm;
-use crate::oidc::{discover, issuer_url, provider_client, OidcError, ASYMMETRIC_ALGS};
+use crate::oidc::{issuer_url, provider_client, OidcError, ASYMMETRIC_ALGS};
 use crate::own_keys::{key_named, OwnKeys};
 use crate::peer::PeerLeaf;
 use crate::principal::{IssuerId, Principal, SubjectId, VerifiedPrincipal};
+use crate::remote_keys::RemoteKeys;
 use crate::resource::{Challenge, Challenges, ProtectedResource};
 use crate::revocations::{Revocable, RevocationList, Verdict};
 use crate::scopes::Scopes;
@@ -66,14 +68,16 @@ pub(crate) enum Refusal {
     /// Not a compact JWS, or its header or claims are not the JSON
     /// expected.
     Malformed,
-    /// The header names an algorithm outside [`ASYMMETRIC_ALGS`], or, for
-    /// one of janiform's own tokens, one its key does not accept.
+    /// The header names an algorithm that is neither in [`ASYMMETRIC_ALGS`]
+    /// nor an ML-DSA one janiform knows, or, for one of janiform's own
+    /// tokens, one its key does not accept.
     Algorithm,
     /// The header's `typ` is missing or is not `at+jwt`.
     Type,
     /// The header carries `crit` or `cty`, which janiform does not process.
     Header,
-    /// No single key in the key set can verify this token.
+    /// No single key in the key set can verify this token. An external
+    /// authorization server's token whose `alg` is not its key's is one.
     NoKey,
     /// The signature does not verify.
     Signature,
@@ -384,7 +388,7 @@ enum Upstream {
 enum KeySource {
     /// The provider's published key set, fetched over HTTP (ADR-0008).
     Remote {
-        keys: KeySet<CoreJsonWebKeySet>,
+        keys: KeySet<RemoteKeys>,
         http: reqwest::Client,
     },
     /// Janiform's own key ring, read in process (ADR-0014, D28).
@@ -421,7 +425,7 @@ fn grants(claim: Option<&serde_json::Value>, required: &str) -> bool {
 }
 
 /// A compact JWS split into its parts. Nothing in it is verified. `A` is
-/// how its issuer's algorithms are named: [`CoreJwsSigningAlgorithm`] for an
+/// how its issuer's algorithms are named: [`RemoteAlgorithm`] for an
 /// external authorization server, the header's own text for janiform.
 struct Jws<'t, A> {
     kid: Option<String>,
@@ -429,6 +433,15 @@ struct Jws<'t, A> {
     signing_input: &'t str,
     payload: Vec<u8>,
     signature: Vec<u8>,
+}
+
+/// The algorithm an external authorization server's token names, by the type
+/// its key is read as ([`RemoteKeys`]).
+enum RemoteAlgorithm {
+    /// One of [`ASYMMETRIC_ALGS`].
+    Core(CoreJwsSigningAlgorithm),
+    /// An ML-DSA one.
+    MlDsa(SigningAlgorithm),
 }
 
 /// The bearer token validator for one resource.
@@ -458,14 +471,10 @@ impl Bearer {
     ) -> Result<Self, OidcError> {
         let issuer = issuer_url(provider)?;
         let http = provider_client(provider, &issuer)?;
-        let metadata = discover(issuer, &http).await?;
+        let (uri, keys) = RemoteKeys::discover(issuer, &http).await?;
         Ok(Self {
             keys: KeySource::Remote {
-                keys: KeySet::new(
-                    metadata.jwks_uri().clone(),
-                    metadata.jwks().clone(),
-                    provider.jwks_refetch_interval,
-                ),
+                keys: KeySet::new(uri, keys, provider.jwks_refetch_interval),
                 http,
             },
             mode: Mode::External,
@@ -572,7 +581,7 @@ impl Bearer {
     ) -> Result<VerifiedPrincipal, Refusal> {
         let payload = match &self.keys {
             KeySource::Remote { keys, http } => {
-                let jws = parse(token, asymmetric)?;
+                let jws = parse(token, remote)?;
                 self.verify_remote(&jws, keys, http, clock).await?;
                 jws.payload
             }
@@ -655,37 +664,32 @@ impl Bearer {
     }
 
     /// Verifies the signature of an external authorization server's token
-    /// with the one published key that fits it, by openidconnect's check,
-    /// whose EdDSA is ed25519-dalek's plain `verify` (D32).
+    /// with the one published key that fits it ([`verify_with`]).
     async fn verify_remote(
         &self,
-        jws: &Jws<'_, CoreJwsSigningAlgorithm>,
-        keys: &KeySet<CoreJsonWebKeySet>,
+        jws: &Jws<'_, RemoteAlgorithm>,
+        keys: &KeySet<RemoteKeys>,
         http: &reqwest::Client,
         clock: &Arc<dyn Clock>,
     ) -> Result<(), Refusal> {
         let cached = keys.load();
-        let key = match signing_key(&cached, jws) {
-            Ok(key) => key.clone(),
-            Err(refusal) => {
-                // The header decides, as at the callback (ADR-0008): only a
-                // key id the cached set lacks is worth a fetch, and only
-                // for a token whose unverified claims could pass.
-                let Some(kid) = jws.kid.as_deref() else {
-                    return Err(refusal);
-                };
-                if cached.holds(kid) || self.claims(&jws.payload, clock.now()).is_err() {
-                    return Err(refusal);
-                }
-                tracing::debug!("unknown signing key id; refreshing the key set");
-                if !keys.refresh(kid, http, clock).await {
-                    return Err(refusal);
-                }
-                signing_key(&keys.load(), jws)?.clone()
-            }
+        let Err(refusal) = verify_with(&cached, jws) else {
+            return Ok(());
         };
-        key.verify_signature(&jws.alg, jws.signing_input.as_bytes(), &jws.signature)
-            .map_err(|_| Refusal::Signature)
+        // The header decides, as at the callback (ADR-0008): only a key id
+        // the cached set lacks is worth a fetch, and only for a token whose
+        // unverified claims could pass.
+        let Some(kid) = jws.kid.as_deref() else {
+            return Err(refusal);
+        };
+        if cached.holds(kid) || self.claims(&jws.payload, clock.now()).is_err() {
+            return Err(refusal);
+        }
+        tracing::debug!("unknown signing key id; refreshing the key set");
+        if !keys.refresh(kid, http, clock).await {
+            return Err(refusal);
+        }
+        verify_with(&keys.load(), jws)
     }
 
     /// Whether a token's `cnf` allows it on a request with the certificate
@@ -894,11 +898,16 @@ fn is_b64token(token: &str) -> bool {
 }
 
 /// The algorithm of an external authorization server's token: one of
-/// [`ASYMMETRIC_ALGS`].
-fn asymmetric(alg: serde_json::Value) -> Result<CoreJwsSigningAlgorithm, Refusal> {
+/// [`ASYMMETRIC_ALGS`], or an ML-DSA one janiform knows, which that list,
+/// the one ID tokens are held to, doesn't have (ADR-0027 D119).
+fn remote(alg: serde_json::Value) -> Result<RemoteAlgorithm, Refusal> {
+    if let Some(alg) = alg.as_str().and_then(SigningAlgorithm::ml_dsa) {
+        return Ok(RemoteAlgorithm::MlDsa(alg));
+    }
     serde_json::from_value(alg)
         .ok()
         .filter(|alg| ASYMMETRIC_ALGS.contains(alg))
+        .map(RemoteAlgorithm::Core)
         .ok_or(Refusal::Algorithm)
 }
 
@@ -1002,19 +1011,36 @@ fn is_access_token_type(typ: &str) -> bool {
     typ == "at+jwt" || typ == "application/at+jwt"
 }
 
-/// The one key in `set` that can verify `jws`: the key with its `kid`, or,
-/// with no `kid`, the only key there is for its algorithm. A key whose
-/// type, use or algorithm does not fit the token's algorithm does not
-/// count.
-fn signing_key<'s>(
-    set: &'s CoreJsonWebKeySet,
-    jws: &Jws<'_, CoreJwsSigningAlgorithm>,
-) -> Result<&'s CoreJsonWebKey, Refusal> {
-    let kid = jws.kid.as_deref();
-    let mut fit = set.keys().iter().filter(|key| {
-        kid.is_none_or(|kid| key.key_id().is_some_and(|id| id.as_str() == kid))
-            && fits(key, &jws.alg)
-    });
+/// Verifies `jws` with the one key of `set` that can: the key with its
+/// `kid`, or, with no `kid`, the only key there is for its algorithm. A key
+/// whose type, use or algorithm does not fit the token's algorithm does not
+/// count, so the key decides the algorithm (RFC 8725, section 3.1).
+///
+/// A key openidconnect reads is used by its check, whose EdDSA is
+/// ed25519-dalek's plain `verify` (D32).
+fn verify_with(set: &RemoteKeys, jws: &Jws<'_, RemoteAlgorithm>) -> Result<(), Refusal> {
+    let named = |id: Option<&str>| jws.kid.as_deref().is_none_or(|kid| id == Some(kid));
+    let input = jws.signing_input.as_bytes();
+    let verified = match &jws.alg {
+        RemoteAlgorithm::Core(alg) => only(
+            set.core()
+                .iter()
+                .filter(|key| named(key.key_id().map(|id| id.as_str())) && fits(key, alg)),
+        )?
+        .verify_signature(alg, input, &jws.signature)
+        .is_ok(),
+        RemoteAlgorithm::MlDsa(alg) => only(
+            set.ml_dsa()
+                .iter()
+                .filter(|key| named(key.kid()) && key.fits(*alg)),
+        )?
+        .verifies(input, &jws.signature),
+    };
+    verified.then_some(()).ok_or(Refusal::Signature)
+}
+
+/// The only key of `fit`: with none or several, no key is the token's.
+fn only<K>(mut fit: impl Iterator<Item = K>) -> Result<K, Refusal> {
     match (fit.next(), fit.next()) {
         (Some(key), None) => Ok(key),
         _ => Err(Refusal::NoKey),
@@ -1062,7 +1088,8 @@ async fn verify_own(
     Ok(())
 }
 
-/// Whether `key` may verify a signature made with `alg`.
+/// Whether `key`, one openidconnect reads, may verify a signature made with
+/// `alg`.
 fn fits(key: &CoreJsonWebKey, alg: &CoreJwsSigningAlgorithm) -> bool {
     if key.key_use().is_some_and(|u| !u.allows_signature()) {
         return false;

@@ -103,6 +103,7 @@ mod policy;
 mod postgres;
 mod principal;
 mod published_keys;
+mod remote_keys;
 mod resource;
 mod revocations;
 mod scopes;

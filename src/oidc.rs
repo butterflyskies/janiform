@@ -19,8 +19,8 @@ use openidconnect::core::{
     CoreSubjectIdentifierType,
 };
 use openidconnect::{
-    AdditionalProviderMetadata, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
-    EndpointMaybeSet, EndpointNotSet, EndpointSet, IssuerUrl, Nonce, PkceCodeChallenge,
+    AdditionalProviderMetadata, AsyncHttpClient, AuthorizationCode, ClientId, ClientSecret,
+    CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, IssuerUrl, Nonce, PkceCodeChallenge,
     PkceCodeVerifier, ProviderMetadata, RedirectUrl, RequestTokenError, TokenResponse,
 };
 use serde::{Deserialize, Serialize};
@@ -287,9 +287,9 @@ pub(crate) fn provider_client(
 
 /// Reads the provider's discovery document and its key set. The issuer it
 /// names must be `issuer_url`.
-pub(crate) async fn discover(
+pub(crate) async fn discover<'c, C: AsyncHttpClient<'c>>(
     issuer_url: IssuerUrl,
-    http: &reqwest::Client,
+    http: &'c C,
 ) -> Result<Metadata, OidcError> {
     Metadata::discover_async(issuer_url, http)
         .await

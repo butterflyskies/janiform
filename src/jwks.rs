@@ -22,7 +22,10 @@ use crate::BoxFut;
 pub(crate) type FetchError = DiscoveryError<HttpClientError<reqwest::Error>>;
 
 /// The keys read from a `jwks_uri`, in the type their reader verifies with:
-/// openidconnect's key set for ID tokens ([`Keys`]).
+/// openidconnect's key set for ID tokens ([`Keys`]), and [`RemoteKeys`] for
+/// an external authorization server's bearer tokens (ADR-0027 D119).
+///
+/// [`RemoteKeys`]: crate::remote_keys::RemoteKeys
 pub(crate) trait FetchedKeys: Sized {
     /// Fetches the key set at `uri`, in one request.
     fn fetch<'a>(

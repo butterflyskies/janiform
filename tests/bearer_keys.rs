@@ -75,8 +75,8 @@ async fn rs256_ps256_and_es256_tokens_verify_with_their_keys() {
 /// A provider that signs with ML-DSA beside Ed25519 publishes an `AKP` key
 /// (RFC 9964), which openidconnect cannot read. The set that holds one is
 /// still read, at discovery and at a refetch: the provider's Ed25519 tokens
-/// verify, and a token its ML-DSA key signed is refused, as before
-/// (ADR-0027 D119).
+/// verify, and so does a token its ML-DSA key signed (ADR-0027 D119;
+/// `tests/remote_ml_dsa.rs`).
 #[tokio::test]
 async fn an_akp_key_beside_an_ed25519_one_leaves_its_tokens_verifying() {
     use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_65_SIGNING};
@@ -102,7 +102,7 @@ async fn an_akp_key_beside_an_ed25519_one_leaves_its_tokens_verifying() {
     let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
     ml_dsa.sign(input.as_bytes(), &mut signature).unwrap();
     let signed = format!("{input}.{}", b64(&signature));
-    assert_eq!(rs.bearer(&signed).await, REFUSED, "an ML-DSA token");
+    rs.accepted(rs.bearer(&signed).await, USER);
 
     // The next Ed25519 key is met by its unknown `kid`, in a set that still
     // holds the AKP key.
