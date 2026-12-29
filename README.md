@@ -313,6 +313,9 @@ The repository is public at
 
 - [`docs/design.md`](docs/design.md): what janiform is for, how the work
   divides between janiform and its host, and where it is headed.
+- [Sharing with an audience](docs/sharing-with-an-audience.md): a Cedar
+  check for both the sender's right to share and every recipient's right
+  to read the same report.
 - [`docs/authorization-server.md`](docs/authorization-server.md): the
   design for janiform issuing its own access tokens (#25), with its
   increment plan.
