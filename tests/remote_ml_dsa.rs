@@ -17,6 +17,8 @@
 //!   `an_akp_key_that_is_not_well_formed_is_skipped`;
 //! - a key's `use` ignored (`remote-use-ignored`):
 //!   `an_ml_dsa_key_for_another_use_does_not_verify`;
+//! - the first of several keys that fit is taken (`remote-first-of-several`):
+//!   `a_token_with_no_kid_verifies_when_one_key_fits_its_alg`;
 //! - discovery (`remote-discovery-core-only`) or a refetch
 //!   (`remote-refetch-core-only`) keeps only the keys openidconnect reads:
 //!   `one_published_set_serves_both_kinds_of_token_at_discovery_and_at_a_refetch`.
