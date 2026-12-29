@@ -266,6 +266,10 @@ pub(super) async fn revocable(h: &Host, token: &str) -> bool {
 /// written out.
 const OWN_ALGS: [&str; 2] = ["EdDSA", "Ed25519"];
 
+/// The `alg` names that only janiform's keys of other algorithms accept,
+/// written out.
+const OTHER_KEYS_ALGS: [&str; 3] = ["ML-DSA-65", "ML-DSA-87", "RS256"];
+
 /// The `kid` a token is re-signed with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kid {
@@ -331,7 +335,8 @@ impl Issued {
 fn header_alg() -> impl Strategy<Value = serde_json::Value> {
     prop_oneof![
         4 => prop::sample::select(vec![
-            "EdDSA", "Ed25519", "ES256", "RS256", "HS256", "none", "eddsa", "",
+            "EdDSA", "Ed25519", "ML-DSA-65", "ML-DSA-87", "RS256", "ES256", "HS256", "none",
+            "eddsa", "",
         ])
         .prop_map(|alg| json!(alg)),
         1 => "[A-Za-z0-9-]{1,10}".prop_map(|alg| json!(alg)),
@@ -342,7 +347,9 @@ fn header_alg() -> impl Strategy<Value = serde_json::Value> {
 /// The key decides the algorithm, never the token (RFC 8725, section 3.1).
 /// The model: a token with a good signature by the Current key passes
 /// exactly when its `alg` is in [`OWN_ALGS`] and its `kid` is that key's,
-/// and `/revoke` recognizes exactly the tokens that pass. With one key in
+/// and `/revoke` recognizes exactly the tokens that pass. An `alg` that no
+/// key of janiform's accepts is refused before the `kid` is looked at, and
+/// one that only another algorithm's key accepts, after it. With one key in
 /// the ring a missing `kid` leaves no doubt which key signed, and is
 /// refused all the same.
 #[test]
@@ -357,10 +364,14 @@ fn an_own_token_passes_exactly_when_its_kid_and_alg_fit_its_key() {
         rt.block_on(async {
             let t = Issued::new().await;
             for (kid, alg) in cases {
-                let expected = if !alg.as_str().is_some_and(|a| OWN_ALGS.contains(&a)) {
+                let own = alg.as_str().is_some_and(|a| OWN_ALGS.contains(&a));
+                let others = alg.as_str().is_some_and(|a| OTHER_KEYS_ALGS.contains(&a));
+                let expected = if !own && !others {
                     Some(Refusal::Algorithm)
                 } else if kid != Kid::Own {
                     Some(Refusal::NoKey)
+                } else if others {
+                    Some(Refusal::Algorithm)
                 } else {
                     None
                 };

@@ -6,6 +6,46 @@ release has to change.
 
 ## Unreleased
 
+### Added
+
+- Janiform can sign its own access tokens with RS256 (#258; ADR-0027 D123 to
+  D126), for resource servers that can check neither ML-DSA nor Ed25519. A
+  host selects it with
+  `AuthorizationServerConfig::with_signing_algorithm(SigningAlgorithm::Rs256)`.
+  A host that does not goes on as before (but see Breaks). RS256 does not
+  protect against a quantum computer. Its keys are 3,072 bits, and the
+  `Authorization` header is at least about 0.9 KB, 426 bytes more than with
+  Ed25519.
+  - Upgrade every instance before selecting it: `0.1.0` cannot read a ring
+    that holds an RS256 key, as Next already.
+  - An RSA key takes time to make, typically 0.3 s and up to 0.9 s where it
+    was measured, and the request that needs one waits: the first on an empty
+    store, and one in each rotation period. It is made on tokio's blocking
+    pool, so the handle must be used inside a tokio runtime. Requests that
+    wait together share one key.
+- `signing_key_store_contract` also keeps a ring with an RS256 key in it,
+  whose stored form is about 2.4 KB. A store that keeps the whole of what
+  `Serialize` gives it passes. Each run generates one RSA key.
+
+### Breaks
+
+- `SigningAlgorithm` has the new variant `Rs256`, so a host's `match` on it
+  needs an arm for it.
+- An export is written as format version 3, whichever keys it holds (ADR-0027
+  D126), also on a host that never selects RS256. Versions 1 and 2 are still
+  read. `0.1.0` refuses version 3, so upgrade whatever imports the exports
+  before what writes them. Going back to `0.1.0` needs an export it took
+  itself, which has nothing written since.
+
+### Changed
+
+- `rotate_signing_key` with `compromised` also drops a key the same handle
+  began before the call and wrote while it ran, of any algorithm. A handle
+  that has made more than 64 keys may also drop another instance's key that it
+  first sees on a retry, since it can no longer tell the two apart. On an
+  empty store it writes a first key if the handle ever began one; before, it
+  left every empty store as it was.
+
 ## 0.1.0
 
 The first public release, on crates.io.

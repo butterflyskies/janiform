@@ -16,7 +16,7 @@
 //! checks run on its tokens with five differences: the key set is the key
 //! ring, read in process, with a deadline of its own (D28), the token
 //! must name its key by `kid` and that key decides which `alg` it may have,
-//! an ML-DSA one included (RFC 8725, section 3.1; ADR-0027), an Ed25519
+//! whatever its algorithm (RFC 8725, section 3.1; ADR-0027), an Ed25519
 //! signature is verified with ed25519-dalek's `verify_strict`, which
 //! refuses a small-order public key or `R` that openidconnect's plain
 //! `verify` accepts (D32; an external server's tokens stay on the plain

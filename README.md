@@ -246,9 +246,11 @@ describe the boundaries, revocation and rollback.
   a token puts at least about 4.8 KB in the `Authorization` header of every
   request, more with its scopes, which every proxy on the path must accept,
   and every server that checks it must support ML-DSA. Where one can't,
-  select Ed25519 with `AuthorizationServerConfig::with_signing_algorithm`.
-  An Ed25519-only store goes on with Ed25519 until the host selects ML-DSA
-  ([ADR-0027](docs/adr/0027-signature-algorithms.md)). By default a
+  select Ed25519 with `AuthorizationServerConfig::with_signing_algorithm`,
+  or RS256 for a server that can't check Ed25519 either. Neither protects
+  against a quantum computer.
+  An Ed25519-only store goes on with Ed25519 until the host selects another
+  algorithm ([ADR-0027](docs/adr/0027-signature-algorithms.md)). By default a
   key signs for 6 hours and a token lives 5 minutes. Tokens from an
   outside issuer may use RSA, ECDSA or EdDSA, which are not post-quantum,
   or ML-DSA-65 or ML-DSA-87, which are. An upstream provider's ID tokens may
@@ -311,7 +313,7 @@ planned, meaning it is designed or tracked and does not exist on `main`.
 | Authorization server, increment 7: certificate-bound tokens | first static-assertion binding slice; certificate authentication and durable public binding deferred | [ADR-0026](docs/adr/0026-certificate-bound-tokens.md) |
 | Signing janiform's own tokens with ML-DSA-65, by default for a new key store, or ML-DSA-87 | built | #256, #266, ADR-0027 |
 | Accepting another issuer's ML-DSA-65 and ML-DSA-87 access tokens at a resource server | built | #257, ADR-0027 |
-| Signing and accepting janiform's own tokens with RS256, which RFC 9068 section 2.1 requires support for | planned | #258 |
+| Signing and accepting janiform's own tokens with RS256, which RFC 9068 section 2.1 requires support for | built | #258, ADR-0027 |
 | Hybrid post-quantum key exchange for janiform's outbound HTTPS, preferred by default and required where the host selects it | built | #255, ADR-0028, [outbound TLS](docs/runbooks/outbound-tls.md) |
 | A management API and admin router | planned | #90, ADR-0020 |
 | Every administrative act on the handle names its actor (`Actor`), asserted by the host | built | #143, ADR-0020 D86 |
@@ -373,8 +375,7 @@ The repository is public at
   - [0012](docs/adr/0012-host-supplied-authorization-server-stores.md):
     authorization-server state lives behind host-supplied stores.
   - [0013](docs/adr/0013-access-token-format-and-audience.md): issued
-    access tokens are RFC 9068 JWTs for exactly one resource. RS256,
-    which that profile requires support for, is still missing (#258).
+    access tokens are RFC 9068 JWTs for exactly one resource.
   - [0014](docs/adr/0014-signing-key-rotation.md): signing keys rotated
     through the key store with overlap. ADR-0027 replaces its choice of
     Ed25519 only.
@@ -411,7 +412,8 @@ The repository is public at
     clients that use `private_key_jwt`, is built.
   - [0027](docs/adr/0027-signature-algorithms.md): more than one
     signature algorithm for janiform's own tokens, with ML-DSA-65 as the
-    default for the first key of an empty store.
+    default for the first key of an empty store, and RS256 for servers that
+    can check nothing else.
   - [0028](docs/adr/0028-outbound-hybrid-tls.md): hybrid key exchange
     for the TLS connections janiform opens, preferred by default, with a
     strict mode for HTTPS.

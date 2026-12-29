@@ -10,6 +10,7 @@ pub mod fake_idp;
 pub mod keys;
 pub mod policy;
 pub mod refresh;
+pub mod rs256;
 pub mod sentinel;
 pub mod token;
 pub mod trace;

@@ -43,8 +43,9 @@ pub(crate) const FORMAT: &str = "janiform-export";
 /// The format version this release writes, and the newest it reads. It
 /// rises when what a section holds changes, not with a store's schema.
 /// Version 2 names each signing key's algorithm; in version 1 every key is
-/// Ed25519 (ADR-0027 D117).
-pub(crate) const VERSION: u64 = 2;
+/// Ed25519 (ADR-0027 D117). Version 3 can hold an RS256 key, whose private
+/// half is not a seed (D126).
+pub(crate) const VERSION: u64 = 3;
 
 /// The largest count a shipped SQL store keeps: a subject's generation, a
 /// grant's, and a subject entry's cutoff are `bigint`s (D103).
@@ -102,8 +103,9 @@ pub enum DecodeError {
     },
     /// A section decodes and is not valid: a ring with other than one
     /// Current key, more than one Next, a key id twice, keys at generation
-    /// 0, a seed whose key id is not the one given, or seeds on some keys
-    /// and not others, or not as the header says; policies that
+    /// 0, a private key whose key id is not the one given, an RSA one that
+    /// is not 3,072 bits, or private keys on some keys and not others, or
+    /// not as the header says; policies that
     /// [`Policies::parse`] refuses; or grants or sessions holding two
     /// records under one key, which no store's export holds and no import
     /// could write (refused here, before an import writes anything).
@@ -225,6 +227,24 @@ impl<'de> Deserialize<'de> for B64 {
     }
 }
 
+/// A PKCS#8 document, as base64url without padding.
+struct Pkcs8(Vec<u8>);
+
+impl Serialize for Pkcs8 {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Pkcs8 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(String::deserialize(d)?)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom("not base64url"))
+    }
+}
+
 /// A variant with no fields, as the string an export writes: a map of its
 /// name to `null`, which serde also takes for one, is refused.
 fn by_name<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
@@ -243,7 +263,7 @@ struct Leading {
     version: u64,
 }
 
-/// The header, the same in versions 1 and 2.
+/// The header, the same in every version.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
@@ -253,7 +273,8 @@ struct Header {
     janiform: String,
     /// D100's `now`.
     exported_at: Instant,
-    /// Whether the ring's seeds are in (D101).
+    /// Whether the ring's private keys are in (D101), an RSA key's PKCS#8
+    /// document included.
     signing_key_seeds: bool,
     /// The sections present, each with its count.
     sections: Sections,
@@ -459,7 +480,7 @@ struct RingWire {
 #[serde(deny_unknown_fields)]
 struct KeyWire {
     kid: String,
-    /// On every key of version 2, and on none of version 1.
+    /// On every key from version 2 on, and on none of version 1.
     #[serde(
         default,
         deserialize_with = "present",
@@ -469,13 +490,26 @@ struct KeyWire {
     created_at: Instant,
     #[serde(deserialize_with = "key_state")]
     state: KeyStateWire,
-    /// Only when the seeds were asked for (D101).
+    /// The private half of an Ed25519 or ML-DSA key, only when the private
+    /// keys were asked for (D101).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seed: Option<B64>,
+    /// The private half of an RS256 key, likewise; from version 3 on.
+    #[serde(
+        default,
+        deserialize_with = "present_pkcs8",
+        skip_serializing_if = "Option::is_none"
+    )]
+    rsa_pkcs8: Option<Pkcs8>,
+}
+
+/// A document where one is given: `null` is refused, not read as absent.
+fn present_pkcs8<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Pkcs8>, D::Error> {
+    Pkcs8::deserialize(d).map(Some)
 }
 
 /// A key's signature algorithm, by its fully specified name in a JWS (RFC
-/// 9864 for `Ed25519`, RFC 9964 for the others).
+/// 9864 for `Ed25519`, RFC 7518 for `RS256`, RFC 9964 for the others).
 #[derive(Clone, Copy, Serialize, Deserialize)]
 enum AlgorithmWire {
     Ed25519,
@@ -483,6 +517,9 @@ enum AlgorithmWire {
     MlDsa65,
     #[serde(rename = "ML-DSA-87")]
     MlDsa87,
+    /// From version 3 on.
+    #[serde(rename = "RS256")]
+    Rs256,
 }
 
 /// An algorithm where one is given, as [`by_name`] reads it: `null` is
@@ -497,6 +534,7 @@ impl From<SigningAlgorithm> for AlgorithmWire {
             SigningAlgorithm::Ed25519 => Self::Ed25519,
             SigningAlgorithm::MlDsa65 => Self::MlDsa65,
             SigningAlgorithm::MlDsa87 => Self::MlDsa87,
+            SigningAlgorithm::Rs256 => Self::Rs256,
         }
     }
 }
@@ -507,6 +545,7 @@ impl From<AlgorithmWire> for SigningAlgorithm {
             AlgorithmWire::Ed25519 => Self::Ed25519,
             AlgorithmWire::MlDsa65 => Self::MlDsa65,
             AlgorithmWire::MlDsa87 => Self::MlDsa87,
+            AlgorithmWire::Rs256 => Self::Rs256,
         }
     }
 }
@@ -732,16 +771,21 @@ fn ring_wire(ring: &Ring) -> RingWire {
         Ring::Seeded(ring) => ring
             .keys()
             .iter()
-            .map(|k| KeyWire {
-                kid: k.kid().to_string(),
-                alg: Some(k.algorithm().into()),
-                created_at: k.created_at().into(),
-                state: state_wire(k.state()),
-                seed: match k.private() {
+            .map(|k| {
+                let (seed, rsa_pkcs8) = match k.private() {
                     PrivateKey::Ed25519(seed)
                     | PrivateKey::MlDsa65(seed)
-                    | PrivateKey::MlDsa87(seed) => Some(B64(*seed)),
-                },
+                    | PrivateKey::MlDsa87(seed) => (Some(B64(*seed)), None),
+                    PrivateKey::Rs256(key) => (None, Some(Pkcs8(key.pkcs8().to_vec()))),
+                };
+                KeyWire {
+                    kid: k.kid().to_string(),
+                    alg: Some(k.algorithm().into()),
+                    created_at: k.created_at().into(),
+                    state: state_wire(k.state()),
+                    seed,
+                    rsa_pkcs8,
+                }
             })
             .collect(),
         Ring::Unseeded { keys, .. } => keys
@@ -752,6 +796,7 @@ fn ring_wire(ring: &Ring) -> RingWire {
                 created_at: k.created_at.into(),
                 state: state_wire(k.state),
                 seed: None,
+                rsa_pkcs8: None,
             })
             .collect(),
     };
@@ -1037,11 +1082,12 @@ fn grants_of(g: GrantsWire) -> Result<GrantExport, DecodeError> {
 
 /// The ring of the `signing_keys` section, held to the rules a ring
 /// deserialized from a store is (one Current key, at most one Next, no
-/// key id twice), with keys only at a generation past 0, and with seeds on
-/// every key or on none, as `seeds` says. A key names its algorithm in
-/// version 2 and does not in version 1, where it is Ed25519; the other way
-/// round it is malformed. A seeded key's id must be the one its algorithm
-/// and seed make.
+/// key id twice), with keys only at a generation past 0, and with private
+/// keys on every key or on none, as `seeds` says. A key names its algorithm
+/// from version 2 on and does not in version 1, where it is Ed25519; the
+/// other way round it is malformed. So is an RS256 key before version 3, and
+/// a private half in the form another algorithm has, or in both. A key's id
+/// must be the one its private half makes.
 fn ring_of(ring: RingWire, version: u64, seeds: bool) -> Result<Ring, DecodeError> {
     const SECTION: ExportSection = ExportSection::SigningKeys;
     let malformed = DecodeError::Malformed {
@@ -1065,7 +1111,20 @@ fn ring_of(ring: RingWire, version: u64, seeds: bool) -> Result<Ring, DecodeErro
                 at: at.time().ok_or(malformed.clone())?,
             },
         };
-        if k.seed.is_some() != seeds {
+        if version < 3 && (algorithm == SigningAlgorithm::Rs256 || k.rsa_pkcs8.is_some()) {
+            return Err(malformed);
+        }
+        let private = match (algorithm, k.seed, k.rsa_pkcs8) {
+            (_, None, None) => None,
+            (SigningAlgorithm::Rs256, None, Some(Pkcs8(pkcs8))) => {
+                Some(PrivateKey::from_pkcs8(&pkcs8).ok_or(invalid.clone())?)
+            }
+            (_, Some(B64(seed)), None) => {
+                Some(PrivateKey::from_seed(algorithm, seed).ok_or(malformed.clone())?)
+            }
+            _ => return Err(malformed),
+        };
+        if private.is_some() != seeds {
             return Err(invalid);
         }
         let key = RingKey {
@@ -1074,7 +1133,7 @@ fn ring_of(ring: RingWire, version: u64, seeds: bool) -> Result<Ring, DecodeErro
             created_at,
             state,
         };
-        keys.push((key, k.seed));
+        keys.push((key, private));
     }
     if !keys.is_empty() && ring.generation == 0 {
         return Err(invalid);
@@ -1083,9 +1142,8 @@ fn ring_of(ring: RingWire, version: u64, seeds: bool) -> Result<Ring, DecodeErro
         .map_err(|_| invalid.clone())?;
     if seeds {
         let mut signing = Vec::with_capacity(keys.len());
-        for (k, seed) in keys {
-            let seed = seed.expect("checked above: every key carries its seed");
-            let private = PrivateKey::from_seed(k.algorithm, seed.0);
+        for (k, private) in keys {
+            let private = private.expect("checked above: every key carries its private half");
             let key = SigningKey::from_private(private, k.created_at, k.state);
             if key.kid() != k.kid {
                 return Err(invalid);

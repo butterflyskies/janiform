@@ -917,7 +917,7 @@ ADR-0013 records this. Header and claims, exactly:
 
 | Part | Member | Value |
 |---|---|---|
-| header | `alg` | the Current key's: `EdDSA`, `ML-DSA-65` or `ML-DSA-87` (ADR-0014, ADR-0027) |
+| header | `alg` | the Current key's: `EdDSA`, `ML-DSA-65`, `ML-DSA-87` or `RS256` (ADR-0014, ADR-0027) |
 | header | `typ` | `at+jwt` (RFC 9068 section 2.1; RFC 8725 section 3.11) |
 | header | `kid` | RFC 7638 thumbprint of the Current key |
 | claims | `iss` | the authorization server's issuer, verbatim |
@@ -1008,7 +1008,7 @@ beside a valid seven-claim token as the control, accepted.
 ADR-0014 records this.
 
 - **Algorithm** (**Decided (D4)**, replaced by ADR-0027 D114 and D115):
-  ML-DSA-65, ML-DSA-87 or Ed25519, as the host selects for new keys
+  ML-DSA-65, ML-DSA-87, Ed25519 or RS256, as the host selects for new keys
   (`AuthorizationServerConfig::with_signing_algorithm`). With none
   selected, a new key has the Current key's algorithm, and the first key
   of an empty ring is ML-DSA-65. A rotation promotes the Next key whatever
@@ -1016,13 +1016,15 @@ ADR-0014 records this.
   the Current key. ML-DSA is signed and verified by `aws-lc-rs`, already
   in the tree through rustls (D120). Ed25519 is signed
   through openidconnect's `CoreEdDsaPrivateSigningKey`, which the test
-  provider already uses (`tests/common/fake_idp.rs`).
+  provider already uses (`tests/common/fake_idp.rs`). RS256 is for a
+  server that can check nothing else; its keys are 3,072 bits, and
+  `aws-lc-rs` makes, reads and uses them (D123, D124).
   RSA or ECDSA signing through `rsa` or `p256` would reopen the two
   advisory ignores in `deny.toml`, each of which rests on janiform doing
   no private-key operation with those crates.
 - **On upgrade,** each key a ring holds keeps its algorithm, and a new one
   takes the Current key's, so an Ed25519-only ring goes on as it was until
-  its host selects ML-DSA. An empty ring, that of a new deployment or of
+  its host selects another algorithm. An empty ring, that of a new deployment or of
   one that has issued no token yet, now starts with ML-DSA-65 unless the
   host selects another algorithm. Before such a ring is first used:
   - make room for the header. It is at least about 4.8 KB on every request
@@ -1033,22 +1035,37 @@ ADR-0014 records this.
   - upgrade every instance that shares the key store, or select Ed25519
     until they all are. The first upgraded instance to issue writes an
     ML-DSA key, and an older one cannot read the ring from then on.
+- **Before selecting RS256,** upgrade every instance that shares the key
+  store: a version that knows Ed25519 and ML-DSA alone, 0.1.0 included,
+  cannot read the ring once it holds an RS256 key in any state. Going back to
+  such a version takes a rotation to another algorithm, and a ring with no
+  RS256 key left (ADR-0027, "Rolling over between algorithms").
+- **Making an RSA key takes time** (D125): 0.13 s to 0.88 s over 60 keys in a
+  release build on one development machine, typically 0.3 s. It runs on tokio's
+  blocking pool, so it holds no async worker. A
+  request that needs a new key waits for it: the first on an empty store, and
+  one in each rotation period, which makes the Next key. Requests that wait
+  together on one handle share one generation, and a request that gives up
+  leaves it running for the next. A compromise rotation starts one of its
+  own, which can run beside an earlier one.
 - **The header's size grows with the token's scopes.** The whole
   `Authorization` line, in bytes, for a client's token:
 
-  | Scope | Ed25519 | ML-DSA-65 | ML-DSA-87 |
-  |---|---|---|---|
-  | 10 bytes | 484 | 4,815 | 6,573 |
-  | 64 workspaces, 1,599 bytes | 2,602 | 6,933 | 8,691, refused |
-  | 3,199 bytes | 4,736 | 9,067, refused | 10,825, refused |
+  | Scope | Ed25519 | RS256 | ML-DSA-65 | ML-DSA-87 |
+  |---|---|---|---|---|
+  | 10 bytes | 484 | 910 | 4,815 | 6,573 |
+  | 64 workspaces, 1,599 bytes | 2,602 | 3,028 | 6,933 | 8,691, refused |
+  | 3,199 bytes | 4,736 | 5,162 | 9,067, refused | 10,825, refused |
 
   The 64 workspaces are `workspace:000:notes:read` to
   `workspace:063:notes:read`; certificate binding adds about 87 bytes.
   "Refused" is by nginx 1.28.3 on its defaults, over loopback, with a 400
-  before the request reached the API. Envoy 1.39.6 on its default header
-  limit, over loopback and HTTP/1.1, passed a line of every size in the
-  table. It took one of up to 61,385 bytes with only `Host` and
-  `Connection` beside it, and answered 431 above that; a request's other
+  before the request reached the API. The RS256 column is computed, 426
+  bytes more than Ed25519's, a difference a test measures on real tokens
+  (`src/issuer/rs256.rs`); neither proxy was run with it. Envoy 1.39.6 on its
+  default header limit, over loopback and HTTP/1.1, passed a line of every
+  other size in the table. It took one of up to 61,385 bytes with only `Host`
+  and `Connection` beside it, and answered 431 above that; a request's other
   headers count against the same limit. No other proxy was tested, so test
   the ones on your path. The number of scopes alone doesn't say whether a
   token fits. To measure without logging the token, log only this number
@@ -1074,7 +1091,9 @@ ADR-0014 records this.
 - **The published key set** (`GET {issuer}/jwks`) holds the public half
   of every Next, Current and Retired key, with `use` `sig`, `alg` and
   `kid`: for an Ed25519 key `kty` `OKP`, `crv` `Ed25519` and `x`, never
-  `d`; for an ML-DSA key `kty` `AKP` and `pub` (RFC 9964), never `priv`.
+  `d`; for an ML-DSA key `kty` `AKP` and `pub` (RFC 9964), never `priv`;
+  for an RS256 key `kty` `RSA`, `n` and `e`, never `d` or another private
+  member.
   In normal rotation
   (periods longer than the Retired window) it holds up to three keys: the
   Retired one tokens may still carry, the Current one, and the Next one.
@@ -1139,9 +1158,13 @@ ADR-0014 records this.
   refresh period, so a client that honours it holds no older set than
   the instance serves. The 500 carries `no-store`.
 - **Key material**: the ring stores each private key as its 32-byte
-  seed. An Ed25519 key is stored with `seed` and no `alg`; an ML-DSA key
-  with `alg` and `ml_dsa_seed`, so a version that knows Ed25519 alone
-  fails to read the ring rather than misreading the key (ADR-0027 D117).
+  seed, and an RS256 one as a PKCS#8 document. An Ed25519 key is stored with
+  `seed` and no `alg`; an ML-DSA key with `alg` and `ml_dsa_seed`, so a
+  version that knows Ed25519 alone fails to read the ring rather than
+  misreading the key (ADR-0027 D117). An RS256 key is stored with `alg` and
+  `rsa_pkcs8`, which any earlier
+  version refuses in the same way (D124); a key that isn't RSA of 3,072 bits
+  is refused when it is read.
   Generating an Ed25519 key moves the PKCS#8 wrapper `ed25519_pem` from
   `tests/common/fake_idp.rs` into `src`: a seed from the OS random number
   generator (RFC 8725 section 3.5) behind the fixed
@@ -1168,8 +1191,9 @@ ADR-0014 records this.
   instances racing write one ring; the loser uses the ring that won. The
   host may also rotate at once (`rotate_signing_key(compromised)`, new);
   with `compromised` every key in the ring is dropped, Current, Next and
-  Retired, since a compromise yields every seed in it, and a new key
-  becomes Current (ADR-0014).
+  Retired, since a compromise yields every private key in it, and a new
+  key becomes Current (ADR-0014). A key the same handle began before that
+  call, and writes while it runs, is dropped too (ADR-0027 D125).
   Because every signing starts from `load()`, an instance other than the
   one the host called signs with the new key from its next issuance; it
   does not wait for its own clock rule.
@@ -2130,11 +2154,11 @@ that bear on it. A row with no test yet is marked open.
 | §2.8 cross-JWT confusion | see §3.11 and §3.12 | as there |
 | §2.9 indirect attacks on the server | see §3.10 | as there |
 | §2.3 to §2.5, §3.6 (encryption) | not applicable: janiform neither issues nor reads encrypted JWTs | none needed |
-| §3.1 algorithm verification | janiform's own tokens: the key is found by `kid`, which must be there, and `alg` must be one that key accepts: `EdDSA` or `Ed25519` (RFC 9864) for an Ed25519 key, its own name for an ML-DSA one (RFC 9964). An external server's: the header `alg` must be in `ASYMMETRIC_ALGS`, or be `ML-DSA-65` or `ML-DSA-87`, and the key must fit it: an ML-DSA key fits only its own `alg`. An upstream ID token's must be in `ASYMMETRIC_ALGS`, which has no ML-DSA (ADR-0027 D119). `none` and every HMAC algorithm are refused whatever the key set holds (ADR-0010 check 1) | AGENTS.md invariants 11 and 34; `an_own_token_passes_exactly_when_its_kid_and_alg_fit_its_key`, `an_own_token_with_an_alg_no_key_accepts_never_reads_the_key_store` (`src/issuer/round_trip.rs`), `an_alg_of_another_algorithm_than_its_keys_is_refused` (`src/issuer/algorithms.rs`); `a_token_whose_alg_is_not_its_keys_is_refused_in_every_direction`, `an_id_token_signed_with_a_published_ml_dsa_key_is_refused_for_its_algorithm` (`tests/remote_ml_dsa.rs`); `an_hmac_token_is_refused_even_with_a_published_symmetric_key`, `a_symmetric_token_is_refused_even_when_advertised`; invariant 3 (`alg`) |
-| §3.2 appropriate algorithms | issuing: Ed25519, ML-DSA-65 or ML-DSA-87 (**Decided (D4)**, ADR-0014; ADR-0027 D114); validating: asymmetric only | invariant 1; `cargo deny check` in increment 1 |
+| §3.1 algorithm verification | janiform's own tokens: the key is found by `kid`, which must be there, and `alg` must be one that key accepts: `EdDSA` or `Ed25519` (RFC 9864) for an Ed25519 key, its own name for an ML-DSA one (RFC 9964), `RS256` alone for an RSA one, never `PS256`. An external server's: the header `alg` must be in `ASYMMETRIC_ALGS`, or be `ML-DSA-65` or `ML-DSA-87`, and the key must fit it: an ML-DSA key fits only its own `alg`. An upstream ID token's must be in `ASYMMETRIC_ALGS`, which has no ML-DSA (ADR-0027 D119). `none` and every HMAC algorithm are refused whatever the key set holds (ADR-0010 check 1) | AGENTS.md invariants 11 and 34; `an_own_token_passes_exactly_when_its_kid_and_alg_fit_its_key`, `an_own_token_with_an_alg_no_key_accepts_never_reads_the_key_store` (`src/issuer/round_trip.rs`), `an_alg_of_another_algorithm_than_its_keys_is_refused` (`src/issuer/algorithms.rs`), `only_an_rs256_signature_by_the_named_key_is_accepted` (`src/issuer/rs256.rs`); `a_token_whose_alg_is_not_its_keys_is_refused_in_every_direction`, `an_id_token_signed_with_a_published_ml_dsa_key_is_refused_for_its_algorithm` (`tests/remote_ml_dsa.rs`); `an_hmac_token_is_refused_even_with_a_published_symmetric_key`, `a_symmetric_token_is_refused_even_when_advertised`; invariant 3 (`alg`) |
+| §3.2 appropriate algorithms | issuing: Ed25519, ML-DSA-65, ML-DSA-87 or RS256 with a 3,072-bit key (**Decided (D4)**, ADR-0014; ADR-0027 D114); validating: asymmetric only | invariant 1; `cargo deny check` in increment 1 |
 | §3.3 validate all cryptographic operations | every signature is verified before a claim is read (the reject-only precheck's result is never used as claims); `cty` is refused, so there is no nested JWT whose inner signature could go unchecked; `crit` is refused (ADR-0010 check 2) | invariant 3 (one signature byte, unpublished key); `tests/bearer_model.rs` (`crit`, `cty`) |
 | §3.4 validate cryptographic inputs | EdDSA is verified with ed25519-dalek's `verify_strict`, which refuses small-order public keys and a small-order `R`. openidconnect 4.1.0 calls plain `verify` (`core/crypto.rs:149`), which accepts them; increment 1 switched janiform's own tokens (`src/bearer.rs`), and Ed25519 tokens of an upstream or an external server stay on openidconnect's Core types, which have no built-in strictness switch (D32) | increment 1, own tokens: `a_small_order_public_key_is_refused_though_plain_verify_accepts_it`, `a_small_order_r_is_refused_though_plain_verify_accepts_it` (`src/bearer.rs`); upstream tokens open |
-| §3.5 key entropy | signing key seeds come from the OS random number generator (ADR-0014) | open |
+| §3.5 key entropy | signing key seeds come from the OS random number generator (ADR-0014), and RSA keys from aws-lc-rs's key generation (ADR-0027 D124) | open |
 | §3.7 UTF-8 | nothing to choose: header and claims are read and written by `serde_json`, which accepts only UTF-8 | none needed |
 | §3.8 validate issuer and subject | `iss` is compared with the configured issuer, never read from the token into the principal; `sub` must be non-empty; `jf_idp` picks among configured upstreams only, and is ignored in external mode (**Decided (D1)**, ADR-0017) | invariants 3 and 24; ADR-0010's issuer and subject cases in `tests/bearer_model.rs`; the D1 proptests of increment 1 |
 | §3.9 use and validate audience | each token is issued for exactly one resource, compared verbatim (D7, ADR-0013); the validator requires `aud` to contain its resource | invariants 2 and 4; `tests/bearer_model.rs` (audience) |
@@ -2636,7 +2660,7 @@ mapped yet.
 | D1 | Which principal does an issued token name? | **Decided:** the same principal as the person's session (upstream subject and issuer, via a signed `jf_idp` claim naming a configured upstream); for service accounts `sub` = `client_id`, no `jf_idp`, no `client:` prefix; `jf_idp` ignored in external mode | ADR-0017 |
 | D2 | One store trait or two? | **Decided:** two, `GrantStore` and `SigningKeyStore`, with one compare-and-set vocabulary across both | ADR-0012 |
 | D3 | Where does the browser leg's state live? | **Decided:** in process, bounded, cookie-bound, like pending logins; codes and grants in the store, under admission caps. As built since: pending authorizations and pending logins in the pending store every instance shares, under a cap counted across the deployment (ADR-0021 D93, ADR-0024) | ADR-0012; ADR-0024 |
-| D4 | Signing algorithm | **Decided:** Ed25519 only, through openidconnect's existing signer. As built since: ML-DSA-65 for the first key of an empty ring, and ML-DSA-65, ML-DSA-87 or Ed25519 as the host selects for new keys (ADR-0027 D114 to D116) | ADR-0014; ADR-0027 |
+| D4 | Signing algorithm | **Decided:** Ed25519 only, through openidconnect's existing signer. As built since: ML-DSA-65 for the first key of an empty ring, and ML-DSA-65, ML-DSA-87, Ed25519 or RS256 as the host selects for new keys (ADR-0027 D114 to D116, D123) | ADR-0014; ADR-0027 |
 | D5 | Who rotates keys? | **Decided:** Janiform, lazily at issuance on the ring read from the store, compare-and-set; plus a host call for immediate rotation, seen by every instance's next issuance | ADR-0014 |
 | D6 | Default lifetimes | **Decided:** Access 5 min, code 120 s (D51; was 60 s), refresh 7 d, grant 30 d, rotation 6 h (as Dex's default), publish lead 1 h | Access tokens |
 | D7 | Resources per token | **Decided:** Exactly one; none or several refused with `invalid_target` | ADR-0013 |
