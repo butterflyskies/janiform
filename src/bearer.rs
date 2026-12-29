@@ -1014,7 +1014,8 @@ fn is_access_token_type(typ: &str) -> bool {
 /// Verifies `jws` with the one key of `set` that can: the key with its
 /// `kid`, or, with no `kid`, the only key there is for its algorithm. A key
 /// whose type, use or algorithm does not fit the token's algorithm does not
-/// count, so the key decides the algorithm (RFC 8725, section 3.1).
+/// count, so the key decides the algorithm (RFC 8725, section 3.1). Nor
+/// does an ML-DSA key whose `key_ops` leave out `verify`.
 ///
 /// A key openidconnect reads is used by its check, whose EdDSA is
 /// ed25519-dalek's plain `verify` (D32).

@@ -12,6 +12,7 @@
 //!
 //! [`Keys`]: crate::jwks::Keys
 
+use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
 
@@ -22,8 +23,8 @@ use openidconnect::{
     JsonWebKeyUse as _,
 };
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{IgnoredAny, MapAccess, Visitor};
-use serde::Deserialize;
+use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use crate::jwks::{FetchError, FetchedKeys};
 use crate::keys::{PublicMaterial, SigningAlgorithm};
@@ -139,6 +140,7 @@ impl<'c> AsyncHttpClient<'c> for KeepingBody<'_> {
 pub(crate) struct MlDsaKey {
     kid: Option<String>,
     key_use: Option<CoreJsonWebKeyUse>,
+    key_ops: Option<HashSet<String>>,
     material: PublicMaterial,
 }
 
@@ -148,9 +150,11 @@ impl MlDsaKey {
     }
 
     /// Whether the key may verify a signature made with `algorithm`: only
-    /// its own, and only when its `use`, if it has one, is signatures.
+    /// its own, and only when its `use`, if it has one, is signatures and its
+    /// `key_ops`, if it has them, hold `verify`.
     pub(crate) fn fits(&self, algorithm: SigningAlgorithm) -> bool {
         self.key_use.as_ref().is_none_or(|u| u.allows_signature())
+            && self.key_ops.as_ref().is_none_or(|o| o.contains("verify"))
             && self.material.algorithm() == algorithm
     }
 
@@ -169,6 +173,20 @@ struct Akp {
     kid: Option<String>,
     #[serde(rename = "use")]
     key_use: Option<CoreJsonWebKeyUse>,
+    #[serde(default, deserialize_with = "operations")]
+    key_ops: Option<HashSet<String>>,
+}
+
+/// `key_ops` where it is given: a list of strings, none given twice (RFC
+/// 7517, section 4.3). `null` is refused, not read as absent.
+fn operations<'de, D: Deserializer<'de>>(d: D) -> Result<Option<HashSet<String>>, D::Error> {
+    let given = Vec::<String>::deserialize(d)?;
+    let count = given.len();
+    let operations: HashSet<_> = given.into_iter().collect();
+    if operations.len() < count {
+        return Err(D::Error::custom("an operation given twice"));
+    }
+    Ok(Some(operations))
 }
 
 impl TryFrom<Akp> for MlDsaKey {
@@ -185,6 +203,7 @@ impl TryFrom<Akp> for MlDsaKey {
         Ok(Self {
             kid: jwk.kid,
             key_use: jwk.key_use,
+            key_ops: jwk.key_ops,
             material: PublicMaterial::ml_dsa(algorithm, public)
                 .ok_or("pub is not as long as the algorithm's keys")?,
         })
@@ -226,7 +245,7 @@ fn ml_dsa_keys(body: &[u8]) -> Vec<MlDsaKey> {
 /// itself, so it still sees one given twice.
 fn object<'de, D, T>(d: D) -> Result<T, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
     struct Visit<T>(PhantomData<T>);
@@ -269,10 +288,14 @@ mod tests {
         let one = vec![Some(key.kid().to_string())];
         assert_eq!(kids(format!(r#"{{"keys":[{jwk}]}}"#)), one);
         assert_eq!(kids(format!(r#"{{"keys":[{jwk}]}} trailing"#)), one);
+        let once = format!(r#"{{"keys":[{{"key_ops":["verify"],{members}]}}"#);
+        assert_eq!(kids(once), one);
         for twice in [
             r#""alg":"ML-DSA-65""#,
             r#""alg":"ML-DSA-87""#,
             r#""kid":"x""#,
+            r#""key_ops":["verify"],"key_ops":["verify"]"#,
+            r#""key_ops":["sign"],"key_ops":["verify"]"#,
             r#""pub":"""#,
             r#""\u0070ub":"""#,
         ] {

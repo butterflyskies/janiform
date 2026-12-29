@@ -310,9 +310,13 @@ fn edited(jwk: &Value, member: &str, value: Option<Value>) -> Value {
 }
 
 /// The values of `key`'s members, with no names, in the order janiform
-/// declares the ones it reads.
-fn positional(key: &MlDsaKey) -> Value {
-    json!(["AKP", key.alg(), b64(key.public()), key.kid(), "sig"])
+/// declares the ones it reads: without the last, `key_ops`, and with it.
+fn positional(key: &MlDsaKey) -> [Value; 2] {
+    let (alg, public, kid) = (key.alg(), b64(key.public()), key.kid());
+    [
+        json!(["AKP", alg, public, kid, "sig"]),
+        json!(["AKP", alg, public, kid, "sig", ["verify"]]),
+    ]
 }
 
 /// An `AKP` key that isn't one janiform can use is left out, as a key
@@ -357,13 +361,48 @@ async fn an_akp_key_that_is_not_well_formed_is_skipped() {
             ("pub in the standard alphabet", "pub", Some(json!(standard))),
             ("kid a number", "kid", Some(json!(7))),
             ("use a number", "use", Some(json!(7))),
+            ("key_ops null", "key_ops", Some(json!(null))),
+            ("key_ops a string", "key_ops", Some(json!("verify"))),
+            ("key_ops a number", "key_ops", Some(json!(7))),
+            (
+                "key_ops an object",
+                "key_ops",
+                Some(json!({ "verify": true })),
+            ),
+            (
+                "key_ops with a number",
+                "key_ops",
+                Some(json!(["verify", 7])),
+            ),
+            (
+                "key_ops with null",
+                "key_ops",
+                Some(json!(["verify", null])),
+            ),
+            (
+                "key_ops with verify twice",
+                "key_ops",
+                Some(json!(["verify", "verify"])),
+            ),
+            (
+                "key_ops with sign twice",
+                "key_ops",
+                Some(json!(["verify", "sign", "sign"])),
+            ),
+            (
+                "key_ops with sign twice and no verify",
+                "key_ops",
+                Some(json!(["sign", "sign"])),
+            ),
         ];
         let edits = edits.map(|(what, member, value)| (what, edited(&jwk, member, value)));
+        let [five, six] = positional(&bad);
         let whole = [
             ("an ML-DSA-44 key", smaller.jwk()),
             ("a string", json!("AKP")),
             ("null", json!(null)),
-            ("a list of its members' values", positional(&bad)),
+            ("a list of its members' values", five),
+            ("a list of its members' values, key_ops too", six),
         ];
         for (what, bad_jwk) in edits.into_iter().chain(whole) {
             let what = format!("{alg}, {what}");
@@ -392,8 +431,8 @@ async fn an_akp_key_that_is_not_well_formed_is_skipped() {
 async fn a_list_beside_a_key_is_not_a_second_key_at_discovery_or_at_a_refetch() {
     for alg in ALGS {
         let good = MlDsaKey::new(alg, "good");
-        let list = positional(&MlDsaKey::new(alg, "list"));
-        let r = reader(vec![list, good.jwk()]).await;
+        let [five, six] = positional(&MlDsaKey::new(alg, "list"));
+        let r = reader(vec![five, good.jwk(), six]).await;
         let no_kid = r.token(&header(alg, None), &good);
         r.is_user(r.rs.bearer(&no_kid).await, alg);
         assert_eq!(r.reads(), 1, "{alg}");
@@ -427,6 +466,55 @@ async fn an_ml_dsa_key_for_another_use_does_not_verify() {
         r.is_user(r.rs.bearer(&no_kid).await, key_use);
         assert_eq!(r.refusal(&r.good(&other)).await, "no_key", "{key_use:?}");
         assert_eq!(r.reads(), 1, "{key_use:?}");
+    }
+}
+
+/// A key's `key_ops`, where given, must hold `verify` (RFC 7517, section
+/// 4.3), and its `use` must allow signatures as well: neither stands in for
+/// the other. A key that either rules out is still a key of the set.
+#[tokio::test]
+async fn an_ml_dsa_key_whose_key_ops_leave_out_verify_does_not_verify() {
+    for alg in ALGS {
+        let good = MlDsaKey::new(alg, "good");
+        let other = MlDsaKey::new(alg, "other");
+        let jwk = |key_use: Option<&str>, ops: Value| {
+            let jwk = edited(&other.jwk(), "use", key_use.map(|u| json!(u)));
+            edited(&jwk, "key_ops", Some(ops))
+        };
+        let (verify, sign) = (json!(["verify"]), json!(["sign"]));
+        let both = json!(["sign", "verify"]);
+        for allowed in [
+            jwk(None, verify.clone()),
+            jwk(None, both.clone()),
+            jwk(Some("sig"), verify.clone()),
+            jwk(Some("sig"), both),
+        ] {
+            let what = format!("{alg}, {} {}", allowed["use"], allowed["key_ops"]);
+            let r = reader(vec![allowed]).await;
+            r.is_user(r.rs.bearer(&r.good(&other)).await, &what);
+            let no_kid = r.token(&header(alg, None), &other);
+            r.is_user(r.rs.bearer(&no_kid).await, &what);
+            assert_eq!(r.reads(), 1, "{what}");
+        }
+        for ruled_out in [
+            jwk(None, sign.clone()),
+            jwk(None, json!([])),
+            jwk(Some("sig"), sign),
+            jwk(Some("enc"), verify),
+        ] {
+            let what = format!("{alg}, {} {}", ruled_out["use"], ruled_out["key_ops"]);
+            let r = reader(vec![ruled_out.clone(), good.jwk()]).await;
+            r.is_user(r.rs.bearer(&r.good(&good)).await, &what);
+            let no_kid = r.token(&header(alg, None), &good);
+            r.is_user(r.rs.bearer(&no_kid).await, &what);
+            assert_eq!(r.refusal(&r.good(&other)).await, "no_key", "{what}");
+            assert_eq!(r.reads(), 1, "{what}");
+
+            let alone = reader(vec![ruled_out]).await;
+            let no_kid = alone.token(&header(alg, None), &other);
+            assert_eq!(alone.refusal(&no_kid).await, "no_key", "{what}");
+            assert_eq!(alone.reads(), 1, "{what}");
+        }
     }
 }
 
