@@ -17,7 +17,9 @@
 //!    by a redirect (RFC 6749, section 4.1.2.1).
 //!
 //! From here a refusal redirects to that URI with `error`, the request's
-//! `state` verbatim and `iss` (RFC 9207):
+//! `state` verbatim and `iss` (RFC 9207); for a client registered by
+//! metadata document it is the error page, 400, instead (invariant 36,
+//! #289):
 //!
 //! - no parameter given twice, but `resource` (RFC 6749, section 3.1;
 //!   `invalid_request`);
@@ -776,7 +778,20 @@ pub(crate) async fn authorize(
         return error_page(StatusCode::BAD_REQUEST);
     }
     let refuse = |error: &str| {
-        tracing::debug!(error, "authorize: refused");
+        tracing::debug!(
+            error,
+            client_id = %crate::cimd::loggable(client_id),
+            "authorize: refused"
+        );
+        // Nobody vouched for a document client's address: whoever owns the
+        // `client_id` URL wrote it. A redirect here would let a link that
+        // starts with this host's name land anywhere, with nobody signed in
+        // and no page shown (RFC 9700, section 4.11.2; #289). A live
+        // session changes nothing: a redirect only for the signed-in would
+        // tell the address's owner who is.
+        if document.is_some() {
+            return error_page(StatusCode::BAD_REQUEST);
+        }
         error_redirect(&e, redirect, state, error)
     };
     if !q.twice.is_empty() {

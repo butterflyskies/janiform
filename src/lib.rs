@@ -503,6 +503,14 @@ impl Janiform {
     /// [`Janiform::with_authorization_server`]: `compose` checks the
     /// ceiling against the server it is given last.
     ///
+    /// A request such a client gets wrong is answered at `/authorize` on
+    /// janiform's error page, never by a redirect to the client: its
+    /// address is only what the document's owner published. The reason goes
+    /// to `tracing`. For a request whose document, redirect address and
+    /// `state` length were accepted, it is at `debug`, message `authorize:
+    /// refused`, with the `error` and the `client_id`; each of those three
+    /// is refused earlier, with a message of its own.
+    ///
     /// # Errors
     ///
     /// [`ConfigError::ZeroSizeCap`] for a

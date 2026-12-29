@@ -974,22 +974,17 @@ async fn scope_ceiling_not_widened_by_document() {
         .get(&f.router, &authorize(CIMD, CB, MCP, Some("notes:read")))
         .await;
     assert!(is_consent_route(&a), "{} {:?}", a.status, a.location());
-    for (scope, resource, want) in [
-        (Some("calendar:read"), MCP, "invalid_scope"),
-        (Some("notes:write"), MCP, "invalid_scope"),
-        (None, FILES, "invalid_target"),
+    for (scope, resource) in [
+        (Some("calendar:read"), MCP),
+        (Some("notes:write"), MCP),
+        (None, FILES),
     ] {
         let a = b
             .get(&f.router, &authorize(CIMD, CB, resource, scope))
             .await;
-        let loc = a.location().unwrap_or_default();
-        assert!(
-            loc.starts_with(&format!("{CB}?")),
-            "{scope:?} {resource}: {loc}"
-        );
         assert_eq!(
-            params(loc).get("error").map(String::as_str),
-            Some(want),
+            (a.status, a.location()),
+            (StatusCode::BAD_REQUEST, None),
             "{scope:?} {resource}"
         );
     }
@@ -1012,13 +1007,94 @@ async fn scope_ceiling_not_widened_by_document() {
     serve(&f, CIMD, "Notes", &[CB]);
     let mut b = Browser::signed_in(&f, ALICE).await;
     let a = b.get(&f.router, &authorize(CIMD, CB, MCP, None)).await;
-    assert_eq!(
-        params(a.location().unwrap_or_default())
-            .get("error")
-            .map(String::as_str),
-        Some("invalid_target")
-    );
+    assert_eq!((a.status, a.location()), (StatusCode::BAD_REQUEST, None));
     assert_eq!(f.fake.calls(CIMD), 1);
+}
+
+/// Every refusal of `/authorize` after the redirect URI matches, for a
+/// client registered by metadata document: janiform's error page, never a
+/// redirect to an address nobody at this host has seen (#289; RFC 9700,
+/// section 4.11.2), and the same page with a session as without, so the
+/// answer doesn't tell the address's owner who is signed in. The
+/// pre-registered client's same request still redirects with its error.
+#[tokio::test]
+async fn a_document_client_gets_no_redirect_before_sign_in() {
+    let f = host(Opts::default()).await;
+    let (id, uri) = ("https://evil.example/c", "https://evil.example/landing");
+    serve(&f, id, "Notes", &[uri]);
+    let ch = challenge(VERIFIER);
+    // Each request breaks one rule and keeps those checked before it.
+    let requests = |client: &str, redirect: &str| {
+        let base = |more: &[(&str, &str)]| {
+            let mut q = vec![("client_id", client), ("redirect_uri", redirect)];
+            q.extend_from_slice(more);
+            format!("/oauth/authorize?{}", encode(&q))
+        };
+        let code = ("response_type", "code");
+        let pkce = [
+            ("code_challenge", ch.as_str()),
+            ("code_challenge_method", "S256"),
+        ];
+        [
+            ("unsupported_response_type", base(&[])),
+            (
+                "invalid_request",
+                base(&[code, ("scope", "a"), ("scope", "b")]),
+            ),
+            ("invalid_request", base(&[code])),
+            ("invalid_target", base(&[code, pkce[0], pkce[1]])),
+            (
+                "invalid_target",
+                base(&[
+                    code,
+                    pkce[0],
+                    pkce[1],
+                    ("resource", "https://other.example/"),
+                ]),
+            ),
+            (
+                "invalid_scope",
+                base(&[
+                    code,
+                    pkce[0],
+                    pkce[1],
+                    ("resource", MCP),
+                    ("scope", "undeclared"),
+                ]),
+            ),
+        ]
+    };
+    for signed_in in [false, true] {
+        let mut b = if signed_in {
+            Browser::signed_in(&f, ALICE).await
+        } else {
+            Browser::default()
+        };
+        for (error, path) in requests(id, uri) {
+            let a = b.get(&f.router, &path).await;
+            assert_eq!(
+                (a.status, a.location()),
+                (StatusCode::BAD_REQUEST, None),
+                "signed in: {signed_in}, {error}"
+            );
+        }
+        // Control: the document resolves and its address is accepted, so the
+        // refusals above are each request's own.
+        if signed_in {
+            let a = b.get(&f.router, &authorize(id, uri, MCP, None)).await;
+            assert!(is_consent_route(&a), "{} {:?}", a.status, a.location());
+        }
+        for (error, path) in requests(WEB, WEB_CB) {
+            let a = b.get(&f.router, &path).await;
+            assert_eq!(
+                params(a.location().unwrap_or_default())
+                    .get("error")
+                    .map(String::as_str),
+                Some(error),
+                "control, signed in: {signed_in}"
+            );
+        }
+    }
 }
 
 #[test]

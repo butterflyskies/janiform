@@ -354,7 +354,9 @@ refused on the same error page, before any later check, so it is
 neither stored in the pending table nor echoed in a redirect.
 
 From here on, a refusal redirects to that URI with `error`, the request's
-`state` verbatim, and `iss` (RFC 9207 section 2):
+`state` verbatim, and `iss` (RFC 9207 section 2). For a client registered
+by metadata document it is janiform's error page instead, 400, whether or
+not a session is live (invariant 36; janiform#289):
 
 3. `response_type` is `code`; otherwise `unsupported_response_type`.
 4. `code_challenge` is present, is 43 base64url characters, and
@@ -1896,7 +1898,13 @@ module doc.
 36. At `/authorize`, a fetch or validation failure answers janiform's
     error page, 400, or 503 for a transient failure or an instance over
     its fetch bounds, never a redirect (invariant 14). The redirect URI
-    must be one of the document's, matched as D16 says. The consent page
+    must be one of the document's, matched as D16 says. Every later refusal
+    of the request at `/authorize` is the error page too: the URI is only
+    what the owner of the `client_id` URL published, so a redirect there
+    waits for a person to have signed in and answered the consent page
+    (RFC 9700, section 4.11.2; janiform#289). The answer is the same with
+    a live session, so it tells that owner nothing about who is signed in.
+    The consent page
     and the consent answer use the client as validated at `/authorize`,
     held with the pending authorization, never a later cache read.
 37. (tier 1) A CIMD client sees the consent page at every authorization
@@ -2122,9 +2130,12 @@ that bear on it. A row with no test yet is marked open.
   remote validator, or past a stale list's deadline, they live until
   `exp`.
 - **Open redirect.** Exact redirect matching (14); errors before the
-  redirect is trusted go to janiform's own page; the upstream login's
-  continuation is an id janiform holds, never a URL (D17); no
-  `return_to`.
+  redirect is trusted go to janiform's own page, and for a client
+  registered by metadata document so does every refusal at `/authorize`
+  (36); the upstream login's continuation is an id janiform holds, never
+  a URL (D17); no `return_to`. What stays: a person who signs in and
+  denies such a client is sent to its address with `access_denied`, after
+  a page that shows where the client is from.
 - **Consent bypass.** Login CSRF into consent, a forged consent `POST`,
   clickjacking the allow button, or a `GET` that issues a code: the
   origin check, the cookie-bound form token, single use, the frame

@@ -604,6 +604,11 @@ The first public release, on crates.io.
   no default, whatever its document claims (D55), and the document size
   cap, `DEFAULT_MAX_DOCUMENT_BYTES`, 5,120 bytes (D60); a cap of zero
   is refused with `ConfigError::ZeroSizeCap`. With it on:
+  - A document client's faulty request at `/authorize` gets janiform's
+    error page, 400, never a redirect to the client with an `error`, so a
+    link to `/authorize` can't send people to an address only the
+    document's owner has vouched for (#289). A pre-registered client's
+    errors redirect as before.
   - At `/authorize`, a `client_id` that names no pre-registered client
     (a pre-registered one always wins, D71) and is an `https` URL with a
     path, no userinfo, query, fragment or dot segment, written as it
