@@ -45,7 +45,7 @@
 //! - 26, the audit `Reject` before issuance unfinished (`26-reject-unfinished`): `return finish(status.into_response());` became `return status.into_response();` in `src/token.rs`, so no `no-store` and no CORS;
 //! - 13, a grant store failure named (`13-store-named`): the `grant_store` 500's `StatusCode::INTERNAL_SERVER_ERROR.into_response()` became `(StatusCode::INTERNAL_SERVER_ERROR, "grant store backend failed: the test store is down").into_response()` in `src/token.rs`;
 //! - the issuance failure's tag (`issue-tag`): `Outcome::Error(err.reason())` became `Outcome::Error("key_store")` in `src/token.rs`;
-//! - the issuance failure's tag, each variant's own (`issue-tag-random`): in `IssueError::reason` in `src/issuer.rs`, `=> "random"` became `=> "not_configured"`; killed by `each_issuance_failure_has_its_documented_tag` in `src/issuer.rs`.
+//! - the issuance failure's tag, each variant's own (`issue-tag-random`): in `SigningKeyError::reason` in `src/issuer.rs`, `=> "random"` became `=> "not_configured"`; killed by `each_issuance_failure_has_its_documented_tag` in `src/issuer.rs`.
 
 mod common;
 

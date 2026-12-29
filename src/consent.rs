@@ -673,7 +673,7 @@ async fn resolve_client<'e>(
 /// its id whole (invariant 42). A failed write undoes nothing; the host's
 /// [`crate::OnAuditFailure`] decides the answer, its `Reject` status in
 /// place of the error page. A store failure is audited as an error event
-/// alone, as `revoke_subject`'s is.
+/// alone, with no record, unlike `revoke_subject`'s.
 async fn revoke_changed_client(e: &Endpoint, client_id: &str) -> Result<(), Box<Response>> {
     let now = e.clock.now();
     let client = crate::cimd::loggable(client_id);

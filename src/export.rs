@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::audit::{
-    Actor, ActorEvidence, AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord,
+    write_act, Actor, ActorEvidence, AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord,
 };
 use crate::grants::{GrantExport, GrantStoreError, StoreImport};
 use crate::keys::{CompareAndSet, KeyRing, KeyState, KeyStoreError, SigningAlgorithm};
@@ -583,7 +583,7 @@ impl Janiform {
             );
             rec.reason = reason;
             rec.export = contents.cloned();
-            let written = sink.write(rec).await;
+            let written = write_act(&**sink, rec).await;
             let export = read?;
             written.map_err(ExportError::AuditUnacknowledged)?;
             return Ok(export);
@@ -751,7 +751,7 @@ impl Janiform {
                 );
                 rec.reason = reason;
                 rec.export = Some(contents);
-                sink.write(rec).await
+                write_act(&**sink, rec).await
             }
             AuditMode::DiagnosticOnly => Ok(()),
         };

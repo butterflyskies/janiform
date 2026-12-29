@@ -1619,7 +1619,9 @@ login. Write order, so that `Reject` can always prevent what it rejects
   keep a grant alive. `Revoke` records `/revoke` and the handle's
   `revoke_subject` call (D27). The latter is not an HTTP route: its
   write follows the revocation and a failed write is returned to the
-  host, never undoing it. The handle has no `revoke_grant`: a direct
+  host, never undoing it. When the grant store fails, each writes an
+  `Error` record tagged `grant_store`, and `revoke_subject` returns the
+  store's error whether or not that record was acknowledged. The handle has no `revoke_grant`: a direct
   `GrantStore::revoke_grant` call writes no audit record and reaches
   this instance's validator only on its next poll (the runbook,
   [Revoke one OAuth grant](runbooks/multi-instance.md#revoke-one-oauth-grant)).
@@ -1630,7 +1632,9 @@ Refusals are audited with stable reason tags (`invalid_client`,
 `invalid_grant`, `invalid_scope`, `invalid_target`, `code_reused`,
 `refresh_reused`, `consent_forged`, `pending_expired`, `auth_stale` (D18a), ...), which hosts
 will match on (AGENTS.md invariant 12). Key rotation is logged at `info`
-with counts and the generation, not audited (ADR-0014).
+with counts and the generation. A lazy rotation is not audited
+(ADR-0014); the host's own, `rotate_signing_key`, writes a
+`RotateSigningKey` record, `Ok` or `Error` (ADR-0020 D85, D86).
 
 ## Security invariants
 

@@ -53,6 +53,18 @@ pub enum SigningKeyError {
     Contended,
 }
 
+impl SigningKeyError {
+    /// The stable reason tag of the `Error` record a failed rotation or a
+    /// failed issuance writes.
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            SigningKeyError::Store(_) | SigningKeyError::Contended => "key_store",
+            SigningKeyError::Random(_) => "random",
+            SigningKeyError::NotConfigured => "not_configured",
+        }
+    }
+}
+
 /// A rotation that happened ([`crate::Janiform::rotate_signing_key`]).
 /// It is a success whatever became of its audit record: the record follows
 /// the rotation and never undoes it (ADR-0020 D86), and an error here would
@@ -548,9 +560,7 @@ impl IssueError {
     /// tags mark a broken invariant, not a refusal.
     pub(crate) fn reason(&self) -> &'static str {
         match self {
-            IssueError::Keys(SigningKeyError::Store(_) | SigningKeyError::Contended) => "key_store",
-            IssueError::Keys(SigningKeyError::Random(_)) => "random",
-            IssueError::Keys(SigningKeyError::NotConfigured) => "not_configured",
+            IssueError::Keys(err) => err.reason(),
             IssueError::Clock => "clock",
             IssueError::Expired => "expired",
             IssueError::UnknownResource => "unknown_resource",

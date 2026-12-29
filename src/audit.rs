@@ -60,11 +60,15 @@ pub enum AuditPoint {
     /// host's own [`crate::Janiform::revoke_subject`], and `GET
     /// {issuer}/authorize` revoking every grant of a client whose metadata
     /// document names another `client_id` (D74). It is written after the
-    /// revocation, so a failing sink cannot keep a grant alive.
+    /// revocation, so a failing sink cannot keep a grant alive. When the
+    /// grant store fails, `POST {issuer}/revoke` and `revoke_subject` write
+    /// it with outcome `Error` and reason `grant_store`.
     Revoke,
     /// The host's own rotation of the authorization server's signing key,
     /// [`crate::Janiform::rotate_signing_key`] (ADR-0014; ADR-0020 D86).
-    /// It is written after the rotation, so a failing sink cannot undo it.
+    /// Written after the rotation with outcome `Ok`, so a failing sink
+    /// cannot undo it, or with outcome `Error` and reason `key_store` or
+    /// `random` when the rotation failed.
     RotateSigningKey,
     /// The host's own ending of every session of one person,
     /// [`crate::Janiform::end_sessions`] (janiform#126; ADR-0020 D85,
@@ -298,6 +302,18 @@ impl AuditRecord {
     }
 }
 
+/// Writes the record of a host's own act, logging a write the sink did not
+/// acknowledge: when the act failed too, the host gets the act's error and
+/// the log is the only sign of the lost record.
+pub(crate) async fn write_act(sink: &dyn AuditSink, rec: AuditRecord) -> Result<(), AuditError> {
+    let point = rec.point;
+    let written = sink.write(rec).await;
+    if written.is_err() {
+        tracing::warn!(operation = "write", point = ?point, "audit write failed");
+    }
+    written
+}
+
 /// An audit write was not acknowledged.
 ///
 /// When a write returns this error, janiform logs a static message whose
@@ -359,7 +375,9 @@ pub trait AuditSink: Send + Sync + 'static {
 /// revocation made over HTTP ([`AuditPoint::Revoke`]: `POST /revoke`, and
 /// `GET /authorize` revoking a client's grants). A host's own
 /// `revoke_subject` and `rotate_signing_key` are not HTTP routes and do
-/// not consult it: a failed write is their own `AuditUnacknowledged`. The
+/// not consult it: once the act has happened, a failed write is
+/// [`crate::RevokeError::AuditUnacknowledged`] or [`crate::Rotated::audit`],
+/// and when the act failed, its own error is what the host gets. The
 /// principal layer only reads an existing session and is not an audit
 /// point. A check does not consult it: an Allow whose write failed is an
 /// error, and a Deny is returned with the failed write.

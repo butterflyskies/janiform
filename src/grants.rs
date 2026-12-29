@@ -476,12 +476,16 @@ pub enum RevokeError {
     #[error("no authorization server is configured")]
     NotConfigured,
     /// The grant store failed: whether the revocation happened is unknown,
-    /// and the host should call again.
+    /// and the host should call again. The call's `Revoke` record, outcome
+    /// `Error`, was written under [`crate::AuditMode::Required`], whether
+    /// or not the sink acknowledged it.
     #[error("grant store failed")]
     Store(#[source] GrantStoreError),
     /// The revocation happened, and its `Revoke` record was not
     /// acknowledged under [`crate::AuditMode::Required`]. The write follows
-    /// the revocation and never undoes it (D27).
+    /// the revocation and never undoes it (D27). It is no reason to call
+    /// again: a second call advances the subject's generation again, so it
+    /// also revokes a grant from a sign-in made in between.
     #[error("the revocation happened, and its audit record was not acknowledged")]
     AuditUnacknowledged(#[source] crate::audit::AuditError),
 }

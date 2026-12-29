@@ -394,6 +394,29 @@ pub async fn host_stale(known: &[Known], stale: StaleRevocations) -> Host {
     }
 }
 
+/// A handle at [`t0`] on any key store, with no client, no routes and no
+/// validator, for a test of the host's own calls on it.
+pub fn handle_on(audit: AuditMode, keys: Arc<dyn SigningKeyStore>) -> Janiform {
+    Janiform::new(
+        Config {
+            provider: ProviderConfig::new(UPSTREAM, "app", REDIRECT),
+            session_ttl: Duration::from_secs(3600),
+        },
+        Arc::new(MemorySessionStore::default()),
+        audit,
+    )
+    .unwrap()
+    .with_clock(Arc::new(ManualClock::new(t0())))
+    .with_authorization_server(
+        AuthorizationServerConfig::new(ISSUER, RESOURCES),
+        scopes(),
+        Clients::new([]).unwrap(),
+        Arc::new(MemoryGrantStore::default()),
+        keys,
+    )
+    .unwrap()
+}
+
 /// The router of a host at [`t0`] on any key store and grant store, such as
 /// the failing ones below.
 pub async fn router_on(

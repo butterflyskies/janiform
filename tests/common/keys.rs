@@ -1,5 +1,6 @@
 //! RSA, P-256 and ML-DSA signing keys for the bearer key selection tests
-//! (ADR-0010, ADR-0027), generated in the test, with their published forms.
+//! (ADR-0010, ADR-0027), generated in the test, with their published forms,
+//! and a stored signing key ring.
 
 #![allow(dead_code)] // each test binary uses a different part of this
 
@@ -206,4 +207,19 @@ pub fn compact(header: &Value, claims: &Value, sign: impl FnOnce(&[u8]) -> Vec<u
     );
     let sig = sign(input.as_bytes());
     format!("{input}.{}", b64(&sig))
+}
+
+/// A stored signing key ring at generation 1 whose one key, an Ed25519 one
+/// with seed bytes 1, is Current.
+pub fn one_key_ring() -> janiform::KeyRing {
+    let t = json!({ "secs_since_epoch": 2_000_000_000u64, "nanos_since_epoch": 0 });
+    serde_json::from_value(json!({
+        "generation": 1,
+        "keys": [{
+            "seed": b64(&[1; 32]),
+            "created_at": t,
+            "state": { "state": "current", "since": t },
+        }],
+    }))
+    .unwrap()
 }

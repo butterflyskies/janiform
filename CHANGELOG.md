@@ -1028,6 +1028,24 @@ The first public release, on crates.io.
   callback reports `outcome = "rejected"`, `reason = "audit_write"`, so the
   tracing stream and the sink agree about what the browser got.
 
+- A failed `Janiform::revoke_subject` or `Janiform::rotate_signing_key`
+  leaves an audit record (janiform#273; ADR-0020 D85, point 3). Under
+  `AuditMode::Required`, each call that reaches its store and fails writes
+  one record, outcome `Error`, with the act and the actor:
+  `AuditPoint::Revoke`, reason `grant_store`, with the person's subject
+  and issuer, or `AuditPoint::RotateSigningKey`, reason `key_store` or
+  `random`. The host still gets the act's own error, whether or not the
+  record was acknowledged, and `OnAuditFailure` is not consulted. An
+  `Error` record says that the call failed, not that nothing changed. A
+  failed rotation also emits a `janiform::audit` event, `outcome =
+  "error"`, with the reason.
+
+- A record of a host's own act (`revoke_subject`, `rotate_signing_key`,
+  `end_sessions`, `export`, `import`) that the sink does not acknowledge
+  is logged as `audit write failed`, with the audit point and without the
+  sink's text (janiform#273). When the act failed too, the host gets the
+  act's error, and until now the lost record left no sign.
+
 ### Breaks
 
 No release came before this one. These are for a host that built against
@@ -1182,12 +1200,13 @@ janiform from its repository, before `0.1.0`.
     `AuditRecord` by struct literal adds the three fields.
   - `AuditPoint` gains `RotateSigningKey`; a host that matches it
     exhaustively adds the arm. `rotate_signing_key` now answers
-    `Result<Rotated, SigningKeyError>`: once the key has rotated the call
-    succeeds, and `Rotated::audit` carries the record's write (`None`
+    `Result<Rotated, SigningKeyError>`: once the store has answered that the
+    key rotated the call succeeds, and `Rotated::audit` carries the record's write (`None`
     under `DiagnosticOnly`, `Some(Err(_))` when the sink did not
-    acknowledge it). A failed write is never an `Err`, so a host that
-    retries on `Err` never rotates a second time, which would rotate
-    away from the key the first call made.
+    acknowledge it). An audit failure alone is never an `Err`. A
+    `SigningKeyError::Store` can mean that the key has rotated all the
+    same, and a call again would then rotate away from the key the first
+    call made.
   - The `janiform::audit` events of `revoke_subject` carry `act`,
     `actor_evidence = "asserted"`, and `actor_subject` and
     `actor_issuer` for a person or `actor_host` for the host.

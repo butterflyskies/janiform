@@ -18,11 +18,26 @@ name, `actor`, and `actor_evidence`, an `ActorEvidence` that is
 `Resolved` until D88's router is built. A person's session id is a
 bearer secret and never reaches a record, so a recorded person's
 `session` is `None`. `rotate_signing_key` now writes a record, at
-`AuditPoint::RotateSigningKey`, and answers `Rotated` once the key has
-rotated, its `audit` carrying the write's outcome: a failed write is not
-an error, so no retry rotates twice. D85's other points for these two
-acts (a record of failure, the result carried in the error, the
-named-state forms) are not part of it.
+`AuditPoint::RotateSigningKey`, and answers `Rotated` once the store has
+answered that the key rotated, its `audit` carrying the write's outcome:
+an audit failure alone is never an error. A key store error can still
+mean that the key rotated.
+
+D85 point 3's record of failure is built for both acts (janiform#273).
+Under `AuditMode::Required`, a call that reaches its store and fails
+writes one record, outcome `Error`, naming the act and the actor:
+`revoke_subject` at `AuditPoint::Revoke` with reason `grant_store` and
+the person, `rotate_signing_key` at `AuditPoint::RotateSigningKey` with
+reason `key_store` (the store failed, or other writers won every
+attempt) or `random` (no key could be made), the tags a failed issuance
+has for the same errors. The host gets the act's own error whether or not
+the record was acknowledged. The record says that the call failed, not
+that nothing changed: a store can apply a write and still answer an error.
+A call on a handle with no authorization server reaches no store and
+writes nothing. `revoke_subject`'s documentation says, as point 4 asks,
+that `AuditUnacknowledged` is no reason to call again. D85's other points
+for these two acts (the result carried in `revoke_subject`'s error, the
+named-state forms) are not built.
 
 `end_sessions` as built (janiform#126): a third act on the handle, which
 ends every session of one person and needs no authorization server.
@@ -128,7 +143,8 @@ others extend it (janiform#91, comment 17454).
    sink that fails never undoes it (D27): the failure comes back as
    the act's own `AuditUnacknowledged` error, which **carries the
    act's result**, so the caller has nothing to retry for. A record of
-   failure is new: today a failed store write reaches `tracing` only.
+   failure was new here: `revoke_subject` and `rotate_signing_key`
+   write one since janiform#273 (see Status).
 4. **An act says whether it can be repeated.** There are two kinds.
    - *An act that moves to a named state* (revoke this grant, set
      these policies, end this session) is safe to repeat: the second

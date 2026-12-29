@@ -572,10 +572,11 @@ impl Janiform {
     /// Current, and the old Current key is retired, still published for one
     /// access token lifetime, or with `compromised` dropped, so tokens it
     /// signed stop verifying (ADR-0014). Every handle sharing the store
-    /// signs with the new key from its next issuance. This handle's own
-    /// validators, and the key set its `GET {issuer}/jwks` serves, take the
-    /// new ring at once; other instances' take it at their next reload or
-    /// refresh. A store with no key yet is left as it is.
+    /// signs with the new key from its next issuance. When the call answers
+    /// `Ok`, this handle's own validators, and the key set its `GET
+    /// {issuer}/jwks` serves, take the new ring at once; other instances'
+    /// take it at their next reload or refresh, and so do this handle's
+    /// after an error. A store with no key yet is left as it is.
     ///
     /// A new key has the algorithm
     /// [`AuthorizationServerConfig::with_signing_algorithm`] selects, and a
@@ -583,21 +584,37 @@ impl Janiform {
     /// before the change becomes Current first, and a second call reaches
     /// the new algorithm (ADR-0027 D116).
     ///
-    /// `actor` names who rotated (ADR-0020 D86). A `RotateSigningKey`
-    /// record follows the rotation, naming the act `rotate_signing_key`
-    /// and the actor as the host asserted it; a failed write never undoes
-    /// the rotation.
+    /// `actor` names who rotated (ADR-0020 D86). Under
+    /// [`AuditMode::Required`] the act is recorded whichever way it went
+    /// (D85, point 3): one `RotateSigningKey` record per call, naming the
+    /// act `rotate_signing_key` and the actor as the host asserted it. On
+    /// success it follows the rotation, outcome `Ok`, and a failed write
+    /// never undoes the rotation. On a failure it is outcome `Error`, with
+    /// reason `key_store` for [`SigningKeyError::Store`] and
+    /// [`SigningKeyError::Contended`], and `random` for
+    /// [`SigningKeyError::Random`]; the error is what the call returns,
+    /// whether or not the record was acknowledged. An `Error` record says
+    /// that the call failed, not that the key did not rotate.
     ///
     /// # Errors
     ///
     /// [`SigningKeyError::NotConfigured`] without
-    /// [`Janiform::with_authorization_server`]; [`SigningKeyError::Store`]
-    /// when the key store fails; [`SigningKeyError::Random`] when no key can
-    /// be made; [`SigningKeyError::Contended`] when other writers win every
-    /// attempt. An error means the key did not rotate.
+    /// [`Janiform::with_authorization_server`], which writes no record;
+    /// [`SigningKeyError::Store`] when the key store fails;
+    /// [`SigningKeyError::Random`] when no key can be made;
+    /// [`SigningKeyError::Contended`] when other writers win every attempt.
+    /// After `Random` or `Contended` this call has written nothing. After
+    /// `Store` it may have rotated the key: a store can apply a write and
+    /// still answer an error. This handle may then still accept tokens the old
+    /// key signed, and may still publish it, until its next reload or refresh.
+    /// A call again then rotates away from the key this one made, and with
+    /// `compromised` drops it. The Current key of the ring
+    /// [`SigningKeyStore::load`] answers, compared with the one from before
+    /// the call, says whether the key changed.
     ///
-    /// Once it has rotated, the answer is [`Rotated`], whatever became of
-    /// its record: `audit` is `Some(Err(_))` when the sink did not
+    /// Once the store has answered that it rotated, the answer is
+    /// [`Rotated`], whatever became of its record: `audit` is
+    /// `Some(Err(_))` when the sink did not
     /// acknowledge it. That is not a reason to call again: a second call
     /// rotates away from the key this one made, and with `compromised`
     /// drops it (ADR-0020 D85, point 4).
@@ -611,37 +628,60 @@ impl Janiform {
             .authorization_server
             .as_ref()
             .ok_or(SigningKeyError::NotConfigured)?;
-        if let Some(ring) = server.rotate(compromised, &self.clock).await? {
-            server.own_keys.take(&ring, &self.clock);
-        }
+        let rotated = server.rotate(compromised, &self.clock).await;
+        let (outcome, reason) = match &rotated {
+            Ok(ring) => {
+                if let Some(ring) = ring {
+                    server.own_keys.take(ring, &self.clock);
+                }
+                tracing::info!(
+                    target: "janiform::audit",
+                    point = "rotate_signing_key",
+                    outcome = "ok",
+                    act = ACT,
+                    actor_subject = actor.subject(),
+                    actor_issuer = actor.issuer(),
+                    actor_host = actor.host(),
+                    actor_evidence = ActorEvidence::Asserted.as_str(),
+                    compromised,
+                );
+                (AuditOutcome::Ok, None)
+            }
+            Err(err) => {
+                let reason = err.reason();
+                tracing::error!(
+                    target: "janiform::audit",
+                    point = "rotate_signing_key",
+                    outcome = "error",
+                    reason,
+                    act = ACT,
+                    actor_subject = actor.subject(),
+                    actor_issuer = actor.issuer(),
+                    actor_host = actor.host(),
+                    actor_evidence = ActorEvidence::Asserted.as_str(),
+                    compromised,
+                );
+                (AuditOutcome::Error, Some(reason))
+            }
+        };
         // Rotate, then write: the record follows the rotation and a failed
         // write never undoes it. Not an HTTP route, so no `OnAuditFailure`
         // is asked: the failure is the host's to see.
-        tracing::info!(
-            target: "janiform::audit",
-            point = "rotate_signing_key",
-            outcome = "ok",
-            act = ACT,
-            actor_subject = actor.subject(),
-            actor_issuer = actor.issuer(),
-            actor_host = actor.host(),
-            actor_evidence = ActorEvidence::Asserted.as_str(),
-            compromised,
-        );
         let audit = match &self.audit {
             AuditMode::Required { sink, .. } => {
-                let rec = AuditRecord::asserted_act(
+                let mut rec = AuditRecord::asserted_act(
                     AuditPoint::RotateSigningKey,
-                    AuditOutcome::Ok,
+                    outcome,
                     self.clock.now(),
                     ACT,
                     actor,
                 );
-                Some(sink.write(rec).await)
+                rec.reason = reason;
+                Some(audit::write_act(&**sink, rec).await)
             }
             AuditMode::DiagnosticOnly => None,
         };
-        Ok(Rotated { audit })
+        rotated.map(|_| Rotated { audit })
     }
 
     /// Revokes every grant of the principal `issuer` and `subject`, and
@@ -649,8 +689,9 @@ impl Janiform {
     /// store, for example when a person is deprovisioned (#25 increment 5;
     /// D12; invariant 45). It advances the subject's generation in the
     /// store in the same step: a sign-in ordered after it makes a grant at
-    /// the new generation, which passes. This handle's validators refuse
-    /// the revoked access tokens from the next request on (invariant 47).
+    /// the new generation, which passes. Once the store has answered `Ok`,
+    /// this handle's validators refuse the revoked access tokens from the
+    /// next request on (invariant 47).
     /// Another handle sharing the grant store refuses them from its
     /// refresher's next successful poll, within one
     /// [`RevocationRefresher::interval`] plus one poll while its
@@ -662,9 +703,16 @@ impl Janiform {
     /// access token until its `exp`; with [`StaleRevocations::FailClosed`]
     /// it answers that token 503 once its list is older than the maximum
     /// trusted age. No instance refreshes a revoked grant, since that is the
-    /// store's record. A `Revoke` record follows the
-    /// revocation (D27), naming the act `revoke_subject` and `actor`, who
-    /// revoked, as the host asserted it (ADR-0020 D86).
+    /// store's record.
+    ///
+    /// Under [`AuditMode::Required`] the act is recorded whichever way it
+    /// went (D27; ADR-0020 D85, point 3): one `Revoke` record per call,
+    /// naming the act `revoke_subject`, `actor`, who revoked, as the host
+    /// asserted it (D86), and the person as `subject` and `issuer`. On
+    /// success it follows the revocation, outcome `Ok`, and a failed write
+    /// never undoes the revocation. On a store failure it is outcome
+    /// `Error`, reason `grant_store`, which says that the call failed, not
+    /// that nothing was revoked.
     ///
     /// It does not end the person's browser sessions: it never calls the
     /// session store. [`Janiform::end_sessions`] does, as a call of its
@@ -673,9 +721,18 @@ impl Janiform {
     /// # Errors
     ///
     /// [`RevokeError::NotConfigured`] without
-    /// [`Janiform::with_authorization_server`]; [`RevokeError::Store`]
-    /// when the grant store fails; [`RevokeError::AuditUnacknowledged`]
-    /// when the revocation happened and its record was not acknowledged.
+    /// [`Janiform::with_authorization_server`], which writes no record;
+    /// [`RevokeError::Store`] when the grant store fails, whether or not
+    /// the record of that was acknowledged: whether the revocation happened
+    /// is unknown, and the host should call again. If it did, this handle
+    /// learns of it as another handle does, from its refresher's next poll,
+    /// and the second call also revokes a grant from a sign-in made in
+    /// between.
+    /// [`RevokeError::AuditUnacknowledged`] when the revocation happened
+    /// and its record was not acknowledged. That is no reason to call
+    /// again: a second call advances the subject's generation again, so it
+    /// also revokes a grant from a sign-in made in between (ADR-0020 D85,
+    /// point 4).
     pub async fn revoke_subject(
         &self,
         actor: &Actor,
@@ -688,8 +745,25 @@ impl Janiform {
             .as_ref()
             .ok_or(RevokeError::NotConfigured)?;
         let now = self.clock.now();
-        let revoked = match server.grants.revoke_subject(issuer, subject, now).await {
-            Ok(revoked) => revoked,
+        let outcome = match server.grants.revoke_subject(issuer, subject, now).await {
+            Ok(revoked) => {
+                // This handle's validators refuse what was written from the
+                // next request on (invariant 47).
+                server.revocations.add_all(revoked.entries, now);
+                tracing::info!(
+                    target: "janiform::audit",
+                    point = "revoke",
+                    outcome = "ok",
+                    subject = subject.as_str(),
+                    issuer = issuer.as_str(),
+                    act = ACT,
+                    actor_subject = actor.subject(),
+                    actor_issuer = actor.issuer(),
+                    actor_host = actor.host(),
+                    actor_evidence = ActorEvidence::Asserted.as_str(),
+                );
+                Ok(())
+            }
             Err(err) => {
                 tracing::error!(
                     target: "janiform::audit",
@@ -704,37 +778,33 @@ impl Janiform {
                     actor_host = actor.host(),
                     actor_evidence = ActorEvidence::Asserted.as_str(),
                 );
-                return Err(RevokeError::Store(err));
+                Err(err)
             }
         };
-        // This handle's validators refuse what was written from the next
-        // request on (invariant 47).
-        server.revocations.add_all(revoked.entries, now);
         // Revoke, then write: the record follows the revocation and a
         // failed write never undoes it (D27). Not an HTTP route, so no
         // `OnAuditFailure` is asked: the failure is the host's to see.
-        tracing::info!(
-            target: "janiform::audit",
-            point = "revoke",
-            outcome = "ok",
-            subject = subject.as_str(),
-            issuer = issuer.as_str(),
-            act = ACT,
-            actor_subject = actor.subject(),
-            actor_issuer = actor.issuer(),
-            actor_host = actor.host(),
-            actor_evidence = ActorEvidence::Asserted.as_str(),
-        );
-        if let AuditMode::Required { sink, .. } = &self.audit {
-            let mut rec =
-                AuditRecord::asserted_act(AuditPoint::Revoke, AuditOutcome::Ok, now, ACT, actor);
-            rec.subject = Some(subject.clone());
-            rec.issuer = Some(issuer.clone());
-            sink.write(rec)
-                .await
-                .map_err(RevokeError::AuditUnacknowledged)?;
+        let audit = match &self.audit {
+            AuditMode::Required { sink, .. } => {
+                let (rec_outcome, reason) = if outcome.is_ok() {
+                    (AuditOutcome::Ok, None)
+                } else {
+                    (AuditOutcome::Error, Some("grant_store"))
+                };
+                let mut rec =
+                    AuditRecord::asserted_act(AuditPoint::Revoke, rec_outcome, now, ACT, actor);
+                rec.reason = reason;
+                rec.subject = Some(subject.clone());
+                rec.issuer = Some(issuer.clone());
+                audit::write_act(&**sink, rec).await
+            }
+            AuditMode::DiagnosticOnly => Ok(()),
+        };
+        match (outcome, audit) {
+            (Err(source), _) => Err(RevokeError::Store(source)),
+            (Ok(()), Err(source)) => Err(RevokeError::AuditUnacknowledged(source)),
+            (Ok(()), Ok(())) => Ok(()),
         }
-        Ok(())
     }
 
     /// Ends every browser session of the person `issuer` and `subject`, on
@@ -852,7 +922,7 @@ impl Janiform {
                 rec.reason = reason;
                 rec.subject = Some(subject.clone());
                 rec.issuer = Some(issuer.clone());
-                sink.write(rec).await
+                audit::write_act(&**sink, rec).await
             }
             AuditMode::DiagnosticOnly => Ok(()),
         };

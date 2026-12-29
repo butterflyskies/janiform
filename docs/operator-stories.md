@@ -318,7 +318,14 @@ from one that committed but whose audit delivery failed.
 not undo logout/revocation already performed. A permission record is not a
 record that the host's application operation completed. `revoke_subject`
 answers `RevokeError::AuditUnacknowledged` once the revocation has
-happened and its record was not acknowledged.
+happened and its record was not acknowledged: that is no reason to call
+again, since a second call also revokes a grant from a sign-in made in
+between. `rotate_signing_key` answers `Rotated` once the key store has
+answered that the key rotated, its `audit` carrying the failed write: an
+audit failure alone is never its error, but a key store error can mean
+that the key has rotated already. When either act itself fails, the host
+gets that error whether or not its `Error` record was acknowledged, and a
+record that was not is logged as `audit write failed`.
 
 **Proposed:** A committed administrative write returns
 its result inside an audit error; a personal-data lookup with failed audit
@@ -501,15 +508,20 @@ operates the audit pipeline; janiform ships no sink. Diagnostic tracing is
 not the required acknowledged-delivery guarantee. Janiform's decision
 events do not establish that the host operation completed.
 `revoke_subject` and `rotate_signing_key` write a record naming the act
-and the actor, as the host asserted it (ADR-0020 D86, janiform#143).
+and the actor, as the host asserted it (ADR-0020 D86, janiform#143),
+outcome `Ok` or, when the act failed, `Error` with a reason
+(janiform#273). An `Error` record says that the call failed, not that
+nothing changed.
 
 **Decided, built (janiform#143):** every administrative act names its
 actor (ADR-0020 choice 1).
 
+**Built for the acts the handle has:** each is recorded under
+`AuditMode::Required` whichever way it went, the record naming the act
+and the actor (ADR-0020 D85, D86).
+
 **Proposed (card P4, #90):** a sink shipped with janiform, with retrying
-and buffering (design: open questions); every administrative act recorded
-under `AuditMode::Required` whichever way it went, the record naming the
-act and the actor (ADR-0020 D85, D86).
+and buffering (design: open questions).
 
 **Open:** which sink, and operator retrieval, retention and delivery
 behaviour for it; no exactly-once or lossless-buffering promise is

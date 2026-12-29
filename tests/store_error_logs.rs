@@ -24,7 +24,9 @@
 //! `put_code`, and the best-effort `consent` and `add_consent_scopes` of
 //! a remembered consent (consent answer), `revocations_since` (the
 //! revocation list's refresher), and `revoke_subject` (the host's own
-//! revocation, whose only event is its `janiform::audit` one).
+//! revocation, whose only event is its `janiform::audit` one). The signing
+//! key store's `load` and `replace` at the host's own rotation, whose only
+//! event is its `janiform::audit` one too.
 //! `revoke_client`, behind a CIMD document that changed, is tested
 //! in-crate in `src/cimd/flow.rs`, since only the crate reaches the fake
 //! transport.
@@ -51,8 +53,15 @@
 //! %error_chain(&err)` added to the `janiform::audit` event of
 //! `Janiform::revoke_subject`'s failed store call
 //! (`a_failed_subject_revocation_is_logged_without_the_stores_text`);
+//! the same added to `Janiform::rotate_signing_key`'s
+//! (`a_failed_rotation_is_logged_without_the_stores_text`);
 //! `error = %err` put back in the audit write log of `src/oidc.rs`
 //! (`a_failed_audit_write_at_login_is_logged_without_the_sinks_text`);
+//! `error = %err` added to the audit write log of `write_act` in
+//! `src/audit.rs`, and that log removed
+//! (`a_failed_audit_write_of_a_revocation_or_rotation_is_logged_without_the_sinks_text`
+//! and
+//! `a_failed_audit_write_of_an_end_of_sessions_export_or_import_is_logged_without_the_sinks_text`);
 //! the error chain put back in the issuance failure log of `src/token.rs`
 //! (`a_failed_key_load_at_issuance_is_logged_without_the_stores_text` and
 //! `a_failed_key_replace_at_issuance_is_logged_without_the_stores_text`);
@@ -66,6 +75,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use common::audit::{required, Decide, Sink};
@@ -88,9 +98,11 @@ use common::trace::{install_all, CollectAll};
 use common::{app_audited, App, Browser};
 use http::{Request, StatusCode};
 use janiform::{
-    Actor, AuditMode, AuditOutcome, AuditPoint, CheckError, Checked, Decision, Facts, GrantStore,
-    IssuerId, Janiform, ManualClock, MemoryGrantStore, MemorySigningKeyStore, OnFail, PolicyStore,
-    ProviderConfig, RevokeError, SigningKeyStore, SubjectId, SESSION_COOKIE,
+    Actor, AuditMode, AuditOutcome, AuditPoint, CheckError, Checked, Config, Decision,
+    EndSessionsError, ExportError, ExportScope, Facts, GrantStore, ImportError, IssuerId, Janiform,
+    ManualClock, MemoryGrantStore, MemorySigningKeyStore, OnFail, PolicyStore, ProviderConfig,
+    RevokeError, Rotated, SessionDigest, SessionId, SessionRecord, SessionStore, SigningKeyError,
+    SigningKeyStore, SubjectId, SESSION_COOKIE,
 };
 
 use AuditOutcome::{Error, Ok};
@@ -759,8 +771,11 @@ async fn a_failed_subject_revocation_is_logged_without_the_stores_text() {
 
     assert!(matches!(got, Err(RevokeError::Store(_))), "{got:?}");
     assert_eq!(store.failed("revoke_subject"), 1);
-    // The store failed before the revocation: no record is written.
-    assert_eq!(c.sink.summary(), vec![]);
+    assert_eq!(
+        c.sink.summary(),
+        vec![(AuditPoint::Revoke, Error, Some("grant_store"))]
+    );
+    assert_clean("an audit record", &format!("{:?}", c.sink.records()));
     let events = c.events();
     assert_no_sentinel(&events);
     let audited: Vec<_> = events
@@ -802,7 +817,184 @@ async fn a_failed_subject_revocation_is_logged_without_the_stores_text() {
     );
 }
 
+/// `rotate_signing_key` hands the store's error to the host too, and logs
+/// only its `janiform::audit` event, whether the store fails the read or
+/// the write: the reason, the act, the actor and `compromised`.
+#[tokio::test]
+async fn a_failed_rotation_is_logged_without_the_stores_text() {
+    for (op, compromised) in [("load", false), ("replace", true)] {
+        let c = Capture::new();
+        let keys = Arc::new(SentinelKeyStore::default());
+        keys.replace(0, common::keys::one_key_ring()).await.unwrap();
+        let jf = common::token::handle_on(c.audit(), keys.clone());
+        keys.fail(op);
+
+        let got = jf
+            .rotate_signing_key(&Actor::Host("key-rotation-job"), compromised)
+            .await;
+
+        assert!(matches!(got, Err(SigningKeyError::Store(_))), "{got:?}");
+        assert_eq!(keys.failed(op), 1);
+        assert_clean("an audit record", &format!("{:?}", c.sink.records()));
+        let events = c.events();
+        assert_no_sentinel(&events);
+        let expected: Event = [
+            ("target", "janiform::audit"),
+            ("level", "ERROR"),
+            ("point", "rotate_signing_key"),
+            ("outcome", "error"),
+            ("reason", "key_store"),
+            ("act", "rotate_signing_key"),
+            ("actor_host", "key-rotation-job"),
+            ("actor_evidence", "asserted"),
+            ("compromised", if compromised { "true" } else { "false" }),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        assert_eq!(events, [expected], "{op}");
+    }
+}
+
 // The audit sink.
+
+/// The one refused write of a host's own act, at `point`, was logged, and
+/// the sentinel reached nothing.
+fn assert_lost(c: &Capture, point: &str, store_fails: bool) {
+    c.logged("WARN", "audit write failed", "write");
+    let lost = c.all.with_message("audit write failed");
+    assert_eq!(lost.len(), 1, "{point}, store_fails {store_fails}");
+    assert_eq!(lost[0]["point"], point);
+}
+
+/// The record of a host's own act that the sink refuses is logged whether
+/// the act happened or its store failed. In the second case the host gets
+/// the store's error, so the log is the only sign of the lost record.
+#[tokio::test]
+async fn a_failed_audit_write_of_a_revocation_or_rotation_is_logged_without_the_sinks_text() {
+    let actor = Actor::Host("deprovisioning-job");
+    for store_fails in [false, true] {
+        let c = Capture::failing_at(&[AuditPoint::Revoke]);
+        let store = Arc::new(SentinelGrantStore::default());
+        let h = host_on(
+            &known(),
+            c.audit(),
+            Arc::new(ManualClock::new(t0())),
+            Arc::new(MemorySigningKeyStore::default()),
+            store.clone() as Arc<dyn GrantStore>,
+        )
+        .await;
+        if store_fails {
+            store.fail("revoke_subject");
+        }
+        let got =
+            h.jf.revoke_subject(
+                &actor,
+                &IssuerId::new(ISSUER),
+                &SubjectId::new(known()[0].id),
+            )
+            .await;
+        match got {
+            Err(RevokeError::Store(_)) => assert!(store_fails),
+            Err(RevokeError::AuditUnacknowledged(_)) => assert!(!store_fails),
+            got => panic!("{got:?}"),
+        }
+        assert_lost(&c, "Revoke", store_fails);
+    }
+    for store_fails in [false, true] {
+        let c = Capture::failing_at(&[AuditPoint::RotateSigningKey]);
+        let keys = Arc::new(SentinelKeyStore::default());
+        keys.replace(0, common::keys::one_key_ring()).await.unwrap();
+        let jf = common::token::handle_on(c.audit(), keys.clone());
+        if store_fails {
+            keys.fail("replace");
+        }
+        match jf.rotate_signing_key(&actor, false).await {
+            Err(SigningKeyError::Store(_)) => assert!(store_fails),
+            Result::Ok(Rotated {
+                audit: Some(Err(_)),
+            }) => assert!(!store_fails),
+            got => panic!("{got:?}"),
+        }
+        assert_lost(&c, "RotateSigningKey", store_fails);
+    }
+}
+
+/// As above, for the acts that need no more than a session store or a key
+/// store to fail.
+#[tokio::test]
+async fn a_failed_audit_write_of_an_end_of_sessions_export_or_import_is_logged_without_the_sinks_text(
+) {
+    let actor = Actor::Host("deprovisioning-job");
+    for store_fails in [false, true] {
+        let c = Capture::failing_at(&[AuditPoint::EndSessions]);
+        let store = Arc::new(common::Store::default());
+        let (issuer, subject) = (IssuerId::new(ISSUER), SubjectId::new("indexer"));
+        store
+            .save(
+                SessionRecord {
+                    digest: SessionDigest::of(&SessionId::new("not-a-real-session-id")),
+                    subject: subject.clone(),
+                    issuer: issuer.clone(),
+                    expires_at: t0() + Duration::from_secs(3600),
+                    auth_time: None,
+                },
+                t0(),
+            )
+            .await
+            .unwrap();
+        let jf = Janiform::new(
+            Config {
+                provider: ProviderConfig::new(ISSUER, "app", "https://app.test/callback"),
+                session_ttl: Duration::from_secs(3600),
+            },
+            store.clone(),
+            c.audit(),
+        )
+        .unwrap()
+        .with_clock(Arc::new(ManualClock::new(t0())));
+        if store_fails {
+            store.fail_revokes();
+        }
+        match jf.end_sessions(&actor, &issuer, &subject).await {
+            Err(EndSessionsError::Store { .. }) => assert!(store_fails),
+            Err(EndSessionsError::AuditUnacknowledged { ended, .. }) => {
+                assert!(!store_fails);
+                assert_eq!(ended, 1);
+            }
+            got => panic!("{got:?}"),
+        }
+        assert_lost(&c, "EndSessions", store_fails);
+    }
+    for store_fails in [false, true] {
+        let c = Capture::failing_at(&[AuditPoint::Export]);
+        let keys = Arc::new(SentinelKeyStore::default());
+        let jf = common::token::handle_on(c.audit(), keys.clone());
+        if store_fails {
+            keys.fail("load");
+        }
+        match jf.export(&actor, ExportScope::default()).await {
+            Err(ExportError::KeyStore(_)) => assert!(store_fails),
+            Err(ExportError::AuditUnacknowledged(_)) => assert!(!store_fails),
+            got => panic!("{:?}", got.map(|_| ())),
+        }
+        assert_lost(&c, "Export", store_fails);
+    }
+    for store_fails in [false, true] {
+        let c = Capture::failing_at(&[AuditPoint::Import]);
+        let keys = Arc::new(SentinelKeyStore::default());
+        let jf = common::token::handle_on(c.audit(), keys.clone());
+        let export = jf.export(&actor, ExportScope::default()).await.unwrap();
+        if store_fails {
+            keys.fail("load");
+        }
+        match jf.import(&actor, export).await {
+            Err(ImportError::KeyStore(_)) => assert!(store_fails),
+            Err(ImportError::AuditUnacknowledged { .. }) => assert!(!store_fails),
+            got => panic!("{:?}", got.map(|_| ())),
+        }
+        assert_lost(&c, "Import", store_fails);
+    }
+}
 
 /// A sign-in whose `Login` record the sink refuses, under `Proceed`,
 /// signs in as one whose record was acknowledged.

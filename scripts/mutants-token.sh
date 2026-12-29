@@ -460,7 +460,7 @@ mutant issue-tag token.rs \
 # The issuance failure's tag: the random generator's failure tagged
 # not_configured.
 mutant issue-tag-random issuer.rs \
-    's#IssueError::Keys(SigningKeyError::Random(_)) => "random",#IssueError::Keys(SigningKeyError::Random(_)) => "not_configured",#' \
+    's#SigningKeyError::Random(_) => "random",#SigningKeyError::Random(_) => "not_configured",#' \
     lib:each_issuance_failure_has_its_documented_tag
 
 # ----- tests/token_endpoint.rs -----

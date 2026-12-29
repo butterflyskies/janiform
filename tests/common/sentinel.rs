@@ -136,6 +136,10 @@ impl Failing {
         self.failing.lock().unwrap().insert(op);
     }
 
+    fn recover(&self, op: &str) {
+        self.failing.lock().unwrap().remove(op);
+    }
+
     fn failed(&self, op: &str) -> usize {
         self.failed.lock().unwrap().get(op).copied().unwrap_or(0)
     }
@@ -162,6 +166,11 @@ impl SentinelGrantStore {
     /// Every later call of `op`, a `GrantStore` method name, fails.
     pub fn fail(&self, op: &'static str) {
         self.ops.fail(op);
+    }
+
+    /// Every later call of `op` is answered by the memory store again.
+    pub fn recover(&self, op: &str) {
+        self.ops.recover(op);
     }
 
     /// How many calls of `op` this store failed.
@@ -423,6 +432,11 @@ impl SentinelKeyStore {
     /// Every later call of `op`, a `SigningKeyStore` method name, fails.
     pub fn fail(&self, op: &'static str) {
         self.ops.fail(op);
+    }
+
+    /// Every later call of `op` is answered by the memory store again.
+    pub fn recover(&self, op: &str) {
+        self.ops.recover(op);
     }
 
     /// How many calls of `op` this store failed.

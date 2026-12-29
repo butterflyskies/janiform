@@ -488,15 +488,28 @@ grant of that person and advances their generation (D12):
 - a code issued to them before the call is not redeemed after it: the
   same step forgets their codes not yet taken;
 - the instance that made the call refuses their live access tokens at
-  once; the others within one refresher interval plus one poll (10 s
-  plus the poll, by default). The entry is always written
-  while any of their tokens is still live, and not at all once every one
-  has expired (D12a);
+  once when the call answers `Ok` or `AuditUnacknowledged`; the others,
+  and that one too after `RevokeError::Store` if the revocation happened,
+  within one refresher interval plus one poll (10 s plus the poll, by
+  default). A revocation always writes the entry while any of their tokens
+  is still live, and not at all once every one has expired (D12a);
 - an instance whose list is stale refuses them by `exp` (at most 5 min),
   or answers 503 to every token valid in every other way if it fails
   closed; one whose list has never polled answers 503 so with either
   choice;
 - a remote validator that checks only the key set refuses them by `exp`.
+
+Under `AuditMode::Required` each call writes one `Revoke` record: outcome
+`Ok` after the revocation, or `Error`, reason `grant_store`, when the
+grant store failed. The two errors ask for different things:
+
+- `RevokeError::Store`: whether the revocation happened is unknown. Call
+  again. If it had happened, the second call also revokes a grant from a
+  sign-in made in between;
+- `RevokeError::AuditUnacknowledged`: the revocation happened and its
+  record was not acknowledged. Do not call again for that: a second call
+  advances the person's generation again, so it also revokes a grant from
+  a sign-in made in between.
 
 A new sign-in after the revocation passes, and nothing the upstream
 provider issued them is revoked: keeping a person out takes the
@@ -555,10 +568,18 @@ browser session.
 
 `rotate_signing_key(actor, compromised: true)` drops the Current key
 instead of retiring it (D5), and writes a `RotateSigningKey` record
-naming `actor` (ADR-0020 D86). Then:
+naming `actor` (ADR-0020 D86): outcome `Ok`, or `Error` with reason
+`key_store` or `random` when the call failed. After
+`SigningKeyError::Store` the key may have rotated all the same. A second
+call is safe against the leaked key, and drops the key the first one
+made if it did rotate, so tokens signed with that one stop verifying.
+Once it has rotated:
 
-- every instance signs with the new key from its next issuance, and the
-  instance that made the call reloads its validator at once (ADR-0014);
+- every instance signs with the new key from its next issuance;
+- the instance that made the call reloads its validator and the key set it
+  publishes at once when the call answers `Ok` (ADR-0014). After
+  `SigningKeyError::Store` don't count on it: until its next reload it may
+  still accept tokens the leaked key signed, as the others do;
 - a signer that loaded the old ring under 30 s ago may still sign one
   token with it (the signing budget, ADR-0014);
 - each instance's validator drops the old key at its next ring reload,
