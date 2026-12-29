@@ -65,7 +65,9 @@ use common::token::{
     assertion, form, host, host_on, known, post_token, router_on, stranger_key, Answer,
     FailingGrantStore, FailingKeyStore, ISSUER, MCP, T0,
 };
-use common::trace::{install, install_all, Collect, CollectAll};
+use common::trace::{
+    assert_events_name_whom_the_records_do, install, install_all, Collect, CollectAll,
+};
 
 /// An answer with no body of janiform's own, a host `Reject` or a store
 /// failure, still carries the token endpoint's headers, `Cache-Control:
@@ -99,8 +101,8 @@ fn required(sink: Arc<Sink>, decide: Arc<Decide>) -> AuditMode {
 /// An issued token's record, and a refusal's at each stage.
 #[tokio::test]
 async fn each_token_request_writes_one_record_with_its_details() {
-    // A subscriber in every test here: see the module docs.
-    let _trace = install(&Collect::default());
+    let collect = Collect::default();
+    let _guard = install(&collect);
     let k = known();
     let sink = Sink::acking();
     let h = host(&k, required(sink.clone(), Decide::new(OnFail::Proceed))).await;
@@ -163,6 +165,7 @@ async fn each_token_request_writes_one_record_with_its_details() {
     );
     assert_eq!(r.client_id.as_ref().map(ClientId::as_str), Some("indexer"));
     assert_eq!(r.scope, None);
+    assert_events_name_whom_the_records_do(&collect, &records);
 }
 
 /// The `tracing` events agree with the records, with audit diagnostic only.

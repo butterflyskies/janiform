@@ -36,6 +36,7 @@ use common::refresh::{
     GRANT_TTL, REFRESH_TTL, WEB,
 };
 use common::token::{post_token, FILES, MCP};
+use common::trace::{assert_events_name_whom_the_records_do, install, Collect};
 use janiform::{
     AuditOutcome, AuditPoint, BoxFut, GrantStore, GrantStoreError, MemoryGrantStore, OnFail,
     RefreshIssue, RefreshRotation, TokenDigest,
@@ -105,6 +106,56 @@ async fn a_used_token_presented_again_revokes_its_grant() {
         "invalid_grant",
     );
     assert_eq!(whoami_with(&s.h, &second.access).await, Err(401));
+}
+
+/// A reuse is the sign of a stolen token, so its event says whose grant it
+/// was, as its record does, and so do the events of the code, the refresh
+/// and a revocation. Under `AuditMode::DiagnosticOnly` the events are the
+/// only trail.
+#[tokio::test]
+async fn the_events_of_a_grant_name_its_person_as_the_records_do() {
+    // Invariant 22.
+    let collect = Collect::default();
+    let _guard = install(&collect);
+    let (mut s, sink) = audited().await;
+    let first = web_grant(&mut s, 1).await;
+    refresh(&s.h.router, WEB, &first.refresh).await;
+    refresh(&s.h.router, WEB, &first.refresh).await;
+    let other = web_grant(&mut s, 2).await;
+    revoke(&s.h.router, WEB, &other.refresh).await;
+
+    let events: Vec<_> = collect
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e["point"].as_str(), "token" | "revoke"))
+        .map(|e| {
+            (
+                e["point"].clone(),
+                e["outcome"].clone(),
+                e.get("subject").cloned(),
+            )
+        })
+        .collect();
+    let alice = |point: &str, outcome: &str| {
+        (
+            point.to_string(),
+            outcome.to_string(),
+            Some(ALICE.to_string()),
+        )
+    };
+    assert_eq!(
+        events,
+        [
+            alice("token", "ok"),
+            alice("token", "ok"),
+            alice("token", "rejected"),
+            alice("token", "ok"),
+            alice("revoke", "ok"),
+        ]
+    );
+    assert_events_name_whom_the_records_do(&collect, &sink.records());
 }
 
 /// A used token presented after its own expiry still revokes its grant:

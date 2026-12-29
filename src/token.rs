@@ -521,12 +521,27 @@ fn params(headers: &HeaderMap, body: &[u8]) -> Result<Params, Refused> {
 struct Seen {
     client: Option<String>,
     grant: Option<&'static str>,
-    /// The person a taken code was issued to: her subject and the
-    /// upstream issuer that vouched for it. Set from the take on, so every
-    /// record after it names her (the client is in `client`).
+    /// The grant's person: her subject and the upstream issuer that vouched
+    /// for it. Set once `/token` takes her code, or once a refresh token is
+    /// matched to the client that presents it, at `/token` only while its
+    /// grant is not revoked. Every record after that names her (the client
+    /// is in `client`).
     person: Option<(SubjectId, IssuerId)>,
     scope: Option<String>,
     audience: Option<String>,
+}
+
+impl Seen {
+    /// The subject and issuer that the record and its event name: the
+    /// grant's person, her token's `sub`, once `person` is set; otherwise
+    /// the client, a client token's `sub`, with janiform's own `issuer`
+    /// (ADR-0017).
+    fn who<'a>(&'a self, issuer: &'a str) -> Option<(&'a str, &'a str)> {
+        match &self.person {
+            Some((subject, upstream)) => Some((subject.as_str(), upstream.as_str())),
+            None => self.client.as_deref().map(|client| (client, issuer)),
+        }
+    }
 }
 
 /// The certificate the host proved for the request's connection, if any:
@@ -597,13 +612,13 @@ async fn token(
     // (D48), and a refresh token presented is left unspent, since the
     // rotation has not run (invariants 28 and 44).
     if let OnFail::Reject(status) = e.write(Outcome::Ok, &facts).await {
-        trace(Outcome::Rejected("audit_write"), &facts);
+        e.trace_at(AuditPoint::Token, Outcome::Rejected("audit_write"), &facts);
         if let AfterAudit::Activate { grant, .. } = &then {
             abandon(&e, grant).await;
         }
         return finish(status.into_response());
     }
-    trace(Outcome::Ok, &facts);
+    e.trace_at(AuditPoint::Token, Outcome::Ok, &facts);
     let store_failed = |e: Arc<Endpoint>, facts: Seen| async move {
         let decision = e.audit(Outcome::Error("grant_store"), &facts).await;
         finish(overrule(
@@ -1923,7 +1938,7 @@ impl Endpoint {
 
     /// The event and the record at `point`, `Token` or `Revoke`.
     async fn audit_at(&self, point: AuditPoint, outcome: Outcome, facts: &Seen) -> OnFail {
-        trace_at(point, outcome, facts);
+        self.trace_at(point, outcome, facts);
         self.write_at(point, outcome, facts).await
     }
 
@@ -1940,14 +1955,9 @@ impl Endpoint {
         rec.reason = reason;
         rec.client_id = facts.client.clone().map(ClientId::new);
         rec.grant_type = facts.grant;
-        // The code grant's person once her code is taken (her token's
-        // `sub`); otherwise the client, a client token's `sub` (ADR-0017).
-        if let Some((subject, upstream)) = &facts.person {
-            rec.subject = Some(subject.clone());
-            rec.issuer = Some(upstream.clone());
-        } else if let Some(client) = &facts.client {
-            rec.subject = Some(SubjectId::new(client.clone()));
-            rec.issuer = Some(IssuerId::new(self.server.config.issuer()));
+        if let Some((subject, issuer)) = facts.who(self.server.config.issuer()) {
+            rec.subject = Some(SubjectId::new(subject));
+            rec.issuer = Some(IssuerId::new(issuer));
         }
         if matches!(outcome, Outcome::Ok) {
             rec.scope = facts.scope.clone();
@@ -1961,48 +1971,56 @@ impl Endpoint {
             }
         }
     }
-}
 
-/// The `janiform::audit` event for one token request.
-fn trace(outcome: Outcome, facts: &Seen) {
-    trace_at(AuditPoint::Token, outcome, facts);
-}
-
-/// The `janiform::audit` event for one token or revocation request. The
-/// client id is set before the code is checked, so a CIMD id of up to
-/// 2,048 bytes may reach here with a junk code: it is logged cut and
-/// escaped (invariant 42). The audit record keeps it whole.
-fn trace_at(point: AuditPoint, outcome: Outcome, facts: &Seen) {
-    let point = match point {
-        AuditPoint::Revoke => "revoke",
-        _ => "token",
-    };
-    let client = facts.client.as_deref().map(crate::cimd::loggable);
-    let client = client.as_deref();
-    match outcome {
-        Outcome::Ok => tracing::info!(
-            target: "janiform::audit",
-            point,
-            outcome = "ok",
-            client,
-            grant_type = facts.grant,
-        ),
-        Outcome::Rejected(reason) => tracing::warn!(
-            target: "janiform::audit",
-            point,
-            outcome = "rejected",
-            reason,
-            client,
-            grant_type = facts.grant,
-        ),
-        Outcome::Error(reason) => tracing::error!(
-            target: "janiform::audit",
-            point,
-            outcome = "error",
-            reason,
-            client,
-            grant_type = facts.grant,
-        ),
+    /// The `janiform::audit` event for one token or revocation request. The
+    /// client id is set before the code is checked, so a CIMD id of up to
+    /// 2,048 bytes may reach here with a junk code: it is logged cut and
+    /// escaped (invariant 42). The audit record keeps it whole.
+    fn trace_at(&self, point: AuditPoint, outcome: Outcome, facts: &Seen) {
+        let point = match point {
+            AuditPoint::Revoke => "revoke",
+            _ => "token",
+        };
+        let client = facts.client.as_deref().map(crate::cimd::loggable);
+        let client = client.as_deref();
+        // Where the client is the subject, its id is cut here too.
+        let who = facts.who(self.server.config.issuer());
+        let subject = match facts.person {
+            Some(_) => who.map(|(subject, _)| subject),
+            None => client,
+        };
+        let issuer = who.map(|(_, issuer)| issuer);
+        match outcome {
+            Outcome::Ok => tracing::info!(
+                target: "janiform::audit",
+                point,
+                outcome = "ok",
+                subject,
+                issuer,
+                client,
+                grant_type = facts.grant,
+            ),
+            Outcome::Rejected(reason) => tracing::warn!(
+                target: "janiform::audit",
+                point,
+                outcome = "rejected",
+                reason,
+                subject,
+                issuer,
+                client,
+                grant_type = facts.grant,
+            ),
+            Outcome::Error(reason) => tracing::error!(
+                target: "janiform::audit",
+                point,
+                outcome = "error",
+                reason,
+                subject,
+                issuer,
+                client,
+                grant_type = facts.grant,
+            ),
+        }
     }
 }
 

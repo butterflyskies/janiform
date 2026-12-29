@@ -868,7 +868,9 @@ The first public release, on crates.io.
   checked break, that check's tag (`unknown_resource`,
   `undeclared_scope`, `unknown_upstream`, `empty_identifier`,
   `not_configured`). The `janiform::audit` event carries
-  `point = "token"`.
+  `point = "token"`, and names the record's `subject` and `issuer`, as a
+  revocation's event does (#294). Where the subject is the client, its id is
+  cut and escaped there like `client`.
 - The issuer core of janiform's own authorization server (#25, increment
   1). `Janiform::with_authorization_server(AuthorizationServerConfig,
   Scopes, Clients, Arc<dyn GrantStore>, Arc<dyn SigningKeyStore>)`

@@ -1478,6 +1478,12 @@ async fn a_long_fetched_id_is_logged_cut_on_every_route() {
     );
     named("/token, issued", &audit("token", "ok"), "client", &id);
     named(
+        "/token, refused before a person is known",
+        &audit("token", "rejected"),
+        "subject",
+        &id,
+    );
+    named(
         "/token, over the limit",
         &message("issuance limit reached"),
         "client",

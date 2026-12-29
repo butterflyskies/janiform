@@ -237,7 +237,7 @@ mutant d48-check token.rs \
 
 # D48, a rejected Token write leaves the grant Pending.
 mutant d48-reject token.rs \
-    '/trace(Outcome::Rejected("audit_write"), &facts);/,/return finish/s#abandon(&e, grant)\.await;#let _ = grant;#' \
+    '/trace_at(AuditPoint::Token, Outcome::Rejected("audit_write"), &facts);/,/return finish/s#abandon(&e, grant)\.await;#let _ = grant;#' \
     code_abandon
 
 # D48, an issuance that fails after activation leaves the grant Active.
@@ -630,7 +630,7 @@ mutant state-boundary consent.rs \
 # A code grant's token record names the client, not the code's person
 # (review 2813, P2.2).
 mutant audit-person-dropped token.rs \
-    's#if let Some((subject, upstream)) = &facts\.person {#if let Some((subject, upstream)) = \&None::<(SubjectId, IssuerId)> {#' \
+    's#if let Some((subject, issuer)) = facts\.who(self\.server\.config\.issuer()) {#if let Some((subject, issuer)) = facts.client.as_deref().map(|id| (id, self.server.config.issuer())) {#' \
     authorize_audit
 
 # ----- Review round 3 -----

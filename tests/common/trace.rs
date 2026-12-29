@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use janiform::{AuditPoint, AuditRecord};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::Layer;
@@ -95,6 +96,46 @@ impl Collect {
             })
             .collect()
     }
+}
+
+/// Each token or revocation event names the same subject and issuer as the
+/// record of the same request, in order (invariant 22).
+pub fn assert_events_name_whom_the_records_do(collect: &Collect, records: &[AuditRecord]) {
+    let recorded: Vec<_> = records
+        .iter()
+        .filter_map(|r| {
+            let point = match r.point {
+                AuditPoint::Token => "token",
+                AuditPoint::Revoke => "revoke",
+                _ => return None,
+            };
+            let subject = r.subject.as_ref().map(|s| s.as_str().to_string());
+            let issuer = r.issuer.as_ref().map(|i| i.as_str().to_string());
+            Some((
+                point.to_string(),
+                r.reason.map(str::to_string),
+                subject,
+                issuer,
+            ))
+        })
+        .collect();
+    let traced: Vec<_> = collect
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e["point"].as_str(), "token" | "revoke"))
+        .map(|e| {
+            let field = |k: &str| e.get(k).cloned();
+            (
+                e["point"].clone(),
+                field("reason"),
+                field("subject"),
+                field("issuer"),
+            )
+        })
+        .collect();
+    assert_eq!(traced, recorded);
 }
 
 pub fn ev(point: &str, outcome: &str, reason: Option<&str>) -> (String, String, Option<String>) {

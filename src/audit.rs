@@ -192,16 +192,20 @@ pub struct AuditRecord {
     pub reason: Option<&'static str>,
     /// The caller's subject, when the request is tied to one. At login,
     /// callback, logout, check and the consent answer (`Authorize`), the
-    /// subject the upstream identity provider asserted; at the token
-    /// endpoint, for the authorization code grant once the code is
-    /// taken, the subject the code was issued to (the token's `sub`), and
-    /// otherwise the client id of the authenticated client, which is a
-    /// client token's `sub` (ADR-0017).
+    /// subject the upstream identity provider asserted; at
+    /// `/token` and `/revoke`, the person a grant is for (the token's
+    /// `sub`), once `/token` takes its code, or once its refresh token is
+    /// matched to the client that presents it, at `/token` only while the
+    /// grant is not revoked. Before that, and for any other token, the
+    /// client id in `client_id`, which is a client token's `sub`
+    /// (ADR-0017). A public client's id is a claim there too, not proof.
+    /// Absent at `/authorize`'s `Revoke` (D74), which names the client in
+    /// `client_id` alone.
     pub subject: Option<SubjectId>,
     /// Who vouched for `subject`, when known: the upstream identity
-    /// provider, or, where `subject` is a client id at the token
-    /// endpoint, janiform's own authorization server, by its issuer,
-    /// since it authenticated the client.
+    /// provider, or, where `subject` is a client id, janiform's own
+    /// authorization server, by its issuer. It authenticated a
+    /// confidential client; a public client only names itself.
     pub issuer: Option<IssuerId>,
     /// When the record was produced, read from the clock janiform was
     /// given ([`crate::Janiform::with_clock`]).
