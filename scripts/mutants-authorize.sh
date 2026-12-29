@@ -733,8 +733,9 @@ mutant ml-dsa-context-both keys.rs \
     lib:keys::tests
 FEATURES=
 
-# D116, nothing selected: a new key is Ed25519 whatever the Current key is.
-mutant new-alg-unset-ed25519 keys.rs \
+# D116, nothing selected: a new key is ML-DSA-65 whatever the Current key
+# is.
+mutant new-alg-unset-ml-dsa-65 keys.rs \
     '/^            \.or_else(|| ring\.current()\.map(SigningKey::algorithm))$/d' \
     lib:issuer::algorithms
 

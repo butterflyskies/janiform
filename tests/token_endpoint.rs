@@ -773,7 +773,7 @@ async fn the_key_set_is_served_public_only() {
             .map(String::as_str)
             .collect();
         members.sort_unstable();
-        assert_eq!(members, ["alg", "crv", "kid", "kty", "use", "x"]);
+        assert_eq!(members, ["alg", "kid", "kty", "pub", "use"]);
     }
 }
 

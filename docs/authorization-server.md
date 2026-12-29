@@ -997,11 +997,11 @@ beside a valid seven-claim token as the control, accepted.
 
 ADR-0014 records this.
 
-- **Algorithm** (**Decided (D4)**, widened by ADR-0027 D114): Ed25519, or
-  ML-DSA-65 or ML-DSA-87 where the host selects one for new keys
+- **Algorithm** (**Decided (D4)**, replaced by ADR-0027 D114 and D115):
+  ML-DSA-65, ML-DSA-87 or Ed25519, as the host selects for new keys
   (`AuthorizationServerConfig::with_signing_algorithm`). With none
   selected, a new key has the Current key's algorithm, and the first key
-  of an empty ring is Ed25519. A rotation promotes the Next key whatever
+  of an empty ring is ML-DSA-65. A rotation promotes the Next key whatever
   its algorithm, so a change of selection can take two rotations to reach
   the Current key. ML-DSA is signed and verified by `aws-lc-rs`, already
   in the tree through rustls (D120). Ed25519 is signed
@@ -1010,6 +1010,19 @@ ADR-0014 records this.
   RSA or ECDSA signing through `rsa` or `p256` would reopen the two
   advisory ignores in `deny.toml`, each of which rests on janiform doing
   no private-key operation with those crates.
+- **On upgrade,** each key a ring holds keeps its algorithm, and a new one
+  takes the Current key's, so an Ed25519-only ring goes on as it was until
+  its host selects ML-DSA. An empty ring, that of a new deployment or of
+  one that has issued no token yet, now starts with ML-DSA-65 unless the
+  host selects Ed25519. Before such a ring is first used:
+  - make room for the header. It is at least about 4.8 KB on every request
+    and grows with the token's scopes (below), and every proxy on the path
+    must accept it;
+  - check that every resource server can check ML-DSA. A separate janiform
+    one can once it is upgraded (ADR-0027 D119);
+  - upgrade every instance that shares the key store, or select Ed25519
+    until they all are. The first upgraded instance to issue writes an
+    ML-DSA key, and an older one cannot read the ring from then on.
 - **The header's size grows with the token's scopes.** The whole
   `Authorization` line, in bytes, for a client's token:
 
@@ -2558,7 +2571,7 @@ mapped yet.
 | D1 | Which principal does an issued token name? | **Decided:** the same principal as the person's session (upstream subject and issuer, via a signed `jf_idp` claim naming a configured upstream); for service accounts `sub` = `client_id`, no `jf_idp`, no `client:` prefix; `jf_idp` ignored in external mode | ADR-0017 |
 | D2 | One store trait or two? | **Decided:** two, `GrantStore` and `SigningKeyStore`, with one compare-and-set vocabulary across both | ADR-0012 |
 | D3 | Where does the browser leg's state live? | **Decided:** in process, bounded, cookie-bound, like pending logins; codes and grants in the store, under admission caps. As built since: pending authorizations and pending logins in the pending store every instance shares, under a cap counted across the deployment (ADR-0021 D93, ADR-0024) | ADR-0012; ADR-0024 |
-| D4 | Signing algorithm | **Decided:** Ed25519 only, through openidconnect's existing signer. As built since: ML-DSA-65 and ML-DSA-87 too, where the host selects one for new keys (ADR-0027 D114, D116) | ADR-0014; ADR-0027 |
+| D4 | Signing algorithm | **Decided:** Ed25519 only, through openidconnect's existing signer. As built since: ML-DSA-65 for the first key of an empty ring, and ML-DSA-65, ML-DSA-87 or Ed25519 as the host selects for new keys (ADR-0027 D114 to D116) | ADR-0014; ADR-0027 |
 | D5 | Who rotates keys? | **Decided:** Janiform, lazily at issuance on the ring read from the store, compare-and-set; plus a host call for immediate rotation, seen by every instance's next issuance | ADR-0014 |
 | D6 | Default lifetimes | **Decided:** Access 5 min, code 120 s (D51; was 60 s), refresh 7 d, grant 30 d, rotation 6 h (as Dex's default), publish lead 1 h | Access tokens |
 | D7 | Resources per token | **Decided:** Exactly one; none or several refused with `invalid_target` | ADR-0013 |

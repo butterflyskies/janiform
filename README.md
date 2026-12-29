@@ -228,11 +228,12 @@ describe the boundaries, revocation and rollback.
   authorization codes with PKCE and
   user consent, refresh token rotation and revocation.
 - **Know which algorithms it relies on.** Janiform signs its own access
-  tokens with Ed25519 unless the host selects ML-DSA-65 or ML-DSA-87,
-  which are post-quantum signatures, with
-  `AuthorizationServerConfig::with_signing_algorithm`. An ML-DSA token
-  puts at least about 4.8 KB in the header of every request, more with its
-  scopes, and every server that checks it must support ML-DSA
+  tokens with ML-DSA-65, a post-quantum signature, on a new key store. Such
+  a token puts at least about 4.8 KB in the `Authorization` header of every
+  request, more with its scopes, which every proxy on the path must accept,
+  and every server that checks it must support ML-DSA. Where one can't,
+  select Ed25519 with `AuthorizationServerConfig::with_signing_algorithm`.
+  An Ed25519-only store goes on with Ed25519 until the host selects ML-DSA
   ([ADR-0027](docs/adr/0027-signature-algorithms.md)). By default a
   key signs for 6 hours and a token lives 5 minutes. Tokens from an
   outside issuer may use RSA, ECDSA or EdDSA, which are not post-quantum,
@@ -291,7 +292,7 @@ planned, meaning it is designed or tracked and does not exist on `main`.
 | Backup: export and import over the store traits (`export`, `import` on the handle), which also moves an instance between backends | built | #109, #128, ADR-0023 |
 | An owner task that refreshes each key set | planned | #50, ADR-0018 |
 | Authorization server, increment 7: certificate-bound tokens | first static-assertion binding slice; certificate authentication and durable public binding deferred | [ADR-0026](docs/adr/0026-certificate-bound-tokens.md) |
-| Signing janiform's own tokens with ML-DSA-65 or ML-DSA-87, selected by the host | built; the default for a new ring is still Ed25519 | #256, ADR-0027 |
+| Signing janiform's own tokens with ML-DSA-65, by default for a new key store, or ML-DSA-87 | built | #256, #266, ADR-0027 |
 | Accepting another issuer's ML-DSA-65 and ML-DSA-87 access tokens at a resource server | built | #257, ADR-0027 |
 | A management API and admin router | planned | #90, ADR-0020 |
 | Every administrative act on the handle names its actor (`Actor`), asserted by the host | built | #143, ADR-0020 D86 |

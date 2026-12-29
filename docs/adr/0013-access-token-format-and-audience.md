@@ -34,7 +34,8 @@ them).
 
 ## Decision
 - **Format.** Every access token is a compact JWS. Its header is exactly
-  `alg` (`EdDSA`, ADR-0014), `typ` `at+jwt` and `kid`. Its claims are the
+  `alg` (the signing key's: `ML-DSA-65`, `ML-DSA-87` or `EdDSA`,
+  ADR-0027), `typ` `at+jwt` and `kid`. Its claims are the
   ones RFC 9068 section 2.2 requires: `iss`, `exp`, `aud`, `sub`,
   `client_id`, `iat`, `jti`; plus `scope`, for a user's token the
   upstream claim of ADR-0017, and the two revocation claims of D12:
@@ -105,9 +106,10 @@ them).
   that each one-field change (typ, alg, kid, iss, aud, exp at the
   boundary, sub, a signature byte, an unpublished key) is refused with
   ADR-0010's tag for it.
-- Third-party resource servers must support EdDSA to verify janiform's
-  tokens (ADR-0014).
-- RFC 8725: the format meets section 3.2 (EdDSA only), 3.8 (`iss` the
+- Third-party resource servers must support the signing key's algorithm to
+  verify janiform's tokens: ML-DSA-65 for a new key ring, unless the host
+  selects another (ADR-0027).
+- RFC 8725: the format meets section 3.2 (ML-DSA or EdDSA), 3.8 (`iss` the
   configured issuer), 3.9 (exactly one `aud`), 3.11 (`typ: at+jwt`) and
   3.12 (no ID tokens issued; `aud` a resource, never a client id); the
   design page's table in Security invariants maps every section.

@@ -32,8 +32,8 @@ use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-/// The issued-token oracle of increment 1: no JWT crate, `ring` for the
-/// signature, RFC 9068's rules written out.
+/// The issued-token oracle of increment 1: no JWT crate, the signature
+/// checked with the published key, RFC 9068's rules written out.
 #[path = "../../src/issuer/oracle.rs"]
 pub mod oracle;
 

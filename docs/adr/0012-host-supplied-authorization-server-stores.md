@@ -170,7 +170,7 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
   `src/oidc.rs`). The store is given and queried by the SHA-256 digest of
   the token, never the token. A copy of the store does not yield a usable
   code or refresh token. Private signing keys are the exception: the key
-  store must hold them, as 32-byte Ed25519 seeds (ADR-0014), and the host
+  store must hold them, as 32-byte seeds (ADR-0014, ADR-0027), and the host
   protects them at rest. `PostgresSigningKeyStore` stores the ring as
   `KeyRing`'s serde form, seeds included, unencrypted: a host that
   chooses it has the seeds in that database and in every backup of it.

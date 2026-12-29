@@ -279,6 +279,7 @@ it are still live.
   periodic store read per instance. Accepting the window was the
   alternative. The full shape is on the design page (Signing keys and
   rotation).
-- Third-party validators must support EdDSA.
+- Third-party validators must support EdDSA for an Ed25519 key, and ML-DSA
+  for the key a new ring now starts with (ADR-0027 D115).
 - The `deny.toml` ignore reasons stay true, and their wording should say
   "RSA" and "ECDSA" private-key operations, which it already does.

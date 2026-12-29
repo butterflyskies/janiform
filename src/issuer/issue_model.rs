@@ -39,11 +39,11 @@ use proptest::test_runner::TestRunner;
 use serde_json::{json, Map, Value};
 
 use super::oracle;
-use super::ring_model::{server, TestStore};
+use super::ring_model::{server_selecting, TestStore};
 use super::{Holder, IssueError, TokenRequest};
 use crate::bearer::{Bearer, Refusal};
 use crate::clock::{Clock, ManualClock};
-use crate::keys::{KeyState, SigningKeyStore};
+use crate::keys::{KeyState, SigningAlgorithm, SigningKey, SigningKeyStore};
 use crate::resource::{check_resource, Challenges, ProtectedResource};
 
 const ISSUER: &str = "https://app.test/oauth";
@@ -54,6 +54,12 @@ const TTL: u64 = 60;
 
 /// Seconds since the epoch of the pinned start time.
 const T0: u64 = 2_000_000_000;
+
+/// An instance that signs with Ed25519, which the oracle verifies with
+/// `ring`.
+fn server(store: Arc<TestStore>) -> super::AuthorizationServer {
+    server_selecting(Some(SigningAlgorithm::Ed25519), store)
+}
 
 #[derive(Debug, Clone)]
 struct Case {
@@ -321,11 +327,9 @@ async fn a_host_clock_before_the_epoch_refuses_issuance_as_a_clock_error() {
 
 #[tokio::test]
 async fn the_oracle_refuses_a_token_signed_by_an_unpublished_key_or_for_another_issuer() {
-    let store = Arc::new(TestStore::default());
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(
         SystemTime::UNIX_EPOCH + Duration::from_secs(T0),
     ));
-    let s = server(store.clone());
     let req = TokenRequest {
         holder: Holder::Client { expires_by: None },
         client_id: "nightly-indexer".into(),
@@ -333,18 +337,40 @@ async fn the_oracle_refuses_a_token_signed_by_an_unpublished_key_or_for_another_
         scope: vec![],
         generation: 0,
     };
-    let token = s.issue(&req, &clock, clock.now()).await.unwrap().token;
-    let ring = store.inner.load().await.unwrap();
-    let kid = ring.current().unwrap().kid().to_string();
-    let published = ring.published();
-    assert!(oracle::verify(&token, &published, ISSUER, &kid).is_ok());
-    assert!(oracle::verify(&token, &published, "https://app.test/other", &kid).is_err());
-    assert!(oracle::verify(&token, &published, ISSUER, "another-kid").is_err());
-    // The same key id, published with another key's x.
-    let mut wrong = published.clone();
-    let other = crate::keys::SigningKey::new([9; 32], SystemTime::UNIX_EPOCH, KeyState::Next);
-    wrong["keys"][0]["x"] = other.public_jwk()["x"].clone();
-    assert!(oracle::verify(&token, &wrong, ISSUER, &kid).is_err());
+    for (algorithm, public) in [
+        (SigningAlgorithm::Ed25519, "x"),
+        (SigningAlgorithm::MlDsa65, "pub"),
+        (SigningAlgorithm::MlDsa87, "pub"),
+    ] {
+        let store = Arc::new(TestStore::default());
+        let s = server_selecting(Some(algorithm), store.clone());
+        let token = s.issue(&req, &clock, clock.now()).await.unwrap().token;
+        let ring = store.inner.load().await.unwrap();
+        let kid = ring.current().unwrap().kid().to_string();
+        let published = ring.published();
+        let refusal = |token: &str, keys: &Value, issuer: &str, kid: &str| {
+            oracle::verify(token, keys, issuer, kid).err()
+        };
+        assert_eq!(refusal(&token, &published, ISSUER, &kid), None);
+        assert!(refusal(&token, &published, "https://app.test/other", &kid).is_some());
+        assert!(refusal(&token, &published, ISSUER, "another-kid").is_some());
+        let unverified = Some("signature does not verify".to_string());
+        assert_eq!(
+            refusal(&tampered(&token), &published, ISSUER, &kid),
+            unverified,
+            "{algorithm:?}"
+        );
+        // The same key id, published with another key's public half.
+        let mut wrong = published.clone();
+        let other =
+            SigningKey::with_algorithm(algorithm, [9; 32], SystemTime::UNIX_EPOCH, KeyState::Next);
+        wrong["keys"][0][public] = other.public_jwk()[public].clone();
+        assert_eq!(
+            refusal(&token, &wrong, ISSUER, &kid),
+            unverified,
+            "{algorithm:?}"
+        );
+    }
 }
 
 /// A signer paused after `load()` while other handles rotate (ADR-0014,

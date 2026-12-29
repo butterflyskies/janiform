@@ -545,7 +545,9 @@ impl AuthorizationServerConfig {
     /// D116). An existing key keeps its own and goes on signing or
     /// verifying with it. With no selection, the default, a new key has the
     /// algorithm of the Current key it follows, and the first key of an
-    /// empty store is Ed25519.
+    /// empty store is ML-DSA-65 (D115). A host whose tokens are checked by a
+    /// server without ML-DSA, or pass a proxy that refuses a header of the
+    /// size below, selects Ed25519.
     ///
     /// What each choice protects against, and what it costs:
     ///
@@ -588,7 +590,9 @@ impl AuthorizationServerConfig {
     /// [`Self::with_key_ring_deadline`]. To run such a version again, select
     /// Ed25519 and rotate until the ring holds no ML-DSA key in any state:
     /// read each key's algorithm ([`SigningKey::algorithm`]), not this
-    /// setting.
+    /// setting. While instances of both kinds share a store whose ring is
+    /// still empty, select Ed25519 until every one is upgraded, or the first
+    /// upgraded one to issue writes an ML-DSA key.
     ///
     /// Instances that select differently share one ring all the same: each
     /// signs with whichever key is Current.

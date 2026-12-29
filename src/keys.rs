@@ -672,11 +672,11 @@ impl Rotation {
     /// The algorithm of a key made for `ring`: the host's choice, or with
     /// none the Current key's, so that a new version writes no key an older
     /// one sharing the store cannot read. The first key of an empty ring is
-    /// then Ed25519 (ADR-0027 D116).
+    /// then ML-DSA-65 (ADR-0027 D115, D116).
     fn new_key_algorithm(&self, ring: &KeyRing) -> SigningAlgorithm {
         self.algorithm
             .or_else(|| ring.current().map(SigningKey::algorithm))
-            .unwrap_or(SigningAlgorithm::Ed25519)
+            .unwrap_or(SigningAlgorithm::MlDsa65)
     }
 }
 

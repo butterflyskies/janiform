@@ -11,8 +11,8 @@ ADR-0014's D4 ("EdDSA over Ed25519 only"); the rest of ADR-0014, the rotation
 states and timings included, stands.
 
 **Built for janiform's own tokens:** the keys, their stored form, version 2
-of the export, the host's setting and what it reports (D114, D116, D117,
-D118, D120, D122; `src/keys.rs`, `src/export/format.rs`,
+of the export, the host's setting and what it reports (D114, D116 to D118,
+D120, D122; `src/keys.rs`, `src/export/format.rs`,
 `AuthorizationServerConfig::with_signing_algorithm`,
 `SigningKey::algorithm`, `KeyRing::current`), and a token's `alg` named
 `Ed25519` (D121).
@@ -25,8 +25,10 @@ response, so an outside issuer's Ed25519 tokens stay on openidconnect's plain
 `verify` (D32). Upstream ID tokens keep openidconnect's set and list. Such a
 server fetches the set again only for an unknown `kid` (ADR-0008); the periodic
 refresh is janiform's own validator's.
-**Not built:** the default of D115: with the setting unset, the first key of an
-empty ring is Ed25519.
+**Built as the default**
+([#266](https://forgejo.svc.echoes/lacuna/janiform/issues/266)): with the
+setting unset, the first key of an empty ring is `ML-DSA-65` (D115, D116;
+`new_key_algorithm` in `src/keys.rs`).
 
 The maintainer has decided that post-quantum work starts now, that janiform
 should take the strongest default it can, and that an administrator must be

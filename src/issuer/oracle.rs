@@ -1,23 +1,29 @@
 //! The independent oracle for issued access tokens. It uses no JWT crate:
 //! the compact JWS is split and decoded here, its header and claims parsed
-//! with `serde_json`, and the EdDSA signature verified with `ring`'s
-//! Ed25519, not the ed25519-dalek code janiform signs with. The rules are
-//! RFC 9068 section 2.1 for the header and section 2.2 for the claims,
-//! written out below.
+//! with `serde_json`, and an EdDSA signature verified with `ring`'s
+//! Ed25519, not the ed25519-dalek code janiform signs with. An ML-DSA one
+//! is verified with `aws-lc-rs`, the library janiform signs with, since
+//! `ring` has no ML-DSA; what is independent there is the reading of the
+//! token and of the published key. The rules are RFC 9068 section 2.1 for
+//! the header and section 2.2 for the claims, written out below.
 
+use aws_lc_rs::signature::{ML_DSA_65, ML_DSA_87};
 use base64::Engine as _;
-use ring::signature::{UnparsedPublicKey, ED25519};
+use ring::signature::ED25519;
 use serde_json::{Map, Value};
 
 /// The claims of `token` if it passes, or why it does not:
 ///
 /// - it is three base64url segments, unpadded, whose first two are JSON
 ///   objects;
-/// - RFC 9068 section 2.1: `typ` is `at+jwt`; RFC 8725 and ADR-0014: `alg`
-///   is `EdDSA`; `kid` is present and is `expected_kid`, and names a
-///   published `OKP` `Ed25519` key;
+/// - RFC 9068 section 2.1: `typ` is `at+jwt`; `kid` is present and is
+///   `expected_kid`, and names a published key;
+/// - RFC 8725 section 3.1 and ADR-0027 D118: `alg` is the one that key is
+///   published with, `EdDSA` for an `OKP` `Ed25519` key (RFC 8037), or
+///   `ML-DSA-65` or `ML-DSA-87` for an `AKP` key (RFC 9964);
 /// - the signature over `header.payload` verifies with that key's `x`, the
-///   raw 32-byte public key, by `ring`;
+///   raw 32-byte public key, or its `pub`, 1,952 or 2,592 bytes (FIPS 204),
+///   under the empty context string;
 /// - RFC 9068 section 2.2: `iss` is a string equal to `issuer`; `exp` and
 ///   `iat` are NumericDates, here integers, with `exp` after `iat`; `aud`
 ///   is present, and here one non-empty string (ADR-0013); `sub`,
@@ -42,9 +48,7 @@ pub(crate) fn verify(
         }
     };
     let header = object(h, "header")?;
-    if header.get("alg") != Some(&Value::from("EdDSA")) {
-        return Err(format!("alg {:?}", header.get("alg")));
-    }
+    let alg = header.get("alg").and_then(Value::as_str).ok_or("no alg")?;
     if header.get("typ") != Some(&Value::from("at+jwt")) {
         return Err(format!("typ {:?}", header.get("typ")));
     }
@@ -58,20 +62,37 @@ pub(crate) fn verify(
         .iter()
         .find(|k| k["kid"] == kid)
         .ok_or("kid not published")?;
-    if jwk["kty"] != "OKP" || jwk["crv"] != "Ed25519" {
-        return Err("not an Ed25519 key".into());
+    if jwk["alg"] != alg {
+        return Err(format!("alg {alg}, the key's is {}", jwk["alg"]));
     }
-    let x = b64
-        .decode(jwk["x"].as_str().ok_or("no x")?)
-        .map_err(|e| format!("x: {e}"))?;
-    if x.len() != 32 {
-        return Err(format!("x is {} bytes", x.len()));
-    }
+    let public = |member: &str, len: usize| -> Result<Vec<u8>, String> {
+        let text = jwk[member].as_str().ok_or(format!("no {member}"))?;
+        let bytes = b64.decode(text).map_err(|e| format!("{member}: {e}"))?;
+        if bytes.len() != len {
+            return Err(format!("{member} is {} bytes", bytes.len()));
+        }
+        Ok(bytes)
+    };
     let signature = b64.decode(sig).map_err(|e| format!("signature: {e}"))?;
-    let signing_input = &token[..h.len() + 1 + p.len()];
-    UnparsedPublicKey::new(&ED25519, &x)
-        .verify(signing_input.as_bytes(), &signature)
-        .map_err(|_| "signature does not verify".to_string())?;
+    let input = &token.as_bytes()[..h.len() + 1 + p.len()];
+    let ml_dsa = |algorithm, public: Vec<u8>| {
+        aws_lc_rs::signature::UnparsedPublicKey::new(algorithm, &public)
+            .verify(input, &signature)
+            .is_ok()
+    };
+    let verifies = match (alg, jwk["kty"].as_str(), jwk["crv"].as_str()) {
+        ("EdDSA", Some("OKP"), Some("Ed25519")) => {
+            ring::signature::UnparsedPublicKey::new(&ED25519, public("x", 32)?)
+                .verify(input, &signature)
+                .is_ok()
+        }
+        ("ML-DSA-65", Some("AKP"), None) => ml_dsa(&ML_DSA_65, public("pub", 1952)?),
+        ("ML-DSA-87", Some("AKP"), None) => ml_dsa(&ML_DSA_87, public("pub", 2592)?),
+        (_, kty, crv) => return Err(format!("alg {alg} with kty {kty:?}, crv {crv:?}")),
+    };
+    if !verifies {
+        return Err("signature does not verify".into());
+    }
     let claims = object(p, "claims")?;
     let string = |name: &str| -> Result<&str, String> {
         match claims.get(name) {

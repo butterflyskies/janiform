@@ -45,8 +45,10 @@
 //! (increment 3), and for client credentials the grant, the resource and
 //! the scope, as the
 //! design page numbers them ("Request flows, Client credentials"). Issued
-//! tokens are checked by the increment 1 oracle (`ring`, no JWT crate),
-//! and opened at the MCP resource through the real layer.
+//! tokens are checked by the increment 1 oracle (no JWT crate), name the
+//! algorithm a host that selects none gets on an empty key store,
+//! ML-DSA-65 (ADR-0027 D115), and are opened at the MCP resource through
+//! the real layer.
 //!
 //! Mutants this test is to fail under (ADR-0003), with the invariant each
 //! breaks and, in brackets, its name in `scripts/mutants-token.sh`. That
@@ -695,6 +697,7 @@ async fn check(
             prop_assert_eq!(sorted(in_token), want, "invariant 6");
             let (header, _) = parts(token);
             prop_assert_eq!(&header["typ"], &json!("at+jwt"));
+            prop_assert_eq!(&header["alg"], &json!("ML-DSA-65"));
             if *resource == MCP {
                 let who = send(
                     &h.router,

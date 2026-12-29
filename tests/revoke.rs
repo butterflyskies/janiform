@@ -266,7 +266,7 @@ fn with(claims: &Value, name: &str, value: Value) -> Value {
 #[tokio::test]
 async fn revoke_lists_no_jti_from_a_token_that_fails_a_check() {
     // Invariant 22; D12, D32.
-    let keys = Arc::new(MemorySigningKeyStore::default());
+    let keys = stored("EdDSA", None).await;
     let mut s = setup(Opts {
         keys: Some(keys.clone()),
         ..Opts::default()
@@ -331,7 +331,7 @@ async fn revoke_lists_no_jti_from_a_token_that_fails_a_check() {
 #[tokio::test]
 async fn an_own_token_that_names_ed25519_is_accepted_and_can_be_revoked() {
     // Invariants 21 and 22.
-    let keys = Arc::new(MemorySigningKeyStore::default());
+    let keys = stored("EdDSA", None).await;
     let mut s = setup(Opts {
         keys: Some(keys.clone()),
         ..Opts::default()

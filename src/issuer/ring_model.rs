@@ -25,8 +25,8 @@
 //! - a clock that has stepped back makes a key younger, never negative;
 //! - a store that fails changes nothing and signs nothing;
 //! - a new key has the algorithm its instance selects, with none the
-//!   Current key's, and Ed25519 in an empty ring; no key's algorithm ever
-//!   changes, so a Next key is promoted with its own (ADR-0027 D116).
+//!   Current key's, and ML-DSA-65 in an empty ring; no key's algorithm ever
+//!   changes, so a Next key is promoted with its own (ADR-0027 D115, D116).
 //!
 //! The model reads only the step list and its own state; it never calls
 //! janiform's rotation functions. Keys are matched to the model's by their
@@ -184,7 +184,7 @@ pub(crate) fn server(store: Arc<TestStore>) -> AuthorizationServer {
 }
 
 /// An instance whose host selects `algorithm`, or none.
-fn server_selecting(
+pub(crate) fn server_selecting(
     algorithm: Option<SigningAlgorithm>,
     store: Arc<TestStore>,
 ) -> AuthorizationServer {
@@ -280,7 +280,7 @@ impl Model {
         };
         self.selected[handle]
             .or_else(current)
-            .unwrap_or(SigningAlgorithm::Ed25519)
+            .unwrap_or(SigningAlgorithm::MlDsa65)
     }
 
     fn make(&mut self, algorithm: SigningAlgorithm, state: M) -> usize {

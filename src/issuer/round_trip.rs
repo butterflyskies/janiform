@@ -38,12 +38,13 @@ use proptest::test_runner::TestRunner;
 use serde_json::json;
 
 use super::harness::{
-    client, current_key, host, parts, sign, t0, user, Host, Settings, ISSUER, RESOURCES, UPSTREAM,
+    client, current_key, host, host_selecting, parts, sign, t0, user, Host, Settings, ISSUER,
+    RESOURCES, UPSTREAM,
 };
 use super::ring_model::TestStore;
 use crate::bearer::Refusal;
 use crate::clock::ManualClock;
-use crate::keys::{KeyState, MemorySigningKeyStore, SigningKey};
+use crate::keys::{KeyState, MemorySigningKeyStore, SigningAlgorithm, SigningKey};
 use crate::Actor;
 
 /// Who rotates in these tests: the host, as a job (ADR-0020 D86).
@@ -227,14 +228,14 @@ async fn a_token_with_one_field_off_is_refused_with_that_checks_tag() {
         assert_eq!(h.refusal(1, t).await, Some(*tag), "{field}");
         assert_eq!(h.send(1, t).await, Err(StatusCode::UNAUTHORIZED), "{field}");
     }
-    // A signature byte, and a key that was never published under the
-    // published key's id.
+    // A signature byte, and a key of the same algorithm that was never
+    // published, under the published key's id.
     let mut bad_sig = control.clone().into_bytes();
     let last = bad_sig.len() - 2;
     bad_sig[last] = if bad_sig[last] == b'A' { b'B' } else { b'A' };
     let bad_sig = String::from_utf8(bad_sig).unwrap();
     assert_eq!(h.refusal(1, &bad_sig).await, Some(Refusal::Signature));
-    let foreign = SigningKey::new([0x5A; 32], t0(), KeyState::Next);
+    let foreign = SigningKey::with_algorithm(key.algorithm(), [0x5A; 32], t0(), KeyState::Next);
     assert_eq!(
         h.refusal(1, &sign(&header, &claims, &foreign)).await,
         Some(Refusal::Signature)
@@ -273,7 +274,8 @@ enum Kid {
     Unknown,
 }
 
-/// An issued token's parts, its signing key, and the host that issued it.
+/// An issued token's parts, its Ed25519 signing key, and the host that
+/// issued it.
 struct Issued {
     h: Host,
     clock: Arc<ManualClock>,
@@ -287,7 +289,8 @@ impl Issued {
     async fn new() -> Self {
         let store = Arc::new(TestStore::default());
         let clock = Arc::new(ManualClock::new(t0()));
-        let h = host(store.clone(), clock.clone(), Settings::default()).await;
+        let ed25519 = Some(SigningAlgorithm::Ed25519);
+        let h = host_selecting(ed25519, store.clone(), clock.clone(), Settings::default()).await;
         let token = h
             .issue(&user("user-7f3a", "desktop-mcp", RESOURCES[1], &[]))
             .await;
@@ -557,7 +560,7 @@ async fn the_metadata_and_the_key_set_are_the_documented_values() {
     for k in keys {
         let mut members: Vec<_> = k.as_object().unwrap().keys().cloned().collect();
         members.sort();
-        assert_eq!(members, ["alg", "crv", "kid", "kty", "use", "x"]);
+        assert_eq!(members, ["alg", "kid", "kty", "pub", "use"]);
     }
 }
 

@@ -13,8 +13,8 @@
 //!
 //! Mutants (ADR-0003), in `scripts/mutants-authorize.sh`:
 //! - the key's own `alg` check removed (`rt-own-alg-per-key`);
-//! - with nothing selected, a new key Ed25519 whatever the Current key is
-//!   (`new-alg-unset-ed25519`);
+//! - with nothing selected, a new key ML-DSA-65 whatever the Current key is
+//!   (`new-alg-unset-ml-dsa-65`);
 //! - the selection ignored (`new-alg-selection-ignored`).
 
 use std::sync::Arc;
@@ -259,10 +259,14 @@ async fn with_no_selection_a_ring_keeps_its_current_keys_algorithm() {
     }
 }
 
-/// With nothing selected, the first key of an empty store is Ed25519.
+/// With nothing selected, the first key of an empty store is ML-DSA-65
+/// (D115); with Ed25519 selected it is one an older instance on the same
+/// store can read.
 #[tokio::test]
-async fn with_no_selection_the_first_key_is_ed25519() {
+async fn with_no_selection_the_first_key_is_ml_dsa_65() {
     let d = Deployment::new(Arc::default(), None).await;
+    assert_eq!(d.sign().await, MlDsa65);
+    let d = Deployment::new(Arc::default(), Some(Ed25519)).await;
     assert_eq!(d.sign().await, Ed25519);
 }
 

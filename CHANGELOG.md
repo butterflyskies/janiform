@@ -11,15 +11,15 @@ release has to change.
 - Janiform can sign its own access tokens with ML-DSA-65 or ML-DSA-87,
   post-quantum signatures (#256; ADR-0027). A host selects one with
   `AuthorizationServerConfig::with_signing_algorithm(SigningAlgorithm)`,
-  which decides what a new signing key gets. **With nothing selected,
-  nothing changes:** a new key has the Current key's algorithm, and the
-  first key of an empty store is Ed25519. With ML-DSA the `Authorization`
-  header is at least about 4.8 KB or 6.6 KB, and it grows with the token's
-  scopes. Measure it against your proxies' limits. A server that checks the
-  tokens must support ML-DSA. A change can take two rotations to reach
-  the key that signs. Upgrade every instance before selecting ML-DSA on an
-  existing key store: from the first ML-DSA key written, an older janiform
-  fails to read the ring.
+  which decides what a new signing key gets. With nothing selected, a new
+  key has the Current key's algorithm, so an Ed25519-only store goes on with
+  Ed25519; the first key of an empty store is ML-DSA-65 (see Breaks). With
+  ML-DSA the `Authorization` header is at least about 4.8 KB or 6.6 KB, and
+  it grows with the token's scopes. Measure it against your proxies'
+  limits. A server that checks the tokens must support ML-DSA. A change can
+  take two rotations to reach the key that signs. Upgrade every instance
+  before selecting ML-DSA on an existing key store: from the first ML-DSA
+  key written, an older janiform fails to read the ring.
 - A resource server that checks another issuer's tokens accepts ones
   signed with ML-DSA-65 or ML-DSA-87 (#257; ADR-0027 D119). It reads that
   issuer's `AKP` keys (RFC 9964) at discovery and when a token names an
@@ -60,6 +60,22 @@ release has to change.
   opting in. See the ADR for rollback and renewal behavior.
 
 ### Breaks
+
+- With no signing algorithm selected, the first signing key of an empty key
+  store is ML-DSA-65, where it was Ed25519 (#266; ADR-0027 D115). In a
+  store that holds keys, each keeps its algorithm and a new one takes the
+  Current key's. On a new store:
+  - the `Authorization` header of every request is at least about 4.8 KB
+    and grows with the token's scopes, and every proxy on the path must
+    accept it;
+  - a resource server must be able to check ML-DSA. A janiform one is
+    upgraded first (#257);
+  - every instance that shares the store is upgraded before the first token
+    is issued, since an older one cannot read an ML-DSA key.
+
+  Where one of these does not hold yet, call
+  `with_signing_algorithm(SigningAlgorithm::Ed25519)`: the first key is then
+  Ed25519, as before.
 
 - An export is written as format version 2, which names each signing
   key's algorithm (ADR-0027 D117). Version 1 is still read, each of its
