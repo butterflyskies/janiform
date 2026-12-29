@@ -35,7 +35,9 @@ In the client's own **dedicated** scope, add a **Hardcoded claim** mapper:
 Then sign in again: a token issued before the change still lacks the claim.
 
 - **Do this for each client.** Never put the mapper in a scope clients
-  share: every one of them would then claim the same `client_id`.
+  share: every one of them would then claim the same `client_id`, and a
+  policy that reads it (`VerifiedPrincipal::client`) could not tell them
+  apart.
 - **If you change the client's ID, change the value too.** Nothing keeps
   the two in step.
 - Keycloak's built-in *Client ID* mapper is in the `service_account`

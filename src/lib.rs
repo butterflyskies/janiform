@@ -192,7 +192,9 @@ pub use postgres::{
     DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA, DEFAULT_POSTGRES_STATEMENT_TIMEOUT,
     POSTGRES_SCHEMA_VERSION,
 };
-pub use principal::{ClientId, IssuerId, Principal, SessionId, SubjectId, VerifiedPrincipal};
+pub use principal::{
+    ClientId, IssuerId, Principal, SessionId, SubjectId, TokenClient, VerifiedPrincipal,
+};
 pub use resource::{PrincipalRejection, ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH};
 pub use revocations::{RevocationRefresher, RevocationsError};
 pub use scopes::{DefaultScopes, Scope, ScopeError, Scopes};

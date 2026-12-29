@@ -831,6 +831,8 @@ mod ring_model;
 #[cfg(test)]
 mod round_trip;
 #[cfg(test)]
+mod verified_clients;
+#[cfg(test)]
 mod verified_scopes;
 
 #[cfg(test)]

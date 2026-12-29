@@ -12,6 +12,15 @@ The first public release, on crates.io.
 
 ### Added
 
+- `VerifiedPrincipal::client` gives the client the request's bearer token
+  was issued to, so a policy can tell a person from an app acting for them
+  (ADR-0017, amended). It is a `TokenClient`: the token's `issuer()` and the
+  client's `id()`, which name a client only together. The token's issuer can
+  differ from the principal's. A session's caller has none (`None`). Pass
+  both to a check as context facts, declared required in the schema, with an
+  empty id for a session, so a check that leaves them out fails. A public
+  client's id is a claim, not proof: anyone can present it. No client's id
+  says who presents the token now.
 - `VerifiedPrincipal::scopes` gives the scopes the request's bearer token
   grants, so a host can pass them to a check and a Cedar policy can ask for
   several at once (ADR-0015, amended). A session's caller has none (`None`).

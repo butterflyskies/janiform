@@ -27,8 +27,9 @@ enum Method {
     PrivateKeyJwt { jwks: String },
     /// A domain authority signs for the workload, not the client itself.
     JwtSvid(Workload),
-    /// A public client: no authentication beyond its `client_id`
-    /// (`token_endpoint_auth_method` `none`; #25 increment 3).
+    /// A public client: it identifies itself by its `client_id` and does
+    /// not authenticate (`token_endpoint_auth_method` `none`; #25
+    /// increment 3).
     Public,
 }
 
@@ -50,8 +51,10 @@ pub struct Client {
 }
 
 impl Client {
-    /// A public client (ADR-0016): it authenticates by its `client_id`
-    /// alone, and uses the authorization code grant with PKCE, redirecting
+    /// A public client (ADR-0016): it identifies itself by its `client_id`
+    /// without authenticating (RFC 6749, section 2.2), and uses the
+    /// authorization code grant with PKCE, plus refresh when enabled
+    /// ([`Client::refresh_token`]), redirecting
     /// the browser only to one of `redirect_uris`, matched as a string,
     /// except the port of a loopback IP literal (D16). Each must be an
     /// absolute URI with no fragment, written exactly as it parses, or
@@ -323,8 +326,9 @@ pub(crate) struct Registered {
     pub(crate) client_credentials: bool,
     /// The registered redirect URIs (#25 increment 3).
     pub(crate) redirect_uris: Vec<String>,
-    /// A public client: it authenticates by its `client_id` alone, and
-    /// only for the authorization code grant.
+    /// A public client: it identifies itself by its `client_id` without
+    /// authenticating. It has the authorization code grant, plus refresh
+    /// when enabled, and cannot use client credentials.
     pub(crate) public: bool,
     /// Registered for the refresh token grant (#25 increment 5): a code
     /// it redeems answers a refresh token (D11), or for a CIMD client,

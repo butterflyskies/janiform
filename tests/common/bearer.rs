@@ -72,6 +72,8 @@ pub struct Rs {
     /// For each request `/observe` served: its caller's scopes, if it had
     /// a caller.
     pub observed_scopes: Arc<Mutex<Vec<ObservedScopes>>>,
+    /// For each request `/observe` served: its caller, if it had one.
+    pub callers: Arc<Mutex<Vec<Option<VerifiedPrincipal>>>>,
 }
 
 /// What `/observe` saw of one request.
@@ -170,12 +172,19 @@ async fn build(
     let open_saw_authorization = Arc::new(Mutex::new(Vec::new()));
     let observed: Arc<Mutex<Vec<Observed>>> = Arc::new(Mutex::new(Vec::new()));
     let observed_scopes: Arc<Mutex<Vec<ObservedScopes>>> = Arc::new(Mutex::new(Vec::new()));
+    let callers: Arc<Mutex<Vec<Option<VerifiedPrincipal>>>> = Arc::new(Mutex::new(Vec::new()));
     let log = observed.clone();
+    let callers_log = callers.clone();
     let scopes_log = observed_scopes.clone();
     let observe = tower::service_fn(move |req: Request<Body>| {
         let log = log.clone();
         let scopes_log = scopes_log.clone();
+        let callers_log = callers_log.clone();
         async move {
+            callers_log
+                .lock()
+                .unwrap()
+                .push(req.extensions().get::<VerifiedPrincipal>().cloned());
             scopes_log.lock().unwrap().push(
                 req.extensions()
                     .get::<VerifiedPrincipal>()
@@ -224,6 +233,7 @@ async fn build(
         open_saw_authorization,
         observed,
         observed_scopes,
+        callers,
     }
 }
 
@@ -319,6 +329,14 @@ impl Rs {
             content_type,
             body,
         }
+    }
+
+    /// The caller `/observe` saw for `token`, or `None` when it was refused.
+    pub async fn caller(&self, token: &str) -> Option<VerifiedPrincipal> {
+        let auth = format!("Bearer {token}");
+        let status = self.send("/observe", &[("authorization", &auth)]).await;
+        assert_eq!(status, StatusCode::OK, "/observe answers every request");
+        self.callers.lock().unwrap().pop().unwrap()
     }
 
     /// `/whoami` with `Authorization: Bearer token`: the principal the

@@ -8,7 +8,8 @@ none (`src/issuer.rs`), and the own validator maps the principal by it
 after every other check, refusing an unconfigured value with `upstream`
 (`src/bearer.rs`); external mode never reads the claim. It amends
 AGENTS.md invariant 3, now updated, and ADR-0010's "issuer is the
-configured issuer".
+configured issuer". What a caller carries beside its principal is in the
+Amendment, below.
 
 ## Context
 `Principal { subject, issuer, session }` (`src/principal.rs`) names a
@@ -116,3 +117,63 @@ them.
   - A mutant that honours `jf_idp` in external authorization server
     mode.
   - Increment 1's PR gets all four review lenses.
+
+## Amendment: the caller carries the client its token was issued to
+**Built.** A user's token gives the same subject and issuer as the user's
+session, which is this ADR's point. So a policy could not tell a person from an app
+acting for that person: the validator checked that `client_id` was there
+and then dropped it.
+
+- **`VerifiedPrincipal::client()` answers `Option<&TokenClient>`.** `None`
+  is a session's caller, which has no token. A `TokenClient` has an
+  `issuer()` and an `id()`, both read-only, and no public constructor, for
+  the reason `VerifiedPrincipal` has none.
+- **The issuer is the token's, not the principal's.** It is the expected
+  `iss`, the first of the validator's two issuer fields. For a user's token
+  that janiform issued, the principal's issuer is the upstream. People of
+  two upstreams who use one app share one client, and a policy names it
+  once.
+- **The pair is the name.** Two trusted issuers can each have a client
+  called `slack-agent`. A policy that compares the bare id lets both in.
+- **A client acting for itself names itself** in a token janiform issues:
+  its id is also the subject, and the token's issuer also the principal's.
+  Another issuer may choose a different subject (RFC 9068 section 2.2).
+- **What the id proves.** Who the token was issued to, not who presents it
+  now: whoever holds an ordinary bearer token can use it (RFC 6750 section
+  1.2). A public client identifies itself by its `client_id` and does not
+  authenticate (ADR-0016; RFC 6749 section 2.2), so anyone can present
+  that id: it is a claim, not proof. A confidential client authenticated
+  at the token endpoint when the token was issued. In external mode the id
+  is what the configured issuer vouches for. The type does not say which:
+  the host knows its clients and its issuer.
+- **It is not on the principal.** It belongs to the request, as the scopes
+  do (ADR-0015's amendment), so `into_principal` drops it, and it is no
+  attribute of `Janiform::Principal`.
+- **The host passes it to a check, as context facts**, the issuer and the
+  id. Janiform does not add them itself, since a request whose context
+  holds a field the host's schema does not declare fails validation.
+- **A forgotten fact.** With both fields required in the schema, a check
+  without them fails as `InvalidRequest` before any policy runs. A session
+  then passes an empty id, which no token has. With optional fields, a
+  check that forgot them looks like a session's, and the app gets what the
+  person gets. The method's documentation says to require them.
+- **Session-only actions** take a `forbid … unless` the id is empty, not a
+  condition on a permit, which any broader permit bypasses. An empty id
+  says a session made the request, not that a person is present.
+
+Which tokens are accepted, every refusal and the order of the checks are
+unchanged.
+
+**Alternatives.** The bare client id: it confuses two issuers' clients. The
+principal's issuer beside the id: it splits one app into one client per
+upstream, and names a pair that no issuer vouched for. A name such as
+`VerifiedClient`: a public client's id is not verified, only read from a
+verified token.
+
+Token exchange and the `act` claim (RFC 8693), for one API that calls
+another for a user, are not part of this.
+
+Tests: `src/issuer/verified_clients.rs` has janiform's own tokens,
+`tests/verified_clients.rs` sessions and another issuer's tokens, and
+`tests/verified_client_policy.rs` a policy that tells a person from an
+agent acting for them, through the code flow.

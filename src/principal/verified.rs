@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::ops::Deref;
 
-use super::Principal;
+use super::{ClientId, IssuerId, Principal};
 
 /// A caller janiform authenticated on this request: a live session found by
 /// its cookie, or a bearer access token that passed every check (ADR-0001,
@@ -81,6 +81,33 @@ use super::Principal;
 /// }
 /// ```
 ///
+/// A policy can also tell the person from an app acting for them. The host
+/// passes the token's client, both its [issuer](TokenClient::issuer) and
+/// its [id](TokenClient::id), since an id means something only under the
+/// issuer that gave it. A session has no client. An empty id says so, since
+/// no token has one:
+///
+/// ```
+/// use janiform::{Action, Facts, Janiform, Resource, VerifiedPrincipal};
+///
+/// // schema:  context: { client_issuer: String, client_id: String }
+/// // policy:  permit (principal, action, resource);
+/// //          forbid (principal, action == Action::"delete", resource)
+/// //          when { context.client_issuer == "https://app.example/oauth"
+/// //                 && context.client_id == "slack-agent" };
+/// async fn delete(jf: &Janiform, caller: VerifiedPrincipal) {
+///     let (issuer, id) = match caller.client() {
+///         Some(client) => (client.issuer().as_str(), client.id().as_str()),
+///         None => ("", ""),
+///     };
+///     let facts = Facts::new()
+///         .context("client_issuer", issuer)
+///         .context("client_id", id);
+///     let note = Resource::new("Notes::Note", "n1");
+///     let _ = jf.check(&caller, &Action::new("delete"), &note, &facts).await;
+/// }
+/// ```
+///
 /// The same check with a [`Principal`] the host built does not compile:
 ///
 /// ```compile_fail,E0308
@@ -109,24 +136,96 @@ pub struct VerifiedPrincipal {
     principal: Principal,
     /// `None` for a session.
     scopes: Option<BTreeSet<String>>,
+    /// `None` for a session.
+    client: Option<TokenClient>,
+}
+
+/// The client a bearer token was issued to: the token's issuer and the
+/// client id it names, from [`VerifiedPrincipal::client`].
+///
+/// The two are one name. Two issuers can each have a client called
+/// `slack-agent`, so compare both.
+///
+/// # What the id proves
+///
+/// The token is genuine, and its issuer issued it to this client. That is
+/// about when it was issued, **not about who presents it now**: whoever
+/// holds an ordinary bearer token can use it (RFC 6750 section 1.2). How
+/// sure the issuer was of the client then depends on the client:
+///
+/// - A **public client** of janiform's (ADR-0016) identifies itself by its
+///   `client_id` and does not authenticate, so anyone can present that id
+///   (RFC 6749 section 2.2). It is a claim, not proof. A policy must not
+///   grant anything because of it, and a policy that refuses it does not
+///   stop an app that presents another public client's.
+/// - A **confidential client** of janiform's authenticated at the token
+///   endpoint, with a signed assertion, when the token was issued.
+/// - For another issuer's token, the id is what that issuer vouches for.
+///
+/// This type does not say which of the three it is: the host knows its own
+/// clients and its issuer.
+///
+/// Only janiform makes one, for the reason only janiform makes a
+/// [`VerifiedPrincipal`]:
+///
+/// ```compile_fail,E0451
+/// use janiform::{ClientId, IssuerId, TokenClient};
+///
+/// let client = TokenClient {
+///     issuer: IssuerId::new("https://app.example/oauth"),
+///     id: ClientId::new("slack-agent"),
+/// };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TokenClient {
+    issuer: IssuerId,
+    id: ClientId,
+}
+
+impl TokenClient {
+    /// Who issued the token: its checked `iss`. This is not always the
+    /// [`Principal`]'s issuer. When janiform issued the token to act for a
+    /// person, the principal's issuer is the identity provider that person
+    /// signed in with (ADR-0017), and this is janiform's own authorization
+    /// server.
+    pub fn issuer(&self) -> &IssuerId {
+        &self.issuer
+    }
+
+    /// The token's `client_id`, never empty.
+    pub fn id(&self) -> &ClientId {
+        &self.id
+    }
 }
 
 impl VerifiedPrincipal {
-    /// The caller of a session found live. It has no scopes: no token
-    /// authenticated it.
+    /// The caller of a session found live. It has no scopes and no client:
+    /// no token authenticated it.
     pub(crate) fn by_session(principal: Principal) -> Self {
         Self {
             principal,
             scopes: None,
+            client: None,
         }
     }
 
     /// The caller of a bearer token that has passed every check, with the
-    /// scopes that token grants.
-    pub(crate) fn by_token(principal: Principal, scopes: BTreeSet<String>) -> Self {
+    /// scopes that token grants, and its checked `iss` and `client_id`.
+    /// `token_issuer` is not `principal.issuer`, which may be the person's
+    /// upstream.
+    pub(crate) fn by_token(
+        principal: Principal,
+        scopes: BTreeSet<String>,
+        token_issuer: IssuerId,
+        client_id: ClientId,
+    ) -> Self {
         Self {
             principal,
             scopes: Some(scopes),
+            client: Some(TokenClient {
+                issuer: token_issuer,
+                id: client_id,
+            }),
         }
     }
 
@@ -161,12 +260,54 @@ impl VerifiedPrincipal {
         self.scopes.as_ref()
     }
 
+    /// The client the bearer token on this request was issued to, or `None`
+    /// for a caller authenticated by a session, which has no token.
+    ///
+    /// It tells a person's session from an app acting for that person, where
+    /// the [`principal`](Self::principal) has the same subject and issuer
+    /// for both. When janiform issues a token to a client acting for
+    /// itself, the client's id is also the subject, and the token's issuer
+    /// also the principal's. Another issuer may choose a different subject.
+    ///
+    /// **It names who the token was issued to, not who presents it now**,
+    /// and a public client's id is a claim, not proof: see [`TokenClient`].
+    ///
+    /// It belongs to this request, not to the person. So two callers with
+    /// the same [`principal`](Self::principal) and different clients are not
+    /// equal, and [`into_principal`](Self::into_principal) drops it.
+    ///
+    /// To decide on it in a policy, pass its issuer and its id as
+    /// [context facts](crate::Facts::context), as in the example above.
+    /// Declare both fields required, even where sessions and tokens share a
+    /// schema, and pass an empty id for a session: a check that forgets them
+    /// then fails with [`CheckError::InvalidRequest`](crate::CheckError::InvalidRequest),
+    /// whatever the policies say. With optional fields, a check that forgot
+    /// them looks like a session's: a `forbid` guarded by `context has
+    /// client_id` does not apply to it, and the app gets what the person
+    /// gets.
+    ///
+    /// A `forbid` that names one client stops that client only. To keep an
+    /// action for sessions alone, forbid it unless the id is empty:
+    ///
+    /// ```text
+    /// forbid (principal, action == Action::"delete", resource)
+    /// unless { context.client_id == "" };
+    /// ```
+    ///
+    /// A condition on a `permit` is not enough, since any broader permit
+    /// lets the app through. An empty id says a session made the request,
+    /// not that a person is present.
+    pub fn client(&self) -> Option<&TokenClient> {
+        self.client.as_ref()
+    }
+
     /// The caller's identity.
     pub fn principal(&self) -> &Principal {
         &self.principal
     }
 
-    /// The caller's identity, as a plain [`Principal`].
+    /// The caller's identity, as a plain [`Principal`], without the token's
+    /// scopes and client.
     pub fn into_principal(self) -> Principal {
         self.principal
     }

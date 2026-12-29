@@ -34,7 +34,8 @@
 //!
 //! After every other check the principal is mapped by `jf_idp` (ADR-0017):
 //! a configured upstream gives the user's principal, no claim gives the
-//! client's, and anything else is refused.
+//! client's, and anything else is refused. The caller also carries the
+//! token's own issuer and `client_id`, in either mode.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -55,7 +56,7 @@ use crate::keys::SigningAlgorithm;
 use crate::oidc::{issuer_url, provider_client, OidcError, ASYMMETRIC_ALGS};
 use crate::own_keys::{key_named, OwnKeys};
 use crate::peer::PeerLeaf;
-use crate::principal::{IssuerId, Principal, SubjectId, VerifiedPrincipal};
+use crate::principal::{ClientId, IssuerId, Principal, SubjectId, VerifiedPrincipal};
 use crate::remote_keys::RemoteKeys;
 use crate::resource::{Challenge, Challenges, ProtectedResource};
 use crate::revocations::{Revocable, RevocationList, Verdict};
@@ -357,11 +358,13 @@ impl<'de> Deserialize<'de> for WireThumbprint {
     }
 }
 
-/// What the claims checks pass on: the subject, the `scope` claim, and,
-/// for janiform's own tokens only, the `jf_idp` claim, and what the
-/// revocation list judges.
+/// What the claims checks pass on: the subject, the client, the `scope`
+/// claim, and, for janiform's own tokens only, the `jf_idp` claim, and what
+/// the revocation list judges.
 struct Valid {
     subject: String,
+    /// `client_id`, not empty.
+    client: String,
     scope: Option<serde_json::Value>,
     upstream: Upstream,
     jti: String,
@@ -666,6 +669,10 @@ impl Bearer {
                 session: None,
             },
             granted,
+            // The token's issuer, which `claims` compared with `iss`. The
+            // principal's may be a person's upstream.
+            IssuerId::new(self.issuer.clone()),
+            ClientId::new(valid.client),
         ))
     }
 
@@ -710,8 +717,8 @@ impl Bearer {
     }
 
     /// Checks the claims in order: issuer, audience, expiry, not-before,
-    /// subject, issued-at, token id, client id. Returns the subject and
-    /// the `scope` claim, and the `cnf` claim unchecked.
+    /// subject, issued-at, token id, client id. Returns the subject,
+    /// the client id and the `scope` claim, and the `cnf` claim unchecked.
     fn claims(&self, payload: &[u8], now: SystemTime) -> Result<Valid, Refusal> {
         let (claims, names): (Claims, _) = object(payload).ok_or(Refusal::Malformed)?;
         if claims.iss.as_deref() != Some(self.issuer.as_str()) {
@@ -755,15 +762,16 @@ impl Bearer {
             Some(jti) if !jti.is_empty() => jti,
             _ => return Err(Refusal::TokenId),
         };
-        match claims.client_id {
-            Some(client_id) if !client_id.is_empty() => {}
+        let client = match claims.client_id {
+            Some(client_id) if !client_id.is_empty() => client_id,
             _ => return Err(Refusal::ClientId),
-        }
+        };
         // `jf_grant` and `jf_gen` are read only from janiform's own tokens
         // ("Two boundaries").
         let own = matches!(self.mode, Mode::Own { .. });
         Ok(Valid {
             subject,
+            client,
             scope: claims.scope,
             upstream: match (&self.mode, claims.jf_idp) {
                 (Mode::External, _) => Upstream::Absent,

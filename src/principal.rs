@@ -5,7 +5,7 @@ use std::fmt;
 
 mod verified;
 
-pub use verified::VerifiedPrincipal;
+pub use verified::{TokenClient, VerifiedPrincipal};
 
 macro_rules! string_id {
     ($(#[$doc:meta])* $name:ident) => {
@@ -34,15 +34,18 @@ string_id!(
 );
 
 string_id!(
-    /// The identity provider that asserted the subject.
+    /// An issuer: for a [`Principal`], the identity provider that asserted
+    /// the subject, and for a [`TokenClient`], whoever issued the token.
     #[derive(Debug)]
     IssuerId
 );
 
 string_id!(
-    /// A pre-registered client of janiform's authorization server, by its
-    /// client id (ADR-0016): the `client_id` of an access token, and the
-    /// `sub` of a client's own token (ADR-0017).
+    /// A client of an authorization server, by its client id: the
+    /// `client_id` of an access token, and, for a token janiform issued to
+    /// a client acting for itself, its `sub` too (ADR-0016, ADR-0017).
+    /// Another server can give the same id to another client, so a
+    /// [`TokenClient`] names the issuer beside it.
     #[derive(Debug)]
     ClientId
 );

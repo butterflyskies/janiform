@@ -151,16 +151,19 @@ Two facts shaped the choices below.
   a parser that keeps the first copy and one that keeps the last would
   read different tokens.
   `scope` is read for every token, since the caller carries what it grants
-  (ADR-0015's amendment); other claims (email, name) are not read. No clock skew is
+  (ADR-0015's amendment), and the caller carries `client_id` too
+  (ADR-0017's amendment); other claims (email, name) are not read. No clock skew is
   allowed: the host clock is the one source of time (ADR-0004), and a
   host whose clock drifts from its provider's fixes the clock.
 - **The principal.** `subject` is `sub`, verbatim. `issuer` is the
   configured issuer, verbatim, as at the callback. `session` is `None`:
   `Principal.session` becomes `Option<SessionId>`, `Some` for a principal
-  from a session and `None` for one from a bearer token. A client
-  credentials token yields a principal for the client, whose subject is
-  its client id: a policy can tell a service from a person only through
-  host facts, as with any other subject.
+  from a session and `None` for one from a bearer token. For client
+  credentials the subject identifies the client, but an external issuer
+  may use a value other than `client_id` (RFC 9068, sections 2.2 and 5).
+  Neither equality nor inequality tells a policy the grant type. The
+  caller carries the client the token was issued to separately
+  (ADR-0017's amendment).
 - **Refusals are logged, not audited.** A refused token yields no
   principal, and the request goes on without one: the extractor or
   `require_principal()` answers 401, exactly as for a missing session,

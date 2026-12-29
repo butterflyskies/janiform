@@ -212,9 +212,9 @@ pub struct AuditRecord {
     pub action: Option<Action>,
     /// For a check, the resource it was asked for (type and id).
     pub resource: Option<Resource>,
-    /// At the token endpoint, the client the request authenticated as.
-    /// Absent when client authentication failed: an unauthenticated
-    /// request's claimed id is not recorded as a client (D27). At the
+    /// At the token endpoint, the authenticated confidential client or the
+    /// accepted public client id. Absent when the client was refused: a
+    /// refused request's claimed id is not recorded as a client (D27). At the
     /// consent answer (`Authorize`), the client the pending authorization
     /// was started for, once the answer's pending authorization is found.
     /// At `/authorize`'s `Revoke` (D74), the client whose grants were
@@ -225,9 +225,9 @@ pub struct AuditRecord {
     /// site can send a signed-in browser there.
     ///
     /// For a public client (ADR-0016) this is a claim, not proof: it
-    /// authenticates by its `client_id` alone, so anyone can present that
-    /// id, at `/authorize` as at `/token`. Only a confidential client's id
-    /// was proved, by its assertion.
+    /// identifies itself by its `client_id` and does not authenticate, so
+    /// anyone can present that id, at `/authorize` as at `/token`. Only a
+    /// confidential client's id was proved, by its assertion.
     pub client_id: Option<ClientId>,
     /// At the token endpoint, the grant type, such as
     /// `client_credentials`, once it is one janiform supports (D27).

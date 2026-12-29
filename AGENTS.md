@@ -114,6 +114,8 @@ agreement, and it cannot be slipped in as a refactor.
      from a bearer access token, which has no session (ADR-0010).
    - A subject means something only together with its issuer: the field doc
      reads "Who the caller is, according to `issuer`."
+   - The client a token was issued to is on the `VerifiedPrincipal`, not
+     here (after 36).
    - `Principal` carries "no protocol claim types and no tenant: tenant
      membership is a host fact" (`src/principal.rs`; `docs/design.md`,
      "Identity").
@@ -470,6 +472,16 @@ entity, or in anything kept per person. A session's caller has none, which
 is not an empty set (`verify_with_peer` in `src/bearer.rs`;
 `src/issuer/verified_scopes.rs`, `tests/verified_scopes.rs`).
 
+A bearer caller also carries the client its token was issued to
+(`VerifiedPrincipal::client`, ADR-0017's amendment): the pair of the token's
+checked `iss` and its `client_id`, a `TokenClient`. The issuer is the
+token's, not the principal's, which on janiform's own tokens can be the
+person's upstream. Like the scopes it belongs to the request, and a
+session's caller has none. Never document a public client's id as proof:
+it is a claim (ADR-0016). Never document any client's id as saying who
+presents the token now (`verify_with_peer` in `src/bearer.rs`; `src/issuer/verified_clients.rs`,
+`tests/verified_clients.rs`, `tests/verified_client_policy.rs`).
+
 ## 3. Repo map
 
 ```
@@ -479,7 +491,8 @@ src/lib.rs        Janiform handle: new(), with_clock(), layer(), resource_server
                   (with_policies() and check() are on the handle, in check.rs)
 src/principal.rs  Principal, SubjectId, IssuerId, SessionId (redacted Debug);
                   src/principal/verified.rs: VerifiedPrincipal, its private fields
-                  and its two crate-private constructors
+                  and its two crate-private constructors; TokenClient, which has
+                  none
 src/session.rs    SessionStore trait (keyed by SessionDigest, never the id; ADR-0021
                   D92; sessions_of, the lookup by person, D90; export and import,
                   the whole store in one step, ADR-0023 D105), SessionRecord
@@ -1009,7 +1022,7 @@ Each item cites the file that rules it out.
   as tenant and ownership are inputs to a decision, not identity
   (`docs/design.md`, "What the host supplies and what janiform owns" and
   "Identity"; `src/principal.rs`). Never add a public constructor of
-  `VerifiedPrincipal`, a `From<Principal>` for it, a `Principal`
+  `VerifiedPrincipal` or `TokenClient`, a `From<Principal>`, a `Principal`
   extractor, or any other way for a host's `Principal` to become a
   check's caller (janiform#243). In a check, a fact can name a principal
   but never set its issuer or subject: janiform builds every

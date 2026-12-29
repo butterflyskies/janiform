@@ -11,9 +11,10 @@ there, for review: Ed25519 assertions only (D33), a 5-minute maximum
 assertion lifetime (D34), the `typ` values accepted (D36), and a client
 allowed no grant, scope or resource until the host gives it (D37).
 Increment 3 built `Client::public(id, redirect_uris)`, a public client
-that authenticates at the token endpoint by `client_id` alone
-(`token_endpoint_auth_method` `none`) and only for the authorization
-code grant, and `Client::redirect_uris` for a confidential client that
+that identifies itself at the token endpoint by `client_id`, without
+authenticating (`token_endpoint_auth_method` `none`), for the
+authorization code grant, plus refresh when enabled, and
+`Client::redirect_uris` for a confidential client that
 uses that grant, which redeems its codes with its assertion (the name is
 provisional: the design names no builder for it). A client uses only its
 registered method: a confidential client presenting `client_id` alone
@@ -141,6 +142,11 @@ supported.
 - The authorization server metadata advertises
   `client_id_metadata_document_supported` and `registration_endpoint`
   only once each exists.
+- A caller carries the client its token was issued to (ADR-0017's
+  amendment). For a public client that id is a claim, not proof, since it
+  identifies itself by `client_id` and does not authenticate. A
+  confidential client authenticated when the token was issued, which does
+  not say who presents the token now.
 - Client ids are compared verbatim and are the `sub` of a client's own
   token (ADR-0017), so a host should choose service-account ids that
   cannot equal an upstream user's subject.

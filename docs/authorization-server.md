@@ -577,8 +577,8 @@ cap at its code's expiry plus 60 s (D47).
 
 **Why a public client's charge waits for the code** (**Decided
 (D49)**; the maintainer's answer to Decision 3, option A, Lacuna
-1566628216351887361). A public client authenticates by `client_id`
-alone, which anyone can send. Charged to its share at client
+1566628216351887361). A public client identifies itself by
+`client_id` and does not authenticate, and anyone can send that id. Charged to its share at client
 authentication, as a confidential client is, a stranger could keep that
 share empty with requests that carry no code at all, and the client's
 users would be refused with 503. Charged to the deployment's bucket
@@ -967,7 +967,8 @@ the key ring, cached behind an `ArcSwap` as `KeySet` is, instead of a
 `jwks_uri`; and the principal mapping of ADR-0017. ADR-0010's checks run
 unchanged, in order, then ADR-0011's scope check against the closure of
 the token's scopes, which the caller then carries (ADR-0015), then the `jf_idp` check (ADR-0017, new
-refusal tag `upstream`). `KeySet` today holds a `JsonWebKeySetUrl` and
+refusal tag `upstream`). The caller also carries the token's issuer and
+`client_id` (ADR-0017, Amendment). `KeySet` today holds a `JsonWebKeySetUrl` and
 fetches over HTTP (`src/jwks.rs`); it gains a second source kind,
 internal, whose refresh re-reads the key store.
 
@@ -1329,7 +1330,7 @@ neither: **once per request that authenticates as a client**, after the
 assertion's signature and claims have verified and before
 `use_assertion`, against the deployment's bucket and that client's
 share, whatever the request then asks for. **One exception, a public
-client** (**Decided (D49)**): it authenticates by `client_id` alone, so
+client** (**Decided (D49)**): it only identifies itself by `client_id`, so
 its code redemption is charged nothing before `take_code`, and to the
 deployment's bucket and its own share together once the take is `Fresh`
 and steps 3 to 7 have passed (above, "Why a public client's charge waits
@@ -2209,8 +2210,8 @@ that bear on it. A row with no test yet is marked open.
   registered key spends nothing. Forged unknown-`kid` tokens are
   bounded by ADR-0008's interval. CIMD fetches are bounded in time, size
   and rate (increment 4).
-- **Denial of service, junk at `/token`.** A public client authenticates
-  by its `client_id` alone, which anyone can name, and its code
+- **Denial of service, junk at `/token`.** A public client only
+  identifies itself by its `client_id`, which anyone can name, and its code
   redemption is charged nothing until its code is taken fresh and checks
   3 to 7 pass (D49); a public client's refresh token is likewise read
   from the grant store before anything is charged. So a flood of junk
