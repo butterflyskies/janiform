@@ -2,6 +2,7 @@
 //! Version 2 names each signing key's algorithm, with the seeds or without;
 //! version 1 is still read, each of its keys as Ed25519; neither is read
 //! with the other's members; and a reader of version 1 refuses version 2.
+//! In both, a key's state and a grant's are read only in the form written.
 //!
 //! Every test installs the event collector, so no callsite's interest is
 //! cached as off.
@@ -324,4 +325,85 @@ async fn neither_version_is_read_with_the_others_members() {
         malformed,
         "version 2's body as version 1"
     );
+}
+
+/// A key's state is read in the one form an export writes it, in either
+/// version: `next` as a string, and a state with fields as a map of its
+/// name alone to those fields alone.
+#[tokio::test]
+async fn a_key_s_state_is_read_only_as_it_is_written() {
+    let _guard = install(&Collect::default());
+    let two = Export::decode(VERSION_1.as_bytes()).unwrap().encode();
+    let malformed = DecodeError::Malformed {
+        part: "signing_keys",
+    };
+    let at = json!({ "secs": 1_999_993_600, "nanos": 0 });
+    for (version, bytes) in [(1, VERSION_1.as_bytes()), (2, two.as_slice())] {
+        let with = |state: Value| {
+            rewrite(bytes, |h, b| {
+                assert_eq!(h["version"], json!(version));
+                let was = &mut b["signing_keys"]["keys"][0]["state"];
+                assert!(was["retired"].is_object());
+                *was = state;
+            })
+        };
+        for state in [json!("next"), json!({ "retired": { "at": at } })] {
+            assert!(
+                Export::decode(&with(state.clone())).is_ok(),
+                "control: version {version}, {state}"
+            );
+        }
+        for state in [
+            json!({ "next": null }),
+            json!({ "next": {} }),
+            json!("retired"),
+            json!({ "retired": null }),
+            json!({ "retired": { "at": at, "x": 1 } }),
+            json!({ "retired": { "at": at }, "x": 1 }),
+            json!({}),
+            Value::Null,
+        ] {
+            assert_eq!(
+                Export::decode(&with(state.clone())).err(),
+                Some(malformed.clone()),
+                "version {version}, {state}"
+            );
+        }
+    }
+}
+
+/// A grant's state is read only as a string, in either version.
+#[tokio::test]
+async fn a_grant_s_state_is_read_only_as_it_is_written() {
+    let _guard = install(&Collect::default());
+    let src = source(AuditMode::DiagnosticOnly).await;
+    let two = src.s.h.jf.export(&JOB, ExportScope::default()).await;
+    let two = two.unwrap().encode();
+    let one = rewrite(&two, |h, b| {
+        h["version"] = json!(1);
+        for k in b["signing_keys"]["keys"].as_array_mut().unwrap() {
+            k.as_object_mut().unwrap().remove("alg").unwrap();
+        }
+    });
+    let malformed = DecodeError::Malformed { part: "grants" };
+    for (version, bytes) in [(1, &one), (2, &two)] {
+        let with = |state: Value| {
+            rewrite(bytes, |_, b| {
+                let was = &mut b["grants"]["grants"][0]["state"];
+                assert!(was.is_string());
+                *was = state;
+            })
+        };
+        for name in ["pending", "active", "revoked"] {
+            assert!(
+                Export::decode(&with(json!(name))).is_ok(),
+                "control: version {version}, {name}"
+            );
+            assert_eq!(
+                Export::decode(&with(json!({ name: null }))).err(),
+                Some(malformed.clone()),
+                "version {version}, {name}"
+            );
+        }
+    }
 }

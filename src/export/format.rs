@@ -16,11 +16,13 @@
 //! never a value it met: serde's own messages, which can quote one, are
 //! dropped (invariant 54).
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use serde::de::IntoDeserializer as _;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, IntoDeserializer as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Digest as _;
 
@@ -223,6 +225,12 @@ impl<'de> Deserialize<'de> for B64 {
     }
 }
 
+/// A variant with no fields, as the string an export writes: a map of its
+/// name to `null`, which serde also takes for one, is refused.
+fn by_name<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    T::deserialize(String::deserialize(d)?.into_deserializer())
+}
+
 // ---------------------------------------------------------------------------
 // The header.
 
@@ -379,6 +387,7 @@ struct GrantWire {
     client_id: String,
     issuer: String,
     subject: String,
+    #[serde(deserialize_with = "by_name")]
     state: GrantStateWire,
     scope: Vec<String>,
     resource: String,
@@ -458,6 +467,7 @@ struct KeyWire {
     )]
     alg: Option<AlgorithmWire>,
     created_at: Instant,
+    #[serde(deserialize_with = "key_state")]
     state: KeyStateWire,
     /// Only when the seeds were asked for (D101).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -475,11 +485,10 @@ enum AlgorithmWire {
     MlDsa87,
 }
 
-/// An algorithm where one is given, as a string: `null` is refused, not read
-/// as absent, and so is `{"Ed25519": null}`, which serde takes for the name.
+/// An algorithm where one is given, as [`by_name`] reads it: `null` is
+/// refused, not read as absent.
 fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AlgorithmWire>, D::Error> {
-    let name = String::deserialize(d)?;
-    AlgorithmWire::deserialize(name.into_deserializer()).map(Some)
+    by_name(d).map(Some)
 }
 
 impl From<SigningAlgorithm> for AlgorithmWire {
@@ -508,6 +517,33 @@ enum KeyStateWire {
     Next,
     Current { since: Instant },
     Retired { at: Instant },
+}
+
+/// A key's state in the one form an export writes it: `next` as
+/// [`by_name`] reads it, the states with fields as a map.
+fn key_state<'de, D: Deserializer<'de>>(d: D) -> Result<KeyStateWire, D::Error> {
+    struct State;
+
+    impl<'de> Visitor<'de> for State {
+        type Value = KeyStateWire;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a key's state")
+        }
+
+        fn visit_str<E: de::Error>(self, name: &str) -> Result<KeyStateWire, E> {
+            by_name(name.into_deserializer())
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<KeyStateWire, A::Error> {
+            match KeyStateWire::deserialize(MapAccessDeserializer::new(map))? {
+                KeyStateWire::Next => Err(de::Error::custom("next as a map")),
+                state => Ok(state),
+            }
+        }
+    }
+
+    d.deserialize_any(State)
 }
 
 #[derive(Serialize, Deserialize)]
