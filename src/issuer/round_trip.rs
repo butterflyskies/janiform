@@ -247,7 +247,7 @@ async fn a_token_with_one_field_off_is_refused_with_that_checks_tag() {
 }
 
 /// Whether `/revoke` would take `token` as one of `desktop-mcp`'s own.
-async fn revocable(h: &Host, token: &str) -> bool {
+pub(super) async fn revocable(h: &Host, token: &str) -> bool {
     let s = h.server();
     crate::bearer::own_token_of(
         &s.own_keys,

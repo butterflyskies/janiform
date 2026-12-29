@@ -13,17 +13,17 @@
 //! With janiform's own authorization server configured (D22), the same
 //! checks run on its tokens with five differences: the key set is the key
 //! ring, read in process and refused past its deadline (D28), the token
-//! must name its key by `kid` and that key decides which `alg` it may have
-//! (RFC 8725, section 3.1), the EdDSA signature is verified with
-//! ed25519-dalek's `verify_strict`, which refuses a small-order public key
-//! or `R` that openidconnect's plain `verify` accepts (D32; an external
-//! server's tokens stay on the plain one), `exp` may be at most the access
-//! token lifetime plus 60 s after the host clock (D28), and the scope check
-//! uses the declaration's hierarchy (ADR-0015). Before the scope, a token
-//! that passed every other claim check is judged against the handle's
-//! revocation list, in memory (D12, D24): one an entry names is refused,
-//! and a stale list the host chose to fail closed answers 503 (invariant
-//! 47).
+//! must name its key by `kid` and that key decides which `alg` it may have,
+//! an ML-DSA one included (RFC 8725, section 3.1; ADR-0027), an Ed25519
+//! signature is verified with ed25519-dalek's `verify_strict`, which
+//! refuses a small-order public key or `R` that openidconnect's plain
+//! `verify` accepts (D32; an external server's tokens stay on the plain
+//! one), `exp` may be at most the access token lifetime plus 60 s after the
+//! host clock (D28), and the scope check uses the declaration's hierarchy
+//! (ADR-0015). Before the scope, a token that passed every other claim
+//! check is judged against the handle's revocation list, in memory (D12,
+//! D24): one an entry names is refused, and a stale list the host chose to
+//! fail closed answers 503 (invariant 47).
 //!
 //! In either mode, a token that carries `cnf` is bound to a TLS client
 //! certificate (RFC 8705, section 3; ADR-0026): after the claims and the

@@ -562,8 +562,8 @@ impl IssueError {
 
 impl AuthorizationServer {
     /// Issues one access token (ADR-0013): a compact JWS whose header is
-    /// exactly the Current key's `alg` (`EdDSA`) and `kid`, and `typ` `at+jwt`,
-    /// and whose claims are exactly `iss`, `sub`, `aud` (one string),
+    /// exactly the Current key's `alg` and `kid`, and `typ` `at+jwt`, and
+    /// whose claims are exactly `iss`, `sub`, `aud` (one string),
     /// `client_id`, `scope`, `iat` (the host clock, whole seconds), `exp`
     /// (`iat` plus the access token lifetime, capped at the JWT-SVID's
     /// expiry when present), `jti` (16 random bytes,
@@ -805,6 +805,8 @@ fn check_issuer(issuer: &str, redirect_url: &str) -> Result<(Url, Url), ConfigEr
     Ok((url, redirect))
 }
 
+#[cfg(test)]
+mod algorithms;
 #[cfg(test)]
 mod deadline_model;
 #[cfg(test)]

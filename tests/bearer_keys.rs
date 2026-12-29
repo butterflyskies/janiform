@@ -72,6 +72,46 @@ async fn rs256_ps256_and_es256_tokens_verify_with_their_keys() {
     rs.accepted(rs.bearer(&rs.good()).await, USER);
 }
 
+/// A provider that signs with ML-DSA beside Ed25519 publishes an `AKP` key
+/// (RFC 9964), which openidconnect cannot read. The set that holds one is
+/// still read, at discovery and at a refetch: the provider's Ed25519 tokens
+/// verify, and a token its ML-DSA key signed is refused, as before
+/// (ADR-0027 D119).
+#[tokio::test]
+async fn an_akp_key_beside_an_ed25519_one_leaves_its_tokens_verifying() {
+    use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_65_SIGNING};
+    use base64::Engine as _;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    // RFC 9964, appendix A.1, without its `priv`.
+    let examples: Value = serde_json::from_str(include_str!("common/rfc9964.json")).unwrap();
+    let mut akp = examples[0]["jwk"].clone();
+    akp.as_object_mut().unwrap().remove("priv");
+    akp["use"] = json!("sig");
+    let ml_dsa = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[0; 32]).unwrap();
+
+    let rs = rs_publishing(vec![akp.clone()]).await;
+    let c = claims(&rs);
+    rs.accepted(rs.bearer(&rs.good()).await, USER);
+    let input = format!(
+        "{}.{}",
+        b64(header("ML-DSA-65", akp["kid"].as_str())
+            .to_string()
+            .as_bytes()),
+        b64(c.to_string().as_bytes())
+    );
+    let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+    ml_dsa.sign(input.as_bytes(), &mut signature).unwrap();
+    let signed = format!("{input}.{}", b64(&signature));
+    assert_eq!(rs.bearer(&signed).await, REFUSED, "an ML-DSA token");
+
+    // The next Ed25519 key is met by its unknown `kid`, in a set that still
+    // holds the AKP key.
+    rs.idp.rotate();
+    let rotated = rs.idp.mint(&header("EdDSA", Some(KIDS[1])), &c, By::Key(1));
+    rs.accepted(rs.bearer(&rotated).await, USER);
+    assert_eq!(rs.idp.jwks_requests(), 2, "discovery, then one refetch");
+}
+
 #[tokio::test]
 async fn a_token_is_refused_by_a_key_of_another_type_or_another_key() {
     let rsa = RsaKey::new("rsa");
