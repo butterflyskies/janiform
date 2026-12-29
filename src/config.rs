@@ -575,9 +575,11 @@ impl AuthorizationServerConfig {
     /// **During a rollover** an otherwise valid token passes if the reader
     /// already has its signing key or fetches it successfully on that
     /// request. A reader that lacks the Next key when it starts to sign, and
-    /// whose refresh is on cooldown
+    /// whose refresh for an unknown `kid` is on cooldown
     /// ([`ProviderConfig::jwks_refetch_interval`]), answers 401 to the new
-    /// tokens until it successfully refreshes its keys after the cooldown.
+    /// tokens until a successful refresh supplies the key. Janiform's own
+    /// validator also refreshes periodically, which the cooldown does not
+    /// hold back.
     ///
     /// **Upgrade every instance before selecting ML-DSA on an existing key
     /// store.** From the first ML-DSA key written, as Next already, a

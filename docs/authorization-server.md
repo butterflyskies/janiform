@@ -1031,10 +1031,12 @@ ADR-0014 records this.
 - **During a rollover,** of the algorithm or of the key alone, an otherwise
   valid token passes if the reader already has its signing key or fetches
   it successfully on that request. A reader whose last load held the Next
-  key accepts its first token with no reload. One that lacks the key and is
-  free to refresh fetches it on that token. One that lacks it while its
-  refresh is on cooldown answers 401 until it successfully refreshes its
-  keys after the cooldown.
+  key accepts its first token with no unknown-`kid` reload. One that lacks
+  the key and is free to refresh fetches it on that token. One that lacks it
+  while its unknown-`kid` refresh is on cooldown answers 401 until a
+  successful refresh supplies the key: an unknown-`kid` one after the
+  cooldown or, in janiform's own validator, a periodic one, which the
+  cooldown does not hold back.
 - **States**: Next (published, not signing; at most one), Current
   (published, signing; exactly one), Retired (published for at least
   `retired_at` + access token lifetime, and removed at the ring's first
@@ -1143,7 +1145,9 @@ ADR-0014 records this.
   exceptions. An earlier unknown `kid` may have spent that instance's
   interval: a forged token's, which ADR-0010 already accepts as a bound, or
   another new key's, whether its reload succeeded or not. The new key's
-  tokens are then refused until a reload after the interval succeeds. And a valid token signed by
+  tokens are then refused until a successful reload supplies the key: a
+  periodic one, on an interval of its own, or an unknown-`kid` one once the
+  interval has passed. And a valid token signed by
   a key the copy lacks (a new key with no publish lead, after a
   compromise rotation or a host rotation with no Next key) is refused
   with 401 if it arrives while another request's reload is running,

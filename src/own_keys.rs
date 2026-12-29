@@ -27,8 +27,8 @@
 //! instance accepts a new key's token if its copy holds the key or this
 //! request's reload brings it in. It refuses one while its copy lacks the
 //! key and either an earlier unknown `kid`, forged or not, has spent the
-//! interval, until a reload after it succeeds, or another request's reload
-//! runs (ADR-0014).
+//! unknown-`kid` interval, until a reload of either kind supplies the key,
+//! or another request's reload runs (ADR-0014).
 //!
 //! The copy only moves forward in the ring's generation: a ring older than
 //! the one it holds is never taken (see [`OwnKeys::take`]).

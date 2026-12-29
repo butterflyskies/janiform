@@ -150,9 +150,10 @@ passes if the reader already has its signing key or fetches it successfully on
 that request. The same holds going back.
 
 A validator whose cached set already holds the Next key verifies the first token
-that key signs. One whose cached set doesn't, and whose refetch is on cooldown,
-refuses that key's tokens until it successfully refreshes its keys after the
-cooldown. Fetching during the lead isn't
+that key signs. One whose cached set doesn't, and whose unknown-`kid` refetch is
+on cooldown, refuses that key's tokens until a successful refresh supplies the
+key. Janiform's own validator also refreshes periodically, which can supply it
+before the cooldown ends. Fetching during the lead isn't
 proof of holding it: an instance's `/jwks` snapshot can predate a Next key that
 another instance has just made (Syne). That is ADR-0014's existing limit, and a
 new algorithm doesn't change it.

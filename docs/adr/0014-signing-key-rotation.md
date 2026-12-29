@@ -218,8 +218,10 @@ it are still live.
   refusal covers only the requests that arrive during the reload, and
   spends no interval; the same token verifies once the reload has
   finished. And while an earlier unknown `kid` has spent the instance's
-  interval, a token signed by a key its copy lacks is refused until a
-  reload after the interval succeeds. Increment 1's model
+  unknown-`kid` interval, a token signed by a key its copy lacks is refused
+  until a successful reload supplies the key: a periodic one, on an interval
+  of its own, or an unknown-`kid` one once the interval has passed.
+  Increment 1's model
   test drives random rotations (by the clock and by the host call, through
   either of two handles on one store), issuances and clock moves against
   a model of the three states, and checks that no issuance after a
