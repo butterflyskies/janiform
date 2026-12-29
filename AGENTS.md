@@ -419,10 +419,12 @@ See ADR-0026 for rollout, refresh and replay ordering.
     under ADR-0008's rules. For one of janiform's own tokens the key comes
     first: it is the ring's key with the token's `kid`, which must be
     there, and the token's `alg` must be one that key accepts, `EdDSA` or
-    `Ed25519` for an Ed25519 key. A token whose `alg` no key of janiform's
+    `Ed25519` for an Ed25519 key, its algorithm's own name for an ML-DSA
+    one (ADR-0027). A token whose `alg` no key of janiform's
     accepts is refused before the key store is read (`verify_own` in
     `src/bearer.rs`; `SigningAlgorithm` in `src/keys.rs`;
-    `src/issuer/round_trip.rs`). Then `iss` equals the configured
+    `src/issuer/round_trip.rs`, `src/issuer/algorithms.rs`). Then `iss`
+    equals the configured
     issuer, `aud` contains `resource` verbatim, the host clock is before
     `exp` and not before `nbf`, and `sub` is non-empty. The header and the
     claims set must be JSON objects, and a member given twice in either is
@@ -485,12 +487,13 @@ src/cookie.rs     single_cookie(): exactly one cookie by name, or none
 src/clock.rs      Clock trait (now, monotonic), SystemClock (default), ManualClock
                   (set moves the wall time only; advance moves both)
 src/scopes.rs     Scope, Scopes (new, satisfies), DefaultScopes, ScopeError (ADR-0015)
-src/keys.rs       SigningAlgorithm and PublicKey (crate-private: a ring key's algorithm
-                  and public half, which verifies), KeyRing, SigningKey, KeyState,
+src/keys.rs       SigningAlgorithm (Ed25519, ML-DSA-65, ML-DSA-87), PublicKey
+                  (crate-private: a ring key's public half, which verifies), KeyRing,
+                  SigningKey and its stored form, KeyState,
                   SigningKeyStore, MemorySigningKeyStore,
                   CompareAndSet, KeyStoreError; lazy rotation (plan), the host's
                   rotation (rotate_away), the PKCS#8 wrapper and RFC 7638 key ids
-                  (ADR-0012, ADR-0014)
+                  (ADR-0012, ADR-0014, ADR-0027)
 src/issuer.rs     AuthorizationServer: config checks, the signer's ring read with the
                   30 s budget, rotate, crate-internal issue (D26), the RFC 8414
                   metadata as a value, SigningKeyError;

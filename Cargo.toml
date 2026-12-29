@@ -42,6 +42,11 @@ rustls-pki-types = "1.15.1"
 # (D32), which openidconnect's plain `verify` would not refuse for a
 # small-order public key or `R`.
 ed25519-dalek = { version = "3", default-features = false }
+# Already in the tree through rustls, at this version: ML-DSA, for the
+# signatures of janiform's own access tokens (ADR-0027 D120). Without the
+# `unstable` feature it signs and verifies with the empty context string
+# alone, the one RFC 9964 allows.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 # Already in the tree through url's idna (idna_adapter), at this version
 # and with its compiled data: General_Category, so a CIMD client name made
 # only of marks, which shows as nothing, is refused (D67).
@@ -142,6 +147,10 @@ opt-level = 3
 [profile.dev.package.rustls-native-certs]
 opt-level = 3
 [profile.dev.package.ring]
+opt-level = 3
+[profile.dev.package.aws-lc-rs]
+opt-level = 3
+[profile.dev.package.aws-lc-sys]
 opt-level = 3
 [profile.dev.package.rustls-webpki]
 opt-level = 3

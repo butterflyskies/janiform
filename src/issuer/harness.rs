@@ -16,7 +16,7 @@ use super::{AuthorizationServer, Holder, TokenRequest};
 use crate::bearer::{Bearer, Refusal};
 use crate::clock::{Clock, ManualClock};
 use crate::config::{AuthorizationServerConfig, Config, ProviderConfig};
-use crate::keys::{KeyState, SigningKey, SigningKeyStore};
+use crate::keys::{KeyState, SigningAlgorithm, SigningKey, SigningKeyStore};
 use crate::principal::VerifiedPrincipal;
 use crate::resource::ProtectedResource;
 use crate::scopes::{DefaultScopes, Scope, Scopes};
@@ -116,9 +116,27 @@ pub(crate) async fn host(
     clock: Arc<ManualClock>,
     settings: Settings,
 ) -> Host {
+    host_selecting(None, store, clock, settings).await
+}
+
+/// [`host`], selecting `algorithm`, if any, for new signing keys.
+pub(crate) async fn host_selecting(
+    algorithm: Option<SigningAlgorithm>,
+    store: Arc<dyn SigningKeyStore>,
+    clock: Arc<ManualClock>,
+    settings: Settings,
+) -> Host {
     let provider = ProviderConfig::new(UPSTREAM, "app", "https://app.test/auth/callback")
         .with_jwks_refetch_interval(Duration::from_secs(settings.interval));
     let clock: Arc<dyn Clock> = clock;
+    let mut server = AuthorizationServerConfig::new(ISSUER, RESOURCES)
+        .with_access_token_ttl(Duration::from_secs(settings.ttl))
+        .with_key_rotation_period(Duration::from_secs(settings.rotation))
+        .with_key_publish_lead(Duration::from_secs(settings.lead))
+        .with_key_ring_deadline(Duration::from_secs(settings.deadline));
+    if let Some(algorithm) = algorithm {
+        server = server.with_signing_algorithm(algorithm);
+    }
     let jf = Janiform::new(
         Config {
             provider,
@@ -130,11 +148,7 @@ pub(crate) async fn host(
     .unwrap()
     .with_clock(clock.clone())
     .with_authorization_server(
-        AuthorizationServerConfig::new(ISSUER, RESOURCES)
-            .with_access_token_ttl(Duration::from_secs(settings.ttl))
-            .with_key_rotation_period(Duration::from_secs(settings.rotation))
-            .with_key_publish_lead(Duration::from_secs(settings.lead))
-            .with_key_ring_deadline(Duration::from_secs(settings.deadline)),
+        server,
         scopes(),
         crate::clients::Clients::default(),
         Arc::new(crate::grants::MemoryGrantStore::default()),

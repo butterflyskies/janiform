@@ -153,7 +153,7 @@ composed.
    (`charge_issuance`, D35), so the limit holds across instances. Run
    janiform's store contract tests against the backend before it carries
    traffic (ADR-0012, Consequences). The store holds private signing keys
-   as Ed25519 seeds; protect it at rest (ADR-0012).
+   as 32-byte seeds; protect it at rest (ADR-0012).
 3. **The revocation refresher, running on every instance.** Revocations
    made on one instance reach the others only by each one's poll of the
    store, which the handle's refresher drives (#71, Decision 1): the
@@ -212,7 +212,7 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Revocation list entries | `revocations` | issuer, subject, a token's `jti`, a grant id | the revoked tokens' `exp` plus 60 s, then deleted by the next revocation, or refresh token reuse, on any instance |
 | Client assertions used | `assertions` | nothing (digest of client id and `jti`) | their `exp` plus 60 s, then deleted by the next `use_assertion` |
 | Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: until it is the earliest of 65 (at most 64 are kept) |
-| Signing keys | `key_ring` | the private Ed25519 seeds, unencrypted | the next rotation that drops them |
+| Signing keys | `key_ring` | the private seeds, unencrypted | the next rotation that drops them |
 | Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id; the person digest of issuer and subject, the key `grants` and `subjects` keep the person under) | `revoke` (logout, or each digest `sessions_of` answers) or a save under the same digest; an expired one, the first sign-ins at least 60 s past its expiry, each deleting up to 100, the oldest first |
 | Policies in force | `policies` | the Cedar policy and schema sources, as written: a policy that names a subject keeps the name | the next replacement |
 | Pending logins | `pending` | the OIDC `nonce` and the PKCE verifier; the key of the pending authorization it serves (the login's state value only as a digest, which keys the row) | taken by its callback, or its expiry, then deleted by the next call of the pending store on any instance |
@@ -272,7 +272,8 @@ exposing.
 | Refresh token | 7 days | operator | longer: idle sessions survive; shorter: idle people sign in again sooner |
 | Grant, absolute | 30 days | operator | longer: a leaked refresh token is useful for longer; shorter: everyone signs in again more often |
 | Key rotation period | 6 hours | operator | longer: a key is exposed for longer; shorter: more key store writes, one per rotation |
-| Key publish lead | 1 hour | code | shorter: an idle remote validator may meet a new key cold, though its unknown-`kid` refetch still finds a key published with its lead; below twice the refetch interval, it also shortens `/jwks`'s refresh period (to half the lead) and so adds key store reads (janiform#45). A key that signs with no lead (the first key, a host rotation with no Next key, a compromise rotation) may be missing from another instance's `/jwks` for up to that period (ADR-0014, Consequences) |
+| Key publish lead | 1 hour | code | shorter: an idle remote validator may meet a new key cold, though its unknown-`kid` refetch, unless it is on cooldown, still finds a key published with its lead; below twice the refetch interval, it also shortens `/jwks`'s refresh period (to half the lead) and so adds key store reads (janiform#45). A key that signs with no lead (the first key, a host rotation with no Next key, a compromise rotation) may be missing from another instance's `/jwks` for up to that period (ADR-0014, Consequences) |
+| Signing algorithm of a new key (`with_signing_algorithm`) | the Current key's; Ed25519 for the first key (ADR-0027 D116) | operator | `ML-DSA-65` protects against a quantum computer and puts at least about 4.8 KB in the `Authorization` header of every request, which every proxy on the path must accept and every server that checks the tokens must understand; `ML-DSA-87` has a larger margin at 6.6 KB or more, which some proxies refuse; Ed25519 does not protect, at 0.5 KB or more. Each grows with the token's scopes: measure it first ([Signing keys and rotation](../authorization-server.md#signing-keys-and-rotation)). Upgrade every instance before selecting ML-DSA: from the first such key written, an older one cannot read the ring. A change can take two rotations to reach the key that signs |
 | Own key ring hard deadline | 5 min (D28), reloaded before it; host-configurable like the external set's | operator | longer: another instance accepts a compromised key for longer; shorter: more key store reads, and a store outage refuses bearer requests sooner (below) |
 | External key set refresh / hard deadline | 5 min / 15 min (D28) | operator | the same, for an external issuer |
 | Unknown-`kid` refetch interval | 60 s (ADR-0008) | code | longer: a new key is picked up later, and `/jwks`, which refreshes its snapshot once per interval (at most half the publish lead and half the key ring deadline, at least 1 s) and is cached for less than that, publishes another instance's new key later; shorter: more key store reads from `/jwks` (janiform#45) |
@@ -281,9 +282,9 @@ exposing.
 | Stale revocation list | fall back to `exp` (D12) | operator | fail-closed instead: every bearer token valid in every other way is refused with 503 while the list is stale. Either way, the own key ring's 5-minute deadline still applies: the fallback never extends it (D28) |
 | Audit delivery | (ADR-0006) | code | `AuditMode::Required` with `OnAuditFailure::Reject` makes an audit write failure refuse the request |
 
-Not settable, by design: the signing algorithm (Ed25519, D4), the
-Retired window of a key (at least the access token lifetime after
-retirement, until the next ring write, ADR-0014),
+Not settable, by design: the Retired window of a key (at least the
+access token lifetime after retirement, until the next ring write,
+ADR-0014),
 and the strict refresh rule (D11: a retried refresh with a used token
 ends the grant).
 

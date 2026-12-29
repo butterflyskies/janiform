@@ -5,10 +5,22 @@
 
 Proposed for [#256](https://forgejo.svc.echoes/lacuna/janiform/issues/256),
 part 2 of [#239](https://forgejo.svc.echoes/lacuna/janiform/issues/239).
-Nothing here is built. The maintainer has settled D115, `ML-DSA-65` by
-default; the rest of D114–D122 are recommendations. If accepted, D114 replaces
+The maintainer has settled D115, `ML-DSA-65` by
+default; the rest of D114–D122 are recommendations. D114 replaces
 ADR-0014's D4 ("EdDSA over Ed25519 only"); the rest of ADR-0014, the rotation
 states and timings included, stands.
+
+**Built for janiform's own tokens:** the keys, their stored form, version 2
+of the export, the host's setting and what it reports (D114, D116, D117,
+D118, D120, D122; `src/keys.rs`, `src/export/format.rs`,
+`AuthorizationServerConfig::with_signing_algorithm`,
+`SigningKey::algorithm`, `KeyRing::current`), and a token's `alg` named
+`Ed25519` (D121).
+**Not built:** the default of D115, which waits for
+[#257](https://forgejo.svc.echoes/lacuna/janiform/issues/257)'s tests: until
+then the first key of an empty ring is Ed25519 when the setting is unset; and
+a resource server that checks another janiform's ML-DSA tokens (D119:
+`Bearer::discover` and `KeySet` still read openidconnect's types).
 
 The maintainer has decided that post-quantum work starts now, that janiform
 should take the strongest default it can, and that an administrator must be
@@ -82,7 +94,8 @@ Three facts in the code shape the design (`16ce6976`):
   it.** An Ed25519 key is stored exactly as it is now. Any other key is stored
   with `alg` and its seed under a different member name, so an older version
   fails to read the ring rather than misreading it. An `alg` that a version
-  doesn't know is an error too. Exports (ADR-0023) carry the algorithm and move
+  doesn't know is an error too. So a store must keep the names of a key's
+  fields; one that keeps them by position can't read a ring back. Exports (ADR-0023) carry the algorithm and move
   to format version 2; version 1 is still read, as Ed25519. Today's reader
   refuses any version above 1 (`src/export/format.rs`), so an older version
   refuses a version 2 export.
@@ -119,7 +132,8 @@ Three facts in the code shape the design (`16ce6976`):
   with a new key.
 - **D122. The host can see both, and the tradeoff.** Janiform reports the
   algorithm of the Current key and of every key in the ring, not only the
-  setting. The setting's documentation says what each choice costs:
+  setting. The setting's documentation says what each choice costs. The sizes
+  are for a scope of a few bytes, and grow with it:
 
   | Setting | Protects against a quantum computer | Cost |
   |---|---|---|
@@ -131,12 +145,15 @@ Three facts in the code shape the design (`16ce6976`):
 
 It is an ordinary ADR-0014 rotation. The new key is published as Next for the
 publish lead, then becomes Current. The old key stays published, unchanged, as
-Retired until the last token it signed has expired. Both algorithms verify
-throughout. The same holds going back.
+Retired until the last token it signed has expired. An otherwise valid token
+passes if the reader already has its signing key or fetches it successfully on
+that request. The same holds going back.
 
 A validator whose cached set already holds the Next key verifies the first token
-that key signs. One whose cached set doesn't, and whose refetch is on cooldown,
-can refuse the first tokens until it may refetch. Fetching during the lead isn't
+that key signs. One whose cached set doesn't, and whose unknown-`kid` refetch is
+on cooldown, refuses that key's tokens until a successful refresh supplies the
+key. Janiform's own validator also refreshes periodically, which can supply it
+before the cooldown ends. Fetching during the lead isn't
 proof of holding it: an instance's `/jwks` snapshot can predate a Next key that
 another instance has just made (Syne). That is ADR-0014's existing limit, and a
 new algorithm doesn't change it.
@@ -198,7 +215,8 @@ version. An expired Retired key leaves only when the ring is next written
    ML-DSA key, and today's export reader refuses a version 2 export (Janus).
 3. A rollover each way, up to the expiry of the last old token. A validator
    whose cached set holds the Next key refuses no live token. One whose cached
-   set lacks it may refuse until its cooldown ends, and then accepts.
+   set lacks it may refuse until its first successful refresh that contains
+   the key, and then accepts.
 4. The first token under a new key verifies while the unknown-`kid` refresh is
    on cooldown. The test first asserts that the cached set holds the new `kid`,
    so it shows that publishing early did the work (Syne).

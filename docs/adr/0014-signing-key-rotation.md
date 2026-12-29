@@ -1,8 +1,9 @@
 # ADR-0014: Ed25519 signing keys, rotated through the key store with overlap
 
 ## Status
-Proposed (#25). [ADR-0027](0027-signature-algorithms.md) proposes to
-replace D4 (Ed25519 only) and to keep the rest. Increment 1 built the Ed25519 keys from 32-byte seeds
+Proposed (#25). [ADR-0027](0027-signature-algorithms.md) replaces D4
+(Ed25519 only) and keeps the rest: where this ADR says a key, its `alg` or
+its published form is Ed25519's, an ML-DSA key's is in ADR-0027. Increment 1 built the Ed25519 keys from 32-byte seeds
 with RFC 7638 key ids, the three-state ring, lazy rotation by
 compare-and-set before each signing with the 30 s signing budget, and
 `rotate_signing_key(compromised)` (`src/keys.rs`, `src/issuer.rs`); and
@@ -13,7 +14,8 @@ and moving only forward in generation. The own validator verifies
 EdDSA with ed25519-dalek's `verify_strict` (D32, RFC 8725 section 3.4;
 `src/bearer.rs`), refusing a small-order public key or `R`, finds the key
 by the token's `kid`, which must be there, and requires an `alg` that key
-accepts: `EdDSA`, or `Ed25519`, its name in RFC 9864 (#256); an external
+accepts: `EdDSA`, or `Ed25519`, its name in RFC 9864 (#256), and for an
+ML-DSA key its algorithm's one name; an external
 authorization server's tokens stay on openidconnect's plain `verify`.
 Increment 2 serves the published key set at `GET {issuer}/jwks`, from a
 snapshot that reads the key store at most once per refresh period
@@ -207,15 +209,19 @@ it are still live.
 
 ## Consequences
 - Janiform's own validator accepts tokens across a rotation on every
-  instance that shares the store, with one refusal. A new key with no
+  instance that shares the store, with two refusals. A new key with no
   publish lead (a compromise rotation, or a host rotation with no Next
   key) is missing from another instance's copy until it reloads. The
   first token signed by it reloads the copy; a valid token signed by it
   that arrives while that reload runs is refused with 401, because no
-  request waits behind another's reload (`src/own_keys.rs`). The
+  request waits behind another's reload (`src/own_keys.rs`). That
   refusal covers only the requests that arrive during the reload, and
   spends no interval; the same token verifies once the reload has
-  finished. Increment 1's model
+  finished. And while an earlier unknown `kid` has spent the instance's
+  unknown-`kid` interval, a token signed by a key its copy lacks is refused
+  until a successful reload supplies the key: a periodic one, on an interval
+  of its own, or an unknown-`kid` one once the interval has passed.
+  Increment 1's model
   test drives random rotations (by the clock and by the host call, through
   either of two handles on one store), issuances and clock moves against
   a model of the three states, and checks that no issuance after a

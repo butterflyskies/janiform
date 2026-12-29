@@ -10,6 +10,10 @@
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use aws_lc_rs::signature::{
+    KeyPair as _, PqdsaKeyPair, PqdsaSigningAlgorithm, PqdsaVerificationAlgorithm,
+    VerificationAlgorithm as _, ML_DSA_65, ML_DSA_65_SIGNING, ML_DSA_87, ML_DSA_87_SIGNING,
+};
 use base64::Engine as _;
 use openidconnect::core::{CoreEdDsaPrivateSigningKey, CoreJwsSigningAlgorithm};
 use openidconnect::PrivateSigningKey as _;
@@ -27,36 +31,56 @@ const PKCS8_ED25519_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
 
-/// A signature algorithm of janiform's own keys. The key decides it, never
-/// the token (RFC 8725, section 3.1). Another issuer's keys and tokens are
-/// not read through this type.
+/// A signature algorithm of janiform's own signing keys, which
+/// [`AuthorizationServerConfig::with_signing_algorithm`] selects for new
+/// ones (ADR-0027 D114). A key keeps the algorithm it was made with, and
+/// decides the `alg` of its tokens, never the token (RFC 8725, section
+/// 3.1). Another issuer's keys and tokens are not read through this type.
+///
+/// [`AuthorizationServerConfig::with_signing_algorithm`]: crate::AuthorizationServerConfig::with_signing_algorithm
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SigningAlgorithm {
-    /// Ed25519 (RFC 8032).
+pub enum SigningAlgorithm {
+    /// Ed25519 (RFC 8032). It does not protect against a quantum computer.
+    /// A token's `Authorization` header is at least about 0.5 KB, more with
+    /// its scopes, and older servers can check it.
     Ed25519,
+    /// ML-DSA-65 (FIPS 204; RFC 9964), which protects against a quantum
+    /// computer. The header is at least about 4.8 KB on every request, more
+    /// with the token's scopes, and a server that checks the tokens must
+    /// support ML-DSA.
+    MlDsa65,
+    /// ML-DSA-87 (FIPS 204; RFC 9964), as ML-DSA-65 with a larger margin.
+    /// The header is at least about 6.6 KB, which some proxies refuse.
+    MlDsa87,
 }
 
 impl SigningAlgorithm {
+    const ALL: [Self; 3] = [Self::Ed25519, Self::MlDsa65, Self::MlDsa87];
+
     /// The `alg` janiform writes, in a token's header and in the published
     /// key.
     pub(crate) fn name(self) -> &'static str {
         match self {
             SigningAlgorithm::Ed25519 => "EdDSA",
+            SigningAlgorithm::MlDsa65 => "ML-DSA-65",
+            SigningAlgorithm::MlDsa87 => "ML-DSA-87",
         }
     }
 
     /// Whether a token signed by a key of this algorithm may have `alg` in
     /// its header. An Ed25519 key's may say `Ed25519`, the name RFC 9864
-    /// gives the algorithm, as well as the `EdDSA` janiform writes.
+    /// gives the algorithm, as well as the `EdDSA` janiform writes. An
+    /// ML-DSA key's says the one name its algorithm has.
     pub(crate) fn accepts(self, alg: &str) -> bool {
         match self {
             SigningAlgorithm::Ed25519 => matches!(alg, "EdDSA" | "Ed25519"),
+            SigningAlgorithm::MlDsa65 | SigningAlgorithm::MlDsa87 => alg == self.name(),
         }
     }
 
     /// Whether any algorithm janiform has keys for accepts `alg`.
     pub(crate) fn any_accepts(alg: &str) -> bool {
-        [SigningAlgorithm::Ed25519].iter().any(|a| a.accepts(alg))
+        Self::ALL.iter().any(|a| a.accepts(alg))
     }
 }
 
@@ -73,14 +97,51 @@ pub(crate) struct PublicKey {
 #[derive(Clone, PartialEq, Eq)]
 enum PublicMaterial {
     Ed25519(ed25519_dalek::VerifyingKey),
+    /// The 1,952 bytes FIPS 204 encodes the key in.
+    MlDsa65(Box<[u8]>),
+    /// The 2,592 bytes FIPS 204 encodes the key in.
+    MlDsa87(Box<[u8]>),
+}
+
+impl PublicMaterial {
+    fn algorithm(&self) -> SigningAlgorithm {
+        match self {
+            PublicMaterial::Ed25519(_) => SigningAlgorithm::Ed25519,
+            PublicMaterial::MlDsa65(_) => SigningAlgorithm::MlDsa65,
+            PublicMaterial::MlDsa87(_) => SigningAlgorithm::MlDsa87,
+        }
+    }
+
+    /// The RFC 7638 thumbprint: SHA-256 over the key's required members in
+    /// lexicographic order, with no whitespace, base64url. They are `crv`,
+    /// `kty` and `x` for Ed25519 (RFC 8037, section 2), and `alg`, `kty` and
+    /// `pub` for ML-DSA (RFC 9964, section 6).
+    fn thumbprint(&self) -> String {
+        let canonical = match self {
+            PublicMaterial::Ed25519(public) => {
+                let x = b64url(public.as_bytes());
+                format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x}"}}"#)
+            }
+            PublicMaterial::MlDsa65(public) | PublicMaterial::MlDsa87(public) => {
+                let (alg, public) = (self.algorithm().name(), b64url(public));
+                format!(r#"{{"alg":"{alg}","kty":"AKP","pub":"{public}"}}"#)
+            }
+        };
+        b64url(&sha2::Sha256::digest(canonical))
+    }
 }
 
 impl PublicKey {
-    pub(crate) fn ed25519(public: ed25519_dalek::VerifyingKey) -> Self {
+    fn new(material: PublicMaterial) -> Self {
         Self {
-            kid: thumbprint(&ed25519_x(&public)),
-            material: PublicMaterial::Ed25519(public),
+            kid: material.thumbprint(),
+            material,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ed25519(public: ed25519_dalek::VerifyingKey) -> Self {
+        Self::new(PublicMaterial::Ed25519(public))
     }
 
     pub(crate) fn kid(&self) -> &str {
@@ -89,31 +150,43 @@ impl PublicKey {
 
     /// The one algorithm this key is used with.
     pub(crate) fn algorithm(&self) -> SigningAlgorithm {
-        match self.material {
-            PublicMaterial::Ed25519(_) => SigningAlgorithm::Ed25519,
-        }
+        self.material.algorithm()
     }
 
     /// Whether `signature` is this key's signature of `input`. Ed25519 is
-    /// checked with `verify_strict` (D32).
+    /// checked with `verify_strict` (D32), ML-DSA under the empty context
+    /// string (RFC 9964, section 5).
     pub(crate) fn verifies(&self, input: &[u8], signature: &[u8]) -> bool {
         match &self.material {
             PublicMaterial::Ed25519(public) => verify_ed25519_strict(public, input, signature),
+            PublicMaterial::MlDsa65(public) => verify_ml_dsa(&ML_DSA_65, public, input, signature),
+            PublicMaterial::MlDsa87(public) => verify_ml_dsa(&ML_DSA_87, public, input, signature),
         }
     }
 
-    /// The key as a published JWK (RFC 8037): `kty` `OKP`, `crv`
-    /// `Ed25519`, `x`, `use` `sig`, `alg` `EdDSA` and `kid`. Never `d`.
+    /// The key as a published JWK, with `use` `sig`, `alg` and `kid`. An
+    /// Ed25519 key (RFC 8037) has `kty` `OKP`, `crv` `Ed25519` and `x`, and
+    /// never `d`; an ML-DSA key (RFC 9964) has `kty` `AKP` and `pub`, and
+    /// never `priv`.
     pub(crate) fn jwk(&self) -> serde_json::Value {
         match &self.material {
             PublicMaterial::Ed25519(public) => serde_json::json!({
                 "kty": "OKP",
                 "crv": "Ed25519",
-                "x": ed25519_x(public),
+                "x": b64url(public.as_bytes()),
                 "use": "sig",
                 "alg": self.algorithm().name(),
                 "kid": self.kid,
             }),
+            PublicMaterial::MlDsa65(public) | PublicMaterial::MlDsa87(public) => {
+                serde_json::json!({
+                    "kty": "AKP",
+                    "pub": b64url(public),
+                    "use": "sig",
+                    "alg": self.algorithm().name(),
+                    "kid": self.kid,
+                })
+            }
         }
     }
 }
@@ -129,6 +202,19 @@ pub(crate) fn verify_ed25519_strict(
 ) -> bool {
     ed25519_dalek::Signature::from_slice(signature)
         .is_ok_and(|signature| public.verify_strict(signing_input, &signature).is_ok())
+}
+
+/// Whether `signature` is a valid ML-DSA signature of `input` under the
+/// public key `public`, with the empty context string, the only one RFC
+/// 9964 allows (section 5) and the one aws-lc-rs uses here. A signature of
+/// another length is refused.
+fn verify_ml_dsa(
+    algorithm: &PqdsaVerificationAlgorithm,
+    public: &[u8],
+    input: &[u8],
+    signature: &[u8],
+) -> bool {
+    algorithm.verify_sig(public, input, signature).is_ok()
 }
 
 /// Where a key stands in its ring (ADR-0014).
@@ -151,8 +237,8 @@ pub enum KeyState {
     },
 }
 
-/// One Ed25519 signing key of a [`KeyRing`]: its 32-byte seed, when it was
-/// made, and its state. Its `Debug` output never shows the seed.
+/// One signing key of a [`KeyRing`]: its algorithm, its 32-byte seed, when
+/// it was made, and its state. Its `Debug` output never shows the seed.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "StoredKey", into = "StoredKey")]
 pub struct SigningKey {
@@ -162,32 +248,84 @@ pub struct SigningKey {
     public: PublicKey,
 }
 
-/// A [`SigningKey`] as it is stored: its seed base64url.
+/// A [`SigningKey`] as it is stored, its seed base64url (ADR-0027 D117). An
+/// Ed25519 key has `seed` and no `alg`; an ML-DSA key has `alg` and
+/// `ml_dsa_seed`. A version that knows Ed25519 alone ignores `alg`, so only
+/// the missing `seed` keeps it from reading an ML-DSA seed as an Ed25519
+/// one. No error here quotes a value: one could be a seed.
 #[derive(Serialize, Deserialize)]
 struct StoredKey {
-    seed: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    alg: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    seed: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    ml_dsa_seed: Option<String>,
     created_at: SystemTime,
     state: KeyState,
+}
+
+/// A member that may be left out, and is a string where it is given: `null`
+/// is refused, not read as absent.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 impl TryFrom<StoredKey> for SigningKey {
     type Error = String;
 
     fn try_from(stored: StoredKey) -> Result<Self, String> {
+        let (algorithm, seed) = match (stored.alg, stored.seed, stored.ml_dsa_seed) {
+            (None, Some(seed), None) => (SigningAlgorithm::Ed25519, seed),
+            (Some(alg), None, Some(seed)) => {
+                let algorithm = [SigningAlgorithm::MlDsa65, SigningAlgorithm::MlDsa87]
+                    .into_iter()
+                    .find(|a| a.name() == alg)
+                    .ok_or("a key's alg is not one this version of janiform stores")?;
+                (algorithm, seed)
+            }
+            _ => return Err("a key has seed alone, or alg and ml_dsa_seed".into()),
+        };
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&stored.seed)
+            .decode(&seed)
             .map_err(|_| "a key's seed is base64url".to_string())?;
         let seed: [u8; 32] = bytes
             .try_into()
             .map_err(|_| "a key's seed is 32 bytes".to_string())?;
-        Ok(SigningKey::new(seed, stored.created_at, stored.state))
+        Ok(SigningKey::with_algorithm(
+            algorithm,
+            seed,
+            stored.created_at,
+            stored.state,
+        ))
     }
 }
 
 impl From<SigningKey> for StoredKey {
     fn from(key: SigningKey) -> Self {
+        let encoded = b64url(&key.seed);
+        let (alg, seed, ml_dsa_seed) = match key.public.algorithm() {
+            SigningAlgorithm::Ed25519 => (None, Some(encoded), None),
+            ml_dsa @ (SigningAlgorithm::MlDsa65 | SigningAlgorithm::MlDsa87) => {
+                (Some(ml_dsa.name().to_string()), None, Some(encoded))
+            }
+        };
         StoredKey {
-            seed: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.seed),
+            alg,
+            seed,
+            ml_dsa_seed,
             created_at: key.created_at,
             state: key.state,
         }
@@ -195,19 +333,48 @@ impl From<SigningKey> for StoredKey {
 }
 
 impl SigningKey {
+    /// The Ed25519 key of `seed`.
     pub(crate) fn new(seed: [u8; 32], created_at: SystemTime, state: KeyState) -> Self {
-        let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+        Self::with_algorithm(SigningAlgorithm::Ed25519, seed, created_at, state)
+    }
+
+    /// The key `algorithm` derives from `seed`: RFC 8032's private key for
+    /// Ed25519, and FIPS 204's seed for ML-DSA, the one private form RFC
+    /// 9964 allows (section 4).
+    pub(crate) fn with_algorithm(
+        algorithm: SigningAlgorithm,
+        seed: [u8; 32],
+        created_at: SystemTime,
+        state: KeyState,
+    ) -> Self {
+        let public = match algorithm {
+            SigningAlgorithm::Ed25519 => PublicMaterial::Ed25519(
+                ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key(),
+            ),
+            SigningAlgorithm::MlDsa65 => {
+                PublicMaterial::MlDsa65(ml_dsa_public(&ML_DSA_65_SIGNING, &seed))
+            }
+            SigningAlgorithm::MlDsa87 => {
+                PublicMaterial::MlDsa87(ml_dsa_public(&ML_DSA_87_SIGNING, &seed))
+            }
+        };
         Self {
             seed,
             created_at,
             state,
-            public: PublicKey::ed25519(public),
+            public: PublicKey::new(public),
         }
     }
 
     /// The key id: the RFC 7638 thumbprint of the public key, base64url.
     pub fn kid(&self) -> &str {
         self.public.kid()
+    }
+
+    /// The algorithm the key signs with, which never changes: it may differ
+    /// from the one the host selects for new keys (ADR-0027 D122).
+    pub fn algorithm(&self) -> SigningAlgorithm {
+        self.public.algorithm()
     }
 
     /// The key's state.
@@ -236,6 +403,8 @@ impl SigningKey {
             SigningAlgorithm::Ed25519 => private_key(&self.seed)
                 .sign(&CoreJwsSigningAlgorithm::EdDsa, input)
                 .expect("an Ed25519 key signs with EdDSA"),
+            SigningAlgorithm::MlDsa65 => sign_ml_dsa(&ML_DSA_65_SIGNING, &self.seed, input),
+            SigningAlgorithm::MlDsa87 => sign_ml_dsa(&ML_DSA_87_SIGNING, &self.seed, input),
         }
     }
 
@@ -264,8 +433,10 @@ impl std::fmt::Debug for SigningKey {
 /// store cannot hand janiform one. [`KeyRing::default`] is the empty ring
 /// of a store never written, generation 0. A host's store persists a ring
 /// through its `Serialize` and `Deserialize` implementations, which carry
-/// the private seeds: the host protects them at rest. Its `Debug` output
-/// never shows a seed.
+/// the private seeds: the host protects them at rest. The store must keep
+/// each field's name, as a JSON object does: which fields a key has depends
+/// on its algorithm, so a form that keeps them by position does not read
+/// back. Its `Debug` output never shows a seed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "StoredRing")]
 pub struct KeyRing {
@@ -306,8 +477,8 @@ impl KeyRing {
         &self.keys
     }
 
-    /// The Current key, if the ring has keys.
-    pub(crate) fn current(&self) -> Option<&SigningKey> {
+    /// The Current key, the one that signs, if the ring has keys.
+    pub fn current(&self) -> Option<&SigningKey> {
         self.keys
             .iter()
             .find(|k| matches!(k.state, KeyState::Current { .. }))
@@ -459,7 +630,8 @@ impl SigningKeyStore for MemorySigningKeyStore {
     }
 }
 
-/// The times rotation reads (ADR-0014; defaults D6).
+/// What rotation reads of the configuration: its times (ADR-0014; defaults
+/// D6) and the algorithm of a new key.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Rotation {
     /// How long a key is Current.
@@ -468,6 +640,20 @@ pub(crate) struct Rotation {
     pub(crate) lead: Duration,
     /// How long a Retired key stays published: the access token lifetime.
     pub(crate) retired_window: Duration,
+    /// The host's choice for a new key, if it made one.
+    pub(crate) algorithm: Option<SigningAlgorithm>,
+}
+
+impl Rotation {
+    /// The algorithm of a key made for `ring`: the host's choice, or with
+    /// none the Current key's, so that a new version writes no key an older
+    /// one sharing the store cannot read. The first key of an empty ring is
+    /// then Ed25519 (ADR-0027 D116).
+    fn new_key_algorithm(&self, ring: &KeyRing) -> SigningAlgorithm {
+        self.algorithm
+            .or_else(|| ring.current().map(SigningKey::algorithm))
+            .unwrap_or(SigningAlgorithm::Ed25519)
+    }
 }
 
 /// How long ago `then` was at `now`; zero when the clock has stepped back
@@ -488,6 +674,10 @@ fn age(then: SystemTime, now: SystemTime) -> Duration {
 ///   Current becomes Retired.
 /// - Otherwise, when the Current key has been Current for the period less
 ///   the lead and there is no Next key, a Next key is made.
+///
+/// A key it makes has the algorithm [`Rotation::new_key_algorithm`] says; a
+/// Next key is promoted whatever its algorithm (ADR-0027 D116). Both hold
+/// for [`rotate_away`] and [`drop_compromised`] too.
 pub(crate) fn plan<E>(
     ring: &KeyRing,
     now: SystemTime,
@@ -495,7 +685,8 @@ pub(crate) fn plan<E>(
     seed: impl FnOnce() -> Result<[u8; 32], E>,
 ) -> Result<Option<KeyRing>, E> {
     if ring.keys.is_empty() {
-        let first = SigningKey::new(seed()?, now, KeyState::Current { since: now });
+        let state = KeyState::Current { since: now };
+        let first = SigningKey::with_algorithm(r.new_key_algorithm(ring), seed()?, now, state);
         return Ok(Some(next_generation(ring, vec![first])));
     }
     let mut keys = unexpired(ring, now, r);
@@ -513,7 +704,13 @@ pub(crate) fn plan<E>(
             changed = true;
         }
         None if current_age >= r.period.saturating_sub(r.lead) => {
-            keys.push(SigningKey::new(seed()?, now, KeyState::Next));
+            let algorithm = r.new_key_algorithm(ring);
+            keys.push(SigningKey::with_algorithm(
+                algorithm,
+                seed()?,
+                now,
+                KeyState::Next,
+            ));
             changed = true;
         }
         _ => {}
@@ -547,7 +744,8 @@ pub(crate) fn rotate_away<E>(
     retire_current(&mut keys, now);
     match keys.iter_mut().find(|k| k.state == KeyState::Next) {
         Some(next) => next.state = KeyState::Current { since: now },
-        None => keys.push(SigningKey::new(
+        None => keys.push(SigningKey::with_algorithm(
+            r.new_key_algorithm(ring),
             seed()?,
             now,
             KeyState::Current { since: now },
@@ -586,7 +784,8 @@ pub(crate) fn drop_compromised<E>(
         .iter()
         .any(|k| matches!(k.state, KeyState::Current { .. }))
     {
-        keys.push(SigningKey::new(
+        keys.push(SigningKey::with_algorithm(
+            r.new_key_algorithm(ring),
             seed()?,
             now,
             KeyState::Current { since: now },
@@ -645,16 +844,31 @@ fn private_key(seed: &[u8; 32]) -> CoreEdDsaPrivateSigningKey {
         .expect("the PKCS#8 wrapper of a 32-byte seed is a valid Ed25519 key")
 }
 
-/// An Ed25519 public key as a JWK's `x`: its 32 bytes, base64url.
-fn ed25519_x(public: &ed25519_dalek::VerifyingKey) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.as_bytes())
+/// The ML-DSA key pair FIPS 204's key generation derives from `seed`.
+fn ml_dsa_pair(algorithm: &'static PqdsaSigningAlgorithm, seed: &[u8; 32]) -> PqdsaKeyPair {
+    PqdsaKeyPair::from_seed(algorithm, seed).expect("any 32 bytes are an ML-DSA seed")
 }
 
-/// The RFC 7638 thumbprint of an Ed25519 public key: SHA-256 over its
-/// required members in lexicographic order, with no whitespace, base64url.
-fn thumbprint(x: &str) -> String {
-    let canonical = format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x}"}}"#);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(canonical))
+fn ml_dsa_public(algorithm: &'static PqdsaSigningAlgorithm, seed: &[u8; 32]) -> Box<[u8]> {
+    ml_dsa_pair(algorithm, seed).public_key().as_ref().into()
+}
+
+/// The ML-DSA signature of `input`, with the empty context string, as
+/// [`verify_ml_dsa`] checks it.
+fn sign_ml_dsa(
+    algorithm: &'static PqdsaSigningAlgorithm,
+    seed: &[u8; 32],
+    input: &[u8],
+) -> Vec<u8> {
+    let mut signature = vec![0; algorithm.signature_len()];
+    ml_dsa_pair(algorithm, seed)
+        .sign(input, &mut signature)
+        .expect("the buffer is as long as the algorithm's signatures");
+    signature
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 #[cfg(test)]
@@ -662,7 +876,8 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::{
-        drop_compromised, ed25519_pem, plan, rotate_away, KeyRing, KeyState, Rotation, SigningKey,
+        drop_compromised, ed25519_pem, plan, rotate_away, KeyRing, KeyState, Rotation,
+        SigningAlgorithm, SigningKey,
     };
 
     fn t0() -> SystemTime {
@@ -700,6 +915,244 @@ mod tests {
             "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
         );
         assert_eq!(key.kid(), "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k");
+    }
+
+    const ML_DSA: [SigningAlgorithm; 2] = [SigningAlgorithm::MlDsa65, SigningAlgorithm::MlDsa87];
+
+    fn unb64(text: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(text)
+            .unwrap()
+    }
+
+    /// RFC 9964, appendix A.1: for each parameter set, a JWK with its
+    /// `priv` and a JWS it signed, copied from the RFC's text by a script
+    /// that joins the folded lines and checks each `kid`.
+    fn rfc_9964() -> Vec<(SigningAlgorithm, serde_json::Value, String)> {
+        let examples: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/common/rfc9964.json")).unwrap();
+        ML_DSA
+            .into_iter()
+            .zip(examples.as_array().unwrap())
+            .map(|(algorithm, example)| {
+                let jws = example["jws"].as_str().unwrap().to_string();
+                (algorithm, example["jwk"].clone(), jws)
+            })
+            .collect()
+    }
+
+    /// The RFC's `priv` derives its `pub` and its `kid`.
+    #[test]
+    fn an_ml_dsa_key_is_the_one_rfc_9964s_example_derives_from_its_seed() {
+        for (algorithm, jwk, _) in rfc_9964() {
+            let seed: [u8; 32] = unb64(jwk["priv"].as_str().unwrap()).try_into().unwrap();
+            let key = SigningKey::with_algorithm(algorithm, seed, t0(), KeyState::Next);
+            let published = key.public_jwk();
+            for member in ["kty", "alg", "pub", "kid"] {
+                assert_eq!(published[member], jwk[member], "{algorithm:?} {member}");
+            }
+            assert_eq!(key.kid(), jwk["kid"], "{algorithm:?}");
+        }
+    }
+
+    /// The RFC's signature is over its JWS's first two parts with the empty
+    /// context string: a check under any other context refuses it.
+    #[test]
+    fn rfc_9964s_example_signature_verifies_under_the_empty_context() {
+        for (algorithm, jwk, jws) in rfc_9964() {
+            let seed: [u8; 32] = unb64(jwk["priv"].as_str().unwrap()).try_into().unwrap();
+            let key = SigningKey::with_algorithm(algorithm, seed, t0(), KeyState::Next);
+            let (input, signature) = jws.rsplit_once('.').unwrap();
+            let signature = unb64(signature);
+            assert!(
+                key.public().verifies(input.as_bytes(), &signature),
+                "{algorithm:?}: the RFC's signature is refused"
+            );
+            assert!(
+                !key.public()
+                    .verifies(format!("{input}A").as_bytes(), &signature),
+                "{algorithm:?}: accepted over another input"
+            );
+        }
+    }
+
+    /// A signature janiform makes is one an ML-DSA verifier that knows only
+    /// the published `pub`, and no context, accepts.
+    #[test]
+    fn an_ml_dsa_signature_verifies_outside_janiform_with_the_published_key() {
+        use aws_lc_rs::signature::{UnparsedPublicKey, ML_DSA_65, ML_DSA_87};
+        for (algorithm, theirs) in ML_DSA.into_iter().zip([&ML_DSA_65, &ML_DSA_87]) {
+            let key = SigningKey::with_algorithm(algorithm, [7; 32], t0(), KeyState::Next);
+            let public = unb64(key.public_jwk()["pub"].as_str().unwrap());
+            let signature = key.sign(b"header.claims");
+            assert!(
+                UnparsedPublicKey::new(theirs, &public)
+                    .verify(b"header.claims", &signature)
+                    .is_ok(),
+                "{algorithm:?}"
+            );
+        }
+    }
+
+    /// The published ML-DSA key has exactly RFC 9964's members, and its
+    /// `kid` is the SHA-256, by `ring`, of the canonical JSON written out
+    /// here.
+    #[test]
+    fn a_published_ml_dsa_key_has_rfc_9964s_members_and_thumbprint() {
+        use base64::Engine as _;
+        for (algorithm, alg, len) in [
+            (SigningAlgorithm::MlDsa65, "ML-DSA-65", 1952),
+            (SigningAlgorithm::MlDsa87, "ML-DSA-87", 2592),
+        ] {
+            let key = SigningKey::with_algorithm(algorithm, [7; 32], t0(), KeyState::Next);
+            let jwk = key.public_jwk();
+            let mut members: Vec<_> = jwk.as_object().unwrap().keys().cloned().collect();
+            members.sort();
+            assert_eq!(members, ["alg", "kid", "kty", "pub", "use"], "{alg}");
+            assert_eq!(jwk["kty"], "AKP");
+            assert_eq!(jwk["alg"], alg);
+            assert_eq!(jwk["use"], "sig");
+            let public = jwk["pub"].as_str().unwrap();
+            assert_eq!(unb64(public).len(), len, "{alg}");
+            let canonical = [
+                r#"{"alg":""#,
+                alg,
+                r#"","kty":"AKP","pub":""#,
+                public,
+                r#""}"#,
+            ]
+            .concat();
+            let hash = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
+            let kid = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash);
+            assert_eq!(jwk["kid"], kid, "{alg}");
+            assert_eq!(key.kid(), kid, "{alg}");
+        }
+    }
+
+    /// One seed gives each algorithm a key of its own, with its own id.
+    #[test]
+    fn one_seed_makes_another_key_under_each_algorithm() {
+        let kids: std::collections::HashSet<String> = SigningAlgorithm::ALL
+            .into_iter()
+            .map(|a| SigningKey::with_algorithm(a, [7; 32], t0(), KeyState::Next))
+            .map(|k| k.kid().to_string())
+            .collect();
+        assert_eq!(kids.len(), 3);
+    }
+
+    /// The names each algorithm's key accepts, written out: an ML-DSA key
+    /// accepts its own name alone.
+    #[test]
+    fn a_key_accepts_only_its_own_algorithms_names() {
+        let names = [
+            (SigningAlgorithm::Ed25519, &["EdDSA", "Ed25519"][..]),
+            (SigningAlgorithm::MlDsa65, &["ML-DSA-65"][..]),
+            (SigningAlgorithm::MlDsa87, &["ML-DSA-87"][..]),
+        ];
+        for alg in [
+            "EdDSA",
+            "Ed25519",
+            "ML-DSA-65",
+            "ML-DSA-87",
+            "ML-DSA-44",
+            "ml-dsa-65",
+            "ML-DSA",
+            "ES256",
+            "HS256",
+            "none",
+            "",
+        ] {
+            for (algorithm, accepted) in names {
+                assert_eq!(
+                    algorithm.accepts(alg),
+                    accepted.contains(&alg),
+                    "{algorithm:?}, {alg:?}"
+                );
+            }
+            assert_eq!(
+                SigningAlgorithm::any_accepts(alg),
+                names.iter().any(|(_, accepted)| accepted.contains(&alg)),
+                "{alg:?}"
+            );
+        }
+    }
+
+    /// A signature that is short, long, empty, changed anywhere, or another
+    /// algorithm's is refused, and none of them panics.
+    #[test]
+    fn a_wrong_length_or_corrupted_ml_dsa_signature_is_refused() {
+        for (algorithm, len) in [
+            (SigningAlgorithm::MlDsa65, 3309),
+            (SigningAlgorithm::MlDsa87, 4627),
+        ] {
+            let key = SigningKey::with_algorithm(algorithm, [7; 32], t0(), KeyState::Next);
+            let good = key.sign(b"input");
+            assert_eq!(good.len(), len);
+            assert!(key.public().verifies(b"input", &good), "control");
+            for cut in [0, 1, 31, 64, 2420, len - 1] {
+                assert!(
+                    !key.public().verifies(b"input", &good[..cut]),
+                    "{algorithm:?} cut to {cut}"
+                );
+            }
+            for extra in [1, 1318] {
+                let long = [&good[..], &vec![0; extra]].concat();
+                assert!(
+                    !key.public().verifies(b"input", &long),
+                    "{algorithm:?} and {extra} bytes more"
+                );
+            }
+            // The commitment hash, the response, and the hint with the
+            // counts that end it, which a decoder reads as indices.
+            for i in [0, 40, 48, len / 2, len - 100, len - 7, len - 1] {
+                for change in [0x01, 0xff] {
+                    let mut bad = good.clone();
+                    bad[i] ^= change;
+                    assert!(
+                        !key.public().verifies(b"input", &bad),
+                        "{algorithm:?} byte {i} ^ {change:#x}"
+                    );
+                }
+            }
+            for fill in [0x00, 0xff] {
+                assert!(
+                    !key.public().verifies(b"input", &vec![fill; len]),
+                    "{algorithm:?} all {fill:#x}"
+                );
+            }
+        }
+        let [small, large] =
+            ML_DSA.map(|a| SigningKey::with_algorithm(a, [7; 32], t0(), KeyState::Next));
+        assert!(!small.public().verifies(b"input", &large.sign(b"input")));
+        assert!(!large.public().verifies(b"input", &small.sign(b"input")));
+        let ed25519 = SigningKey::new([7; 32], t0(), KeyState::Next);
+        assert!(!small.public().verifies(b"input", &ed25519.sign(b"input")));
+        assert!(!ed25519.public().verifies(b"input", &small.sign(b"input")));
+    }
+
+    #[test]
+    fn no_ml_dsa_keys_debug_output_or_published_key_carries_the_seed() {
+        use base64::Engine as _;
+        let seed = [0xA5u8; 32];
+        for algorithm in ML_DSA {
+            let key = SigningKey::with_algorithm(
+                algorithm,
+                seed,
+                t0(),
+                KeyState::Current { since: t0() },
+            );
+            let ring = KeyRing::checked(1, vec![key.clone()]).unwrap();
+            let shown = format!("{ring:?} {key:?} {}", ring.published());
+            for enc in [
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(seed),
+                base64::engine::general_purpose::STANDARD.encode(seed),
+                "165, 165".to_string(),
+                "\"priv\"".to_string(),
+            ] {
+                assert!(!shown.contains(&enc), "{algorithm:?}: {enc}");
+            }
+        }
     }
 
     #[test]
@@ -760,6 +1213,7 @@ mod tests {
             period: Duration::from_secs(600),
             lead: Duration::from_secs(100),
             retired_window: Duration::from_secs(60),
+            algorithm: None,
         }
     }
 

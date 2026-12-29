@@ -8,6 +8,7 @@
 # list; the route mutants of tests/pending_model.rs (ADR-0024, #157);
 # and the mutants of
 # src/issuer/round_trip.rs and tests/bearer_upstream_claim.rs (ADR-0017);
+# the mutants src/issuer/algorithms.rs lists (ADR-0027);
 # and the default admission caps, pinned by src/grants.rs's unit tests.
 # The token endpoint's are in scripts/mutants-token.sh.
 #
@@ -30,7 +31,8 @@
 # (not a pass), BUILD FAILED when cargo could not compile or link the
 # mutant, INTERRUPTED when a process was killed by signal 9 (the OOM
 # killer, on a small host), and FAILED WITH NO FAILING TEST when cargo
-# failed otherwise; none of those three is a kill. A KILLED line
+# failed otherwise, a target stopped after LIMIT seconds (1200) included;
+# none of those three is a kill. A KILLED line
 # names the target and the tests that failed in it.
 #
 # Every test target runs with `--skip dex_`: the tests named `dex_*` need
@@ -67,6 +69,9 @@ trap 'restore; exit 130' INT TERM
 
 DRY=${DRY:-0}
 ONLY=${ONLY:-}
+LIMIT=${LIMIT:-1200}
+# The features a mutant needs of a dependency, as cargo's arguments.
+FEATURES=
 killed=0
 survived=0
 other=0
@@ -79,11 +84,11 @@ cargo_target() {
     case $2 in
         lib:*)
             log="$ORIG/$1.lib.log"
-            cargo test --offline -j 2 --lib "${2#lib:}" -- --skip dex_ > "$log" 2>&1
+            timeout "$LIMIT" cargo test --offline -j 2 $FEATURES --lib "${2#lib:}" -- --skip dex_ > "$log" 2>&1
             ;;
         *)
             log="$ORIG/$1.$2.log"
-            cargo test --offline -j 2 --test "$2" -- --skip dex_ > "$log" 2>&1
+            timeout "$LIMIT" cargo test --offline -j 2 $FEATURES --test "$2" -- --skip dex_ > "$log" 2>&1
             ;;
     esac
     rc=$?
@@ -102,7 +107,7 @@ else
     for t in authorize_model code_replay code_abandon grant_store_codes token_code consent consent_pending authorize_audit \
         authorize_endpoint authorize_location authorize_cors authorize_upstream token_endpoint \
         bearer_upstream_claim code_flow_limits authorize_trace discovery_auth_time pending_model lib:consent::tests \
-        lib:issuer::round_trip lib:grants::tests; do
+        lib:issuer::round_trip lib:grants::tests lib:issuer::algorithms lib:keys::tests signing_keys; do
         cargo_target baseline "$t"
         if [ "$rc" -ne 0 ]; then
             baseline="FAIL ($t, exit $rc, $log)"
@@ -146,7 +151,7 @@ mutant() {
     esac
     if [ "$DRY" = check ]; then
         log="$ORIG/$name.check.log"
-        cargo check --offline --tests > "$log" 2>&1
+        cargo check --offline $FEATURES --tests > "$log" 2>&1
         rc=$?
         echo "$name: APPLIED, cargo check exit $rc"
         if [ "$rc" -ne 0 ]; then
@@ -703,6 +708,45 @@ mutant rt-own-kid-optional bearer.rs \
 mutant rt-own-alg-after-copy bearer.rs \
     's#^    if !SigningAlgorithm::any_accepts(&jws\.alg) {#    let _ = keys.fresh(clock).await;\n&#' \
     lib:issuer::round_trip
+
+# ----- ADR-0027: src/issuer/algorithms.rs, src/keys.rs, tests/signing_keys.rs -----
+
+# An own token may have the `alg` of any algorithm janiform has keys for,
+# not its own key's alone.
+mutant rt-own-alg-per-key bearer.rs \
+    's#if !key\.algorithm()\.accepts(&jws\.alg) {#if false {#' \
+    lib:issuer::algorithms
+
+# ML-DSA signatures made under a context string of janiform's own. Only
+# aws-lc-rs's `unstable` feature takes one, so the feature is on for these
+# two mutants alone.
+FEATURES="--features aws-lc-rs/unstable"
+mutant ml-dsa-context-signed keys.rs \
+    's#\.sign(input, &mut signature)#.sign_with_context(input, b"janiform", \&mut signature)#' \
+    lib:keys::tests
+
+# And checked under it too: every token janiform makes still passes at
+# janiform, and at no other validator.
+mutant ml-dsa-context-both keys.rs \
+    's#\.sign(input, &mut signature)#.sign_with_context(input, b"janiform", \&mut signature)#; s#^    algorithm: &PqdsaVerificationAlgorithm,$#    algorithm: \&'"'"'static PqdsaVerificationAlgorithm,#; s#^    algorithm\.verify_sig(public, input, signature)\.is_ok()$#    aws_lc_rs::signature::ParsedPublicKey::new(algorithm, public).is_ok_and(|key| aws_lc_rs::signature::PqdsaVerifier::new(\&key).is_ok_and(|v| v.verify_with_context(input, b"janiform", signature).is_ok()))#' \
+    lib:keys::tests
+FEATURES=
+
+# D116, nothing selected: a new key is Ed25519 whatever the Current key is.
+mutant new-alg-unset-ed25519 keys.rs \
+    '/^            \.or_else(|| ring\.current()\.map(SigningKey::algorithm))$/d' \
+    lib:issuer::algorithms
+
+# D116, the host's selection ignored.
+mutant new-alg-selection-ignored keys.rs \
+    's#^        self\.algorithm$#        None#' \
+    lib:issuer::algorithms
+
+# D117, a stored key that names an algorithm beside the old seed read as
+# Ed25519.
+mutant stored-alg-with-old-seed keys.rs \
+    's#(None, Some(seed), None) => (SigningAlgorithm::Ed25519, seed),#(_, Some(seed), None) => (SigningAlgorithm::Ed25519, seed),#' \
+    signing_keys
 
 # ----- Review 2815 -----
 

@@ -1462,6 +1462,7 @@ name = "janiform"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "cedar-policy",

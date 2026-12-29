@@ -2,10 +2,12 @@
 //! 7 to 10). Two handles share one key store and one clock, standing for
 //! two instances. Random steps read the ring for signing through either
 //! handle, rotate through either (with and without `compromised`), move
-//! the clock forward, step the wall clock back, and make the store fail.
-//! After every step the stored ring, key by key (state and times), its
-//! generation, and the key the signer would sign with are compared with a
-//! three-state model written from ADR-0014's rules:
+//! the clock forward, step the wall clock back, make the store fail, and
+//! start an instance again with another signing algorithm selected, or
+//! none.
+//! After every step the stored ring, key by key (algorithm, state and
+//! times), its generation, and the key the signer would sign with are
+//! compared with a three-state model written from ADR-0014's rules:
 //!
 //! - an empty ring gains a Current key, with no publish lead;
 //! - a Retired key is dropped once the access token lifetime has passed
@@ -21,7 +23,10 @@
 //!   the Current and the Next key, whose seeds leaked together, and makes
 //!   a new key Current;
 //! - a clock that has stepped back makes a key younger, never negative;
-//! - a store that fails changes nothing and signs nothing.
+//! - a store that fails changes nothing and signs nothing;
+//! - a new key has the algorithm its instance selects, with none the
+//!   Current key's, and Ed25519 in an empty ring; no key's algorithm ever
+//!   changes, so a Next key is promoted with its own (ADR-0027 D116).
 //!
 //! The model reads only the step list and its own state; it never calls
 //! janiform's rotation functions. Keys are matched to the model's by their
@@ -68,7 +73,8 @@ use super::{AuthorizationServer, SigningKeyError};
 use crate::clock::{Clock, ManualClock};
 use crate::config::{AuthorizationServerConfig, ProviderConfig};
 use crate::keys::{
-    CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningKeyStore,
+    CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningAlgorithm,
+    SigningKeyStore,
 };
 use crate::scopes::{DefaultScopes, Scope, Scopes};
 use crate::BoxFut;
@@ -174,11 +180,24 @@ impl SigningKeyStore for TestStore {
 }
 
 pub(crate) fn server(store: Arc<TestStore>) -> AuthorizationServer {
-    AuthorizationServer::new(
+    server_selecting(None, store)
+}
+
+/// An instance whose host selects `algorithm`, or none.
+fn server_selecting(
+    algorithm: Option<SigningAlgorithm>,
+    store: Arc<TestStore>,
+) -> AuthorizationServer {
+    let mut config =
         AuthorizationServerConfig::new("https://app.test/oauth", ["https://app.test/mcp"])
             .with_access_token_ttl(Duration::from_secs(A as u64))
             .with_key_rotation_period(Duration::from_secs(P as u64))
-            .with_key_publish_lead(Duration::from_secs(L as u64)),
+            .with_key_publish_lead(Duration::from_secs(L as u64));
+    if let Some(algorithm) = algorithm {
+        config = config.with_signing_algorithm(algorithm);
+    }
+    AuthorizationServer::new(
+        config,
         // The scopes `issue_model` treats as declared; the ring model
         // issues with none and does not read them.
         Scopes::new(
@@ -199,6 +218,7 @@ enum Step {
     WallBack(i64),
     Rotate { handle: usize, compromised: bool },
     Fail(bool),
+    Select(usize, Option<SigningAlgorithm>),
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -209,6 +229,13 @@ fn step() -> impl Strategy<Value = Step> {
         1 => prop::sample::select(vec![1i64, 30, A, 2 * A, P]).prop_map(Step::WallBack),
         1 => (0..2usize, any::<bool>()).prop_map(|(handle, compromised)| Step::Rotate { handle, compromised }),
         1 => prop::bool::weighted(0.3).prop_map(Step::Fail),
+        1 => (0..2usize, prop::sample::select(vec![
+            None,
+            Some(SigningAlgorithm::Ed25519),
+            Some(SigningAlgorithm::MlDsa65),
+            Some(SigningAlgorithm::MlDsa87),
+        ]))
+        .prop_map(|(handle, algorithm)| Step::Select(handle, algorithm)),
     ]
 }
 
@@ -222,6 +249,7 @@ enum M {
 #[derive(Debug, Clone, Copy)]
 struct MKey {
     id: usize,
+    algorithm: SigningAlgorithm,
     created: i64,
     state: M,
 }
@@ -233,6 +261,8 @@ struct Model {
     wall: i64,
     generation: u64,
     fail: bool,
+    /// What each instance selects.
+    selected: [Option<SigningAlgorithm>; 2],
 }
 
 impl Model {
@@ -240,11 +270,25 @@ impl Model {
         (self.wall - t).max(0)
     }
 
-    fn make(&mut self, state: M) -> usize {
+    /// The algorithm of a key `handle` makes for the ring as it is.
+    fn algorithm(&self, handle: usize) -> SigningAlgorithm {
+        let current = || {
+            self.keys
+                .iter()
+                .find(|k| matches!(k.state, M::Current(_)))
+                .map(|k| k.algorithm)
+        };
+        self.selected[handle]
+            .or_else(current)
+            .unwrap_or(SigningAlgorithm::Ed25519)
+    }
+
+    fn make(&mut self, algorithm: SigningAlgorithm, state: M) -> usize {
         let id = self.made;
         self.made += 1;
         self.keys.push(MKey {
             id,
+            algorithm,
             created: self.wall,
             state,
         });
@@ -267,14 +311,16 @@ impl Model {
         self.keys.len() != before
     }
 
-    /// The key a signing uses, or `None` when the store fails.
-    fn sign(&mut self) -> Option<usize> {
+    /// The key a signing through `handle` uses, or `None` when the store
+    /// fails.
+    fn sign(&mut self, handle: usize) -> Option<usize> {
         if self.fail {
             return None;
         }
+        let algorithm = self.algorithm(handle);
         if self.keys.is_empty() {
             let wall = self.wall;
-            let id = self.make(M::Current(wall));
+            let id = self.make(algorithm, M::Current(wall));
             self.generation += 1;
             return Some(id);
         }
@@ -300,7 +346,7 @@ impl Model {
                 changed = true;
             }
             None if self.age(since) >= P - L => {
-                self.make(M::Next);
+                self.make(algorithm, M::Next);
                 changed = true;
             }
             _ => {}
@@ -311,12 +357,12 @@ impl Model {
         Some(self.current())
     }
 
-    /// The host's rotation; `None` when the store fails, otherwise the keys
-    /// it moved off, none when the ring had no key. A routine rotation
-    /// moves off the Current key and promotes the Next one; a compromised
-    /// one moves off both, since the compromise yielded both seeds, and
-    /// makes a new Current key.
-    fn rotate(&mut self, compromised: bool) -> Option<Vec<usize>> {
+    /// The host's rotation through `handle`; `None` when the store fails,
+    /// otherwise the keys it moved off, none when the ring had no key. A
+    /// routine rotation moves off the Current key and promotes the Next
+    /// one; a compromised one moves off both, since the compromise yielded
+    /// both seeds, and makes a new Current key.
+    fn rotate(&mut self, handle: usize, compromised: bool) -> Option<Vec<usize>> {
         if self.fail {
             return None;
         }
@@ -324,6 +370,7 @@ impl Model {
             return Some(Vec::new());
         }
         let from = self.current();
+        let algorithm = self.algorithm(handle);
         self.drop_expired();
         let wall = self.wall;
         let moved_off = if compromised {
@@ -334,7 +381,7 @@ impl Model {
                 .map(|k| k.id)
                 .collect();
             self.keys.retain(|k| !leaked.contains(&k.id));
-            self.make(M::Current(wall));
+            self.make(algorithm, M::Current(wall));
             leaked
         } else {
             for k in &mut self.keys {
@@ -345,7 +392,7 @@ impl Model {
             match self.keys.iter_mut().find(|k| k.state == M::Next) {
                 Some(n) => n.state = M::Current(wall),
                 None => {
-                    self.make(M::Current(wall));
+                    self.make(algorithm, M::Current(wall));
                 }
             }
             vec![from]
@@ -391,6 +438,7 @@ fn compare(
         let r = ring.keys().iter().find(|k| k.kid() == kid);
         prop_assert!(r.is_some(), "model key {} missing", m.id);
         let r = r.unwrap();
+        prop_assert_eq!(r.algorithm(), m.algorithm, "algorithm of {}", m.id);
         prop_assert_eq!(offset(r.created_at()), m.created, "created_at of {}", m.id);
         let state = match r.state() {
             KeyState::Next => M::Next,
@@ -406,7 +454,7 @@ async fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let store = Arc::new(TestStore::default());
     let clock = Arc::new(ManualClock::new(t0()));
     let dyn_clock: Arc<dyn Clock> = clock.clone();
-    let handles = [server(store.clone()), server(store.clone())];
+    let mut handles = [server(store.clone()), server(store.clone())];
     let mut model = Model::default();
     let mut kids = HashMap::new();
     // Key ids that a rotation moved off: no later signing may use them.
@@ -414,7 +462,7 @@ async fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
     for s in steps {
         match &s {
             Step::Sign(h) => {
-                let want = model.sign();
+                let want = model.sign(*h);
                 let got = handles[*h].signing_ring(&dyn_clock).await;
                 prop_assert_eq!(got.is_ok(), want.is_some(), "{:?}", s);
                 compare(&store.inner.load().await.unwrap(), &model, &mut kids)?;
@@ -437,7 +485,7 @@ async fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 handle,
                 compromised,
             } => {
-                let want = model.rotate(*compromised);
+                let want = model.rotate(*handle, *compromised);
                 let got = handles[*handle].rotate(*compromised, &dyn_clock).await;
                 prop_assert_eq!(got.is_ok(), want.is_some(), "{:?}", s);
                 for id in want.iter().flatten() {
@@ -448,6 +496,10 @@ async fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
             Step::Fail(fail) => {
                 store.fail.store(*fail, Ordering::SeqCst);
                 model.fail = *fail;
+            }
+            Step::Select(handle, algorithm) => {
+                handles[*handle] = server_selecting(*algorithm, store.clone());
+                model.selected[*handle] = *algorithm;
             }
         }
     }

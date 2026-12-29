@@ -299,7 +299,9 @@ stores; one read and one write per store.
 Proposed: `Export::encode` writes one line of JSON, the header, and then
 the body, one JSON object with a section for each store.
 
-- **The header** holds `format` (`"janiform-export"`), `version` (1),
+- **The header** holds `format` (`"janiform-export"`), `version` (1;
+  since ADR-0027 D117 2, whose signing keys each name their algorithm,
+  `alg`; version 1 is still read, each of its keys as Ed25519),
   the janiform version that wrote it, `exported_at` (D100's `now`), the
   sections present, whether the seeds and the sessions are in (D101),
   the count of records in each section, and the body's length and
