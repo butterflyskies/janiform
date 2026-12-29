@@ -354,3 +354,45 @@ fn a_policy_that_is_switched_off_is_accepted() {
     let src = "forbid(principal, action, resource) when { false };";
     assert!(Policies::parse(src, SCHEMA).is_ok());
 }
+
+/// Each action's tests are put to Cedar with that action alone applying to
+/// anything (#296), so a rule is read for every action it can meet: the
+/// first, the last, one in a namespace, one whose name needs quoting, and
+/// one reached only through its group. A rule for an action that has
+/// nothing to do with the test's type still meets the others.
+#[test]
+fn a_test_is_refused_whichever_action_it_is_for() {
+    let schema = r#"
+        namespace Host {
+            entity Group;
+            entity Doc { sealed: Bool };
+            action group;
+            action "print \"all\"" in [group] appliesTo { principal: [Janiform::Principal], resource: [Doc] };
+        }
+        action first appliesTo { principal: [Janiform::Principal], resource: [Host::Doc] };
+        action last appliesTo { principal: [Janiform::Principal], resource: [Host::Doc] };
+    "#;
+    for scope in [
+        "action",
+        r#"action == Action::"first""#,
+        r#"action == Action::"last""#,
+        r#"action in [Action::"first", Action::"last"]"#,
+        r#"action == Host::Action::"print \"all\"""#,
+        r#"action in Host::Action::"group""#,
+    ] {
+        let rule = |test: &str| format!("forbid(principal, {scope}, resource) when {{ {test} }};");
+        let src = rule(r#"principal in Host::Group::"banned""#);
+        let err = Policies::parse(&src, schema).expect_err(&src);
+        assert!(
+            matches!(&err, PolicyError::Invalid(m) if m.contains("policy `policy0`: it tests")),
+            "{src}\n{err:?}"
+        );
+        // `resource.sealed` holds no test to put to Cedar; the `in` holds one,
+        // and it can be true.
+        for control in ["resource.sealed", r#"resource in Host::Doc::"d1""#] {
+            let src = rule(control);
+            let got = Policies::parse(&src, schema);
+            assert!(got.is_ok(), "control: {src}\n{got:?}");
+        }
+    }
+}

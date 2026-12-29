@@ -10,16 +10,22 @@
 //!
 //! So each `in` and `has` of a policy is put to Cedar's own validator, by
 //! itself, for each action and resource type its policy can meet, under
-//! the host's schema less what a check cannot supply ([`supplied`]). The
+//! the host's schema less what a check cannot supply ([`Supplied`]). The
 //! types decide, never the facts of one request: `principal in
 //! context.readers` stands, whoever the readers are.
+//!
+//! Cedar types a policy for every action and resource type of the schema
+//! it is given, whatever the policy says its action is. So the tests of
+//! each action are put to a schema where that action alone applies to
+//! anything, so they are typed for no other (#296). That schema still lists
+//! every action, so a small part of the time grows with their square.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 
 use cedar_policy::{
-    EntityTypeName, Policy, PolicyId, PolicySet, Schema, SchemaFragment, ValidationError,
-    ValidationMode, ValidationWarning, Validator,
+    EntityTypeName, EntityUid, Policy, PolicyId, PolicySet, Schema, SchemaFragment,
+    ValidationError, ValidationMode, ValidationWarning, Validator,
 };
 use serde_json::{json, Map, Value};
 
@@ -47,41 +53,54 @@ pub(super) fn answerable(
     if asked.is_empty() {
         return Ok(());
     }
-    let envs = environments(schema);
     let nested = nested(schema);
-    let validator = Validator::new(supplied(schema_src, false)?);
-    let declared = Validator::new(supplied(schema_src, true)?);
-    let mut probes = Probes::default();
-    for (i, (_, est, test)) in asked.iter().enumerate() {
-        for (e, env) in envs.iter().enumerate() {
-            // The policy's own scope in this environment, less any `in`,
-            // which is one of the tests: where it cannot hold, the policy
-            // has nothing to say and neither does the test.
-            probes.add(0, format!("{i}/{e}/scope"), est, env, None)?;
-            match test {
-                Test::Tag => {}
-                Test::In(expr) => {
-                    probes.add(0, format!("{i}/{e}/in"), est, env, Some(expr))?;
-                    for ty in &nested {
-                        let of_type = json!({"&&": {
-                            "left": {"is": {"left": expr["in"]["left"], "entity_type": ty}},
-                            "right": expr,
-                        }});
-                        let id = format!("{i}/{e}/in/{ty}");
-                        probes.add(0, id, est, env, Some(&of_type))?;
+    let supplied = Supplied::new(schema_src)?;
+    let (mut found, mut as_declared) = (Found::default(), Found::default());
+    let mut envs = 0;
+    for (action, resources) in environments(schema) {
+        if resources.is_empty() {
+            continue;
+        }
+        let mut probes = Probes::default();
+        let mut declared = Probes::default();
+        for resource in resources {
+            let e = envs;
+            envs += 1;
+            let env = &Environment { action, resource };
+            for (i, (_, est, test)) in asked.iter().enumerate() {
+                // The policy's own scope in this environment, less any `in`,
+                // which is one of the tests: where it cannot hold, the policy
+                // has nothing to say and neither does the test.
+                probes.add(0, format!("{i}/{e}/scope"), est, env, None)?;
+                match test {
+                    Test::Tag => {}
+                    Test::In(expr) => {
+                        let id = format!("{i}/{e}/in");
+                        declared.add(0, id.clone(), est, env, Some(expr))?;
+                        probes.add(0, id, est, env, Some(expr))?;
+                        for ty in &nested {
+                            let of_type = json!({"&&": {
+                                "left": {"is": {"left": expr["in"]["left"], "entity_type": ty}},
+                                "right": expr,
+                            }});
+                            let id = format!("{i}/{e}/in/{ty}");
+                            probes.add(0, id, est, env, Some(&of_type))?;
+                        }
                     }
-                }
-                Test::Has { expr, level } => {
-                    probes.add(*level, format!("{i}/{e}/has"), est, env, Some(expr))?;
+                    Test::Has { expr, level } => {
+                        probes.add(*level, format!("{i}/{e}/has"), est, env, Some(expr))?;
+                    }
                 }
             }
         }
+        probes.run(&supplied.validator(action, false)?, &mut found)?;
+        if !declared.0.is_empty() {
+            declared.run(&supplied.validator(action, true)?, &mut as_declared)?;
+        }
     }
-    let as_declared = probes.run(&declared)?;
-    let found = probes.run(&validator)?;
     for (i, (id, _, test)) in asked.iter().enumerate() {
         let (mut live, mut dead, mut lost) = (false, false, false);
-        for e in 0..envs.len() {
+        for e in 0..envs {
             if found.never.contains(&format!("{i}/{e}/scope")) {
                 continue;
             }
@@ -244,11 +263,11 @@ fn starts_from_context(expr: &Value) -> bool {
     }
 }
 
-/// An action, and a type of resource it applies to, as Cedar's JSON names
-/// them. The caller's type is always janiform's, whatever other types the
-/// schema lets call the action, and each probe says so.
-struct Environment {
-    action: Value,
+/// An action, and a type of resource it applies to. The caller's type is
+/// always janiform's, whatever other types the schema lets call the action,
+/// and each probe says so.
+struct Environment<'a> {
+    action: &'a EntityUid,
     resource: String,
 }
 
@@ -265,53 +284,92 @@ fn nested(schema: &Schema) -> Vec<String> {
     types.map(ToString::to_string).collect()
 }
 
-fn environments(schema: &Schema) -> Vec<Environment> {
-    let mut out = Vec::new();
-    for action in schema.actions() {
-        let types: BTreeSet<String> = schema
-            .resources_for_action(action)
-            .into_iter()
-            .flatten()
-            .map(ToString::to_string)
-            .collect();
-        for resource in types {
-            out.push(Environment {
-                action: json!({
-                    "type": action.type_name().to_string(),
-                    "id": action.id().unescaped(),
-                }),
-                resource,
-            });
-        }
-    }
-    out
+/// Each action, with the types of resource it applies to.
+fn environments(schema: &Schema) -> Vec<(&EntityUid, BTreeSet<String>)> {
+    let resources = |action| {
+        let types = schema.resources_for_action(action).into_iter().flatten();
+        types.map(ToString::to_string).collect()
+    };
+    schema.actions().map(|a| (a, resources(a))).collect()
 }
 
 /// The host's schema with janiform's, less what a check cannot supply: no
-/// entity type but an action has parents or tags. With `parents`, those the
-/// host declares are kept, to tell what its policies mean by them. Every
-/// attribute is required, so that a test taken out from behind the `has`
-/// that guards it still has a type.
-fn supplied(schema_src: &str, parents: bool) -> Result<Schema, PolicyError> {
-    let fragment = |src: &str| -> Result<SchemaFragment, PolicyError> {
-        let (fragment, _) = SchemaFragment::from_cedarschema_str(src).map_err(|e| internal(&e))?;
-        let mut json = fragment.to_json_value().map_err(|e| internal(&e))?;
-        for ns in json.as_object_mut().into_iter().flat_map(Map::values_mut) {
-            let types = ns.get_mut("entityTypes").and_then(Value::as_object_mut);
-            for ty in types.into_iter().flat_map(Map::values_mut) {
-                if let Some(ty) = ty.as_object_mut() {
-                    if !parents {
-                        ty.remove("memberOfTypes");
-                    }
-                    ty.remove("tags");
+/// entity type but an action has parents or tags. Every attribute is
+/// required, so that a test taken out from behind the `has` that guards it
+/// still has a type.
+struct Supplied {
+    ours: Value,
+    host: Value,
+}
+
+impl Supplied {
+    fn new(schema_src: &str) -> Result<Self, PolicyError> {
+        let fragment = |src: &str| -> Result<Value, PolicyError> {
+            let (fragment, _) =
+                SchemaFragment::from_cedarschema_str(src).map_err(|e| internal(&e))?;
+            let mut json = fragment.to_json_value().map_err(|e| internal(&e))?;
+            for ty in members_of(&mut json, "entityTypes") {
+                ty.remove("tags");
+            }
+            require_all(&mut json);
+            Ok(json)
+        };
+        Ok(Self {
+            ours: fragment(PRINCIPAL_SCHEMA)?,
+            host: fragment(schema_src)?,
+        })
+    }
+
+    /// A validator under this schema for policies on `action` alone: every
+    /// other action stays declared, with its groups, and applies to
+    /// nothing. With `parents`, the parents the host declares its entity
+    /// types may have are kept, to tell what its policies mean by them.
+    fn validator(&self, action: &EntityUid, parents: bool) -> Result<Validator, PolicyError> {
+        let mut host = self.host.clone();
+        if !parents {
+            for ty in members_of(&mut host, "entityTypes") {
+                ty.remove("memberOfTypes");
+            }
+        }
+        let mut kept = false;
+        for (ns, body) in host.as_object_mut().into_iter().flatten() {
+            let of_type = match ns.as_str() {
+                "" => "Action".to_string(),
+                ns => format!("{ns}::Action"),
+            };
+            let of_type = action.type_name().to_string() == of_type;
+            let actions = body.get_mut("actions").and_then(Value::as_object_mut);
+            for (id, declared) in actions.into_iter().flatten() {
+                if of_type && id == action.id().unescaped() {
+                    kept = true;
+                } else if let Some(declared) = declared.as_object_mut() {
+                    declared.remove("appliesTo");
                 }
             }
         }
-        require_all(&mut json);
-        SchemaFragment::from_json_value(json).map_err(|e| internal(&e))
-    };
-    Schema::from_schema_fragments([fragment(PRINCIPAL_SCHEMA)?, fragment(schema_src)?])
-        .map_err(|e| internal(&e))
+        // With no action left to apply, Cedar would find every test
+        // impossible, and all of them would pass as having nothing to say.
+        if !kept {
+            return Err(internal(&format!("no action {action} in the schema")));
+        }
+        let fragment = |json| SchemaFragment::from_json_value(json).map_err(|e| internal(&e));
+        Schema::from_schema_fragments([fragment(self.ours.clone())?, fragment(host)?])
+            .map(Validator::new)
+            .map_err(|e| internal(&e))
+    }
+}
+
+/// The declarations of `kind` in every namespace of a schema's JSON form.
+fn members_of<'a>(
+    schema: &'a mut Value,
+    kind: &'a str,
+) -> impl Iterator<Item = &'a mut Map<String, Value>> {
+    let namespaces = schema.as_object_mut().into_iter();
+    namespaces
+        .flat_map(Map::values_mut)
+        .filter_map(move |ns| ns.get_mut(kind)?.as_object_mut())
+        .flat_map(Map::values_mut)
+        .filter_map(Value::as_object_mut)
 }
 
 fn require_all(json: &mut Value) {
@@ -395,7 +453,10 @@ impl Probes {
         let probe = json!({
             "effect": "permit",
             "principal": {"op": "is", "entity_type": PRINCIPAL_TYPE},
-            "action": {"op": "==", "entity": env.action},
+            "action": {"op": "==", "entity": {
+                "type": env.action.type_name().to_string(),
+                "id": env.action.id().unescaped(),
+            }},
             "resource": {"op": "is", "entity_type": env.resource},
             "conditions": conditions,
         });
@@ -405,8 +466,7 @@ impl Probes {
         Ok(())
     }
 
-    fn run(&self, validator: &Validator) -> Result<Found, PolicyError> {
-        let mut found = Found::default();
+    fn run(&self, validator: &Validator, found: &mut Found) -> Result<(), PolicyError> {
         for (level, probes) in &self.0 {
             let mut unique = HashMap::new();
             for probe in probes {
@@ -429,6 +489,6 @@ impl Probes {
                 }
             }
         }
-        Ok(found)
+        Ok(())
     }
 }
