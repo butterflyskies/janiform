@@ -131,7 +131,8 @@ Three facts in the code shape the design (`16ce6976`):
   with a new key.
 - **D122. The host can see both, and the tradeoff.** Janiform reports the
   algorithm of the Current key and of every key in the ring, not only the
-  setting. The setting's documentation says what each choice costs:
+  setting. The setting's documentation says what each choice costs. The sizes
+  are for a scope of a few bytes, and grow with it:
 
   | Setting | Protects against a quantum computer | Cost |
   |---|---|---|
@@ -143,12 +144,14 @@ Three facts in the code shape the design (`16ce6976`):
 
 It is an ordinary ADR-0014 rotation. The new key is published as Next for the
 publish lead, then becomes Current. The old key stays published, unchanged, as
-Retired until the last token it signed has expired. Both algorithms verify
-throughout. The same holds going back.
+Retired until the last token it signed has expired. An otherwise valid token
+passes if the reader already has its signing key or fetches it successfully on
+that request. The same holds going back.
 
 A validator whose cached set already holds the Next key verifies the first token
 that key signs. One whose cached set doesn't, and whose refetch is on cooldown,
-can refuse the first tokens until it may refetch. Fetching during the lead isn't
+refuses that key's tokens until it successfully refreshes its keys after the
+cooldown. Fetching during the lead isn't
 proof of holding it: an instance's `/jwks` snapshot can predate a Next key that
 another instance has just made (Syne). That is ADR-0014's existing limit, and a
 new algorithm doesn't change it.
@@ -210,7 +213,8 @@ version. An expired Retired key leaves only when the ring is next written
    ML-DSA key, and today's export reader refuses a version 2 export (Janus).
 3. A rollover each way, up to the expiry of the last old token. A validator
    whose cached set holds the Next key refuses no live token. One whose cached
-   set lacks it may refuse until its cooldown ends, and then accepts.
+   set lacks it may refuse until its first successful refresh that contains
+   the key, and then accepts.
 4. The first token under a new key verifies while the unknown-`kid` refresh is
    on cooldown. The test first asserts that the cached set holds the new `kid`,
    so it shows that publishing early did the work (Syne).
