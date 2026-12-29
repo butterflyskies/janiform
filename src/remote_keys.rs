@@ -12,6 +12,7 @@
 //!
 //! [`Keys`]: crate::jwks::Keys
 
+use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
 
 use base64::Engine as _;
@@ -20,7 +21,8 @@ use openidconnect::{
     AsyncHttpClient, HttpClientError, HttpRequest, HttpResponse, IssuerUrl, JsonWebKeySetUrl,
     JsonWebKeyUse as _,
 };
-use serde::de::IgnoredAny;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 
 use crate::jwks::{FetchError, FetchedKeys};
@@ -200,7 +202,7 @@ fn ml_dsa_keys(body: &[u8]) -> Vec<MlDsaKey> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Entry {
-        MlDsa(Box<MlDsaKey>),
+        MlDsa(#[serde(deserialize_with = "object")] Box<MlDsaKey>),
         Other(IgnoredAny),
     }
     // Read as openidconnect reads it, which ignores what follows the object.
@@ -217,6 +219,27 @@ fn ml_dsa_keys(body: &[u8]) -> Vec<MlDsaKey> {
                 .collect()
         },
     )
+}
+
+/// A `T` given as a JSON object. A derived `Deserialize` would also read a
+/// list into `T`, field by field in order. `T` reads the object's members
+/// itself, so it still sees one given twice.
+fn object<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Visit<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Visit<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Visit(PhantomData))
 }
 
 #[cfg(test)]

@@ -309,6 +309,12 @@ fn edited(jwk: &Value, member: &str, value: Option<Value>) -> Value {
     jwk
 }
 
+/// The values of `key`'s members, with no names, in the order janiform
+/// declares the ones it reads.
+fn positional(key: &MlDsaKey) -> Value {
+    json!(["AKP", key.alg(), b64(key.public()), key.kid(), "sig"])
+}
+
 /// An `AKP` key that isn't one janiform can use is left out, as a key
 /// openidconnect can't read is: the set's good keys verify, the bad one is
 /// not a second key for a token with no `kid`, and its own `kid` is unknown.
@@ -357,6 +363,7 @@ async fn an_akp_key_that_is_not_well_formed_is_skipped() {
             ("an ML-DSA-44 key", smaller.jwk()),
             ("a string", json!("AKP")),
             ("null", json!(null)),
+            ("a list of its members' values", positional(&bad)),
         ];
         for (what, bad_jwk) in edits.into_iter().chain(whole) {
             let what = format!("{alg}, {what}");
@@ -375,6 +382,30 @@ async fn an_akp_key_that_is_not_well_formed_is_skipped() {
         r.is_user(r.rs.bearer(&r.good(&bad)).await, alg);
         let no_kid = r.token(&header(alg, None), &good);
         assert_eq!(r.refusal(&no_kid).await, "no_key");
+    }
+}
+
+/// A key is a JSON object (RFC 7517, section 4). A list that holds a key's
+/// values in order is none, in the set read at discovery and in the one a
+/// refetch reads, so it never makes a token with no `kid` ambiguous.
+#[tokio::test]
+async fn a_list_beside_a_key_is_not_a_second_key_at_discovery_or_at_a_refetch() {
+    for alg in ALGS {
+        let good = MlDsaKey::new(alg, "good");
+        let list = positional(&MlDsaKey::new(alg, "list"));
+        let r = reader(vec![list, good.jwk()]).await;
+        let no_kid = r.token(&header(alg, None), &good);
+        r.is_user(r.rs.bearer(&no_kid).await, alg);
+        assert_eq!(r.reads(), 1, "{alg}");
+
+        r.rs.idp.rotate();
+        let rotated =
+            r.rs.idp
+                .mint(&header("EdDSA", Some(KIDS[1])), &r.rs.claims(), By::Key(1));
+        r.is_user(r.rs.bearer(&rotated).await, "the refetched set");
+        assert_eq!(r.reads(), 2, "{alg}");
+        r.is_user(r.rs.bearer(&no_kid).await, alg);
+        assert_eq!(r.reads(), 2, "{alg}");
     }
 }
 
