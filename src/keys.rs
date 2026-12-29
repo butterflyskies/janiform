@@ -433,8 +433,10 @@ impl std::fmt::Debug for SigningKey {
 /// store cannot hand janiform one. [`KeyRing::default`] is the empty ring
 /// of a store never written, generation 0. A host's store persists a ring
 /// through its `Serialize` and `Deserialize` implementations, which carry
-/// the private seeds: the host protects them at rest. Its `Debug` output
-/// never shows a seed.
+/// the private seeds: the host protects them at rest. The store must keep
+/// each field's name, as a JSON object does: which fields a key has depends
+/// on its algorithm, so a form that keeps them by position does not read
+/// back. Its `Debug` output never shows a seed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "StoredRing")]
 pub struct KeyRing {

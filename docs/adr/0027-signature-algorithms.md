@@ -94,7 +94,8 @@ Three facts in the code shape the design (`16ce6976`):
   it.** An Ed25519 key is stored exactly as it is now. Any other key is stored
   with `alg` and its seed under a different member name, so an older version
   fails to read the ring rather than misreading it. An `alg` that a version
-  doesn't know is an error too. Exports (ADR-0023) carry the algorithm and move
+  doesn't know is an error too. So a store must keep the names of a key's
+  fields; one that keeps them by position can't read a ring back. Exports (ADR-0023) carry the algorithm and move
   to format version 2; version 1 is still read, as Ed25519. Today's reader
   refuses any version above 1 (`src/export/format.rs`), so an older version
   refuses a version 2 export.

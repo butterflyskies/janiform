@@ -26,7 +26,8 @@ release has to change.
   D122). They, not the setting, say what is in use.
 - `signing_key_store_contract` also keeps a ring with an ML-DSA key in it,
   whose stored form has members an Ed25519 key's does not. A store that
-  persists a ring through its `Serialize` and `Deserialize` passes.
+  persists a ring through its `Serialize` and `Deserialize`, and keeps the
+  field names, passes.
 
 - Outbound HTTP clients prefer X25519MLKEM768 hybrid key exchange by
   default. `ProviderConfig::require_hybrid()` and
@@ -56,6 +57,13 @@ release has to change.
   key's algorithm (ADR-0027 D117). Version 1 is still read, each of its
   keys as Ed25519. A janiform that reads version 1 alone refuses version 2,
   so going back to one needs an export it took itself.
+
+- A `SigningKeyStore` that persists a `KeyRing` through its `Serialize` and
+  `Deserialize` must keep the field names (ADR-0027 D117). A ring stored by
+  position, such as each key as a JSON array, was readable before and is
+  not now. Such a host reads its ring with the version it runs, and writes
+  it again with the names, before it upgrades. The SQLite and PostgreSQL
+  stores keep the names and need nothing.
 
 - PostgreSQL `sslmode=verify-ca` without a rustls provider already installed
   by the host returns the new `PostgresError::VerifyCaProviderMissing`
