@@ -328,6 +328,37 @@ async fn a_failed_logout_write_that_may_proceed_logs_out() {
     assert_eq!(b.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
 }
 
+/// Another application's cookie that is not ASCII must not make a logout
+/// answer as if it worked and leave the session alive.
+#[tokio::test]
+async fn a_logout_beside_a_cookie_that_is_not_ascii_ends_the_session() {
+    let sink = Sink::acking();
+    let on_fail = Decide::new(OnFail::Proceed);
+    let (idp, app) = setup(required(&sink, &on_fail)).await;
+    let mut b = Browser::default();
+    let callback = to_callback(&idp, &app, &mut b).await;
+    b.get(&app, &callback).await;
+    assert_eq!(
+        b.whoami(&app).await.as_deref(),
+        std::result::Result::Ok(SUBJECT)
+    );
+
+    let cookies = format!(
+        "city=Zürich; {SESSION_COOKIE}={}",
+        b.cookies[SESSION_COOKIE]
+    );
+    let req = http::Request::post("/auth/logout")
+        .header(http::header::COOKIE, cookies.as_bytes())
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app.router.clone(), req)
+        .await
+        .unwrap();
+    assert!(clears(&resp, SESSION_COOKIE));
+    assert_eq!(b.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
+    assert_eq!(sink.summary().last(), Some(&(Logout, Ok, None)));
+}
+
 /// A signed-in browser on an app whose logout writes fail and are rejected
 /// with 503.
 async fn signed_in_with_rejected_logout_writes() -> (FakeIdp, App, Browser, std::sync::Arc<Sink>) {

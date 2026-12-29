@@ -80,9 +80,14 @@ fn in_an_hour() -> SystemTime {
 }
 
 async fn get_protected(app: &Router, cookie: Option<&str>) -> StatusCode {
+    get_protected_with(app, cookie.map(str::as_bytes).as_slice()).await
+}
+
+/// The same, with a `Cookie` header for each of `cookies`.
+async fn get_protected_with(app: &Router, cookies: &[&[u8]]) -> StatusCode {
     let mut req = Request::get("/protected");
-    if let Some(c) = cookie {
-        req = req.header(header::COOKIE, c);
+    for c in cookies {
+        req = req.header(header::COOKIE, *c);
     }
     let resp = app
         .clone()
@@ -255,6 +260,62 @@ async fn a_valid_and_an_empty_session_cookie_are_ambiguous() {
             StatusCode::UNAUTHORIZED,
             "cookie header: {cookie}"
         );
+    }
+    assert!(h.seen.lock().unwrap().is_empty());
+}
+
+/// Another application on the host can set a cookie that is not ASCII. It
+/// says nothing about the session.
+#[tokio::test]
+async fn a_cookie_that_is_not_ascii_does_not_hide_the_session() {
+    let h = harness();
+    h.store
+        .save(record("s-alice", "alice", in_an_hour()), SystemTime::now())
+        .await
+        .unwrap();
+    let session = session_cookie("s-alice");
+    let session = session.as_bytes();
+    // UTF-8, then Latin-1.
+    for city in ["city=Zürich".as_bytes(), b"city=Z\xFCrich"] {
+        for cookies in [
+            &[&[city, session].join(&b"; "[..])[..]][..],
+            &[&[session, city].join(&b"; "[..])],
+            &[city, session],
+        ] {
+            let status = get_protected_with(&h.app, cookies).await;
+            assert_eq!(status, StatusCode::OK, "cookie headers: {cookies:?}");
+        }
+    }
+}
+
+/// Two session cookies are ambiguous whatever they hold, in one header or
+/// two.
+#[tokio::test]
+async fn a_session_cookie_that_is_not_ascii_is_counted() {
+    let h = harness();
+    h.store
+        .save(record("s-alice", "alice", in_an_hour()), SystemTime::now())
+        .await
+        .unwrap();
+    let session = session_cookie("s-alice");
+    let session = session.as_bytes();
+    // UTF-8, then Latin-1.
+    let utf8 = session_cookie("Zürich");
+    let latin1 = [session_cookie("").as_bytes(), b"Z\xFCrich"].concat();
+    for other in [utf8.as_bytes(), &latin1] {
+        for cookies in [
+            &[&[session, other].join(&b"; "[..])[..]][..],
+            &[session, other],
+            &[other, session],
+            &[other],
+        ] {
+            let status = get_protected_with(&h.app, cookies).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "cookie headers: {cookies:?}"
+            );
+        }
     }
     assert!(h.seen.lock().unwrap().is_empty());
 }
