@@ -8,6 +8,22 @@ release has to change.
 
 ### Added
 
+- Janiform can sign its own access tokens with ML-DSA-65 or ML-DSA-87,
+  post-quantum signatures (#256; ADR-0027). A host selects one with
+  `AuthorizationServerConfig::with_signing_algorithm(SigningAlgorithm)`,
+  which decides what a new signing key gets. **With nothing selected,
+  nothing changes:** a new key has the Current key's algorithm, and the
+  first key of an empty store is Ed25519. With ML-DSA the `Authorization`
+  header is about 4.8 KB or 6.6 KB, and a server that checks the tokens
+  must support ML-DSA; a janiform resource server that checks another
+  janiform's tokens does not yet. A change can take two rotations to reach
+  the key that signs. Upgrade every instance before selecting ML-DSA on an
+  existing key store: from the first ML-DSA key written, an older janiform
+  fails to read the ring.
+- `signing_key_store_contract` also keeps a ring with an ML-DSA key in it,
+  whose stored form has members an Ed25519 key's does not. A store that
+  persists a ring through its `Serialize` and `Deserialize` passes.
+
 - Outbound HTTP clients prefer X25519MLKEM768 hybrid key exchange by
   default. `ProviderConfig::require_hybrid()` and
   `ClientMetadataDocuments::require_hybrid()` independently require

@@ -362,6 +362,7 @@ impl AuthorizationServer {
             period: self.config.key_rotation_period(),
             lead: self.config.key_publish_lead(),
             retired_window: self.config.access_token_ttl(),
+            algorithm: self.config.signing_algorithm(),
         }
     }
 

@@ -9,7 +9,7 @@ use std::time::Duration;
 use janiform::{
     Actor, AuditMode, AuthorizationServerConfig, CompareAndSet, Config, ConfigError, DefaultScopes,
     Janiform, KeyRing, KeyState, MemorySessionStore, MemorySigningKeyStore, ProviderConfig, Scopes,
-    SigningKeyError, SigningKeyStore, StaleRevocations,
+    SigningAlgorithm, SigningKeyError, SigningKeyStore, StaleRevocations,
 };
 
 /// A stored ring written out by hand: generation 4, one Current key with
@@ -277,6 +277,9 @@ fn the_authorization_server_settings_have_their_decided_defaults() {
     assert_eq!(c.key_rotation_period(), Duration::from_secs(6 * 3600));
     assert_eq!(c.key_publish_lead(), Duration::from_secs(3600));
     assert_eq!(c.key_ring_deadline(), Duration::from_secs(300));
+    assert_eq!(c.signing_algorithm(), None);
+    let c = c.with_signing_algorithm(SigningAlgorithm::MlDsa65);
+    assert_eq!(c.signing_algorithm(), Some(SigningAlgorithm::MlDsa65));
     let c = c
         .with_access_token_ttl(Duration::from_secs(60))
         .with_key_ring_deadline(Duration::from_secs(120));

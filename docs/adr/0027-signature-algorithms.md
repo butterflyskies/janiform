@@ -5,10 +5,21 @@
 
 Proposed for [#256](https://forgejo.svc.echoes/lacuna/janiform/issues/256),
 part 2 of [#239](https://forgejo.svc.echoes/lacuna/janiform/issues/239).
-Nothing here is built. The maintainer has settled D115, `ML-DSA-65` by
-default; the rest of D114–D122 are recommendations. If accepted, D114 replaces
+The maintainer has settled D115, `ML-DSA-65` by
+default; the rest of D114–D122 are recommendations. D114 replaces
 ADR-0014's D4 ("EdDSA over Ed25519 only"); the rest of ADR-0014, the rotation
 states and timings included, stands.
+
+**Built for janiform's own tokens:** the keys, their stored form, version 2
+of the export and the host's setting (D114, D116, D117, D118, D120;
+`src/keys.rs`, `src/export/format.rs`,
+`AuthorizationServerConfig::with_signing_algorithm`), and a token's `alg`
+named `Ed25519` (D121).
+**Not built:** the default of D115, which waits for
+[#257](https://forgejo.svc.echoes/lacuna/janiform/issues/257)'s tests: until
+then the first key of an empty ring is Ed25519 when the setting is unset; and
+a resource server that checks another janiform's ML-DSA tokens (D119:
+`Bearer::discover` and `KeySet` still read openidconnect's types).
 
 The maintainer has decided that post-quantum work starts now, that janiform
 should take the strongest default it can, and that an administrator must be

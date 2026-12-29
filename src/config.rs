@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::keys::SigningAlgorithm;
+
 /// The OpenID Connect provider janiform signs users in with, and how this
 /// app is registered with it.
 #[derive(Clone, PartialEq, Eq)]
@@ -399,6 +401,7 @@ pub struct AuthorizationServerConfig {
     grant_ttl: Duration,
     revocation_max_age: Duration,
     stale_revocations: StaleRevocations,
+    signing_algorithm: Option<SigningAlgorithm>,
 }
 
 impl AuthorizationServerConfig {
@@ -426,6 +429,7 @@ impl AuthorizationServerConfig {
             grant_ttl: DEFAULT_GRANT_TTL,
             revocation_max_age: DEFAULT_REVOCATION_MAX_AGE,
             stale_revocations: StaleRevocations::FallBackToExp,
+            signing_algorithm: None,
         }
     }
 
@@ -537,6 +541,44 @@ impl AuthorizationServerConfig {
         self
     }
 
+    /// Selects the signature algorithm of each **new** signing key (ADR-0027
+    /// D116). An existing key keeps its own and goes on signing or
+    /// verifying with it. With no selection, the default, a new key has the
+    /// algorithm of the Current key it follows, and the first key of an
+    /// empty store is Ed25519.
+    ///
+    /// What each choice protects against, and what it costs:
+    ///
+    /// | Algorithm | Protects against a quantum computer | Cost |
+    /// |---|---|---|
+    /// | [`SigningAlgorithm::MlDsa65`] | yes | about 4.8 KB on every request, the `Authorization` header; a server that checks the tokens must support ML-DSA |
+    /// | [`SigningAlgorithm::MlDsa87`] | yes, with a larger margin | about 6.6 KB, which some proxies refuse: 8 KiB for one header is a common limit |
+    /// | [`SigningAlgorithm::Ed25519`] | **no** | about 0.5 KB; older servers can check the tokens |
+    ///
+    /// **A change can take two rotations to reach the Current key.** A
+    /// rotation promotes the Next key whatever its algorithm, so a Next key
+    /// made before the change signs for one period first, and the key made
+    /// after it has the new algorithm. That holds for rotation by the clock
+    /// and for [`Janiform::rotate_signing_key`], except with `compromised`,
+    /// which drops the Next key and makes the Current one at once. Both
+    /// algorithms' tokens verify throughout.
+    ///
+    /// **Upgrade every instance before selecting ML-DSA on an existing key
+    /// store.** From the first ML-DSA key written, as Next already, a
+    /// janiform that knows only Ed25519 fails to read the ring: it issues no
+    /// token, and refuses them all once its copy is past
+    /// [`Self::with_key_ring_deadline`]. To run such a version again, select
+    /// Ed25519 and rotate until the ring holds no ML-DSA key in any state.
+    ///
+    /// Instances that select differently share one ring all the same: each
+    /// signs with whichever key is Current.
+    ///
+    /// [`Janiform::rotate_signing_key`]: crate::Janiform::rotate_signing_key
+    pub fn with_signing_algorithm(mut self, algorithm: SigningAlgorithm) -> Self {
+        self.signing_algorithm = Some(algorithm);
+        self
+    }
+
     /// Replaces the hard deadline of janiform's own validator's copy of the
     /// key ring ([`DEFAULT_KEY_RING_DEADLINE`] by default): measured on the
     /// clock's monotonic reading from the last successful load, it refuses
@@ -601,6 +643,12 @@ impl AuthorizationServerConfig {
     /// The key publish lead.
     pub fn key_publish_lead(&self) -> Duration {
         self.key_publish_lead
+    }
+
+    /// The algorithm selected for new signing keys, if any. The algorithm
+    /// that signs now is the Current key's.
+    pub fn signing_algorithm(&self) -> Option<SigningAlgorithm> {
+        self.signing_algorithm
     }
 
     /// The own key ring's hard deadline.

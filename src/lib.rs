@@ -156,8 +156,8 @@ pub use grants::{
 pub use issuer::{Rotated, SigningKeyError};
 pub use keys::contract::signing_key_store_contract;
 pub use keys::{
-    CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningKey,
-    SigningKeyStore,
+    CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningAlgorithm,
+    SigningKey, SigningKeyStore,
 };
 pub use layer::{
     require_principal, PrincipalLayer, PrincipalService, RequirePrincipalLayer,
@@ -568,6 +568,12 @@ impl Janiform {
     /// validators, and the key set its `GET {issuer}/jwks` serves, take the
     /// new ring at once; other instances' take it at their next reload or
     /// refresh. A store with no key yet is left as it is.
+    ///
+    /// A new key has the algorithm
+    /// [`AuthorizationServerConfig::with_signing_algorithm`] selects, and a
+    /// Next key keeps its own: after that selection changes, a Next key made
+    /// before the change becomes Current first, and a second call reaches
+    /// the new algorithm (ADR-0027 D116).
     ///
     /// `actor` names who rotated (ADR-0020 D86). A `RotateSigningKey`
     /// record follows the rotation, naming the act `rotate_signing_key`

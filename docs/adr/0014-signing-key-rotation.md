@@ -1,8 +1,9 @@
 # ADR-0014: Ed25519 signing keys, rotated through the key store with overlap
 
 ## Status
-Proposed (#25). [ADR-0027](0027-signature-algorithms.md) proposes to
-replace D4 (Ed25519 only) and to keep the rest. Increment 1 built the Ed25519 keys from 32-byte seeds
+Proposed (#25). [ADR-0027](0027-signature-algorithms.md) replaces D4
+(Ed25519 only) and keeps the rest: where this ADR says a key, its `alg` or
+its published form is Ed25519's, an ML-DSA key's is in ADR-0027. Increment 1 built the Ed25519 keys from 32-byte seeds
 with RFC 7638 key ids, the three-state ring, lazy rotation by
 compare-and-set before each signing with the 30 s signing budget, and
 `rotate_signing_key(compromised)` (`src/keys.rs`, `src/issuer.rs`); and
@@ -13,7 +14,8 @@ and moving only forward in generation. The own validator verifies
 EdDSA with ed25519-dalek's `verify_strict` (D32, RFC 8725 section 3.4;
 `src/bearer.rs`), refusing a small-order public key or `R`, finds the key
 by the token's `kid`, which must be there, and requires an `alg` that key
-accepts: `EdDSA`, or `Ed25519`, its name in RFC 9864 (#256); an external
+accepts: `EdDSA`, or `Ed25519`, its name in RFC 9864 (#256), and for an
+ML-DSA key its algorithm's one name; an external
 authorization server's tokens stay on openidconnect's plain `verify`.
 Increment 2 serves the published key set at `GET {issuer}/jwks`, from a
 snapshot that reads the key store at most once per refresh period

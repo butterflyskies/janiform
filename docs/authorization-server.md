@@ -908,7 +908,7 @@ ADR-0013 records this. Header and claims, exactly:
 
 | Part | Member | Value |
 |---|---|---|
-| header | `alg` | `EdDSA` (ADR-0014) |
+| header | `alg` | the Current key's: `EdDSA`, `ML-DSA-65` or `ML-DSA-87` (ADR-0014, ADR-0027) |
 | header | `typ` | `at+jwt` (RFC 9068 section 2.1; RFC 8725 section 3.11) |
 | header | `kid` | RFC 7638 thumbprint of the Current key |
 | claims | `iss` | the authorization server's issuer, verbatim |
@@ -997,9 +997,16 @@ beside a valid seven-claim token as the control, accepted.
 
 ADR-0014 records this.
 
-- **Algorithm** (**Decided (D4)**): Ed25519 only, signed
+- **Algorithm** (**Decided (D4)**, widened by ADR-0027 D114): Ed25519, or
+  ML-DSA-65 or ML-DSA-87 where the host selects one for new keys
+  (`AuthorizationServerConfig::with_signing_algorithm`). With none
+  selected, a new key has the Current key's algorithm, and the first key
+  of an empty ring is Ed25519. A rotation promotes the Next key whatever
+  its algorithm, so a change of selection can take two rotations to reach
+  the Current key. ML-DSA is signed and verified by `aws-lc-rs`, already
+  in the tree through rustls (D120). Ed25519 is signed
   through openidconnect's `CoreEdDsaPrivateSigningKey`, which the test
-  provider already uses (`tests/common/fake_idp.rs`). No new dependency.
+  provider already uses (`tests/common/fake_idp.rs`).
   RSA or ECDSA signing through `rsa` or `p256` would reopen the two
   advisory ignores in `deny.toml`, each of which rests on janiform doing
   no private-key operation with those crates.
@@ -1010,8 +1017,10 @@ ADR-0014 records this.
   this raises for a leaked Retired key). The ring has a generation
   number.
 - **The published key set** (`GET {issuer}/jwks`) holds the public half
-  of every Next, Current and Retired key: `kty` `OKP`, `crv` `Ed25519`,
-  `x`, `use` `sig`, `alg` `EdDSA`, `kid`. Never `d`. In normal rotation
+  of every Next, Current and Retired key, with `use` `sig`, `alg` and
+  `kid`: for an Ed25519 key `kty` `OKP`, `crv` `Ed25519` and `x`, never
+  `d`; for an ML-DSA key `kty` `AKP` and `pub` (RFC 9964), never `priv`.
+  In normal rotation
   (periods longer than the Retired window) it holds up to three keys: the
   Retired one tokens may still carry, the Current one, and the Next one.
   A manual rotation inside the Retired window of an earlier one keeps
@@ -2012,11 +2021,11 @@ that bear on it. A row with no test yet is marked open.
 | §2.8 cross-JWT confusion | see §3.11 and §3.12 | as there |
 | §2.9 indirect attacks on the server | see §3.10 | as there |
 | §2.3 to §2.5, §3.6 (encryption) | not applicable: janiform neither issues nor reads encrypted JWTs | none needed |
-| §3.1 algorithm verification | janiform's own tokens: the key is found by `kid`, which must be there, and `alg` must be one that key accepts, `EdDSA` or `Ed25519` (RFC 9864). An external server's: the header `alg` must be in `ASYMMETRIC_ALGS`, and the key must fit it. `none` and every HMAC algorithm are refused whatever the key set holds (ADR-0010 check 1) | AGENTS.md invariants 11 and 34; `an_own_token_passes_exactly_when_its_kid_and_alg_fit_its_key`, `an_own_token_with_an_alg_no_key_accepts_never_reads_the_key_store` (`src/issuer/round_trip.rs`); `an_hmac_token_is_refused_even_with_a_published_symmetric_key`, `a_symmetric_token_is_refused_even_when_advertised`; invariant 3 (`alg`) |
-| §3.2 appropriate algorithms | issuing: Ed25519 only (**Decided (D4)**, ADR-0014); validating: asymmetric only | invariant 1; `cargo deny check` in increment 1 |
+| §3.1 algorithm verification | janiform's own tokens: the key is found by `kid`, which must be there, and `alg` must be one that key accepts: `EdDSA` or `Ed25519` (RFC 9864) for an Ed25519 key, its own name for an ML-DSA one (RFC 9964). An external server's: the header `alg` must be in `ASYMMETRIC_ALGS`, and the key must fit it. `none` and every HMAC algorithm are refused whatever the key set holds (ADR-0010 check 1) | AGENTS.md invariants 11 and 34; `an_own_token_passes_exactly_when_its_kid_and_alg_fit_its_key`, `an_own_token_with_an_alg_no_key_accepts_never_reads_the_key_store` (`src/issuer/round_trip.rs`), `an_alg_of_another_algorithm_than_its_keys_is_refused` (`src/issuer/algorithms.rs`); `an_hmac_token_is_refused_even_with_a_published_symmetric_key`, `a_symmetric_token_is_refused_even_when_advertised`; invariant 3 (`alg`) |
+| §3.2 appropriate algorithms | issuing: Ed25519, ML-DSA-65 or ML-DSA-87 (**Decided (D4)**, ADR-0014; ADR-0027 D114); validating: asymmetric only | invariant 1; `cargo deny check` in increment 1 |
 | §3.3 validate all cryptographic operations | every signature is verified before a claim is read (the reject-only precheck's result is never used as claims); `cty` is refused, so there is no nested JWT whose inner signature could go unchecked; `crit` is refused (ADR-0010 check 2) | invariant 3 (one signature byte, unpublished key); `tests/bearer_model.rs` (`crit`, `cty`) |
 | §3.4 validate cryptographic inputs | EdDSA is verified with ed25519-dalek's `verify_strict`, which refuses small-order public keys and a small-order `R`. openidconnect 4.1.0 calls plain `verify` (`core/crypto.rs:149`), which accepts them; increment 1 switched janiform's own tokens (`src/bearer.rs`), and upstream tokens stay on openidconnect's Core types, which have no built-in strictness switch (D32) | increment 1, own tokens: `a_small_order_public_key_is_refused_though_plain_verify_accepts_it`, `a_small_order_r_is_refused_though_plain_verify_accepts_it` (`src/bearer.rs`); upstream tokens open |
-| §3.5 key entropy | Ed25519 seeds come from the OS random number generator (ADR-0014) | open |
+| §3.5 key entropy | signing key seeds come from the OS random number generator (ADR-0014) | open |
 | §3.7 UTF-8 | nothing to choose: header and claims are read and written by `serde_json`, which accepts only UTF-8 | none needed |
 | §3.8 validate issuer and subject | `iss` is compared with the configured issuer, never read from the token into the principal; `sub` must be non-empty; `jf_idp` picks among configured upstreams only, and is ignored in external mode (**Decided (D1)**, ADR-0017) | invariants 3 and 24; ADR-0010's issuer and subject cases in `tests/bearer_model.rs`; the D1 proptests of increment 1 |
 | §3.9 use and validate audience | each token is issued for exactly one resource, compared verbatim (D7, ADR-0013); the validator requires `aud` to contain its resource | invariants 2 and 4; `tests/bearer_model.rs` (audience) |
@@ -2514,7 +2523,7 @@ mapped yet.
 | D1 | Which principal does an issued token name? | **Decided:** the same principal as the person's session (upstream subject and issuer, via a signed `jf_idp` claim naming a configured upstream); for service accounts `sub` = `client_id`, no `jf_idp`, no `client:` prefix; `jf_idp` ignored in external mode | ADR-0017 |
 | D2 | One store trait or two? | **Decided:** two, `GrantStore` and `SigningKeyStore`, with one compare-and-set vocabulary across both | ADR-0012 |
 | D3 | Where does the browser leg's state live? | **Decided:** in process, bounded, cookie-bound, like pending logins; codes and grants in the store, under admission caps. As built since: pending authorizations and pending logins in the pending store every instance shares, under a cap counted across the deployment (ADR-0021 D93, ADR-0024) | ADR-0012; ADR-0024 |
-| D4 | Signing algorithm | **Decided:** Ed25519 only, through openidconnect's existing signer | ADR-0014 |
+| D4 | Signing algorithm | **Decided:** Ed25519 only, through openidconnect's existing signer. As built since: ML-DSA-65 and ML-DSA-87 too, where the host selects one for new keys (ADR-0027 D114, D116) | ADR-0014; ADR-0027 |
 | D5 | Who rotates keys? | **Decided:** Janiform, lazily at issuance on the ring read from the store, compare-and-set; plus a host call for immediate rotation, seen by every instance's next issuance | ADR-0014 |
 | D6 | Default lifetimes | **Decided:** Access 5 min, code 120 s (D51; was 60 s), refresh 7 d, grant 30 d, rotation 6 h (as Dex's default), publish lead 1 h | Access tokens |
 | D7 | Resources per token | **Decided:** Exactly one; none or several refused with `invalid_target` | ADR-0013 |

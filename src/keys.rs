@@ -31,16 +31,25 @@ const PKCS8_ED25519_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
 
-/// A signature algorithm of janiform's own keys. The key decides it, never
-/// the token (RFC 8725, section 3.1). Another issuer's keys and tokens are
-/// not read through this type.
+/// A signature algorithm of janiform's own signing keys, which
+/// [`AuthorizationServerConfig::with_signing_algorithm`] selects for new
+/// ones (ADR-0027 D114). A key keeps the algorithm it was made with, and
+/// decides the `alg` of its tokens, never the token (RFC 8725, section
+/// 3.1). Another issuer's keys and tokens are not read through this type.
+///
+/// [`AuthorizationServerConfig::with_signing_algorithm`]: crate::AuthorizationServerConfig::with_signing_algorithm
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SigningAlgorithm {
-    /// Ed25519 (RFC 8032).
+pub enum SigningAlgorithm {
+    /// Ed25519 (RFC 8032). It does not protect against a quantum computer.
+    /// A token's `Authorization` header is about 0.5 KB, and older servers
+    /// can check it.
     Ed25519,
-    /// ML-DSA-65 (FIPS 204), as RFC 9964 uses it in a JWS.
+    /// ML-DSA-65 (FIPS 204; RFC 9964), which protects against a quantum
+    /// computer. The header is about 4.8 KB on every request, and a server
+    /// that checks the tokens must support ML-DSA.
     MlDsa65,
-    /// ML-DSA-87 (FIPS 204), as RFC 9964 uses it in a JWS.
+    /// ML-DSA-87 (FIPS 204; RFC 9964), as ML-DSA-65 with a larger margin.
+    /// The header is about 6.6 KB, which some proxies refuse.
     MlDsa87,
 }
 
@@ -612,7 +621,8 @@ impl SigningKeyStore for MemorySigningKeyStore {
     }
 }
 
-/// The times rotation reads (ADR-0014; defaults D6).
+/// What rotation reads of the configuration: its times (ADR-0014; defaults
+/// D6) and the algorithm of a new key.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Rotation {
     /// How long a key is Current.
@@ -621,6 +631,20 @@ pub(crate) struct Rotation {
     pub(crate) lead: Duration,
     /// How long a Retired key stays published: the access token lifetime.
     pub(crate) retired_window: Duration,
+    /// The host's choice for a new key, if it made one.
+    pub(crate) algorithm: Option<SigningAlgorithm>,
+}
+
+impl Rotation {
+    /// The algorithm of a key made for `ring`: the host's choice, or with
+    /// none the Current key's, so that a new version writes no key an older
+    /// one sharing the store cannot read. The first key of an empty ring is
+    /// then Ed25519 (ADR-0027 D116).
+    fn new_key_algorithm(&self, ring: &KeyRing) -> SigningAlgorithm {
+        self.algorithm
+            .or_else(|| ring.current().map(|k| k.public.algorithm()))
+            .unwrap_or(SigningAlgorithm::Ed25519)
+    }
 }
 
 /// How long ago `then` was at `now`; zero when the clock has stepped back
@@ -641,6 +665,10 @@ fn age(then: SystemTime, now: SystemTime) -> Duration {
 ///   Current becomes Retired.
 /// - Otherwise, when the Current key has been Current for the period less
 ///   the lead and there is no Next key, a Next key is made.
+///
+/// A key it makes has the algorithm [`Rotation::new_key_algorithm`] says; a
+/// Next key is promoted whatever its algorithm (ADR-0027 D116). Both hold
+/// for [`rotate_away`] and [`drop_compromised`] too.
 pub(crate) fn plan<E>(
     ring: &KeyRing,
     now: SystemTime,
@@ -648,7 +676,8 @@ pub(crate) fn plan<E>(
     seed: impl FnOnce() -> Result<[u8; 32], E>,
 ) -> Result<Option<KeyRing>, E> {
     if ring.keys.is_empty() {
-        let first = SigningKey::new(seed()?, now, KeyState::Current { since: now });
+        let state = KeyState::Current { since: now };
+        let first = SigningKey::with_algorithm(r.new_key_algorithm(ring), seed()?, now, state);
         return Ok(Some(next_generation(ring, vec![first])));
     }
     let mut keys = unexpired(ring, now, r);
@@ -666,7 +695,13 @@ pub(crate) fn plan<E>(
             changed = true;
         }
         None if current_age >= r.period.saturating_sub(r.lead) => {
-            keys.push(SigningKey::new(seed()?, now, KeyState::Next));
+            let algorithm = r.new_key_algorithm(ring);
+            keys.push(SigningKey::with_algorithm(
+                algorithm,
+                seed()?,
+                now,
+                KeyState::Next,
+            ));
             changed = true;
         }
         _ => {}
@@ -700,7 +735,8 @@ pub(crate) fn rotate_away<E>(
     retire_current(&mut keys, now);
     match keys.iter_mut().find(|k| k.state == KeyState::Next) {
         Some(next) => next.state = KeyState::Current { since: now },
-        None => keys.push(SigningKey::new(
+        None => keys.push(SigningKey::with_algorithm(
+            r.new_key_algorithm(ring),
             seed()?,
             now,
             KeyState::Current { since: now },
@@ -739,7 +775,8 @@ pub(crate) fn drop_compromised<E>(
         .iter()
         .any(|k| matches!(k.state, KeyState::Current { .. }))
     {
-        keys.push(SigningKey::new(
+        keys.push(SigningKey::with_algorithm(
+            r.new_key_algorithm(ring),
             seed()?,
             now,
             KeyState::Current { since: now },
@@ -1167,6 +1204,7 @@ mod tests {
             period: Duration::from_secs(600),
             lead: Duration::from_secs(100),
             retired_window: Duration::from_secs(60),
+            algorithm: None,
         }
     }
 
