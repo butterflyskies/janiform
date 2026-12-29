@@ -49,7 +49,7 @@ use serde::Deserialize;
 
 use crate::clock::Clock;
 use crate::config::ProviderConfig;
-use crate::jwks::{holds, KeySet};
+use crate::jwks::{FetchedKeys as _, KeySet};
 use crate::keys::SigningAlgorithm;
 use crate::oidc::{discover, issuer_url, provider_client, OidcError, ASYMMETRIC_ALGS};
 use crate::own_keys::{key_named, OwnKeys};
@@ -383,7 +383,10 @@ enum Upstream {
 /// Where the validator's keys come from.
 enum KeySource {
     /// The provider's published key set, fetched over HTTP (ADR-0008).
-    Remote { keys: KeySet, http: reqwest::Client },
+    Remote {
+        keys: KeySet<CoreJsonWebKeySet>,
+        http: reqwest::Client,
+    },
     /// Janiform's own key ring, read in process (ADR-0014, D28).
     Own(Arc<OwnKeys>),
 }
@@ -657,7 +660,7 @@ impl Bearer {
     async fn verify_remote(
         &self,
         jws: &Jws<'_, CoreJwsSigningAlgorithm>,
-        keys: &KeySet,
+        keys: &KeySet<CoreJsonWebKeySet>,
         http: &reqwest::Client,
         clock: &Arc<dyn Clock>,
     ) -> Result<(), Refusal> {
@@ -671,7 +674,7 @@ impl Bearer {
                 let Some(kid) = jws.kid.as_deref() else {
                     return Err(refusal);
                 };
-                if holds(&cached, kid) || self.claims(&jws.payload, clock.now()).is_err() {
+                if cached.holds(kid) || self.claims(&jws.payload, clock.now()).is_err() {
                     return Err(refusal);
                 }
                 tracing::debug!("unknown signing key id; refreshing the key set");

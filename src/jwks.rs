@@ -9,21 +9,61 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use openidconnect::core::{CoreIdToken, CoreIdTokenClaims, CoreIdTokenVerifier, CoreJsonWebKeySet};
 use openidconnect::{
-    ClaimsVerificationError, ClientId, IssuerUrl, JsonWebKey as _, JsonWebKeySetUrl, Nonce,
+    ClaimsVerificationError, ClientId, DiscoveryError, HttpClientError, IssuerUrl, JsonWebKey as _,
+    JsonWebKeySetUrl, Nonce,
 };
 use serde::Deserialize;
 
 use crate::clock::Clock;
 use crate::oidc::{error_chain, ASYMMETRIC_ALGS};
+use crate::BoxFut;
+
+/// Why a key set could not be fetched.
+pub(crate) type FetchError = DiscoveryError<HttpClientError<reqwest::Error>>;
+
+/// The keys read from a `jwks_uri`, in the type their reader verifies with:
+/// openidconnect's key set for ID tokens ([`Keys`]).
+pub(crate) trait FetchedKeys: Sized {
+    /// Fetches the key set at `uri`, in one request.
+    fn fetch<'a>(
+        uri: &'a JsonWebKeySetUrl,
+        http: &'a reqwest::Client,
+    ) -> BoxFut<'a, Result<Self, FetchError>>;
+
+    /// How many keys it holds.
+    fn count(&self) -> usize;
+
+    /// Whether it holds a key with id `kid`, whatever its type.
+    fn holds(&self, kid: &str) -> bool;
+}
+
+impl FetchedKeys for CoreJsonWebKeySet {
+    fn fetch<'a>(
+        uri: &'a JsonWebKeySetUrl,
+        http: &'a reqwest::Client,
+    ) -> BoxFut<'a, Result<Self, FetchError>> {
+        Box::pin(CoreJsonWebKeySet::fetch_async(uri, http))
+    }
+
+    fn count(&self) -> usize {
+        self.keys().len()
+    }
+
+    fn holds(&self, kid: &str) -> bool {
+        self.keys()
+            .iter()
+            .any(|k| k.key_id().is_some_and(|id| id.as_str() == kid))
+    }
+}
 
 /// The cached key set and where it came from. A refetch replaces it, at
 /// most once per interval and one fetch at a time (ADR-0008).
-pub(crate) struct KeySet {
+pub(crate) struct KeySet<S> {
     /// The `jwks_uri` from discovery. Refetches go here only; discovery is
     /// never run again.
     uri: JsonWebKeySetUrl,
     /// The key set tokens are verified against. A refetch replaces it.
-    set: ArcSwap<CoreJsonWebKeySet>,
+    set: ArcSwap<S>,
     /// When a refetch was last attempted, failed or not. The lock is held
     /// across the decision and the fetch, so one fetch runs at a time.
     last_attempt: tokio::sync::Mutex<Option<SystemTime>>,
@@ -32,7 +72,7 @@ pub(crate) struct KeySet {
 
 /// The cached key set, and what one ID token must match.
 pub(crate) struct Keys {
-    set: KeySet,
+    set: KeySet<CoreJsonWebKeySet>,
     client_id: ClientId,
     issuer: IssuerUrl,
 }
@@ -44,8 +84,8 @@ struct Header {
     kid: Option<String>,
 }
 
-impl KeySet {
-    pub(crate) fn new(uri: JsonWebKeySetUrl, set: CoreJsonWebKeySet, interval: Duration) -> Self {
+impl<S: FetchedKeys> KeySet<S> {
+    pub(crate) fn new(uri: JsonWebKeySetUrl, set: S, interval: Duration) -> Self {
         Self {
             uri,
             set: ArcSwap::from_pointee(set),
@@ -55,7 +95,7 @@ impl KeySet {
     }
 
     /// The key set as it is now.
-    pub(crate) fn load(&self) -> Arc<CoreJsonWebKeySet> {
+    pub(crate) fn load(&self) -> Arc<S> {
         self.set.load_full()
     }
 
@@ -70,7 +110,7 @@ impl KeySet {
         clock: &Arc<dyn Clock>,
     ) -> bool {
         let mut last = self.last_attempt.lock().await;
-        if holds(&self.set.load(), kid) {
+        if self.set.load().holds(kid) {
             return true;
         }
         let now = clock.now();
@@ -80,10 +120,10 @@ impl KeySet {
         // Stamped before the fetch is awaited: a request dropped while the
         // fetch is in flight has still used up the interval.
         *last = Some(now);
-        let before = self.set.load().keys().len();
-        match CoreJsonWebKeySet::fetch_async(&self.uri, http).await {
+        let before = self.set.load().count();
+        match S::fetch(&self.uri, http).await {
             Ok(set) => {
-                let after = set.keys().len();
+                let after = set.count();
                 self.set.store(Arc::new(set));
                 tracing::info!(
                     outcome = "replaced",
@@ -164,7 +204,7 @@ impl Keys {
         let Some(kid) = header_kid(id_token) else {
             return Err(err);
         };
-        if holds(&cached, &kid) {
+        if cached.holds(&kid) {
             return Err(err);
         }
         if !self.could_pass(id_token, nonce, clock) {
@@ -206,13 +246,6 @@ impl Keys {
 /// the new time, so it counts once.
 fn elapsed(at: SystemTime, now: SystemTime, interval: Duration) -> bool {
     now.duration_since(at).map_or(true, |d| d >= interval)
-}
-
-/// Whether `set` holds a key with id `kid`, whatever its type.
-pub(crate) fn holds(set: &CoreJsonWebKeySet, kid: &str) -> bool {
-    set.keys()
-        .iter()
-        .any(|k| k.key_id().is_some_and(|id| id.as_str() == kid))
 }
 
 /// The `kid` of `id_token`'s JOSE header, if it has one.
