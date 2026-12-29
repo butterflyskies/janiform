@@ -1035,7 +1035,11 @@ ADR-0014 records this.
   The 64 workspaces are `workspace:000:notes:read` to
   `workspace:063:notes:read`; certificate binding adds about 87 bytes.
   "Refused" is by nginx 1.28.3 on its defaults, over loopback, with a 400
-  before the request reached the API. No other proxy was tested, so test
+  before the request reached the API. Envoy 1.39.6 on its default header
+  limit, over loopback and HTTP/1.1, passed a line of every size in the
+  table. It took one of up to 61,385 bytes with only `Host` and
+  `Connection` beside it, and answered 431 above that; a request's other
+  headers count against the same limit. No other proxy was tested, so test
   the ones on your path. The number of scopes alone doesn't say whether a
   token fits. To measure without logging the token, log only this number
   where the request is sent: `"Authorization: Bearer ".len() +
