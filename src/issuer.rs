@@ -562,7 +562,7 @@ impl IssueError {
 
 impl AuthorizationServer {
     /// Issues one access token (ADR-0013): a compact JWS whose header is
-    /// exactly `alg` `EdDSA`, `typ` `at+jwt` and the Current key's `kid`,
+    /// exactly the Current key's `alg` (`EdDSA`) and `kid`, and `typ` `at+jwt`,
     /// and whose claims are exactly `iss`, `sub`, `aud` (one string),
     /// `client_id`, `scope`, `iat` (the host clock, whole seconds), `exp`
     /// (`iat` plus the access token lifetime, capped at the JWT-SVID's
@@ -671,7 +671,11 @@ impl AuthorizationServer {
                 serde_json::json!({ "x5t#S256": b64.encode(leaf) }),
             );
         }
-        let header = serde_json::json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": key.kid() });
+        let header = serde_json::json!({
+            "alg": key.public().algorithm().name(),
+            "typ": "at+jwt",
+            "kid": key.kid(),
+        });
         let input = format!(
             "{}.{}",
             b64.encode(header.to_string()),

@@ -11,17 +11,19 @@
 //! and the request carries the challenge its refusal answers with instead.
 //!
 //! With janiform's own authorization server configured (D22), the same
-//! checks run on its tokens with four differences: the key set is the key
-//! ring, read in process and refused past its deadline (D28), the EdDSA
-//! signature is verified with ed25519-dalek's `verify_strict`, which
-//! refuses a small-order public key or `R` that openidconnect's plain
-//! `verify` accepts (D32; an external server's tokens stay on the plain
-//! one), `exp` may be at most the access token lifetime plus 60 s after
-//! the host clock (D28), and the scope check uses the declaration's
-//! hierarchy (ADR-0015). Before the scope, a token that passed every other
-//! claim check is judged against the handle's revocation list, in memory
-//! (D12, D24): one an entry names is refused, and a stale list the host
-//! chose to fail closed answers 503 (invariant 47).
+//! checks run on its tokens with five differences: the key set is the key
+//! ring, read in process and refused past its deadline (D28), the token
+//! must name its key by `kid` and that key decides which `alg` it may have
+//! (RFC 8725, section 3.1), the EdDSA signature is verified with
+//! ed25519-dalek's `verify_strict`, which refuses a small-order public key
+//! or `R` that openidconnect's plain `verify` accepts (D32; an external
+//! server's tokens stay on the plain one), `exp` may be at most the access
+//! token lifetime plus 60 s after the host clock (D28), and the scope check
+//! uses the declaration's hierarchy (ADR-0015). Before the scope, a token
+//! that passed every other claim check is judged against the handle's
+//! revocation list, in memory (D12, D24): one an entry names is refused,
+//! and a stale list the host chose to fail closed answers 503 (invariant
+//! 47).
 //!
 //! In either mode, a token that carries `cnf` is bound to a TLS client
 //! certificate (RFC 8705, section 3; ADR-0026): after the claims and the
@@ -48,8 +50,9 @@ use serde::Deserialize;
 use crate::clock::Clock;
 use crate::config::ProviderConfig;
 use crate::jwks::{holds, KeySet};
+use crate::keys::SigningAlgorithm;
 use crate::oidc::{discover, issuer_url, provider_client, OidcError, ASYMMETRIC_ALGS};
-use crate::own_keys::OwnKeys;
+use crate::own_keys::{key_named, OwnKeys};
 use crate::peer::PeerLeaf;
 use crate::principal::{IssuerId, Principal, SubjectId, VerifiedPrincipal};
 use crate::resource::{Challenge, Challenges, ProtectedResource};
@@ -63,7 +66,8 @@ pub(crate) enum Refusal {
     /// Not a compact JWS, or its header or claims are not the JSON
     /// expected.
     Malformed,
-    /// The header names an algorithm outside [`ASYMMETRIC_ALGS`].
+    /// The header names an algorithm outside [`ASYMMETRIC_ALGS`], or, for
+    /// one of janiform's own tokens, one its key does not accept.
     Algorithm,
     /// The header's `typ` is missing or is not `at+jwt`.
     Type,
@@ -413,10 +417,12 @@ fn grants(claim: Option<&serde_json::Value>, required: &str) -> bool {
     matches!(claim, Some(serde_json::Value::String(s)) if s.split(' ').any(|t| t == required))
 }
 
-/// A compact JWS split into its parts. Nothing in it is verified.
-struct Jws<'t> {
-    header: Header,
-    alg: CoreJwsSigningAlgorithm,
+/// A compact JWS split into its parts. Nothing in it is verified. `A` is
+/// how its issuer's algorithms are named: [`CoreJwsSigningAlgorithm`] for an
+/// external authorization server, the header's own text for janiform.
+struct Jws<'t, A> {
+    kid: Option<String>,
+    alg: A,
     signing_input: &'t str,
     payload: Vec<u8>,
     signature: Vec<u8>,
@@ -561,53 +567,20 @@ impl Bearer {
         peer: Option<&PeerLeaf>,
         clock: &Arc<dyn Clock>,
     ) -> Result<VerifiedPrincipal, Refusal> {
-        let jws = parse(token)?;
-        let cached = match &self.keys {
-            KeySource::Remote { keys, .. } => keys.load(),
-            // Past its deadline the copy refuses every token (D28).
-            KeySource::Own(own) => own.fresh(clock).await.ok_or(Refusal::StaleKeys)?,
-        };
-        let key = match signing_key(&cached, &jws) {
-            Ok(key) => key.clone(),
-            Err(refusal) => {
-                // The header decides, as at the callback (ADR-0008): only a
-                // key id the cached set lacks is worth a fetch, and only
-                // for a token whose unverified claims could pass.
-                let Some(kid) = jws.header.kid.as_deref() else {
-                    return Err(refusal);
-                };
-                if holds(&cached, kid) || self.claims(&jws.payload, clock.now()).is_err() {
-                    return Err(refusal);
-                }
-                tracing::debug!("unknown signing key id; refreshing the key set");
-                let reloaded = match &self.keys {
-                    KeySource::Remote { keys, http } => {
-                        keys.refresh(kid, http, clock).await.then(|| keys.load())
-                    }
-                    KeySource::Own(own) => {
-                        if own.refresh(kid, clock).await {
-                            own.current()
-                        } else {
-                            None
-                        }
-                    }
-                };
-                let Some(reloaded) = reloaded else {
-                    return Err(refusal);
-                };
-                signing_key(&reloaded, &jws)?.clone()
+        let payload = match &self.keys {
+            KeySource::Remote { keys, http } => {
+                let jws = parse(token, asymmetric)?;
+                self.verify_remote(&jws, keys, http, clock).await?;
+                jws.payload
+            }
+            KeySource::Own(own) => {
+                let jws = parse(token, named)?;
+                let could_pass = || self.claims(&jws.payload, clock.now()).is_ok();
+                verify_own(&jws, own, clock, could_pass).await?;
+                jws.payload
             }
         };
-        match &self.keys {
-            // An external authorization server's token: openidconnect's
-            // check, whose EdDSA is ed25519-dalek's plain `verify` (D32).
-            KeySource::Remote { .. } => key
-                .verify_signature(&jws.alg, jws.signing_input.as_bytes(), &jws.signature)
-                .map_err(|_| Refusal::Signature)?,
-            // Janiform's own: `verify_strict` (D32; RFC 8725, section 3.4).
-            KeySource::Own(_) => verify_strict(&key, &jws)?,
-        }
-        let valid = self.claims(&jws.payload, clock.now())?;
+        let valid = self.claims(&payload, clock.now())?;
         // The revocation list, read in memory, never the store (D24): after
         // the claims, so only a token valid in every other way is looked
         // up, and before the scope, so a revoked token is `invalid_token`.
@@ -676,6 +649,40 @@ impl Bearer {
             issuer: IssuerId::new(issuer),
             session: None,
         }))
+    }
+
+    /// Verifies the signature of an external authorization server's token
+    /// with the one published key that fits it, by openidconnect's check,
+    /// whose EdDSA is ed25519-dalek's plain `verify` (D32).
+    async fn verify_remote(
+        &self,
+        jws: &Jws<'_, CoreJwsSigningAlgorithm>,
+        keys: &KeySet,
+        http: &reqwest::Client,
+        clock: &Arc<dyn Clock>,
+    ) -> Result<(), Refusal> {
+        let cached = keys.load();
+        let key = match signing_key(&cached, jws) {
+            Ok(key) => key.clone(),
+            Err(refusal) => {
+                // The header decides, as at the callback (ADR-0008): only a
+                // key id the cached set lacks is worth a fetch, and only
+                // for a token whose unverified claims could pass.
+                let Some(kid) = jws.kid.as_deref() else {
+                    return Err(refusal);
+                };
+                if holds(&cached, kid) || self.claims(&jws.payload, clock.now()).is_err() {
+                    return Err(refusal);
+                }
+                tracing::debug!("unknown signing key id; refreshing the key set");
+                if !keys.refresh(kid, http, clock).await {
+                    return Err(refusal);
+                }
+                signing_key(&keys.load(), jws)?.clone()
+            }
+        };
+        key.verify_signature(&jws.alg, jws.signing_input.as_bytes(), &jws.signature)
+            .map_err(|_| Refusal::Signature)
     }
 
     /// Whether a token's `cnf` allows it on a request with the certificate
@@ -805,20 +812,8 @@ pub(crate) async fn own_token_of(
     token: &str,
     clock: &Arc<dyn Clock>,
 ) -> Option<OwnToken> {
-    let jws = parse(token).ok()?;
-    let held = keys.fresh(clock).await?;
-    let key = match signing_key(&held, &jws) {
-        Ok(key) => key.clone(),
-        Err(_) => {
-            let kid = jws.header.kid.as_deref()?;
-            if holds(&held, kid) || !keys.refresh(kid, clock).await {
-                return None;
-            }
-            let reloaded = keys.current()?;
-            signing_key(&reloaded, &jws).ok()?.clone()
-        }
-    };
-    verify_strict(&key, &jws).ok()?;
+    let jws = parse(token, named).ok()?;
+    verify_own(&jws, keys, clock, || true).await.ok()?;
     let (claims, _): (RevokedClaims, _) = object(&jws.payload)?;
     if claims.iss.as_deref() != Some(issuer) || claims.client_id.as_deref() != Some(client) {
         return None;
@@ -895,9 +890,30 @@ fn is_b64token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
-/// Splits a compact JWS and checks its header: an algorithm in
-/// [`ASYMMETRIC_ALGS`], `typ` of `at+jwt`, and no `crit` or `cty`.
-fn parse(token: &str) -> Result<Jws<'_>, Refusal> {
+/// The algorithm of an external authorization server's token: one of
+/// [`ASYMMETRIC_ALGS`].
+fn asymmetric(alg: serde_json::Value) -> Result<CoreJwsSigningAlgorithm, Refusal> {
+    serde_json::from_value(alg)
+        .ok()
+        .filter(|alg| ASYMMETRIC_ALGS.contains(alg))
+        .ok_or(Refusal::Algorithm)
+}
+
+/// The algorithm one of janiform's own tokens names, whatever it is:
+/// [`verify_own`] asks the token's key whether it accepts it.
+fn named(alg: serde_json::Value) -> Result<String, Refusal> {
+    match alg {
+        serde_json::Value::String(alg) => Ok(alg),
+        _ => Err(Refusal::Algorithm),
+    }
+}
+
+/// Splits a compact JWS and checks its header: an algorithm `read_alg`
+/// takes, `typ` of `at+jwt`, and no `crit` or `cty`.
+fn parse<A>(
+    token: &str,
+    read_alg: impl FnOnce(serde_json::Value) -> Result<A, Refusal>,
+) -> Result<Jws<'_, A>, Refusal> {
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let mut parts = token.split('.');
     let (Some(h), Some(p), Some(s), None) =
@@ -910,11 +926,7 @@ fn parse(token: &str) -> Result<Jws<'_>, Refusal> {
         .ok()
         .and_then(|json| object(&json))
         .ok_or(Refusal::Malformed)?;
-    let alg: CoreJwsSigningAlgorithm =
-        serde_json::from_value(header.alg.clone()).map_err(|_| Refusal::Algorithm)?;
-    if !ASYMMETRIC_ALGS.contains(&alg) {
-        return Err(Refusal::Algorithm);
-    }
+    let alg = read_alg(header.alg)?;
     if !header.typ.as_deref().is_some_and(is_access_token_type) {
         return Err(Refusal::Type);
     }
@@ -926,7 +938,7 @@ fn parse(token: &str) -> Result<Jws<'_>, Refusal> {
     let payload = b64.decode(p).map_err(|_| Refusal::Malformed)?;
     let signature = b64.decode(s).map_err(|_| Refusal::Malformed)?;
     Ok(Jws {
-        header,
+        kid: header.kid,
         alg,
         signing_input: &token[..h.len() + 1 + p.len()],
         payload,
@@ -993,9 +1005,9 @@ fn is_access_token_type(typ: &str) -> bool {
 /// count.
 fn signing_key<'s>(
     set: &'s CoreJsonWebKeySet,
-    jws: &Jws<'_>,
+    jws: &Jws<'_, CoreJwsSigningAlgorithm>,
 ) -> Result<&'s CoreJsonWebKey, Refusal> {
-    let kid = jws.header.kid.as_deref();
+    let kid = jws.kid.as_deref();
     let mut fit = set.keys().iter().filter(|key| {
         kid.is_none_or(|kid| key.key_id().is_some_and(|id| id.as_str() == kid))
             && fits(key, &jws.alg)
@@ -1006,51 +1018,45 @@ fn signing_key<'s>(
     }
 }
 
-/// Verifies the signature of one of janiform's own tokens with
-/// ed25519-dalek's `verify_strict` (D32), in place of openidconnect's
-/// check, whose plain `verify` accepts a small-order public key or a
-/// small-order `R` (RFC 8725, section 3.4). `key` is the one
-/// [`signing_key`] chose, so it fits the token's algorithm; the algorithm
-/// must still be EdDSA and the key an `OKP` `Ed25519` key with a 32-byte
-/// `x`. Any failure is a [`Refusal::Signature`], as openidconnect's is.
-fn verify_strict(key: &CoreJsonWebKey, jws: &Jws<'_>) -> Result<(), Refusal> {
-    if jws.alg != CoreJwsSigningAlgorithm::EdDsa {
+/// Verifies the signature of one of janiform's own tokens. The key is the
+/// one of the ring's copy with the token's `kid`, which must be there, and
+/// the token's `alg` must be one that key accepts: the key decides the
+/// algorithm, never the token (RFC 8725, section 3.1).
+///
+/// A token whose `alg` no key of janiform's could accept is refused before
+/// the copy is asked for, so it never causes a reload. A `kid` the copy
+/// lacks reloads it (`OwnKeys::refresh`) when `could_pass` says the token's
+/// unverified claims could pass.
+async fn verify_own(
+    jws: &Jws<'_, String>,
+    keys: &OwnKeys,
+    clock: &Arc<dyn Clock>,
+    could_pass: impl FnOnce() -> bool,
+) -> Result<(), Refusal> {
+    if !SigningAlgorithm::any_accepts(&jws.alg) {
+        return Err(Refusal::Algorithm);
+    }
+    // Past its deadline the copy refuses every token (D28).
+    let mut set = keys.fresh(clock).await.ok_or(Refusal::StaleKeys)?;
+    let kid = jws.kid.as_deref().ok_or(Refusal::NoKey)?;
+    if key_named(&set, kid).is_none() {
+        if !could_pass() {
+            return Err(Refusal::NoKey);
+        }
+        tracing::debug!("unknown signing key id; refreshing the key set");
+        if !keys.refresh(kid, clock).await {
+            return Err(Refusal::NoKey);
+        }
+        set = keys.current().ok_or(Refusal::NoKey)?;
+    }
+    let key = key_named(&set, kid).ok_or(Refusal::NoKey)?;
+    if !key.algorithm().accepts(&jws.alg) {
+        return Err(Refusal::Algorithm);
+    }
+    if !key.verifies(jws.signing_input.as_bytes(), &jws.signature) {
         return Err(Refusal::Signature);
     }
-    // openidconnect keeps a key's members to itself; its serialized form
-    // is the JWK (RFC 8037, section 2).
-    let jwk = serde_json::to_value(key).map_err(|_| Refusal::Signature)?;
-    let member = |name: &str| jwk.get(name).and_then(serde_json::Value::as_str);
-    if member("kty") != Some("OKP") || member("crv") != Some("Ed25519") {
-        return Err(Refusal::Signature);
-    }
-    let x: [u8; 32] = member("x")
-        .and_then(|x| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(x)
-                .ok()
-        })
-        .and_then(|x| x.try_into().ok())
-        .ok_or(Refusal::Signature)?;
-    let public = ed25519_dalek::VerifyingKey::from_bytes(&x).map_err(|_| Refusal::Signature)?;
-    if verify_ed25519_strict(&public, jws.signing_input.as_bytes(), &jws.signature) {
-        Ok(())
-    } else {
-        Err(Refusal::Signature)
-    }
-}
-
-/// Whether `signature` is a valid Ed25519 signature of `signing_input`
-/// under `public`, by ed25519-dalek's `verify_strict`, which refuses a
-/// small-order public key or `R` (D32; RFC 8725, section 3.4). Janiform's
-/// own tokens and client assertions are both verified here.
-pub(crate) fn verify_ed25519_strict(
-    public: &ed25519_dalek::VerifyingKey,
-    signing_input: &[u8],
-    signature: &[u8],
-) -> bool {
-    ed25519_dalek::Signature::from_slice(signature)
-        .is_ok_and(|signature| public.verify_strict(signing_input, &signature).is_ok())
+    Ok(())
 }
 
 /// Whether `key` may verify a signature made with `alg`.
@@ -1408,21 +1414,20 @@ mod strict {
     use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
     use curve25519_dalek::scalar::Scalar;
     use curve25519_dalek::traits::Identity as _;
-    use openidconnect::core::{CoreJsonWebKey, CoreJsonWebKeySet, CoreJwsSigningAlgorithm};
+    use openidconnect::core::{CoreJsonWebKey, CoreJwsSigningAlgorithm};
     use openidconnect::JsonWebKey as _;
     use serde_json::json;
     use sha2::{Digest as _, Sha512};
 
     use super::{max_remaining, Bearer, Refusal};
     use crate::clock::{Clock, ManualClock};
-    use crate::keys::{KeyState, SigningKey};
+    use crate::keys::{KeyState, PublicKey, SigningKey};
     use crate::own_keys::OwnKeys;
     use crate::resource::{check_resource, Challenges, ProtectedResource};
     use crate::scopes::{DefaultScopes, Scopes};
 
     const ISSUER: &str = "https://app.test/oauth";
     const RESOURCE: &str = "https://app.test/mcp";
-    const KID: &str = "test-key";
     const T0: u64 = 2_000_000_000;
 
     /// The identity point (0, 1), encoded as RFC 8032, section 5.1.2
@@ -1460,17 +1465,9 @@ mod strict {
         )
     }
 
-    /// A published-shape `OKP` `Ed25519` JWK with public key `x`.
-    fn jwk(x: &[u8; 32]) -> CoreJsonWebKey {
-        serde_json::from_value(json!({
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": b64(x),
-            "use": "sig",
-            "alg": "EdDSA",
-            "kid": KID,
-        }))
-        .unwrap()
+    /// The Ed25519 public key whose encoding is `x`.
+    fn public(x: &[u8; 32]) -> PublicKey {
+        PublicKey::ed25519(ed25519_dalek::VerifyingKey::from_bytes(x).unwrap())
     }
 
     /// `R ‖ S`, the 64-byte Ed25519 signature (RFC 8032, section 5.1.6).
@@ -1479,18 +1476,20 @@ mod strict {
     }
 
     /// Whether openidconnect's check, ed25519-dalek's plain `verify`
-    /// (openidconnect 4.1.0, `core/crypto.rs`, line 164), accepts it.
-    fn plain(key: &CoreJsonWebKey, input: &str, sig: &[u8]) -> bool {
+    /// (openidconnect 4.1.0, `core/crypto.rs`, line 164), accepts it under
+    /// `key` as it is published.
+    fn plain(key: &PublicKey, input: &str, sig: &[u8]) -> bool {
+        let key: CoreJsonWebKey = serde_json::from_value(key.jwk()).unwrap();
         key.verify_signature(&CoreJwsSigningAlgorithm::EdDsa, input.as_bytes(), sig)
             .is_ok()
     }
 
     /// Janiform's own validator, holding only `key`, on the token
     /// `input.sig`.
-    async fn own(key: CoreJsonWebKey, input: &str, sig: &[u8]) -> Result<(), Refusal> {
+    async fn own(key: PublicKey, input: &str, sig: &[u8]) -> Result<(), Refusal> {
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(T0);
         let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(t0));
-        let keys = Arc::new(OwnKeys::holding(CoreJsonWebKeySet::new(vec![key]), &clock));
+        let keys = Arc::new(OwnKeys::holding(vec![key], &clock));
         let checked = check_resource(RESOURCE).unwrap();
         let bearer = Bearer::own(
             ISSUER,
@@ -1518,8 +1517,8 @@ mod strict {
         let big_r = EdwardsPoint::mul_base(&r);
         assert!(!big_r.is_small_order());
         let sig = signature(&big_r.compress().to_bytes(), &r);
-        let key = jwk(&IDENTITY);
-        let input = signing_input(KID);
+        let key = public(&IDENTITY);
+        let input = signing_input(key.kid());
 
         assert!(plain(&key, &input, &sig), "plain verify refuses it");
         assert_eq!(own(key, &input, &sig).await, Err(Refusal::Signature));
@@ -1534,18 +1533,18 @@ mod strict {
         let a = Scalar::from_bytes_mod_order([9; 32]);
         let big_a = EdwardsPoint::mul_base(&a);
         assert!(!big_a.is_small_order());
-        let public = big_a.compress().to_bytes();
-        let input = signing_input(KID);
+        let a_bytes = big_a.compress().to_bytes();
+        let key = public(&a_bytes);
+        let input = signing_input(key.kid());
         let k = Scalar::from_bytes_mod_order_wide(
             &Sha512::new()
                 .chain_update(IDENTITY)
-                .chain_update(public)
+                .chain_update(a_bytes)
                 .chain_update(input.as_bytes())
                 .finalize()
                 .into(),
         );
         let sig = signature(&IDENTITY, &(k * a));
-        let key = jwk(&public);
 
         assert!(plain(&key, &input, &sig), "plain verify refuses it");
         assert_eq!(own(key, &input, &sig).await, Err(Refusal::Signature));
@@ -1559,7 +1558,7 @@ mod strict {
         let signer = SigningKey::new([3; 32], t0, KeyState::Current { since: t0 });
         let input = signing_input(signer.kid());
         let sig = signer.sign(input.as_bytes());
-        let key = signer.verification_key();
+        let key = signer.public().clone();
 
         assert!(plain(&key, &input, &sig));
         assert_eq!(own(key.clone(), &input, &sig).await, Ok(()));

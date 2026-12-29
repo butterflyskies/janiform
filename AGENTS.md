@@ -186,9 +186,11 @@ agreement, and it cannot be slipped in as a refactor.
     (ADR-0005, "As built"; ADR-0024 Q3).
 11. **Only asymmetric ID-token signatures are accepted**, whatever discovery
     advertises (`ASYMMETRIC_ALGS` in `src/oidc.rs`; ADR-0005 step 6; test
-    `a_symmetric_token_is_refused_even_when_advertised`). Bearer access
-    tokens use the same list, whatever the key set holds (ADR-0010; test
-    `an_hmac_token_is_refused_even_with_a_published_symmetric_key`).
+    `a_symmetric_token_is_refused_even_when_advertised`). An external
+    authorization server's bearer access tokens use the same list, whatever
+    the key set holds (ADR-0010; test
+    `an_hmac_token_is_refused_even_with_a_published_symmetric_key`). For
+    janiform's own tokens the key decides (34).
 12. **Input callback refusals answer 400 (baseline status, see the note after 16) with no detail** and emit an audit
     event with a stable reason tag (ADR-0005). The tags in use are
     `missing_state`, `state_mismatch`, `unknown_state`, `login_expired`,
@@ -409,12 +411,18 @@ See ADR-0026 for rollout, refresh and replay ordering.
     every check, in order.** The layer from `Janiform::resource_server(resource)` reads only
     the one `Authorization: Bearer` header (scheme in any case, one or
     more spaces, a `b64token`; two `Authorization` headers yield nothing), never the query string, a
-    cookie or the session cookie. The token's header must name an
-    algorithm in `ASYMMETRIC_ALGS` and `typ` `at+jwt` or
-    `application/at+jwt` (any case), and carry no `crit` or `cty`, with any
-    value; exactly
-    one published key must fit it and verify its signature, refetched on an
-    unknown `kid` under ADR-0008's rules; then `iss` equals the configured
+    cookie or the session cookie. The token's header must name `typ`
+    `at+jwt` or `application/at+jwt` (any case), and carry no `crit` or
+    `cty`, with any value. An external authorization server's token must
+    name an algorithm in `ASYMMETRIC_ALGS`, and exactly one published key
+    must fit it and verify its signature, refetched on an unknown `kid`
+    under ADR-0008's rules. For one of janiform's own tokens the key comes
+    first: it is the ring's key with the token's `kid`, which must be
+    there, and the token's `alg` must be one that key accepts, `EdDSA` or
+    `Ed25519` for an Ed25519 key. A token whose `alg` no key of janiform's
+    accepts is refused before the key store is read (`verify_own` in
+    `src/bearer.rs`; `SigningAlgorithm` in `src/keys.rs`;
+    `src/issuer/round_trip.rs`). Then `iss` equals the configured
     issuer, `aud` contains `resource` verbatim, the host clock is before
     `exp` and not before `nbf`, and `sub` is non-empty. The header and the
     claims set must be JSON objects, and a member given twice in either is
@@ -477,7 +485,9 @@ src/cookie.rs     single_cookie(): exactly one cookie by name, or none
 src/clock.rs      Clock trait (now, monotonic), SystemClock (default), ManualClock
                   (set moves the wall time only; advance moves both)
 src/scopes.rs     Scope, Scopes (new, satisfies), DefaultScopes, ScopeError (ADR-0015)
-src/keys.rs       KeyRing, SigningKey, KeyState, SigningKeyStore, MemorySigningKeyStore,
+src/keys.rs       SigningAlgorithm and PublicKey (crate-private: a ring key's algorithm
+                  and public half, which verifies), KeyRing, SigningKey, KeyState,
+                  SigningKeyStore, MemorySigningKeyStore,
                   CompareAndSet, KeyStoreError; lazy rotation (plan), the host's
                   rotation (rotate_away), the PKCS#8 wrapper and RFC 7638 key ids
                   (ADR-0012, ADR-0014)
@@ -1027,7 +1037,8 @@ Each item cites the file that rules it out.
   fails, the change is wrong or the invariant needs an ADR change first
   (ADR-0003).
 - **Never accept a bearer token without `typ` `at+jwt`**, from the query
-  string or a cookie, or with an algorithm outside `ASYMMETRIC_ALGS`; never
+  string or a cookie, or with an algorithm its key does not accept: for an
+  external authorization server's token, any outside `ASYMMETRIC_ALGS`; never
   pass the token on to the host or log it (ADR-0010).
 - **Never let the key refresh loosen verification or its bounds.** Never
   refetch on the error variant instead of an unknown header `kid`, let the

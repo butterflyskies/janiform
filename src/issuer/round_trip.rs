@@ -20,7 +20,16 @@
 //! - `jf_idp` honoured in external mode (`tests/bearer_upstream_claim.rs`);
 //! - the scope check reverted to an exact match (fails on `admin`);
 //! - any non-empty scope taken as satisfying (fails on `calendar:read`).
+//!
+//! And of an own token's `kid` and `alg` (invariant 34), in the same script
+//! (`rt-own-*`), seen to fail in runner job
+//! `20261228T234415Z-taliesin-jf261-r3-mutants-6003af5f`:
+//! - any `alg` accepted;
+//! - `Ed25519` refused;
+//! - a missing `kid` taken as the ring's first key;
+//! - the ring's copy reloaded, when due, before `alg` is read.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use http::StatusCode;
@@ -29,7 +38,7 @@ use proptest::test_runner::TestRunner;
 use serde_json::json;
 
 use super::harness::{
-    client, current_key, host, parts, sign, t0, user, Settings, ISSUER, RESOURCES, UPSTREAM,
+    client, current_key, host, parts, sign, t0, user, Host, Settings, ISSUER, RESOURCES, UPSTREAM,
 };
 use super::ring_model::TestStore;
 use crate::bearer::Refusal;
@@ -235,6 +244,176 @@ async fn a_token_with_one_field_off_is_refused_with_that_checks_tag() {
     assert_eq!(h.refusal(1, &control).await, Some(Refusal::Expired));
     clock.set(t0() + std::time::Duration::from_secs(exp - super::harness::T0 - 1));
     assert_eq!(h.refusal(1, &control).await, None);
+}
+
+/// Whether `/revoke` would take `token` as one of `desktop-mcp`'s own.
+async fn revocable(h: &Host, token: &str) -> bool {
+    let s = h.server();
+    crate::bearer::own_token_of(
+        &s.own_keys,
+        ISSUER,
+        s.max_remaining,
+        "desktop-mcp",
+        token,
+        &h.clock,
+    )
+    .await
+    .is_some()
+}
+
+/// The `alg` names a token signed by an Ed25519 key of janiform's may have,
+/// written out.
+const OWN_ALGS: [&str; 2] = ["EdDSA", "Ed25519"];
+
+/// The `kid` a token is re-signed with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kid {
+    Own,
+    Missing,
+    Unknown,
+}
+
+/// An issued token's parts, its signing key, and the host that issued it.
+struct Issued {
+    h: Host,
+    clock: Arc<ManualClock>,
+    store: Arc<TestStore>,
+    header: serde_json::Value,
+    claims: serde_json::Value,
+    key: SigningKey,
+}
+
+impl Issued {
+    async fn new() -> Self {
+        let store = Arc::new(TestStore::default());
+        let clock = Arc::new(ManualClock::new(t0()));
+        let h = host(store.clone(), clock.clone(), Settings::default()).await;
+        let token = h
+            .issue(&user("user-7f3a", "desktop-mcp", RESOURCES[1], &[]))
+            .await;
+        // The validator's copy takes the new key in now, so that its age
+        // counts from here.
+        assert_eq!(h.refusal(1, &token).await, None);
+        let key = current_key(&*store).await;
+        let (header, claims) = parts(&token);
+        Self {
+            h,
+            clock,
+            store,
+            header,
+            claims,
+            key,
+        }
+    }
+
+    /// The token re-signed by its own key under another `kid` and `alg`.
+    fn resigned(&self, kid: Kid, alg: &serde_json::Value) -> String {
+        let mut header = self.header.clone();
+        header["alg"] = alg.clone();
+        match kid {
+            Kid::Own => {}
+            Kid::Missing => {
+                header.as_object_mut().unwrap().remove("kid");
+            }
+            Kid::Unknown => header["kid"] = json!("unpublished"),
+        }
+        sign(&header, &self.claims, &self.key)
+    }
+
+    fn loads(&self) -> usize {
+        self.store.loads.load(Ordering::SeqCst)
+    }
+}
+
+fn header_alg() -> impl Strategy<Value = serde_json::Value> {
+    prop_oneof![
+        4 => prop::sample::select(vec![
+            "EdDSA", "Ed25519", "ES256", "RS256", "HS256", "none", "eddsa", "",
+        ])
+        .prop_map(|alg| json!(alg)),
+        1 => "[A-Za-z0-9-]{1,10}".prop_map(|alg| json!(alg)),
+        1 => prop::sample::select(vec![json!(null), json!(7), json!(["EdDSA"])]),
+    ]
+}
+
+/// The key decides the algorithm, never the token (RFC 8725, section 3.1).
+/// The model: a token with a good signature by the Current key passes
+/// exactly when its `alg` is in [`OWN_ALGS`] and its `kid` is that key's,
+/// and `/revoke` recognizes exactly the tokens that pass. With one key in
+/// the ring a missing `kid` leaves no doubt which key signed, and is
+/// refused all the same.
+#[test]
+fn an_own_token_passes_exactly_when_its_kid_and_alg_fit_its_key() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let kid = prop::sample::select(vec![Kid::Own, Kid::Missing, Kid::Unknown]);
+    let mut runner = TestRunner::new(ProptestConfig::with_cases(128));
+    let result = runner.run(&prop::collection::vec((kid, header_alg()), 1..8), |cases| {
+        rt.block_on(async {
+            let t = Issued::new().await;
+            for (kid, alg) in cases {
+                let expected = if !alg.as_str().is_some_and(|a| OWN_ALGS.contains(&a)) {
+                    Some(Refusal::Algorithm)
+                } else if kid != Kid::Own {
+                    Some(Refusal::NoKey)
+                } else {
+                    None
+                };
+                let token = t.resigned(kid, &alg);
+                let got = t.h.refusal(1, &token).await;
+                prop_assert_eq!(got, expected, "{:?}, alg {}", kid, alg);
+                prop_assert_eq!(
+                    revocable(&t.h, &token).await,
+                    expected.is_none(),
+                    "/revoke: {:?}, alg {}",
+                    kid,
+                    alg
+                );
+            }
+            Ok(())
+        })
+    });
+    if let Err(err) = result {
+        panic!("{err}");
+    }
+}
+
+/// A token whose `alg` no key of janiform's accepts never reads the key
+/// store: not for its unknown `kid`, and not when the copy's own reload is
+/// due, from half the deadline on (150 s here). The unchanged token, sent
+/// after it, shows whether that reload was due. Each way in has a host of
+/// its own, since a reload by one would make the other's not yet due.
+#[tokio::test]
+async fn an_own_token_with_an_alg_no_key_accepts_never_reads_the_key_store() {
+    for by_revoke in [false, true] {
+        for kid in [Kid::Own, Kid::Unknown] {
+            for age in [149, 150] {
+                let t = Issued::new().await;
+                t.clock.advance(std::time::Duration::from_secs(age));
+                let loads = t.loads();
+                let what = format!("by /revoke: {by_revoke}, {kid:?}, {age} s");
+                for alg in [json!("HS256"), json!("ES256"), json!("other"), json!(null)] {
+                    let token = t.resigned(kid, &alg);
+                    if by_revoke {
+                        assert!(!revocable(&t.h, &token).await, "{what}, alg {alg}");
+                    } else {
+                        let got = t.h.refusal(1, &token).await;
+                        assert_eq!(got, Some(Refusal::Algorithm), "{what}, alg {alg}");
+                    }
+                    assert_eq!(t.loads(), loads, "{what}, alg {alg}");
+                }
+                let control = t.resigned(Kid::Own, &json!("EdDSA"));
+                if by_revoke {
+                    assert!(revocable(&t.h, &control).await, "{what}");
+                } else {
+                    assert_eq!(t.h.refusal(1, &control).await, None, "{what}");
+                }
+                assert_eq!(t.loads(), loads + usize::from(age >= 150), "{what}");
+            }
+        }
+    }
 }
 
 /// The identity round trip (design, increment 1; ADR-0017): a user token
