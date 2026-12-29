@@ -12,6 +12,14 @@ The first public release, on crates.io.
 
 ### Added
 
+- `VerifiedPrincipal::scopes` gives the scopes the request's bearer token
+  grants, so a host can pass them to a check and a Cedar policy can ask for
+  several at once (ADR-0015, amended). A session's caller has none (`None`).
+  For one of janiform's own tokens they are the declared scopes it names and
+  every scope they imply, and for another issuer's the names it lists. Pass
+  them as a context fact: `Facts::context` takes the set as it is. Declare
+  the field required in the schema where every request carries a token, so a
+  check that leaves it out fails.
 - Janiform can sign its own access tokens with ML-DSA-65 or ML-DSA-87,
   post-quantum signatures (#256; ADR-0027). A host selects one with
   `AuthorizationServerConfig::with_signing_algorithm(SigningAlgorithm)`,

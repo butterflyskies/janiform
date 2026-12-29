@@ -189,7 +189,7 @@ async fn resolve(
         tracing::debug!("stored session expired");
         return None;
     }
-    Some(VerifiedPrincipal::authenticated(rec.principal(&id)))
+    Some(VerifiedPrincipal::by_session(rec.principal(&id)))
 }
 
 /// The session id from the request's cookies, if there is exactly one.

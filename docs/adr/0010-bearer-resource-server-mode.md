@@ -150,8 +150,8 @@ Two facts shaped the choices below.
   not and however its name is escaped, makes the token malformed, because
   a parser that keeps the first copy and one that keeps the last would
   read different tokens.
-  `scope` is read only on a route that requires one; other claims
-  (email, name) are not read. No clock skew is
+  `scope` is read for every token, since the caller carries what it grants
+  (ADR-0015's amendment); other claims (email, name) are not read. No clock skew is
   allowed: the host clock is the one source of time (ADR-0004), and a
   host whose clock drifts from its provider's fixes the clock.
 - **The principal.** `subject` is `sub`, verbatim. `issuer` is the

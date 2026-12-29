@@ -7,6 +7,7 @@
 
 #![allow(dead_code)] // each test binary uses a different part of this
 
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -68,10 +69,16 @@ pub struct Rs {
     /// For each request `/observe` served: its principal, and whether it
     /// carried `Authorization`.
     pub observed: Arc<Mutex<Vec<Observed>>>,
+    /// For each request `/observe` served: its caller's scopes, if it had
+    /// a caller.
+    pub observed_scopes: Arc<Mutex<Vec<ObservedScopes>>>,
 }
 
 /// What `/observe` saw of one request.
 pub type Observed = (Option<Principal>, bool);
+
+/// The scopes of the caller `/observe` saw, if it saw one.
+pub type ObservedScopes = Option<Option<BTreeSet<String>>>;
 
 /// A service that records, for each request, whether it carried an
 /// `Authorization` header, and answers 200.
@@ -162,10 +169,18 @@ async fn build(
     let mcp_saw_authorization = Arc::new(Mutex::new(Vec::new()));
     let open_saw_authorization = Arc::new(Mutex::new(Vec::new()));
     let observed: Arc<Mutex<Vec<Observed>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_scopes: Arc<Mutex<Vec<ObservedScopes>>> = Arc::new(Mutex::new(Vec::new()));
     let log = observed.clone();
+    let scopes_log = observed_scopes.clone();
     let observe = tower::service_fn(move |req: Request<Body>| {
         let log = log.clone();
+        let scopes_log = scopes_log.clone();
         async move {
+            scopes_log.lock().unwrap().push(
+                req.extensions()
+                    .get::<VerifiedPrincipal>()
+                    .map(|v| v.scopes().cloned()),
+            );
             log.lock().unwrap().push((
                 req.extensions()
                     .get::<VerifiedPrincipal>()
@@ -208,6 +223,7 @@ async fn build(
         mcp_saw_authorization,
         open_saw_authorization,
         observed,
+        observed_scopes,
     }
 }
 

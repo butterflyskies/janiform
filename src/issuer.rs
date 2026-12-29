@@ -820,6 +820,8 @@ mod oracle;
 mod ring_model;
 #[cfg(test)]
 mod round_trip;
+#[cfg(test)]
+mod verified_scopes;
 
 #[cfg(test)]
 mod tests {

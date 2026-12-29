@@ -959,8 +959,8 @@ access token lifetime (ADR-0014), and cannot be set below it.
 `issuer` set to the authorization server's issuer; a key source that is
 the key ring, cached behind an `ArcSwap` as `KeySet` is, instead of a
 `jwks_uri`; and the principal mapping of ADR-0017. ADR-0010's checks run
-unchanged, in order, then ADR-0011's scope check with
-`Scopes::satisfies` (ADR-0015), then the `jf_idp` check (ADR-0017, new
+unchanged, in order, then ADR-0011's scope check against the closure of
+the token's scopes, which the caller then carries (ADR-0015), then the `jf_idp` check (ADR-0017, new
 refusal tag `upstream`). `KeySet` today holds a `JsonWebKeySetUrl` and
 fetches over HTTP (`src/jwks.rs`); it gains a second source kind,
 internal, whose refresh re-reads the key store.
@@ -2678,4 +2678,5 @@ clients.
   questions"), beyond `revoke_subject` and `rotate_signing_key`.
 - RFC 8414 discovery in `resource_server`, for remote janiform resource
   servers.
-- Per-operation scopes (ADR-0015, Consequences).
+- Scopes required per operation by janiform itself. A host asks for them in
+  a policy, with the scopes its caller carries (ADR-0015, Amendment).

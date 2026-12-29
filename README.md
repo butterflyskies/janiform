@@ -278,6 +278,7 @@ planned, meaning it is designed or tracked and does not exist on `main`.
 | Sessions: the principal layer, the extractor, `require_principal()` | built | ADR-0001, ADR-0009 |
 | Bearer access tokens for a resource server, with protected resource metadata | built | ADR-0010, ADR-0011 |
 | More than one required scope for a resource | planned | ADR-0015 |
+| The scopes a caller's token grants, for a policy to decide on (`VerifiedPrincipal::scopes`) | built | ADR-0015 |
 | Cedar policy checks, with probes on a policy replacement | built | ADR-0007 |
 | Audit: diagnostic and required delivery | built | ADR-0006 |
 | Audit: retrying and buffering in the sink | planned | design.md, open questions |

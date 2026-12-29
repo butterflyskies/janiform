@@ -170,6 +170,15 @@ impl Scopes {
         required.iter().all(|r| closure.contains(*r))
     }
 
+    /// The names `granted` satisfies: the closure [`Scopes::satisfies`]
+    /// looks in.
+    pub(crate) fn effective(&self, granted: &[&str]) -> BTreeSet<String> {
+        self.closure(granted)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
     /// Whether `name` is declared.
     pub(crate) fn is_declared(&self, name: &str) -> bool {
         self.entries.contains_key(name)

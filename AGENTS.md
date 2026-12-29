@@ -82,12 +82,12 @@ agreement, and it cannot be slipped in as a refactor.
    issuer, session }` (`src/principal.rs`), inside a `VerifiedPrincipal`
    (`src/principal/verified.rs`, janiform#243):
    - The layer attaches a `VerifiedPrincipal`, the extractor hands it to
-     the handler, and `Janiform::check` takes it as the caller. Its field
-     is private to its module and its one constructor is `pub(crate)`,
-     called only on the session path after the live-session check
-     (`resolve` in `src/layer.rs`) and on the bearer path after every
-     check and the identity mapping (`Bearer::verify_with_peer` in
-     `src/bearer.rs`). It reads as its `Principal` (`Deref`,
+     the handler, and `Janiform::check` takes it as the caller. Its fields
+     are private to its module and its two constructors are `pub(crate)`:
+     `by_session`, called only on the session path after the live-session
+     check (`resolve` in `src/layer.rs`), and `by_token`, only on the
+     bearer path after every check and the identity mapping
+     (`Bearer::verify_with_peer` in `src/bearer.rs`). It reads as its `Principal` (`Deref`,
      `principal()`, `into_principal()`); nothing converts a `Principal`
      into one.
    - `Principal`'s fields are public and building one verifies nothing.
@@ -462,6 +462,14 @@ See ADR-0026 for rollout, refresh and replay ordering.
     `tests/bearer_challenge.rs`, `tests/bearer_challenge_model.rs`,
     `tests/resource_metadata.rs`).
 
+A bearer caller carries the scopes its token grants
+(`VerifiedPrincipal::scopes`, ADR-0015's amendment), and the required scope
+is looked up in that same set, so the two cannot disagree. They belong to
+the request: never put them on `Principal`, on the `Janiform::Principal`
+entity, or in anything kept per person. A session's caller has none, which
+is not an empty set (`verify_with_peer` in `src/bearer.rs`;
+`src/issuer/verified_scopes.rs`, `tests/verified_scopes.rs`).
+
 ## 3. Repo map
 
 ```
@@ -470,8 +478,8 @@ src/lib.rs        Janiform handle: new(), with_clock(), layer(), resource_server
                   BoxFut; re-exports
                   (with_policies() and check() are on the handle, in check.rs)
 src/principal.rs  Principal, SubjectId, IssuerId, SessionId (redacted Debug);
-                  src/principal/verified.rs: VerifiedPrincipal, its private field
-                  and its crate-private constructor
+                  src/principal/verified.rs: VerifiedPrincipal, its private fields
+                  and its two crate-private constructors
 src/session.rs    SessionStore trait (keyed by SessionDigest, never the id; ADR-0021
                   D92; sessions_of, the lookup by person, D90; export and import,
                   the whole store in one step, ADR-0023 D105), SessionRecord
@@ -490,7 +498,8 @@ src/resource.rs   ProtectedResource, ResourceServer, RESOURCE_METADATA_PATH, the
 src/cookie.rs     single_cookie(): exactly one cookie by name, or none
 src/clock.rs      Clock trait (now, monotonic), SystemClock (default), ManualClock
                   (set moves the wall time only; advance moves both)
-src/scopes.rs     Scope, Scopes (new, satisfies), DefaultScopes, ScopeError (ADR-0015)
+src/scopes.rs     Scope, Scopes (new, satisfies, effective), DefaultScopes, ScopeError
+                  (ADR-0015)
 src/keys.rs       SigningAlgorithm (Ed25519, ML-DSA-65, ML-DSA-87), PublicKey
                   (crate-private: a ring key's public half, which verifies), KeyRing,
                   SigningKey and its stored form, KeyState,
@@ -953,7 +962,7 @@ review. An agent should not decide that question alone.
   `src/oidc.rs`, `SESSION_COOKIE`; ADR-0005).
 - The layer's ownership of the `VerifiedPrincipal` extension, and session
   expiry (`src/layer.rs`, `src/session.rs`; ADR-0001, ADR-0004).
-- `VerifiedPrincipal`'s constructor and its two callers, and the absence of
+- `VerifiedPrincipal`'s two constructors, each with its one caller, and the absence of
   any public way to make one (`src/principal/verified.rs`; janiform#243).
 - `require_principal()`: its place inside `layer()`, and its rejection
   shared with the extractor (`src/layer.rs`; ADR-0009).
@@ -987,7 +996,7 @@ review. An agent should not decide that question alone.
 
 Each item cites the file that rules it out.
 
-- **Never attach a `VerifiedPrincipal`, or call its constructor, except on
+- **Never attach a `VerifiedPrincipal`, or call either of its constructors, except on
   the layer's own successful authentication**: in cookie mode a live session found by its
   cookie, in bearer mode an access token that passed every check of
   ADR-0010. Never let an earlier layer's value through (ADR-0001). Never make the layer reject a request, or make it an audit

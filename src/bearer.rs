@@ -36,7 +36,7 @@
 //! a configured upstream gives the user's principal, no claim gives the
 //! client's, and anything else is refused.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -195,9 +195,10 @@ struct Claims {
     /// `jti` is never compared with one seen before.
     jti: Option<String>,
     client_id: Option<String>,
-    /// Read only when the resource requires a scope, and then only as a
-    /// string, so a token whose `scope` has another shape is not malformed:
-    /// it grants no scope.
+    /// Read for every token that passes the other checks, whether or not the
+    /// resource requires a scope, since the caller carries what it grants.
+    /// Only a string is read, so a token whose `scope` has another shape is
+    /// not malformed: it grants no scope.
     scope: Option<serde_json::Value>,
     /// Read only for janiform's own tokens (ADR-0017), and of any type, so
     /// that a wrong type is refused as `upstream`, not as malformed.
@@ -416,12 +417,15 @@ enum Mode {
     },
 }
 
-/// Whether a `scope` claim grants `required`: it is a string, a list of
-/// scopes separated by spaces (RFC 9068, section 2.2.3; RFC 6749, section
-/// 3.3), and one of them is `required`, compared as a string. With one
-/// scope there is no hierarchy to follow (ADR-0011).
-fn grants(claim: Option<&serde_json::Value>, required: &str) -> bool {
-    matches!(claim, Some(serde_json::Value::String(s)) if s.split(' ').any(|t| t == required))
+/// The scopes a `scope` claim lists: it is a string, a list of scopes
+/// separated by spaces (RFC 9068, section 2.2.3; RFC 6749, section 3.3).
+/// A claim of another shape lists none, and the empty text between two
+/// spaces is not a scope.
+fn listed(claim: Option<&serde_json::Value>) -> Vec<&str> {
+    match claim {
+        Some(serde_json::Value::String(s)) => s.split(' ').filter(|t| !t.is_empty()).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// A compact JWS split into its parts. Nothing in it is verified. `A` is
@@ -629,18 +633,17 @@ impl Bearer {
         // Last, so that 403 means the token is valid in every other way.
         // Not part of `claims`, so a token signed by a new key that lacks
         // only the scope still triggers a refetch, and is answered 403.
+        // The set checked here is the one the caller carries, so the two
+        // cannot disagree. An external server's names are compared as they
+        // are, since janiform knows no hierarchy there (ADR-0011); janiform's
+        // own are followed through the declaration (ADR-0015).
+        let listed = listed(valid.scope.as_ref());
+        let granted: BTreeSet<String> = match &self.mode {
+            Mode::External => listed.into_iter().map(str::to_string).collect(),
+            Mode::Own { scopes, .. } => scopes.effective(&listed),
+        };
         if let Some(required) = &self.scope {
-            let granted = match &self.mode {
-                Mode::External => grants(valid.scope.as_ref(), required),
-                Mode::Own { scopes, .. } => {
-                    let names: Vec<&str> = match &valid.scope {
-                        Some(serde_json::Value::String(s)) => s.split(' ').collect(),
-                        _ => Vec::new(),
-                    };
-                    scopes.satisfies(&names, &[required.as_str()])
-                }
-            };
-            if !granted {
+            if !granted.contains(required) {
                 return Err(Refusal::Scope);
             }
         }
@@ -656,11 +659,14 @@ impl Bearer {
                 .ok_or(Refusal::Upstream)?,
             (Mode::Own { .. }, Upstream::Other) => return Err(Refusal::Upstream),
         };
-        Ok(VerifiedPrincipal::authenticated(Principal {
-            subject: SubjectId::new(valid.subject),
-            issuer: IssuerId::new(issuer),
-            session: None,
-        }))
+        Ok(VerifiedPrincipal::by_token(
+            Principal {
+                subject: SubjectId::new(valid.subject),
+                issuer: IssuerId::new(issuer),
+                session: None,
+            },
+            granted,
+        ))
     }
 
     /// Verifies the signature of an external authorization server's token
@@ -1109,7 +1115,7 @@ fn fits(key: &CoreJsonWebKey, alg: &CoreJwsSigningAlgorithm) -> bool {
 mod tests {
     use http::{header, HeaderMap, HeaderValue};
 
-    use super::{bearer_token, grants, is_access_token_type, object, Claims, Confirmation, Header};
+    use super::{bearer_token, is_access_token_type, listed, object, Claims, Confirmation, Header};
 
     fn headers(values: &[&str]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -1215,8 +1221,11 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_claim_grants_a_scope_it_lists_whole() {
+    fn a_scope_claim_lists_the_scopes_it_names_whole() {
         use serde_json::json;
+        fn grants(claim: Option<&serde_json::Value>, name: &str) -> bool {
+            listed(claim).contains(&name)
+        }
         for ok in ["mcp", "a mcp", "mcp b", "a mcp b", "mcp mcp", " mcp"] {
             assert!(grants(Some(&json!(ok)), "mcp"), "{ok}");
         }
@@ -1235,6 +1244,8 @@ mod tests {
             assert!(!grants(Some(&bad), "mcp"), "{bad}");
         }
         assert!(!grants(None, "mcp"));
+        assert_eq!(listed(Some(&json!("  a  b "))), ["a", "b"]);
+        assert!(listed(Some(&json!(" "))).is_empty());
     }
 
     /// ADR-0026: only an object whose one member, given once, is a

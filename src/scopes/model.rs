@@ -195,6 +195,8 @@ proptest! {
         }
         let want = required.iter().all(|r| closure.contains(*r));
         prop_assert_eq!(scopes.satisfies(&granted, &required), want, "{:?}", closure);
+        // What a verified caller carries is that same closure.
+        prop_assert_eq!(scopes.effective(&granted), closure);
         let names: BTreeSet<&str> = scopes.names().collect();
         let declared: BTreeSet<&str> = graph.keys().copied().collect();
         prop_assert_eq!(names, declared);

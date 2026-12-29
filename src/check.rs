@@ -1,6 +1,6 @@
 //! Policy checks: what a host asks janiform to decide, and the answer.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -143,6 +143,14 @@ impl From<EntityRef> for FactValue {
 impl From<Vec<FactValue>> for FactValue {
     fn from(v: Vec<FactValue>) -> Self {
         Self::Set(v)
+    }
+}
+
+/// A Cedar `Set` of `String`, for
+/// [`VerifiedPrincipal::scopes`](crate::VerifiedPrincipal::scopes).
+impl From<&BTreeSet<String>> for FactValue {
+    fn from(v: &BTreeSet<String>) -> Self {
+        Self::Set(v.iter().map(|s| Self::String(s.clone())).collect())
     }
 }
 

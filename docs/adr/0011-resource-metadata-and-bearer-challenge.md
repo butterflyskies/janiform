@@ -140,7 +140,8 @@ function (ADR-0009), which must stay true when the answer grows a header.
   include the scope, compared as a string (RFC 9068, section 2.2.3; RFC
   6749, section 3.3). A `scope` of another shape, such as a list, grants
   nothing; it does not make the token malformed. With no scope required,
-  `scope` is not read, as under ADR-0010. The check runs after every
+  none is checked; the caller still carries what the token grants
+  (ADR-0015's amendment). The check runs after every
   check of ADR-0010, so 403 always means the token is otherwise valid. It
   is not part of the reject-only precheck before a key refetch (ADR-0008):
   a token whose only fault is its scope may still be signed by a new key,

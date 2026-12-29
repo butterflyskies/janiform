@@ -7,10 +7,11 @@ Increment 1 built the declaration: `Scope`, `DefaultScopes`,
 `Scopes::new` with its validation, and `Scopes::satisfies`
 (`src/scopes.rs`). Issuance refuses an undeclared name, the
 authorization server metadata value lists every name, and with an
-authorization server `resource_server` requires a declared scope,
-checks it with `satisfies` and lists the advertised names. The token
-endpoint, the consent page and the defaults' use at a request are not
-built.
+authorization server `resource_server` accepts only a declared name as
+its required scope, if it is given one, checks a token's closure for it,
+and lists the advertised names. The token
+endpoint, the consent page and the defaults' use at a request were built
+by later increments, and so is what a caller carries (Amendment, below).
 
 ## Context
 Scopes are named in five places in an authorization server and the
@@ -50,8 +51,9 @@ where a broader scope implies narrower ones".
 - **Hierarchy semantics.** The closure of a set is the set with everything
   reachable through `implies`. A grant `G` satisfies a requirement `R`
   exactly when `R` is a subset of the closure of `G`.
-  `Scopes::satisfies(granted, required)` is the one function that decides
-  it.
+  One function computes the closure. `Scopes::satisfies(granted, required)`
+  decides by it, and so does the bearer layer, through the set it gives
+  the caller (Amendment, below).
 - **Every reader takes the same value:**
   - the consent page lists each requested scope with its description, and
     under it the scopes it implies;
@@ -63,7 +65,7 @@ where a broader scope implies narrower ones".
     declared name;
   - a `ProtectedResource` whose required scope is set on a janiform with a
     declaration must name a declared scope, or building it fails; its
-    check becomes `satisfies(granted, [required])` in place of ADR-0011's
+    check becomes membership of the closure in place of ADR-0011's
     exact comparison, so a token granting a broader scope passes. Its
     metadata lists the advertised scopes, and its challenge still names the
     one required scope.
@@ -110,12 +112,57 @@ where a broader scope implies narrower ones".
   the granted names; a host that has them should not rely on hierarchy
   there.
 - Scope stays a property of the resource server, as in ADR-0011: one
-  required scope per `ProtectedResource`, enforced in the layer.
-  Per-operation scopes, which would need the granted scopes on the
-  request, are not part of this decision. `Principal` is not
-  `#[non_exhaustive]` (AGENTS.md section 3.1), so they would arrive as a
-  separate request extension, not a field.
+  required scope per `ProtectedResource`, enforced in the layer. An
+  operation that needs other scopes, or several, reads them from its
+  caller (Amendment, below).
 - Tests: a property test of `satisfies` against a model that computes the
   closure by its own graph walk; a test that the consent page, the token
   endpoint and both metadata documents agree for random declarations; and
   ADR-0011's challenge model extended with a hierarchy.
+
+## Amendment: the caller carries what its token grants
+**Built.** The layer checks one required scope and, before this
+amendment, then dropped the token's scopes. A Cedar policy can ask for
+several at once, `context.scopes.containsAll(["notes:read",
+"notes:write"])`, but the host had no verified list to give it.
+
+- **`VerifiedPrincipal::scopes()` answers `Option<&BTreeSet<String>>`.**
+  `None` is a session's caller, which has no token. `Some` of an empty set
+  is a token that grants nothing. A host that treats the two alike says so
+  itself.
+- **For janiform's own token, the set is the closure**: the declared names
+  it lists and every scope they imply, by the declaration in force when
+  the request arrives, as D8 already has the validator expand them. A
+  token that names only a broad scope satisfies a policy that asks for the
+  narrow ones, exactly as it satisfies a required scope.
+- **For another issuer's token, the set is the names it lists.** Janiform
+  knows no relation between them (ADR-0011).
+- **One set, checked and carried.** The required scope is looked up in the
+  same set the caller is given, so the layer and a policy cannot disagree
+  about a token.
+- **The host passes them to a check, as a context fact.** They are not an
+  attribute of `Janiform::Principal`: that entity is the person (ADR-0007),
+  and two tokens of one person can grant different scopes. Janiform does
+  not add them to the context itself, since a request whose context holds a
+  field the host's schema does not declare fails validation.
+- **A forgotten fact.** With the field required in the schema, a check
+  without it fails as `InvalidRequest` before any policy runs. With the
+  field optional, which a schema shared by sessions and tokens needs, a
+  `forbid` guarded by `context has scopes` does not apply, and a permit
+  stands. The method's documentation says to name the scopes in the
+  `permit`.
+
+A policy refusal carries no `insufficient_scope` challenge, so a client is
+not told which scopes to ask for. Several required scopes for a whole
+resource, with that challenge, remain planned.
+
+**Alternatives.** The raw claim beside the closure: no reader needs it yet,
+and it can be added. A separate request extension, as this ADR first
+expected when callers were a plain `Principal`: a handler could then pair
+one request's scopes with another's caller.
+
+Tests: `src/issuer/verified_scopes.rs` compares the scopes of signed tokens
+with a table written by hand, over random `scope` claims;
+`src/scopes/model.rs` compares the closure with its own graph walk over
+random declarations; `tests/verified_scopes.rs` has sessions and another
+issuer's tokens.
