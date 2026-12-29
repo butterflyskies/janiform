@@ -370,6 +370,12 @@ impl SigningKey {
         self.public.kid()
     }
 
+    /// The algorithm the key signs with, which never changes: it may differ
+    /// from the one the host selects for new keys (ADR-0027 D122).
+    pub fn algorithm(&self) -> SigningAlgorithm {
+        self.public.algorithm()
+    }
+
     /// The key's state.
     pub fn state(&self) -> KeyState {
         self.state
@@ -468,8 +474,8 @@ impl KeyRing {
         &self.keys
     }
 
-    /// The Current key, if the ring has keys.
-    pub(crate) fn current(&self) -> Option<&SigningKey> {
+    /// The Current key, the one that signs, if the ring has keys.
+    pub fn current(&self) -> Option<&SigningKey> {
         self.keys
             .iter()
             .find(|k| matches!(k.state, KeyState::Current { .. }))
@@ -642,7 +648,7 @@ impl Rotation {
     /// then Ed25519 (ADR-0027 D116).
     fn new_key_algorithm(&self, ring: &KeyRing) -> SigningAlgorithm {
         self.algorithm
-            .or_else(|| ring.current().map(|k| k.public.algorithm()))
+            .or_else(|| ring.current().map(SigningKey::algorithm))
             .unwrap_or(SigningAlgorithm::Ed25519)
     }
 }

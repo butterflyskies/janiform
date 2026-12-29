@@ -1513,11 +1513,13 @@ clock far off; the rule above only bounds the damage.
 | `replace(expected_generation, KeyRing) -> Replaced \| Conflict` | compare-and-set on the generation |
 
 `KeyRing` and its keys have redacted `Debug` impls, as `SessionId` and
-`ProviderConfig` do. A host reads a ring through `KeyRing::generation`
-and `KeyRing::keys`, and a key through `SigningKey::kid`,
+`ProviderConfig` do. A host reads a ring through `KeyRing::generation`,
+`KeyRing::keys` and `KeyRing::current`, and a key through
+`SigningKey::kid`, `SigningKey::algorithm`,
 `SigningKey::state` (`KeyState`: Next, Current or Retired) and
 `SigningKey::created_at`, for example to confirm what a compromise
-rotation dropped; none of them shows a seed. `load` should fail rather
+rotation dropped, or which algorithm signs now and which key waits
+(ADR-0027 D122); none of them shows a seed. `load` should fail rather
 than hang: janiform sets no timeout on it. While one request's reload
 runs, no other request waits for it: past the own ring's deadline they
 are refused (D28), and within it they verify against the copy as it is,

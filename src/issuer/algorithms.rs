@@ -111,7 +111,7 @@ impl Deployment {
             .into_iter()
             .find(|(_, names)| alg == names[0])
             .expect("an algorithm janiform writes");
-        assert_eq!(signer, current_key(&*self.store).await.public().algorithm());
+        assert_eq!(signer, current_key(&*self.store).await.algorithm());
         signer
     }
 
@@ -126,7 +126,7 @@ impl Deployment {
     async fn next(&self) -> Option<(String, SigningAlgorithm)> {
         let ring = self.store.load().await.unwrap();
         let next = ring.keys().iter().find(|k| k.state() == KeyState::Next)?;
-        Some((next.kid().to_string(), next.public().algorithm()))
+        Some((next.kid().to_string(), next.algorithm()))
     }
 
     /// One rotation, whole: by the clock, on to where the Current key's

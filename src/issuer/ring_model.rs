@@ -438,7 +438,7 @@ fn compare(
         let r = ring.keys().iter().find(|k| k.kid() == kid);
         prop_assert!(r.is_some(), "model key {} missing", m.id);
         let r = r.unwrap();
-        prop_assert_eq!(r.public().algorithm(), m.algorithm, "algorithm of {}", m.id);
+        prop_assert_eq!(r.algorithm(), m.algorithm, "algorithm of {}", m.id);
         prop_assert_eq!(offset(r.created_at()), m.created, "created_at of {}", m.id);
         let state = match r.state() {
             KeyState::Next => M::Next,

@@ -673,7 +673,7 @@ impl AuthorizationServer {
             );
         }
         let header = serde_json::json!({
-            "alg": key.public().algorithm().name(),
+            "alg": key.algorithm().name(),
             "typ": "at+jwt",
             "kid": key.kid(),
         });

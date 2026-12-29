@@ -695,7 +695,7 @@ fn ring_wire(ring: &Ring) -> RingWire {
             .iter()
             .map(|k| KeyWire {
                 kid: k.kid().to_string(),
-                alg: Some(k.public().algorithm().into()),
+                alg: Some(k.algorithm().into()),
                 created_at: k.created_at().into(),
                 state: state_wire(k.state()),
                 seed: Some(B64(*k.seed())),

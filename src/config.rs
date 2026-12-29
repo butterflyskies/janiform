@@ -568,12 +568,15 @@ impl AuthorizationServerConfig {
     /// janiform that knows only Ed25519 fails to read the ring: it issues no
     /// token, and refuses them all once its copy is past
     /// [`Self::with_key_ring_deadline`]. To run such a version again, select
-    /// Ed25519 and rotate until the ring holds no ML-DSA key in any state.
+    /// Ed25519 and rotate until the ring holds no ML-DSA key in any state:
+    /// read each key's algorithm ([`SigningKey::algorithm`]), not this
+    /// setting.
     ///
     /// Instances that select differently share one ring all the same: each
     /// signs with whichever key is Current.
     ///
     /// [`Janiform::rotate_signing_key`]: crate::Janiform::rotate_signing_key
+    /// [`SigningKey::algorithm`]: crate::SigningKey::algorithm
     pub fn with_signing_algorithm(mut self, algorithm: SigningAlgorithm) -> Self {
         self.signing_algorithm = Some(algorithm);
         self
@@ -646,7 +649,13 @@ impl AuthorizationServerConfig {
     }
 
     /// The algorithm selected for new signing keys, if any. The algorithm
-    /// that signs now is the Current key's.
+    /// that signs now is the Current key's: [`KeyRing::current`] and
+    /// [`SigningKey::algorithm`], of the ring the host's
+    /// [`SigningKeyStore::load`] answers.
+    ///
+    /// [`KeyRing::current`]: crate::KeyRing::current
+    /// [`SigningKey::algorithm`]: crate::SigningKey::algorithm
+    /// [`SigningKeyStore::load`]: crate::SigningKeyStore::load
     pub fn signing_algorithm(&self) -> Option<SigningAlgorithm> {
         self.signing_algorithm
     }

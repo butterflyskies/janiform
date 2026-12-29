@@ -219,7 +219,7 @@ impl Ring {
                 .iter()
                 .map(|k| RingKey {
                     kid: k.kid().to_string(),
-                    algorithm: k.public().algorithm(),
+                    algorithm: k.algorithm(),
                     created_at: k.created_at(),
                     state: k.state(),
                 })

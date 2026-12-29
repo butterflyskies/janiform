@@ -11,10 +11,11 @@ ADR-0014's D4 ("EdDSA over Ed25519 only"); the rest of ADR-0014, the rotation
 states and timings included, stands.
 
 **Built for janiform's own tokens:** the keys, their stored form, version 2
-of the export and the host's setting (D114, D116, D117, D118, D120;
-`src/keys.rs`, `src/export/format.rs`,
-`AuthorizationServerConfig::with_signing_algorithm`), and a token's `alg`
-named `Ed25519` (D121).
+of the export, the host's setting and what it reports (D114, D116, D117,
+D118, D120, D122; `src/keys.rs`, `src/export/format.rs`,
+`AuthorizationServerConfig::with_signing_algorithm`,
+`SigningKey::algorithm`, `KeyRing::current`), and a token's `alg` named
+`Ed25519` (D121).
 **Not built:** the default of D115, which waits for
 [#257](https://forgejo.svc.echoes/lacuna/janiform/issues/257)'s tests: until
 then the first key of an empty ring is Ed25519 when the setting is unset; and

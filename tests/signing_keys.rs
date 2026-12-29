@@ -108,6 +108,46 @@ const MIXED: &str = concat!(
     "]}",
 );
 
+/// A host reads what signs now, and what waits or still verifies, from the
+/// ring its store holds, whatever it selects for new keys.
+#[tokio::test]
+async fn a_host_reads_the_algorithm_of_each_key_and_of_the_current_one() {
+    let keys = Arc::new(MemorySigningKeyStore::default());
+    let ring: KeyRing = serde_json::from_str(MIXED).unwrap();
+    keys.replace(0, ring).await.unwrap();
+    let jf = janiform()
+        .with_authorization_server(
+            AuthorizationServerConfig::new("https://app.test/oauth", ["https://app.test/mcp"])
+                .with_signing_algorithm(SigningAlgorithm::Ed25519),
+            Scopes::new([], DefaultScopes::None).unwrap(),
+            janiform::Clients::new([]).unwrap(),
+            Arc::new(janiform::MemoryGrantStore::default()),
+            keys.clone(),
+        )
+        .unwrap();
+    let ring = keys.load().await.unwrap();
+    let algorithms: Vec<_> = ring.keys().iter().map(|k| k.algorithm()).collect();
+    assert_eq!(
+        algorithms,
+        [
+            SigningAlgorithm::MlDsa65,
+            SigningAlgorithm::MlDsa87,
+            SigningAlgorithm::Ed25519
+        ]
+    );
+    let current = || async { keys.load().await.unwrap().current().map(|k| k.algorithm()) };
+    assert_eq!(current().await, Some(SigningAlgorithm::MlDsa65));
+    // The Next key first, then one of the selected algorithm.
+    for expected in [SigningAlgorithm::MlDsa87, SigningAlgorithm::Ed25519] {
+        let _ = jf
+            .rotate_signing_key(&Actor::Host("key-rotation-job"), false)
+            .await
+            .unwrap();
+        assert_eq!(current().await, Some(expected));
+    }
+    assert!(KeyRing::default().current().is_none());
+}
+
 #[test]
 fn a_stored_ml_dsa_key_names_its_algorithm_and_is_written_back_byte_for_byte() {
     let ring: KeyRing = serde_json::from_str(MIXED).unwrap();

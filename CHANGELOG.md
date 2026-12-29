@@ -20,6 +20,9 @@ release has to change.
   the key that signs. Upgrade every instance before selecting ML-DSA on an
   existing key store: from the first ML-DSA key written, an older janiform
   fails to read the ring.
+- `SigningKey::algorithm` says which algorithm a key of the ring signs
+  with, and `KeyRing::current` gives the key that signs now (ADR-0027
+  D122). They, not the setting, say what is in use.
 - `signing_key_store_contract` also keeps a ring with an ML-DSA key in it,
   whose stored form has members an Ed25519 key's does not. A store that
   persists a ring through its `Serialize` and `Deserialize` passes.
