@@ -41,7 +41,9 @@ pub use self::export::{
 /// assertion again. Once a clock reaches `exp` plus this, every clock
 /// within 60 s of it has reached `exp` and refuses the assertion as
 /// expired. It errs the safe way, as the revocation entries' retention
-/// does (`docs/authorization-server.md`, "Revocation").
+/// does (the authorization server guide's [§ Revocation][guide-revocation]).
+///
+/// [guide-revocation]: https://github.com/butterflyskies/janiform/blob/v0.1.0/docs/authorization-server.md#revocation-increment-5
 pub const ASSERTION_KEPT_AFTER_EXP: Duration = crate::bearer::EXP_ALLOWANCE;
 
 /// The most the clocks of instances sharing a store may differ, 60 s (the

@@ -49,18 +49,25 @@
 //!    `/authorize` and `/consent` included.
 //!
 //! Each store is a trait with a memory, SQLite and Postgres version
-//! (`sqlite.rs`, `postgres.rs`). In `docs/authorization-server.md`,
-//! § Host-facing surface shows a host wiring this up, and § Request flows
-//! walks each token flow step by step.
+//! (`sqlite.rs`, `postgres.rs`). In the [authorization server
+//! guide][guide], [§ Host-facing surface][guide-host] shows a host wiring
+//! this up, and [§ Request flows][guide-flows] walks each token flow step
+//! by step.
+//!
+//! [guide]: https://github.com/butterflyskies/janiform/blob/v0.1.0/docs/authorization-server.md
+//! [guide-host]: https://github.com/butterflyskies/janiform/blob/v0.1.0/docs/authorization-server.md#host-facing-surface
+//! [guide-flows]: https://github.com/butterflyskies/janiform/blob/v0.1.0/docs/authorization-server.md#request-flows
 //!
 //! # Decision numbers
 //!
 //! A `Dn` in these docs and in comments (D14, D19a) names a design
-//! decision. D1 to D83 are rows of the table in
-//! `docs/authorization-server.md` § Decisions for review, and ADR-0019
-//! sets out D77 to D83 in full. D84 and later are recorded in the ADRs
-//! under `docs/adr/`, starting with ADR-0020, each under a heading
-//! `### Dn.`.
+//! decision. D1 to D83 are rows of the table in the guide's
+//! [§ Decisions for review][guide-decisions], and ADR-0019 sets out D77
+//! to D83 in full. D84 and later are recorded in [the ADRs][adrs],
+//! starting with ADR-0020, each under a heading `### Dn.`.
+//!
+//! [guide-decisions]: https://github.com/butterflyskies/janiform/blob/v0.1.0/docs/authorization-server.md#decisions-for-review
+//! [adrs]: https://github.com/butterflyskies/janiform/tree/v0.1.0/docs/adr
 
 use std::future::Future;
 use std::pin::Pin;
