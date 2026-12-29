@@ -1067,6 +1067,20 @@ The first public release, on crates.io.
 No release came before this one. These are for a host that built against
 janiform from its repository, before `0.1.0`.
 
+- `Policies::parse` refuses, with `PolicyError::Invalid`, a policy
+  template and a policy with a test a check can never answer (#212;
+  ADR-0007). A check knows the caller, the resource and their
+  attributes, so `resource in Folder::"private"`, `principal in
+  Group::"staff"`, `resource.hasTag("secret")`, and `resource.folder has
+  secret` where `folder` is an entity, were false whatever the folder or
+  group held: a `forbid` that rested on one never applied, and a `permit
+  … unless` allowed the people it named. Give the answer as a fact
+  instead, such as an attribute `sealed` or a set tested with
+  `contains`. A stored set that has such a policy no longer reads
+  (`CheckError::PolicyStore`) until it is replaced, and an export that
+  holds one no longer decodes. Action groups, comparisons (`resource ==
+  Folder::"private"` for that one folder), and `principal in
+  context.readers` for a set of principals are unchanged.
 - With no signing algorithm selected, the first signing key of an empty key
   store is ML-DSA-65, where it was Ed25519 (#266; ADR-0027 D115). In a
   store that holds keys, each keeps its algorithm and a new one takes the

@@ -165,6 +165,11 @@ impl From<&BTreeSet<String>> for FactValue {
 /// from the request a caller sent: a policy that decides on a fact trusts
 /// whoever supplied it.
 ///
+/// A fact can name another entity ([`EntityRef`]) but says nothing more
+/// about it: not its attributes, its tags or its parents. A policy
+/// compares such a reference, and [`Policies::parse`](crate::Policies::parse)
+/// refuses one that looks behind it.
+///
 /// Facts describe the resource, never a principal. Every
 /// `Janiform::Principal` entity in a check is built by janiform alone: the
 /// caller's from the verified issuer and subject, and a resource of that

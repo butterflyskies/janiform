@@ -54,6 +54,29 @@ Several questions follow:
   schema and validates the policies against the schema in strict mode. It
   is the only constructor, so an invalid set never reaches a store. There is
   no schema-less mode.
+- **Only tests a check can answer.** A check gives Cedar the caller, the
+  resource and their attributes: no parents, no tags, and no attributes of
+  another entity a fact names. Cedar answers `in`, `has` and `hasTag`
+  `false`, without an error, when what they ask about is missing, so a
+  `forbid` that rests on one would be accepted and never apply, and a
+  `permit … unless` would allow the people it means to leave out.
+  `Policies::parse` refuses a policy with such a test, `forbid` or
+  `permit`: `resource in Folder::"private"`, `principal in Group::"staff"`,
+  `resource.folder has secret` for a `folder` that is an entity, and any
+  tag test. It also refuses a policy template, since janiform links none.
+  The schema's types decide, never one request's facts, so
+  `principal in context.readers` stands; so do action groups, which the
+  schema supplies, and a comparison of entities. A schema may still declare
+  parents and tags, for other tools that share it. What it declares decides
+  a policy over several resource types: `resource in Folder::"private"`
+  stands as a rule for the folder itself, unless the schema puts anything
+  in a `Folder`, another folder included, which the policy would then
+  miss. `resource == Folder::"private"` always means that one folder. Any other read of a
+  missing attribute is an evaluation error, and an error denies. A later
+  version could let `Facts` supply parents and other entities, and then
+  accept these. Refusing them only later would not work: a store keeps the
+  sources and parses them again, so a set accepted once must stay
+  acceptable.
 - **Principal mapping.** A principal is the Cedar entity
   `Janiform::Principal` with `String` attributes `issuer` and `subject`.
   Janiform adds this type to the host's schema, in its own `Janiform`
@@ -210,6 +233,11 @@ Several questions follow:
 - Hosts write a Cedar schema that refers to `Janiform::Principal`,
   declares nothing in the `Janiform` namespace, and declares its actions
   without a namespace.
+- A host gives a folder's or a group's answer as a fact: an attribute such
+  as `resource.sealed`, or a set it tests with `contains`. A policy that
+  reads the caller through a reference, `resource.owner has subject`,
+  compares first and reads the caller:
+  `resource.owner == principal && principal has subject`.
 - A permission change reaches the next check without a new login.
 - Strict validation catches type, attribute and unknown-action errors before
   a set goes live. Probes show only that the registered scenarios evaluate

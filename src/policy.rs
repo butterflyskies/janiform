@@ -10,6 +10,7 @@ use crate::check::{evaluate, Action, Decision, Facts, Resource, PRINCIPAL_TYPE};
 use crate::principal::Principal;
 use crate::BoxFut;
 
+mod answerable;
 pub(crate) mod contract;
 
 /// The namespace janiform's own Cedar types live in. A host schema refers
@@ -69,11 +70,29 @@ impl Policies {
     /// - [`PolicyError::Syntax`] when the policies do not parse.
     /// - [`PolicyError::Invalid`] when a policy fails strict validation
     ///   against the schema, for example by naming an unknown action or
-    ///   attribute or comparing values of different types.
+    ///   attribute or comparing values of different types; when the set
+    ///   holds a policy template, which nothing links; or when a policy has
+    ///   a test a check can never answer. A check knows the caller, the
+    ///   resource and their attributes, and no parents, tags or other
+    ///   entities, so it refuses `resource in Folder::"private"`,
+    ///   `principal in Group::"staff"`, `resource.hasTag("secret")` and
+    ///   `resource.folder has secret` for a `folder` that is an entity.
+    ///   Cedar would answer each of them `false` without an error, and a
+    ///   `forbid` that rests on one would never apply. A comparison of
+    ///   entities, a set of them (`principal in context.readers`) and an
+    ///   action group are all answered.
     pub fn parse(policy_src: &str, schema_src: &str) -> Result<Self, PolicyError> {
         let schema = schema(schema_src)?;
         let set =
             PolicySet::from_str(policy_src).map_err(|e| PolicyError::Syntax(e.to_string()))?;
+        let mut templates: Vec<String> = set.templates().map(|t| t.id().to_string()).collect();
+        if !templates.is_empty() {
+            templates.sort();
+            return Err(PolicyError::Invalid(format!(
+                "a template applies only once it is linked, which janiform cannot do: `{}`",
+                templates.join("`, `")
+            )));
+        }
         let result = Validator::new(schema.clone()).validate(&set, ValidationMode::Strict);
         if !result.validation_passed() {
             let msg = result
@@ -83,6 +102,7 @@ impl Policies {
                 .join("; ");
             return Err(PolicyError::Invalid(msg));
         }
+        answerable::answerable(&set, &schema, schema_src)?;
         Ok(Self {
             set,
             schema,

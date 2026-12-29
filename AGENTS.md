@@ -330,7 +330,12 @@ here weakens what a refusal, a forged logout or a full table may change.
     `tests/policy_parse.rs`). The `Janiform` namespace and every namespace
     under it are reserved for janiform, and `Policies::parse` refuses a host
     schema that declares anything there (ADR-0007, "Principal mapping";
-    `schema` in `src/policy.rs`).
+    `schema` in `src/policy.rs`). A policy template, and a policy with an
+    `in`, `has` or tag test that needs a parent, a tag or an entity a check
+    does not load, is refused too: Cedar would answer it `false` with no
+    error, and a `forbid` resting on it would never apply (ADR-0007, "Only
+    tests a check can answer"; `src/policy/answerable.rs`;
+    `tests/policy_answerable.rs`).
 29. **Every principal entity in a check is janiform's.** A principal is the
     Cedar entity `Janiform::Principal` with attributes `issuer` and
     `subject`, and its id is the issuer's byte length, `:`, the issuer, then
