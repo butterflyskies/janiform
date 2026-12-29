@@ -201,7 +201,7 @@ async fn an_id_token_signed_with_a_published_ml_dsa_key_is_refused_for_its_algor
             // the token that carries it.
             let error = last("token exchange failed")["error"].clone();
             assert!(
-                error.contains(&format!("unrecognized JSON Web Algorithm `{alg}`")),
+                error.starts_with("the provider's token answer does not parse: Data error"),
                 "{read}: {error}"
             );
             let audited = r

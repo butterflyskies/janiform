@@ -14,14 +14,15 @@ use base64::Engine as _;
 use http::{header, HeaderMap, HeaderValue, StatusCode};
 use openidconnect::core::{
     CoreAuthDisplay, CoreAuthenticationFlow, CoreClaimName, CoreClaimType, CoreClient,
-    CoreClientAuthMethod, CoreGrantType, CoreJsonWebKey, CoreJweContentEncryptionAlgorithm,
-    CoreJweKeyManagementAlgorithm, CoreJwsSigningAlgorithm, CoreResponseMode, CoreResponseType,
-    CoreSubjectIdentifierType,
+    CoreClientAuthMethod, CoreErrorResponseType, CoreGrantType, CoreJsonWebKey,
+    CoreJweContentEncryptionAlgorithm, CoreJweKeyManagementAlgorithm, CoreJwsSigningAlgorithm,
+    CoreResponseMode, CoreResponseType, CoreSubjectIdentifierType,
 };
 use openidconnect::{
-    AdditionalProviderMetadata, AsyncHttpClient, AuthorizationCode, ClientId, ClientSecret,
-    CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, IssuerUrl, Nonce, PkceCodeChallenge,
-    PkceCodeVerifier, ProviderMetadata, RedirectUrl, RequestTokenError, TokenResponse,
+    AdditionalProviderMetadata, AsyncHttpClient, AuthorizationCode, ClaimsVerificationError,
+    ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet,
+    ErrorResponse, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, ProviderMetadata,
+    RedirectUrl, RequestTokenError, SignatureVerificationError, TokenResponse,
 };
 use serde::{Deserialize, Serialize};
 
@@ -504,7 +505,9 @@ impl Oidc {
 }
 
 /// `err` and its sources, joined with `: `, for an error whose text
-/// janiform can vouch for (a provider's, a transport's). Never for a host
+/// janiform can vouch for (a provider's metadata or keys, a transport's).
+/// Never for a token answer, which carries a person's claims
+/// ([`exchange_error`], [`id_token_error`]), nor for a host
 /// backend's error ([`crate::StoreError`], [`crate::GrantStoreError`],
 /// [`crate::KeyStoreError`], [`crate::PolicyStoreError`],
 /// [`crate::AuditError`]): its text is the host's and may carry secrets, so
@@ -518,6 +521,60 @@ pub(crate) fn error_chain(err: &dyn std::error::Error) -> String {
         src = e.source();
     }
     out
+}
+
+/// What went wrong in a failed code exchange. A token answer that does not
+/// parse is told by the kind of error and its place, never by the parser's
+/// own text or path: the text quotes the value it could not read, which can
+/// be a claim of the person signing in, and the path can hold a name the
+/// provider chose.
+fn exchange_error<RE, T>(err: &RequestTokenError<RE, T>) -> String
+where
+    RE: std::error::Error + 'static,
+    T: ErrorResponse + 'static,
+{
+    match err {
+        RequestTokenError::Parse(parse, _) => {
+            let at = parse.inner();
+            format!(
+                "the provider's token answer does not parse: {:?} error, line {} column {}",
+                at.classify(),
+                at.line(),
+                at.column(),
+            )
+        }
+        RequestTokenError::ServerResponse(_) => "the provider answered with an error".into(),
+        // Its text quotes the answer's `Content-Type`.
+        RequestTokenError::Other(_) => "the provider's token answer is empty or not JSON".into(),
+        RequestTokenError::Request(_) => error_chain(err),
+    }
+}
+
+/// Which check an ID token failed, never the error's own text: that quotes
+/// the token's issuer, audience or header, which nobody has vouched for
+/// before its signature is checked.
+fn id_token_error(err: &ClaimsVerificationError) -> &'static str {
+    match err {
+        ClaimsVerificationError::Expired(_) => "expired",
+        ClaimsVerificationError::InvalidIssuer(_) => "issuer",
+        ClaimsVerificationError::InvalidAudience(_) => "audience",
+        ClaimsVerificationError::InvalidNonce(_) => "nonce",
+        ClaimsVerificationError::SignatureVerification(
+            SignatureVerificationError::NoMatchingKey,
+        ) => "no_key",
+        ClaimsVerificationError::SignatureVerification(_) => "signature",
+        ClaimsVerificationError::Unsupported(_) => "unsupported",
+        _ => "other",
+    }
+}
+
+/// A provider's error code, if RFC 6749 section 5.2 defines it, and `other`
+/// if not: any other code is text the provider chose, and may name a person.
+fn known_code(code: &CoreErrorResponseType) -> &str {
+    match code {
+        CoreErrorResponseType::Extension(_) => "other",
+        known => known.as_ref(),
+    }
 }
 
 /// 32 bytes from a CSPRNG, base64url without padding.
@@ -823,11 +880,13 @@ async fn callback(
     {
         Ok(token) => token,
         Err(RequestTokenError::ServerResponse(err)) => {
-            tracing::debug!(error = %err, "token endpoint refused the code");
+            // Not its `error_description`: free text, in which a provider may
+            // name the person signing in.
+            tracing::debug!(error = %known_code(err.error()), "token endpoint refused the code");
             return reject(&oidc, "code_rejected", StatusCode::BAD_REQUEST).await;
         }
         Err(err) => {
-            tracing::warn!(error = %error_chain(&err), "token exchange failed");
+            tracing::warn!(error = %exchange_error(&err), "token exchange failed");
             let decision = oidc
                 .audit(AuditPoint::Callback, Outcome::Error("token_exchange"), None)
                 .await;
@@ -849,7 +908,7 @@ async fn callback(
     {
         Ok(claims) => claims,
         Err(err) => {
-            tracing::debug!(error = %err, "ID token rejected");
+            tracing::debug!(error = id_token_error(&err), "ID token rejected");
             return reject(&oidc, "id_token_invalid", StatusCode::BAD_REQUEST).await;
         }
     };

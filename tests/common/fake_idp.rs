@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use axum::extract::{Query, State};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
@@ -106,6 +107,8 @@ struct Inner {
     /// The header of [`Mode::Good`]'s ID tokens and what signs them, in
     /// place of the signing key ([`FakeIdp::sign_id_tokens`]).
     id_token_signer: Mutex<Option<(Value, Sign)>>,
+    /// What `/token` answers in place of any mode's answer.
+    token_answer: Mutex<Option<(StatusCode, &'static str, String)>>,
     token_time: Mutex<Option<SystemTime>>,
     /// The nonce each issued code was sent with.
     nonces: Mutex<HashMap<String, String>>,
@@ -170,6 +173,7 @@ impl FakeIdp {
             issuer: issuer.clone(),
             mode: Mutex::new(Mode::Good),
             id_token_signer: Mutex::new(None),
+            token_answer: Mutex::new(None),
             token_time: Mutex::new(None),
             nonces: Mutex::new(HashMap::new()),
             codes: AtomicUsize::new(0),
@@ -208,6 +212,11 @@ impl FakeIdp {
 
     pub fn set_mode(&self, mode: Mode) {
         *self.inner.mode.lock().unwrap() = mode;
+    }
+
+    /// Makes `/token` answer exactly this from now on.
+    pub fn answer_token_with(&self, status: StatusCode, content_type: &'static str, body: String) {
+        *self.inner.token_answer.lock().unwrap() = Some((status, content_type, body));
     }
 
     /// Pins ID-token issuance time; expiry remains five minutes later.
@@ -470,6 +479,9 @@ fn form_code(body: &str) -> Option<&str> {
 
 async fn token(State(idp): State<Arc<Inner>>, body: String) -> axum::response::Response {
     idp.token_requests.fetch_add(1, Ordering::SeqCst);
+    if let Some((status, content_type, answer)) = idp.token_answer.lock().unwrap().clone() {
+        return (status, [(CONTENT_TYPE, content_type)], answer).into_response();
+    }
     let mode = *idp.mode.lock().unwrap();
     if mode == Mode::Hang {
         tokio::time::sleep(Duration::from_secs(3600)).await;
