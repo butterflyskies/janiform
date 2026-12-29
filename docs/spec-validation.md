@@ -1,6 +1,7 @@
 # Validating design decisions against the specs they rest on
 
-**Status:** Proposed (janiform#60). Nothing here is built yet. The four
+**Status:** Proposed (janiform#60). The matrix has begun, in
+[`spec-matrix/`](spec-matrix/README.md). The four
 decisions at the end are the maintainer's.
 
 ## Why

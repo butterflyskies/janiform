@@ -17,4 +17,5 @@ design questions.
 | Embedded in a multitenant application, behind its own configuration | not yet written |
 
 [keycloak.md](keycloak.md) covers access tokens from Keycloak that
-janiform refuses with a 401.
+janiform refuses with a 401. [outbound-tls.md](outbound-tls.md) covers
+hybrid key exchange on the TLS connections janiform opens.

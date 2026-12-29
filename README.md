@@ -291,9 +291,12 @@ planned, meaning it is designed or tracked and does not exist on `main`.
 | Pending logins and pending authorizations in the stores: one pending store every instance shares, so no route needs sticky routing | built | #147, ADR-0021 D93, ADR-0024 |
 | Backup: export and import over the store traits (`export`, `import` on the handle), which also moves an instance between backends | built | #109, #128, ADR-0023 |
 | An owner task that refreshes each key set | planned | #50, ADR-0018 |
+| A registered workload authenticating with a SPIFFE JWT-SVID, for client credentials only | built | #96, ADR-0025 |
 | Authorization server, increment 7: certificate-bound tokens | first static-assertion binding slice; certificate authentication and durable public binding deferred | [ADR-0026](docs/adr/0026-certificate-bound-tokens.md) |
 | Signing janiform's own tokens with ML-DSA-65, by default for a new key store, or ML-DSA-87 | built | #256, #266, ADR-0027 |
 | Accepting another issuer's ML-DSA-65 and ML-DSA-87 access tokens at a resource server | built | #257, ADR-0027 |
+| Signing and accepting janiform's own tokens with RS256, which RFC 9068 section 2.1 requires support for | planned | #258 |
+| Hybrid post-quantum key exchange for janiform's outbound HTTPS, preferred by default and required where the host selects it | built | #255, ADR-0028, [outbound TLS](docs/runbooks/outbound-tls.md) |
 | A management API and admin router | planned | #90, ADR-0020 |
 | Every administrative act on the handle names its actor (`Actor`), asserted by the host | built | #143, ADR-0020 D86 |
 
@@ -315,9 +318,10 @@ The repository is public at
 - [`docs/runbooks/`](docs/runbooks/): one runbook per deployment shape,
   starting with
   [several instances on a shared store](docs/runbooks/multi-instance.md).
-- [`docs/spec-matrix/`](docs/spec-matrix/): every normative sentence of
-  the specs janiform rests on, one row each, and
-  [`docs/spec-validation.md`](docs/spec-validation.md), the proposal for
+- [`docs/spec-matrix/`](docs/spec-matrix/): the normative sentences of
+  five specs janiform rests on, one row each. Three of the five are
+  covered only in part so far, and other specs have no table yet.
+  [`docs/spec-validation.md`](docs/spec-validation.md) is the proposal for
   checking decisions against them.
 - [`docs/adr/`](docs/adr/): the design decisions, each with its status:
   accepted, or proposed with what of it is built so far.
@@ -346,9 +350,11 @@ The repository is public at
   - [0012](docs/adr/0012-host-supplied-authorization-server-stores.md):
     authorization-server state lives behind host-supplied stores.
   - [0013](docs/adr/0013-access-token-format-and-audience.md): issued
-    access tokens are RFC 9068 JWTs for exactly one resource.
-  - [0014](docs/adr/0014-signing-key-rotation.md): Ed25519 signing keys,
-    rotated through the key store with overlap.
+    access tokens are RFC 9068 JWTs for exactly one resource. RS256,
+    which that profile requires support for, is still missing (#258).
+  - [0014](docs/adr/0014-signing-key-rotation.md): signing keys rotated
+    through the key store with overlap. ADR-0027 replaces its choice of
+    Ed25519 only.
   - [0015](docs/adr/0015-host-declared-scopes.md): the host declares its
     scopes; janiform ships none.
   - [0016](docs/adr/0016-client-registration-order.md): pre-registered
@@ -374,6 +380,18 @@ The repository is public at
     and pending authorizations in one pending store, with a cap counted
     across the deployment, a lifetime the store enforces, and no start
     on a failed write.
+  - [0025](docs/adr/0025-spiffe-workload-identity.md): a registered
+    workload authenticates with a SPIFFE JWT-SVID, for client credentials
+    only.
+  - [0026](docs/adr/0026-certificate-bound-tokens.md): mutual TLS and
+    certificate-bound access tokens. Its first slice, binding for static
+    clients that use `private_key_jwt`, is built.
+  - [0027](docs/adr/0027-signature-algorithms.md): more than one
+    signature algorithm for janiform's own tokens, with ML-DSA-65 as the
+    default for the first key of an empty store.
+  - [0028](docs/adr/0028-outbound-hybrid-tls.md): hybrid key exchange
+    for the TLS connections janiform opens, preferred by default, with a
+    strict mode for HTTPS.
 - [`docs/operator-stories.md`](docs/operator-stories.md): operator tasks,
   failure and recovery outcomes, and the decisions still needed before
   those outcomes can be promised.

@@ -1014,7 +1014,7 @@ ADR-0014 records this.
   takes the Current key's, so an Ed25519-only ring goes on as it was until
   its host selects ML-DSA. An empty ring, that of a new deployment or of
   one that has issued no token yet, now starts with ML-DSA-65 unless the
-  host selects Ed25519. Before such a ring is first used:
+  host selects another algorithm. Before such a ring is first used:
   - make room for the header. It is at least about 4.8 KB on every request
     and grows with the token's scopes (below), and every proxy on the path
     must accept it;
@@ -1132,8 +1132,8 @@ ADR-0014 records this.
   `base64` are already dependencies.
 - **The signer holds no ring.** Before each signing it reads the ring
   from the store (`load()`): one key store read per issuance, that is per
-  `/token` request that issues a token, and none per bearer validation
-  (D24). `GET {issuer}/jwks` reads it at most once per refresh period
+  `/token` request that issues a token, and not on every bearer validation
+  (D24): janiform's own validator reads it only to reload its copy (below). `GET {issuer}/jwks` reads it at most once per refresh period
   per instance (`jwks_refetch_interval`, at most half the publish lead and half the key ring deadline, at least 1 s), whatever its request rate (janiform#45, above). A failed read fails the request (ADR-0012); there is no cached
   ring to fall back to. So a rotation by any instance, by the clock or by
   the host, reaches every instance's next issuance.

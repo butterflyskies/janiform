@@ -49,9 +49,9 @@
 //!    `/authorize` and `/consent` included.
 //!
 //! Each store is a trait with a memory, SQLite and Postgres version
-//! (`sqlite.rs`, `postgres.rs`). The README's "In outline" shows a host
-//! wiring this up, and `docs/authorization-server.md` § Request flows walks
-//! each token flow step by step.
+//! (`sqlite.rs`, `postgres.rs`). In `docs/authorization-server.md`,
+//! § Host-facing surface shows a host wiring this up, and § Request flows
+//! walks each token flow step by step.
 //!
 //! # Decision numbers
 //!

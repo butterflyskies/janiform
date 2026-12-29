@@ -623,7 +623,7 @@ tests/common/     shared harness: mod.rs (host App, Browser, counting Store),
 tests/*.rs        integration tests, one file per concern (names say which)
 docs/design.md    design direction: concerns, host/janiform split, audit boundary, policy
 docs/authorization-server.md  design for #25 (janiform issues access tokens);
-                  built through increment 5, increment 6 in progress
+                  built through increment 6b, and the first slice of increment 7
 docs/runbooks/    operator and integrator runbooks, one per deployment shape
 docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (proposed, #25);
                   ADR-0019 to ADR-0023 (proposed: the SQLite store, the management
@@ -633,7 +633,10 @@ docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (propose
                   pending store every instance shares, so no route needs
                   sticky routing; the trait, its memory, SQLite and Postgres
                   stores, its contract suite, the model as its oracle, and the
-                  OIDC and authorization routes on it)
+                  OIDC and authorization routes on it); ADR-0025 to ADR-0028
+                  (proposed: SPIFFE JWT-SVID client authentication, built;
+                  certificate-bound tokens, first slice built; more than one
+                  signature algorithm, built; outbound hybrid TLS, built)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),
                   no dependencies and none on janiform; tests/checked.rs runs it
