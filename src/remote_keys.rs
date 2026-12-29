@@ -55,6 +55,12 @@ impl RemoteKeys {
         }
     }
 
+    /// The keys of the key set `body`, as a fetch that is given it reads them.
+    #[cfg(test)]
+    pub(crate) fn of_body(body: &str) -> Self {
+        Self::read(serde_json::from_str(body).unwrap(), body.as_bytes())
+    }
+
     /// The keys openidconnect reads.
     pub(crate) fn core(&self) -> &[CoreJsonWebKey] {
         self.core.keys()
@@ -211,4 +217,45 @@ fn ml_dsa_keys(body: &[u8]) -> Vec<MlDsaKey> {
                 .collect()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use super::ml_dsa_keys;
+    use crate::keys::{KeyState, SigningAlgorithm, SigningKey};
+
+    /// What a JSON value can't say in `tests/remote_ml_dsa.rs`: a key that
+    /// gives a member twice is left out, as openidconnect leaves out one of
+    /// its own, and what follows the set is ignored, as it ignores it.
+    #[test]
+    fn ml_dsa_keys_are_read_from_the_text_openidconnect_reads() {
+        let key = SigningKey::with_algorithm(
+            SigningAlgorithm::MlDsa65,
+            [1; 32],
+            SystemTime::UNIX_EPOCH,
+            KeyState::Next,
+        );
+        let jwk = key.public_jwk().to_string();
+        let members = jwk.strip_prefix('{').unwrap();
+        let kids = |body: String| -> Vec<Option<String>> {
+            let keys = ml_dsa_keys(body.as_bytes());
+            keys.iter().map(|k| k.kid().map(str::to_string)).collect()
+        };
+        let one = vec![Some(key.kid().to_string())];
+        assert_eq!(kids(format!(r#"{{"keys":[{jwk}]}}"#)), one);
+        assert_eq!(kids(format!(r#"{{"keys":[{jwk}]}} trailing"#)), one);
+        for twice in [
+            r#""alg":"ML-DSA-65""#,
+            r#""alg":"ML-DSA-87""#,
+            r#""kid":"x""#,
+            r#""pub":"""#,
+            r#""\u0070ub":"""#,
+        ] {
+            let body = format!(r#"{{"keys":[{{{twice},{members},{jwk}]}}"#);
+            assert_eq!(kids(body), one, "{twice}");
+        }
+        assert_eq!(kids(r#"{"keys":[]}"#.into()), []);
+    }
 }

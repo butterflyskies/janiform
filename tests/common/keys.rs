@@ -1,10 +1,14 @@
-//! RSA and P-256 signing keys for the bearer key selection tests
-//! (ADR-0010), generated in the test, with their published forms.
+//! RSA, P-256 and ML-DSA signing keys for the bearer key selection tests
+//! (ADR-0010, ADR-0027), generated in the test, with their published forms.
 
 #![allow(dead_code)] // each test binary uses a different part of this
 
 use std::sync::OnceLock;
 
+use aws_lc_rs::signature::{
+    KeyPair as _, PqdsaKeyPair, PqdsaSigningAlgorithm, ML_DSA_44_SIGNING, ML_DSA_65_SIGNING,
+    ML_DSA_87_SIGNING,
+};
 use base64::Engine as _;
 use openidconnect::core::{CoreJwsSigningAlgorithm, CoreRsaPrivateSigningKey};
 use openidconnect::{JsonWebKeyId, PrivateSigningKey};
@@ -119,6 +123,64 @@ impl EcKey {
     pub fn es256(&self, input: &[u8]) -> Vec<u8> {
         let sig: p256::ecdsa::Signature = self.key.sign(input);
         sig.to_bytes().to_vec()
+    }
+}
+
+/// A fresh ML-DSA signing key under key id `kid`, which is not its
+/// thumbprint: another issuer names its keys as it likes.
+pub struct MlDsaKey {
+    pair: PqdsaKeyPair,
+    algorithm: &'static PqdsaSigningAlgorithm,
+    alg: &'static str,
+    kid: String,
+}
+
+impl MlDsaKey {
+    /// A key of the algorithm named `alg`.
+    pub fn new(alg: &'static str, kid: &str) -> Self {
+        let algorithm = match alg {
+            "ML-DSA-44" => &ML_DSA_44_SIGNING,
+            "ML-DSA-65" => &ML_DSA_65_SIGNING,
+            "ML-DSA-87" => &ML_DSA_87_SIGNING,
+            other => panic!("{other} is not an ML-DSA algorithm"),
+        };
+        let seed: [u8; 32] = rand::random();
+        Self {
+            pair: PqdsaKeyPair::from_seed(algorithm, &seed).unwrap(),
+            algorithm,
+            alg,
+            kid: kid.into(),
+        }
+    }
+
+    pub fn alg(&self) -> &'static str {
+        self.alg
+    }
+
+    pub fn kid(&self) -> &str {
+        &self.kid
+    }
+
+    /// The public key's bytes.
+    pub fn public(&self) -> &[u8] {
+        self.pair.public_key().as_ref()
+    }
+
+    /// The public JWK (RFC 9964), with no `use`.
+    pub fn jwk(&self) -> Value {
+        json!({
+            "kty": "AKP",
+            "alg": self.alg,
+            "kid": self.kid,
+            "pub": b64(self.public()),
+        })
+    }
+
+    /// The signature of `input`, with the empty context string.
+    pub fn sign(&self, input: &[u8]) -> Vec<u8> {
+        let mut signature = vec![0; self.algorithm.signature_len()];
+        self.pair.sign(input, &mut signature).unwrap();
+        signature
     }
 }
 

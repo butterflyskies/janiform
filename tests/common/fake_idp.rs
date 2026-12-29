@@ -97,9 +97,15 @@ pub const KEYS: usize = 3;
 /// The key id of each signing key.
 pub const KIDS: [&str; KEYS] = [KID, "rotated-1", "rotated-2"];
 
+/// What makes the signature of an ID token.
+type Sign = Box<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
 struct Inner {
     issuer: String,
     mode: Mutex<Mode>,
+    /// The header of [`Mode::Good`]'s ID tokens and what signs them, in
+    /// place of the signing key ([`FakeIdp::sign_id_tokens`]).
+    id_token_signer: Mutex<Option<(Value, Sign)>>,
     token_time: Mutex<Option<SystemTime>>,
     /// The nonce each issued code was sent with.
     nonces: Mutex<HashMap<String, String>>,
@@ -163,6 +169,7 @@ impl FakeIdp {
         let inner = Arc::new(Inner {
             issuer: issuer.clone(),
             mode: Mutex::new(Mode::Good),
+            id_token_signer: Mutex::new(None),
             token_time: Mutex::new(None),
             nonces: Mutex::new(HashMap::new()),
             codes: AtomicUsize::new(0),
@@ -244,6 +251,21 @@ impl FakeIdp {
     /// Signs ID tokens with key `i` from now on.
     pub fn sign_with(&self, i: usize) {
         *self.inner.signer.lock().unwrap() = i;
+    }
+
+    /// Gives the ID tokens of [`Mode::Good`] exactly `header`, and the
+    /// signature `sign` makes, from now on. Their claims stay the same.
+    pub fn sign_id_tokens(
+        &self,
+        header: Value,
+        sign: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+    ) {
+        *self.inner.id_token_signer.lock().unwrap() = Some((header, Box::new(sign)));
+    }
+
+    /// Signs the ID tokens of [`Mode::Good`] with the signing key again.
+    pub fn sign_id_tokens_with_the_signer(&self) {
+        *self.inner.id_token_signer.lock().unwrap() = None;
     }
 
     /// Publishes exactly the keys `keys` at `/jwks` from now on.
@@ -490,6 +512,17 @@ async fn token(State(idp): State<Arc<Inner>>, body: String) -> axum::response::R
     );
     if mode == Mode::WrongKeyType {
         return token_response(es256_under_published_kid(&claims));
+    }
+    if mode == Mode::Good {
+        if let Some((header, sign)) = &*idp.id_token_signer.lock().unwrap() {
+            let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+            let input = format!(
+                "{}.{}",
+                b64(header.to_string().as_bytes()),
+                b64(&serde_json::to_vec(&claims).unwrap()),
+            );
+            return token_response(format!("{input}.{}", b64(&sign(input.as_bytes()))));
+        }
     }
     let signer_index = *idp.signer.lock().unwrap();
     let signer = &idp.keys[signer_index];

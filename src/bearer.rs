@@ -1449,10 +1449,11 @@ mod strict {
     use serde_json::json;
     use sha2::{Digest as _, Sha512};
 
-    use super::{max_remaining, Bearer, Refusal};
+    use super::{max_remaining, parse, remote, verify_with, Bearer, Refusal};
     use crate::clock::{Clock, ManualClock};
     use crate::keys::{KeyState, PublicKey, SigningKey};
     use crate::own_keys::OwnKeys;
+    use crate::remote_keys::RemoteKeys;
     use crate::resource::{check_resource, Challenges, ProtectedResource};
     use crate::scopes::{DefaultScopes, Scopes};
 
@@ -1514,6 +1515,13 @@ mod strict {
             .is_ok()
     }
 
+    /// The signature check an external authorization server's token gets,
+    /// where that server publishes only `key`, on the token `input.sig`.
+    fn external(key: &PublicKey, input: &str, sig: &[u8]) -> Result<(), Refusal> {
+        let keys = RemoteKeys::of_body(&json!({ "keys": [key.jwk()] }).to_string());
+        verify_with(&keys, &parse(&format!("{input}.{}", b64(sig)), remote)?)
+    }
+
     /// Janiform's own validator, holding only `key`, on the token
     /// `input.sig`.
     async fn own(key: PublicKey, input: &str, sig: &[u8]) -> Result<(), Refusal> {
@@ -1551,6 +1559,7 @@ mod strict {
         let input = signing_input(key.kid());
 
         assert!(plain(&key, &input, &sig), "plain verify refuses it");
+        assert_eq!(external(&key, &input, &sig), Ok(()));
         assert_eq!(own(key, &input, &sig).await, Err(Refusal::Signature));
     }
 
@@ -1577,6 +1586,7 @@ mod strict {
         let sig = signature(&IDENTITY, &(k * a));
 
         assert!(plain(&key, &input, &sig), "plain verify refuses it");
+        assert_eq!(external(&key, &input, &sig), Ok(()));
         assert_eq!(own(key, &input, &sig).await, Err(Refusal::Signature));
     }
 
