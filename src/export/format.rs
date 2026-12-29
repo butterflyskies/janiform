@@ -29,7 +29,7 @@ use crate::grants::{
     AssertionRecord, CodeRecord, CodeTombstone, ConsentRecord, GrantExport, GrantId, GrantRecord,
     GrantState, RefreshRecord, Revocation, SubjectGeneration, TokenDigest,
 };
-use crate::keys::{check_shape, KeyRing, KeyState, SigningKey};
+use crate::keys::{check_shape, KeyRing, KeyState, SigningAlgorithm, SigningKey};
 use crate::policy::Policies;
 use crate::principal::{ClientId, IssuerId, SubjectId};
 use crate::session::{SessionDigest, SessionRecord};
@@ -39,7 +39,9 @@ pub(crate) const FORMAT: &str = "janiform-export";
 
 /// The format version this release writes, and the newest it reads. It
 /// rises when what a section holds changes, not with a store's schema.
-pub(crate) const VERSION: u64 = 1;
+/// Version 2 names each signing key's algorithm; in version 1 every key is
+/// Ed25519 (ADR-0027 D117).
+pub(crate) const VERSION: u64 = 2;
 
 /// The largest count a shipped SQL store keeps: a subject's generation, a
 /// grant's, and a subject entry's cutoff are `bigint`s (D103).
@@ -232,7 +234,7 @@ struct Leading {
     version: u64,
 }
 
-/// The header of version 1.
+/// The header, the same in versions 1 and 2.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
@@ -447,11 +449,54 @@ struct RingWire {
 #[serde(deny_unknown_fields)]
 struct KeyWire {
     kid: String,
+    /// On every key of version 2, and on none of version 1.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    alg: Option<AlgorithmWire>,
     created_at: Instant,
     state: KeyStateWire,
     /// Only when the seeds were asked for (D101).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seed: Option<B64>,
+}
+
+/// A key's signature algorithm, by its fully specified name in a JWS (RFC
+/// 9864 for `Ed25519`, RFC 9964 for the others).
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum AlgorithmWire {
+    Ed25519,
+    #[serde(rename = "ML-DSA-65")]
+    MlDsa65,
+    #[serde(rename = "ML-DSA-87")]
+    MlDsa87,
+}
+
+/// An algorithm where one is given: `null` is refused, not read as absent.
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AlgorithmWire>, D::Error> {
+    AlgorithmWire::deserialize(d).map(Some)
+}
+
+impl From<SigningAlgorithm> for AlgorithmWire {
+    fn from(algorithm: SigningAlgorithm) -> Self {
+        match algorithm {
+            SigningAlgorithm::Ed25519 => Self::Ed25519,
+            SigningAlgorithm::MlDsa65 => Self::MlDsa65,
+            SigningAlgorithm::MlDsa87 => Self::MlDsa87,
+        }
+    }
+}
+
+impl From<AlgorithmWire> for SigningAlgorithm {
+    fn from(algorithm: AlgorithmWire) -> Self {
+        match algorithm {
+            AlgorithmWire::Ed25519 => Self::Ed25519,
+            AlgorithmWire::MlDsa65 => Self::MlDsa65,
+            AlgorithmWire::MlDsa87 => Self::MlDsa87,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -650,6 +695,7 @@ fn ring_wire(ring: &Ring) -> RingWire {
             .iter()
             .map(|k| KeyWire {
                 kid: k.kid().to_string(),
+                alg: Some(k.public().algorithm().into()),
                 created_at: k.created_at().into(),
                 state: state_wire(k.state()),
                 seed: Some(B64(*k.seed())),
@@ -659,6 +705,7 @@ fn ring_wire(ring: &Ring) -> RingWire {
             .iter()
             .map(|k| KeyWire {
                 kid: k.kid.clone(),
+                alg: Some(k.algorithm.into()),
                 created_at: k.created_at.into(),
                 state: state_wire(k.state),
                 seed: None,
@@ -734,7 +781,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Export, DecodeError> {
         return Err(count(ExportSection::SigningKeys));
     }
     let signing_keys = match wire.signing_keys {
-        Some(ring) => Some(ring_of(ring, header.signing_key_seeds)?),
+        Some(ring) => Some(ring_of(ring, header.version, header.signing_key_seeds)?),
         None if header.signing_key_seeds => return Err(invalid(ExportSection::SigningKeys)),
         None => None,
     };
@@ -948,9 +995,11 @@ fn grants_of(g: GrantsWire) -> Result<GrantExport, DecodeError> {
 /// The ring of the `signing_keys` section, held to the rules a ring
 /// deserialized from a store is (one Current key, at most one Next, no
 /// key id twice), with keys only at a generation past 0, and with seeds on
-/// every key or on none, as `seeds` says. A seeded key's id must be the
-/// one its seed makes.
-fn ring_of(ring: RingWire, seeds: bool) -> Result<Ring, DecodeError> {
+/// every key or on none, as `seeds` says. A key names its algorithm in
+/// version 2 and does not in version 1, where it is Ed25519; the other way
+/// round it is malformed. A seeded key's id must be the one its algorithm
+/// and seed make.
+fn ring_of(ring: RingWire, version: u64, seeds: bool) -> Result<Ring, DecodeError> {
     const SECTION: ExportSection = ExportSection::SigningKeys;
     let malformed = DecodeError::Malformed {
         part: "signing_keys",
@@ -958,6 +1007,11 @@ fn ring_of(ring: RingWire, seeds: bool) -> Result<Ring, DecodeError> {
     let invalid = DecodeError::Invalid { section: SECTION };
     let mut keys = Vec::with_capacity(ring.keys.len());
     for k in ring.keys {
+        let algorithm = match (version, k.alg) {
+            (1, None) => SigningAlgorithm::Ed25519,
+            (1, Some(_)) | (_, None) => return Err(malformed),
+            (_, Some(alg)) => alg.into(),
+        };
         let created_at = k.created_at.time().ok_or(malformed.clone())?;
         let state = match k.state {
             KeyStateWire::Next => KeyState::Next,
@@ -971,19 +1025,25 @@ fn ring_of(ring: RingWire, seeds: bool) -> Result<Ring, DecodeError> {
         if k.seed.is_some() != seeds {
             return Err(invalid);
         }
-        keys.push((k.kid, created_at, state, k.seed));
+        let key = RingKey {
+            kid: k.kid,
+            algorithm,
+            created_at,
+            state,
+        };
+        keys.push((key, k.seed));
     }
     if !keys.is_empty() && ring.generation == 0 {
         return Err(invalid);
     }
-    check_shape(keys.iter().map(|(kid, _, state, _)| (kid.as_str(), *state)))
+    check_shape(keys.iter().map(|(k, _)| (k.kid.as_str(), k.state)))
         .map_err(|_| invalid.clone())?;
     if seeds {
         let mut signing = Vec::with_capacity(keys.len());
-        for (kid, created_at, state, seed) in keys {
+        for (k, seed) in keys {
             let seed = seed.expect("checked above: every key carries its seed");
-            let key = SigningKey::new(seed.0, created_at, state);
-            if key.kid() != kid {
+            let key = SigningKey::with_algorithm(k.algorithm, seed.0, k.created_at, k.state);
+            if key.kid() != k.kid {
                 return Err(invalid);
             }
             signing.push(key);
@@ -993,14 +1053,7 @@ fn ring_of(ring: RingWire, seeds: bool) -> Result<Ring, DecodeError> {
     } else {
         Ok(Ring::Unseeded {
             generation: ring.generation,
-            keys: keys
-                .into_iter()
-                .map(|(kid, created_at, state, _)| RingKey {
-                    kid,
-                    created_at,
-                    state,
-                })
-                .collect(),
+            keys: keys.into_iter().map(|(k, _)| k).collect(),
         })
     }
 }

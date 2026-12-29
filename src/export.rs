@@ -18,7 +18,7 @@ use crate::audit::{
     Actor, ActorEvidence, AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord,
 };
 use crate::grants::{GrantExport, GrantStoreError, StoreImport};
-use crate::keys::{CompareAndSet, KeyRing, KeyState, KeyStoreError};
+use crate::keys::{CompareAndSet, KeyRing, KeyState, KeyStoreError, SigningAlgorithm};
 use crate::policy::{Policies, PolicyStoreError};
 use crate::session::{SessionRecord, StoreError};
 use crate::Janiform;
@@ -111,7 +111,7 @@ impl std::fmt::Display for ExportSection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contents {
     /// The format version: the one this release writes, for an export it
-    /// made.
+    /// made, or the one the bytes named, for a decoded one.
     pub version: u64,
     /// The janiform version that wrote the export.
     pub janiform_version: String,
@@ -182,11 +182,12 @@ pub(crate) enum Ring {
     Unseeded { generation: u64, keys: Vec<RingKey> },
 }
 
-/// A key of a ring exported without its seed: its id, creation time and
-/// state.
+/// A key of a ring exported without its seed: its id, algorithm, creation
+/// time and state.
 #[derive(Clone)]
 pub(crate) struct RingKey {
     pub(crate) kid: String,
+    pub(crate) algorithm: SigningAlgorithm,
     pub(crate) created_at: SystemTime,
     pub(crate) state: KeyState,
 }
@@ -218,6 +219,7 @@ impl Ring {
                 .iter()
                 .map(|k| RingKey {
                     kid: k.kid().to_string(),
+                    algorithm: k.public().algorithm(),
                     created_at: k.created_at(),
                     state: k.state(),
                 })
@@ -237,6 +239,10 @@ impl Export {
     /// own order. Two exports of one state at one `now` have the same body,
     /// byte for byte, whatever backend wrote them.
     ///
+    /// The bytes are always of version 2, the one this release writes, an
+    /// export decoded from version 1 included. A release that reads version
+    /// 1 alone refuses them (ADR-0027 D117).
+    ///
     /// With the seeds in, the bytes are a secret: they let their holder
     /// sign as the deployment. janiform writes no file and encrypts
     /// nothing; the host keeps them where it keeps the database's backups.
@@ -246,11 +252,12 @@ impl Export {
 
     /// Reads an export [`Export::encode`] wrote, checking, in this order,
     /// before anything is used: the format name, the version (this release
-    /// reads 1), the header, strictly, the body's length and SHA-256, the
-    /// body, strictly, so that a field this release does not know is
+    /// reads 1 and 2), the header, strictly, the body's length and SHA-256,
+    /// the body, strictly, so that a field its version does not have is
     /// refused, the counts against the header, and what each section must
     /// be: every count one every shipped store holds, the ring a valid
-    /// ring, the policies ones [`Policies::parse`] accepts.
+    /// ring, the policies ones [`Policies::parse`] accepts. Every signing
+    /// key of version 1 is Ed25519.
     ///
     /// The digest catches damage and truncation. It is not authentication:
     /// whoever can edit the bytes can compute it again. A host imports only

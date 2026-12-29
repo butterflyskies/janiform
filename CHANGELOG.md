@@ -32,6 +32,11 @@ release has to change.
 
 ### Breaks
 
+- An export is written as format version 2, which names each signing
+  key's algorithm (ADR-0027 D117). Version 1 is still read, each of its
+  keys as Ed25519. A janiform that reads version 1 alone refuses version 2,
+  so going back to one needs an export it took itself.
+
 - PostgreSQL `sslmode=verify-ca` without a rustls provider already installed
   by the host returns the new `PostgresError::VerifyCaProviderMissing`
   before connecting, including on Unix sockets. Use `verify-full`, or
