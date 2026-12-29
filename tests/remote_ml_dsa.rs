@@ -17,6 +17,14 @@
 //!   `an_akp_key_that_is_not_well_formed_is_skipped`;
 //! - a key's `use` ignored (`remote-use-ignored`):
 //!   `an_ml_dsa_key_for_another_use_does_not_verify`;
+//! - its `key_ops` ignored (`remote-key-ops-ignored`):
+//!   `an_ml_dsa_key_whose_key_ops_leave_out_verify_does_not_verify`;
+//! - a `key_ops` of null read as absent (`remote-key-ops-null`), or one that
+//!   gives an operation twice read as if it did not (`remote-key-ops-twice`):
+//!   `an_akp_key_that_is_not_well_formed_is_skipped`;
+//! - a list of a key's values read as the key (`remote-key-from-list`):
+//!   `an_akp_key_that_is_not_well_formed_is_skipped` and
+//!   `a_list_beside_a_key_is_not_a_second_key_at_discovery_or_at_a_refetch`;
 //! - the first of several keys that fit is taken (`remote-first-of-several`):
 //!   `a_token_with_no_kid_verifies_when_one_key_fits_its_alg`;
 //! - discovery (`remote-discovery-core-only`) or a refetch

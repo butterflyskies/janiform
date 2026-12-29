@@ -765,6 +765,26 @@ mutant remote-use-ignored remote_keys.rs \
     's#self\.key_use\.as_ref()\.is_none_or(|u| u\.allows_signature())#self.key_use.as_ref().is_none_or(|u| true || u.allows_signature())#' \
     remote_ml_dsa
 
+# And whatever its `key_ops` hold.
+mutant remote-key-ops-ignored remote_keys.rs \
+    's#o\.contains("verify")#true || o.contains("verify")#' \
+    remote_ml_dsa
+
+# A `key_ops` of null read as absent.
+mutant remote-key-ops-null remote_keys.rs \
+    's#let given = Vec::<String>::deserialize(d)?;#let Some(given) = Option::<Vec<String>>::deserialize(d)? else { return Ok(None) };#' \
+    remote_ml_dsa
+
+# An operation given twice in `key_ops` read as given once.
+mutant remote-key-ops-twice remote_keys.rs \
+    's#if operations\.len() < count {#if false \&\& operations.len() < count {#' \
+    remote_ml_dsa
+
+# A list of an AKP key's values read as the key.
+mutant remote-key-from-list remote_keys.rs \
+    's|MlDsa(#\[serde(deserialize_with = "object")\] Box<MlDsaKey>)|MlDsa(Box<MlDsaKey>)|' \
+    remote_ml_dsa
+
 # A key with the members of an AKP key read as one, whatever its `kty`.
 mutant remote-any-kty remote_keys.rs \
     's#if jwk\.kty != "AKP" {#if jwk.kty.is_empty() {#' \
