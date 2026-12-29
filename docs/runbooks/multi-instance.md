@@ -566,8 +566,11 @@ browser session.
 
 ### A signing key is compromised
 
-`rotate_signing_key(actor, compromised: true)` drops the Current key
-instead of retiring it (D5), and the Next key with it, and writes a
+`rotate_signing_key(actor, compromised: true)` drops every key in the
+ring, the Current key, the Next key and any Retired one, since whoever
+read the key store has all their seeds (D5, ADR-0014). Every token those
+keys signed stops verifying, honest ones included, so clients refresh or
+sign in again. The call writes a
 `RotateSigningKey` record naming `actor` (ADR-0020 D86): outcome `Ok`,
 or `Error` with reason `key_store` or `random` when the call failed. After
 `SigningKeyError::Store` the key may have rotated all the same. A second
@@ -597,17 +600,6 @@ Once it has rotated:
   restarts onto that may keep the old keys indefinitely. Restart it once
   none of those paths lists any key this rotation removed: any `kid` the
   ring in the store no longer holds;
-- **a Retired key still inside its window (one access token lifetime from
-  its retirement) is not dropped, and still verifies** (ADR-0014's open
-  question, janiform#291). Whoever read the key store has its seed too, and
-  can go on forging tokens with it. The call itself drops any whose window
-  has passed, so look at the ring it left (`SigningKeyStore::load`): with no
-  Retired key in it, no second rotation is needed. If any are left, then
-  one access token lifetime after this call, call
-  `rotate_signing_key(actor, compromised: false)`: that write drops them
-  all, and each instance follows at its next ring reload. Tokens signed
-  since keep working. Then restart remote janiform resource servers again,
-  once none of the paths above lists any key that call removed;
 - at an instance's own validator, a token forged with the old key lives at
   most the access token lifetime plus 60 s, whatever `exp` it carries
   (D28, item 4). A remote validator may take the forged `exp` as it is, as

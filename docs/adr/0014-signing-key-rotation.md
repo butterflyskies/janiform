@@ -101,38 +101,31 @@ it are still live.
   whose write loses reloads and uses the ring that won, so two instances
   never sign with two Current keys of different rings.
 - **The host can rotate now.** A new method rotates at once, through the
-  same `replace`. With `compromised`, the Current key is dropped rather
-  than retired, and so is the Next key rather than promoted: a
-  compromise of the store or the signer yields every seed in the ring
-  (design page, threat model), so no key that was Next or Current when
-  the rotation first read the ring signs again, whatever state a
-  concurrent rotation has moved it to, and a new key from the OS random
-  number generator becomes Current with no publish lead (review 2740;
-  proposed, for the maintainer to confirm). Retired keys are kept: they
-  never sign again, but a token forged with a leaked one still
-  verifies. Nothing bounds that by the clock alone. Both published sets
+  same `replace`. With `compromised`, every key in the ring is dropped,
+  whatever its state: a compromise of the store or the signer yields
+  every seed in the ring (design page, threat model). The Current key is
+  not retired, the Next key is not promoted, and a Retired key is not
+  kept for its window. No key from the ring the rotation first read stays
+  in it, whatever state a concurrent rotation has moved it to, and a new
+  key from the OS random number generator becomes Current with no publish
+  lead (review 2740). A signer already holding the old ring can still
+  finish one signature within the signing budget (30 s, below). A
+  key another instance made after that first read did not leak with the
+  ring, and is kept.
+
+  **Decided (janiform#291):** Retired keys are dropped too. A Retired key
+  never signs again at janiform, but whoever holds its seed can sign with
+  it, and a token forged with it verifies for as long as the key is
+  published. The clock alone does not end that: both published sets
   (`KeyRing::published`, and the own validator's copy in
   `src/own_keys.rs`) hold every key in the ring with no time check, and
   an expired Retired key leaves the ring only when the ring is next
-  written: lazy rotation at issuance, or a host rotation. So a leaked
-  Retired key verifies forged tokens until its window has ended **and**
-  something has next written the ring, and after that write at each
-  instance until its copy next reloads: up to `key_ring_deadline` after
-  the completion of the last successful load that returned the ring as
-  it was before the write. That load can complete after the write: the copy's
-  age runs from a load's completion (`src/own_keys.rs`), and the store
-  promises a consistent snapshot, not that it is still current when the
-  load returns (`src/keys.rs`). In increment 1 nothing issues,
-  so without another host rotation that is unbounded. D28's `exp − now`
-  rule bounds the life of each forged token, not how long new ones can
-  be minted. **Open, for the maintainer:** whether to drop the Retired
-  keys at a compromise too, which refuses live tokens they signed; or
-  to drop expired Retired keys by the clock wherever the ring is
-  published and when the validator takes a ring, which would bound a
-  leaked Retired key at its retirement plus the access token lifetime,
-  plus up to `key_ring_deadline` at an instance whose copy took the ring
-  before the key expired (the copy is checked only when it is taken),
-  without refusing live tokens; or to accept the window as it stands.
+  written. The cost is that live tokens the Retired keys signed are
+  refused from each validator's next reload or refresh, as the Current
+  key's are; their clients refresh or sign in again. Dropping expired Retired keys by the clock instead would
+  have kept those tokens, and left the attacker one access token lifetime
+  from the key's retirement.
+
   Tokens the dropped keys signed stop verifying at
   janiform's own validator at its next reload; the call reloads the calling handle's
   validator itself (other instances: Consequences, D28). Because every signing starts from

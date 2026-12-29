@@ -898,12 +898,12 @@ The first public release, on crates.io.
   to Retired; a Retired key is published for at least one access token
   lifetime after its retirement, and is removed at the ring's first write
   after that (an issuance or a rotation), not by the clock.
-  `Janiform::rotate_signing_key(&actor, compromised)` rotates at once. With `compromised` it drops the Current key and the
-  Next key, whose seeds a compromise yields together, and makes a new
-  Current key from the operating system's random number generator, so no
-  key that was Next or Current when it ran signs again; that rule is
-  proposed in ADR-0014, for the maintainer to confirm, and what to do
-  with Retired keys at a compromise is open there. It returns
+  `Janiform::rotate_signing_key(&actor, compromised)` rotates at once. With
+  `compromised` it drops every key in the ring, Current, Next and Retired,
+  whose seeds a compromise yields together, and makes a new Current key from
+  the operating system's random number generator. Honest tokens the dropped
+  keys signed stop verifying too, at each validator's next reload or
+  refresh (ADR-0014, #291). It returns
   `SigningKeyError` on failure.
 - `Scopes::new(entries, DefaultScopes)` declares the host's scopes, with
   `Scope::new(name, description)`, `implies` and `advertised`, and

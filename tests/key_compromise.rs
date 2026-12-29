@@ -100,7 +100,7 @@ async fn status(router: &Router, token: &str) -> StatusCode {
 
 /// The host has rotated with `compromised`; returns the store and a router
 /// guarded by janiform's own resource server. Before the rotation, a token
-/// forged with the Next key is accepted: the Next key is published.
+/// forged with the Next or the Retired key is accepted: both are published.
 async fn after_compromise_rotation() -> (Arc<MemorySigningKeyStore>, Router) {
     let store = Arc::new(MemorySigningKeyStore::default());
     store.replace(0, leaked_ring()).await.unwrap();
@@ -144,6 +144,11 @@ async fn after_compromise_rotation() -> (Arc<MemorySigningKeyStore>, Router) {
         StatusCode::OK,
         "control: before the rotation the Next key verifies"
     );
+    assert_eq!(
+        status(&router, &forged(3, "victim")).await,
+        StatusCode::OK,
+        "control: before the rotation the Retired key verifies"
+    );
     let _ = jf
         .rotate_signing_key(&janiform::Actor::Host("incident-response"), true)
         .await
@@ -170,4 +175,19 @@ async fn a_compromise_rotation_does_not_promote_a_key_from_the_same_ring() {
         StatusCode::UNAUTHORIZED,
         "a token forged with the leaked Next key is accepted"
     );
+}
+
+/// The Retired key (seed 3) leaked with the others and is still inside its
+/// window, so kept in the ring it would verify whatever the attacker signs
+/// with it (#291).
+#[tokio::test]
+async fn a_compromise_rotation_leaves_no_retired_key_that_can_forge() {
+    let (store, router) = after_compromise_rotation().await;
+    assert_eq!(
+        status(&router, &forged(3, "victim")).await,
+        StatusCode::UNAUTHORIZED,
+        "a token forged with the leaked Retired key is accepted"
+    );
+    let ring = store.load().await.unwrap();
+    assert_eq!(ring.keys().len(), 1, "only the new key is left: {ring:?}");
 }

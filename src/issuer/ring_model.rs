@@ -20,8 +20,8 @@
 //!   if there is none;
 //! - the host's routine rotation makes the Next key, or a new key,
 //!   Current, and retires the old Current key; a compromised rotation drops
-//!   the Current and the Next key, whose seeds leaked together, and makes
-//!   a new key Current;
+//!   every key in the ring, Retired ones too, whose seeds leaked together,
+//!   and makes a new key Current;
 //! - a clock that has stepped back makes a key younger, never negative;
 //! - a store that fails changes nothing and signs nothing;
 //! - a new key has the algorithm its instance selects, with none the
@@ -41,6 +41,7 @@
 //! - every Retired key but the newest dropped at a host rotation;
 //! - a compromised rotation that retires the key instead of dropping it;
 //! - a compromised rotation that promotes the Next key;
+//! - a compromised rotation that keeps the Retired keys;
 //! - `age` measured with the wall clock allowed to go negative (a panic or
 //!   a wrapped age on a step back).
 //!
@@ -74,7 +75,7 @@ use crate::clock::{Clock, ManualClock};
 use crate::config::{AuthorizationServerConfig, ProviderConfig};
 use crate::keys::{
     CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningAlgorithm,
-    SigningKeyStore,
+    SigningKey, SigningKeyStore,
 };
 use crate::scopes::{DefaultScopes, Scope, Scopes};
 use crate::BoxFut;
@@ -360,8 +361,8 @@ impl Model {
     /// The host's rotation through `handle`; `None` when the store fails,
     /// otherwise the keys it moved off, none when the ring had no key. A
     /// routine rotation moves off the Current key and promotes the Next
-    /// one; a compromised one moves off both, since the compromise yielded
-    /// both seeds, and makes a new Current key.
+    /// one; a compromised one moves off every key, since the compromise
+    /// yielded every seed, and makes a new Current key.
     fn rotate(&mut self, handle: usize, compromised: bool) -> Option<Vec<usize>> {
         if self.fail {
             return None;
@@ -374,13 +375,7 @@ impl Model {
         self.drop_expired();
         let wall = self.wall;
         let moved_off = if compromised {
-            let leaked: Vec<usize> = self
-                .keys
-                .iter()
-                .filter(|k| matches!(k.state, M::Current(_) | M::Next))
-                .map(|k| k.id)
-                .collect();
-            self.keys.retain(|k| !leaked.contains(&k.id));
+            let leaked: Vec<usize> = self.keys.drain(..).map(|k| k.id).collect();
             self.make(algorithm, M::Current(wall));
             leaked
         } else {
@@ -796,6 +791,42 @@ async fn a_rotation_overtaken_by_another_moves_off_what_it_first_read() {
             assert!(matches!(state(&next), Some(KeyState::Current { .. })));
         }
     }
+}
+
+/// Two compromise rotations at once, as when two people answer one
+/// incident: the one overtaken conflicts, reads again, finds none of the
+/// keys it first read, and keeps the other's ring. The key the other made
+/// did not leak, so it is not dropped, and tokens it has signed go on
+/// verifying.
+#[tokio::test]
+async fn a_compromise_rotation_overtaken_by_another_keeps_the_key_it_made() {
+    let store = Arc::new(TestStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let s = server(store.clone());
+    let first = ring_with_next(&s, &clock).await;
+    let r = s.rotation();
+    let now = clock.now();
+    *store.after_load.lock().unwrap() = Some(Box::new(move |inner| {
+        let ring = super::issue_model::inner_ring(inner);
+        let leaked: Vec<String> = ring.keys().iter().map(|k| k.kid().to_string()).collect();
+        let theirs =
+            crate::keys::drop_compromised(&ring, &leaked, now, &r, || Ok::<_, ()>([90; 32]))
+                .unwrap()
+                .unwrap();
+        inner.set(theirs);
+    }));
+    let got = s.rotate(true, &dyn_clock).await.unwrap().unwrap();
+    assert_eq!(store.conflicts.load(Ordering::SeqCst), 1);
+    assert_eq!(got, store.inner.load().await.unwrap());
+    assert_eq!(got.generation(), first.generation() + 1, "rotated twice");
+    let theirs = SigningKey::with_algorithm(
+        first.current().unwrap().algorithm(),
+        [90; 32],
+        now,
+        KeyState::Current { since: now },
+    );
+    assert_eq!(got.keys(), [theirs], "the key the other made is dropped");
 }
 
 /// The `max-age` `/jwks` would answer with now, which is how a client

@@ -572,9 +572,16 @@ impl Janiform {
     /// Rotates the authorization server's signing key at once, for every
     /// handle that shares its key store: the Next key, or a new key, becomes
     /// Current, and the old Current key is retired, still published for one
-    /// access token lifetime, or with `compromised` dropped, so tokens it
-    /// signed stop verifying (ADR-0014). Every handle sharing the store
-    /// signs with the new key from its next issuance. When the call answers
+    /// access token lifetime (ADR-0014).
+    ///
+    /// With `compromised`, every key in the ring is dropped instead,
+    /// Current, Next and Retired, and a new key becomes Current: whoever
+    /// read the key store has all their seeds. **Every token those keys
+    /// signed stops verifying, honest ones included**, so clients have to
+    /// refresh or sign in again.
+    ///
+    /// Every handle sharing the store signs with the new key from its next
+    /// issuance. When the call answers
     /// `Ok`, this handle's own validators, and the key set its `GET
     /// {issuer}/jwks` serves, take the new ring at once; other instances'
     /// take it at their next reload or refresh, and so do this handle's

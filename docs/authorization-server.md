@@ -1066,9 +1066,8 @@ ADR-0014 records this.
 - **States**: Next (published, not signing; at most one), Current
   (published, signing; exactly one), Retired (published for at least
   `retired_at` + access token lifetime, and removed at the ring's first
-  write after that, not by the clock; ADR-0014 has the open question
-  this raises for a leaked Retired key). The ring has a generation
-  number.
+  write after that, not by the clock; a compromise rotation drops it at
+  once, ADR-0014). The ring has a generation number.
 - **The published key set** (`GET {issuer}/jwks`) holds the public half
   of every Next, Current and Retired key, with `use` `sig`, `alg` and
   `kid`: for an Ed25519 key `kty` `OKP`, `crv` `Ed25519` and `x`, never
@@ -1156,9 +1155,9 @@ ADR-0014 records this.
   Current becomes Retired; expired Retired keys are dropped. Two
   instances racing write one ring; the loser uses the ring that won. The
   host may also rotate at once (`rotate_signing_key(compromised)`, new);
-  with `compromised` the Current key is dropped instead of retired, the
-  Next key is dropped instead of promoted, since a compromise yields
-  both seeds, and a new key becomes Current (ADR-0014).
+  with `compromised` every key in the ring is dropped, Current, Next and
+  Retired, since a compromise yields every seed in it, and a new key
+  becomes Current (ADR-0014).
   Because every signing starts from `load()`, an instance other than the
   one the host called signs with the new key from its next issuance; it
   does not wait for its own clock rule.
@@ -2175,8 +2174,9 @@ that bear on it. A row with no test yet is marked open.
 - **Key compromise.** `rotate_signing_key(actor, compromised)` stops every
   instance signing with the key, and with the Next key that leaked
   beside it, from its next issuance (invariant 10), and
-  stops janiform's validators accepting it at their next reload; remote
-  validators stop at their next refetch.
+  stops janiform's validators accepting either, or a Retired key from the
+  same ring, at their next reload; remote validators stop at their next
+  refetch.
 - **Denial of service, storage.** The pending authorizations are
   bounded, as pending logins are, so a flood at `/authorize` cannot grow
   the pending store past the cap. The cap counts the whole deployment,

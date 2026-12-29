@@ -14,8 +14,8 @@ use crate::clock::Clock;
 use crate::config::{AuthorizationServerConfig, ConfigError, ProviderConfig};
 use crate::grants::{GrantStore, IssuanceBucket, IssuanceLimit, MemoryGrantStore};
 use crate::keys::{
-    drop_compromised, fresh_seed, plan, rotate_away, CompareAndSet, KeyRing, KeyState,
-    KeyStoreError, Rotation, SigningKeyStore,
+    drop_compromised, fresh_seed, plan, rotate_away, CompareAndSet, KeyRing, KeyStoreError,
+    Rotation, SigningKeyStore,
 };
 use crate::own_keys::OwnKeys;
 use crate::published_keys::PublishedKeys;
@@ -430,10 +430,10 @@ impl AuthorizationServer {
 
     /// Rotates away from the key Current now, at once (ADR-0014). Routinely,
     /// the Next key, or a new key, becomes Current, and the old one is
-    /// retired. When `compromised`, the Current and Next keys are both
-    /// dropped, since a compromise yields every seed in the ring, and a new
-    /// key becomes Current. Returns the ring written, or `None` when the
-    /// ring had no key to rotate.
+    /// retired. When `compromised`, every key in the ring first read is
+    /// dropped, Retired ones too, since a compromise yields every seed in
+    /// the ring, and a new key becomes Current (#291). Returns the ring
+    /// written, or `None` when the ring had no key to rotate.
     pub(crate) async fn rotate(
         &self,
         compromised: bool,
@@ -446,12 +446,7 @@ impl AuthorizationServer {
         let Some(from) = first.current().map(|k| k.kid().to_string()) else {
             return Ok(None);
         };
-        let leaked: Vec<String> = first
-            .keys()
-            .iter()
-            .filter(|k| !matches!(k.state(), KeyState::Retired { .. }))
-            .map(|k| k.kid().to_string())
-            .collect();
+        let leaked: Vec<String> = first.keys().iter().map(|k| k.kid().to_string()).collect();
         let mut ring = first;
         for _ in 0..MAX_ATTEMPTS {
             let now = clock.now();

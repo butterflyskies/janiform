@@ -367,14 +367,13 @@ the user's session expired.
 removes and when local and remote validators stop trusting them.
 
 **Current contract:** Signing reads the shared store; validators use bounded
-copies. Compromise rotation removes exposed Current/Next keys, with local
-reload and remote propagation limits. It is not a guarantee of instant
-invalidation at every validator.
+copies. Compromise rotation removes every key in the exposed ring, Current,
+Next and Retired, with local reload and remote propagation limits. It is not
+a guarantee of instant invalidation at every validator.
 
-**Open:** ADR-0014 explicitly leaves treatment of exposed Retired keys
-unsettled. Per-token expiry limits one token's life, not how long a retained
-leaked signing key can mint fresh tokens. Do not label that incident fully
-contained until its actual key-removal and validator coverage are established.
+Per-token expiry limits one token's life, not how long a validator that still
+holds a leaked key accepts fresh forgeries. Do not label the incident fully
+contained until every validator is known to have dropped the old keys.
 
 **Evidence:** [ADR-0014](adr/0014-signing-key-rotation.md),
 [runbook: signing-key compromise](runbooks/multi-instance.md#a-signing-key-is-compromised).

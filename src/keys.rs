@@ -781,16 +781,16 @@ pub(crate) fn rotate_away<E>(
 /// The ring after the host's compromise rotation (ADR-0014), or `None` when
 /// there is nothing left to do.
 ///
-/// `leaked` names the keys that were Next or Current in the ring the
-/// rotation first read. A compromise of the store or of the signer yields
-/// every seed in the ring, so none of them may sign again: each is dropped,
-/// whatever state it has reached since (a concurrent rotation may have
-/// promoted the Next key or retired the Current one), and when no Current
-/// key is left a new key made from `seed` becomes Current, with no publish
-/// lead. A key made after that first read, by another instance, is kept.
-/// Nothing is left to do when the ring holds none of `leaked`. Expired
-/// Retired keys are dropped in any write. As in [`plan`], `seed` is called
-/// only when a key is made, and its error is returned.
+/// `leaked` names every key in the ring the rotation first read. A
+/// compromise of the store or of the signer yields every seed in the ring,
+/// so none of them may sign or verify again, a Retired one included (#291):
+/// each is dropped, whatever state it has reached since (a concurrent
+/// rotation may have promoted the Next key or retired the Current one), and
+/// when no Current key is left a new key made from `seed` becomes Current,
+/// with no publish lead. A key made after that first read, by another
+/// instance, is kept. Nothing is left to do when the ring holds none of
+/// `leaked`. Expired Retired keys are dropped in any write. As in [`plan`],
+/// `seed` is called only when a key is made, and its error is returned.
 pub(crate) fn drop_compromised<E>(
     ring: &KeyRing,
     leaked: &[String],

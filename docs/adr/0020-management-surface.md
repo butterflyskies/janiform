@@ -154,7 +154,7 @@ others extend it (janiform#91, comment 17454).
      generation on every call, so a repeat also revokes what was
      granted since the first. `rotate_signing_key` rotates away from
      whatever key is Current when it runs, and with `compromised`
-     drops Current and Next: a second call drops the key the first one
+     drops every key in the ring: a second call drops the key the first one
      made, and every token signed in between stops verifying.
 
    So an act relative to now is given a named-state form wherever one
