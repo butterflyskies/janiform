@@ -74,8 +74,8 @@ use super::{AuthorizationServer, SigningKeyError};
 use crate::clock::{Clock, ManualClock};
 use crate::config::{AuthorizationServerConfig, ProviderConfig};
 use crate::keys::{
-    CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningAlgorithm,
-    SigningKey, SigningKeyStore,
+    CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, PrivateKey,
+    SigningAlgorithm, SigningKey, SigningKeyStore,
 };
 use crate::scopes::{DefaultScopes, Scope, Scopes};
 use crate::BoxFut;
@@ -210,6 +210,14 @@ pub(crate) fn server_selecting(
         &ProviderConfig::new("https://idp.test", "app", "https://app.test/auth/callback"),
     )
     .unwrap()
+}
+
+/// A generator that yields the key `seed` makes, for a rotation another
+/// instance runs.
+pub(crate) fn seeded(
+    seed: [u8; 32],
+) -> impl FnOnce(SigningAlgorithm) -> Result<PrivateKey, std::convert::Infallible> {
+    move |algorithm| Ok(PrivateKey::from_seed(algorithm, seed))
 }
 
 #[derive(Debug, Clone)]
@@ -762,7 +770,7 @@ async fn a_rotation_overtaken_by_another_moves_off_what_it_first_read() {
         // rotation's first read is in flight.
         *store.after_load.lock().unwrap() = Some(Box::new(move |inner| {
             let ring = super::issue_model::inner_ring(inner);
-            let theirs = crate::keys::rotate_away(&ring, &from, now, &r, || Ok::<_, ()>([90; 32]))
+            let theirs = crate::keys::rotate_away(&ring, &from, now, &r, seeded([90; 32]))
                 .unwrap()
                 .unwrap();
             inner.set(theirs);
@@ -810,10 +818,9 @@ async fn a_compromise_rotation_overtaken_by_another_keeps_the_key_it_made() {
     *store.after_load.lock().unwrap() = Some(Box::new(move |inner| {
         let ring = super::issue_model::inner_ring(inner);
         let leaked: Vec<String> = ring.keys().iter().map(|k| k.kid().to_string()).collect();
-        let theirs =
-            crate::keys::drop_compromised(&ring, &leaked, now, &r, || Ok::<_, ()>([90; 32]))
-                .unwrap()
-                .unwrap();
+        let theirs = crate::keys::drop_compromised(&ring, &leaked, now, &r, seeded([90; 32]))
+            .unwrap()
+            .unwrap();
         inner.set(theirs);
     }));
     let got = s.rotate(true, &dyn_clock).await.unwrap().unwrap();
@@ -933,7 +940,7 @@ async fn a_host_rotation_that_conflicts_ages_its_set_from_the_second_read() {
         });
         *store.after_load.lock().unwrap() = Some(Box::new(move |inner| {
             let ring = super::issue_model::inner_ring(inner);
-            let theirs = crate::keys::rotate_away(&ring, &from, now, &r, || Ok::<_, ()>([91; 32]))
+            let theirs = crate::keys::rotate_away(&ring, &from, now, &r, seeded([91; 32]))
                 .unwrap()
                 .unwrap();
             inner.set(theirs);

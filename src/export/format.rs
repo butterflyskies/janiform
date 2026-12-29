@@ -32,7 +32,7 @@ use crate::grants::{
     AssertionRecord, CodeRecord, CodeTombstone, ConsentRecord, GrantExport, GrantId, GrantRecord,
     GrantState, RefreshRecord, Revocation, SubjectGeneration, TokenDigest,
 };
-use crate::keys::{check_shape, KeyRing, KeyState, SigningAlgorithm, SigningKey};
+use crate::keys::{check_shape, KeyRing, KeyState, PrivateKey, SigningAlgorithm, SigningKey};
 use crate::policy::Policies;
 use crate::principal::{ClientId, IssuerId, SubjectId};
 use crate::session::{SessionDigest, SessionRecord};
@@ -737,7 +737,11 @@ fn ring_wire(ring: &Ring) -> RingWire {
                 alg: Some(k.algorithm().into()),
                 created_at: k.created_at().into(),
                 state: state_wire(k.state()),
-                seed: Some(B64(*k.seed())),
+                seed: match k.private() {
+                    PrivateKey::Ed25519(seed)
+                    | PrivateKey::MlDsa65(seed)
+                    | PrivateKey::MlDsa87(seed) => Some(B64(*seed)),
+                },
             })
             .collect(),
         Ring::Unseeded { keys, .. } => keys
@@ -1081,7 +1085,8 @@ fn ring_of(ring: RingWire, version: u64, seeds: bool) -> Result<Ring, DecodeErro
         let mut signing = Vec::with_capacity(keys.len());
         for (k, seed) in keys {
             let seed = seed.expect("checked above: every key carries its seed");
-            let key = SigningKey::with_algorithm(k.algorithm, seed.0, k.created_at, k.state);
+            let private = PrivateKey::from_seed(k.algorithm, seed.0);
+            let key = SigningKey::from_private(private, k.created_at, k.state);
             if key.kid() != k.kid {
                 return Err(invalid);
             }

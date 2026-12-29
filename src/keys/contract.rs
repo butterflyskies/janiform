@@ -58,7 +58,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    CompareAndSet, KeyRing, KeyState, KeyStoreError, SigningAlgorithm, SigningKey, SigningKeyStore,
+    CompareAndSet, KeyRing, KeyState, KeyStoreError, PrivateKey, SigningKey, SigningKeyStore,
 };
 use crate::grants::contract::{
     join_all, ContractFailure, ContractRun, ContractStores, Reopen, Restart, RESTART_UNSAID,
@@ -225,9 +225,8 @@ fn ring(generation: u64, seed: u8, full: bool) -> KeyRing {
             at(3, 1),
             KeyState::Next,
         ));
-        keys.push(SigningKey::with_algorithm(
-            SigningAlgorithm::MlDsa65,
-            [seed.wrapping_add(2); 32],
+        keys.push(SigningKey::from_private(
+            PrivateKey::MlDsa65([seed.wrapping_add(2); 32]),
             at(0, 999_999_999),
             KeyState::Retired { at: at(4, 5) },
         ));

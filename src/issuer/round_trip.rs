@@ -41,7 +41,7 @@ use super::harness::{
     client, current_key, host, host_selecting, parts, sign, t0, user, Host, Settings, ISSUER,
     RESOURCES, UPSTREAM,
 };
-use super::ring_model::TestStore;
+use super::ring_model::{seeded, TestStore};
 use crate::bearer::Refusal;
 use crate::clock::ManualClock;
 use crate::keys::{KeyState, MemorySigningKeyStore, SigningAlgorithm, SigningKey};
@@ -502,11 +502,10 @@ async fn a_host_rotation_already_moved_off_publishes_the_ring_that_moved() {
     let first = store.inner.load().await.unwrap();
     assert_eq!(h.published_keys().await, first.published());
     let from = first.current().unwrap().kid().to_string();
-    let moved = crate::keys::rotate_away(&first, &from, t0(), &h.server().rotation(), || {
-        Ok::<_, ()>([7; 32])
-    })
-    .unwrap()
-    .unwrap();
+    let r = h.server().rotation();
+    let moved = crate::keys::rotate_away(&first, &from, t0(), &r, seeded([7; 32]))
+        .unwrap()
+        .unwrap();
     let written = moved.clone();
     *store.after_load.lock().unwrap() = Some(Box::new(move |inner| inner.set(written)));
     let _ = h.jf.rotate_signing_key(&ROTATOR, false).await.unwrap();

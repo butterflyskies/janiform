@@ -263,12 +263,71 @@ pub enum KeyState {
     },
 }
 
-/// One signing key of a [`KeyRing`]: its algorithm, its 32-byte seed, when
-/// it was made, and its state. Its `Debug` output never shows the seed.
+/// The private half of a [`SigningKey`], in the form its algorithm keeps it
+/// in, so the two cannot disagree. It has no `Debug`: nothing prints it.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum PrivateKey {
+    /// RFC 8032's 32-byte private key.
+    Ed25519([u8; 32]),
+    /// FIPS 204's 32-byte seed, the one private form RFC 9964 allows
+    /// (section 4).
+    MlDsa65([u8; 32]),
+    /// The same for ML-DSA-87.
+    MlDsa87([u8; 32]),
+}
+
+impl PrivateKey {
+    /// A new key of `algorithm`, from the operating system's random number
+    /// generator (RFC 8725, section 3.5; ADR-0014).
+    pub(crate) fn generate(algorithm: SigningAlgorithm) -> Result<Self, rand::rand_core::OsError> {
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng.try_fill_bytes(&mut seed)?;
+        Ok(Self::from_seed(algorithm, seed))
+    }
+
+    /// The key of `algorithm` whose private form is `seed`.
+    pub(crate) fn from_seed(algorithm: SigningAlgorithm, seed: [u8; 32]) -> Self {
+        match algorithm {
+            SigningAlgorithm::Ed25519 => PrivateKey::Ed25519(seed),
+            SigningAlgorithm::MlDsa65 => PrivateKey::MlDsa65(seed),
+            SigningAlgorithm::MlDsa87 => PrivateKey::MlDsa87(seed),
+        }
+    }
+
+    /// The public half this key derives.
+    fn public(&self) -> PublicMaterial {
+        match self {
+            PrivateKey::Ed25519(seed) => {
+                PublicMaterial::Ed25519(ed25519_dalek::SigningKey::from_bytes(seed).verifying_key())
+            }
+            PrivateKey::MlDsa65(seed) => {
+                PublicMaterial::MlDsa65(ml_dsa_public(&ML_DSA_65_SIGNING, seed))
+            }
+            PrivateKey::MlDsa87(seed) => {
+                PublicMaterial::MlDsa87(ml_dsa_public(&ML_DSA_87_SIGNING, seed))
+            }
+        }
+    }
+
+    /// The signature of `input` with this key.
+    fn sign(&self, input: &[u8]) -> Vec<u8> {
+        match self {
+            PrivateKey::Ed25519(seed) => private_key(seed)
+                .sign(&CoreJwsSigningAlgorithm::EdDsa, input)
+                .expect("an Ed25519 key signs with EdDSA"),
+            PrivateKey::MlDsa65(seed) => sign_ml_dsa(&ML_DSA_65_SIGNING, seed, input),
+            PrivateKey::MlDsa87(seed) => sign_ml_dsa(&ML_DSA_87_SIGNING, seed, input),
+        }
+    }
+}
+
+/// One signing key of a [`KeyRing`]: its algorithm, its private half, when
+/// it was made, and its state. Its `Debug` output never shows the private
+/// half.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "StoredKey", into = "StoredKey")]
 pub struct SigningKey {
-    seed: [u8; 32],
+    private: PrivateKey,
     created_at: SystemTime,
     state: KeyState,
     public: PublicKey,
@@ -328,9 +387,8 @@ impl TryFrom<StoredKey> for SigningKey {
         let seed: [u8; 32] = bytes
             .try_into()
             .map_err(|_| "a key's seed is 32 bytes".to_string())?;
-        Ok(SigningKey::with_algorithm(
-            algorithm,
-            seed,
+        Ok(SigningKey::from_private(
+            PrivateKey::from_seed(algorithm, seed),
             stored.created_at,
             stored.state,
         ))
@@ -339,11 +397,11 @@ impl TryFrom<StoredKey> for SigningKey {
 
 impl From<SigningKey> for StoredKey {
     fn from(key: SigningKey) -> Self {
-        let encoded = b64url(&key.seed);
-        let (alg, seed, ml_dsa_seed) = match key.public.algorithm() {
-            SigningAlgorithm::Ed25519 => (None, Some(encoded), None),
-            ml_dsa @ (SigningAlgorithm::MlDsa65 | SigningAlgorithm::MlDsa87) => {
-                (Some(ml_dsa.name().to_string()), None, Some(encoded))
+        let alg = || Some(key.algorithm().name().to_string());
+        let (alg, seed, ml_dsa_seed) = match &key.private {
+            PrivateKey::Ed25519(seed) => (None, Some(b64url(seed)), None),
+            PrivateKey::MlDsa65(seed) | PrivateKey::MlDsa87(seed) => {
+                (alg(), None, Some(b64url(seed)))
             }
         };
         StoredKey {
@@ -359,35 +417,33 @@ impl From<SigningKey> for StoredKey {
 impl SigningKey {
     /// The Ed25519 key of `seed`.
     pub(crate) fn new(seed: [u8; 32], created_at: SystemTime, state: KeyState) -> Self {
-        Self::with_algorithm(SigningAlgorithm::Ed25519, seed, created_at, state)
+        Self::from_private(PrivateKey::Ed25519(seed), created_at, state)
     }
 
-    /// The key `algorithm` derives from `seed`: RFC 8032's private key for
-    /// Ed25519, and FIPS 204's seed for ML-DSA, the one private form RFC
-    /// 9964 allows (section 4).
+    /// The key whose private half is `private`.
+    pub(crate) fn from_private(
+        private: PrivateKey,
+        created_at: SystemTime,
+        state: KeyState,
+    ) -> Self {
+        let public = PublicKey::new(private.public());
+        Self {
+            private,
+            created_at,
+            state,
+            public,
+        }
+    }
+
+    /// The key of `algorithm` that `seed` makes, for tests.
+    #[cfg(test)]
     pub(crate) fn with_algorithm(
         algorithm: SigningAlgorithm,
         seed: [u8; 32],
         created_at: SystemTime,
         state: KeyState,
     ) -> Self {
-        let public = match algorithm {
-            SigningAlgorithm::Ed25519 => PublicMaterial::Ed25519(
-                ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key(),
-            ),
-            SigningAlgorithm::MlDsa65 => {
-                PublicMaterial::MlDsa65(ml_dsa_public(&ML_DSA_65_SIGNING, &seed))
-            }
-            SigningAlgorithm::MlDsa87 => {
-                PublicMaterial::MlDsa87(ml_dsa_public(&ML_DSA_87_SIGNING, &seed))
-            }
-        };
-        Self {
-            seed,
-            created_at,
-            state,
-            public: PublicKey::new(public),
-        }
+        Self::from_private(PrivateKey::from_seed(algorithm, seed), created_at, state)
     }
 
     /// The key id: the RFC 7638 thumbprint of the public key, base64url.
@@ -423,18 +479,12 @@ impl SigningKey {
 
     /// The signature of `input` with this key, by its own algorithm.
     pub(crate) fn sign(&self, input: &[u8]) -> Vec<u8> {
-        match self.public.algorithm() {
-            SigningAlgorithm::Ed25519 => private_key(&self.seed)
-                .sign(&CoreJwsSigningAlgorithm::EdDsa, input)
-                .expect("an Ed25519 key signs with EdDSA"),
-            SigningAlgorithm::MlDsa65 => sign_ml_dsa(&ML_DSA_65_SIGNING, &self.seed, input),
-            SigningAlgorithm::MlDsa87 => sign_ml_dsa(&ML_DSA_87_SIGNING, &self.seed, input),
-        }
+        self.private.sign(input)
     }
 
-    /// The private seed, for an export that asks for it (ADR-0023 D101).
-    pub(crate) fn seed(&self) -> &[u8; 32] {
-        &self.seed
+    /// The private half, for an export that asks for it (ADR-0023 D101).
+    pub(crate) fn private(&self) -> &PrivateKey {
+        &self.private
     }
 }
 
@@ -691,9 +741,10 @@ fn age(then: SystemTime, now: SystemTime) -> Duration {
 }
 
 /// The ring lazy rotation writes at `now`, or `None` when it has nothing to
-/// change (ADR-0014). `seed` is called only when a key is made, so a ring
-/// that needs no new key never reads the random number generator, and its
-/// error is returned as the plan's.
+/// change (ADR-0014). `make` makes a key of the algorithm it is given. It is
+/// called only when a key is made, so a ring that needs no new key never
+/// reads the random number generator, and its error is returned as the
+/// plan's.
 ///
 /// - An empty ring gains a Current key, with no publish lead.
 /// - Retired keys whose window has passed are dropped.
@@ -710,11 +761,11 @@ pub(crate) fn plan<E>(
     ring: &KeyRing,
     now: SystemTime,
     r: &Rotation,
-    seed: impl FnOnce() -> Result<[u8; 32], E>,
+    make: impl FnOnce(SigningAlgorithm) -> Result<PrivateKey, E>,
 ) -> Result<Option<KeyRing>, E> {
     if ring.keys.is_empty() {
         let state = KeyState::Current { since: now };
-        let first = SigningKey::with_algorithm(r.new_key_algorithm(ring), seed()?, now, state);
+        let first = SigningKey::from_private(make(r.new_key_algorithm(ring))?, now, state);
         return Ok(Some(next_generation(ring, vec![first])));
     }
     let mut keys = unexpired(ring, now, r);
@@ -732,13 +783,8 @@ pub(crate) fn plan<E>(
             changed = true;
         }
         None if current_age >= r.period.saturating_sub(r.lead) => {
-            let algorithm = r.new_key_algorithm(ring);
-            keys.push(SigningKey::with_algorithm(
-                algorithm,
-                seed()?,
-                now,
-                KeyState::Next,
-            ));
+            let private = make(r.new_key_algorithm(ring))?;
+            keys.push(SigningKey::from_private(private, now, KeyState::Next));
             changed = true;
         }
         _ => {}
@@ -750,17 +796,17 @@ pub(crate) fn plan<E>(
 /// `from` (ADR-0014), or `None` when there is nothing left to do.
 ///
 /// When `from` is still Current, the Next key becomes Current, or with no
-/// Next key a new key made from `seed` does, and `from` is retired. When
+/// Next key a new key from `make` does, and `from` is retired. When
 /// `from` is no longer Current, or the ring no longer holds it, another
 /// rotation has already moved off it and nothing is left to do. Expired
-/// Retired keys are dropped in any write. As in [`plan`], `seed` is called
+/// Retired keys are dropped in any write. As in [`plan`], `make` is called
 /// only when a key is made, and its error is returned.
 pub(crate) fn rotate_away<E>(
     ring: &KeyRing,
     from: &str,
     now: SystemTime,
     r: &Rotation,
-    seed: impl FnOnce() -> Result<[u8; 32], E>,
+    make: impl FnOnce(SigningAlgorithm) -> Result<PrivateKey, E>,
 ) -> Result<Option<KeyRing>, E> {
     let Some(held) = ring.keys.iter().find(|k| k.kid() == from) else {
         return Ok(None);
@@ -772,9 +818,8 @@ pub(crate) fn rotate_away<E>(
     retire_current(&mut keys, now);
     match keys.iter_mut().find(|k| k.state == KeyState::Next) {
         Some(next) => next.state = KeyState::Current { since: now },
-        None => keys.push(SigningKey::with_algorithm(
-            r.new_key_algorithm(ring),
-            seed()?,
+        None => keys.push(SigningKey::from_private(
+            make(r.new_key_algorithm(ring))?,
             now,
             KeyState::Current { since: now },
         )),
@@ -786,21 +831,22 @@ pub(crate) fn rotate_away<E>(
 /// there is nothing left to do.
 ///
 /// `leaked` names every key in the ring the rotation first read. A
-/// compromise of the store or of the signer yields every seed in the ring,
-/// so none of them may sign or verify again, a Retired one included (#291):
-/// each is dropped, whatever state it has reached since (a concurrent
-/// rotation may have promoted the Next key or retired the Current one), and
-/// when no Current key is left a new key made from `seed` becomes Current,
-/// with no publish lead. A key made after that first read, by another
-/// instance, is kept. Nothing is left to do when the ring holds none of
-/// `leaked`. Expired Retired keys are dropped in any write. As in [`plan`],
-/// `seed` is called only when a key is made, and its error is returned.
+/// compromise of the store or of the signer yields every private key in the
+/// ring, so none of them may sign or verify again, a Retired one included
+/// (#291): each is dropped, whatever state it has reached since (a
+/// concurrent rotation may have promoted the Next key or retired the Current
+/// one), and when no Current key is left a new key from `make` becomes
+/// Current, with no publish lead. A key made after that first read, by
+/// another instance, is kept. Nothing is left to do when the ring holds none
+/// of `leaked`. Expired Retired keys are dropped in any write. As in
+/// [`plan`], `make` is called only when a key is made, and its error is
+/// returned.
 pub(crate) fn drop_compromised<E>(
     ring: &KeyRing,
     leaked: &[String],
     now: SystemTime,
     r: &Rotation,
-    seed: impl FnOnce() -> Result<[u8; 32], E>,
+    make: impl FnOnce(SigningAlgorithm) -> Result<PrivateKey, E>,
 ) -> Result<Option<KeyRing>, E> {
     let has_leaked = |k: &SigningKey| leaked.iter().any(|kid| kid == k.kid());
     if !ring.keys.iter().any(has_leaked) {
@@ -812,9 +858,8 @@ pub(crate) fn drop_compromised<E>(
         .iter()
         .any(|k| matches!(k.state, KeyState::Current { .. }))
     {
-        keys.push(SigningKey::with_algorithm(
-            r.new_key_algorithm(ring),
-            seed()?,
+        keys.push(SigningKey::from_private(
+            make(r.new_key_algorithm(ring))?,
             now,
             KeyState::Current { since: now },
         ));
@@ -848,14 +893,6 @@ fn next_generation(ring: &KeyRing, keys: Vec<SigningKey>) -> KeyRing {
         generation: ring.generation + 1,
         keys,
     }
-}
-
-/// A fresh 32-byte seed from the operating system's random number
-/// generator (RFC 8725, section 3.5; ADR-0014).
-pub(crate) fn fresh_seed() -> Result<[u8; 32], rand::rand_core::OsError> {
-    let mut seed = [0u8; 32];
-    rand::rngs::OsRng.try_fill_bytes(&mut seed)?;
-    Ok(seed)
 }
 
 /// `seed` as an Ed25519 private key in PKCS#8 PEM: the fixed DER prefix,
@@ -904,7 +941,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::{
-        drop_compromised, ed25519_pem, plan, rotate_away, KeyRing, KeyState, Rotation,
+        drop_compromised, ed25519_pem, plan, rotate_away, KeyRing, KeyState, PrivateKey, Rotation,
         SigningAlgorithm, SigningKey,
     };
 
@@ -1245,9 +1282,9 @@ mod tests {
         }
     }
 
-    /// A generator that yields `seed`.
-    fn given(seed: [u8; 32]) -> impl FnOnce() -> Result<[u8; 32], &'static str> {
-        move || Ok(seed)
+    /// A generator that yields the key `seed` makes.
+    fn given(seed: [u8; 32]) -> impl FnOnce(SigningAlgorithm) -> Result<PrivateKey, &'static str> {
+        move |algorithm| Ok(PrivateKey::from_seed(algorithm, seed))
     }
 
     /// A host rotation reads the generator only when it makes a key: a
@@ -1256,7 +1293,7 @@ mod tests {
     /// with no Next key, or no Current key left, each returns its error.
     #[test]
     fn a_host_rotation_reads_the_generator_only_when_it_makes_a_key() {
-        let failing = || Err::<[u8; 32], &str>("no randomness");
+        let failing = |_: SigningAlgorithm| Err::<PrivateKey, &str>("no randomness");
         let k = |b: u8, state| SigningKey::new([b; 32], t0(), state);
         let current = k(1, KeyState::Current { since: t0() });
         let next = k(2, KeyState::Next);
@@ -1294,7 +1331,7 @@ mod tests {
     /// return `Ok(None)`.
     #[test]
     fn a_host_rotation_with_nothing_to_do_never_reads_the_generator() {
-        let failing = || Err::<[u8; 32], &str>("no randomness");
+        let failing = |_: SigningAlgorithm| Err::<PrivateKey, &str>("no randomness");
         let k = |b: u8, state| SigningKey::new([b; 32], t0(), state);
         let retired = k(1, KeyState::Retired { at: t0() });
         let current = k(2, KeyState::Current { since: t0() });
@@ -1320,7 +1357,7 @@ mod tests {
     /// fails, and a ring that needs one returns the generator's error.
     #[test]
     fn lazy_rotation_reads_the_generator_only_when_it_makes_a_key() {
-        let failing = || Err::<[u8; 32], &str>("no randomness");
+        let failing = |_: SigningAlgorithm| Err::<PrivateKey, &str>("no randomness");
         let current = SigningKey::new([1; 32], t0(), KeyState::Current { since: t0() });
         let ring = KeyRing::checked(1, vec![current]).unwrap();
         assert_eq!(plan(&ring, t0(), &rotation(), failing), Ok(None));
@@ -1337,7 +1374,7 @@ mod tests {
     /// and Current to Retired.
     #[test]
     fn a_promotion_never_reads_the_generator() {
-        let failing = || Err::<[u8; 32], &str>("no randomness");
+        let failing = |_: SigningAlgorithm| Err::<PrivateKey, &str>("no randomness");
         let current = SigningKey::new([1; 32], t0(), KeyState::Current { since: t0() });
         let next = SigningKey::new([2; 32], t0(), KeyState::Next);
         let ring = KeyRing::checked(1, vec![current.clone(), next.clone()]).unwrap();

@@ -14,8 +14,8 @@ use crate::clock::Clock;
 use crate::config::{AuthorizationServerConfig, ConfigError, ProviderConfig};
 use crate::grants::{GrantStore, IssuanceBucket, IssuanceLimit, MemoryGrantStore};
 use crate::keys::{
-    drop_compromised, fresh_seed, plan, rotate_away, CompareAndSet, KeyRing, KeyStoreError,
-    Rotation, SigningKeyStore,
+    drop_compromised, plan, rotate_away, CompareAndSet, KeyRing, KeyStoreError, PrivateKey,
+    Rotation, SigningAlgorithm, SigningKeyStore,
 };
 use crate::own_keys::OwnKeys;
 use crate::published_keys::PublishedKeys;
@@ -398,7 +398,7 @@ impl AuthorizationServer {
             // published by `/jwks`'s next answer (#45). Its age counts from
             // before the read.
             self.published.take(&ring, started);
-            let ring = match plan(&ring, now, &self.rotation(), seed)? {
+            let ring = match plan(&ring, now, &self.rotation(), new_key)? {
                 None => ring,
                 Some(next) => match self
                     .keys
@@ -452,9 +452,9 @@ impl AuthorizationServer {
         for _ in 0..MAX_ATTEMPTS {
             let now = clock.now();
             let planned = if compromised {
-                drop_compromised(&ring, &leaked, now, &self.rotation(), seed)?
+                drop_compromised(&ring, &leaked, now, &self.rotation(), new_key)?
             } else {
-                rotate_away(&ring, &from, now, &self.rotation(), seed)?
+                rotate_away(&ring, &from, now, &self.rotation(), new_key)?
             };
             let Some(next) = planned else {
                 // Another rotation already moved off the key.
@@ -711,8 +711,9 @@ impl AuthorizationServer {
     }
 }
 
-fn seed() -> Result<[u8; 32], SigningKeyError> {
-    fresh_seed().map_err(|e| SigningKeyError::Random(Box::new(e)))
+/// A new private key of `algorithm`.
+fn new_key(algorithm: SigningAlgorithm) -> Result<PrivateKey, SigningKeyError> {
+    PrivateKey::generate(algorithm).map_err(|e| SigningKeyError::Random(Box::new(e)))
 }
 
 /// One second, in nanoseconds.

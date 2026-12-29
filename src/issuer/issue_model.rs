@@ -39,7 +39,7 @@ use proptest::test_runner::TestRunner;
 use serde_json::{json, Map, Value};
 
 use super::oracle;
-use super::ring_model::{server_selecting, TestStore};
+use super::ring_model::{seeded, server_selecting, TestStore};
 use super::{Holder, IssueError, TokenRequest};
 use crate::bearer::{Bearer, Refusal};
 use crate::clock::{Clock, ManualClock};
@@ -406,9 +406,9 @@ async fn a_paused_signer_signs_from_its_snapshot_within_the_budget_and_rereads_p
                     ring = if compromised {
                         let leaked: Vec<String> =
                             ring.keys().iter().map(|k| k.kid().to_string()).collect();
-                        crate::keys::drop_compromised(&ring, &leaked, now, &r, || Ok::<_, ()>(seed))
+                        crate::keys::drop_compromised(&ring, &leaked, now, &r, seeded(seed))
                     } else {
-                        crate::keys::rotate_away(&ring, &from, now, &r, || Ok::<_, ()>(seed))
+                        crate::keys::rotate_away(&ring, &from, now, &r, seeded(seed))
                     }
                     .unwrap()
                     .unwrap();
