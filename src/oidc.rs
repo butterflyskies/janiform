@@ -405,6 +405,7 @@ impl Oidc {
                 reason: e.to_string(),
             })?;
         let http = provider_client(provider, &issuer_url)?;
+        let loaded_at = clock.monotonic();
         let metadata = discover(issuer_url, &http).await?;
         if metadata.token_endpoint().is_none() {
             return Err(OidcError::NoTokenEndpoint);
@@ -421,6 +422,7 @@ impl Oidc {
         let keys = Keys::new(
             metadata.jwks_uri().clone(),
             metadata.jwks().clone(),
+            loaded_at,
             provider.jwks_refetch_interval,
             ClientId::new(provider.client_id.clone()),
             metadata.issuer().clone(),

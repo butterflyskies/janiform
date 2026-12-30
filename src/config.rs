@@ -33,17 +33,47 @@ pub struct ProviderConfig {
     /// instead of holding it open.
     pub request_timeout: Duration,
     /// The least time, on the host clock, between two fetches of the
-    /// provider's signing keys after discovery. A callback whose ID token
-    /// names a key id janiform does not hold fetches the key set again only
-    /// once this much time has passed since the last attempt, failed or not
-    /// (ADR-0008). With an authorization server, it also spaces the reloads
-    /// of janiform's own validator's copy of the key ring (D28) and the
-    /// refreshes of the key set `GET {issuer}/jwks` serves (#45): that
-    /// route reads the key store at most once per this interval, lowered to
-    /// half the key publish lead and half the key ring deadline if longer
-    /// and raised to 1 s if shorter, and is cached by clients for less than
-    /// that.
+    /// provider's signing keys for a key id janiform does not hold. A token
+    /// that names one, at the callback or at a resource server, fetches the
+    /// key set again only once this much time has passed since the last such
+    /// attempt started, failed or not (ADR-0008). With an authorization
+    /// server, it also spaces the reloads of janiform's own validator's copy
+    /// of the key ring (D28) and the refreshes of the key set `GET
+    /// {issuer}/jwks` serves (#45): that route reads the key store at most
+    /// once per this interval, lowered to half the key publish lead and half
+    /// the key ring deadline if longer and raised to 1 s if shorter, and is
+    /// cached by clients for less than that. At a resource server for an
+    /// external provider's tokens it also holds back the next attempt to
+    /// refresh a key set that has reached [`Self::jwks_refresh_age`] after one
+    /// that failed. That is a timer of its own: a refresh and a fetch for an
+    /// unknown key id may come closer together than this. There it is lowered,
+    /// if longer, to half the time between that age and
+    /// [`Self::jwks_deadline`], so that a failed attempt can be tried again
+    /// before the deadline, and raised to 1 s if shorter. With the two ages
+    /// less than 2 s apart, that second may pass the deadline first.
     pub jwks_refetch_interval: Duration,
+    /// How old the provider's key set may get at a resource server before a
+    /// request fetches it again (D28). The age counts on the clock's monotonic
+    /// reading ([`crate::Clock::monotonic`]) from before the last fetch that
+    /// succeeded. The first request at this age fetches, whatever
+    /// [`Self::jwks_refetch_interval`] is. A key the provider withdraws is
+    /// accepted until a set without it comes in, so by other requests while
+    /// that fetch runs too, or until [`Self::jwks_deadline`] passes. When the
+    /// fetch fails, the next attempt waits for that interval. Not read at
+    /// sign-in, nor for janiform's own tokens, whose keys have
+    /// [`AuthorizationServerConfig::with_key_ring_deadline`].
+    pub jwks_refresh_age: Duration,
+    /// How old the provider's key set may get at a resource server before
+    /// every token is refused, until a fetch succeeds (D28): counted as
+    /// [`Self::jwks_refresh_age`] is, and longer than it. A failed fetch
+    /// never resets the age, so this is also how long a provider that can't
+    /// be reached is trusted. After an attempt that failed, the next is
+    /// [`Self::jwks_refetch_interval`] after that one started, even if the
+    /// provider is back and this age passes in between: every token is then
+    /// refused until it. A resource server with no requests for this long has
+    /// made no attempt either, so one failed fetch at its next request is
+    /// enough.
+    pub jwks_deadline: Duration,
 }
 
 /// The default [`ProviderConfig::connect_timeout`].
@@ -52,6 +82,10 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// The default [`ProviderConfig::jwks_refetch_interval`].
 pub const DEFAULT_JWKS_REFETCH_INTERVAL: Duration = Duration::from_secs(60);
+/// The default [`ProviderConfig::jwks_refresh_age`]: 5 minutes (D28).
+pub const DEFAULT_JWKS_REFRESH_AGE: Duration = Duration::from_secs(5 * 60);
+/// The default [`ProviderConfig::jwks_deadline`]: 15 minutes (D28).
+pub const DEFAULT_JWKS_DEADLINE: Duration = Duration::from_secs(15 * 60);
 
 impl ProviderConfig {
     /// A public client (no client secret).
@@ -69,6 +103,8 @@ impl ProviderConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             jwks_refetch_interval: DEFAULT_JWKS_REFETCH_INTERVAL,
+            jwks_refresh_age: DEFAULT_JWKS_REFRESH_AGE,
+            jwks_deadline: DEFAULT_JWKS_DEADLINE,
         }
     }
 
@@ -85,11 +121,32 @@ impl ProviderConfig {
     }
 
     /// Replaces the least time between two fetches of the provider's signing
-    /// keys ([`DEFAULT_JWKS_REFETCH_INTERVAL`] by default). With
-    /// `Duration::ZERO`, every callback that names an unknown key id may
-    /// fetch, one at a time.
+    /// keys for an unknown key id, and, on a timer of its own, between a
+    /// refresh that failed and the next
+    /// ([`DEFAULT_JWKS_REFETCH_INTERVAL`] by default;
+    /// [`Self::jwks_refetch_interval`]). With `Duration::ZERO`, every token
+    /// that names an unknown key id may fetch, one at a time.
     pub fn with_jwks_refetch_interval(mut self, interval: Duration) -> Self {
         self.jwks_refetch_interval = interval;
+        self
+    }
+
+    /// Replaces the age from which a resource server fetches the provider's
+    /// key set again ([`DEFAULT_JWKS_REFRESH_AGE`] by default). Shorter than
+    /// the deadline ([`Self::with_jwks_deadline`]). It alone spaces the
+    /// refreshes that succeed: with `Duration::ZERO`, every request may
+    /// fetch, one at a time, while the provider answers.
+    pub fn with_jwks_refresh_age(mut self, age: Duration) -> Self {
+        self.jwks_refresh_age = age;
+        self
+    }
+
+    /// Replaces the age at which a resource server refuses every token until
+    /// it has fetched the provider's key set again
+    /// ([`DEFAULT_JWKS_DEADLINE`] by default). Longer than the refresh age
+    /// ([`Self::with_jwks_refresh_age`]).
+    pub fn with_jwks_deadline(mut self, deadline: Duration) -> Self {
+        self.jwks_deadline = deadline;
         self
     }
 
@@ -119,6 +176,8 @@ impl std::fmt::Debug for ProviderConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("jwks_refetch_interval", &self.jwks_refetch_interval)
+            .field("jwks_refresh_age", &self.jwks_refresh_age)
+            .field("jwks_deadline", &self.jwks_deadline)
             .finish()
     }
 }
@@ -220,6 +279,11 @@ pub enum ConfigError {
     /// copy was past its deadline, and every own token refused (D28).
     #[error("jwks_refetch_interval must be shorter than half the key ring deadline")]
     RefetchIntervalNotBelowHalfDeadline,
+    /// [`ProviderConfig::jwks_refresh_age`] is not shorter than
+    /// [`ProviderConfig::jwks_deadline`], so a resource server would refuse
+    /// every token before it fetched the provider's keys again (D28).
+    #[error("jwks_refresh_age must be shorter than jwks_deadline")]
+    JwksRefreshAgeNotBelowDeadline,
     /// The authorization server's issuer is not an `https` URL with a host
     /// and no user information, query or fragment (RFC 8414, section 2),
     /// or its text holds a character a URL must encode, such as a space,

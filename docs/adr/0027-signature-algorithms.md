@@ -23,8 +23,8 @@ another issuer's ML-DSA tokens (D118, D119; `src/remote_keys.rs`,
 reads, as it reads them, and the `AKP` keys janiform reads from the same
 response, so an outside issuer's Ed25519 tokens stay on openidconnect's plain
 `verify` (D32). Upstream ID tokens keep openidconnect's set and list. Such a
-server fetches the set again only for an unknown `kid` (ADR-0008); the periodic
-refresh is janiform's own validator's.
+server fetches the set again for an unknown `kid` and once it has reached its
+refresh age (ADR-0008; D28).
 **Built as the default**
 ([#266](https://forgejo.svc.echoes/lacuna/janiform/issues/266)): with the
 setting unset, the first key of an empty ring is `ML-DSA-65` (D115, D116;
@@ -162,8 +162,8 @@ that request. The same holds going back.
 A validator whose cached set already holds the Next key verifies the first token
 that key signs. One whose cached set doesn't, and whose unknown-`kid` refetch is
 on cooldown, refuses that key's tokens until a successful refresh supplies the
-key. Janiform's own validator also refreshes periodically, which can supply it
-before the cooldown ends. Fetching during the lead isn't
+key. Janiform's validators, of its own tokens and of another issuer's, also
+refresh periodically, which can supply it before the cooldown ends. Fetching during the lead isn't
 proof of holding it: an instance's `/jwks` snapshot can predate a Next key that
 another instance has just made (Syne). That is ADR-0014's existing limit, and a
 new algorithm doesn't change it.

@@ -17,6 +17,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::bearer::{rs_for, Rs, RESOURCE, T0, USER};
 use common::fake_idp::{By, FakeIdp, KIDS};
 use common::keys::{compact, EcKey, RsaKey};
@@ -243,6 +245,26 @@ async fn a_kid_held_twice_by_keys_of_one_type_is_refused() {
         .idp
         .mint(&single.header(), &claims(&single), By::Signer);
     single.accepted(single.bearer(&token).await, USER);
+}
+
+/// The provider withdraws a key and no token ever names a `kid` the held set
+/// lacks. The set's age brings the new one in all the same: the withdrawn
+/// key verifies until the refresh age, 5 minutes, and not from it (D28).
+#[tokio::test]
+async fn a_withdrawn_key_stops_verifying_in_bounded_time() {
+    let rs = rs_for(FakeIdp::start().await, |p| p).await;
+    let mut c = claims(&rs);
+    c["exp"] = json!(T0 + 100_000);
+    let withdrawn = rs.idp.mint(&header("EdDSA", Some(KIDS[0])), &c, By::Key(0));
+    let kept = rs.idp.mint(&header("EdDSA", Some(KIDS[1])), &c, By::Key(1));
+    rs.idp.publish(&[1]);
+    rs.clock.advance(Duration::from_secs(299));
+    rs.accepted(rs.bearer(&withdrawn).await, USER);
+    assert_eq!(rs.idp.jwks_requests(), 1, "discovery's alone");
+    rs.clock.advance(Duration::from_secs(1));
+    assert_eq!(rs.bearer(&withdrawn).await, REFUSED);
+    // The same claims under the key still published are accepted.
+    rs.accepted(rs.bearer(&kept).await, USER);
 }
 
 #[tokio::test]

@@ -112,3 +112,42 @@ fn the_jwks_refetch_interval_defaults_to_a_minute_and_can_be_set() {
     let p = p.with_jwks_refetch_interval(Duration::from_secs(5));
     assert_eq!(p.jwks_refetch_interval, Duration::from_secs(5));
 }
+
+#[test]
+fn the_key_set_ages_default_to_5_and_15_minutes_and_can_be_set() {
+    let p = ProviderConfig::new("https://idp.test", "app", "https://app.test/callback");
+    assert_eq!(p.jwks_refresh_age, Duration::from_secs(300));
+    assert_eq!(p.jwks_refresh_age, janiform::DEFAULT_JWKS_REFRESH_AGE);
+    assert_eq!(p.jwks_deadline, Duration::from_secs(900));
+    assert_eq!(p.jwks_deadline, janiform::DEFAULT_JWKS_DEADLINE);
+    let p = p
+        .with_jwks_refresh_age(Duration::from_secs(7))
+        .with_jwks_deadline(Duration::from_secs(8));
+    assert_eq!(p.jwks_refresh_age, Duration::from_secs(7));
+    assert_eq!(p.jwks_deadline, Duration::from_secs(8));
+    let shown = format!("{p:?}");
+    assert!(shown.contains("jwks_refresh_age: 7s"), "{shown}");
+    assert!(shown.contains("jwks_deadline: 8s"), "{shown}");
+}
+
+#[test]
+fn a_key_set_deadline_not_longer_than_the_refresh_age_is_rejected() {
+    let with = |refresh, deadline| {
+        let mut cfg = config(Duration::from_secs(3600));
+        cfg.provider = cfg
+            .provider
+            .with_jwks_refresh_age(refresh)
+            .with_jwks_deadline(deadline);
+        build(cfg, AuditMode::DiagnosticOnly).err()
+    };
+    let age = Duration::from_secs(60);
+    let nano = Duration::from_nanos(1);
+    for deadline in [Duration::ZERO, age - nano, age] {
+        assert_eq!(
+            with(age, deadline),
+            Some(ConfigError::JwksRefreshAgeNotBelowDeadline),
+            "{deadline:?}"
+        );
+    }
+    assert_eq!(with(age, age + nano), None);
+}

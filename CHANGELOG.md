@@ -12,6 +12,27 @@ The first public release, on crates.io.
 
 ### Added
 
+- A resource server that checks another issuer's tokens puts an age limit on
+  that issuer's keys (#292; D28), so a key the issuer withdraws stops being
+  accepted with no restart. From `ProviderConfig::jwks_refresh_age` (5
+  minutes; `with_jwks_refresh_age`, `DEFAULT_JWKS_REFRESH_AGE`) a request
+  fetches the keys again. At `ProviderConfig::jwks_deadline` (15 minutes;
+  `with_jwks_deadline`, `DEFAULT_JWKS_DEADLINE`) every token is refused with
+  401, tagged `stale_keys`, until a fetch succeeds. The age counts on
+  `Clock::monotonic` from before the last fetch that succeeded, and a failed
+  fetch never resets it. One request fetches; others whose key is known
+  don't wait for it. Sign-in has no age limit.
+- Past that deadline, requests wait for a fetch that is running, so a burst
+  after an idle spell is not refused. Attempts to refresh are held back only
+  after one that failed: by `ProviderConfig::jwks_refetch_interval`, at most
+  half the time between the two ages and at least 1 s. A server that was idle
+  for the whole deadline has made no attempt in it, so one failed fetch then
+  refuses every token until the next attempt.
+- A fetch of a provider's keys goes on when the request that started it is
+  dropped, at a resource server and at sign-in (#292), so a client that
+  disconnects can't keep new keys out. It runs in a tokio task, for at most
+  `ProviderConfig::request_timeout`. tokio's `rt` feature is now declared;
+  `reqwest` already turned it on.
 - `VerifiedPrincipal::client` gives the client the request's bearer token
   was issued to, so a policy can tell a person from an app acting for them
   (ADR-0017, amended). It is a `TokenClient`: the token's `issuer()` and the
@@ -1010,14 +1031,15 @@ The first public release, on crates.io.
   added after it, or the subtree's fallback, is not guarded. Placed
   outside `layer()`, it refuses every request. See ADR-0009.
 - The callback refetches the provider's signing keys when an ID token's
-  header names a key id the cached set lacks and its unverified claims
-  could pass, so a key rotation at the provider needs no restart.
-  The fetched set replaces the cached one. Fetches run one at a time, at
-  most once per `ProviderConfig::jwks_refetch_interval` on the host clock
-  (default `DEFAULT_JWKS_REFETCH_INTERVAL`, 60 s; set with
-  `ProviderConfig::with_jwks_refetch_interval`), and each emits a
-  `tracing` info event, "signing key set refetched", with its outcome and
-  key counts. Refusals keep the `id_token_invalid` tag. See ADR-0008.
+  header names a key id the cached set lacks and its unverified claims could
+  pass, so a key rotation at the provider needs no restart. The fetched set
+  replaces the cached one. Fetches run one at a time, at most once per
+  `ProviderConfig::jwks_refetch_interval` on the host clock (default
+  `DEFAULT_JWKS_REFETCH_INTERVAL`, 60 s; set with
+  `ProviderConfig::with_jwks_refetch_interval`), and each emits a `tracing`
+  event, "signing key set refetched", with its outcome and key counts, at
+  `info`, or at `warn` when it failed. Refusals keep the `id_token_invalid`
+  tag. See ADR-0008.
 - `Janiform::check(&caller, &action, &resource, &facts)` evaluates the
   host's Cedar policies and returns `Checked` with `Decision::Allow` or
   `Decision::Deny`; the host enforces it. Any policy evaluation error makes
@@ -1671,6 +1693,14 @@ janiform from its repository, before `0.1.0`.
   `IssuerIsUpstream`, `NoResource` and `InvalidResource`. `ConfigError`
   is no longer `#[non_exhaustive]` (above), so a host that matches it
   exhaustively adds these arms.
+- `ProviderConfig` gains `jwks_refresh_age` and `jwks_deadline` (#292). A
+  host that builds it with a struct literal adds both;
+  `ProviderConfig::new` sets the defaults. `Janiform::new` refuses a refresh
+  age that is not shorter than the deadline, with the new
+  `ConfigError::JwksRefreshAgeNotBelowDeadline`, which a host that matches
+  `ConfigError` exhaustively adds. A resource server now refuses every token
+  while its last successful fetch of the issuer's keys is 15 minutes old or
+  more. After an idle spell that long, one failed fetch is enough.
 - `with_authorization_server` refuses a
   `ProviderConfig::jwks_refetch_interval` that is not shorter than half
   the key ring deadline (`ConfigError::RefetchIntervalNotBelowHalfDeadline`):

@@ -324,11 +324,11 @@ from the code shape this decision:
     may run beside a request's today. Its ring goes through the same
     `take`.
 
-  `KeySet::refresh` (`src/jwks.rs`) keeps ADR-0008's shape: a dropped
-  callback still spends its interval there, which ADR-0008 accepts
-  (see Open). The signer's and the rotation's awaits are unchanged: a
-  cancelled signing after a committed `replace` leaves that ring
-  untaken until the next refresh, and spends no interval.
+  `KeySet` (`src/jwks.rs`) keeps ADR-0008's shape: each fetch runs in a
+  task of its own, which a dropped request does not stop (see Open). The
+  signer's and the rotation's awaits are unchanged: a cancelled signing
+  after a committed `replace` leaves that ring untaken until the next
+  refresh, and spends no interval.
 - **Starting.** The host starts the owners once per handle, after
   `with_authorization_server`:
   `Janiform::start_key_owners(&self) -> Result<KeyOwners, KeyOwnersError>`.
@@ -558,7 +558,7 @@ from the code shape this decision:
   - Whether a stopped handle may be started again, or a start is once per handle.
   - Whether an owner that panicked in its own loop should restart, and how often without a timer; the draft does not restart it.
   - Whether D5's clause "there is no background task (ADR-0008 rejected one in a library)" in ADR-0014 is amended to say the owners are started by the host and never rotate.
-  - Whether `KeySet` (`src/jwks.rs`, the provider's key set) moves to an owner too, now or with D28's external deadline; ADR-0008 accepts its cancelled-callback cost today.
+  - Whether `KeySet` (`src/jwks.rs`, the provider's key set) moves to an owner too, now or with D28's external deadline. Note (janiform#292): that deadline is built, without an owner. Each fetch runs in a task of its own (ADR-0008), which settles the cancelled request's cost: the fetch goes on. It doesn't settle what an owner would give beside that: a stop the host controls, a status to read, and the host's agreement to janiform spawning.
   - Whether the status should carry the last error value, not only its kind.
 
 ## Alternatives considered

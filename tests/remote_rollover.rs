@@ -258,12 +258,15 @@ async fn rollover(from: SigningAlgorithm, to: SigningAlgorithm, old_alg: &str, n
     for reader in [&direct, &warm, &cold] {
         assert_eq!(s.check(reader, &old).await, StatusCode::OK);
     }
+    // The sets of `direct` and `warm` are 308 s old here, past the 300 s
+    // refresh age (D28), and that of `cold` 268 s.
+    assert_eq!(s.count(), 8, "one refresh each for the two older sets");
     s.clock.advance(Duration::from_secs(1));
     for reader in [&direct, &warm, &cold] {
         assert_eq!(s.check(reader, &old).await, StatusCode::UNAUTHORIZED);
         assert_eq!(s.check(reader, &new).await, StatusCode::OK);
     }
-    assert_eq!(s.count(), 6);
+    assert_eq!(s.count(), 8);
 }
 
 fn probe(name: &str, from: SigningAlgorithm, to: SigningAlgorithm, old_alg: &str, new_alg: &str) {

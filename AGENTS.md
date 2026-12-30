@@ -392,8 +392,9 @@ here weakens what a refusal, a forged logout or a full table may change.
 
 ### 2.6 Signing keys (ADR-0008)
 
-33. **Signing keys are refetched only for an unknown header `kid`, and a
-    refetch replaces them.** The callback fetches the provider's key set
+33. **At sign-in, signing keys are refetched only for an unknown header
+    `kid`, and a refetch replaces them.** (A resource server also refetches
+    them by age: 34.) The callback fetches the provider's key set
     again only when the ID token's header names a `kid` the cached set
     lacks, never on the error variant, and only after the token's
     algorithm and unverified issuer, audience, expiry and nonce pass a
@@ -401,11 +402,12 @@ here weakens what a refusal, a forged logout or a full table may change.
     go to the discovered `jwks_uri` with the provider client, at most one
     per `ProviderConfig::jwks_refetch_interval` (default 60 s) on the host
     clock, failed or not, one at a time under a `tokio::sync::Mutex`, and
-    each attempt is stamped before it is awaited. The fetched set replaces
-    the cached one. Verification is retried once, refusals keep
-    `id_token_invalid`, and the refetch's `tracing` info event carries the
-    outcome and key counts, never a key id. It is not an audit point
-    (`src/jwks.rs`; `tests/oidc_jwks_refresh.rs`).
+    each attempt is stamped before it starts. A fetch runs in a task of its
+    own, so a dropped request does not stop it. The fetched set replaces the
+    cached one. Verification is retried once, refusals keep
+    `id_token_invalid`, and the refetch's `tracing` event (`info`, or `warn`
+    when it fails) carries the outcome and key counts, never a key id. It is
+    not an audit point (`src/jwks.rs`; `tests/oidc_jwks_refresh.rs`).
 
 ### 2.7 Bearer access tokens (ADR-0010)
 
@@ -427,7 +429,16 @@ See ADR-0026 for rollout, refresh and replay ordering.
     name an algorithm in `ASYMMETRIC_ALGS`, `ML-DSA-65` or `ML-DSA-87`, and
     exactly one published key must fit it, its own algorithm included, and
     verify its signature, refetched on an unknown `kid`
-    under ADR-0008's rules. For one of janiform's own tokens the key comes
+    under ADR-0008's rules. That key set also has an age (D28), counted on
+    `Clock::monotonic` from before the last fetch that succeeded: from
+    `ProviderConfig::jwks_refresh_age` (5 min) one request refetches it, on
+    a stamp of its own, which any successful fetch clears (the
+    unknown-`kid` one stays), and at
+    `ProviderConfig::jwks_deadline` (15 min) every token is refused until a
+    fetch succeeds. A failed fetch never resets the age. Within the deadline a
+    request whose key is known never waits for another's fetch; past it, it
+    does, and then fetches nothing itself, however that one ended
+    (`KeySet::fresh` in `src/jwks.rs`; `tests/bearer_key_age.rs`). For one of janiform's own tokens the key comes
     first: it is the ring's key with the token's `kid`, which must be
     there, and the token's `alg` must be one that key accepts, `EdDSA` or
     `Ed25519` for an Ed25519 key, its algorithm's own name for an ML-DSA
@@ -601,13 +612,15 @@ src/published_keys.rs  PublishedKeys: the snapshot /jwks serves, refreshed at mo
                   key ring deadline and the lead, and its Cache-Control max-age
                   (#45)
 src/config.rs     Config, ProviderConfig (with_secret, with_timeouts,
-                  with_jwks_refetch_interval; secret redacted in Debug), ConfigError,
-                  default timeouts and refetch interval; AuthorizationServerConfig
+                  with_jwks_refetch_interval, with_jwks_refresh_age,
+                  with_jwks_deadline; secret redacted in Debug), ConfigError,
+                  their defaults; AuthorizationServerConfig
                   and its defaults
 src/audit.rs      AuditMode, AuditPoint, AuditOutcome, AuditRecord, AuditSink,
                   OnAuditFailure, OnFail, AuditError
 src/jwks.rs       KeySet: the cached signing key set (ArcSwap) and its refetch on an
-                  unknown header kid (ADR-0008); Keys: ID token verification over it
+                  unknown header kid (ADR-0008), and for bearer tokens its age
+                  limit (D28); Keys: ID token verification over it
 src/remote_keys.rs  RemoteKeys: the KeySet of an external server's bearer tokens,
                   openidconnect's keys and the ML-DSA ones it can't read, from one
                   response (ADR-0027 D119)
@@ -695,8 +708,10 @@ CHANGELOG.md      public API changes, newest first, with a Breaks section
   `Result<Self, ConfigError>`. Optional settings arrive as consuming
   `with_*` methods with defaults: `Janiform::with_clock` (default
   `SystemClock`, ADR-0004), `ProviderConfig::with_secret`,
-  `ProviderConfig::with_timeouts` and
-  `ProviderConfig::with_jwks_refetch_interval` (default 60 s, ADR-0008)
+  `ProviderConfig::with_timeouts`,
+  `ProviderConfig::with_jwks_refetch_interval` (default 60 s, ADR-0008),
+  `ProviderConfig::with_jwks_refresh_age` (default 5 min, D28) and
+  `ProviderConfig::with_jwks_deadline` (default 15 min, D28)
   (`src/config.rs`).
   `Janiform::with_policies` has no default store: without it, `check`
   returns `CheckError::NotConfigured` (`src/check.rs`; ADR-0007).
@@ -923,9 +938,9 @@ cargo deny check                                      # advisories, bans, licens
 - `tokio` is a normal dependency with the `sync`, `time` and `rt`
   features only: `sync` for the key refresh mutex (ADR-0008) and the
   key set owners' ask and answer, `time` for the revocation list's poll
-  (#71), `rt` to spawn and abort the key set owners that the host
-  starts and stops (ADR-0018; `rt` enters `Cargo.toml` with the code
-  that spawns them). `tokio` already reaches hosts through `reqwest`,
+  (#71), `rt` for the task a provider's key set is fetched in (ADR-0008)
+  and, once built, to spawn and abort the key set owners that the host
+  starts and stops (ADR-0018). `tokio` already reaches hosts through `reqwest`,
   and axum's `tokio` feature
   stays dev-only (ADR-0008). Do not widen its features in
   `[dependencies]` beyond these without an ADR. The SQL features' sqlx
@@ -989,8 +1004,10 @@ review. An agent should not decide that question alone.
   (`src/oidc.rs`; ADR-0006).
 - The pending-login bound and the provider timeouts (ADR-0005).
 - Signing key refresh: the header-kid trigger, the unverified-claims
-  precheck, the interval and its stamp before the fetch, the lock, and
-  replacing the set (`src/jwks.rs`; ADR-0008).
+  precheck, the interval and its stamp before the fetch, the lock, the
+  task that holds it until the fetch ends, and replacing the set (`src/jwks.rs`; ADR-0008). For bearer tokens, the set's
+  age: where it counts from, its monotonic reading, the separate stamps and
+  the refusal at the deadline (D28).
 - Bearer validation: the header read, the algorithm list and `typ`
   check, key selection, the order of the claim checks, the removal of the
   `Authorization` header, and what is logged (`src/bearer.rs`, `src/layer.rs`;

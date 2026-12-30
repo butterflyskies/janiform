@@ -136,9 +136,10 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
     AuthorizationServerConfig, Config, ConfigError, ProviderConfig, StaleRevocations,
     DEFAULT_ACCESS_TOKEN_TTL, DEFAULT_CLIENT_SHARE, DEFAULT_CONNECT_TIMEOUT, DEFAULT_GRANT_TTL,
-    DEFAULT_ISSUANCE_CAPACITY, DEFAULT_ISSUANCE_RATE, DEFAULT_JWKS_REFETCH_INTERVAL,
-    DEFAULT_KEY_PUBLISH_LEAD, DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD,
-    DEFAULT_REFRESH_TOKEN_TTL, DEFAULT_REQUEST_TIMEOUT, DEFAULT_REVOCATION_MAX_AGE,
+    DEFAULT_ISSUANCE_CAPACITY, DEFAULT_ISSUANCE_RATE, DEFAULT_JWKS_DEADLINE,
+    DEFAULT_JWKS_REFETCH_INTERVAL, DEFAULT_JWKS_REFRESH_AGE, DEFAULT_KEY_PUBLISH_LEAD,
+    DEFAULT_KEY_RING_DEADLINE, DEFAULT_KEY_ROTATION_PERIOD, DEFAULT_REFRESH_TOKEN_TTL,
+    DEFAULT_REQUEST_TIMEOUT, DEFAULT_REVOCATION_MAX_AGE,
 };
 pub use consent::{
     ClientRegistration, ConsentRenderer, ConsentScope, ConsentView, AUTHORIZE_COOKIE,
@@ -248,7 +249,10 @@ impl Janiform {
     /// [`ConfigError::ZeroSessionTtl`] when `cfg.session_ttl` is zero;
     /// [`ConfigError::SessionTtlBelowOneSecond`] when it is any other
     /// time below one second; [`ConfigError::DurationTooLong`] when it is
-    /// more than 2^52 seconds.
+    /// more than 2^52 seconds;
+    /// [`ConfigError::JwksRefreshAgeNotBelowDeadline`] when the provider's
+    /// [`ProviderConfig::jwks_refresh_age`] is not shorter than its
+    /// [`ProviderConfig::jwks_deadline`].
     pub fn new(
         cfg: Config,
         sessions: Arc<dyn SessionStore>,
@@ -265,6 +269,9 @@ impl Janiform {
             return Err(ConfigError::DurationTooLong {
                 setting: "session_ttl",
             });
+        }
+        if cfg.provider.jwks_refresh_age >= cfg.provider.jwks_deadline {
+            return Err(ConfigError::JwksRefreshAgeNotBelowDeadline);
         }
         Ok(Self {
             config: cfg,
@@ -1055,13 +1062,21 @@ impl Janiform {
     /// configured issuer, with no session. The token is never passed on,
     /// and the session cookie and the query string are never read.
     ///
-    /// The provider's keys have no age limit yet: they are fetched here,
-    /// and again only for a token whose key id they lack. A key the
-    /// provider withdraws is still accepted until such a token brings the
-    /// new set in, or the host replaces this resource server with a newly
-    /// built one, as at a restart. Calling this again does not refresh one
-    /// already built: each has its own keys. After a compromise at the
-    /// provider, restart the host once the provider has withdrawn the key.
+    /// The provider's keys are fetched here, again for a token whose key id
+    /// they lack, and again by the first request once they are
+    /// [`ProviderConfig::jwks_refresh_age`] old (5 minutes by default), so a
+    /// key the provider withdraws stops being accepted with no restart. Once
+    /// they are [`ProviderConfig::jwks_deadline`] old (15 minutes by
+    /// default), every token is refused until a fetch succeeds (D28). A
+    /// failed fetch never makes them younger. While one request fetches,
+    /// others whose key is known don't wait for it before the deadline: they
+    /// are judged by the keys as they are. Past the deadline they wait, and
+    /// do not repeat it. A request starts at most two fetches, a refresh and
+    /// one for an unknown key id, each at most
+    /// [`ProviderConfig::request_timeout`] long, and may also wait for ones
+    /// that other requests started. A fetch runs in a tokio task and goes on
+    /// if its request is dropped. Each resource server has its own keys:
+    /// calling this again does not refresh one already built.
     ///
     /// Inside the layer, [`require_principal`] and the [`VerifiedPrincipal`]
     /// extractor refuse a request it did not authenticate with a
@@ -1176,8 +1191,13 @@ impl Janiform {
                 (bearer, document)
             }
             None => {
-                let bearer =
-                    bearer::Bearer::discover(&self.config.provider, resource, challenges).await?;
+                let bearer = bearer::Bearer::discover(
+                    &self.config.provider,
+                    resource,
+                    challenges,
+                    &self.clock,
+                )
+                .await?;
                 let document = resource::metadata_document(
                     resource.resource(),
                     &self.config.provider.issuer_url,

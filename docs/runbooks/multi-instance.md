@@ -275,8 +275,9 @@ exposing.
 | Key publish lead | 1 hour | code | shorter: an idle remote validator may meet a new key cold, though its unknown-`kid` refetch, unless it is on cooldown, still finds a key published with its lead; below twice the refetch interval, it also shortens `/jwks`'s refresh period (to half the lead) and so adds key store reads (janiform#45). A key that signs with no lead (the first key, a host rotation with no Next key, a compromise rotation) may be missing from another instance's `/jwks` for up to that period (ADR-0014, Consequences) |
 | Signing algorithm of a new key (`with_signing_algorithm`) | the Current key's; `ML-DSA-65` for the first key (ADR-0027 D115, D116) | operator | `ML-DSA-65` protects against a quantum computer and puts at least about 4.8 KB in the `Authorization` header of every request, which every proxy on the path must accept and every server that checks the tokens must understand; `ML-DSA-87` has a larger margin at 6.6 KB or more, which some proxies refuse; Ed25519 does not protect, at 0.5 KB or more. Each grows with the token's scopes: measure it first ([Signing keys and rotation](../authorization-server.md#signing-keys-and-rotation)). Upgrade every instance before selecting ML-DSA: from the first such key written, an older one cannot read the ring. On a store with no key yet, upgrade every instance before the first token is issued, or select Ed25519 until they all are. A change can take two rotations to reach the key that signs |
 | Own key ring hard deadline (`with_key_ring_deadline`) | 5 min (D28), reloaded before it | operator | longer: another instance accepts a compromised key for longer; shorter: more key store reads, and a store outage refuses bearer requests sooner (below) |
-| External key set's age | no limit (janiform#292) | not a setting | D28 decided a 5-minute refresh and a 15-minute hard deadline; neither is built. The set is fetched at discovery, and again only for a token whose `kid` it lacks. So a key the external issuer withdraws is still accepted until such a token brings a new set in, or the instance restarts. After a compromise there, restart every instance once the issuer has withdrawn the key |
-| Unknown-`kid` refetch interval | 60 s (ADR-0008) | code | longer: a new key is picked up later, and `/jwks`, which refreshes its snapshot once per interval (at most half the publish lead and half the key ring deadline, at least 1 s) and is cached for less than that, publishes another instance's new key later; shorter: more key store reads from `/jwks` (janiform#45) |
+| External key set's refresh age (`with_jwks_refresh_age`) | 5 min (D28) | operator | read by a resource server for another issuer's tokens. Longer: a key that issuer withdraws is accepted for longer; shorter: more requests to the issuer, each made by a request that waits for it |
+| External key set's hard deadline (`with_jwks_deadline`) | 15 min (D28), longer than the refresh age | operator | longer: an issuer that can't be reached is trusted for longer, a key it withdrew included; shorter: its outage refuses bearer requests sooner. A server that had no requests for this long has made no attempt to fetch either, so one failed fetch then refuses every token until the next attempt, up to the refetch interval later |
+| Unknown-`kid` refetch interval | 60 s (ADR-0008) | code | also spaces the attempts to refresh an external key set. Longer: a new key is picked up later, and `/jwks`, which refreshes its snapshot once per interval (at most half the publish lead and half the key ring deadline, at least 1 s) and is cached for less than that, publishes another instance's new key later; shorter: more key store reads from `/jwks` (janiform#45) |
 | Issuance limit on `/token`: `I` (`with_issuance_rate`), `B` (`with_issuance_capacity`) and each client's share (`with_client_share`) | 100 a second, 1,000, and a tenth of each per client (D35) | operator | higher: more tokens a second, and a larger revocation list bound (below); lower: `/token` and `/revoke` answer 503 sooner. A larger share lets one client, or one replayed assertion, spend more of the deployment's issuance |
 | Revocation-list trusted age | 30 s (D12) | code | the refresher polls every third of it, 10 s at the default, so one failed poll does not make the list stale (#71, Decision 1). Longer: an instance runs on a stale list for longer before it counts as stale, and polls less often; shorter: store hiccups make it stale more often, and each instance polls the store more often |
 | Stale revocation list | fall back to `exp` (D12) | operator | fail-closed instead: every bearer token valid in every other way is refused with 503 while the list is stale. Either way, the own key ring's 5-minute deadline still applies: the fallback never extends it (D28) |
@@ -594,15 +595,16 @@ Once it has rotated:
   at the deadline the instance refuses every bearer token until one does
   (D28);
 - a remote validator drops them once it fetches a key set without them. One that is a
-  janiform resource server has no deadline for that yet: it fetches only
-  for a token whose `kid` it lacks (janiform#292), so it needs a restart.
-  **Before each restart, check every path it can fetch `/jwks` through:**
-  every instance that serves it, and every cache in between. One clean
-  answer isn't enough. The instance that rotated publishes the new set at
-  once, while another may still serve its old one, and a server that
-  restarts onto that may keep the old keys indefinitely. Restart it once
-  none of those paths lists any key this rotation removed: any `kid` the
-  ring in the store no longer holds;
+  janiform resource server needs no restart: it fetches the set again once
+  its copy is 5 minutes old (`with_jwks_refresh_age`), and refuses every
+  token if it hasn't managed to by 15 (`with_jwks_deadline`; D28).
+  **Count those times from when every path it can fetch `/jwks` through has
+  dropped the keys:** every instance that serves it, and every cache in
+  between. The instance that rotated publishes the new set at once, while
+  another may still serve its old one, and a fetch that gets the old set
+  starts the age again. To cut the wait short, restart the server once none
+  of those paths lists any key this rotation removed: any `kid` the ring in
+  the store no longer holds;
 - at an instance's own validator, a token forged with the old key lives at
   most the access token lifetime plus 60 s, whatever `exp` it carries
   (D28, item 4). A remote validator may take the forged `exp` as it is, as

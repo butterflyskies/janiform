@@ -22,6 +22,11 @@ also holds the provider's `AKP` keys (RFC 9964), each of which fits only a
 token whose `alg` is its own, and only when the key's `use` and `key_ops`,
 where given, both allow verifying (RFC 7517, sections 4.2 and 4.3).
 
+Amended for D28 (janiform#292): in check 3 the key set also has an age limit.
+It is fetched again from its refresh age, and past its deadline every token
+is refused with the tag `stale_keys`, before any key is looked up (ADR-0008,
+"The age limit at a resource server"; `tests/bearer_key_age.rs`).
+
 Note (janiform#243): the layer now attaches a `VerifiedPrincipal`, which
 holds the `Principal` and which only janiform's authentication makes, and
 the extractor is `VerifiedPrincipal`; `Principal` is no longer an
@@ -121,7 +126,7 @@ Two facts shaped the choices below.
      cached set lacks, the key set is refetched under ADR-0008's rules:
      only when the token's unverified claims could pass every check below,
      at most once per `ProviderConfig::jwks_refetch_interval` on the host
-     clock, one fetch at a time, replacing the set. The cache and its
+     clock, one fetch at a time, replacing the set. The cache and this
      refetch are the same code the callback uses.
   4. `iss` equals `ProviderConfig::issuer_url`, as a string.
   5. `aud`, a string or a list, contains `resource`.

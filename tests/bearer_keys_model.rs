@@ -16,12 +16,25 @@
 //! replaces the cache and the count starts again. It never refetches for a
 //! token with no `kid`, or for a `kid` the cache holds.
 //!
+//! Before any of that, the set's age is judged (D28). It counts from the
+//! last fetch that succeeded, on a clock of its own that the wall clock's
+//! steps back do not move. From the refresh age, any token fetches the set
+//! again, on a stamp of its own that holds the next attempt back for an
+//! interval and that any fetch that succeeds clears; at the deadline every
+//! token is refused. Fetches may fail, which changes the stamps and nothing
+//! else.
+//!
 //! Mutants seen to fail this test (ADR-0003):
 //! - any key taken as fitting, whatever its type or use;
 //! - the first fitting key taken when several fit;
 //! - a refetch for a token with no `kid`;
 //! - no refetch interval;
-//! - no check of the unverified claims before a refetch.
+//! - no check of the unverified claims before a refetch;
+//! - no refresh at the refresh age;
+//! - no refusal past the deadline;
+//! - a failed fetch renews the age;
+//! - the age on the wall clock;
+//! - one stamp for both kinds of attempt.
 //!
 //! Deleting the `holds(&cached, kid)` check before a refetch is an
 //! equivalent mutant here: `KeySet::refresh` repeats it under its lock and
@@ -36,6 +49,7 @@ use common::bearer::{rs_for, Rs, RESOURCE, T0, USER};
 use common::fake_idp::{By, FakeIdp};
 use common::keys::{compact, shared_ec, shared_rsa};
 use http::StatusCode;
+use janiform::Clock as _;
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 use serde_json::{json, Value};
@@ -110,11 +124,19 @@ struct Token {
 enum Step {
     Send(Token),
     Publish(Vec<Entry>),
-    /// Moves the clock forward by this many seconds.
-    Advance(u64),
+    /// Key set requests answer 500 while set.
+    FailFetches(bool),
+    /// Moves the clock, and the monotonic reading, forward by this many
+    /// seconds.
+    Advance(i64),
+    /// Steps the wall clock back by this many seconds. The monotonic reading
+    /// does not move.
+    Rewind(i64),
 }
 
-const INTERVAL: u64 = 60;
+const INTERVAL: i64 = 60;
+const REFRESH: i64 = 300;
+const DEADLINE: i64 = 900;
 
 fn entries() -> impl Strategy<Value = Vec<Entry>> {
     let entry = (
@@ -157,18 +179,35 @@ fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         6 => token().prop_map(Step::Send),
         2 => entries().prop_map(Step::Publish),
-        2 => prop::sample::select(vec![30u64, INTERVAL - 1, INTERVAL, INTERVAL + 1])
+        1 => prop::bool::weighted(0.6).prop_map(Step::FailFetches),
+        2 => prop::sample::select(vec![30, INTERVAL - 1, INTERVAL, INTERVAL + 1])
             .prop_map(Step::Advance),
+        2 => prop::sample::select(vec![
+            REFRESH - 1,
+            REFRESH,
+            DEADLINE - REFRESH,
+            DEADLINE - 1,
+            DEADLINE,
+        ])
+        .prop_map(Step::Advance),
+        1 => prop::sample::select(vec![1, 30, REFRESH, DEADLINE]).prop_map(Step::Rewind),
     ]
 }
 
-/// The model's state: the cached set, what the provider publishes, when a
-/// refetch was last attempted and how many there were.
+/// The model's state: the cached set and when it was fetched, what the
+/// provider publishes and whether it answers, both clocks, when a refetch of
+/// each kind was last attempted and how many there were.
 struct Model {
     cached: Vec<Entry>,
     published: Vec<Entry>,
-    now: u64,
-    last: Option<u64>,
+    failing: bool,
+    /// The wall clock, in seconds from the start; may go negative.
+    now: i64,
+    /// The monotonic reading.
+    reading: i64,
+    loaded: i64,
+    last_refresh: Option<i64>,
+    last_unknown: Option<i64>,
     fetches: usize,
 }
 
@@ -192,8 +231,29 @@ impl Model {
         }
     }
 
+    /// Whether an attempt whose kind was last made at `last` may be made.
+    fn may_attempt(&self, last: Option<i64>) -> bool {
+        last.is_none_or(|at| self.now < at || self.now - at >= INTERVAL)
+    }
+
+    fn fetch(&mut self) {
+        self.fetches += 1;
+        if !self.failing {
+            self.cached = self.published.clone();
+            self.loaded = self.reading;
+            self.last_refresh = None;
+        }
+    }
+
     /// Whether `t` is accepted, updating the cache and the fetch count.
     fn send(&mut self, t: &Token) -> bool {
+        if self.reading - self.loaded >= REFRESH && self.may_attempt(self.last_refresh) {
+            self.last_refresh = Some(self.now);
+            self.fetch();
+        }
+        if self.reading - self.loaded >= DEADLINE {
+            return false;
+        }
         if let Some(ok) = self.verifies(t) {
             return ok && t.good_claims;
         }
@@ -202,12 +262,11 @@ impl Model {
         if held || !t.good_claims {
             return false;
         }
-        if self.last.is_some_and(|at| self.now - at < INTERVAL) {
+        if !self.may_attempt(self.last_unknown) {
             return false;
         }
-        self.last = Some(self.now);
-        self.fetches += 1;
-        self.cached = self.published.clone();
+        self.last_unknown = Some(self.now);
+        self.fetch();
         self.verifies(t) == Some(true)
     }
 }
@@ -269,8 +328,12 @@ async fn run(initial: Vec<Entry>, steps: Vec<Step>) -> Result<(), TestCaseError>
     let mut model = Model {
         cached: initial.clone(),
         published: initial,
+        failing: false,
         now: 0,
-        last: None,
+        reading: 0,
+        loaded: 0,
+        last_refresh: None,
+        last_unknown: None,
         fetches: 0,
     };
     for s in steps {
@@ -288,9 +351,19 @@ async fn run(initial: Vec<Entry>, steps: Vec<Step>) -> Result<(), TestCaseError>
                     .serve_only(set.iter().map(|e| jwk(&rs.idp, e)).collect());
                 model.published = set.clone();
             }
+            Step::FailFetches(fail) => {
+                rs.idp.fail_jwks(*fail);
+                model.failing = *fail;
+            }
             Step::Advance(secs) => {
-                rs.clock.advance(Duration::from_secs(*secs));
+                rs.clock.advance(Duration::from_secs(secs.unsigned_abs()));
                 model.now += secs;
+                model.reading += secs;
+            }
+            Step::Rewind(secs) => {
+                let back = Duration::from_secs(secs.unsigned_abs());
+                rs.clock.set(rs.clock.now() - back);
+                model.now -= secs;
             }
         }
         prop_assert_eq!(
@@ -304,16 +377,16 @@ async fn run(initial: Vec<Entry>, steps: Vec<Step>) -> Result<(), TestCaseError>
 }
 
 // Each case starts a provider and a resource server, so the case count is
-// modest; each runs up to a dozen steps.
+// modest; each runs up to two dozen steps.
 #[test]
 fn key_selection_and_refetching_match_the_model() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let mut runner = TestRunner::new(ProptestConfig::with_cases(64));
+    let mut runner = TestRunner::new(ProptestConfig::with_cases(128));
     let result = runner.run(
-        &(entries(), proptest::collection::vec(step(), 1..12)),
+        &(entries(), proptest::collection::vec(step(), 1..24)),
         |(initial, steps)| rt.block_on(run(initial, steps)),
     );
     if let Err(err) = result {

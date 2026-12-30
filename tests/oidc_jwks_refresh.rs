@@ -17,8 +17,10 @@
 //!   kid: `a_known_kid_with_the_wrong_key_type_is_not_fetched` fails.
 //! - replace, not merge: add the fetched keys to the cached ones:
 //!   `an_old_key_verifies_while_published_and_not_after` fails.
-//! - stamp after the fetch instead of before it:
-//!   `a_callback_cancelled_mid_fetch_still_stamps_the_interval` fails.
+//! - stamp when the fetch ends instead of when it starts:
+//!   `the_interval_counts_from_the_start_of_the_fetch` fails.
+//! - run the fetch in the callback itself, not in a task of its own:
+//!   `a_callback_cancelled_mid_fetch_still_brings_the_new_key_in` fails.
 //! - no re-check after waiting for the lock:
 //!   `concurrent_callbacks_with_a_new_kid_fetch_once` fails.
 //! - no unverified-claims check before the fetch:
@@ -46,7 +48,7 @@ const INTERVAL: Duration = Duration::from_secs(60);
 /// lock.
 const WAITING: &str = "unknown signing key id; refreshing the key set";
 
-/// The info message of a refresh.
+/// The message of a refresh: at `info` when it succeeds, `warn` when it fails.
 const REFRESHED: &str = "signing key set refetched";
 
 struct Setup {
@@ -164,6 +166,19 @@ async fn a_second_unknown_kid_inside_the_interval_is_not_fetched() {
     s.app.clock.advance(Duration::from_secs(1));
     assert_eq!(login(&s).await, StatusCode::SEE_OTHER);
     assert_eq!(s.fetches(), 2, "the interval has elapsed");
+}
+
+/// The age limit is a resource server's (D28). An ID token comes straight
+/// from the provider's token endpoint, and sign-in fetches the set again only
+/// for an unknown `kid`, however old it is.
+#[tokio::test]
+async fn sign_in_puts_no_age_limit_on_the_key_set() {
+    let s = setup().await;
+    s.idp.fail_jwks(true);
+    s.app.clock.advance(Duration::from_secs(3600));
+    s.idp.set_token_time(janiform::Clock::now(&*s.app.clock));
+    assert_eq!(login(&s).await, StatusCode::SEE_OTHER);
+    assert_eq!(s.fetches(), 0);
 }
 
 #[tokio::test]
@@ -334,10 +349,9 @@ async fn concurrent_callbacks_with_a_new_kid_fetch_once() {
 }
 
 #[tokio::test]
-async fn a_callback_cancelled_mid_fetch_still_stamps_the_interval() {
-    // The attempt is stamped before the fetch is awaited. A callback whose
-    // request is dropped while the key set request is in flight has still
-    // used up the interval.
+async fn a_callback_cancelled_mid_fetch_still_brings_the_new_key_in() {
+    // The fetch runs in a task of its own. A callback whose request is
+    // dropped while the key set request is in flight does not stop it.
     let s = setup().await;
     s.idp.rotate();
     s.idp.hold_jwks();
@@ -350,10 +364,32 @@ async fn a_callback_cancelled_mid_fetch_still_stamps_the_interval() {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     s.idp.release_jwks();
-    assert_eq!(s.fetches(), 1);
+    assert_eq!(login(&s).await, StatusCode::SEE_OTHER);
+    assert_eq!(s.fetches(), 1, "the cancelled callback's alone");
+}
+
+#[tokio::test]
+async fn the_interval_counts_from_the_start_of_the_fetch() {
+    // A fetch that takes half the interval and then fails: the next may be
+    // made an interval after it started.
+    let s = setup().await;
+    s.idp.rotate();
+    s.idp.hold_jwks();
+    let mut a = Browser::default();
+    let to_a = to_callback(&s, &mut a).await;
+    let app = s.app.clone();
+    let mut task = tokio::spawn(async move { a.get(&app, &to_a).await.status() });
+    let _owned = Owned(vec![task.abort_handle()]);
+    until_fetch_held(&s, &mut task).await;
+    s.app.clock.advance(INTERVAL / 2);
+    s.idp.fail_jwks(true);
+    s.idp.release_jwks();
+    assert_eq!(task.await.unwrap(), StatusCode::BAD_REQUEST);
+    s.idp.fail_jwks(false);
+    s.app.clock.advance(INTERVAL / 2 - Duration::from_secs(1));
     assert_eq!(login(&s).await, StatusCode::BAD_REQUEST);
-    assert_eq!(s.fetches(), 1, "the cancelled attempt was stamped");
-    s.app.clock.advance(INTERVAL);
+    assert_eq!(s.fetches(), 1, "a second before the interval ends");
+    s.app.clock.advance(Duration::from_secs(1));
     assert_eq!(login(&s).await, StatusCode::SEE_OTHER);
     assert_eq!(s.fetches(), 2);
 }
@@ -374,6 +410,7 @@ async fn a_refetch_is_logged_with_counts_and_never_a_key_id() {
         .iter()
         .map(|e| {
             (
+                e.get("level").cloned(),
                 e.get("outcome").cloned(),
                 e.get("keys_before").cloned(),
                 e.get("keys_after").cloned(),
@@ -384,8 +421,8 @@ async fn a_refetch_is_logged_with_counts_and_never_a_key_id() {
     assert_eq!(
         shape,
         vec![
-            (some("replaced"), some("1"), some("2")),
-            (some("failed"), some("2"), some("2")),
+            (some("INFO"), some("replaced"), some("1"), some("2")),
+            (some("WARN"), some("failed"), some("2"), some("2")),
         ]
     );
     let ours = |e: &&common::trace::Event| e["target"].starts_with("janiform");

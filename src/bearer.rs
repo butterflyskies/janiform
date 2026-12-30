@@ -5,7 +5,8 @@
 //! checks run in a fixed order: the JOSE header (an asymmetric algorithm,
 //! ML-DSA-65 and ML-DSA-87 included, `typ` of `at+jwt`, no `crit` or
 //! `cty`), the signature against the issuer's key set (refetched on an
-//! unknown key id, ADR-0008; ADR-0027 D119), then `iss`,
+//! unknown key id and from its refresh age, and refused past its deadline,
+//! ADR-0008, D28; ADR-0027 D119), then `iss`,
 //! then `aud`, then `exp` and `nbf` on the host clock, then `sub`, then
 //! `iat`, `jti` and `client_id`, and, when the resource requires one, the
 //! scope (ADR-0011). A token that fails any of them yields no principal,
@@ -13,7 +14,7 @@
 //!
 //! With janiform's own authorization server configured (D22), the same
 //! checks run on its tokens with five differences: the key set is the key
-//! ring, read in process and refused past its deadline (D28), the token
+//! ring, read in process, with a deadline of its own (D28), the token
 //! must name its key by `kid` and that key decides which `alg` it may have,
 //! an ML-DSA one included (RFC 8725, section 3.1; ADR-0027), an Ed25519
 //! signature is verified with ed25519-dalek's `verify_strict`, which
@@ -51,7 +52,7 @@ use serde::Deserialize;
 
 use crate::clock::Clock;
 use crate::config::ProviderConfig;
-use crate::jwks::{FetchedKeys as _, KeySet};
+use crate::jwks::{AgeLimit, FetchedKeys as _, KeySet};
 use crate::keys::SigningAlgorithm;
 use crate::oidc::{issuer_url, provider_client, OidcError, ASYMMETRIC_ALGS};
 use crate::own_keys::{key_named, OwnKeys};
@@ -101,8 +102,9 @@ pub(crate) enum Refusal {
     /// The token is valid but its `scope` does not grant the one the
     /// resource requires.
     Scope,
-    /// Janiform's own key ring copy is past its deadline (D28): every
-    /// token is refused until a reload succeeds.
+    /// The issuer's key set, or janiform's copy of its own key ring, is
+    /// past its deadline (D28): every token is refused until a fetch or a
+    /// reload succeeds.
     StaleKeys,
     /// One of janiform's own tokens whose `jf_idp` names no configured
     /// upstream issuer, or is not a string (ADR-0017).
@@ -390,9 +392,11 @@ enum Upstream {
 
 /// Where the validator's keys come from.
 enum KeySource {
-    /// The provider's published key set, fetched over HTTP (ADR-0008).
+    /// The provider's published key set, fetched over HTTP (ADR-0008,
+    /// D28).
     Remote {
-        keys: KeySet<RemoteKeys>,
+        keys: Arc<KeySet<RemoteKeys>>,
+        limit: AgeLimit,
         http: reqwest::Client,
     },
     /// Janiform's own key ring, read in process (ADR-0014, D28).
@@ -475,13 +479,19 @@ impl Bearer {
         provider: &ProviderConfig,
         resource: &ProtectedResource,
         challenges: Challenges,
+        clock: &Arc<dyn Clock>,
     ) -> Result<Self, OidcError> {
         let issuer = issuer_url(provider)?;
         let http = provider_client(provider, &issuer)?;
+        let loaded_at = clock.monotonic();
         let (uri, keys) = RemoteKeys::discover(issuer, &http).await?;
         Ok(Self {
             keys: KeySource::Remote {
-                keys: KeySet::new(uri, keys, provider.jwks_refetch_interval),
+                keys: KeySet::new(uri, keys, loaded_at, provider.jwks_refetch_interval),
+                limit: AgeLimit {
+                    refresh: provider.jwks_refresh_age,
+                    deadline: provider.jwks_deadline,
+                },
                 http,
             },
             mode: Mode::External,
@@ -587,9 +597,9 @@ impl Bearer {
         clock: &Arc<dyn Clock>,
     ) -> Result<VerifiedPrincipal, Refusal> {
         let payload = match &self.keys {
-            KeySource::Remote { keys, http } => {
+            KeySource::Remote { keys, limit, http } => {
                 let jws = parse(token, remote)?;
-                self.verify_remote(&jws, keys, http, clock).await?;
+                self.verify_remote(&jws, keys, *limit, http, clock).await?;
                 jws.payload
             }
             KeySource::Own(own) => {
@@ -681,11 +691,15 @@ impl Bearer {
     async fn verify_remote(
         &self,
         jws: &Jws<'_, RemoteAlgorithm>,
-        keys: &KeySet<RemoteKeys>,
+        keys: &Arc<KeySet<RemoteKeys>>,
+        limit: AgeLimit,
         http: &reqwest::Client,
         clock: &Arc<dyn Clock>,
     ) -> Result<(), Refusal> {
-        let cached = keys.load();
+        let cached = keys
+            .fresh(limit, http, clock)
+            .await
+            .ok_or(Refusal::StaleKeys)?;
         let Err(refusal) = verify_with(&cached, jws) else {
             return Ok(());
         };
@@ -699,10 +713,17 @@ impl Bearer {
             return Err(refusal);
         }
         tracing::debug!("unknown signing key id; refreshing the key set");
-        if !keys.refresh(kid, http, clock).await {
+        let refreshed = keys.refresh(kid, http, clock).await;
+        // The deadline is checked again, and before the first refusal is
+        // given: the wait may have been long, whether the fetch succeeded or
+        // not.
+        let current = keys
+            .within(limit.deadline, clock)
+            .ok_or(Refusal::StaleKeys)?;
+        if !refreshed {
             return Err(refusal);
         }
-        verify_with(&keys.load(), jws)
+        verify_with(&current, jws)
     }
 
     /// Whether a token's `cnf` allows it on a request with the certificate

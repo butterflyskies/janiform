@@ -344,7 +344,8 @@ readiness state to identify an infrastructure outage and recover service.
 
 **Current contract:** Issuance fails on a signing-store error. Revocation
 readiness/staleness can produce 503; an own-key cache beyond its hard
-deadline refuses tokens with 401 (D28, ADR-0014). Successful reload can restore validation without a new login.
+deadline refuses tokens with 401 (D28, ADR-0014), and so does a resource
+server that can't fetch an external issuer's keys (ADR-0008). Successful reload can restore validation without a new login.
 On the shipped session and policy stores, an unreachable session store
 resolves no cookie session, so every request that needs one gets 401 and
 no sign-in completes, and an unreachable policy store fails every check

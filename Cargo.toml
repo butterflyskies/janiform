@@ -33,8 +33,10 @@ arc-swap = "1.9.3"
 # oracle for tokens signed by ed25519-dalek. No TLS provider selection.
 ring = { version = "=0.17.14", default-features = false, features = ["alloc"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
-# `time`: the revocation list's refresher sleeps between polls (#71).
-tokio = { version = "1.33", default-features = false, features = ["sync", "time"] }
+# `time`: the revocation list's refresher sleeps between polls (#71). `rt`: a
+# fetch of a provider's key set outlives the request that started it
+# (ADR-0008).
+tokio = { version = "1.33", default-features = false, features = ["rt", "sync", "time"] }
 # Already in the tree through openidconnect: the RFC 7638 key thumbprint of
 # a signing key (ADR-0014).
 sha2 = { version = "0.10", default-features = false }

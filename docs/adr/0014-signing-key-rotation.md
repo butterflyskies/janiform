@@ -250,12 +250,14 @@ it are still live.
 - The key store holds private seeds; the host protects them at rest
   (ADR-0012).
 - A remote validator (another process using `resource_server`) learns a new
-  key only through ADR-0008's unknown-`kid` refetch, so one whose interval
-  an attacker keeps spending may refuse new-key tokens for up to an
-  interval after a rotation (ADR-0010, Consequences). The publish lead
-  helps only a validator that happens to refetch during it.
+  key through ADR-0008's unknown-`kid` refetch, or its refresh once its set
+  is 5 minutes old (D28), so one whose unknown-`kid` interval an attacker
+  keeps spending may refuse new-key tokens for up to an interval after a
+  rotation (ADR-0010, Consequences). The publish lead helps only a
+  validator that happens to fetch during it.
 - A compromised key keeps verifying at remote validators until they fetch
-  a key set without it. The short access token lifetime bounds the harm only for tokens
+  a key set without it. A janiform one fetches once its set is 5 minutes old,
+  and refuses every token at 15 minutes if it can't (D28; ADR-0008). The short access token lifetime bounds the harm only for tokens
   the compromised key signed before the rotation: whoever holds the key can
   sign new tokens with any `exp`. A refetch from an instance other than
   the one the host called may still get the compromised key: that

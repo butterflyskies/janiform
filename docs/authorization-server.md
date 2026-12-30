@@ -1061,10 +1061,10 @@ ADR-0014 records this.
   the key and is free to refresh fetches it on that token. One that lacks it
   while its unknown-`kid` refresh is on cooldown answers 401 until a
   successful refresh supplies the key: an unknown-`kid` one after the
-  cooldown or, in janiform's own validator, a periodic one, which the
-  cooldown does not hold back. A separate janiform resource server is a
-  reader of the first kind alone: it fetches `/jwks` at discovery and for an
-  unknown `kid`, never periodically (`tests/remote_rollover.rs`).
+  cooldown or, in a janiform validator, a periodic one, which the
+  cooldown does not hold back. A separate janiform resource server fetches
+  `/jwks` at discovery, for an unknown `kid`, and once its set is 5 minutes
+  old (D28; `tests/remote_rollover.rs`).
 - **States**: Next (published, not signing; at most one), Current
   (published, signing; exactly one), Retired (published for at least
   `retired_at` + access token lifetime, and removed at the ring's first
@@ -1195,7 +1195,8 @@ ADR-0014 records this.
   `enable_all`); without it a request that has to wait panics.
 - **A remote validator** (another process, a `resource_server` pointed
   at this issuer over HTTP)
-  sees the key set only through ADR-0008's refetch. The Retired window is
+  sees the key set only through its own fetches: ADR-0008's, for an unknown
+  `kid`, and D28's, from the refresh age. The Retired window is
   what keeps live tokens verifiable after it refetches for a new key.
   Remote validation of janiform's tokens needs RFC 8414 discovery in
   `resource_server`, which today reads only OpenID Connect discovery
@@ -1226,6 +1227,12 @@ ADR-0014 records this.
    remaining life of a token forged with a compromised key, whatever
    `exp` it carries. `exp > iat` is kept as a sanity check. There is no
    check against a future `iat`, since ADR-0010 allows zero skew.
+
+Built for the own key ring in `src/own_keys.rs`, and for an external key set
+at a resource server in `src/jwks.rs` (janiform#292; ADR-0008, "The age limit
+at a resource server"): `ProviderConfig::with_jwks_refresh_age` and
+`ProviderConfig::with_jwks_deadline`. The external provider's `max-age` is
+not read. An ID token at sign-in is not held to the limit.
 
 Tests: the wall clock rolls partly back while the monotonic reading
 advances, and the key set still expires after 5 real minutes; and a key
