@@ -142,9 +142,13 @@ it are still live.
   (`src/jwks.rs`). An unknown `kid` reloads the ring from the store under
   ADR-0008's rules: only after the reject-only precheck, at most once per
   interval on the host clock, one reload at a time, and the reload
-  replaces the cache. A request that finds a reload of either kind
-  running does not wait for it: it is refused if the copy lacks the
-  key, so a store whose load hangs cannot hold such requests open. No HTTP request is made. This cache is the
+  replaces the cache. Within the copy's deadline, a request that finds a
+  reload of either kind running does not wait for it: it is refused if the
+  copy lacks the key, so a store whose load hangs cannot hold such requests
+  open. Past the deadline it waits for that reload, for at most 5 seconds:
+  no token can be accepted against the stale copy, and refusing at once would
+  refuse all but the first of a burst after an idle spell (janiform#307).
+  No HTTP request is made. This cache is the
   validator's alone; the signer has none.
 - **Retention follows from `load()`; a signing budget bounds staleness**
   (#30 design thread, Ari, Lain and Gwydion). The signer's `iat` is no
@@ -210,7 +214,8 @@ it are still live.
   key) is missing from another instance's copy until it reloads. The
   first token signed by it reloads the copy; a valid token signed by it
   that arrives while that reload runs is refused with 401, because no
-  request waits behind another's reload (`src/own_keys.rs`). That
+  request within the deadline waits behind another's reload
+  (`src/own_keys.rs`). That
   refusal covers only the requests that arrive during the reload, and
   spends no interval; the same token verifies once the reload has
   finished, if the resulting copy is still within its deadline (a slow

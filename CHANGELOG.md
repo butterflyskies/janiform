@@ -932,16 +932,19 @@ The first public release, on crates.io.
   `exp − now ≤ access token lifetime + 60 s`). The copy is reloaded from
   half the deadline and on an unknown key id, measured on the clock's
   monotonic reading, and a failed reload never resets its age (D28).
-  No request waits for a reload another request is running: past the
-  deadline it is refused, and within it it verifies against the copy as
-  it is, so a token whose key id the copy lacks is refused. That
+  Within the deadline no request waits for a reload another request is
+  running: it verifies against the copy as it is, so a token whose key id the copy lacks is refused. That
   includes a valid token signed by a new key with no publish lead that
   arrives while another request's reload for it runs; it verifies once
   that reload has finished, if the resulting copy is still within its
   deadline. A key store
   whose `load` hangs therefore holds open only the request running that
-  load, not every request after it; that request still waits with no
-  limit, and a store that can stall bounds its own reads. The
+  load, which waits with no limit, so a store that can stall bounds its own
+  reads. Past the deadline, other requests wait for a running reload for up
+  to 5 seconds, so a burst after an idle spell is not refused. After that
+  wait they are refused if the copy is still past its deadline. The wait
+  uses tokio's timer, so the runtime that serves requests needs
+  `enable_time`; without it a request that has to wait panics. The
   two reloads are each limited to one attempt per
   `ProviderConfig::jwks_refetch_interval`, on separate stamps, so a
   routine reload never spends the interval that lets a new key's first

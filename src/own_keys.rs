@@ -11,16 +11,23 @@
 //! attempt per interval on the host clock, the reload replacing the copy.
 //!
 //! The departure is on purpose. ADR-0008 has a second caller wait for the
-//! fetch in progress, then look at the set again. Here no request waits
-//! behind another's reload: it uses the copy as it is. A store whose load
-//! hangs then holds only the request that runs the load, not every bearer
-//! request. The cost: a valid token signed by a key the copy lacks, such
+//! fetch in progress, then look at the set again. Here, within the
+//! deadline, no request waits behind another's reload: it uses the copy as
+//! it is. A store whose load hangs then holds only the request that runs
+//! the load, not every bearer request. The cost: a valid token signed by a key the copy lacks, such
 //! as a new key with no publish lead, is refused (401) if it arrives
 //! while another request's reload runs, even when that reload brings the
 //! key in. It verifies once that reload has finished, if the resulting
 //! copy is still within its deadline. The refused request spends no
-//! interval. A wait bounded by time would need a timer, which
-//! the crate's dependencies do not carry.
+//! interval.
+//!
+//! Past the deadline there is no copy to use, so a request does wait for a
+//! reload that is running, for at most [`RELOAD_WAIT`]. Otherwise a server
+//! that was idle would refuse all but the first of a burst of valid
+//! requests (#307). After waiting it never repeats the periodic reload: it
+//! verifies against the copy if that is within its deadline by then, and is
+//! refused if not. If that copy lacks the token's key, the request may still
+//! run the unknown-`kid` reload, as any other request may.
 //!
 //! The periodic reload and
 //! the unknown-`kid` reload are each limited to one attempt per interval,
@@ -42,6 +49,13 @@ use arc_swap::ArcSwapOption;
 
 use crate::clock::Clock;
 use crate::keys::{KeyRing, PublicKey, SigningKeyStore};
+
+/// The longest a request past the deadline waits for a reload another
+/// request is running: long for a healthy store's read, and short enough
+/// that a store whose load hangs does not hold requests open. Counted on
+/// tokio's clock, since the host's [`Clock`] cannot wake a waiter, so the
+/// runtime that serves requests needs tokio's timer (`enable_time`).
+const RELOAD_WAIT: Duration = Duration::from_secs(5);
 
 /// The last attempt of each kind of reload, on the host clock.
 #[derive(Default)]
@@ -179,15 +193,13 @@ impl OwnKeys {
     /// The copy to verify against, reloaded first when it is half its
     /// deadline old or more, or `None` when it is past its deadline: then
     /// every token is refused.
+    ///
+    /// Within the deadline a request never waits for a reload another
+    /// request is running: it verifies against the copy it has. Past it, it
+    /// waits for that reload, for at most [`RELOAD_WAIT`].
     pub(crate) async fn fresh(&self, clock: &Arc<dyn Clock>) -> Option<Arc<[PublicKey]>> {
         let due = self.age(clock).is_none_or(|age| age >= self.deadline / 2);
         if due {
-            // A request never waits behind a reload another request is
-            // already running. Within the deadline it verifies against the
-            // copy it has; past it, the copy is still past its deadline
-            // while that reload runs, so the request is refused (D28: fail
-            // closed). Waiting would let a store whose load hangs hold
-            // every bearer request open.
             if let Ok(mut last) = self.last_attempt.try_lock() {
                 // Another request may have reloaded since the age was read.
                 let still_due = self.age(clock).is_none_or(|age| age >= self.deadline / 2);
@@ -195,6 +207,14 @@ impl OwnKeys {
                     last.periodic = Some(clock.now());
                     self.load_now(clock).await;
                 }
+            } else if self.within_deadline(clock).is_none() {
+                // Another request is reloading, and the copy is too old to
+                // verify against. The lock is free once that reload ends.
+                // The copy there is after the wait is this request's answer,
+                // whether that reload or a rotation (`take`) brought it, so
+                // neither a failure nor the end of the wait starts a second
+                // load here.
+                let _ = tokio::time::timeout(RELOAD_WAIT, self.last_attempt.lock()).await;
             }
         }
         self.within_deadline(clock)

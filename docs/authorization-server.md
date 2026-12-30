@@ -1165,9 +1165,9 @@ ADR-0014 records this.
   does not wait for its own clock rule.
 - **Janiform's own validator** reloads the ring from the store on an
   unknown `kid`, under ADR-0008's rules: reject-only precheck first, at
-  most once per interval on the host clock, one reload at a time (a
-  request that finds one running does not wait for it, and is refused
-  if the copy lacks the key), the reload replaces the cache. An instance
+  most once per interval on the host clock, one reload at a time (within
+  the copy's deadline, a request that finds one running does not wait for
+  it, and is refused if the copy lacks the key), the reload replaces the cache. An instance
   whose copy lacks a new key fetches it on that key's first token, with two
   exceptions. An earlier unknown `kid` may have spent that instance's
   interval: a forged token's, which ADR-0010 already accepts as a bound, or
@@ -1177,14 +1177,22 @@ ADR-0014 records this.
   interval has passed. And a valid token signed by
   a key the copy lacks (a new key with no publish lead, after a
   compromise rotation or a host rotation with no Next key) is refused
-  with 401 if it arrives while another request's reload is running,
-  even when that reload brings the key in. It verifies once that reload
-  has finished, if the resulting copy is still within its deadline: the
+  with 401 if it arrives, within the copy's deadline, while another
+  request's reload is running, even when that reload brings the key in.
+  It verifies once that reload has finished, if the resulting copy is still within its deadline: the
   age counts from before the load, so a slow one can use the deadline up.
   The refused request spends no interval. Waiting for the
   reload instead would let a store whose load hangs hold every such
-  request open; a bounded wait needs a timer, which janiform's
-  dependencies do not carry.
+  request open, and any sender can name a key the copy lacks. Past the
+  deadline a request does wait for a reload that is running, for at most
+  5 seconds: no token can be accepted against the stale copy, and an instance that
+  was idle would otherwise refuse all but the first of a burst of valid
+  requests (janiform#307). After that wait it does not repeat the reload:
+  if the copy is still past its deadline, the request is refused. If the
+  copy lacks the token's key, the request may still run the unknown-`kid`
+  reload, and then waits for it with no limit. The wait uses tokio's timer,
+  so the runtime that serves requests needs it enabled (`enable_time` or
+  `enable_all`); without it a request that has to wait panics.
 - **A remote validator** (another process, a `resource_server` pointed
   at this issuer over HTTP)
   sees the key set only through ADR-0008's refetch. The Retired window is

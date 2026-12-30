@@ -1,23 +1,19 @@
-//! A request does not wait behind a reload of the own key ring's copy that
-//! another request already started, so a key store whose `load` never
-//! completes cannot hold every bearer request open. Past the deadline
-//! (D28) the request is refused while the copy is past it. Within the
-//! deadline, a token whose `kid` the copy lacks is refused rather than
+//! A key store whose `load` never completes cannot hold every bearer
+//! request open. Past the deadline (D28) a request waits for a reload of the
+//! own key ring's copy that another request started, for at most 5 seconds,
+//! and is then refused; if the reload ends in time, a burst after an idle
+//! spell is accepted (#307). Within the deadline no request waits: a token whose `kid` the copy lacks is refused rather than
 //! waiting for the reload in progress to finish.
 //!
 //! Brought in from reproductions. Their single-request case, in which the
 //! one request past the deadline runs the hung load itself, is not here:
-//! bounding that wait needs a timer, which janiform's dependencies do not
-//! carry (AGENTS.md 5.5), and is an open question. What is pinned is the
-//! rest: while one request's reload hangs, every other request is answered
-//! at once, refused past the deadline, and refused within it when its
-//! token names a key the copy lacks.
+//! that load has no bound of janiform's (ADR-0018 proposes one).
 //!
 //! One test pins the cost of that: a valid token signed by a key the copy
 //! lacks, arriving while another request's reload for that key runs, is
 //! refused, and verifies once the reload has finished.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -45,14 +41,21 @@ struct HangingStore {
     hang: AtomicBool,
     hanging: Notify,
     release: Notify,
+    /// Whether a load that hung fails once released.
+    fail: AtomicBool,
+    loads: AtomicUsize,
 }
 
 impl SigningKeyStore for HangingStore {
     fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
         if self.hang.load(Ordering::SeqCst) {
             self.hanging.notify_one();
             Box::pin(async move {
                 self.release.notified().await;
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(KeyStoreError::Backend("down".into()));
+                }
                 self.inner.load().await
             })
         } else {
@@ -179,19 +182,26 @@ async fn control_past_deadline_refuses_with_401() {
     assert_eq!(got.ok(), Some(StatusCode::UNAUTHORIZED));
 }
 
-#[tokio::test]
-async fn past_the_deadline_a_request_is_refused_while_another_requests_reload_hangs() {
+/// On tokio's paused clock, so the wait costs no real time.
+#[tokio::test(start_paused = true)]
+async fn past_the_deadline_a_request_waits_5_s_for_a_hung_reload_and_is_refused() {
     let (r, store) = router(true).await;
     // The first request runs the reload, which never completes.
     let first = tokio::spawn(send(r.clone()));
     tokio::time::timeout(Duration::from_secs(2), store.hanging.notified())
         .await
         .expect("the first request never started its reload");
-    let got = tokio::time::timeout(Duration::from_secs(2), send(r)).await;
+    let from = tokio::time::Instant::now();
+    let got = tokio::time::timeout(Duration::from_secs(60), send(r)).await;
     assert_eq!(
         got.ok(),
         Some(StatusCode::UNAUTHORIZED),
-        "past the deadline the request waited behind the hung reload instead of being refused"
+        "past the deadline the hung reload held the request open"
+    );
+    let waited = from.elapsed();
+    assert!(
+        waited >= Duration::from_secs(5) && waited < Duration::from_secs(6),
+        "waited {waited:?}"
     );
     first.abort();
 }
@@ -279,11 +289,16 @@ fn ring_of(generation: u64, b: u8) -> KeyRing {
 
 /// A valid token for `sub`, signed with seed `b`.
 fn signed(b: u8, sub: &str) -> String {
+    signed_at(T0, b, sub)
+}
+
+/// [`signed`], issued at `iat`.
+fn signed_at(iat: u64, b: u8, sub: &str) -> String {
     let kid = ring_of(1, b).keys()[0].kid().to_string();
     let header = json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": kid });
     let claims = json!({
         "iss": ISSUER, "sub": sub, "aud": RESOURCE, "client_id": "app-client",
-        "scope": "", "iat": T0, "exp": T0 + 300, "jti": "AAAAAAAAAAAAAAAAAAAAAA",
+        "scope": "", "iat": iat, "exp": iat + 300, "jti": "AAAAAAAAAAAAAAAAAAAAAA",
         "jf_gen": 0, "jf_idp": UPSTREAM,
     });
     let input = format!(
@@ -295,13 +310,9 @@ fn signed(b: u8, sub: &str) -> String {
     format!("{input}.{}", b64(&sig.to_bytes()))
 }
 
-/// This instance's copy holds generation 7 (seed 1), loaded now; another
-/// instance has then written generation 8, whose only key (seed 4) is new
-/// and Current, with no publish lead (a compromise rotation, or a host
-/// rotation with no Next key). The rotation is written straight to the
-/// store, since increment 1 issues nothing and `rotate_signing_key` makes
-/// a seed the test cannot sign with.
-async fn after_another_instance_rotated() -> (Router, Arc<HangingStore>) {
+/// An instance whose copy holds generation 7 (seed 1), loaded `age` ago,
+/// with its revocation list just refreshed.
+async fn holding_seed_1(age: Duration) -> (Router, Arc<HangingStore>) {
     let store = Arc::new(HangingStore::default());
     store.inner.replace(0, ring_of(7, 1)).await.unwrap();
     let clock = Arc::new(ManualClock::new(
@@ -316,7 +327,7 @@ async fn after_another_instance_rotated() -> (Router, Arc<HangingStore>) {
         AuditMode::DiagnosticOnly,
     )
     .unwrap()
-    .with_clock(clock)
+    .with_clock(clock.clone())
     .with_authorization_server(
         AuthorizationServerConfig::new(ISSUER, [RESOURCE]),
         Scopes::new([], DefaultScopes::None).unwrap(),
@@ -325,15 +336,27 @@ async fn after_another_instance_rotated() -> (Router, Arc<HangingStore>) {
         store.clone(),
     )
     .unwrap();
-    refresh_once(&jf).await;
     let rs = jf
         .resource_server(&ProtectedResource::new(RESOURCE))
         .await
         .unwrap();
+    clock.advance(age);
+    refresh_once(&jf).await;
     let router = Router::new()
         .route("/whoami", get(|| async { "ok" }))
         .route_layer(require_principal())
         .layer(rs.layer());
+    (router, store)
+}
+
+/// This instance's copy holds generation 7 (seed 1), loaded now; another
+/// instance has then written generation 8, whose only key (seed 4) is new
+/// and Current, with no publish lead (a compromise rotation, or a host
+/// rotation with no Next key). The rotation is written straight to the
+/// store, since increment 1 issues nothing and `rotate_signing_key` makes
+/// a seed the test cannot sign with.
+async fn after_another_instance_rotated() -> (Router, Arc<HangingStore>) {
+    let (router, store) = holding_seed_1(Duration::ZERO).await;
     assert_eq!(
         send_token(router.clone(), signed(1, "u")).await,
         StatusCode::OK,
@@ -349,8 +372,8 @@ async fn after_another_instance_rotated() -> (Router, Arc<HangingStore>) {
 /// Pins a documented cost, not a wish (ADR-0014, Consequences; the
 /// `own_keys` module doc). The first token signed by the new key reloads
 /// the copy, and that load is held. A second valid token signed by the
-/// same key, arriving while the reload runs, is refused with 401: no
-/// request waits behind another's reload, so a hung store cannot hold it
+/// same key, arriving while the reload runs, is refused with 401: within
+/// the deadline no request waits behind another's reload, so a hung store cannot hold it
 /// open. Once the reload has finished, the first request and the same
 /// second token both verify.
 #[tokio::test]
@@ -384,4 +407,64 @@ async fn a_valid_new_key_token_is_refused_while_another_requests_reload_for_it_r
     );
     let after = tokio::time::timeout(Duration::from_secs(2), send_token(r, signed(4, "bob"))).await;
     assert_eq!(after.ok(), Some(StatusCode::OK));
+}
+
+/// Five valid requests at once, after `age` with none: the first runs the
+/// reload, which ends a second after it started, and `fail` says how.
+/// Returns their answers and how many loads they cost.
+async fn burst(age: Duration, fail: bool) -> (Vec<StatusCode>, usize) {
+    let (r, store) = holding_seed_1(age).await;
+    let token = || signed_at(T0 + age.as_secs(), 1, "u");
+    store.hang.store(true, Ordering::SeqCst);
+    store.fail.store(fail, Ordering::SeqCst);
+    let before = store.loads.load(Ordering::SeqCst);
+    let mut requests = vec![tokio::spawn(send_token(r.clone(), token()))];
+    tokio::time::timeout(Duration::from_secs(2), store.hanging.notified())
+        .await
+        .expect("the first request never started its reload");
+    // A second load would not hang: it would count, and answer at once.
+    store.hang.store(false, Ordering::SeqCst);
+    requests.extend((0..4).map(|_| tokio::spawn(send_token(r.clone(), token()))));
+    // Paused time moves only once every request is waiting.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    store.release.notify_one();
+    let mut answers = Vec::new();
+    for request in requests {
+        answers.push(request.await.unwrap());
+    }
+    (answers, store.loads.load(Ordering::SeqCst) - before)
+}
+
+/// #307: past the deadline the others wait for the reload that is running,
+/// so none of the burst is refused, and one load serves them all.
+#[tokio::test(start_paused = true)]
+async fn a_burst_after_an_idle_spell_is_accepted_with_one_load() {
+    let got = burst(Duration::from_secs(301), false).await;
+    assert_eq!(got, (vec![StatusCode::OK; 5], 1));
+}
+
+/// If that reload fails, its failure is everyone's answer: a store that is
+/// down is not read again by each request that waited.
+#[tokio::test(start_paused = true)]
+async fn a_burst_whose_reload_fails_is_refused_with_one_load() {
+    let got = burst(Duration::from_secs(301), true).await;
+    assert_eq!(got, (vec![StatusCode::UNAUTHORIZED; 5], 1));
+}
+
+/// Within the deadline a token whose key the copy holds never waits for a
+/// reload that is running.
+#[tokio::test(start_paused = true)]
+async fn within_the_deadline_a_known_key_does_not_wait_for_a_hung_reload() {
+    let age = Duration::from_secs(160);
+    let (r, store) = holding_seed_1(age).await;
+    store.hang.store(true, Ordering::SeqCst);
+    let token = || signed_at(T0 + age.as_secs(), 1, "u");
+    let first = tokio::spawn(send_token(r.clone(), token()));
+    tokio::time::timeout(Duration::from_secs(2), store.hanging.notified())
+        .await
+        .expect("the first request never started its reload");
+    let from = tokio::time::Instant::now();
+    assert_eq!(send_token(r, token()).await, StatusCode::OK);
+    assert_eq!(from.elapsed(), Duration::ZERO, "it waited");
+    first.abort();
 }
