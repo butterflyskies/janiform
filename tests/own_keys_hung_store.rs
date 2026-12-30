@@ -5,13 +5,15 @@
 //! spell is accepted (#307). Within the deadline no request waits: a token whose `kid` the copy lacks is refused rather than
 //! waiting for the reload in progress to finish.
 //!
-//! Brought in from reproductions. Their single-request case, in which the
-//! one request past the deadline runs the hung load itself, is not here:
-//! that load has no bound of janiform's (ADR-0018 proposes one).
+//! The load itself runs in a task of its own and is given up after 15
+//! seconds (#50): a request dropped while its load runs does not stop it, and
+//! a load that hangs does not hold the request that started it for longer.
 //!
 //! One test pins the cost of that: a valid token signed by a key the copy
 //! lacks, arriving while another request's reload for that key runs, is
 //! refused, and verifies once the reload has finished.
+
+mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -22,6 +24,7 @@ use axum::http::{Request, StatusCode};
 use axum::routing::get;
 use axum::Router;
 use base64::Engine as _;
+use common::trace::{install_all, CollectAll};
 use ed25519_dalek::Signer as _;
 use janiform::{
     require_principal, AuditMode, AuthorizationServerConfig, BoxFut, CompareAndSet, Config,
@@ -43,6 +46,8 @@ struct HangingStore {
     release: Notify,
     /// Whether a load that hung fails once released.
     fail: AtomicBool,
+    /// Whether a load that hung panics once released.
+    panic: AtomicBool,
     loads: AtomicUsize,
 }
 
@@ -53,6 +58,7 @@ impl SigningKeyStore for HangingStore {
             self.hanging.notify_one();
             Box::pin(async move {
                 self.release.notified().await;
+                assert!(!self.panic.load(Ordering::SeqCst), "the store's own bug");
                 if self.fail.load(Ordering::SeqCst) {
                     return Err(KeyStoreError::Backend("down".into()));
                 }
@@ -467,4 +473,88 @@ async fn within_the_deadline_a_known_key_does_not_wait_for_a_hung_reload() {
     assert_eq!(send_token(r, token()).await, StatusCode::OK);
     assert_eq!(from.elapsed(), Duration::ZERO, "it waited");
     first.abort();
+}
+
+/// Sends `token` and drops the request while the store holds its load.
+async fn drop_mid_load(r: &Router, store: &HangingStore, token: String) {
+    store.hang.store(true, Ordering::SeqCst);
+    let request = tokio::spawn(send_token(r.clone(), token));
+    tokio::time::timeout(Duration::from_secs(2), store.hanging.notified())
+        .await
+        .expect("the request never started its reload");
+    store.hang.store(false, Ordering::SeqCst);
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+}
+
+/// #50: past the deadline, the request that runs the reload is dropped. The
+/// reload finishes all the same: the next request waits for it and is
+/// accepted, with no second load.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_requests_reload_still_renews_the_copy() {
+    let age = Duration::from_secs(301);
+    let (r, store) = holding_seed_1(age).await;
+    let token = || signed_at(T0 + age.as_secs(), 1, "u");
+    let before = store.loads.load(Ordering::SeqCst);
+    drop_mid_load(&r, &store, token()).await;
+    let next = tokio::spawn(send_token(r, token()));
+    // Paused time moves only once the request is waiting.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    store.release.notify_one();
+    assert_eq!(next.await.unwrap(), StatusCode::OK);
+    assert_eq!(store.loads.load(Ordering::SeqCst) - before, 1);
+}
+
+/// #50: the same for the reload an unknown `kid` causes. The key it brings
+/// in verifies the next token.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_requests_unknown_kid_reload_still_brings_the_key_in() {
+    let (r, store) = after_another_instance_rotated().await;
+    let before = store.loads.load(Ordering::SeqCst);
+    drop_mid_load(&r, &store, signed(4, "alice")).await;
+    store.release.notify_one();
+    // Paused time moves only once the reload's task has ended.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(send_token(r, signed(4, "bob")).await, StatusCode::OK);
+    assert_eq!(store.loads.load(Ordering::SeqCst) - before, 1);
+}
+
+/// The request that starts a reload that hangs is refused after 15 s, and
+/// the failure is logged.
+#[tokio::test(start_paused = true)]
+async fn a_hung_reload_is_given_up_after_15_s_and_logged() {
+    let events = CollectAll::default();
+    let _logs = install_all(&events);
+    let age = Duration::from_secs(301);
+    let (r, store) = holding_seed_1(age).await;
+    store.hang.store(true, Ordering::SeqCst);
+    let from = tokio::time::Instant::now();
+    let got = send_token(r, signed_at(T0 + age.as_secs(), 1, "u")).await;
+    assert_eq!(got, StatusCode::UNAUTHORIZED);
+    assert_eq!(from.elapsed(), Duration::from_secs(15));
+    let logged = events.with_message("signing key store load failed");
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0]["level"], "WARN");
+}
+
+/// A store that panics once the request that started its load is gone is
+/// logged all the same, and the lock is free: the next request is answered at
+/// once.
+#[tokio::test(start_paused = true)]
+async fn a_panic_after_the_request_is_gone_is_logged() {
+    let events = CollectAll::default();
+    let _logs = install_all(&events);
+    let age = Duration::from_secs(301);
+    let (r, store) = holding_seed_1(age).await;
+    let token = || signed_at(T0 + age.as_secs(), 1, "u");
+    store.panic.store(true, Ordering::SeqCst);
+    drop_mid_load(&r, &store, token()).await;
+    store.release.notify_one();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let logged = events.with_message("signing key load panicked");
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0]["level"], "WARN");
+    let from = tokio::time::Instant::now();
+    assert_eq!(send_token(r, token()).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(from.elapsed(), Duration::ZERO, "it waited");
 }

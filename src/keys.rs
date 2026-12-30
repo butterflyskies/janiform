@@ -583,10 +583,13 @@ pub trait SigningKeyStore: Send + Sync + 'static {
     /// calls it before every signing, and to reload its own validator's
     /// copy of the ring.
     ///
-    /// It should fail rather than hang: janiform sets no timeout on it, so
-    /// the request that runs a load waits for it. A store that can stall
-    /// bounds its own reads, as janiform's HTTP client bounds a provider's
-    /// with `ProviderConfig::request_timeout`. Past the copy's deadline,
+    /// It should fail rather than hang. To sign, the token request waits for
+    /// it with no timeout of janiform's, so a store that can stall bounds its
+    /// own reads, as janiform's HTTP client bounds a provider's with
+    /// `ProviderConfig::request_timeout`. To reload the validator's copy, or
+    /// the key set `/jwks` serves, janiform runs it in a tokio task and gives
+    /// it up after 15 seconds; a request that is dropped meanwhile does not
+    /// stop it. Past the copy's deadline,
     /// other requests wait up to 5 seconds for that load, then are refused
     /// if the copy is still past it (D28). Within the deadline, they don't
     /// wait: they verify against the copy as it is, so a token whose key id

@@ -943,7 +943,8 @@ cargo deny check                                      # advisories, bans, licens
 - `tokio` is a normal dependency with the `sync`, `time` and `rt`
   features only: `sync` for the key refresh mutex (ADR-0008) and the
   key set owners' ask and answer, `time` for the revocation list's poll
-  (#71), `rt` for the task a provider's key set is fetched in (ADR-0008)
+  (#71), `rt` for the task a provider's key set is fetched in (ADR-0008),
+  the task each reload of janiform's own ring runs in (#50, a stopgap)
   and, once built, to spawn and abort the key set owners that the host
   starts and stops (ADR-0018). `tokio` already reaches hosts through `reqwest`,
   and axum's `tokio` feature

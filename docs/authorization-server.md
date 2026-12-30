@@ -1109,8 +1109,10 @@ ADR-0014 records this.
   a burst at an instance's first use, or after an idle spell, would
   otherwise get a 500 for all but its first request (janiform#309). After
   the wait it is answered from the snapshot there is by then, or with a
-  500, and does not read the store. So a hung load wedges refreshes on
-  that instance. Once the snapshot is too old, each other request waits,
+  500, and does not read the store. The refresh runs in a task of its own,
+  so a request dropped while it runs does not stop it (janiform#50). A load
+  that hangs is given up as failed after 15 seconds, and until then no
+  other refresh runs on that instance. Once the snapshot is too old, each other request waits,
   and gets a 500 only if there is still nothing to serve: a signer or a
   rotation on this instance can put a new snapshot there meanwhile. The wait uses tokio's timer, as the own
   validator's does (below). A failed refresh leaves
@@ -1198,9 +1200,19 @@ ADR-0014 records this.
   requests (janiform#307). After that wait it does not repeat the reload:
   if the copy is still past its deadline, the request is refused. If the
   copy lacks the token's key, the request may still run the unknown-`kid`
-  reload, and then waits for it with no limit. The wait uses tokio's timer,
-  so the runtime that serves requests needs it enabled (`enable_time` or
-  `enable_all`); without it a request that has to wait panics.
+  reload, and then waits for it. Either reload runs in a task of its own,
+  so a request dropped while it runs, by a client that hangs up or a
+  host's timeout, does not stop it (janiform#50), and a load is given up as
+  failed after 15 seconds. So the request that starts a reload waits for at
+  most 15 seconds, and one that arrives while it runs for at most 5, or not
+  at all within the deadline. A token can need two reads, the reload that is
+  due and then one for its `kid`: 30 seconds at most, or 20 if it joined the
+  first. A host's HTTP timeout may be shorter than any of these: it ends
+  that request, and the reload goes on. This is a stopgap until the owner
+  tasks of ADR-0018. The wait and that limit use tokio's timer,
+  so the runtime that builds the resource server, which loads the copy
+  first, and the one that serves requests must have it enabled
+  (`enable_time` or `enable_all`).
 - **A remote validator** (another process, a `resource_server` pointed
   at this issuer over HTTP)
   sees the key set only through its own fetches: ADR-0008's, for an unknown
@@ -1602,10 +1614,12 @@ clock far off; the rule above only bounds the damage.
 `SigningKey::created_at`, for example to confirm what a compromise
 rotation dropped, or which algorithm signs now and which key waits
 (ADR-0027 D122); none of them shows a seed. `load` should fail rather
-than hang: janiform sets no timeout on it. While one request's reload
-runs, no other request waits for it: past the own ring's deadline they
-are refused (D28), and within it they verify against the copy as it is,
-so a token whose key the copy lacks is refused. `MemoryGrantStore` and `MemorySigningKeyStore` hold
+than hang: a signing waits for it with no timeout of janiform's, and a
+reload gives it up after 15 seconds. While one request's reload
+runs, another waits for it only past the own ring's deadline, for at most
+5 seconds, and is refused if the copy is still past it (D28). Within the
+deadline it verifies against the copy as it is, so a token whose key the
+copy lacks is refused. `MemoryGrantStore` and `MemorySigningKeyStore` hold
 everything under one `Mutex` each, every critical section a single
 operation, recovering from poisoning as `MemorySessionStore` does. A SQL
 store can meet the contract with a transaction around a conditional

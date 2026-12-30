@@ -1155,6 +1155,12 @@ impl Janiform {
     /// authorization server: [`OidcError::InvalidUrl`] when the resource is
     /// not one it issues for, and [`OidcError::InvalidScope`] when the
     /// required scope is not declared.
+    ///
+    /// # Panics
+    ///
+    /// With an authorization server, on a tokio runtime without its timer
+    /// (`enable_time` or `enable_all`): the load of the signing keys has a
+    /// time limit. The runtime that serves requests needs the timer too.
     pub async fn resource_server(
         &self,
         resource: &ProtectedResource,

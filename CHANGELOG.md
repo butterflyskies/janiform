@@ -33,6 +33,13 @@ The first public release, on crates.io.
   disconnects can't keep new keys out. It runs in a tokio task, for at most
   `ProviderConfig::request_timeout`. tokio's `rt` feature is now declared;
   `reqwest` already turned it on.
+- A read of janiform's own signing keys, for `/jwks` or to check janiform's
+  own tokens, also goes on when the request that started it is dropped (#50),
+  so clients that disconnect can't make an instance refuse valid tokens or
+  answer 500 at `/jwks`. It runs in a tokio task and is given up after 15
+  seconds, so the runtime that builds a resource server for janiform's own
+  tokens, and the one that serves requests, need tokio's timer
+  (`enable_time` or `enable_all`).
 - `VerifiedPrincipal::client` gives the client the request's bearer token
   was issued to, so a policy can tell a person from an app acting for them
   (ADR-0017, amended). It is a `TokenClient`: the token's `issuer()` and the

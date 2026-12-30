@@ -39,8 +39,15 @@
 //! from the snapshot there is by then, whether that refresh or this
 //! handle's own write brought it, or with a 500.
 //!
-//! So a store whose load hangs holds the request that runs the load, with
-//! no limit, and any other for at most that wait. While it hangs no other
+//! A refresh runs in a task of its own ([`in_own_task`]), so a request that
+//! is dropped while its refresh runs does not stop it: the snapshot takes
+//! what the load brought. The attempt is stamped before the load, so without
+//! this one request dropped at an instance's first use left nothing to
+//! serve for a refresh period (#50).
+//!
+//! A store whose load hangs holds the request that started the load for at
+//! most [`LOAD_LIMIT`], when the load is given up as failed, and any other
+//! for at most the shorter wait above. While it hangs no other
 //! request refreshes. Once the snapshot is past what may be served, each
 //! request waits, and is answered 500 only if there is still nothing to
 //! serve: this handle's signer or a rotation can put a new snapshot there
@@ -71,6 +78,7 @@
 //! published by its next answer. The snapshot only moves forward in the
 //! ring's generation, as the validator's copy does ([`PublishedKeys::take`]).
 //!
+//! [`LOAD_LIMIT`]: crate::own_keys::LOAD_LIMIT
 //! [`ProviderConfig::jwks_refetch_interval`]: crate::ProviderConfig::jwks_refetch_interval
 //! [`AuthorizationServerConfig::key_publish_lead`]: crate::AuthorizationServerConfig::key_publish_lead
 //! [`AuthorizationServerConfig::key_ring_deadline`]: crate::AuthorizationServerConfig::key_ring_deadline
@@ -83,7 +91,7 @@ use axum::body::Bytes;
 
 use crate::clock::Clock;
 use crate::keys::{KeyRing, SigningKeyStore};
-use crate::own_keys::RELOAD_WAIT;
+use crate::own_keys::{in_own_task, load_ring, RELOAD_WAIT};
 
 /// The shortest refresh period: an interval of zero would let every request
 /// read the store.
@@ -108,15 +116,17 @@ pub(crate) struct Served {
     pub(crate) max_age: u64,
 }
 
-/// The snapshot `/jwks` serves, one per authorization server.
+/// The snapshot `/jwks` serves, one per authorization server. A clone shares
+/// the snapshot and the last attempt: a refresh's task holds one.
+#[derive(Clone)]
 pub(crate) struct PublishedKeys {
     store: Arc<dyn SigningKeyStore>,
     /// `None` until the first successful load or take.
-    snapshot: ArcSwapOption<Snapshot>,
+    snapshot: Arc<ArcSwapOption<Snapshot>>,
     /// The monotonic reading of the last refresh attempt, failed or not.
-    /// The lock is held across the decision and the load, so one refresh
-    /// runs at a time.
-    last_attempt: tokio::sync::Mutex<Option<Duration>>,
+    /// The lock is held across the decision and the load, by the load's task
+    /// from its start, so one refresh runs at a time.
+    last_attempt: Arc<tokio::sync::Mutex<Option<Duration>>>,
     /// [`refresh_period`]: the snapshot is refreshed from this age, and
     /// attempts are this far apart.
     refresh: Duration,
@@ -160,8 +170,8 @@ impl PublishedKeys {
     ) -> Self {
         Self {
             store,
-            snapshot: ArcSwapOption::empty(),
-            last_attempt: tokio::sync::Mutex::new(None),
+            snapshot: Arc::default(),
+            last_attempt: Arc::default(),
             refresh: refresh_period(interval, deadline, lead),
             max_served_age: deadline.min(lead),
         }
@@ -205,7 +215,7 @@ impl PublishedKeys {
     pub(crate) async fn current(&self, clock: &Arc<dyn Clock>) -> Option<Served> {
         // The decision to refresh is made once, under the lock, so a refresh
         // that finished just before is seen.
-        if let Ok(mut last) = self.last_attempt.try_lock() {
+        if let Ok(mut last) = self.last_attempt.clone().try_lock_owned() {
             let now = clock.monotonic();
             let due = self
                 .snapshot
@@ -218,12 +228,23 @@ impl PublishedKeys {
                 // fetch; and the snapshot's age counts from the same
                 // reading.
                 *last = Some(now);
-                match self.store.load().await {
-                    Ok(ring) => self.take(&ring, now),
-                    Err(_) => {
-                        tracing::warn!(operation = "load", "key set could not be refreshed");
+                let keys = self.clone();
+                in_own_task(async move {
+                    // Held until the load ends, whether or not this request
+                    // is still waiting.
+                    let _last = last;
+                    match load_ring(&*keys.store).await {
+                        Ok(ring) => {
+                            keys.take(&ring, now);
+                            true
+                        }
+                        Err(_) => {
+                            tracing::warn!(operation = "load", "key set could not be refreshed");
+                            false
+                        }
                     }
-                }
+                })
+                .await;
             }
         } else {
             // This reading is the answer when there is one: a second could
@@ -305,6 +326,9 @@ mod tests {
     //! - K14, `try_lock` replaced by `lock().await` (the hung-load test's
     //!   10 s timeout fails it).
     //!
+    //! A dropped request's load and a hung one (#50) have theirs, from
+    //! `a_dropped_first_request_still_brings_the_snapshot_in` on.
+    //!
     //! The wait for a refresh when there is nothing to serve (#309) has its
     //! own tests, from `a_burst_with_no_snapshot_yet_is_served_after_one_load`
     //! on.
@@ -345,6 +369,7 @@ mod tests {
         CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningKey,
         SigningKeyStore,
     };
+    use crate::own_keys::LOAD_LIMIT;
     use crate::BoxFut;
 
     fn t0() -> SystemTime {
@@ -1170,5 +1195,85 @@ mod tests {
                 prop_assert!(p < max_served_age);
             }
         }
+    }
+
+    /// Runs `current` until the store holds its load, then drops it.
+    async fn drop_mid_load(keys: &PublishedKeys, store: &Store, clock: &Arc<dyn Clock>) {
+        store.hang.store(true, Ordering::SeqCst);
+        tokio::select! {
+            _ = keys.current(clock) => panic!("answered while its load was held"),
+            () = store.hanging.notified() => {}
+        }
+        store.hang.store(false, Ordering::SeqCst);
+    }
+
+    /// Lets the load the store holds end, and waits until its task has.
+    async fn finish_load(keys: &PublishedKeys, store: &Store) {
+        store.release.notify_one();
+        let ended = tokio::time::timeout(secs(10), keys.last_attempt.lock()).await;
+        drop(ended.expect("the load never ended"));
+    }
+
+    /// #50: at an instance's first use, a request dropped while its load ran
+    /// left nothing to serve for a refresh period.
+    #[tokio::test]
+    async fn a_dropped_first_request_still_brings_the_snapshot_in() {
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(t0()));
+        let store = Arc::new(Store::default());
+        store.inner.set(ring(1));
+        let keys = keys(&store, 60, 300, 3600);
+        drop_mid_load(&keys, &store, &clock).await;
+        finish_load(&keys, &store).await;
+        let served = keys
+            .current(&clock)
+            .await
+            .expect("a 500 on a healthy store");
+        assert_eq!(set(&served.body), ring(1).published());
+        assert_eq!(
+            store.loads.load(Ordering::SeqCst),
+            1,
+            "the dropped request's"
+        );
+    }
+
+    /// #50: the first request of every period is dropped while its load
+    /// runs, until well past the serve limit. The set is served throughout,
+    /// and each period costs one load.
+    #[tokio::test]
+    async fn dropping_the_first_request_of_every_period_does_not_age_the_snapshot() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        store.inner.set(ring(1));
+        let keys = keys(&store, 60, 300, 3600);
+        assert!(keys.current(&dyn_clock).await.is_some());
+        for period in 1..=10 {
+            clock.advance(secs(60));
+            drop_mid_load(&keys, &store, &dyn_clock).await;
+            assert!(keys.current(&dyn_clock).await.is_some(), "during {period}");
+            finish_load(&keys, &store).await;
+            assert!(keys.current(&dyn_clock).await.is_some(), "after {period}");
+            assert_eq!(store.loads.load(Ordering::SeqCst), 1 + period);
+        }
+    }
+
+    /// A load that hangs is given up at the limit, so it holds neither its
+    /// own request nor the next period's refresh.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_load_is_given_up_and_a_later_refresh_succeeds() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        store.inner.set(ring(1));
+        let keys = keys(&store, 60, 300, 3600);
+        store.hang.store(true, Ordering::SeqCst);
+        let from = tokio::time::Instant::now();
+        assert_eq!(keys.current(&dyn_clock).await, None);
+        assert_eq!(from.elapsed(), LOAD_LIMIT);
+        store.hang.store(false, Ordering::SeqCst);
+        assert_eq!(keys.current(&dyn_clock).await, None, "the period is spent");
+        clock.advance(secs(60));
+        assert!(keys.current(&dyn_clock).await.is_some());
+        assert_eq!(store.loads.load(Ordering::SeqCst), 2);
     }
 }

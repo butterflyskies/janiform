@@ -14,6 +14,13 @@ validator (D28), and it bears on ADR-0014's D5 clause "there is no
 background task" (see Open). AGENTS.md section 5.5 is amended with it;
 `Cargo.toml` changes with the code.
 
+**A stopgap is built for 0.1.0** (janiform#50): the second alternative below,
+a spawned task per refresh, with the two faults named there met in part. A
+load is given up after 15 seconds, so a hung one can't keep the guard, and a
+panic is logged where it happens. What it still lacks is what the owner is
+for: a start and a stop the host controls, and a status to read. This ADR
+stays the plan, and its Context describes the code before the stopgap.
+
 ## Context
 Two key sets read the key store (`SigningKeyStore::load`) on behalf of
 anonymous requests:

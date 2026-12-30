@@ -82,6 +82,9 @@ async fn two_clients_acting_for_one_person_are_told_apart() {
     let (h, _) = setup().await;
     let slack = h.issue(&user("alice", "slack-agent", RESOURCE, &[])).await;
     let desktop = h.issue(&user("alice", "desktop", RESOURCE, &[])).await;
+    // The copy of the ring is from before the key was made, and a request
+    // does not wait for another's reload (D28): bring the key in first.
+    verify(&h, &slack).await;
     let (a, b) = tokio::join!(verify(&h, &slack), verify(&h, &desktop));
     assert_eq!(a.principal(), b.principal());
     assert_eq!(a.scopes(), b.scopes());

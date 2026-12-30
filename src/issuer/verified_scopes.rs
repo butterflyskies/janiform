@@ -124,6 +124,9 @@ async fn two_tokens_of_one_person_keep_their_own_scopes() {
     let narrow = h
         .issue(&user("alice", "desktop", RESOURCES[1], &["calendar:read"]))
         .await;
+    // The copy of the ring is from before the key was made, and a request
+    // does not wait for another's reload (D28): bring the key in first.
+    verify(&h, 1, &wide).await.unwrap();
     let (a, b) = tokio::join!(verify(&h, 1, &wide), verify(&h, 1, &narrow));
     let (a, b) = (a.unwrap(), b.unwrap());
     let again = verify(&h, 1, &narrow).await.unwrap();

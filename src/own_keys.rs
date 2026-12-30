@@ -13,7 +13,7 @@
 //! The departure is on purpose. ADR-0008 has a second caller wait for the
 //! fetch in progress, then look at the set again. Here, within the
 //! deadline, no request waits behind another's reload: it uses the copy as
-//! it is. A store whose load hangs then holds only the request that runs
+//! it is. A store whose load hangs then holds only the request that started
 //! the load, not every bearer request. The cost: a valid token signed by a key the copy lacks, such
 //! as a new key with no publish lead, is refused (401) if it arrives
 //! while another request's reload runs, even when that reload brings the
@@ -39,16 +39,28 @@
 //! unknown-`kid` interval, until a reload of either kind supplies the key,
 //! or another request's reload runs (ADR-0014).
 //!
+//! A reload runs in a task of its own ([`in_own_task`]), so a request that
+//! is dropped while its reload runs, by a client that hangs up or a
+//! host's timeout, does not stop it: the reload finishes and the copy takes
+//! what it brought. The attempt is stamped before the load, so without this
+//! each dropped request would spend an interval for nothing, and a few of
+//! them could keep the copy from ever being reloaded (#50). The task
+//! ends by [`LOAD_LIMIT`], so a store whose load hangs cannot hold the lock,
+//! and with it every later reload, for longer than that.
+//!
 //! The copy only moves forward in the ring's generation: a ring older than
 //! the one it holds is never taken (see [`OwnKeys::take`]).
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwapOption;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tracing::instrument::{Instrument as _, WithSubscriber as _};
 
 use crate::clock::Clock;
-use crate::keys::{KeyRing, PublicKey, SigningKeyStore};
+use crate::keys::{KeyRing, KeyStoreError, PublicKey, SigningKeyStore};
 
 /// The longest a request past the deadline waits for a reload another
 /// request is running: long for a healthy store's read, and short enough
@@ -57,6 +69,42 @@ use crate::keys::{KeyRing, PublicKey, SigningKeyStore};
 /// runtime that serves requests needs tokio's timer (`enable_time`).
 /// `PublishedKeys` waits as long for a refresh of its snapshot (#309).
 pub(crate) const RELOAD_WAIT: Duration = Duration::from_secs(5);
+
+/// The longest one load of the key ring may take, for this copy and for
+/// `PublishedKeys`' snapshot. Past it the load is dropped and counts as
+/// failed. It is for a store that sets no bound. It is longer than one
+/// attempt of the Postgres store by default (`DEFAULT_POSTGRES_CALL_TIMEOUT`,
+/// 10 s), but that store may retry, or be given a longer bound, and then
+/// this limit can end the load first. Counted on tokio's clock, as
+/// [`RELOAD_WAIT`] is.
+pub(crate) const LOAD_LIMIT: Duration = Duration::from_secs(15);
+
+/// Loads the ring from `store`, for at most [`LOAD_LIMIT`]. A panic in the
+/// store is logged here, where it happens: the request that asked may be
+/// gone.
+pub(crate) async fn load_ring(store: &dyn SigningKeyStore) -> Result<KeyRing, KeyStoreError> {
+    struct LogPanic;
+    impl Drop for LogPanic {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                tracing::warn!(operation = "load", "signing key load panicked");
+            }
+        }
+    }
+    let _log = LogPanic;
+    tokio::time::timeout(LOAD_LIMIT, store.load())
+        .await
+        .unwrap_or_else(|_| Err(KeyStoreError::Backend("the load took too long".into())))
+}
+
+/// Runs `load` in a task of its own and waits for it, so a caller that is
+/// dropped meanwhile does not stop it. Returns what it returned, or `false`
+/// if it panicked ([`load_ring`] logs that).
+pub(crate) async fn in_own_task(load: impl Future<Output = bool> + Send + 'static) -> bool {
+    // The request's span and subscriber go with it.
+    let task = tokio::spawn(load.in_current_span().with_current_subscriber());
+    task.await.unwrap_or(false)
+}
 
 /// The last attempt of each kind of reload, on the host clock.
 #[derive(Default)]
@@ -77,16 +125,19 @@ struct Snapshot {
 }
 
 /// The validator's copy of the key ring, shared by every resource server
-/// one handle builds.
+/// one handle builds. A clone shares the copy and the attempts: a reload's
+/// task holds one.
+#[derive(Clone)]
 pub(crate) struct OwnKeys {
     store: Arc<dyn SigningKeyStore>,
     /// `None` until the first successful load: a copy never loaded is past
     /// its deadline.
-    snapshot: ArcSwapOption<Snapshot>,
+    snapshot: Arc<ArcSwapOption<Snapshot>>,
     /// When each kind of reload was last attempted, failed or not, on the
-    /// host clock. The lock is held across the decision and the load, so
-    /// one reload of either kind runs at a time.
-    last_attempt: tokio::sync::Mutex<Attempts>,
+    /// host clock. The lock is held across the decision and the load, by
+    /// the load's task from its start, so one reload of either kind runs at
+    /// a time.
+    last_attempt: Arc<Mutex<Attempts>>,
     interval: Duration,
     deadline: Duration,
 }
@@ -99,8 +150,8 @@ impl OwnKeys {
     ) -> Self {
         Self {
             store,
-            snapshot: ArcSwapOption::empty(),
-            last_attempt: tokio::sync::Mutex::new(Attempts::default()),
+            snapshot: Arc::default(),
+            last_attempt: Arc::default(),
             interval,
             deadline,
         }
@@ -167,10 +218,10 @@ impl OwnKeys {
     /// Loads the ring now, whatever its age and the interval. Returns
     /// whether the load succeeded; on failure the copy is unchanged, and a
     /// ring older than the copy is ignored ([`OwnKeys::take`]). The age
-    /// counts from before the load.
+    /// counts from before the load, which ends by [`LOAD_LIMIT`].
     pub(crate) async fn load_now(&self, clock: &Arc<dyn Clock>) -> bool {
         let read_at = clock.monotonic();
-        match self.store.load().await {
+        match load_ring(&*self.store).await {
             Ok(ring) => {
                 self.take(&ring, read_at);
                 true
@@ -201,12 +252,12 @@ impl OwnKeys {
     pub(crate) async fn fresh(&self, clock: &Arc<dyn Clock>) -> Option<Arc<[PublicKey]>> {
         let due = self.age(clock).is_none_or(|age| age >= self.deadline / 2);
         if due {
-            if let Ok(mut last) = self.last_attempt.try_lock() {
+            if let Ok(mut last) = self.last_attempt.clone().try_lock_owned() {
                 // Another request may have reloaded since the age was read.
                 let still_due = self.age(clock).is_none_or(|age| age >= self.deadline / 2);
                 if still_due && self.interval_passed(last.periodic, clock.now()) {
                     last.periodic = Some(clock.now());
-                    self.load_now(clock).await;
+                    self.reload(last, clock).await;
                 }
             } else {
                 // This reading is the answer when there is one: a second
@@ -261,7 +312,7 @@ impl OwnKeys {
         // where another request's reload can bring `kid` in between the
         // caller's lookup and here. The test suite runs single-threaded,
         // so no test reaches them with the key newly in.
-        let Ok(mut last) = self.last_attempt.try_lock() else {
+        let Ok(mut last) = self.last_attempt.clone().try_lock_owned() else {
             return held(self);
         };
         if held(self) {
@@ -272,7 +323,19 @@ impl OwnKeys {
         }
         // Stamped before the load is awaited, as ADR-0008 stamps a fetch.
         last.unknown_kid = Some(clock.now());
-        self.load_now(clock).await
+        self.reload(last, clock).await
+    }
+
+    /// Runs [`OwnKeys::load_now`] in a task of its own and waits for it. The
+    /// caller has stamped its attempt in `last`, and the task holds that lock
+    /// until the load ends, whether or not the caller is still waiting.
+    async fn reload(&self, last: OwnedMutexGuard<Attempts>, clock: &Arc<dyn Clock>) -> bool {
+        let (own, clock) = (self.clone(), clock.clone());
+        in_own_task(async move {
+            let _last = last;
+            own.load_now(&clock).await
+        })
+        .await
     }
 
     /// Whether a reload may be attempted at `now`: none was attempted yet,
