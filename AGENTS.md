@@ -775,6 +775,7 @@ cargo deny check                                      # advisories, bans, licens
   pushes to `main`, using stable Rust: `cargo fmt --all -- --check`, then
   `cargo clippy --workspace --all-targets -- -D warnings`, then fetch Dex,
   then `cargo nextest run --workspace --no-fail-fast`, then
+  `cargo test --workspace --doc`, since nextest runs no doc tests, then
   `cargo-deny check`. All of them must pass. Third-party actions are pinned
   by commit SHA, and the nextest tarball is checked by sha256. Keep that
   pinning when editing the workflow. CI does not run `cargo doc`. The

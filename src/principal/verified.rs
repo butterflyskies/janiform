@@ -313,6 +313,23 @@ impl VerifiedPrincipal {
     }
 }
 
+/// A host cannot call the constructors. These examples are built for the
+/// doc tests alone, not shown in the documentation. Each compiles once its
+/// constructor is public. Stable rustdoc does not check the error code, so
+/// one that came to fail for another reason would still pass.
+///
+/// ```compile_fail,E0624
+/// let _ = |p: janiform::Principal| janiform::VerifiedPrincipal::by_session(p);
+/// ```
+///
+/// ```compile_fail,E0624
+/// let _ = |p: janiform::Principal, issuer: janiform::IssuerId, id: janiform::ClientId| {
+///     janiform::VerifiedPrincipal::by_token(p, Default::default(), issuer, id)
+/// };
+/// ```
+#[cfg(doctest)]
+struct ConstructorsArePrivate;
+
 impl Deref for VerifiedPrincipal {
     type Target = Principal;
 

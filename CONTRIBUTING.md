@@ -84,7 +84,9 @@ and runs on every pull request and on pushes to `main`. In order, it:
 5. runs the tests with `cargo nextest run --workspace --no-fail-fast
    --features postgres,sqlite`, against a Postgres 18 service container
    pinned by digest, at `JANIFORM_POSTGRES_URL`;
-6. runs `cargo deny check`.
+6. runs the documentation examples, which nextest leaves out, with
+   `cargo test --workspace --doc`;
+7. runs `cargo deny check`.
 
 The Postgres store's tests (`tests/postgres_store.rs`) build only with
 the `postgres` feature, and then need `JANIFORM_POSTGRES_URL`, a
