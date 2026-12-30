@@ -1194,6 +1194,14 @@ janiform from its repository, before `0.1.0`.
   provider's document names. A host that reaches its provider over plain
   `http` on another machine or container has to put TLS in front of it.
 
+- After `ProviderConfig::issuer_url` changes, people have to log in again
+  (#318). A stored session from another provider than the configured one
+  attaches no principal and does not reach the consent page, and a code or
+  a refresh token from one is `invalid_grant`. Before, that session still
+  signed the person in, and no token could be issued for it. Nothing is
+  revoked: if the setting is changed back, sessions and refresh tokens that
+  have not expired work again.
+
 - An authorization server issuer or a resource URI that is not a URL as
   written is refused at build (janiform#225): the issuer
   (`ConfigError::InvalidIssuer`) when it holds a character a URL must

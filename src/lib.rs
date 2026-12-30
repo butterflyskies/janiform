@@ -1041,7 +1041,11 @@ impl Janiform {
     /// The layer that attaches a [`VerifiedPrincipal`] to requests carrying
     /// a valid session cookie, and nothing otherwise. It never rejects.
     pub fn layer(&self) -> PrincipalLayer {
-        PrincipalLayer::new(self.sessions.clone(), self.clock.clone())
+        PrincipalLayer::new(
+            self.sessions.clone(),
+            IssuerId::new(self.config.provider.issuer_url.clone()),
+            self.clock.clone(),
+        )
     }
 
     /// Discovers the provider and builds a resource server for `resource`:

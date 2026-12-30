@@ -17,6 +17,13 @@ pub struct ProviderConfig {
     /// host is loopback (`localhost`, `127.0.0.0/8` or `[::1]`), for
     /// development; discovery refuses any other. With an `https` issuer,
     /// no request to the provider goes over plain `http`.
+    ///
+    /// After it changes, a stored session, code or refresh token from
+    /// another provider is refused, so people log in again. The comparison is
+    /// exact: adding or dropping a trailing slash is a change too. This
+    /// revokes nothing. If it is changed back, the sessions and refresh
+    /// tokens that have not expired work again; a code presented meanwhile
+    /// is spent.
     pub issuer_url: String,
     /// The client id this app is registered under.
     pub client_id: String,

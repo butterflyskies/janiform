@@ -140,7 +140,9 @@ agreement, and it cannot be slipped in as a refactor.
 
 6. **A session is live exactly while `now < expires_at`.** It is dead at
    that instant (`SessionRecord::is_live_at` in `src/session.rs`; ADR-0004).
-   The `<=` mutant must fail the tests.
+   The `<=` mutant must fail the tests. A live session whose issuer is not
+   the configured provider authenticates no one and reaches no consent page
+   (#318; `tests/provider_change.rs`, `tests/principal_layer.rs`).
 7. **The host clock is the only source of time** for session expiry,
    ID-token and access-token time checks, audit timestamps
    and the signing key refetch interval (ADR-0008, ADR-0010). Production

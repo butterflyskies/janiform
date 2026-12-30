@@ -938,7 +938,8 @@ async fn check(
 ///    another client, `invalid_grant`;
 /// 3. a used token revokes its grant, `refresh_reused`, whether or not it
 ///    has expired;
-/// 4. the token's own expiry, on the host clock;
+/// 4. the token's own expiry, on the host clock, and its provider, which must
+///    be the configured one;
 /// 5. `scope`, if given, within the grant's, and `resource`, if given, the
 ///    grant's (`invalid_scope`, `invalid_target`), checked against the
 ///    current configuration too (D76, proposed).
@@ -1029,6 +1030,11 @@ async fn refresh_token(
     }
     // 4. Dead at its expiry, the earlier of its own and the grant's end.
     if now >= view.expires_at {
+        return Err(invalid());
+    }
+    // Nor can a person of another provider than the configured one be issued
+    // a token (ADR-0017): the provider changed since the grant (#318).
+    if view.issuer.as_str() != e.server.upstream {
         return Err(invalid());
     }
     // The certificate to bind to, before anything is spent (ADR-0026).
@@ -1291,7 +1297,8 @@ async fn revocation(
 ///    the grant cap is spent (`grant_capacity`);
 /// 3. the code's client is this one;
 /// 4. `redirect_uri` is the code's;
-/// 5. the host clock is before the code's expiry;
+/// 5. the host clock is before the code's expiry, and the provider it was
+///    issued under is the configured one;
 /// 6. the verifier is 43 to 128 characters of RFC 7636's alphabet, and
 ///    its S256 hash is the code's challenge, compared in constant time
 ///    (3 to 6: `invalid_grant`);
@@ -1354,7 +1361,7 @@ async fn authorization_code(
     facts.person = Some((rec.subject.clone(), rec.issuer.clone()));
     // 3 to 7. A refusal revokes the grant the take reserved, so it stops
     // counting toward the cap now rather than at its expiry (D47, D48).
-    if let Err(refused) = after_take(p, &id, &rec, now) {
+    if let Err(refused) = after_take(p, &id, &e.server.upstream, &rec, now) {
         abandon(e, &grant).await;
         return Err(refused.into());
     }
@@ -1415,7 +1422,13 @@ async fn authorization_code(
 
 /// Checks 3 to 7 of [`authorization_code`], on the code `rec` the take
 /// returned, for the client `id`.
-fn after_take(p: &Params, id: &str, rec: &CodeRecord, now: SystemTime) -> Result<(), Refused> {
+fn after_take(
+    p: &Params,
+    id: &str,
+    provider: &str,
+    rec: &CodeRecord,
+    now: SystemTime,
+) -> Result<(), Refused> {
     let bad = || Refused::InvalidGrant("invalid_grant");
     // 3.
     if rec.client_id.as_str() != id {
@@ -1427,6 +1440,10 @@ fn after_take(p: &Params, id: &str, rec: &CodeRecord, now: SystemTime) -> Result
     }
     // 5. Dead at its expiry.
     if now >= rec.expires_at {
+        return Err(bad());
+    }
+    // So is one of another provider than the configured one (#318).
+    if rec.issuer.as_str() != provider {
         return Err(bad());
     }
     // 6.

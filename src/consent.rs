@@ -520,15 +520,19 @@ struct LiveSession {
 }
 
 /// The live session the request's cookie names, if any. A store error is
-/// no session, as at the principal layer (ADR-0001). The store is handed
+/// no session, as at the principal layer (ADR-0001), and so is a session
+/// from another provider than the configured one: no token could be issued
+/// for it (#318). The store is handed
 /// the cookie's digest, never the cookie (ADR-0021 D92).
 async fn live_session(e: &Endpoint, headers: &HeaderMap, now: SystemTime) -> Option<LiveSession> {
     let id = session_cookie(headers)?;
     match e.sessions.load(SessionDigest::of(&id)).await {
-        Ok(Some(rec)) if rec.is_live_at(now) => Some(LiveSession {
-            principal: rec.principal(&id),
-            auth_time: rec.auth_time,
-        }),
+        Ok(Some(rec)) if rec.is_live_at(now) && rec.issuer.as_str() == e.server.upstream => {
+            Some(LiveSession {
+                principal: rec.principal(&id),
+                auth_time: rec.auth_time,
+            })
+        }
         Ok(_) => None,
         Err(_) => {
             tracing::debug!(operation = "load", "session store load failed");

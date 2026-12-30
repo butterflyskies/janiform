@@ -128,6 +128,21 @@ async fn handler_sees_the_stored_principal() {
     assert_eq!(*h.seen.lock().unwrap(), vec![principal("s-alice", "alice")]);
 }
 
+/// The host's provider changed and its session store stayed (#318): a
+/// session the old provider vouched for is not one here.
+#[tokio::test]
+async fn a_session_of_another_provider_is_401() {
+    let h = harness();
+    let rec = SessionRecord {
+        issuer: IssuerId::new("https://old-idp.test"),
+        ..record("s-alice", "alice", in_an_hour())
+    };
+    h.store.save(rec, SystemTime::now()).await.unwrap();
+    let status = get_protected(&h.app, Some(&session_cookie("s-alice"))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(h.seen.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn two_sessions_yield_two_principals() {
     let h = harness();

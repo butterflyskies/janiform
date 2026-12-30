@@ -14,7 +14,7 @@ use crate::bearer::Bearer;
 use crate::clock::Clock;
 use crate::cookie::single_cookie;
 use crate::peer::PeerLeaf;
-use crate::principal::{SessionId, VerifiedPrincipal};
+use crate::principal::{IssuerId, SessionId, VerifiedPrincipal};
 use crate::resource::{Challenge, PrincipalRejection};
 use crate::session::{SessionDigest, SessionStore};
 use crate::BoxFut;
@@ -38,7 +38,7 @@ pub const SESSION_COOKIE: &str = "__Host-janiform_session";
 /// It runs in one of two modes, chosen by how it is made:
 ///
 /// - [`Janiform::layer`](crate::Janiform::layer): the session cookie must
-///   map to a stored, unexpired session.
+///   map to a stored, unexpired session from the configured provider.
 /// - [`ResourceServer::layer`](crate::ResourceServer::layer), from
 ///   [`Janiform::resource_server`](crate::Janiform::resource_server): the
 ///   `Authorization: Bearer` header must carry a valid access token for
@@ -56,16 +56,21 @@ pub struct PrincipalLayer {
 /// Where a layer's principals come from.
 #[derive(Clone)]
 enum PrincipalSource {
-    /// The session cookie, looked up in the host's store.
-    Sessions(Arc<dyn SessionStore>),
+    /// The session cookie, looked up in the host's store. Only a session
+    /// from the configured provider, the issuer beside the store, counts.
+    Sessions(Arc<dyn SessionStore>, IssuerId),
     /// The bearer access token, verified against the issuer's keys.
     Bearer(Arc<Bearer>),
 }
 
 impl PrincipalLayer {
-    pub(crate) fn new(sessions: Arc<dyn SessionStore>, clock: Arc<dyn Clock>) -> Self {
+    pub(crate) fn new(
+        sessions: Arc<dyn SessionStore>,
+        provider: IssuerId,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
-            source: PrincipalSource::Sessions(sessions),
+            source: PrincipalSource::Sessions(sessions, provider),
             clock,
         }
     }
@@ -82,7 +87,7 @@ impl PrincipalLayer {
     pub(crate) fn validator(&self) -> Option<Arc<Bearer>> {
         match &self.source {
             PrincipalSource::Bearer(b) => Some(b.clone()),
-            PrincipalSource::Sessions(_) => None,
+            PrincipalSource::Sessions(..) => None,
         }
     }
 }
@@ -135,8 +140,8 @@ where
             req.extensions_mut().remove::<VerifiedPrincipal>();
             req.extensions_mut().remove::<Challenge>();
             let principal = match &source {
-                PrincipalSource::Sessions(sessions) => {
-                    resolve(&**sessions, &*clock, req.headers()).await
+                PrincipalSource::Sessions(sessions, provider) => {
+                    resolve(&**sessions, provider, &*clock, req.headers()).await
                 }
                 PrincipalSource::Bearer(bearer) => {
                     // The host's proof for this connection, never a header
@@ -165,6 +170,7 @@ where
 
 async fn resolve(
     sessions: &dyn SessionStore,
+    provider: &IssuerId,
     clock: &dyn Clock,
     headers: &HeaderMap,
 ) -> Option<VerifiedPrincipal> {
@@ -187,6 +193,10 @@ async fn resolve(
     };
     if !rec.is_live_at(clock.now()) {
         tracing::debug!("stored session expired");
+        return None;
+    }
+    if rec.issuer != *provider {
+        tracing::debug!("stored session is from another provider than the configured one");
         return None;
     }
     Some(VerifiedPrincipal::by_session(rec.principal(&id)))

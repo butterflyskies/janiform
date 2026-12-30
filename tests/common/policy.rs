@@ -62,7 +62,8 @@ pub async fn caller(subject: &str) -> VerifiedPrincipal {
 
 /// `subject` of `issuer`, signed in, as a handler receives a caller: a live
 /// session for them is stored, and a request carrying its cookie passes
-/// through janiform's principal layer, which attaches the caller.
+/// through the principal layer of a janiform whose provider is `issuer`,
+/// which attaches the caller.
 pub async fn caller_of(issuer: &str, subject: &str) -> VerifiedPrincipal {
     let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let id = SessionId::new(CALLER_SESSION);
@@ -80,8 +81,8 @@ pub async fn caller_of(issuer: &str, subject: &str) -> VerifiedPrincipal {
         )
         .await
         .expect("the memory store saves");
-    let jf =
-        janiform_on(sessions, AuditMode::DiagnosticOnly).with_clock(Arc::new(ManualClock::new(t0)));
+    let jf = janiform_on(issuer, sessions, AuditMode::DiagnosticOnly)
+        .with_clock(Arc::new(ManualClock::new(t0)));
     let attached = tower::service_fn(|req: Request<()>| async move {
         Ok::<_, Infallible>(req.extensions().get::<VerifiedPrincipal>().cloned())
     });
@@ -113,23 +114,20 @@ pub fn folder(id: &str) -> Resource {
 /// A janiform handle with `audit` and the given policy store. Checks never
 /// talk to the provider, so it is a placeholder.
 pub fn janiform_audited(store: Option<Arc<dyn PolicyStore>>, audit: AuditMode) -> Janiform {
-    let jf = janiform_on(Arc::new(MemorySessionStore::default()), audit);
+    let sessions = Arc::new(MemorySessionStore::default());
+    let jf = janiform_on("https://idp.invalid", sessions, audit);
     match store {
         Some(store) => jf.with_policies(store),
         None => jf,
     }
 }
 
-/// A janiform handle on `sessions` with `audit`. Checks never talk to the
-/// provider, so it is a placeholder.
-fn janiform_on(sessions: Arc<MemorySessionStore>, audit: AuditMode) -> Janiform {
+/// A janiform handle on `sessions` with `audit`, for the provider `issuer`,
+/// which it never talks to: only a session from `issuer` authenticates.
+fn janiform_on(issuer: &str, sessions: Arc<MemorySessionStore>, audit: AuditMode) -> Janiform {
     Janiform::new(
         Config {
-            provider: ProviderConfig::new(
-                "https://idp.invalid",
-                "client",
-                "https://app.invalid/auth/callback",
-            ),
+            provider: ProviderConfig::new(issuer, "client", "https://app.invalid/auth/callback"),
             session_ttl: Duration::from_secs(3600),
         },
         sessions,
