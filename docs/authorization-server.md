@@ -1103,9 +1103,16 @@ ADR-0014 records this.
   last attempt, failed or not, both on the monotonic reading, and the
   snapshot's age counts from before its load. One refresh runs at a
   time, and a request that finds one running serves the snapshot as it
-  is, without waiting; so a hung load wedges refreshes on that instance
-  until the route answers 500 below, and a cold instance answers 500 to
-  requests that arrive during its first load. A failed refresh leaves
+  is, without waiting. With no snapshot to serve (none loaded yet, or the
+  one there is too old), it waits for that refresh for at most 5 seconds:
+  a burst at an instance's first use, or after an idle spell, would
+  otherwise get a 500 for all but its first request (janiform#309). After
+  the wait it is answered from the snapshot there is by then, or with a
+  500, and does not read the store. So a hung load wedges refreshes on
+  that instance. Once the snapshot is too old, each other request waits,
+  and gets a 500 only if there is still nothing to serve: a signer or a
+  rotation on this instance can put a new snapshot there meanwhile. The wait uses tokio's timer, as the own
+  validator's does (below). A failed refresh leaves
   the snapshot and its age; the last good set is served while younger
   than both `key_ring_deadline` (D28) and the publish lead, then the
   route answers 500 until a refresh succeeds. The instance's own writes

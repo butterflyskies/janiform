@@ -55,7 +55,8 @@ use crate::keys::{KeyRing, PublicKey, SigningKeyStore};
 /// that a store whose load hangs does not hold requests open. Counted on
 /// tokio's clock, since the host's [`Clock`] cannot wake a waiter, so the
 /// runtime that serves requests needs tokio's timer (`enable_time`).
-const RELOAD_WAIT: Duration = Duration::from_secs(5);
+/// `PublishedKeys` waits as long for a refresh of its snapshot (#309).
+pub(crate) const RELOAD_WAIT: Duration = Duration::from_secs(5);
 
 /// The last attempt of each kind of reload, on the host clock.
 #[derive(Default)]
@@ -207,7 +208,13 @@ impl OwnKeys {
                     last.periodic = Some(clock.now());
                     self.load_now(clock).await;
                 }
-            } else if self.within_deadline(clock).is_none() {
+            } else {
+                // This reading is the answer when there is one: a second
+                // could find the copy just past the deadline, and refuse the
+                // token with no wait.
+                if let Some(set) = self.within_deadline(clock) {
+                    return Some(set);
+                }
                 // Another request is reloading, and the copy is too old to
                 // verify against. The lock is free once that reload ends.
                 // The copy there is after the wait is this request's answer,
@@ -297,6 +304,28 @@ mod tests {
 
     fn holds(set: &[PublicKey], kid: &str) -> bool {
         key_named(set, kid).is_some()
+    }
+
+    /// The copy reaches its deadline just after a request found it young
+    /// enough not to wait for a running reload: the request still verifies
+    /// against it.
+    #[tokio::test]
+    async fn a_copy_that_reaches_the_deadline_after_it_was_read_is_used() {
+        let deadline = Duration::from_secs(300);
+        let start: Arc<dyn Clock> = Arc::new(ManualClock::new(t0()));
+        let key = SigningKey::new([1; 32], t0(), KeyState::Current { since: t0() });
+        let store = Arc::new(MemorySigningKeyStore::default());
+        store.set(KeyRing::checked(1, vec![key]).unwrap());
+        let own = OwnKeys::new(store, Duration::from_secs(60), deadline);
+        assert!(own.load_now(&start).await);
+        let _reloading = own.last_attempt.lock().await;
+        // One reading finds the reload due, and one the copy usable.
+        let clock: Arc<dyn Clock> = Arc::new(crate::clock::Crossing {
+            limit: deadline,
+            before: 2.into(),
+        });
+        assert!(own.fresh(&clock).await.is_some(), "a 401 at the deadline");
+        assert_eq!(clock.monotonic(), deadline, "the clock did cross it");
     }
 
     /// A reload brings in generation N+1, in which a compromise rotation

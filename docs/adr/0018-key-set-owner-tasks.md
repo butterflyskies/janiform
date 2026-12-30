@@ -56,7 +56,8 @@ from the code shape this decision:
   `KeySet` (`src/jwks.rs`) uses. Neither key set here puts a deadline on
   a load today. `time` is declared since #71, for the revocation list's
   refresher. Since janiform#307 `OwnKeys::fresh` uses it too, for its
-  5-second wait, but not to time a load.
+  5-second wait, but not to time a load, and since janiform#309
+  `PublishedKeys::current` does the same.
 - **No request waits behind another's load, on purpose.** A request
   that finds `try_lock` held serves the snapshot as it is, or is
   refused (`src/own_keys.rs`, module doc and `refresh`; ADR-0014,
@@ -67,7 +68,9 @@ from the code shape this decision:
   it. Tests pin this (`requests_during_a_refresh_neither_read_the_store_nor_wait`,
   mutant K14; `tests/own_keys_hung_store.rs`). Since janiform#307 there is
   one exception: past its copy's deadline, `OwnKeys::fresh` waits up to 5
-  seconds for a reload that is running. This ADR reverses the rule (see
+  seconds for a reload that is running. Since janiform#309
+  `PublishedKeys::current` does so too, when it has no snapshot it may
+  serve. This ADR reverses the rule (see
   **Decided**): every request that needs fresh keys waits,
   and the wait is bounded, because janiform times both the wait and
   each load (Decision).
@@ -630,14 +633,13 @@ from the code shape this decision:
   request limits bound how many it holds. The owner sits in a hung load
   only until its timer fires. On a healthy store, requests that arrive
   during a refresh now wait for it, for as long as the load takes,
-  where today they are answered at once, except past the own validator's
-  deadline, where they wait up to 5 seconds (janiform#307); and a request during warm-up
+  where today they are answered at once, except with no copy or snapshot
+  young enough to use, where they wait up to 5 seconds (janiform#307,
+  janiform#309); and a request during warm-up
   waits for the first load instead of being refused.
 - The module docs that state the old choice change with the code:
-  `src/published_keys.rs` (that no request waits behind another's load,
-  and that a bounded wait would need a timer the crate lacks),
-  `src/own_keys.rs` (that no request within the deadline waits behind
-  another's load), `SigningKeyStore::load` in
+  `src/published_keys.rs` and `src/own_keys.rs` (that no request waits
+  behind another's load while the set it has may still be used), `SigningKeyStore::load` in
   `src/keys.rs`, and the own validator's entry in
   `docs/authorization-server.md`.
 - A host with an authorization server calls `start_key_owners` and

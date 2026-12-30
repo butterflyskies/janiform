@@ -201,8 +201,13 @@ impl<S: FetchedKeys> KeySet<S> {
             let lock = self.last_attempt.clone();
             let held = match lock.clone().try_lock_owned() {
                 Ok(held) => Some(held),
-                Err(_) if self.within(limit.deadline, clock).is_some() => None,
                 Err(_) => {
+                    // This reading is the answer when there is one: a second
+                    // could find the set just past the deadline, and refuse
+                    // the token with no wait.
+                    if let Some(set) = self.within(limit.deadline, clock) {
+                        return Some(set);
+                    }
                     let held = lock.lock_owned().await;
                     // A fetch that ended during the wait is this request's
                     // answer, whatever it brought and however long it took.
@@ -536,6 +541,21 @@ mod tests {
         let clock: Arc<dyn Clock> = overtaken;
         assert!(keys.fresh(LIMIT, &http, &clock).await.is_some());
         assert_eq!(keys.last_attempt.try_lock().unwrap().periodic, None);
+    }
+
+    /// The set reaches its deadline just after a request found it young
+    /// enough not to wait for a running fetch: the request still uses it.
+    #[tokio::test]
+    async fn a_set_that_reaches_the_deadline_after_it_was_read_is_used() {
+        let (keys, http) = key_set(Panics);
+        let _fetching = keys.last_attempt.clone().lock_owned().await;
+        // One reading finds the fetch due, and one the set usable.
+        let clock: Arc<dyn Clock> = Arc::new(crate::clock::Crossing {
+            limit: LIMIT.deadline,
+            before: 2.into(),
+        });
+        assert!(keys.fresh(LIMIT, &http, &clock).await.is_some());
+        assert_eq!(clock.monotonic(), LIMIT.deadline, "the clock did cross it");
     }
 
     /// A request that waited past the deadline for a lock whose holder did

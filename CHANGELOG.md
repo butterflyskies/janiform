@@ -846,7 +846,9 @@ The first public release, on crates.io.
   `ProviderConfig::jwks_refetch_interval`, lowered to half the key
   publish lead and half `key_ring_deadline` if longer and raised to 1 s
   if shorter, so a refresh is due well before the set can no longer be
-  served and a request during one is still answered. While a refresh fails it
+  served and a request during one is still answered. With no snapshot it
+  may serve, a request waits up to 5 seconds for a refresh that is running,
+  so a burst at first use or after an idle spell isn't answered 500. While a refresh fails it
   serves the last good set until it is as old as `key_ring_deadline` or
   the publish lead, whichever is shorter (then 500), so a key published
   with its lead is in every instance's answers by a lead after it was

@@ -109,3 +109,29 @@ impl Clock for ManualClock {
         self.lock().monotonic
     }
 }
+
+/// A clock that reaches `limit` between two of its readings: the first
+/// `before` are 1 ns short of it, and the rest are at it. For one task: two
+/// that read it at once could both take the same early reading.
+#[cfg(test)]
+pub(crate) struct Crossing {
+    pub(crate) limit: Duration,
+    pub(crate) before: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl Clock for Crossing {
+    fn now(&self) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)
+    }
+
+    fn monotonic(&self) -> Duration {
+        use std::sync::atomic::Ordering::SeqCst;
+        let left = self.before.load(SeqCst);
+        if left == 0 {
+            return self.limit;
+        }
+        self.before.store(left - 1, SeqCst);
+        self.limit - Duration::from_nanos(1)
+    }
+}

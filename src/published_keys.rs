@@ -27,17 +27,25 @@
 //! the reading taken before its load began, so a slow store cannot make it
 //! look younger than the ring it holds.
 //!
-//! One refresh runs at a time, and no request waits behind it: a request
-//! that finds one running serves the snapshot as it is, as `OwnKeys` does
-//! (`src/own_keys.rs`), so a store whose load hangs holds only the request
-//! that runs the load. The price is the same as there: while that load
-//! hangs, no other request refreshes, so the snapshot ages until it is
-//! past what may be served and the route answers 500, until the hung load
-//! returns; a store whose every load takes as long as the serve limit
-//! yields only snapshots too old to serve. And an instance with no
-//! snapshot yet answers 500 to every request that arrives while its first
-//! load runs, even on a healthy store. A bounded wait would need a timer,
-//! which janiform's dependencies do not carry (AGENTS.md 5.5).
+//! One refresh runs at a time. While the snapshot may still be served, no
+//! request waits behind it: a request that finds one running serves the
+//! snapshot as it is, as `OwnKeys` does (`src/own_keys.rs`).
+//!
+//! With no snapshot to serve, because none was loaded yet or the one there
+//! is too old, a request waits for the refresh that is running, for at most
+//! [`RELOAD_WAIT`]. Otherwise a burst at an instance's first use, or after
+//! an idle spell, would be answered 500 but for its first request, on a
+//! healthy store (#309). After waiting it never refreshes: it is answered
+//! from the snapshot there is by then, whether that refresh or this
+//! handle's own write brought it, or with a 500.
+//!
+//! So a store whose load hangs holds the request that runs the load, with
+//! no limit, and any other for at most that wait. While it hangs no other
+//! request refreshes. Once the snapshot is past what may be served, each
+//! request waits, and is answered 500 only if there is still nothing to
+//! serve: this handle's signer or a rotation can put a new snapshot there
+//! while the load hangs. A store whose every load takes as long as the serve limit yields only
+//! snapshots too old to serve.
 //!
 //! A failed refresh leaves the snapshot as it was, and its age still counts
 //! from its load. The last good set is served while it is younger than both
@@ -75,6 +83,7 @@ use axum::body::Bytes;
 
 use crate::clock::Clock;
 use crate::keys::{KeyRing, SigningKeyStore};
+use crate::own_keys::RELOAD_WAIT;
 
 /// The shortest refresh period: an interval of zero would let every request
 /// read the store.
@@ -191,12 +200,11 @@ impl PublishedKeys {
     /// The key set to answer with: refreshed first when the snapshot is
     /// missing or a refresh period old and a period has passed since the
     /// last attempt, unless another request's refresh is running; `None`
-    /// when there is no snapshot younger than the deadline and the lead.
+    /// when there is no snapshot younger than the deadline and the lead,
+    /// after a wait of at most [`RELOAD_WAIT`] for a refresh that is running.
     pub(crate) async fn current(&self, clock: &Arc<dyn Clock>) -> Option<Served> {
-        // Never waits behind another request's refresh: that request reads
-        // the store, this one serves the snapshot as it is. The decision is
-        // made once, under the lock, so a refresh that finished just before
-        // is seen.
+        // The decision to refresh is made once, under the lock, so a refresh
+        // that finished just before is seen.
         if let Ok(mut last) = self.last_attempt.try_lock() {
             let now = clock.monotonic();
             let due = self
@@ -217,7 +225,25 @@ impl PublishedKeys {
                     }
                 }
             }
+        } else {
+            // This reading is the answer when there is one: a second could
+            // find the snapshot just past the limit, and answer 500 with no
+            // wait.
+            if let Some(served) = self.servable(clock) {
+                return Some(served);
+            }
+            // Another request is refreshing, and there is nothing to serve
+            // meanwhile. The lock is free once that refresh ends. What is
+            // there after the wait is this request's answer too, so neither
+            // a failure nor the end of the wait starts a second load here.
+            let _ = tokio::time::timeout(RELOAD_WAIT, self.last_attempt.lock()).await;
         }
+        self.servable(clock)
+    }
+
+    /// The answer from the snapshot as it is, or `None` when there is none
+    /// younger than the deadline and the lead.
+    fn servable(&self, clock: &Arc<dyn Clock>) -> Option<Served> {
         let snapshot = self.snapshot.load_full()?;
         let age = clock.monotonic().saturating_sub(snapshot.loaded_at);
         if age >= self.max_served_age {
@@ -279,6 +305,10 @@ mod tests {
     //! - K14, `try_lock` replaced by `lock().await` (the hung-load test's
     //!   10 s timeout fails it).
     //!
+    //! The wait for a refresh when there is nothing to serve (#309) has its
+    //! own tests, from `a_burst_with_no_snapshot_yet_is_served_after_one_load`
+    //! on.
+    //!
     //! In the same job, K16 (the signer's rotation not handed over) and K17
     //! (a host rotation not handed over) in `src/issuer.rs` were killed,
     //! the latter by `issuer::round_trip`. Three survived it, and two more
@@ -309,7 +339,7 @@ mod tests {
     use proptest::test_runner::{Config as ProptestConfig, TestRunner};
     use tokio::sync::Notify;
 
-    use super::{max_age, refresh_period, PublishedKeys, MIN_REFRESH};
+    use super::{max_age, refresh_period, PublishedKeys, Served, MIN_REFRESH};
     use crate::clock::{Clock, ManualClock};
     use crate::keys::{
         CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningKey,
@@ -804,12 +834,12 @@ mod tests {
         assert_eq!(keys.current(&dyn_clock).await.unwrap().max_age, 49);
     }
 
-    /// While one request's refresh is waiting on the store, every other
-    /// request is answered at once from the snapshot, without reading the
-    /// store or waiting: a hung store holds only the request that runs the
-    /// load, and a burst during a refresh costs one read. Bounded by a
-    /// timeout, so a request that waited for the lock fails the test
-    /// instead of hanging it.
+    /// While the snapshot is young enough to serve and one request's refresh
+    /// is waiting on the store, every other request is answered at once from
+    /// the snapshot, without reading the store or waiting: a hung store holds
+    /// only the request that runs the load, and a burst during a refresh
+    /// costs one read. Bounded by a timeout, so a request that waited for the
+    /// lock fails the test instead of hanging it.
     #[tokio::test]
     async fn requests_during_a_refresh_neither_read_the_store_nor_wait() {
         let clock = Arc::new(ManualClock::new(t0()));
@@ -851,9 +881,8 @@ mod tests {
     }
 
     /// A store whose load takes 20 ms, under requests from eight threads at
-    /// once: the store is read once. That count is what this test checks;
-    /// requests arriving during the first load get no set (the module doc),
-    /// so it does not check that every request is answered.
+    /// once: the store is read once, and every request is answered, those
+    /// that arrive during the first load included (#309).
     #[test]
     fn requests_on_many_threads_read_the_store_once() {
         let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(t0()));
@@ -889,7 +918,158 @@ mod tests {
             .collect();
         let served: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
         assert_eq!(store.loads.load(Ordering::SeqCst), 1);
-        assert!(served > 0, "the snapshot was served once loaded");
+        assert_eq!(served, 8 * 200, "a request was answered with no set");
+    }
+
+    /// Starts a refresh that hangs, then five more requests, and gives the
+    /// refresh's answer and theirs, with how long the five took on tokio's
+    /// paused clock. `meanwhile` runs once all six are waiting.
+    async fn burst(
+        keys: Arc<PublishedKeys>,
+        store: Arc<Store>,
+        clock: Arc<dyn Clock>,
+        meanwhile: impl FnOnce(),
+    ) -> (
+        tokio::task::JoinHandle<Option<Served>>,
+        Vec<Option<Served>>,
+        Duration,
+    ) {
+        store.hang.store(true, Ordering::SeqCst);
+        let request = || {
+            let (keys, clock) = (keys.clone(), clock.clone());
+            tokio::spawn(async move { keys.current(&clock).await })
+        };
+        let first = request();
+        store.hanging.notified().await;
+        let from = tokio::time::Instant::now();
+        let others: Vec<_> = (0..5).map(|_| request()).collect();
+        // On the paused clock this returns once every task is waiting.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            others.iter().all(|o| !o.is_finished()),
+            "a request with nothing to serve did not wait for the refresh"
+        );
+        // The first load is already held. Any other would return at once and
+        // be counted, not hang the test.
+        store.hang.store(false, Ordering::SeqCst);
+        meanwhile();
+        let mut answers = Vec::new();
+        for other in others {
+            answers.push(other.await.unwrap());
+        }
+        (first, answers, from.elapsed())
+    }
+
+    /// At an instance's first use, a burst on a healthy store: one read, and
+    /// every request answered with the set.
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_with_no_snapshot_yet_is_served_after_one_load() {
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(t0()));
+        let store = Arc::new(Store::default());
+        store.inner.set(ring(1));
+        let keys = Arc::new(keys(&store, 60, 300, 3600));
+        let (first, others, took) =
+            burst(keys, store.clone(), clock, || store.release.notify_one()).await;
+        for served in others.into_iter().chain([first.await.unwrap()]) {
+            let served = served.expect("a 500 while a healthy store was read");
+            assert_eq!(set(&served.body), ring(1).published());
+        }
+        assert_eq!(took, secs(1), "they waited only for the refresh");
+        assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+    }
+
+    /// After an idle spell the snapshot is too old to serve: the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_past_the_serve_limit_is_served_after_one_load() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        store.inner.set(ring(1));
+        let keys = Arc::new(keys(&store, 60, 300, 3600));
+        assert!(keys.current(&dyn_clock).await.is_some());
+        clock.advance(secs(300));
+        store.inner.set(ring(2));
+        let (first, others, took) = burst(keys, store.clone(), dyn_clock, || {
+            store.release.notify_one()
+        })
+        .await;
+        for served in others.into_iter().chain([first.await.unwrap()]) {
+            let served = served.expect("a 500 while a healthy store was read");
+            assert_eq!(set(&served.body), ring(2).published());
+        }
+        assert_eq!(took, secs(1), "they waited only for the refresh");
+        assert_eq!(store.loads.load(Ordering::SeqCst), 2);
+    }
+
+    /// The snapshot reaches the serve limit just after a request found it
+    /// young enough not to wait: the request is still answered from it.
+    #[tokio::test]
+    async fn a_snapshot_that_reaches_the_limit_after_it_was_read_is_served() {
+        let start: Arc<dyn Clock> = Arc::new(ManualClock::new(t0()));
+        let store = Arc::new(Store::default());
+        store.inner.set(ring(1));
+        let keys = keys(&store, 60, 300, 3600);
+        assert!(keys.current(&start).await.is_some());
+        let _refreshing = keys.last_attempt.lock().await;
+        let clock: Arc<dyn Clock> = Arc::new(crate::clock::Crossing {
+            limit: secs(300),
+            before: 1.into(),
+        });
+        assert!(keys.current(&clock).await.is_some(), "a 500 at the limit");
+        assert_eq!(clock.monotonic(), secs(300), "the clock did cross it");
+        assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+    }
+
+    /// A refresh that fails is the answer of every request that waited for
+    /// it: none reads the store again.
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_whose_refresh_fails_gets_no_set_after_one_load() {
+        let clock = Arc::new(ManualClock::new(t0()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = Arc::new(Store::default());
+        let keys = Arc::new(keys(&store, 60, 300, 3600));
+        store.fail.store(true, Ordering::SeqCst);
+        let (first, others, _) = burst(keys, store.clone(), dyn_clock, || {
+            // A period later, so only the rule under test, and not the
+            // spacing of attempts, keeps a waiter from reading the store.
+            clock.advance(secs(60));
+            store.release.notify_one();
+        })
+        .await;
+        assert_eq!(first.await.unwrap(), None);
+        assert_eq!(others, vec![None; 5]);
+        assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+    }
+
+    /// A store whose load hangs holds the other requests for 5 s, no longer.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_refresh_holds_other_requests_for_5_s() {
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(t0()));
+        let store = Arc::new(Store::default());
+        let keys = Arc::new(keys(&store, 60, 300, 3600));
+        let (first, others, took) = burst(keys, store.clone(), clock, || ()).await;
+        assert_eq!(others, vec![None; 5]);
+        assert!(took >= secs(5) && took < secs(6), "waited {took:?}");
+        assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+        assert!(!first.is_finished(), "the load still hangs");
+        first.abort();
+    }
+
+    /// A ring this handle writes while the refresh hangs is what a request
+    /// that waited is answered with.
+    #[tokio::test(start_paused = true)]
+    async fn a_ring_taken_during_a_hung_refresh_is_served_after_the_wait() {
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(t0()));
+        let store = Arc::new(Store::default());
+        let keys = Arc::new(keys(&store, 60, 300, 3600));
+        let (first, others, _) = burst(keys.clone(), store.clone(), clock.clone(), || {
+            keys.take(&ring(3), clock.monotonic())
+        })
+        .await;
+        for served in others {
+            assert_eq!(set(&served.unwrap().body), ring(3).published());
+        }
+        first.abort();
     }
 
     /// A memory store whose loads each take 20 ms of real time, and are
