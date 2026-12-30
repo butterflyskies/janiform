@@ -116,6 +116,49 @@ async fn each_refused_callback_names_its_reason() {
     );
 }
 
+/// The reasons a real provider gives no occasion for: a callback with no
+/// code, a token answer with no ID token, and an ID token that is refused.
+#[tokio::test]
+async fn a_callback_refused_for_what_the_provider_sent_names_its_reason() {
+    use common::fake_idp::{FakeIdp, Mode, APP_SECRET, CLIENT_ID, REDIRECT_URL};
+
+    let collect = Collect::default();
+    let _guard = install(&collect);
+    let idp = FakeIdp::start().await;
+    let provider =
+        janiform::ProviderConfig::new(&idp.issuer, CLIENT_ID, REDIRECT_URL).with_secret(APP_SECRET);
+    let app = common::app_with(provider).await;
+
+    let mut b = Browser::default();
+    let cb = idp.sign_in(&b.start_login(&app).await).await;
+    let (_, state) = cb.split_once("state=").unwrap();
+    b.get(&app, &format!("/auth/callback?state={state}")).await;
+
+    idp.set_mode(Mode::WrongNonce);
+    let mut b = Browser::default();
+    let cb = idp.sign_in(&b.start_login(&app).await).await;
+    b.get(&app, &cb).await;
+
+    let answer = r#"{"access_token":"fake-access-token","token_type":"Bearer"}"#;
+    idp.answer_token_with(StatusCode::OK, "application/json", answer.to_string());
+    let mut b = Browser::default();
+    let cb = idp.sign_in(&b.start_login(&app).await).await;
+    b.get(&app, &cb).await;
+
+    let started = ev("login", "ok", None);
+    assert_eq!(
+        collect.summary(),
+        vec![
+            started.clone(),
+            ev("callback", "rejected", Some("missing_code")),
+            started.clone(),
+            ev("callback", "rejected", Some("id_token_invalid")),
+            started,
+            ev("callback", "rejected", Some("no_id_token")),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn required_audit_keeps_the_tracing_events() {
     use common::audit::{required, Decide, Sink};
