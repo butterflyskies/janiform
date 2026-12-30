@@ -680,7 +680,9 @@ docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (propose
                   OIDC and authorization routes on it); ADR-0025 to ADR-0028
                   (proposed: SPIFFE JWT-SVID client authentication, built;
                   certificate-bound tokens, first slice built; more than one
-                  signature algorithm, built; outbound hybrid TLS, built)
+                  signature algorithm, built; outbound hybrid TLS, built);
+                  ADR-0029 (proposed, #280: a service acts for a user by
+                  token exchange, not built)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),
                   no dependencies and none on janiform; tests/checked.rs runs it

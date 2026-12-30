@@ -415,6 +415,9 @@ The repository is public at
   - [0028](docs/adr/0028-outbound-hybrid-tls.md): hybrid key exchange
     for the TLS connections janiform opens, preferred by default, with a
     strict mode for HTTPS.
+  - [0029](docs/adr/0029-service-acting-for-a-user.md): a service acts
+    for a user by token exchange, with the user as `sub` and the service
+    as `act`. Proposed, not built.
 - [`docs/operator-stories.md`](docs/operator-stories.md): operator tasks,
   failure and recovery outcomes, and the decisions still needed before
   those outcomes can be promised.
