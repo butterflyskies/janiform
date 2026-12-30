@@ -3,7 +3,7 @@ name = "janiform"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Janiform — embedded identity, sessions, policy and audit for Rust MCP apps."
+description = "Add sign-in, sessions, permissions, and audit logging to Rust web apps, APIs, and MCP servers. Runs inside your app."
 repository = "https://github.com/butterflyskies/janiform"
 rust-version = "1.95"
 

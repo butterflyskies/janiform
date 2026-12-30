@@ -46,7 +46,9 @@ they cover.
 ## Building and testing
 
 The minimum supported Rust version is 1.95 (`rust-version` in
-`Cargo.toml`). CI builds with the current stable toolchain.
+`Cargo.toml`). CI builds with the current stable toolchain. Work from
+a checkout: the published crate leaves out the local model that the
+pending-store tests use.
 
     cargo build
     cargo fmt -- --check

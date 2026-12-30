@@ -23,7 +23,7 @@ Sources cited by short name:
 janiform is an embedded Rust library that gives MCP apps
 identity, sessions, policy and audit. A host app mounts its routes and its
 tower layer, and its handlers receive a `VerifiedPrincipal` instead of
-tokens or claims (`README.md`, `src/lib.rs`). It is a library inside the
+tokens or claims (`docs/how-a-request-is-decided.md`, `src/lib.rs`). It is a library inside the
 host process, not a service (`docs/design.md`, "What janiform is").
 Published to crates.io at version `0.1.0`; a `0.x` release may break the
 API (`Cargo.toml`, `CHANGELOG.md`).
@@ -45,7 +45,7 @@ validates them strictly against the host's schema, a host-supplied
 `docs/design.md`, "Policy"; `src/check.rs`, `src/policy.rs`). The
 invariants a host relies on are in §2.5.
 
-Status and history: `README.md` ("Status"), `CHANGELOG.md`, and the merge
+Status and history: `docs/status.md`, `CHANGELOG.md`, and the merge
 commits for PRs 1, 2a, 2b, 3, 4a and 4b in `git log`.
 
 ## 2. Invariants
@@ -304,7 +304,7 @@ here weakens what a refusal, a forged logout or a full table may change.
 24. **Janiform installs no global `tracing` subscriber.** Audit events go to
     target `janiform::audit`, and the host's subscriber routes them
     (`docs/design.md`, "The audit boundary: permitted is not completed";
-    `README.md`; `trace` in `src/oidc.rs`).
+    `docs/deployment.md`; `trace` in `src/oidc.rs`).
 
 ### 2.5 Policy (ADR-0007)
 
@@ -576,7 +576,7 @@ src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   src/postgres/ holds PostgresGrantStore, PostgresSigningKeyStore,
                   PostgresSessionStore, PostgresPolicyStore, PostgresPendingStore
                   (the database's now(); a ManualClock only under cfg(test)) and
-                  the schema, versions 1 to 6 (ADR-0012, ADR-0021 D90, ADR-0024)
+                  the schema, versions 1 to 7 (ADR-0012, ADR-0021 D90, ADR-0024)
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   instants as seconds and nanoseconds, keys as SHA-256 digests
                   (grants::digest::key),
@@ -592,7 +592,7 @@ src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-00
                   transaction per call (Db::transact); src/sqlite/ holds
                   SqliteGrantStore, SqliteSigningKeyStore, SqliteSessionStore,
                   SqlitePolicyStore, SqlitePendingStore (the machine's clock; a
-                  ManualClock only under cfg(test)), the schema, versions 1 to 6,
+                  ManualClock only under cfg(test)), the schema, versions 1 to 7,
                   and the unit tests that need the crate's insides
 src/token.rs      the authorization server's routes for compose(), built through
                   a route table of cookie-free and cookie routes (D45): /token
