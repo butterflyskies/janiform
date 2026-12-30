@@ -288,6 +288,33 @@ async fn a_cookie_that_is_not_ascii_does_not_hide_the_session() {
     }
 }
 
+/// A cookie whose name only starts with the session cookie's is another
+/// application's: it is not counted beside the session's, and it signs nobody
+/// in.
+#[tokio::test]
+async fn a_cookie_with_a_longer_name_is_not_the_session_cookie() {
+    let h = harness();
+    h.store
+        .save(record("s-alice", "alice", in_an_hour()), SystemTime::now())
+        .await
+        .unwrap();
+    let session = session_cookie("s-alice");
+    let longer = format!("{SESSION_COOKIE}2=x");
+    for cookie in [
+        format!("{session}; {longer}"),
+        format!("{longer}; {session}"),
+    ] {
+        let status = get_protected(&h.app, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK, "cookie header: {cookie}");
+    }
+    assert_eq!(h.seen.lock().unwrap().len(), 2);
+
+    let alone = format!("{SESSION_COOKIE}2=s-alice");
+    let status = get_protected(&h.app, Some(&alone)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.seen.lock().unwrap().len(), 2);
+}
+
 /// Two session cookies are ambiguous whatever they hold, in one header or
 /// two.
 #[tokio::test]

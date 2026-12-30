@@ -624,6 +624,8 @@ enum Crumb {
     Other,
     /// A cookie whose name is the session cookie's without the prefix.
     Unprefixed(usize),
+    /// A cookie whose name is the session cookie's and one character more.
+    Longer(usize),
 }
 
 fn crumb() -> impl Strategy<Value = Crumb> {
@@ -633,6 +635,7 @@ fn crumb() -> impl Strategy<Value = Crumb> {
         1 => Just(Crumb::Empty),
         1 => Just(Crumb::Other),
         1 => (0..SESSIONS).prop_map(Crumb::Unprefixed),
+        1 => (0..SESSIONS).prop_map(Crumb::Longer),
     ]
 }
 
@@ -643,6 +646,7 @@ fn crumb_text(c: &Crumb) -> String {
         Crumb::Empty => format!("{SESSION_COOKIE}="),
         Crumb::Other => "theme=dark".to_owned(),
         Crumb::Unprefixed(i) => format!("janiform_session=s-{i}"),
+        Crumb::Longer(i) => format!("{SESSION_COOKIE}2=s-{i}"),
     }
 }
 
