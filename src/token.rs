@@ -347,9 +347,10 @@ enum Refused {
     /// axum's rejection (413 over the body limit, 400 otherwise).
     Body(StatusCode),
     UnsupportedGrantType,
-    /// With the scheme of an `Authorization` header the client sent, if
-    /// any, for `WWW-Authenticate` (RFC 6749, section 5.2).
-    InvalidClient(Option<Scheme>),
+    /// With the scheme of an `Authorization` header the client sent, when
+    /// it is one of [`SCHEMES`], for `WWW-Authenticate` (RFC 6749, section
+    /// 5.2).
+    InvalidClient(Option<&'static str>),
     UnauthorizedClient,
     InvalidTarget,
     InvalidScope,
@@ -359,14 +360,28 @@ enum Refused {
     InvalidGrant(&'static str),
 }
 
-/// An `Authorization` scheme the client used, when it is one of these:
-/// only a known token is echoed in a header. Any other scheme is `None`
-/// in [`Refused::InvalidClient`], answered as no header at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Scheme {
-    Basic,
-    Bearer,
-}
+/// The schemes a challenge can name: the IANA registry of HTTP
+/// authentication schemes, as of 2026-12-30
+/// (<https://www.iana.org/assignments/http-authschemes>). The answer holds
+/// the name written here, never the client's bytes, which may be a token
+/// sent without its scheme. Any other value of `Authorization` is `None` in
+/// [`Refused::InvalidClient`], answered as no header at all.
+const SCHEMES: [&str; 14] = [
+    "Basic",
+    "Bearer",
+    "Concealed",
+    "Digest",
+    "DPoP",
+    "GNAP",
+    "HOBA",
+    "Mutual",
+    "Negotiate",
+    "OAuth",
+    "PrivateToken",
+    "SCRAM-SHA-1",
+    "SCRAM-SHA-256",
+    "vapid",
+];
 
 impl Refused {
     fn code(self) -> &'static str {
@@ -402,21 +417,12 @@ impl Refused {
             | Refused::InvalidGrant(_) => StatusCode::BAD_REQUEST,
         };
         let mut resp = json(status, &serde_json::json!({ "error": self.code() }));
-        let scheme = match self {
-            Refused::InvalidClient(Some(Scheme::Basic)) => Some("Basic"),
-            Refused::InvalidClient(Some(Scheme::Bearer)) => Some("Bearer"),
-            Refused::InvalidClient(None)
-            | Refused::InvalidRequest
-            | Refused::Body(_)
-            | Refused::UnsupportedGrantType
-            | Refused::UnauthorizedClient
-            | Refused::InvalidTarget
-            | Refused::InvalidScope
-            | Refused::InvalidGrant(_) => None,
-        };
-        if let Some(s) = scheme {
-            resp.headers_mut()
-                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static(s));
+        if let Refused::InvalidClient(Some(scheme)) = self {
+            // A `Basic` challenge must carry a realm (RFC 7617, section 2).
+            let challenge = format!("{scheme} realm=\"janiform\"");
+            if let Ok(value) = HeaderValue::try_from(challenge) {
+                resp.headers_mut().insert(header::WWW_AUTHENTICATE, value);
+            }
         }
         resp
     }
@@ -1530,24 +1536,17 @@ fn public_client(
 
 /// Refuses a request with an `Authorization` header, which no client
 /// authenticates with here, public or confidential: `invalid_client`, with
-/// the scheme it used for `WWW-Authenticate` (RFC 6749, section 5.2).
+/// the scheme it used for `WWW-Authenticate` (RFC 6749, section 5.2): the
+/// one of [`SCHEMES`] that the bytes before the first space name, in any
+/// case. What follows it is not read.
 fn refuse_authorization(headers: &HeaderMap) -> Result<(), Failure> {
     let Some(auth) = headers.get(header::AUTHORIZATION) else {
         return Ok(());
     };
-    let scheme = auth
-        .to_str()
-        .ok()
-        .and_then(|v| v.split(' ').next())
-        .and_then(|s| {
-            if s.eq_ignore_ascii_case("basic") {
-                Some(Scheme::Basic)
-            } else if s.eq_ignore_ascii_case("bearer") {
-                Some(Scheme::Bearer)
-            } else {
-                None
-            }
-        });
+    let sent = auth.as_bytes().split(|b| *b == b' ').next();
+    let scheme = SCHEMES
+        .into_iter()
+        .find(|s| sent.is_some_and(|sent| sent.eq_ignore_ascii_case(s.as_bytes())));
     tracing::debug!(
         why = "an Authorization header",
         "client authentication failed"

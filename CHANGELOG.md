@@ -12,6 +12,13 @@ The first public release, on crates.io.
 
 ### Added
 
+- `/token` and `/revoke` refuse any `Authorization` header with 401
+  `invalid_client`, once the request reaches client authentication, and the
+  `WWW-Authenticate` challenge names the scheme the client used, with a
+  realm, such as `Basic realm="janiform"` (#223). The scheme is one of the 14
+  in the IANA registry of HTTP authentication schemes, as janiform spells it.
+  Any other value gets no challenge, so a token sent without its scheme does
+  not come back in the answer.
 - A resource server that checks another issuer's tokens puts an age limit on
   that issuer's keys (#292; D28), so a key the issuer withdraws stops being
   accepted with no restart. From `ProviderConfig::jwks_refresh_age` (5

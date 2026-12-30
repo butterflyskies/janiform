@@ -703,7 +703,7 @@ level = "REQUIRED"
 applies = "yes"
 decisions = []
 code = ["src/token.rs::Refused::response", "src/token.rs::Refused::code"]
-test = ["tests/token_endpoint.rs::a_malformed_request_is_invalid_request", "tests/token_endpoint.rs::the_echoed_scheme_is_the_clients_own_and_only_a_known_one"]
+test = ["tests/token_endpoint.rs::a_malformed_request_is_invalid_request", "tests/token_endpoint.rs::the_challenge_names_the_registered_scheme_the_client_used"]
 # The 503 over the issuance limit and the store's 500 have no body: neither is an RFC 6749
 # refusal, since the request was not wrong.
 status = "met"
@@ -736,11 +736,16 @@ level = "MUST"
 applies = "yes"
 decisions = []
 code = ["src/token.rs::refuse_authorization", "src/token.rs::Refused::response", "src/token.rs::public_client", "src/token.rs::authenticate"]
-test = ["tests/token_endpoint.rs::an_authorization_header_is_refused_with_its_scheme", "tests/token_endpoint.rs::the_echoed_scheme_is_the_clients_own_and_only_a_known_one", "tests/token_code.rs::a_public_client_with_a_secret_or_an_authorization_header_is_invalid_client", "tests/refresh_rotation.rs::a_failed_client_authentication_leaves_the_token_unspent", "tests/revoke.rs::an_unauthenticated_client_gets_invalid_client_and_revokes_nothing"]
-# Partly: a Basic or Bearer header is answered 401 with WWW-Authenticate naming that scheme,
-# on both client paths and at /revoke. Any other scheme (the second test sends Digest) is
-# answered 401 with no WWW-Authenticate at all, so for it the header the sentence requires
-# is missing. The Basic challenge also lacks its realm (RFC7617-2-realm in rfc7617.toml).
+test = ["tests/token_endpoint.rs::an_authorization_header_is_refused_with_its_scheme", "tests/token_endpoint.rs::the_challenge_names_the_registered_scheme_the_client_used", "tests/token_endpoint.rs::an_authorization_header_with_no_registered_scheme_gets_no_challenge", "tests/token_endpoint.rs::no_part_of_a_token_in_the_authorization_header_is_answered", "tests/token_code.rs::a_public_client_with_a_secret_or_an_authorization_header_is_invalid_client", "tests/refresh_rotation.rs::a_failed_client_authentication_leaves_the_token_unspent", "tests/revoke.rs::an_unauthenticated_client_gets_invalid_client_and_revokes_nothing"]
+# Partly: when the request reaches client authentication, a scheme of the IANA registry of
+# HTTP authentication schemes (14 names on 2026-12-30) is answered 401 with WWW-Authenticate
+# naming it, on both client paths and at /revoke. A request whose form is refused first is 400
+# with no challenge, whatever its Authorization header. A scheme outside the registry is
+# answered 401 with no WWW-Authenticate, so for it the header the sentence requires is
+# missing. That is by choice: the answer holds only names from janiform's own list, so a token
+# sent without its scheme never comes back in it. The challenge matches the scheme's name and
+# is not one to answer: it carries only a realm, not what some schemes require of theirs, such
+# as Digest's nonce, since janiform accepts no HTTP scheme here (RFC6749-2.3.2-http-schemes).
 status = "partly"
 read_by = "Taliesin (builder)"
 checked_by = ""

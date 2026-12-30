@@ -41,7 +41,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::routing::{any, get, post};
 use axum::Router;
-use http::{header, Request, StatusCode};
+use http::{header, HeaderValue, Request, StatusCode};
 use janiform::{
     AuditMode, AuditOutcome, AuditPoint, AuthorizationServerConfig, Client, ClientError, Clients,
     Clock, Config, ConfigError, GrantStore, IssuerId, Janiform, ManualClock, MemoryGrantStore,
@@ -198,33 +198,127 @@ async fn an_authorization_header_is_refused_with_its_scheme() {
     let got = post_token(&h.router, &f, &[("authorization", "Basic aW5kZXhlcjpz")]).await;
     assert_eq!(got.status, StatusCode::UNAUTHORIZED);
     assert_eq!(got.json(), json!({ "error": "invalid_client" }));
-    assert_eq!(got.header("www-authenticate"), Some("Basic"));
+    assert_eq!(
+        got.header("www-authenticate"),
+        Some(r#"Basic realm="janiform""#)
+    );
     // The refused request did not use the assertion's `jti`.
     let again = post_token(&h.router, &f, &[]).await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.text());
 }
 
-/// The scheme echoed in `WWW-Authenticate` is the one the client used, in
-/// its canonical case, and only a scheme janiform knows: `Bearer` for a
-/// bearer header, `Basic` for `basic` in lower case, and no header for
-/// another scheme. Each is `invalid_client`, 401.
-#[tokio::test]
-async fn the_echoed_scheme_is_the_clients_own_and_only_a_known_one() {
+/// The answer to an otherwise correct request that carries `Authorization:
+/// sent`, which must be `invalid_client`, 401. `sent` is bytes, since a
+/// header may hold some that are not ASCII.
+async fn refusal_of(sent: &[u8]) -> common::token::Answer {
     let k = known();
     let h = host(&k, AuditMode::DiagnosticOnly).await;
-    for (i, (sent, echoed)) in [
-        ("Bearer x", Some("Bearer")),
-        ("basic aW5kZXhlcjpz", Some("Basic")),
-        ("Digest x", None),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let f = form(&assertion(&k[0], &format!("scheme-{i}"), T0), MCP, None);
-        let got = post_token(&h.router, &f, &[("authorization", sent)]).await;
-        assert_eq!(got.status, StatusCode::UNAUTHORIZED, "{sent}");
-        assert_eq!(got.json(), json!({ "error": "invalid_client" }), "{sent}");
-        assert_eq!(got.header("www-authenticate"), echoed, "{sent}");
+    let f = form(&assertion(&k[0], "scheme", T0), MCP, None);
+    let got = send(
+        &h.router,
+        Request::post(TOKEN_PATH)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(
+                header::AUTHORIZATION,
+                HeaderValue::from_bytes(sent).unwrap(),
+            )
+            .body(Body::from(encode(&f)))
+            .unwrap(),
+    )
+    .await;
+    let sent = String::from_utf8_lossy(sent);
+    assert_eq!(got.status, StatusCode::UNAUTHORIZED, "{sent:?}");
+    assert_eq!(got.json(), json!({ "error": "invalid_client" }), "{sent:?}");
+    got
+}
+
+/// The `WWW-Authenticate` value of [`refusal_of`] `sent`.
+async fn challenge_to(sent: &[u8]) -> Option<HeaderValue> {
+    let got = refusal_of(sent).await;
+    got.headers.get(header::WWW_AUTHENTICATE).cloned()
+}
+
+/// A scheme of the IANA registry is answered with a challenge that names it
+/// (RFC 6749, section 5.2), in the registry's spelling whatever case the
+/// client used, with janiform's realm. What follows the scheme does not
+/// matter, not even that it is there or is ASCII.
+#[tokio::test]
+async fn the_challenge_names_the_registered_scheme_the_client_used() {
+    for scheme in [
+        "Basic",
+        "Bearer",
+        "Concealed",
+        "Digest",
+        "DPoP",
+        "GNAP",
+        "HOBA",
+        "Mutual",
+        "Negotiate",
+        "OAuth",
+        "PrivateToken",
+        "SCRAM-SHA-1",
+        "SCRAM-SHA-256",
+        "vapid",
+    ] {
+        let challenge = format!("{scheme} realm=\"janiform\"");
+        let upper = [scheme.to_ascii_uppercase().as_bytes(), b" x\xe9"].concat();
+        for sent in [&upper[..], scheme.as_bytes()] {
+            assert_eq!(
+                challenge_to(sent).await.as_ref().map(HeaderValue::as_bytes),
+                Some(challenge.as_bytes()),
+                "{:?}",
+                String::from_utf8_lossy(sent)
+            );
+        }
+    }
+}
+
+/// An `Authorization` header that starts with no scheme of the registry is
+/// refused like any other, with no challenge.
+#[tokio::test]
+async fn an_authorization_header_with_no_registered_scheme_gets_no_challenge() {
+    for sent in [
+        &b""[..],
+        b" Basic x",
+        b"Dig\"est x",
+        b"Basic,Digest x",
+        b"Digest\tx",
+        b"Dig\xe9st x",
+        "Dig\u{e9}st x".as_bytes(),
+        b"Custom x",
+        b"Basi x",
+        b"Basicx x",
+    ] {
+        assert_eq!(
+            challenge_to(sent).await,
+            None,
+            "{:?}",
+            String::from_utf8_lossy(sent)
+        );
+    }
+}
+
+/// No part of a token in the `Authorization` header is in the answer, in a
+/// header or the body: neither one sent after its scheme, nor one sent with
+/// the scheme forgotten, which stands where a scheme would.
+#[tokio::test]
+async fn no_part_of_a_token_in_the_authorization_header_is_answered() {
+    const JWT: &str = "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl";
+    for (sent, challenge) in [
+        (JWT.to_string(), None),
+        (format!("{JWT} "), None),
+        (format!("{JWT} foo"), None),
+        (format!("Bearer {JWT}"), Some(r#"Bearer realm="janiform""#)),
+    ] {
+        let got = refusal_of(sent.as_bytes()).await;
+        assert_eq!(got.header("www-authenticate"), challenge, "{sent:?}");
+        for part in JWT.split('.') {
+            for (name, value) in &got.headers {
+                let value = String::from_utf8_lossy(value.as_bytes());
+                assert!(!value.contains(part), "{sent:?}: {name}: {value}");
+            }
+            assert!(!got.text().contains(part), "{sent:?}: {}", got.text());
+        }
     }
 }
 

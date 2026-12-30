@@ -25,10 +25,10 @@ level = "MUST"
 applies = "yes"
 decisions = []
 code = ["src/token.rs::Refused::response", "src/token.rs::refuse_authorization"]
-test = ["tests/revoke.rs::an_unauthenticated_client_gets_invalid_client_and_revokes_nothing", "tests/token_endpoint.rs::the_echoed_scheme_is_the_clients_own_and_only_a_known_one"]
-# Not met: invalid_client is always 401, and only a request that sent a Basic or Bearer
-# Authorization header gets a challenge. An unknown client, a failed assertion, or an
-# Authorization header in another scheme gets 401 with none; both tests assert that absence.
+test = ["tests/revoke.rs::an_unauthenticated_client_gets_invalid_client_and_revokes_nothing", "tests/token_endpoint.rs::an_authorization_header_with_no_registered_scheme_gets_no_challenge", "tests/token_endpoint.rs::no_part_of_a_token_in_the_authorization_header_is_answered"]
+# Not met: invalid_client is always 401, and only a request whose Authorization header starts
+# with a scheme of the IANA registry gets a challenge. An unknown client, a failed assertion,
+# or any other Authorization header gets 401 with none; the tests assert that absence.
 # 401s elsewhere in janiform (the resource server's) are not read into this row.
 status = "not met"
 read_by = "Taliesin (builder)"

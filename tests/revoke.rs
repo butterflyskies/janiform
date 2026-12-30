@@ -475,10 +475,15 @@ async fn an_unauthenticated_client_gets_invalid_client_and_revokes_nothing() {
     // A public client that does send one is told its scheme (RFC 6749,
     // section 5.2).
     let form = revoke_form(WEB, &web.refresh, None);
-    let a = post_revoke(&s.h.router, &form, &[("authorization", "Basic d2ViOg==")]).await;
-    assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.text());
-    assert_eq!(a.error().as_deref(), Some("invalid_client"));
-    assert_eq!(a.header("www-authenticate"), Some("Basic"));
+    for (sent, challenge) in [
+        ("Basic d2ViOg==", r#"Basic realm="janiform""#),
+        ("Digest username=\"web\"", r#"Digest realm="janiform""#),
+    ] {
+        let a = post_revoke(&s.h.router, &form, &[("authorization", sent)]).await;
+        assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{sent}: {}", a.text());
+        assert_eq!(a.error().as_deref(), Some("invalid_client"), "{sent}");
+        assert_eq!(a.header("www-authenticate"), Some(challenge), "{sent}");
+    }
     tokens(&refresh(&s.h.router, WEB, &web.refresh).await);
 }
 

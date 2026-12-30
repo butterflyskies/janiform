@@ -24,9 +24,9 @@ level = "REQUIRED"
 applies = "yes"
 decisions = []
 code = ["src/token.rs::Refused::response"]
-test = ["tests/token_endpoint.rs::an_authorization_header_is_refused_with_its_scheme", "tests/token_endpoint.rs::the_echoed_scheme_is_the_clients_own_and_only_a_known_one"]
-# Both tests assert the bare WWW-Authenticate value "Basic", the gap, not the requirement.
-status = "not met"
+test = ["tests/token_endpoint.rs::an_authorization_header_is_refused_with_its_scheme", "tests/token_endpoint.rs::the_challenge_names_the_registered_scheme_the_client_used"]
+# The realm is the fixed string "janiform", the same for every host and every scheme.
+status = "met"
 read_by = "Taliesin (builder)"
 checked_by = ""
 
