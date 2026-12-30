@@ -78,6 +78,48 @@ async fn a_provider_that_names_another_issuer_is_refused() {
     }
 }
 
+/// A redirect from the provider is never followed, though its target would
+/// answer as the endpoint did: one from the token endpoint could take the
+/// code and the client's secret elsewhere, and one from discovery or the key
+/// set could put another's keys in the provider's place.
+#[tokio::test]
+async fn a_redirect_from_the_provider_is_never_followed() {
+    for path in ["/.well-known/openid-configuration", "/jwks"] {
+        let idp = FakeIdp::start().await;
+        idp.move_away(path);
+        let jf = Janiform::new(
+            Config {
+                provider: ProviderConfig::new(&idp.issuer, CLIENT_ID, REDIRECT_URL),
+                session_ttl: common::SESSION_TTL,
+            },
+            std::sync::Arc::new(MemorySessionStore::default()),
+            AuditMode::DiagnosticOnly,
+        )
+        .unwrap();
+        let err = jf.routes().await.err();
+        assert!(
+            matches!(&err, Some(OidcError::Discovery(why)) if why.contains("status code 307")),
+            "{path}: {err:?}"
+        );
+        assert_eq!((idp.redirected(), idp.followed()), (1, 0), "{path}");
+    }
+
+    // The key set again, now read for an unknown key id.
+    let (idp, app) = setup().await;
+    idp.rotate();
+    idp.move_away("/jwks");
+    let mut b = Browser::default();
+    assert_eq!(login(&idp, &app, &mut b).await, StatusCode::BAD_REQUEST);
+    assert_eq!((idp.redirected(), idp.followed()), (1, 0));
+
+    let (idp, app) = setup().await;
+    idp.move_away("/token");
+    let mut b = Browser::default();
+    assert_eq!(login(&idp, &app, &mut b).await, StatusCode::BAD_GATEWAY);
+    assert_eq!((idp.redirected(), idp.followed()), (1, 0));
+    assert_eq!(b.whoami(&app).await, Err(StatusCode::UNAUTHORIZED));
+}
+
 #[tokio::test]
 async fn id_token_expiry_is_enforced_on_the_host_clock() {
     use janiform::{LOGIN_COOKIE, LOGIN_TTL, SESSION_COOKIE};
