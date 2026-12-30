@@ -110,3 +110,18 @@ handle. This restores classical compatibility and gives up strict hybrid
 enforcement. Returning to an older release removes the hybrid preference.
 Do not infer a deployed group's value from Cargo features: observe the
 actual TLS connection on the peer when verifying a rollout.
+
+**After a provider or CIMD host gains hybrid support**, a running Janiform
+under `PreferHybrid` may still open with the classical group. Each client
+remembers, by server name, the group a TLS 1.3 server last chose; after a
+classical one it still lists hybrid as supported but sends only a classical
+key share. The memory has no time-based expiry, though a full cache can
+evict it. If the server selects hybrid from the supported groups, it asks
+for the hybrid share, at the cost of one round trip, and the client then
+remembers hybrid. If it accepts the classical share instead, new connections
+stay classical for as long as the client remembers that group. Restarting
+Janiform clears the memory, so its clients offer a hybrid share again; it
+does not change which group the server prefers. After such an upgrade,
+restart Janiform if connections stay classical, and check the group at the
+peer either way. `RequireHybrid` is not affected: it has no classical group
+to remember.

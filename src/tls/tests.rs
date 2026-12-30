@@ -13,8 +13,8 @@ use http::{header, Request, StatusCode};
 use openidconnect::url::Url;
 use rustls::{HandshakeKind, NamedGroup, ServerConfig};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
@@ -29,35 +29,40 @@ use crate::oidc::test_fake_idp as fake_idp;
 #[path = "../../tests/common/pq_tls/mod.rs"]
 mod pq_tls;
 
+const MODE: &str = "JANIFORM_HTTP_TLS_TEST";
+
 // Trust the test CA only in a child running this exact case. Neither the
 // environment nor the TLS provider of other tests changes.
+fn run_in_child(case: &str, trust: &str) {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", case, "--nocapture"])
+        .env(MODE, trust)
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .env_remove("SSL_CERT_DIR")
+        .env_remove("SSL_CERT_FILE");
+    if trust == "fixture" {
+        command.env(
+            "SSL_CERT_FILE",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/pq_tls/ca.pem"),
+        );
+    }
+    let out = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("wire checks finished"),
+        "{trust}: {stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[tokio::test]
 async fn oidc_and_cimd_enforce_the_selected_transport_on_each_connection() {
-    const MODE: &str = "JANIFORM_HTTP_TLS_TEST";
     let Ok(mode) = std::env::var(MODE) else {
         let case = "tls::tests::oidc_and_cimd_enforce_the_selected_transport_on_each_connection";
         for trust in ["native", "fixture"] {
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args(["--exact", case, "--nocapture"])
-                .env(MODE, trust)
-                .env("NO_PROXY", "*")
-                .env("no_proxy", "*")
-                .env_remove("SSL_CERT_DIR")
-                .env_remove("SSL_CERT_FILE");
-            if trust == "fixture" {
-                command.env(
-                    "SSL_CERT_FILE",
-                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/pq_tls/ca.pem"),
-                );
-            }
-            let out = command.output().unwrap();
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                out.status.success() && stdout.contains("wire checks finished"),
-                "{trust}: {stdout}\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            run_in_child(case, trust);
         }
         return;
     };
@@ -174,6 +179,10 @@ impl Peer {
                 "{request}"
             );
         }
+        Self::respond(stream, request, body).await;
+    }
+
+    async fn respond(stream: impl AsyncRead + AsyncWrite + Unpin, request: &str, body: Value) {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
@@ -343,4 +352,177 @@ async fn accepted(policy: TlsPolicy, config: Arc<ServerConfig>, group: NamedGrou
         assert_eq!(document, Err(FetchError::Connect));
         peer.no_pending_connections();
     }
+}
+
+/// How a server settles the group of a handshake.
+#[derive(Clone, Copy)]
+enum Server {
+    Classical,
+    /// Has both groups and follows the client's list of supported groups,
+    /// asking again when the share for its choice was not sent.
+    PicksFromTheList,
+    /// Has both groups and settles for a share it was sent. rustls cannot
+    /// be told to, so it is given only the group such a server would take.
+    TakesAShareItWasSent,
+}
+
+/// The group the server agreed and the kind of handshake it saw.
+type Seen = (NamedGroup, HandshakeKind);
+
+/// Reads the header of the first TLS record, however it is split, and
+/// returns the record's length and a stream that starts at the header.
+async fn first_record(socket: TcpStream) -> (u16, impl AsyncRead + AsyncWrite + Unpin) {
+    let (mut read, write) = socket.into_split();
+    let mut header = [0; 5];
+    read.read_exact(&mut header).await.unwrap();
+    let length = u16::from_be_bytes([header[3], header[4]]);
+    let replayed = std::io::Cursor::new(header).chain(read);
+    (length, tokio::io::join(replayed, write))
+}
+
+/// Janiform's two default clients, kept while the server behind their one
+/// address changes.
+struct Running {
+    peer: Peer,
+    provider: reqwest::Client,
+}
+
+impl Running {
+    async fn start() -> Self {
+        let peer = Peer::new(TlsPolicy::default(), pq_tls::listener(false)).await;
+        let config = ProviderConfig::new(&peer.issuer, "app", "https://app.test/callback");
+        let issuer = openidconnect::IssuerUrl::new(peer.issuer.clone()).unwrap();
+        let provider = crate::oidc::provider_client(&config, &issuer).unwrap();
+        Self { peer, provider }
+    }
+
+    /// One request from each client, the provider's first.
+    async fn meet(&self, server: Server) -> [Seen; 2] {
+        let jwks = format!("{}/jwks", self.peer.issuer);
+        let (keys, provider) = tokio::join!(
+            self.provider.get(jwks).send(),
+            self.handshake(server, "GET /jwks")
+        );
+        assert!(keys.unwrap().status().is_success());
+        let (document, cimd) = tokio::join!(
+            self.peer.cimd.fetch(&self.peer.document),
+            self.handshake(server, "GET /client")
+        );
+        assert_eq!(document.unwrap().body, b"{}");
+        [provider, cimd]
+    }
+
+    /// Accepts a new connection, so a client that reused one would hang.
+    async fn handshake(&self, server: Server, request: &str) -> Seen {
+        let (socket, _) = self.peer.listener.accept().await.unwrap();
+        match server {
+            Server::Classical => Self::settle(socket, false, request).await,
+            Server::PicksFromTheList => Self::settle(socket, true, request).await,
+            Server::TakesAShareItWasSent => {
+                // Assumed from the size, not read from the key shares: a
+                // hybrid share holds an ML-KEM-768 key of 1184 bytes, and
+                // the rest of these clients' hello is far smaller.
+                let (length, socket) = first_record(socket).await;
+                Self::settle(socket, length > 1184, request).await
+            }
+        }
+    }
+
+    /// Sends no ticket, so no later handshake can resume.
+    async fn settle(
+        socket: impl AsyncRead + AsyncWrite + Unpin,
+        hybrid: bool,
+        request: &str,
+    ) -> Seen {
+        let mut config = pq_tls::listener(hybrid);
+        Arc::make_mut(&mut config).send_tls13_tickets = 0;
+        let stream = TlsAcceptor::from(config).accept(socket).await.unwrap();
+        let connection = stream.get_ref().1;
+        let seen = (
+            connection.negotiated_key_exchange_group().unwrap().name(),
+            connection.handshake_kind().unwrap(),
+        );
+        Peer::respond(stream, request, json!({})).await;
+        seen
+    }
+}
+
+const CLASSICAL: Seen = (NamedGroup::X25519, HandshakeKind::Full);
+const HYBRID: Seen = (NamedGroup::X25519MLKEM768, HandshakeKind::Full);
+
+#[tokio::test]
+async fn a_record_header_split_across_two_writes_is_read_whole_and_replayed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (socket, _) = listener.accept().await.unwrap();
+    let hello = [0x16, 3, 1, 0x04, 0xa1, 1];
+    client.write_all(&hello[..2]).await.unwrap();
+    socket.readable().await.unwrap();
+    let mut reading = std::pin::pin!(first_record(socket));
+    // With only the first piece there, it must wait.
+    assert!(tokio::time::timeout(Duration::ZERO, &mut reading)
+        .await
+        .is_err());
+    client.write_all(&hello[2..]).await.unwrap();
+    client.shutdown().await.unwrap();
+    let (length, mut stream) = reading.await;
+    assert_eq!(length, 0x04a1);
+    let mut replayed = Vec::new();
+    stream.read_to_end(&mut replayed).await.unwrap();
+    assert_eq!(replayed, hello);
+}
+
+/// A client remembers the group a server last chose, so after a classical
+/// one it sends no hybrid share. A server that picks hybrid from the
+/// client's list asks for that share, and the client then remembers hybrid.
+#[tokio::test]
+async fn a_running_client_follows_a_server_that_picks_hybrid_from_its_list() {
+    if std::env::var(MODE).is_err() {
+        let case = "tls::tests::a_running_client_follows_a_server_that_picks_hybrid_from_its_list";
+        return run_in_child(case, "fixture");
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let running = Running::start().await;
+        assert_eq!(running.meet(Server::Classical).await, [CLASSICAL; 2]);
+        let retried = (
+            NamedGroup::X25519MLKEM768,
+            HandshakeKind::FullWithHelloRetryRequest,
+        );
+        assert_eq!(running.meet(Server::PicksFromTheList).await, [retried; 2]);
+        assert_eq!(running.meet(Server::PicksFromTheList).await, [HYBRID; 2]);
+    })
+    .await
+    .unwrap();
+    println!("wire checks finished");
+}
+
+/// With a server that takes whatever share it is sent, the remembered
+/// group keeps a running client classical. New clients reach hybrid.
+#[tokio::test]
+async fn a_running_client_stays_classical_with_a_server_that_takes_its_share() {
+    if std::env::var(MODE).is_err() {
+        let case =
+            "tls::tests::a_running_client_stays_classical_with_a_server_that_takes_its_share";
+        return run_in_child(case, "fixture");
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let running = Running::start().await;
+        assert_eq!(running.meet(Server::Classical).await, [CLASSICAL; 2]);
+        for _ in 0..2 {
+            assert_eq!(
+                running.meet(Server::TakesAShareItWasSent).await,
+                [CLASSICAL; 2]
+            );
+        }
+        let restarted = Running::start().await;
+        assert_eq!(
+            restarted.meet(Server::TakesAShareItWasSent).await,
+            [HYBRID; 2]
+        );
+    })
+    .await
+    .unwrap();
+    println!("wire checks finished");
 }
