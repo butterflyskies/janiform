@@ -87,8 +87,12 @@ pub(super) fn answerable(
                             probes.add(0, id, est, env, Some(&of_type))?;
                         }
                     }
+                    // Without the policy's scope, whose own probe says
+                    // whether it can hold here: to Cedar an `action in`
+                    // reads through an entity, which level 0 has none of.
                     Test::Has { expr, level } => {
-                        probes.add(*level, format!("{i}/{e}/has"), est, env, Some(expr))?;
+                        let id = format!("{i}/{e}/has");
+                        probes.add(*level, id, &Value::Null, env, Some(expr))?;
                     }
                 }
             }

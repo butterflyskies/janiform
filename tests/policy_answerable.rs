@@ -42,6 +42,14 @@ action read in [readers] appliesTo {
 action open appliesTo { principal: [Janiform::Principal], resource: [Host::Doc, Host::Folder] };
 "#;
 
+/// The scopes that name the action `read`. How a policy names its action
+/// makes no difference to what its tests may ask (#312).
+const READ: [&str; 3] = [
+    r#"action == Action::"read""#,
+    r#"action in [Action::"read"]"#,
+    r#"action in Action::"readers""#,
+];
+
 /// The same, with no parents and no tags declared anywhere.
 fn flat() -> String {
     let flat = SCHEMA
@@ -119,8 +127,13 @@ fn a_test_no_check_can_answer_is_refused() {
         r#"(if resource.sealed then resource.folder else Host::Folder::"f1") has secret"#,
     ] {
         for schema in [SCHEMA.to_string(), flat()] {
-            for effect in ["forbid", "permit"] {
-                let scope = r#"(principal, action == Action::"read", resource)"#;
+            for (effect, action) in [
+                ("forbid", READ[0]),
+                ("permit", READ[0]),
+                ("forbid", READ[1]),
+                ("forbid", READ[2]),
+            ] {
+                let scope = format!("(principal, {action}, resource)");
                 let src = format!(
                     "permit(principal, action, resource);\n{effect}{scope} when {{ {body} }};"
                 );
@@ -258,11 +271,62 @@ async fn a_test_a_check_can_answer_is_accepted_and_applies() {
         for schema in [SCHEMA.to_string(), flat()] {
             let permit = "permit(principal, action, resource);";
             assert_eq!(decide(permit, &schema, &readers).await, Allow);
-            let src = format!(
-                "{permit}\nforbid(principal, action == Action::\"read\", resource) when {{ {body} }};"
-            );
-            assert_eq!(decide(&src, &schema, &readers).await, Deny, "{body}");
+            for action in READ {
+                let src =
+                    format!("{permit}\nforbid(principal, {action}, resource) when {{ {body} }};");
+                assert_eq!(decide(&src, &schema, &readers).await, Deny, "{src}");
+            }
         }
+    }
+}
+
+/// A policy is held to the actions and resources its scope lets it meet, not
+/// to every one in the schema. `meta` and `box` are records there, which a
+/// check gives whole, and elsewhere an entity, whose attributes it does not.
+#[test]
+fn a_test_is_judged_only_where_the_policys_scope_can_hold() {
+    let schema = r#"
+        namespace Host {
+            entity Folder { secret?: Bool, meta: Folder };
+            entity Doc { meta: { secret?: Bool } };
+        }
+        action readers;
+        action read in [readers] appliesTo {
+            principal: [Janiform::Principal],
+            resource: [Host::Doc],
+            context: { box: { secret?: Bool } },
+        };
+        action open appliesTo {
+            principal: [Janiform::Principal],
+            resource: [Host::Doc, Host::Folder],
+            context: { box: Host::Folder },
+        };
+    "#;
+    let parse = |scope: &str, body: &str| {
+        Policies::parse(&format!("forbid({scope}) when {{ {body} }};"), schema)
+    };
+    let on_box = "context.box has secret";
+    let on_meta = "resource.meta has secret";
+    let mut scopes = vec![("principal, action, resource is Host::Doc".into(), on_meta)];
+    for action in READ {
+        scopes.push((format!("principal, {action}, resource"), on_box));
+        scopes.push((format!("principal, {action}, resource"), on_meta));
+    }
+    for (scope, body) in scopes {
+        let got = parse(&scope, body);
+        assert!(got.is_ok(), "{scope}: {body}\n{got:?}");
+    }
+    for (scope, body) in [
+        ("principal, action, resource", on_box),
+        ("principal, action, resource", on_meta),
+        ("principal, action, resource is Host::Folder", on_meta),
+        (r#"principal, action == Action::"open", resource"#, on_box),
+    ] {
+        let err = parse(scope, body).expect_err(scope);
+        assert!(
+            matches!(&err, PolicyError::Invalid(m) if m.contains("policy `policy0`: it tests `has`")),
+            "{scope}: {body}\n{err:?}"
+        );
     }
 }
 
