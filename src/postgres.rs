@@ -195,7 +195,8 @@ const ATTEMPTS: usize = 3;
 /// configure the host's provider for intentional chain-only verification.
 ///
 /// A query parameter sqlx does not read (libpq's `sslpassword`, say) is
-/// refused, [`PostgresError::UrlParameter`]: sqlx would log its value.
+/// refused, [`PostgresError::UrlParameter`]: sqlx would log its value. The
+/// error gives its position in the query and repeats none of the URL.
 ///
 /// Each attempt of a store's call, from waiting for its connection to its
 /// commit or rollback, is bounded by the call timeout
@@ -275,11 +276,16 @@ pub enum PostgresError {
     /// The URL's query names a parameter sqlx does not read, libpq's
     /// `sslpassword` for one. sqlx would log it, with its value, at
     /// `warn`, so it is refused before sqlx reads the URL. It carries the
-    /// parameter's name, never its value.
-    #[error("postgres store: the connection URL names {key:?}, a parameter sqlx does not read")]
+    /// parameter's position, never its name or its value: a `&` in a
+    /// password that is not written `%26` ends the password there, and
+    /// what follows it is then a parameter's name.
+    #[error(
+        "postgres store: parameter {position} of the connection URL's query is not one sqlx reads"
+    )]
     UrlParameter {
-        /// The parameter's name, decoded.
-        key: String,
+        /// The parameter's position in the query, from 1. An empty one, as
+        /// between the two of `&&`, is not counted.
+        position: usize,
     },
     /// The schema name is not a plain identifier: 1 to 63 bytes of `a-z`,
     /// `0-9` and `_`, not starting with a digit or `pg_`.
@@ -674,9 +680,9 @@ impl PostgresConfig {
         // the query sqlx reads, its keys decoded, and a fragment is no
         // part of it.
         let url = url::Url::parse(&self.url).map_err(|_| PostgresError::Url)?;
-        if let Some((key, _)) = url.query_pairs().find(|(key, _)| !sqlx_reads(key)) {
+        if let Some(before) = url.query_pairs().position(|(key, _)| !sqlx_reads(&key)) {
             return Err(PostgresError::UrlParameter {
-                key: key.into_owned(),
+                position: before + 1,
             });
         }
         let options = PgConnectOptions::from_url(&url).map_err(|_| PostgresError::Url)?;
@@ -1585,10 +1591,11 @@ mod tests {
     }
 
     /// A parameter sqlx does not read is refused before sqlx reads the
-    /// URL, so sqlx never logs its value; the refusal names the key and
-    /// not the value. The control shows the capture sees sqlx's `warn`.
+    /// URL, so sqlx never logs its value; the refusal gives its position,
+    /// and neither its name nor its value. The control shows the capture
+    /// sees sqlx's `warn`.
     #[test]
-    fn a_url_parameter_sqlx_does_not_read_is_refused_and_its_value_never_shown() {
+    fn a_url_parameter_sqlx_does_not_read_is_refused_and_never_shown() {
         let logged = Logged::default();
         let _guard = capture(&logged);
         let secret = "SYNTHETIC-SECRET";
@@ -1597,8 +1604,12 @@ mod tests {
             Ok(_) => panic!("a URL naming sslpassword was accepted"),
             Err(e) => e,
         };
+        assert!(
+            matches!(e, PostgresError::UrlParameter { position: 2 }),
+            "{e:?}"
+        );
         let shown = format!("{e} {e:?}");
-        assert!(shown.contains("sslpassword"), "{shown}");
+        assert!(!shown.contains("sslpassword"), "{shown}");
         assert!(!shown.contains(secret), "{shown}");
         let text = logged.text();
         assert!(!text.contains(secret), "{text}");

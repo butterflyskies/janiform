@@ -467,9 +467,11 @@ The first public release, on crates.io.
   gives a URL to `PostgresConfig::new(url)`, and janiform builds and owns
   each store's pool and its TLS: a URL that names no `sslmode` is
   connected `verify-full`, except over a Unix socket, whether the URL,
-  `PGHOST` or sqlx's default names it, and one whose query names a parameter sqlx
-  does not read is refused (`PostgresError::UrlParameter`, naming the
-  parameter, never its value). Where the URL leaves a field out, sqlx
+  `PGHOST` or sqlx's default names it, and one whose query names a
+  parameter sqlx does not read is refused (`PostgresError::UrlParameter`,
+  giving the parameter's `position` in the query, from 1, never its name
+  or value, since a `&` left bare in a password makes the rest of it a
+  name). Where the URL leaves a field out, sqlx
   fills it from the `PG*` environment variables and `~/.pgpass`, as libpq
   clients do, and only with this feature. The schema is janiform's own: a
   schema that holds
@@ -1108,6 +1110,11 @@ The first public release, on crates.io.
 No release came before this one. These are for a host that built against
 janiform from its repository, before `0.1.0`.
 
+- `PostgresError::UrlParameter` holds `position`, the parameter's place in
+  the URL's query, in place of `key`, its name (#212): a `&` left bare in a
+  password makes the rest of it a name, which the error then showed. A host
+  that matches `UrlParameter { key }` matches `UrlParameter { position }`,
+  counted from 1 with empty parameters left out, or `UrlParameter { .. }`.
 - `Policies::parse` refuses, with `PolicyError::Invalid`, a policy
   template and a policy with a test a check can never answer (#212;
   ADR-0007). A check knows the caller, the resource and their
