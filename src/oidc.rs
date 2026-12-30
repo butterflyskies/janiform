@@ -564,6 +564,9 @@ fn id_token_error(err: &ClaimsVerificationError) -> &'static str {
         ClaimsVerificationError::SignatureVerification(
             SignatureVerificationError::NoMatchingKey,
         ) => "no_key",
+        ClaimsVerificationError::SignatureVerification(
+            SignatureVerificationError::DisallowedAlg(_),
+        ) => "algorithm",
         ClaimsVerificationError::SignatureVerification(_) => "signature",
         ClaimsVerificationError::Unsupported(_) => "unsupported",
         _ => "other",
@@ -770,12 +773,21 @@ struct CallbackParams {
     error: Option<String>,
 }
 
-/// Why a callback was refused, and the status it answers with.
+/// Refuses a callback before any pending login is taken. The login cookie
+/// is kept: it may name a newer login, started in another tab, that can
+/// still finish (ADR-0005).
+async fn refuse_untaken(oidc: &Oidc, reason: &'static str) -> Response {
+    let decision = oidc
+        .audit(AuditPoint::Callback, Outcome::Rejected(reason), None)
+        .await;
+    overrule(decision, StatusCode::BAD_REQUEST.into_response())
+}
+
+/// Refuses a callback whose login is spent, and clears its cookie.
 async fn reject(oidc: &Oidc, reason: &'static str, status: StatusCode) -> Response {
     let decision = oidc
         .audit(AuditPoint::Callback, Outcome::Rejected(reason), None)
         .await;
-    // The login cookie is spent either way.
     let mut resp = status.into_response();
     resp.headers_mut()
         .append(header::SET_COOKIE, clear_cookie(LOGIN_COOKIE));
@@ -807,12 +819,12 @@ async fn callback(
     Query(params): Query<CallbackParams>,
 ) -> Response {
     let Some(state) = params.state else {
-        return reject(&oidc, "missing_state", StatusCode::BAD_REQUEST).await;
+        return refuse_untaken(&oidc, "missing_state").await;
     };
     // The state must come back to the browser that started the login: a
     // callback carrying someone else's state is a login CSRF attempt.
     if single_cookie(&headers, LOGIN_COOKIE) != Some(state.as_str()) {
-        return reject(&oidc, "state_mismatch", StatusCode::BAD_REQUEST).await;
+        return refuse_untaken(&oidc, "state_mismatch").await;
     }
     // Single use: the pending login is consumed by its first callback.
     let key = PendingKey::of(PendingKind::Login, &state);

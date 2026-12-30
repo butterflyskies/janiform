@@ -187,7 +187,9 @@ pub struct ConsentView {
     /// How the client was registered, with a metadata document's name and
     /// host (D68).
     pub registration: ClientRegistration,
-    /// The host of the redirect URI the browser will be sent to.
+    /// The host of the redirect URI the browser will be sent to. For a URI
+    /// with no host, such as an app's private-use scheme (RFC 8252, section
+    /// 7.1), the scheme and its colon: `com.example.app:`.
     pub redirect_host: String,
     /// Whether every redirect URI of the client is on a loopback host, for
     /// the page's localhost warning.
@@ -1148,8 +1150,10 @@ pub(crate) async fn consent_page(State(e): State<Arc<Endpoint>>, headers: Header
         client_id: r.client_id.as_str().to_string(),
         registration,
         redirect_host: Url::parse(&r.redirect_uri)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
+            .map(|u| match u.host_str() {
+                Some(host) if !host.is_empty() => host.to_string(),
+                _ => format!("{}:", u.scheme()),
+            })
             .unwrap_or_default(),
         loopback_only: redirect_uris
             .iter()

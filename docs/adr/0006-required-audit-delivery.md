@@ -52,11 +52,14 @@ decides what a failed or slow write can do:
 - **What `Reject` changes.** The host's status replaces janiform's, both on
   requests janiform was completing and on requests it had already refused.
   A cookie janiform's own response clears is still cleared: the session
-  cookie at a completed logout. A rejected callback after a successful take
-  clears the login cookie, including after a token exchange or session
-  store error, because the pending login has already been taken. A failed
+  cookie at a completed logout. A rejected callback whose take answered,
+  with a login or with `Expired` or `Unknown`, clears the login cookie,
+  including after a token exchange or session store error: that login can
+  no longer finish. A failed
   pending-store take instead keeps the cookie, even on audit Reject:
-  a retry can finish if the take did not commit (ADR-0024 Q3). A
+  a retry can finish if the take did not commit (ADR-0024 Q3). So does a
+  callback refused before the take, with no `state` or another login's: the
+  cookie may name a newer login that can still finish (ADR-0005). A
   rejected request never gains a cookie. `Proceed` leaves the response as
   janiform would have sent it.
 - **No timeout.** Janiform puts no timeout on a write. A hanging write holds

@@ -19,7 +19,7 @@ use crate::keys::{
 };
 use crate::own_keys::OwnKeys;
 use crate::published_keys::PublishedKeys;
-use crate::resource::check_resource;
+use crate::resource::{check_resource, has_written_authority};
 use crate::revocations::RevocationList;
 use crate::scopes::Scopes;
 
@@ -796,8 +796,8 @@ fn check_issuer(issuer: &str, redirect_url: &str) -> Result<(Url, Url), ConfigEr
         ));
     }
     let url = Url::parse(issuer).map_err(|e| invalid(&e.to_string()))?;
-    if url.scheme() != "https" || url.host().is_none() {
-        return Err(invalid("an issuer is an https URL with a host"));
+    if url.scheme() != "https" || url.host().is_none() || !has_written_authority(issuer) {
+        return Err(invalid("an issuer is an https URL with `://` and a host"));
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(invalid("an issuer has no user information"));
@@ -1035,6 +1035,11 @@ mod tests {
             "https://app.test/oauth#f",
             "https://u@app.test/oauth",
             "not a url",
+            // The parser reads each as `https://app.test/oauth`; the
+            // metadata and `iss` would carry the text.
+            "https:/app.test/oauth",
+            "https:app.test/oauth",
+            "https:///app.test/oauth",
             // The parser strips or encodes these; the metadata would not.
             "https://app.test/oauth ",
             " https://app.test/oauth",

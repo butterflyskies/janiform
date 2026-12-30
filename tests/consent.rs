@@ -226,6 +226,38 @@ async fn a_host_renderer_gets_the_view_and_janiform_keeps_the_headers() {
     );
 }
 
+/// A private-use scheme (RFC 8252, section 7.1) has no host: the page names
+/// the scheme, which is what decides the app the answer goes to.
+#[tokio::test]
+async fn a_redirect_uri_with_no_host_is_shown_by_its_scheme() {
+    const APP_CB: &str = "com.example.app:/callback";
+    let keep = Arc::new(Keep::default());
+    for renderer in [None, Some(keep.clone())] {
+        let clients = Clients::new([Client::public("native", [APP_CB])
+            .scopes(["notes:read"])
+            .resources([MCP])])
+        .unwrap();
+        let mut s = setup_with(Opts {
+            renderer: renderer.clone().map(|r| r as _),
+            clients: Some(clients),
+            ..Opts::default()
+        })
+        .await;
+        start(&mut s, &Req::new("native", APP_CB, &verifier(3))).await;
+        let page = s.b.get(&s.h.router, CONSENT_PATH).await;
+        if renderer.is_none() {
+            assert!(
+                page.text().contains("at <strong>com.example.app:</strong>"),
+                "{}",
+                page.text()
+            );
+        }
+    }
+    let views = keep.0.lock().unwrap().clone();
+    assert_eq!(views[0].redirect_host, "com.example.app:");
+    assert!(!views[0].loopback_only);
+}
+
 #[tokio::test]
 async fn a_loopback_only_client_is_marked_for_the_warning() {
     let keep = Arc::new(Keep::default());

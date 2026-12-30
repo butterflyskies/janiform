@@ -452,7 +452,8 @@ It fixes this inside one process, not across processes (janiform#31).
 **`GET {issuer}/consent`** renders the consent page for the pending
 authorization named by the cookie, for the principal of the live
 session. The page shows the client (its name, how it was registered, the
-redirect URI's host, a warning for a localhost-only client), the resource,
+redirect URI's host, or its scheme when it has no host, a warning for a
+localhost-only client), the resource,
 and each requested scope with its description and the scopes it implies.
 It carries a form whose hidden token is the pending id. With no live
 pending authorization for the cookie (none, used, or older than
@@ -1953,7 +1954,8 @@ module doc.
 41. The metadata carries `client_id_metadata_document_supported: true`
     exactly when CIMD is enabled (D58). A `client_id` equal to the
     issuer or the upstream issuer, or on the issuer's origin, is refused
-    without a fetch (the draft, section 10.1).
+    without a fetch (the draft, section 10.1). A trailing dot on the host
+    does not make it another origin here.
 42. No log line, audit record or error carries a document's body; a
     `client_id` is logged length-capped and escaped. A `client_id` over
     2,048 bytes is refused before any store call or fetch (D64, D69).

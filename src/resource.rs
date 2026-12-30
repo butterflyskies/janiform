@@ -180,9 +180,12 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
     if url.query().is_some() {
         return Err(invalid("a resource URI has no query"));
     }
-    if !matches!(url.scheme(), "https" | "http") || url.host().is_none() {
+    if !matches!(url.scheme(), "https" | "http")
+        || url.host().is_none()
+        || !has_written_authority(resource)
+    {
         return Err(invalid(
-            "a resource URI is an http or https URL with a host",
+            "a resource URI is an http or https URL with `://` and a host",
         ));
     }
     // RFC 9728 names `https`; plain `http` is kept for local development,
@@ -241,6 +244,16 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
         metadata_url,
         metadata_path,
     })
+}
+
+/// Whether the text of an `http` or `https` URL has `://` and then its
+/// host. The parser reads `https:/host`, `https:host` and `https:///host`
+/// as `https://host` too, and `\\` as `/`, but where the text itself is
+/// compared or published, those are other strings.
+pub(crate) fn has_written_authority(text: &str) -> bool {
+    text.split_once(':')
+        .and_then(|(_, rest)| rest.strip_prefix("//"))
+        .is_some_and(|rest| !rest.starts_with(['/', '\\']))
 }
 
 /// Whether `host` is this machine: the name `localhost`, an IPv4 address
@@ -524,6 +537,26 @@ mod tests {
                 "/.well-known/oauth-protected-resource",
                 "{origin}"
             );
+        }
+    }
+
+    #[test]
+    fn a_resource_is_written_with_two_slashes_before_its_host() {
+        // The parser reads each as `https://h/mcp`, but `aud` and the
+        // metadata carry the text, which no client's `resource` equals.
+        for bad in [
+            "https:/h/mcp",
+            "https:h/mcp",
+            "https:///h/mcp",
+            "https:\\\\h/mcp",
+            "https:/\\h/mcp",
+            "https://\\h/mcp",
+            "http:/localhost/mcp",
+        ] {
+            assert!(check_resource(bad).is_err(), "{bad}");
+        }
+        for ok in ["https://h/mcp", "HTTPS://h/mcp", "https://h//mcp"] {
+            assert!(check_resource(ok).is_ok(), "{ok}");
         }
     }
 

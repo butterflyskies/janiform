@@ -5,8 +5,10 @@
 //!
 //! Every token here is signed over the very header it carries, so a header
 //! that names another algorithm comes with a signature its key made. Each
-//! refusal is checked by the reason janiform logs, beside a token that is
-//! accepted.
+//! refusal is checked beside a token that is accepted: a bearer token's by
+//! the reason janiform logs, and an ID token's by its status, since its log
+//! says only that the answer does not parse. There, the ES256 sign-in that
+//! succeeds is what shows the algorithm was the cause.
 //!
 //! Mutants (ADR-0003), in `scripts/mutants-authorize.sh`:
 //! - a key verifies whatever ML-DSA algorithm the token names

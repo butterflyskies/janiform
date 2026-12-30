@@ -411,6 +411,52 @@ async fn a_failed_take_keeps_the_cookie_and_only_an_uncommitted_take_can_retry()
     }
 }
 
+/// A callback refused before the take spends no login. With two tabs, the
+/// first one's callback carries the second's cookie, and the second login
+/// must still finish (ADR-0005, "One login cookie per tab").
+#[tokio::test]
+async fn a_callback_for_another_login_leaves_the_newer_one_usable() {
+    for decision in [OnFail::Proceed, OnFail::Reject(StatusCode::IM_A_TEAPOT)] {
+        let idp = FakeIdp::start().await;
+        let clock = clock();
+        let store = Arc::new(Store::default());
+        let failing = matches!(decision, OnFail::Reject(_));
+        let sink = if failing {
+            Sink::failing_at(&[AuditPoint::Callback])
+        } else {
+            Sink::acking()
+        };
+        let router = routes(
+            &idp,
+            Pending::new(clock.clone(), 2),
+            clock,
+            store.clone(),
+            audit::required(&sink, &Decide::new(decision)),
+        )
+        .await;
+        let (first, _) = started(&idp, &router).await;
+        let (second, cookie) = started(&idp, &router).await;
+        for early in [first.as_str(), "/callback?code=x"] {
+            let refused = get(&router, early, Some(&cookie)).await;
+            let want = if failing {
+                StatusCode::IM_A_TEAPOT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(refused.status(), want, "{early}");
+            assert!(
+                !refused.headers().contains_key(header::SET_COOKIE),
+                "{early}"
+            );
+        }
+        if !failing {
+            let done = get(&router, &second, Some(&cookie)).await;
+            assert_eq!(done.status(), StatusCode::SEE_OTHER);
+            assert_eq!(store.saves(), 1);
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_unspent_take_failure_keeps_the_cookie_even_when_audit_rejects() {
     let idp = FakeIdp::start().await;

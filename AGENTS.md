@@ -288,10 +288,12 @@ here weakens what a refusal, a forged logout or a full table may change.
     Moving a write across its state change breaks what `Reject` can promise.
 21. **What `Reject` does to a response.** A rejected request never gains a
     cookie. A cookie that janiform's own response clears is still cleared. A
-    rejected callback clears the login cookie unless the pending-store take
-    failed: that unspent failure keeps it even on audit Reject (ADR-0024 Q3).
-    Spent failures clear it (ADR-0006; `overrule`,
-    `spent` and `rejected_callback` in `src/oidc.rs`).
+    rejected callback clears the login cookie once `PendingStore::take` has
+    answered `Ok`, `Expired` and `Unknown` included. It keeps the cookie,
+    even on audit Reject, when the take failed (ADR-0024 Q3) or was never
+    called, as for `missing_state` and `state_mismatch` (ADR-0005; test
+    `a_callback_for_another_login_leaves_the_newer_one_usable`).
+    ADR-0006; `overrule`, `spent` and `rejected_callback` in `src/oidc.rs`.
 22. **One record per outcome, and the `tracing` stream agrees with the
     sink.** On a host Reject at login or callback, the event reports
     `outcome = "rejected"`, `reason = "audit_write"` (ADR-0006,

@@ -106,13 +106,24 @@ pub(crate) fn check(id: &str, cx: &IdContext<'_>) -> Result<Url, IdRefusal> {
     if id == cx.issuer {
         return Err(IdRefusal::OwnIssuer);
     }
-    if Url::parse(cx.issuer).is_ok_and(|issuer| issuer.origin() == url.origin()) {
+    if Url::parse(cx.issuer).is_ok_and(|issuer| same_place(&issuer, &url)) {
         return Err(IdRefusal::IssuerOrigin);
     }
     if id == cx.upstream {
         return Err(IdRefusal::Upstream);
     }
     Ok(url)
+}
+
+/// Whether two `https` URLs name one host and port. A name's trailing dot
+/// is left out: DNS resolves `app.test.` and `app.test` alike, though the
+/// URL standard gives them two origins.
+fn same_place(a: &Url, b: &Url) -> bool {
+    let host = |u: &Url| {
+        u.host_str()
+            .map(|h| h.strip_suffix('.').unwrap_or(h).to_string())
+    };
+    host(a) == host(b) && a.port_or_known_default() == b.port_or_known_default()
 }
 
 /// The path of `id` as written: from the first `/` after `scheme://` to
@@ -207,6 +218,11 @@ mod tests {
             ("https://app.test/oauth", Some(OwnIssuer)),
             ("https://app.test/somewhere", Some(IssuerOrigin)),
             ("https://app.test/oauth/client", Some(IssuerOrigin)),
+            // The same host in DNS, written as a rooted name. Another
+            // port is another origin, with the dot or without.
+            ("https://app.test./somewhere", Some(IssuerOrigin)),
+            ("https://app.test.:8443/somewhere", None),
+            ("https://client.example./app", None),
             ("https://idp.test/realms/staff", Some(Upstream)),
         ];
         for (id, want) in cases {

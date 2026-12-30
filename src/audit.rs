@@ -337,9 +337,10 @@ pub enum AuditError {
 /// the answer before it responds:
 ///
 /// - `/login` writes after it records the pending login. If the host
-///   rejects a failed write, the pending login is forgotten and no login
-///   cookie is set. It is also forgotten when the request is dropped while
-///   the write is pending.
+///   rejects a failed write, the pending login is removed and no login
+///   cookie is set. If that removal fails, or the request is dropped while
+///   the write is pending, the login stays in the pending store until it
+///   expires, and nobody can finish it.
 /// - `/callback` writes after the ID token verifies and before the session
 ///   is saved, so a rejected write leaves no session. If the save then
 ///   fails, a second record (`Error`, reason `session_store`) follows.
@@ -393,9 +394,12 @@ pub trait AuditSink: Send + Sync + 'static {
 ///
 /// On [`OnFail::Reject`] the host's status replaces the one janiform would
 /// have answered with, whether the request was succeeding or already
-/// refused. A cookie janiform's own response clears is still cleared, and
-/// a rejected callback always clears the login cookie, whose login is
-/// spent. A rejected request never gains a login or session cookie.
+/// refused. A cookie janiform's own response clears is still cleared. A
+/// rejected callback clears the login cookie once
+/// [`PendingStore::take`](crate::PendingStore::take) has answered, also when
+/// the login had expired or was unknown. One refused before that call, or
+/// whose call failed, keeps it, since the login it names may still finish.
+/// A rejected request never gains a login or session cookie.
 pub trait OnAuditFailure: Send + Sync + 'static {
     /// Decides what happens to the request whose audit write failed.
     fn decide(&self, at: AuditPoint, err: &AuditError) -> OnFail;

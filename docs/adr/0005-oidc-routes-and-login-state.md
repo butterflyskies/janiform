@@ -45,7 +45,9 @@ has to carry. Getting this wrong opens a known set of attacks:
   and the audit policy allows the login.
 - **The callback checks, in order:**
   1. The `state` in the query equals the one `__Host-janiform_login` cookie
-     (defeats login CSRF).
+     (defeats login CSRF). A missing or different `state` spends nothing,
+     so the refusal keeps the cookie: it may name a newer login, started in
+     another tab, that can still finish.
   2. The store takes the row under that state's digest once, across every
      handle sharing the store. A failed call answers 503/`pending_store`
      and keeps the login cookie; a retry can finish only if it did not commit.

@@ -181,6 +181,14 @@ async fn a_refused_id_token_is_logged_by_the_check_it_failed_alone() {
             "expired",
         ),
         (&none, json!({}), By::Foreign, "signature"),
+        // Named apart, so an operator looks at the provider's algorithm and
+        // not at its keys.
+        (
+            &json!({ "alg": "HS256" }),
+            json!({}),
+            By::Signer,
+            "algorithm",
+        ),
         (&json!({ "kid": EMAIL }), json!({}), By::Signer, "no_key"),
     ] {
         let (status, events) = sign_in(|idp| {
