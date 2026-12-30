@@ -522,11 +522,16 @@ impl PostgresConfig {
             // does a session's own `transaction_timeout` or
             // `statement_timeout` end the wait. The last stays off: a
             // version's statement may be long, and once the lock is held
-            // the transaction's bound covers it.
-            sqlx::raw_sql(
-                "SET LOCAL lock_timeout = 0; SET LOCAL transaction_timeout = 0; \
-                 SET LOCAL statement_timeout = 0",
+            // the transaction's bound covers it. The idle bound is set
+            // already here: it does not count the wait for the lock, and a
+            // client that goes as the lock is given to it is ended by it.
+            sqlx::query(
+                "SELECT pg_catalog.set_config('lock_timeout', '0', true), \
+                 pg_catalog.set_config('transaction_timeout', '0', true), \
+                 pg_catalog.set_config('statement_timeout', '0', true), \
+                 pg_catalog.set_config('idle_in_transaction_session_timeout', $1, true)",
             )
+            .bind(millis(self.migrate_timeout))
             .execute(&mut *tx)
             .await
             .map_err(fail)?;
@@ -541,7 +546,6 @@ impl PostgresConfig {
             // lock, so the wait for it is not counted.
             sqlx::query(
                 "SELECT pg_catalog.set_config('lock_timeout', $1, true), \
-                 pg_catalog.set_config('idle_in_transaction_session_timeout', $2, true), \
                  pg_catalog.set_config('transaction_timeout', $2, true)",
             )
             .bind(millis(self.lock_timeout))
@@ -2109,6 +2113,37 @@ mod tests {
             async move { config.migrate().await }
         });
         tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished(), "{:?}", waiting.await);
+        held.commit().await.unwrap();
+        waiting
+            .await
+            .unwrap()
+            .expect("the migrate that waited for the lock ran once it was free");
+        config.grant_store().await.unwrap();
+    }
+
+    /// The wait for the migrate lock is not idle time: a `migrate` waits
+    /// for another past its own migrate timeout, though the idle bound is
+    /// set before the lock. A side connection holds the lock for 3 s, and
+    /// the migrate timeout is 2 s.
+    #[tokio::test]
+    async fn pg_migrate_waits_for_another_past_the_migrate_timeout() {
+        let url = pg_url();
+        let name = format!("jf_test_{:016x}", rand::random::<u64>());
+        let mut config = PostgresConfig::new(&url).with_schema(&name);
+        config.migrate_timeout = Duration::from_secs(2);
+        let mut side = PgConnection::connect(&url).await.unwrap();
+        let mut held = side.begin().await.unwrap();
+        sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
+            .bind(Schema::new(&name).unwrap().lock(b"migrate"))
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let waiting = tokio::spawn({
+            let config = config.clone();
+            async move { config.migrate().await }
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!waiting.is_finished(), "{:?}", waiting.await);
         held.commit().await.unwrap();
         waiting
