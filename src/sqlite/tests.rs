@@ -171,7 +171,7 @@ fn an_error_carries_the_operation_and_the_code_and_nothing_else() {
         e.to_string(),
         "sqlite store: load failed: decode the key ring"
     );
-    let e = backend("load", Fail::Gone("closed"));
+    let e = backend("load", Fail::Gone(Gone::Closed));
     assert_eq!(e.to_string(), "sqlite store: load failed: closed");
 }
 
@@ -216,6 +216,90 @@ fn database(c: i64) -> sqlx::Error {
 /// A store's failure with SQLite's extended result code `c`.
 fn coded(c: i64) -> Fail {
     Fail::Sql(database(c))
+}
+
+/// A failure reaches the host as a typed code, shown as the text the code
+/// was before it was typed (janiform#196).
+#[test]
+fn a_backend_code_is_typed_and_shown_as_before() {
+    let sql = Fail::Sql;
+    for (fail, typed, shown) in [
+        (coded(13), SqliteCode::Extended(13), "sqlite code 13"),
+        (coded(2067), SqliteCode::Extended(2067), "sqlite code 2067"),
+        (
+            sql(sqlx::Error::Database(Box::new(Coded("x".into())))),
+            SqliteCode::Database,
+            "database",
+        ),
+        (
+            sql(sqlx::Error::Io(std::io::ErrorKind::NotFound.into())),
+            SqliteCode::Io(std::io::ErrorKind::NotFound),
+            "io NotFound",
+        ),
+        (
+            sql(sqlx::Error::Protocol("13".into())),
+            SqliteCode::Protocol,
+            "protocol",
+        ),
+        (
+            sql(sqlx::Error::Configuration("13".into())),
+            SqliteCode::Configuration,
+            "configuration",
+        ),
+        (
+            sql(sqlx::Error::WorkerCrashed),
+            SqliteCode::WorkerCrashed,
+            "worker crashed",
+        ),
+        (
+            sql(sqlx::Error::RowNotFound),
+            SqliteCode::RowNotFound,
+            "row not found",
+        ),
+        (
+            sql(sqlx::Error::Decode("13".into())),
+            SqliteCode::Decode,
+            "decode",
+        ),
+        (
+            sql(sqlx::Error::ColumnDecode {
+                index: "0".into(),
+                source: "13".into(),
+            }),
+            SqliteCode::Decode,
+            "decode",
+        ),
+        (
+            Fail::Decode("an instant"),
+            SqliteCode::Undecodable("an instant"),
+            "decode an instant",
+        ),
+        (
+            sql(sqlx::Error::Encode("13".into())),
+            SqliteCode::Encode,
+            "encode",
+        ),
+        (
+            sql(sqlx::Error::BeginFailed),
+            SqliteCode::BeginFailed,
+            "begin failed",
+        ),
+        (Fail::Gone(Gone::Closed), SqliteCode::Closed, "closed"),
+        (
+            Fail::Gone(Gone::Lost),
+            SqliteCode::ConnectionLost,
+            "connection lost",
+        ),
+        (sql(sqlx::Error::PoolClosed), SqliteCode::Other, "other"),
+    ] {
+        let SqliteError::Backend { operation, code } = backend("op", fail) else {
+            panic!("{shown}: not a backend error");
+        };
+        assert_eq!(operation, "op");
+        assert_eq!(code, typed);
+        assert_eq!(code.to_string(), shown);
+    }
+    assert_eq!(SqliteCode::TimedOut.to_string(), "timed out");
 }
 
 /// The connection is lost on the worker's end and on SQLite's I/O and
@@ -290,6 +374,9 @@ async fn a_call_that_loses_the_connection_leaves_every_later_call_lost() {
             Some("sqlite store: load failed: connection lost"),
             "{e}"
         );
+        // Closing a store whose connection is lost changes nothing: the
+        // next call still says it was lost, not that the host closed it.
+        store.close().await.unwrap();
     }
     let e = store
         .grant_store()
@@ -325,7 +412,7 @@ fn the_store_holds_one_connection_and_no_pool() {
         let State { conn, open, gone } = state;
         let _: &Option<SqliteConnection> = conn;
         let _: &bool = open;
-        let _: &Option<&'static str> = gone;
+        let _: &Option<Gone> = gone;
     }
     fn stores(
         store: &SqliteStore,

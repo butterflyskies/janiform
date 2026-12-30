@@ -123,21 +123,19 @@ pub struct SqliteConfig {
 /// or SQLite's message, which can echo values (invariant 54).
 #[derive(Debug, thiserror::Error)]
 pub enum SqliteError {
-    /// A statement or the connection failed. `code` is `sqlite code N`,
-    /// SQLite's extended result code (`sqlite code 13` is `SQLITE_FULL`),
-    /// or the kind of a failure of the driver (`io NotFound`, `worker
-    /// crashed`, `decode an instant`), or `closed` after
-    /// [`SqliteStore::close`], or `connection lost` once the connection
-    /// was lost: the store does not open another, and every later call
-    /// answers this until the host opens the file again. An `export` or
-    /// `import` past its own bound ([`SqliteConfig::with_export_deadline`])
-    /// answers `timed out`.
+    /// A statement or the connection failed; `code` says what. After
+    /// [`SqliteStore::close`] it is [`SqliteCode::Closed`]. Once the
+    /// connection was lost it is [`SqliteCode::ConnectionLost`]: the store
+    /// does not open another, and every later call answers this until the
+    /// host opens the file again. An `export` or `import` past its own
+    /// bound ([`SqliteConfig::with_export_deadline`]) answers
+    /// [`SqliteCode::TimedOut`].
     #[error("sqlite store: {operation} failed: {code}")]
     Backend {
         /// The store operation, or `open`, `migrate` or `close`.
         operation: &'static str,
         /// SQLite's extended result code, or the kind of failure.
-        code: String,
+        code: SqliteCode,
     },
     /// Another process holds the file: a second janiform, a `sqlite3`
     /// shell, a backup tool. Refused at open, at once (ADR-0019 D81).
@@ -251,7 +249,7 @@ impl SqliteConfig {
     /// commit, in place of [`DEFAULT_SQLITE_EXPORT_DEADLINE`] (ADR-0023
     /// D105). The connection deadline does not bound them: a whole store's
     /// read or write can outlast it. One past it answers
-    /// [`SqliteError::Backend`] with the code `timed out`; one cut off in
+    /// [`SqliteError::Backend`] with [`SqliteCode::TimedOut`]; one cut off in
     /// its transaction is rolled back before the next call begins, as a
     /// dropped call is, so an import that timed out wrote nothing, unless
     /// its commit had already reached SQLite, which a second import's
@@ -716,8 +714,9 @@ impl SqliteStore {
     /// waits until SQLite has let the file go: when it answers, the file
     /// can be opened again, in this process or another (ADR-0019 D79).
     /// Every later call of a store from this file answers
-    /// [`SqliteError::Backend`] with the code `closed`. A second `close`
-    /// does nothing.
+    /// [`SqliteError::Backend`] with [`SqliteCode::Closed`]. A second `close`
+    /// does nothing, and neither does one after the connection was lost:
+    /// later calls still answer [`SqliteCode::ConnectionLost`].
     ///
     /// # Errors
     ///
@@ -727,7 +726,7 @@ impl SqliteStore {
         let Some(conn) = state.conn.take() else {
             return Ok(());
         };
-        state.gone = Some("closed");
+        state.gone = Some(Gone::Closed);
         state.open = false;
         conn.close()
             .await
@@ -742,8 +741,17 @@ pub(crate) enum Fail {
     Sql(sqlx::Error),
     /// A stored value could not be read back as what it should be.
     Decode(&'static str),
-    /// The connection is gone: closed, or lost.
-    Gone(&'static str),
+    /// The connection is gone.
+    Gone(Gone),
+}
+
+/// Why the store's one connection is gone (ADR-0019 D79).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Gone {
+    /// The host closed the store.
+    Closed,
+    /// The connection was lost.
+    Lost,
 }
 
 impl From<sqlx::Error> for Fail {
@@ -774,26 +782,95 @@ impl Fail {
     }
 }
 
+/// What failed under a [`SqliteError::Backend`]: SQLite's extended result
+/// code, or the kind of a failure on janiform's side of it. Never a value
+/// of the call or SQLite's message (invariant 54). Shown as `sqlite code
+/// 13`, `io NotFound`, `connection lost`, `decode an instant`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SqliteCode {
+    /// SQLite answered this extended result code: 13 is `SQLITE_FULL`, and
+    /// 2067 is `SQLITE_CONSTRAINT_UNIQUE`. The low byte is the primary
+    /// code.
+    Extended(i32),
+    /// The driver reported a database error with no result code.
+    Database,
+    /// The driver's I/O failed. An I/O failure SQLite reports is
+    /// [`SqliteCode::Extended`] (`SQLITE_IOERR`, 10, and its extended
+    /// codes).
+    Io(std::io::ErrorKind),
+    /// The driver broke its own protocol.
+    Protocol,
+    /// The connection could not be configured.
+    Configuration,
+    /// The driver's worker thread ended.
+    WorkerCrashed,
+    /// A row the statement must return was not there.
+    RowNotFound,
+    /// The driver could not decode a column.
+    Decode,
+    /// A value the store holds could not be read as what it names (`an
+    /// instant`, `a grant's state`).
+    Undecodable(&'static str),
+    /// The driver could not encode a value.
+    Encode,
+    /// A transaction could not begin.
+    BeginFailed,
+    /// The host closed the store ([`SqliteStore::close`]).
+    Closed,
+    /// An earlier failure lost the store's one connection. Every later
+    /// call answers this until the host opens the file again.
+    ConnectionLost,
+    /// An `export` or `import` ran past its bound
+    /// ([`SqliteConfig::with_export_deadline`]).
+    TimedOut,
+    /// A failure of the driver of no kind above.
+    Other,
+}
+
+impl std::fmt::Display for SqliteCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SqliteCode::Extended(code) => write!(f, "sqlite code {code}"),
+            SqliteCode::Database => f.write_str("database"),
+            SqliteCode::Io(kind) => write!(f, "io {kind:?}"),
+            SqliteCode::Protocol => f.write_str("protocol"),
+            SqliteCode::Configuration => f.write_str("configuration"),
+            SqliteCode::WorkerCrashed => f.write_str("worker crashed"),
+            SqliteCode::RowNotFound => f.write_str("row not found"),
+            SqliteCode::Decode => f.write_str("decode"),
+            SqliteCode::Undecodable(what) => write!(f, "decode {what}"),
+            SqliteCode::Encode => f.write_str("encode"),
+            SqliteCode::BeginFailed => f.write_str("begin failed"),
+            SqliteCode::Closed => f.write_str("closed"),
+            SqliteCode::ConnectionLost => f.write_str("connection lost"),
+            SqliteCode::TimedOut => f.write_str("timed out"),
+            SqliteCode::Other => f.write_str("other"),
+        }
+    }
+}
+
 /// `fail` named for the host: the operation and a code, nothing more
 /// (invariant 54).
 fn backend(operation: &'static str, fail: Fail) -> SqliteError {
     let code = match fail {
-        Fail::Decode(what) => format!("decode {what}"),
-        Fail::Gone(why) => why.to_string(),
+        Fail::Decode(what) => SqliteCode::Undecodable(what),
+        Fail::Gone(Gone::Closed) => SqliteCode::Closed,
+        Fail::Gone(Gone::Lost) => SqliteCode::ConnectionLost,
         Fail::Sql(e) => match e {
-            sqlx::Error::Database(e) => match e.code() {
-                Some(code) => format!("sqlite code {code}"),
-                None => "database".to_string(),
+            // The driver writes SQLite's `int` as text, so it always parses.
+            sqlx::Error::Database(e) => match e.code().and_then(|c| c.parse().ok()) {
+                Some(code) => SqliteCode::Extended(code),
+                None => SqliteCode::Database,
             },
-            sqlx::Error::Io(e) => format!("io {:?}", e.kind()),
-            sqlx::Error::Protocol(_) => "protocol".to_string(),
-            sqlx::Error::Configuration(_) => "configuration".to_string(),
-            sqlx::Error::WorkerCrashed => "worker crashed".to_string(),
-            sqlx::Error::RowNotFound => "row not found".to_string(),
-            sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => "decode".to_string(),
-            sqlx::Error::Encode(_) => "encode".to_string(),
-            sqlx::Error::BeginFailed => "begin failed".to_string(),
-            _ => "other".to_string(),
+            sqlx::Error::Io(e) => SqliteCode::Io(e.kind()),
+            sqlx::Error::Protocol(_) => SqliteCode::Protocol,
+            sqlx::Error::Configuration(_) => SqliteCode::Configuration,
+            sqlx::Error::WorkerCrashed => SqliteCode::WorkerCrashed,
+            sqlx::Error::RowNotFound => SqliteCode::RowNotFound,
+            sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => SqliteCode::Decode,
+            sqlx::Error::Encode(_) => SqliteCode::Encode,
+            sqlx::Error::BeginFailed => SqliteCode::BeginFailed,
+            _ => SqliteCode::Other,
         },
     };
     SqliteError::Backend { operation, code }
@@ -820,8 +897,8 @@ pub(crate) struct State {
     /// future was dropped leaves it set, and the next call rolls back
     /// first.
     open: bool,
-    /// Why `conn` is gone: `closed` or `connection lost`.
-    gone: Option<&'static str>,
+    /// Why `conn` is gone.
+    gone: Option<Gone>,
 }
 
 /// The one connection of a file, shared by every store it holds, the
@@ -879,7 +956,7 @@ impl Tx {
     fn lose(&mut self) {
         self.guard.conn = None;
         self.guard.open = false;
-        self.guard.gone = Some("connection lost");
+        self.guard.gone = Some(Gone::Lost);
     }
 
     /// Rolls the open transaction back. One that SQLite had already ended
@@ -953,7 +1030,7 @@ impl Db {
         .unwrap_or_else(|_| {
             Err(SqliteError::Backend {
                 operation,
-                code: "timed out".to_string(),
+                code: SqliteCode::TimedOut,
             })
         })
     }
@@ -974,13 +1051,13 @@ impl Db {
             .map_err(|_| SqliteError::Deadline { operation })?;
         let mut tx = Tx { guard };
         if tx.guard.conn.is_none() {
-            let why = tx.guard.gone.unwrap_or("closed");
+            let why = tx.guard.gone.unwrap_or(Gone::Closed);
             return Err(backend(operation, Fail::Gone(why)));
         }
         if tx.guard.open {
             tx.rollback().await;
             if tx.guard.conn.is_none() {
-                return Err(backend(operation, Fail::Gone("connection lost")));
+                return Err(backend(operation, Fail::Gone(Gone::Lost)));
             }
         }
         // Set before it is sent: a call dropped while `BEGIN` is in flight

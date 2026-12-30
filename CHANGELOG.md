@@ -200,7 +200,7 @@ The first public release, on crates.io.
   in place of the connection deadline, and of the statement and call
   timeouts, since a whole store's read or write can outlast them. An
   SQLite export or import past its bound answers `SqliteError::Backend`
-  with the code `timed out`.
+  with `SqliteCode::TimedOut`.
 - The grant and session store contracts gain the export cases
   (janiform#128; ADR-0023, "What proves it"), run on every store, the
   memory store included: `export_is_canonical`,
@@ -1311,6 +1311,15 @@ janiform from its repository, before `0.1.0`.
   SQLSTATE), `PostgresCode::TimedOut` for a call past its bound, and one
   variant for each client-side kind. Its `Display` is the old text, so the
   error's message and logs are unchanged.
+
+- `SqliteError::Backend`'s `code` is a `SqliteCode`, not a `String` (#196).
+  A host that matched on the text matches the variant instead:
+  `SqliteCode::Extended(n)` for SQLite's extended result code (13 is a full
+  disk), `SqliteCode::Closed` after `SqliteStore::close`,
+  `SqliteCode::ConnectionLost` once the file must be opened again,
+  `SqliteCode::TimedOut` for an export or import past its bound, and one
+  variant for each other kind. `Display` is unchanged, for the code and for
+  the whole error; `Debug` now shows the variant.
 
 - Login and callback failures can emit `Error` with reason `pending_store`
   (#155; ADR-0024 Q3). A failed login write, or a fresh `state` already

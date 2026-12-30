@@ -213,7 +213,7 @@ pub use session::{
 pub use spiffe::{SpiffeError, SpiffeTrust};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
-    SqliteConfig, SqliteError, SqliteGrantStore, SqlitePendingStore, SqlitePolicyStore,
+    SqliteCode, SqliteConfig, SqliteError, SqliteGrantStore, SqlitePendingStore, SqlitePolicyStore,
     SqliteSessionStore, SqliteSigningKeyStore, SqliteStore, DEFAULT_SQLITE_CONNECTION_DEADLINE,
     DEFAULT_SQLITE_EXPORT_DEADLINE, SQLITE_SCHEMA_VERSION,
 };
