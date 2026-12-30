@@ -519,7 +519,8 @@ The first public release, on crates.io.
   consent cases, races on every admission cap and the issuance limit
   across both handles, a race on the revocation list's cursor
   (invariant 51), and `restart` (invariant 52) for a store that can be
-  reopened.
+  reopened. A second `revoke_grant` of a grant may answer the live entry
+  or `None`, as the trait says, and any other answer fails.
 - The revocation list's refresher (#71, Decision 1).
   `Janiform::revocation_refresher()` answers `Result<RevocationRefresher,
   RevocationsError>`; the host spawns `RevocationRefresher::run` on its
