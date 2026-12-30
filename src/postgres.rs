@@ -492,6 +492,8 @@ impl PostgresConfig {
     /// # Errors
     ///
     /// [`PostgresError::SchemaName`], [`PostgresError::Url`],
+    /// [`PostgresError::UrlParameter`],
+    /// [`PostgresError::VerifyCaProviderMissing`],
     /// [`PostgresError::BelowFloor`] for a schema whose floor is above this
     /// janiform's version (it is left untouched),
     /// [`PostgresError::NotMigrated`] for one that holds tables with
@@ -617,6 +619,8 @@ impl PostgresConfig {
     /// # Errors
     ///
     /// [`PostgresError::SchemaName`], [`PostgresError::Url`],
+    /// [`PostgresError::UrlParameter`],
+    /// [`PostgresError::VerifyCaProviderMissing`],
     /// [`PostgresError::NotMigrated`], [`PostgresError::CannotCreate`] for
     /// an empty schema the role may not create in,
     /// [`PostgresError::Behind`] (run [`PostgresConfig::migrate`]),

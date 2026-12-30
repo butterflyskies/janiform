@@ -678,11 +678,13 @@ impl Janiform {
     /// 3. The policies are written first, through this handle's store, so
     ///    that its probes run against the set (ADR-0022 D97).
     /// 4. Then the grants, the sessions and the ring, each in one atomic
-    ///    step that checks again that its store is empty
-    ///    ([`crate::GrantStore::import`], [`crate::SessionStore::import`],
-    ///    and [`crate::SigningKeyStore::replace`] from generation 0). An
-    ///    export without seeds, or with an empty ring, writes no ring, and
-    ///    the target makes a key at its first issuance.
+    ///    step. The first two check again that their store is empty
+    ///    ([`crate::GrantStore::import`], [`crate::SessionStore::import`]).
+    ///    The ring's, [`crate::SigningKeyStore::replace`] from generation
+    ///    0, checks the generation alone, so it would replace keys another
+    ///    writer put there at generation 0 after step 2. An export without
+    ///    seeds, or with an empty ring, writes no ring, and the target
+    ///    makes a key at its first issuance.
     ///
     /// Before it returns, this handle's own copies take what was written,
     /// as after [`Janiform::rotate_signing_key`] and

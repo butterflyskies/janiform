@@ -456,7 +456,9 @@ is a check, then a write: another writer can write the target between
 the two. What covers that is step 7, that nothing else runs on the
 target until the import answers, and the second check inside each
 store's own step 4, which turns such a write into `Partial`, never a
-merge. A policy replacement made by another writer in that gap is not
+merge. The ring's second check is of its generation alone: keys another
+writer puts there at generation 0 in that gap are replaced, and only
+step 7 prevents it. A policy replacement made by another writer in that gap is not
 caught: of two replacements the last wins, as D98 has it for any two.
 
 What an import trusts: an export is as trusted as the database it came
