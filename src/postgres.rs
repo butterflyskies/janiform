@@ -1571,6 +1571,96 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    const SOCKET_CASE: &str = "JANIFORM_PG_SOCKET_CASE";
+    #[cfg(unix)]
+    const SOCKET_PORT: &str = "JANIFORM_PG_SOCKET_PORT";
+
+    /// Not a case of its own: the client the case below starts as a separate
+    /// process, with its own libpq environment. It connects by the URL of
+    /// its case and sends no query. Run without the variables, as by
+    /// `--include-ignored`, it does nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "a helper the test below runs as a separate process"]
+    async fn child_connects_by_the_url_of_its_case() {
+        let (Ok(case), Ok(port)) = (std::env::var(SOCKET_CASE), std::env::var(SOCKET_PORT)) else {
+            return;
+        };
+        // A password in the URL, so that sqlx reads no `.pgpass`.
+        let url = match case.as_str() {
+            "hostaddr" => "postgres:///jf?user=u&password=p&hostaddr=127.0.0.1".to_string(),
+            "PGHOSTADDR" => "postgres:///jf?user=u&password=p".to_string(),
+            "a named host" => format!("postgres://u:p@127.0.0.1:{port}/jf"),
+            _ => panic!("unknown case {case}"),
+        };
+        let options = PostgresConfig::new(url).options().unwrap();
+        // sqlx looks in other directories before `/tmp`: never connect to
+        // another server's socket of the same port.
+        if case != "a named host" {
+            let found = std::fs::canonicalize(options.get_host()).unwrap();
+            assert_eq!(found, std::fs::canonicalize("/tmp").unwrap());
+        }
+        let _ = PgConnection::connect_with(&options).await;
+    }
+
+    /// With no host in the URL or in `PGHOST`, sqlx connects to a local
+    /// socket it finds, and `hostaddr` and `PGHOSTADDR` are not used; naming
+    /// a TCP host in the URL keeps it from choosing a socket by itself. The
+    /// listeners, a socket and a TCP one at the same port, are the test's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_socket_sqlx_finds_wins_over_hostaddr() {
+        struct Remove(String);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port().to_string();
+        let path = format!("/tmp/.s.PGSQL.{port}");
+        let unix = tokio::net::UnixListener::bind(&path).unwrap();
+        let _remove = Remove(path);
+
+        for (case, expected) in [
+            ("hostaddr", "socket"),
+            ("PGHOSTADDR", "socket"),
+            ("a named host", "tcp"),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            for key in std::env::vars_os().map(|(key, _)| key) {
+                if key.to_string_lossy().starts_with("PG") {
+                    child.env_remove(key);
+                }
+            }
+            if case == "PGHOSTADDR" {
+                child.env("PGHOSTADDR", "127.0.0.1");
+            }
+            let mut child = child
+                .args(["--ignored", "--exact"])
+                .arg("postgres::tests::child_connects_by_the_url_of_its_case")
+                .env(SOCKET_CASE, case)
+                .env(SOCKET_PORT, &port)
+                // sqlx looks for the socket of this port.
+                .env("PGPORT", &port)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let reached = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::select! {
+                    accepted = unix.accept() => accepted.map(|_| "socket"),
+                    accepted = tcp.accept() => accepted.map(|_| "tcp"),
+                }
+            })
+            .await;
+            let _ = child.kill();
+            child.wait().unwrap();
+            let reached = reached.expect("the child connected to neither").unwrap();
+            assert_eq!(reached, expected, "{case}");
+        }
+    }
+
     /// The query janiform reads for `sslmode` is the one sqlx reads: an
     /// `sslmode` in the fragment names none, so the URL is verified in
     /// full, and one whose key is percent-encoded is named.

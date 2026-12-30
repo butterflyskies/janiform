@@ -39,8 +39,10 @@ with no password from the URL or `PGPASSWORD`, sqlx reads one from
 `PGPASSFILE` or `~/.pgpass`; a URL with a password reads neither. A URL
 naming no `sslmode` is connected `verify-full`, whatever `PGSSLMODE`
 says, except over a Unix socket, which takes `PGSSLMODE`'s mode, or
-`prefer`. An operator who wants none of this unsets the `PG*` variables
-in the host's environment. A host
+`prefer`. If neither the URL nor `PGHOST` names a host, sqlx uses a
+local socket when it finds one, ahead of `hostaddr` and `PGHOSTADDR`.
+Name the host in the URL. An operator who wants none of this unsets the
+`PG*` variables in the host's environment. A host
 that layers configuration from files, env and args (for example with
 Figment) maps its keys to those calls. Which settings reach the operator
 is the integrator's choice; the "Who" column below gives a recommendation.
