@@ -135,6 +135,8 @@ struct Inner {
     authorize_queries: Mutex<Vec<String>>,
     /// The discovery document's `claims_supported`, or none.
     claims_supported: Mutex<Option<Vec<String>>>,
+    /// The discovery document's `code_challenge_methods_supported`.
+    pkce_methods: Mutex<Vec<String>>,
     /// The path answered with a redirect, if any ([`FakeIdp::move_away`]).
     moved: Mutex<Option<&'static str>>,
     /// The redirects answered there.
@@ -199,6 +201,7 @@ impl FakeIdp {
             subject: Mutex::new(SUBJECT.to_string()),
             authorize_queries: Mutex::new(Vec::new()),
             claims_supported: Mutex::new(None),
+            pkce_methods: Mutex::new(vec!["S256".to_string()]),
             moved: Mutex::new(None),
             redirected: AtomicUsize::new(0),
             followed: AtomicUsize::new(0),
@@ -252,6 +255,12 @@ impl FakeIdp {
     pub fn set_claims_supported(&self, claims: Option<&[&str]>) {
         *self.inner.claims_supported.lock().unwrap() =
             claims.map(|c| c.iter().map(|s| s.to_string()).collect());
+    }
+
+    /// Makes the discovery document list `methods` as its PKCE methods
+    /// (`S256` at first), from now on.
+    pub fn set_pkce_methods(&self, methods: &[&str]) {
+        *self.inner.pkce_methods.lock().unwrap() = methods.iter().map(|s| s.to_string()).collect();
     }
 
     /// Makes ID tokens name `subject` from now on ([`SUBJECT`] at first).
@@ -472,7 +481,7 @@ async fn discovery(State(idp): State<Arc<Inner>>) -> impl IntoResponse {
         "response_types_supported": ["code"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["EdDSA", "HS256"],
-        "code_challenge_methods_supported": ["S256"],
+        "code_challenge_methods_supported": *idp.pkce_methods.lock().unwrap(),
     });
     if let Some(claims) = idp.claims_supported.lock().unwrap().clone() {
         doc["claims_supported"] = json!(claims);

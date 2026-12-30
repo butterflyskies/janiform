@@ -78,6 +78,31 @@ async fn a_provider_that_names_another_issuer_is_refused() {
     }
 }
 
+/// A provider that lists its PKCE methods without S256 gives no routes:
+/// janiform never falls back to `plain` (ADR-0002).
+#[tokio::test]
+async fn a_provider_without_pkce_s256_gives_no_routes() {
+    let idp = FakeIdp::start().await;
+    let jf = Janiform::new(
+        Config {
+            provider: ProviderConfig::new(&idp.issuer, CLIENT_ID, REDIRECT_URL),
+            session_ttl: common::SESSION_TTL,
+        },
+        std::sync::Arc::new(MemorySessionStore::default()),
+        AuditMode::DiagnosticOnly,
+    )
+    .unwrap();
+    idp.set_pkce_methods(&["plain"]);
+    let err = jf.routes().await.err();
+    assert!(
+        matches!(err, Some(OidcError::PkceS256Unsupported)),
+        "{err:?}"
+    );
+    // The refusal is not kept, and S256 beside `plain` is enough.
+    idp.set_pkce_methods(&["plain", "S256"]);
+    assert!(jf.routes().await.is_ok());
+}
+
 /// A redirect from the provider is never followed, though its target would
 /// answer as the endpoint did: one from the token endpoint could take the
 /// code and the client's secret elsewhere, and one from discovery or the key
