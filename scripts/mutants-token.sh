@@ -339,7 +339,7 @@ mutant d35-dispute-kept-refused grants.rs \
 # D35, one dispute shared by every instance: two clocks behind by amounts
 # within the window of each other make the store give way at once.
 mutant d35-dispute-shared grants.rs \
-    's#held\.disputes\.get(instance\.as_str())#held.disputes.get("")#; s#insert_capped(&mut held\.disputes, instance\.as_str(), now);#insert_capped(\&mut held.disputes, "", now);#' \
+    's#held\.disputes\.get(instance\.as_str())#held.disputes.get("")#; s#held\.disputes\.set(instance\.as_str(), now);#held.disputes.set("", now);#' \
     grant_store_contract grant_store
 
 # D35, no window: one clock that jumps forward while disputed ends its
@@ -351,9 +351,21 @@ mutant d35-window-off grants.rs \
 # D35, disputes and give-ways not capped: the store keeps one per
 # instance without limit.
 mutant d35-dispute-cap grants.rs \
-    's#&& map\.len() >= MAX_DISPUTES {#\&\& false {#' \
+    's#if self\.0\.len() >= MAX_DISPUTES {#if false {#' \
     lib:at_most_64_disputes_are_kept_and_a_trusted_call_ends_them_all \
     lib:at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them
+
+# D35, a give-way made again keeps its first place: the next one made ends
+# the cooldown that has just begun (janiform#191).
+mutant d35-give-way-first-place grants.rs \
+    's#^        self\.0\.retain(|(id, _)| id != instance);$#        if let Some(held) = self.0.iter_mut().find(|(id, _)| id == instance) { held.1 = at; return; }#' \
+    grant_store_contract grant_store
+
+# D35, the give-way dropped is the one whose clock is furthest behind, as
+# before janiform#191.
+mutant d35-give-way-by-clock grants.rs \
+    's#^            self\.0\.remove(0);$#            let i = (0..self.0.len()).min_by_key(|i| self.0[*i].1).unwrap_or(0); self.0.remove(i);#' \
+    grant_store_contract grant_store
 
 # D35, no cooldown: one clock flapping within the window makes the store
 # give way on every flap.
@@ -364,7 +376,7 @@ mutant d35-cooldown-off grants.rs \
 # D35, one give-way record shared by every instance: an instance's
 # cooldown is measured from another's give-way, on another clock.
 mutant d35-cooldown-shared grants.rs \
-    's#held\.gave_way\.get(instance\.as_str())#held.gave_way.get("")#; s#insert_capped(&mut held\.gave_way, instance\.as_str(), now);#insert_capped(\&mut held.gave_way, "", now);#' \
+    's#held\.gave_way\.get(instance\.as_str())#held.gave_way.get("")#; s#held\.gave_way\.set(instance\.as_str(), now);#held.gave_way.set("", now);#' \
     grant_store_contract grant_store
 
 # D35, the cooldown 1 ns longer: at exactly 60 s past its last give-way

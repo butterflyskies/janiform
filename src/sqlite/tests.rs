@@ -1671,7 +1671,7 @@ async fn a_save_forgets_expired_sessions() {
 }
 
 /// A file at version 5 holding an expired session and a live one is
-/// refused at open until `migrate` brings it to version 6, with its floor,
+/// refused at open until `migrate` brings it to the latest, with its floor,
 /// 5, so a version-5 janiform still opens it. The index is there, the
 /// sessions are as they were, and the first save forgets the expired one
 /// (janiform#123; ADR-0021 D91).
@@ -2069,10 +2069,10 @@ async fn rows_of_version_3(path: &std::path::Path) -> Vec<(&'static str, Vec<Str
 /// ADR-0024).
 ///
 /// The rows are written by this janiform's own stores, on a file it made,
-/// and version 4 is then taken off by hand: its one table and its one
-/// index dropped and the version set to 3. That the result is a version-3
-/// file is checked, not assumed: its schema is the one a file made at
-/// version 3, statement by statement, records.
+/// and what versions 4 to 7 added is then taken off by hand: a column, two
+/// indexes and a table dropped and the version set to 3. That the result is
+/// a version-3 file is checked, not assumed: its schema is the one a file
+/// made at version 3, statement by statement, records.
 #[tokio::test]
 async fn a_file_at_version_3_migrates_to_the_latest_and_keeps_what_it_held() {
     use crate::{PolicyStore as _, SessionStore as _};
@@ -2150,7 +2150,8 @@ async fn a_file_at_version_3_migrates_to_the_latest_and_keeps_what_it_held() {
     {
         let mut conn = plain(&path).await;
         sqlx::raw_sql(
-            "DROP INDEX sessions_expires; DROP INDEX pending_expires; DROP TABLE pending; \
+            "ALTER TABLE issuance_instances DROP COLUMN gave_way_n; \
+             DROP INDEX sessions_expires; DROP INDEX pending_expires; DROP TABLE pending; \
              UPDATE schema_version SET version = 3",
         )
         .execute(&mut conn)

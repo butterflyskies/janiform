@@ -1,4 +1,4 @@
-//! Janiform's schema, versions 1 to 6 (#25 increment 6, the maintainer's
+//! Janiform's schema, versions 1 to 7 (#25 increment 6, the maintainer's
 //! O4; #108, #122, ADR-0021 D90; ADR-0024; #156).
 //! `$S` is the quoted schema name. [`VERSIONS`] lists every version with
 //! its floor and its statements; [`super::PostgresConfig::migrate`] runs
@@ -75,6 +75,18 @@
 //! them (janiform#123). It only adds, and nothing of it needs keeping by an
 //! older janiform: it keeps version 5's floor, and a version-5 janiform
 //! still runs on a schema at version 6, deleting no expired session.
+//!
+//! Version 7 numbers each give-way of the issuance limit in the order the
+//! store made them, `gave_way_n`, the SQLite store's version 7, so the one
+//! forgotten past the 64 kept is the one made longest ago, not the one
+//! whose instance's clock is furthest behind (janiform#191). It only adds.
+//! A give-way with no number, made before the migration or by a janiform
+//! below version 7 after it, is forgotten first; one such a janiform makes
+//! again for an instance that has a number leaves the number as it was, so
+//! it keeps its older place; and such a janiform still drops by the clocks.
+//! Each ends a cooldown early at worst, as version 6 did. So it keeps
+//! version 5's floor, and a version-6 janiform still runs on a schema at
+//! version 7. The migration fills nothing.
 
 /// The tables of every version, by name: a schema that holds a relation
 /// of any of these names and records no version is neither new nor
@@ -151,6 +163,11 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
         version: 6,
         floor: 5,
         statements: V6,
+    },
+    SchemaVersion {
+        version: 7,
+        floor: 5,
+        statements: V7,
     },
 ];
 
@@ -399,6 +416,10 @@ pub(super) const V5: &[&str] = &[
 pub(super) const V6: &[&str] =
     &["CREATE INDEX sessions_expires ON $S.sessions (expires_s, expires_ns)"];
 
+/// Version 7: the order of the give-ways (janiform#191). It adds a column
+/// and changes nothing else.
+pub(super) const V7: &[&str] = &["ALTER TABLE $S.issuance_instances ADD COLUMN gave_way_n bigint"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,6 +617,20 @@ mod tests {
         assert_eq!(
             V6,
             ["CREATE INDEX sessions_expires ON $S.sessions (expires_s, expires_ns)"]
+        );
+    }
+
+    /// Version 7 only adds a column, and so keeps version 5's floor: a
+    /// store at version 6 still runs beside it (ADR-0021 D91;
+    /// janiform#191).
+    #[test]
+    fn version_7_adds_a_column_and_keeps_the_floor() {
+        use super::super::admits_at;
+        assert_eq!((VERSIONS[6].version, VERSIONS[6].floor), (7, 5));
+        assert!(admits_at(6, "jf", 7, 5).is_ok());
+        assert_eq!(
+            V7,
+            ["ALTER TABLE $S.issuance_instances ADD COLUMN gave_way_n bigint"]
         );
     }
 }

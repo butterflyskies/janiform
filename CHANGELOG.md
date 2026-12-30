@@ -1242,10 +1242,21 @@ janiform from its repository, before `0.1.0`.
   each forget up to 100, the oldest first, where they kept an expired
   session until it was logged out.
 
-- The SQLite and Postgres schemas are at version 6, which adds an index
-  on a session's expiry and keeps the floor at 5: run `migrate` once. A
-  build at version 5 still runs on it. `SQLITE_SCHEMA_VERSION` and
-  `POSTGRES_SCHEMA_VERSION` are 6.
+- The SQLite and Postgres schemas are at version 7. Version 6 adds an
+  index on a session's expiry, and version 7 the order of the issuance
+  limit's give-ways (#191); both keep the floor at 5: run `migrate` once.
+  A build at version 5 or 6 still runs on it. `SQLITE_SCHEMA_VERSION` and
+  `POSTGRES_SCHEMA_VERSION` are 7.
+
+- A `GrantStore` that keeps fewer than every give-way of
+  `charge_issuance` keeps at least 64, and forgets the one it made longest
+  ago, in its own order, never by the instances' clocks (#191). By the
+  clocks, two live instances far behind could end each other's cooldown on
+  every give-way, once a persistent store had filled with the give-ways of
+  processes that are gone. `grant_store_contract` checks it in two new
+  cases, `issuance_cooldown_outlives_give_ways_made_before_it` and
+  `issuance_give_way_again_is_the_latest`. A store that keeps every
+  give-way changes nothing.
 
 - `GrantStore` gains `export` and `import`, and `SessionStore` gains
   `export` and `import`, all four required, with no default (janiform#128;

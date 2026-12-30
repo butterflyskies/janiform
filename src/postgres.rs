@@ -104,8 +104,9 @@ pub use sessions::PostgresSessionStore;
 /// creation time (D18b) and raises the floor to 5, as version 3 did: an
 /// older janiform could put a pending authorization with none, so no older
 /// janiform runs on a schema at version 5. Version 6 adds an index on a
-/// session's expiry (janiform#123) and keeps the floor at 5.
-pub const POSTGRES_SCHEMA_VERSION: i32 = 6;
+/// session's expiry (janiform#123), and version 7 the order of the issuance
+/// limit's give-ways (janiform#191); both keep the floor at 5.
+pub const POSTGRES_SCHEMA_VERSION: i32 = 7;
 
 /// The schema janiform's tables live in unless the host names another
 /// ([`PostgresConfig::with_schema`]).
@@ -2854,7 +2855,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let config = rt.block_on(pg_made_at(6));
+        let config = rt.block_on(pg_made_at(POSTGRES_SCHEMA_VERSION));
         let db = rt.block_on(config.connect()).unwrap();
         let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
         let clock = Arc::new(crate::ManualClock::new(t));
@@ -2984,7 +2985,7 @@ mod tests {
         );
     }
 
-    /// A schema at version 5 migrates to version 6 with its floor, 5, and
+    /// A schema at version 5 migrates to the latest with its floor, 5, and
     /// the Postgres store then forgets the expired as the shipped stores
     /// do, on two pools (janiform#123; ADR-0021 D91).
     #[tokio::test]

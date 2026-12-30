@@ -609,15 +609,28 @@ async fn charge_issuance(
         .await?;
     }
     if step.gave_way {
-        // At most [`MAX_DISPUTES`] give-ways are kept, as the memory store
-        // keeps them: past that, the earliest other than this instance's
-        // loses its give-way, and with it its cooldown; the trusted step
-        // below forgets its row once it holds nothing (janiform#106).
+        // Numbered one past every give-way held: the order the store gave
+        // way in, which no instance's clock decides (janiform#191). Charges
+        // run one at a time, so no two take the same number.
         sqlx::query(
-            "UPDATE issuance_instances SET gave_way_s = NULL, gave_way_ns = NULL \
+            "UPDATE issuance_instances SET gave_way_n = \
+             (SELECT coalesce(max(gave_way_n), 0) + 1 FROM issuance_instances) WHERE key = $1",
+        )
+        .bind(instance_key)
+        .execute(&mut *c)
+        .await?;
+        // At most [`MAX_DISPUTES`] give-ways are kept, as the memory store
+        // keeps them: past that, the one given way to longest ago loses its
+        // give-way, and with it its cooldown; the trusted step below
+        // forgets its row once it holds nothing (janiform#106). One with no
+        // number was given way to by a janiform below schema version 7,
+        // most often before the migration, and goes first.
+        sqlx::query(
+            "UPDATE issuance_instances \
+             SET gave_way_s = NULL, gave_way_ns = NULL, gave_way_n = NULL \
              WHERE key = (SELECT key FROM issuance_instances \
              WHERE gave_way_s IS NOT NULL AND key <> $1 \
-             ORDER BY gave_way_s, gave_way_ns, key LIMIT 1) \
+             ORDER BY gave_way_n NULLS FIRST, gave_way_s, gave_way_ns, key LIMIT 1) \
              AND (SELECT count(*) FROM issuance_instances WHERE gave_way_s IS NOT NULL) > $2",
         )
         .bind(instance_key)

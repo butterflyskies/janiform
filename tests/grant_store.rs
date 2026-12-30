@@ -77,7 +77,7 @@
 //! `at_most_64_disputes_are_kept_and_a_trusted_call_ends_them_all` reads
 //! the map, and with
 //! `at_most_64_give_ways_are_kept_and_a_trusted_call_keeps_them` kills
-//! `d35-dispute-cap` (`&& map.len() >= MAX_DISPUTES` became `&& false`,
+//! `d35-dispute-cap` (`self.0.len() >= MAX_DISPUTES` became `false`,
 //! so neither disputes nor give-ways are capped).
 
 mod common;
@@ -459,8 +459,8 @@ fn of_concurrent_charges_of_several_clients_exactly_the_deployment_is_charged() 
     }
 }
 
-/// The memory store keeps at most 64 give-ways, the earliest other than
-/// the caller's dropped: the reference for the SQLite and Postgres stores'
+/// The memory store keeps at most 64 give-ways, the one made longest ago
+/// dropped: the reference for the SQLite and Postgres stores'
 /// own cases of `give_way`.
 #[tokio::test]
 async fn the_memory_store_keeps_exactly_64_give_ways() {
@@ -470,4 +470,5 @@ async fn the_memory_store_keeps_exactly_64_give_ways() {
     };
     give_way::exactly_64_are_kept_and_the_65th_drops_the_earliest(one()).await;
     give_way::the_callers_give_way_is_never_the_one_dropped(one()).await;
+    give_way::the_one_dropped_is_the_first_made_not_the_furthest_behind(one()).await;
 }

@@ -1,4 +1,4 @@
-//! The SQLite store's schema, versions 1 to 6 (#72, #108, #122, #153,
+//! The SQLite store's schema, versions 1 to 7 (#72, #108, #122, #153,
 //! #156; ADR-0019, ADR-0021 D90, D91, ADR-0024).
 //! [`VERSIONS`] lists every version with its floor and its statements; a
 //! file that does not exist yet is given every version when it first
@@ -74,6 +74,18 @@
 //! and nothing of it needs keeping by an older janiform: it keeps version
 //! 5's floor, and a version-5 janiform still runs on a file at version 6,
 //! deleting no expired session.
+//!
+//! Version 7 numbers each give-way of the issuance limit in the order the
+//! store made them, `gave_way_n`, so the one forgotten past the 64 kept is
+//! the one made longest ago, not the one whose instance's clock is furthest
+//! behind (janiform#191). It only adds. A give-way with no number, made
+//! before the migration or by a janiform below version 7 after it, is
+//! forgotten first; one such a janiform makes again for an instance that
+//! has a number leaves the number as it was, so it keeps its older place;
+//! and such a janiform still drops by the clocks. Each ends a cooldown
+//! early at worst, as version 6 did. So it keeps version 5's floor, and a
+//! version-6 janiform still runs on a file at version 7. The migration
+//! fills nothing.
 
 /// The tables of every version, by name: a file that holds any of them
 /// and records no version is neither new nor migrated (ADR-0021 D91).
@@ -164,6 +176,12 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
         version: 6,
         floor: 5,
         statements: V6,
+        backfill: None,
+    },
+    SchemaVersion {
+        version: 7,
+        floor: 5,
+        statements: V7,
         backfill: None,
     },
 ];
@@ -381,6 +399,10 @@ pub(super) const V5: &[&str] = &[
 /// each `save` deletes the oldest of the expired (janiform#123).
 pub(super) const V6: &[&str] =
     &["CREATE INDEX sessions_expires ON sessions (expires_s, expires_ns)"];
+
+/// Version 7: the order of the give-ways (janiform#191). It adds a column
+/// and changes nothing else.
+pub(super) const V7: &[&str] = &["ALTER TABLE issuance_instances ADD COLUMN gave_way_n INTEGER"];
 
 #[cfg(test)]
 mod tests {
@@ -602,6 +624,21 @@ mod tests {
         assert_eq!(
             V6,
             ["CREATE INDEX sessions_expires ON sessions (expires_s, expires_ns)"]
+        );
+    }
+
+    /// Version 7 only adds a column, and so keeps version 5's floor: a
+    /// store at version 6 still runs beside it (ADR-0021 D91;
+    /// janiform#191).
+    #[test]
+    fn version_7_adds_a_column_and_keeps_the_floor() {
+        use super::super::admits_at;
+        assert_eq!((VERSIONS[6].version, VERSIONS[6].floor), (7, 5));
+        assert!(admits_at(6, 7, 5).is_ok());
+        assert_eq!(VERSIONS[6].backfill, None);
+        assert_eq!(
+            V7,
+            ["ALTER TABLE issuance_instances ADD COLUMN gave_way_n INTEGER"]
         );
     }
 }

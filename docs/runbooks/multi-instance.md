@@ -5,7 +5,7 @@ this page deploys is built through increment 6b of #25, and CI runs the
 Postgres store's contract tests against Postgres 18 (increment 6, D30).
 ADR-0021 D93 is built (janiform#155, #156; ADR-0024): pending logins
 and pending authorizations live in one pending store every instance
-shares, `PostgresPendingStore` at schema version 6, so any instance can
+shares, `PostgresPendingStore` at schema version 7, so any instance can
 finish a flow another started, and no route needs sticky routing
 (item 1 below). This runbook
 describes deploying janiform's authorization server ([the #25
@@ -53,7 +53,7 @@ N instances of one host application, each embedding janiform with its own
 issuer, behind one load balancer, sharing one `GrantStore` and one
 `SigningKeyStore` (ADR-0012), one `PendingStore` (ADR-0024), and, for
 cookie sessions and checks, one `SessionStore` and one `PolicyStore`
-(ADR-0021 D90): on Postgres, all five in one schema at schema version 6
+(ADR-0021 D90): on Postgres, all five in one schema at schema version 7
 (`POSTGRES_SCHEMA_VERSION`). The load balancer may send any request to
 any instance. Clients reach every instance at the same
 issuer URL. That URL has a path (`https://example.com/oauth`): `compose`
@@ -128,7 +128,11 @@ composed.
    it (503, `pending_store`) and holds its slot under the cap until its
    `expires_at`; the person starts the sign-in again. Version 6 adds an
    index on a session's expiry and keeps the floor at 5, so a version-5
-   release still runs on it, and forgets no expired session. A breaking version
+   release still runs on it, and forgets no expired session. Version 7
+   adds the order of the issuance limit's give-ways and keeps the floor at
+   5 too, so a version-5 or version-6 release still runs on it; what that
+   does to the order is under [`/token` or `/revoke` answers
+   503](#token-or-revoke-answers-503). A breaking version
    raises the floor, and its changelog entry says so. A store reads the
    floor when it connects, not after: an instance already running does
    not see a floor raised under it, so stop every instance before a
@@ -201,7 +205,7 @@ composed.
 
 ## What the store holds, and where it ends up
 
-For the Postgres stores, schema version 6. "In the clear" means the
+For the Postgres stores, schema version 7. "In the clear" means the
 value itself; "digest" means only its SHA-256, which keys the row.
 
 | What | Table | Kept in the clear | Kept until |
@@ -213,7 +217,7 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Remembered consents | `consents` | the scopes approved (digest of issuer, subject, client and resource) | `revoke_consent` |
 | Revocation list entries | `revocations` | issuer, subject, a token's `jti`, a grant id | the revoked tokens' `exp` plus 60 s, then deleted by the next revocation, or refresh token reuse, on any instance |
 | Client assertions used | `assertions` | nothing (digest of client id and `jti`) | their `exp` plus 60 s, then deleted by the next `use_assertion` |
-| Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: until it is the earliest of 65 (at most 64 are kept) |
+| Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: until it is the one made longest ago of 65 (at most 64 are kept) |
 | Signing keys | `key_ring` | the private seeds, unencrypted | the next rotation that drops them |
 | Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id; the person digest of issuer and subject, the key `grants` and `subjects` keep the person under) | `revoke` (logout, or each digest `sessions_of` answers) or a save under the same digest; an expired one, the first sign-ins at least 60 s past its expiry, each deleting up to 100, the oldest first |
 | Policies in force | `policies` | the Cedar policy and schema sources, as written: a policy that names a subject keeps the name | the next replacement |
@@ -681,9 +685,16 @@ instance whose clock also flaps by 60 s to 120 s while disputed is the
 exception: each new process starts with no cooldown, so it can be given
 way to once per restart.) `MemoryGrantStore` keeps at most 64
 instances' disputes, and it and the SQLite and Postgres stores keep at
-most 64 instances' last give-ways (a host's own store may choose its own
-bound), dropping the earliest to make room, which only restarts that
-dispute or ends that cooldown early. A `/revoke` client must
+most 64 instances' last give-ways (a host's own store may keep more, not
+fewer), dropping the one the store set longest ago to make room, which
+only restarts that dispute or ends that cooldown early. The order is the
+store's own: an older give-way goes before a newer one, however far
+behind either instance's clock is. The store does not know which
+instances are still running. While a release at schema version 5 or 6
+runs beside version 7, the order is not kept: that release still drops by
+the clocks, and the give-ways it makes get no number, or keep an old one,
+so they go early. At worst that ends a cooldown early. A `/revoke`
+client must
 assume the token is still live and retry after `Retry-After` (RFC 7009
 section 2.2.1). Revoking a grant or a person is never limited: its list
 entry is always written while it has live tokens.

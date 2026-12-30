@@ -688,6 +688,13 @@ fn cases() -> Vec<(&'static str, Case)> {
         ("issuance_cooldown_ends_at_exactly_60_s", |s, _| {
             Box::pin(issuance::issuance_cooldown_ends_at_exactly_60_s(s))
         }),
+        (
+            "issuance_cooldown_outlives_give_ways_made_before_it",
+            |s, _| Box::pin(issuance::issuance_cooldown_outlives_give_ways_made_before_it(s)),
+        ),
+        ("issuance_give_way_again_is_the_latest", |s, _| {
+            Box::pin(issuance::issuance_give_way_again_is_the_latest(s))
+        }),
         ("issuance_cooldown_wait_is_at_most_60_s", |s, _| {
             Box::pin(issuance::issuance_cooldown_wait_is_at_most_60_s(s))
         }),

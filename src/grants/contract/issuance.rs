@@ -698,6 +698,123 @@ pub(super) async fn issuance_cooldown_ends_at_exactly_60_s(
     Ok(())
 }
 
+/// The store gives way to `instance`, whose clock reads `secs` as its
+/// dispute begins, 60 s later on that clock. The correct clock charges
+/// first, at `good`, so the store's clock is far ahead of `secs`.
+async fn give_way(
+    stores: &[Arc<dyn GrantStore>; 2],
+    good: u64,
+    instance: &str,
+    secs: u64,
+) -> Outcome {
+    let c = |instance, secs| charge_as(stores, instance, at(T0 + secs));
+    ensure_eq!(c("good", good).await?, charged(), "the correct clock");
+    ensure_eq!(
+        c(instance, secs).await?,
+        disputed((good - secs) * 1000, 60_000),
+        "{instance}, behind"
+    );
+    ensure_eq!(
+        c(instance, secs + 60).await?,
+        exhausted(1000),
+        "given way to {instance}"
+    );
+    Ok(())
+}
+
+/// `instance`, last given way to when its clock read `gave_way`, is still
+/// in its cooldown: 1 s before the cooldown ends, with a dispute that has
+/// already lasted 69 s, the cooldown alone refuses it, for 1 s. A store
+/// that had forgotten the give-way would give way again.
+async fn still_cooling(
+    stores: &[Arc<dyn GrantStore>; 2],
+    good: u64,
+    instance: &str,
+    gave_way: u64,
+) -> Outcome {
+    let c = |instance, secs| charge_as(stores, instance, at(T0 + secs));
+    ensure_eq!(c("good", good).await?, charged(), "the correct clock");
+    ensure_eq!(
+        c(instance, gave_way - 10).await?,
+        disputed((good - (gave_way - 10)) * 1000, 60_000),
+        "a late request of {instance}"
+    );
+    ensure_eq!(
+        c(instance, gave_way + 59).await?,
+        disputed((good - (gave_way + 59)) * 1000, 1000),
+        "{instance}, 1 s short of its cooldown's end"
+    );
+    Ok(())
+}
+
+/// The other instances the next two cases give way to, all when their
+/// clocks read the same: with two more, one over the 64 a store may keep.
+/// Their ids sort against the order they come in, so neither a tie broken
+/// by id nor one by the instant passes for the store's order.
+const GONE: std::ops::Range<u64> = 0..63;
+
+fn gone(i: u64) -> String {
+    format!("gone{:02}", 99 - i)
+}
+
+/// A store that keeps 64 give-ways forgets the one it made longest ago, not
+/// the one whose instance's clock is furthest behind (janiform#191). 63
+/// instances that are gone, as restarted processes leave a persistent
+/// store, were given way to when their clocks read one instant; then `x`
+/// and `y`, whose clocks are much further behind, are. Both stay in their
+/// cooldown, and so do the 62 made last before them, 64 in all. By the
+/// clocks, each would be the first forgotten when the other was given way
+/// to, and the two would take turns for ever. A clock that then steps
+/// further back ends no cooldown either.
+pub(super) async fn issuance_cooldown_outlives_give_ways_made_before_it(
+    stores: [Arc<dyn GrantStore>; 2],
+) -> Outcome {
+    for i in GONE {
+        give_way(&stores, 100_000 + i, &gone(i), 50_000).await?;
+    }
+    give_way(&stores, 100_063, "x", 2_000).await?;
+    give_way(&stores, 100_064, "y", 1_000).await?;
+    still_cooling(&stores, 100_065, "x", 2_060).await?;
+    still_cooling(&stores, 100_066, "y", 1_060).await?;
+    // `x`'s clock steps back 1,500 s. Its new dispute lasts 60 s, and the
+    // cooldown alone refuses it: the wait is the cooldown's, capped.
+    let c = |instance, secs| charge_as(&stores, instance, at(T0 + secs));
+    ensure_eq!(c("good", 100_067).await?, charged(), "the correct clock");
+    ensure_eq!(
+        c("x", 500).await?,
+        disputed(99_567_000, 60_000),
+        "x, stepped back"
+    );
+    ensure_eq!(
+        c("x", 560).await?,
+        disputed(99_507_000, 60_000),
+        "x, stepped back, 60 s on"
+    );
+    // With `x`'s and `y`'s, the 62 made last of the others are the 64 a
+    // store must keep. Only the first, `gone(0)`'s, may be forgotten, and
+    // need not be, so nothing is asked of it.
+    for i in GONE.skip(1) {
+        still_cooling(&stores, 100_067 + i, &gone(i), 50_060).await?;
+    }
+    Ok(())
+}
+
+/// The order is of each instance's last give-way, not its first
+/// (janiform#191). `x` is given way to, then 63 others, then `x` again,
+/// once its cooldown has ended; the next, `y`, must not cost `x` its new
+/// cooldown.
+pub(super) async fn issuance_give_way_again_is_the_latest(
+    stores: [Arc<dyn GrantStore>; 2],
+) -> Outcome {
+    give_way(&stores, 100_000, "x", 2_000).await?;
+    for i in GONE {
+        give_way(&stores, 100_001 + i, &gone(i), 50_000).await?;
+    }
+    give_way(&stores, 100_064, "x", 2_120).await?;
+    give_way(&stores, 100_065, "y", 1_000).await?;
+    still_cooling(&stores, 100_066, "x", 2_180).await
+}
+
 /// The wait a disputed caller is told counts at most 60 s of its cooldown
 /// (janiform#55). An instance given way to whose clock is then stepped
 /// back a day is still in its cooldown for a day on that clock, but is

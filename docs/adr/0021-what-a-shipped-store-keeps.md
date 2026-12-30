@@ -102,6 +102,12 @@ that a session is not forgotten sooner, and does not require that one is
 forgotten: a host's store may expire records by itself, on its own
 clock.
 
+**Status note, janiform#191, not an amendment of the decisions below:**
+both SQL backends gained the order of the issuance limit's give-ways as
+schema version 7, which only adds and keeps the floor at 5 (D91). A
+store that keeps 64 forgets the one it made longest ago, not the one
+whose instance's clock is furthest behind.
+
 One rule runs under all of it: until janiform is announced and
 recorded as live, a change breaks nothing for anyone, because
 janiform is not released or published and has no users. So a change

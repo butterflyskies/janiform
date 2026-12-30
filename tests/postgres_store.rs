@@ -2043,8 +2043,8 @@ async fn a_take_leaves_a_dead_grant_another_call_holds() {
     assert_eq!(grants_named("dead-grant").await, 0, "forgotten once free");
 }
 
-/// The Postgres grant store keeps at most 64 give-ways, the earliest other
-/// than the caller's dropped, as the memory store does (janiform#106).
+/// The Postgres grant store keeps at most 64 give-ways, the one made
+/// longest ago dropped, as the memory store does (janiform#106).
 #[tokio::test]
 async fn the_postgres_grant_store_keeps_exactly_64_give_ways() {
     let url = url();
@@ -2054,4 +2054,32 @@ async fn the_postgres_grant_store_keeps_exactly_64_give_ways() {
     };
     give_way::exactly_64_are_kept_and_the_65th_drops_the_earliest(two().await).await;
     give_way::the_callers_give_way_is_never_the_one_dropped(two().await).await;
+    give_way::the_one_dropped_is_the_first_made_not_the_furthest_behind(two().await).await;
+}
+
+/// A give-way a version-6 janiform made in the schema has no number, and
+/// is the first dropped (janiform#191), though Postgres sorts `NULL` last
+/// unless told otherwise.
+#[tokio::test]
+async fn the_postgres_grant_store_drops_a_give_way_with_no_number_first() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url).with_schema(&schema);
+    let stores = two_grant_stores(&config).await.expect("two grant stores");
+    let same = stores.clone();
+    give_way::one_with_no_number_is_dropped_first(stores, async {
+        let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE \"{schema}\".issuance_instances SET gave_way_n = NULL \
+             WHERE gave_way_n = \
+             (SELECT max(gave_way_n) FROM \"{schema}\".issuance_instances)"
+        )))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(done.rows_affected(), 1);
+        same
+    })
+    .await;
 }

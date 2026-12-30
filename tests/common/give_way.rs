@@ -1,9 +1,10 @@
 //! The bound on give-ways that janiform's own grant stores keep
-//! (janiform#106, item 2): at most 64, the earliest other than the
-//! caller's dropped to make room. The contract leaves this to each store
-//! (`GrantStore::charge_issuance`: a store may keep every give-way, the
-//! tighter choice), so these cases are run by the memory, SQLite and
-//! Postgres store tests, not by `grant_store_contract`.
+//! (janiform#106, item 2): at most 64, the one made longest ago, in the
+//! store's own order, dropped to make room (janiform#191). The contract
+//! holds which give-ways a store must keep; that these stores drop one at
+//! all it leaves to them (`GrantStore::charge_issuance`: a store may keep
+//! every give-way, the tighter choice), so these cases are run by the
+//! memory, SQLite and Postgres store tests, not by `grant_store_contract`.
 //!
 //! Each instance charges its own client's share through the second handle;
 //! `good`, the correctly clocked instance, through the first. A give-way's
@@ -109,9 +110,11 @@ async fn cooldown_kept(
     }
 }
 
-/// 64 give-ways are all kept; the 65th drops the earliest. `x` is given
+/// 64 give-ways are all kept; the 65th drops the first made. `x` is given
 /// way to at 5,060 s on its clock, then 63 others at 6,060 s on theirs:
-/// `x`'s cooldown holds. One more, and it is `x`'s that is dropped.
+/// `x`'s cooldown holds. One more, and it is `x`'s that is dropped, though
+/// `x` was the last to ask: a request refused during the cooldown makes no
+/// give-way, so it does not renew the one held.
 pub async fn exactly_64_are_kept_and_the_65th_drops_the_earliest(stores: [Arc<dyn GrantStore>; 2]) {
     let s = &stores;
     give_way(s, "x", 5_000, 10_000).await;
@@ -129,10 +132,10 @@ pub async fn exactly_64_are_kept_and_the_65th_drops_the_earliest(stores: [Arc<dy
     );
 }
 
-/// The give-way just made is never the one dropped, even when it is the
-/// earliest: 64 are kept, then `z`, behind them all, is given way to at
-/// 1,060 s. `x`'s, the earliest of the others, is dropped, and `z` keeps
-/// its cooldown.
+/// The give-way just made is never the one dropped, even when its clock is
+/// the furthest behind: 64 are kept, then `z`, behind them all, is given
+/// way to at 1,060 s. `x`'s, the first made, is dropped, and `z` keeps its
+/// cooldown.
 pub async fn the_callers_give_way_is_never_the_one_dropped(stores: [Arc<dyn GrantStore>; 2]) {
     let s = &stores;
     give_way(s, "x", 5_000, 10_000).await;
@@ -142,10 +145,58 @@ pub async fn the_callers_give_way_is_never_the_one_dropped(stores: [Arc<dyn Gran
     give_way(s, "z", 1_000, 20_000).await;
     assert!(
         cooldown_kept(s, "z", 1_060, 20_001).await,
-        "z's give-way, the earliest of 65 and just made, is kept"
+        "z's give-way, the furthest behind of 65 and just made, is kept"
     );
     assert!(
         !cooldown_kept(s, "x", 5_060, 20_002).await,
-        "x's, the earliest of the others, is dropped"
+        "x's, the first made, is dropped"
+    );
+}
+
+/// The one dropped is the first made, not the one whose clock is furthest
+/// behind (janiform#191): 63 are made at 6,060 s on their clocks, then
+/// `x`'s at 5,060 s on its own. The 65th drops `y0`'s and keeps `x`'s.
+pub async fn the_one_dropped_is_the_first_made_not_the_furthest_behind(
+    stores: [Arc<dyn GrantStore>; 2],
+) {
+    let s = &stores;
+    for i in 0..63 {
+        give_way(s, &format!("y{i}"), 6_000, 10_000 + i).await;
+    }
+    give_way(s, "x", 5_000, 10_063).await;
+    give_way(s, "z", 6_000, 20_000).await;
+    assert!(
+        cooldown_kept(s, "x", 5_060, 20_001).await,
+        "x's, the furthest behind of the others, is kept"
+    );
+    assert!(
+        !cooldown_kept(s, "y0", 6_060, 20_002).await,
+        "y0's, the first made, is dropped"
+    );
+}
+
+/// A give-way with no number, as a janiform below schema version 7 leaves
+/// it, is dropped before any that has one (janiform#191). `unnumber` takes
+/// the number from the last of 64, `y62`'s, and answers the stores to go on
+/// with; the 65th drops that one, and not `x`'s, the first made.
+#[allow(dead_code)] // the memory store numbers nothing
+pub async fn one_with_no_number_is_dropped_first(
+    stores: [Arc<dyn GrantStore>; 2],
+    unnumber: impl std::future::Future<Output = [Arc<dyn GrantStore>; 2]>,
+) {
+    let s = &stores;
+    give_way(s, "x", 5_000, 10_000).await;
+    for i in 0..63 {
+        give_way(s, &format!("y{i}"), 6_000, 10_001 + i).await;
+    }
+    let s = &unnumber.await;
+    give_way(s, "z", 6_000, 20_000).await;
+    assert!(
+        cooldown_kept(s, "x", 5_060, 20_001).await,
+        "x's, the first made of those with a number, is kept"
+    );
+    assert!(
+        !cooldown_kept(s, "y62", 6_060, 20_002).await,
+        "y62's, with no number, is dropped"
     );
 }

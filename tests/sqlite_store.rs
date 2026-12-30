@@ -1457,8 +1457,8 @@ async fn the_pending_table_holds_each_key_s_digest_never_the_bearer_value() {
     }
 }
 
-/// The SQLite grant store keeps at most 64 give-ways, the earliest other
-/// than the caller's dropped, as the memory store does (janiform#106).
+/// The SQLite grant store keeps at most 64 give-ways, the one made longest
+/// ago dropped, as the memory store does (janiform#106).
 #[tokio::test]
 async fn the_sqlite_grant_store_keeps_exactly_64_give_ways() {
     let dir = Scratch::new();
@@ -1470,4 +1470,34 @@ async fn the_sqlite_grant_store_keeps_exactly_64_give_ways() {
     };
     give_way::exactly_64_are_kept_and_the_65th_drops_the_earliest(two().await).await;
     give_way::the_callers_give_way_is_never_the_one_dropped(two().await).await;
+    give_way::the_one_dropped_is_the_first_made_not_the_furthest_behind(two().await).await;
+}
+
+/// A give-way a version-6 janiform made on the file has no number, and is
+/// the first dropped (janiform#191). An open store holds its file alone,
+/// so it is closed for the edit and opened again.
+#[tokio::test]
+async fn the_sqlite_grant_store_drops_a_give_way_with_no_number_first() {
+    let dir = Scratch::new();
+    let path = dir.0.join("unnumbered.db");
+    let config = SqliteConfig::new(&path);
+    let two = |store: &janiform::SqliteStore| -> [Arc<dyn GrantStore>; 2] {
+        [Arc::new(store.grant_store()), Arc::new(store.grant_store())]
+    };
+    let store = config.open().await.expect("open the file");
+    give_way::one_with_no_number_is_dropped_first(two(&store), async {
+        store.close().await.unwrap();
+        let mut conn = outside(&path).await;
+        let done = sqlx::query(
+            "UPDATE issuance_instances SET gave_way_n = NULL \
+             WHERE gave_way_n = (SELECT max(gave_way_n) FROM issuance_instances)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(done.rows_affected(), 1);
+        sqlx::Connection::close(conn).await.unwrap();
+        two(&config.open().await.expect("open the file again"))
+    })
+    .await;
 }

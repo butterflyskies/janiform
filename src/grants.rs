@@ -63,10 +63,10 @@ pub const DISPUTE_WINDOW: Duration = Duration::from_secs(2 * MAX_CLOCK_SKEW.as_s
 
 /// The most instances' disputes, and the most instances' last give-ways,
 /// [`MemoryGrantStore`] keeps at once: 64 of each, more instances than
-/// one deployment runs. To make room it drops the entry with the earliest
-/// instant: a dispute then begins again, and a give-way's cooldown ends.
-/// The SQLite and Postgres stores keep the same 64 give-ways, dropping the
-/// earliest other than the caller's (janiform#106).
+/// one deployment runs. To make room it drops the entry it set longest ago,
+/// whatever the instants read (janiform#191): a dispute then begins again,
+/// and a give-way's cooldown ends. The SQLite and Postgres stores keep the
+/// same 64 give-ways, and drop the same one (janiform#106).
 pub(crate) const MAX_DISPUTES: usize = 64;
 
 /// The longest client assertion `jti` janiform hands a [`GrantStore`]: 256
@@ -660,18 +660,25 @@ pub trait GrantStore: Send + Sync + 'static {
     /// `full_at` is at or before `clock`: it is then full, as one the
     /// store holds nothing for. A store may forget an instance's `since` at any time, which
     /// only makes that dispute begin again; `MemoryGrantStore` keeps at
-    /// most 64, dropping the earliest `since` to make room. Only disputed
+    /// most 64, dropping the dispute that began longest ago to make room. Only disputed
     /// calls add one, and step 2 empties them all, so they number at most
     /// the instances that have been disputed since the last trusted call:
     /// one per composed endpoint, so a restarted process is a new one. A
     /// store may forget a `gave_way` once a call's `now` from that
     /// instance is 60 s past it; it may keep fewer only at the price of
-    /// ending a cooldown early, which loosens the bound above.
-    /// `MemoryGrantStore`, `SqliteGrantStore` and `PostgresGrantStore` keep
-    /// at most 64, dropping the earliest other than the caller's, so only
-    /// with more than 64 instances given way to can a cooldown end early.
-    /// The contract does not test this bound: keeping every give-way is
-    /// the tighter choice.
+    /// ending a cooldown early, which loosens the bound above. One that
+    /// keeps fewer keeps at least 64, and drops the instance it gave way
+    /// to longest ago, in the order it gave way and never by the
+    /// `gave_way` values: those are read on different clocks, and the
+    /// lowest is the clock furthest behind, so dropping by them would end
+    /// the cooldown of the very instance it is for. Every restart is a new
+    /// instance, so a persistent store fills with ones that are gone, and
+    /// two live clocks far behind could then end each other's cooldown on
+    /// every give-way (janiform#191). `MemoryGrantStore`,
+    /// `SqliteGrantStore` and `PostgresGrantStore` keep 64, so a cooldown
+    /// can end early only when the store has given way to 64 other
+    /// instances since. The contract tests this order, and passes a store
+    /// that keeps every give-way.
     fn charge_issuance<'a>(
         &'a self,
         share: &'a IssuanceShare,
@@ -1260,28 +1267,45 @@ pub(crate) fn charge_step(held: &mut Charge, limit: &IssuanceLimit, now: SystemT
 #[derive(Debug, Default)]
 struct Buckets {
     clock: Option<SystemTime>,
-    disputes: HashMap<String, SystemTime>,
-    gave_way: HashMap<String, SystemTime>,
+    disputes: Latest,
+    gave_way: Latest,
     deployment: Option<SystemTime>,
     shares: HashMap<IssuanceShare, SystemTime>,
 }
 
-/// Sets `instance`'s instant in `map` to `at`, keeping at most
-/// [`MAX_DISPUTES`] entries: when full, the one with the earliest instant
-/// is dropped. Those are read on different clocks, so "earliest" is only
-/// a rule for choosing; dropping a dispute only restarts it, and dropping
-/// a give-way only ends its cooldown early.
-fn insert_capped(map: &mut HashMap<String, SystemTime>, instance: &str, at: SystemTime) {
-    if !map.contains_key(instance) && map.len() >= MAX_DISPUTES {
-        let earliest = map
+/// At most [`MAX_DISPUTES`] instances' instants, one each, in the order
+/// the store last set them, the longest ago first.
+///
+/// The order is the store's own, never the instants': those are read on
+/// different clocks, so ordering by them would always drop the instance
+/// whose clock is furthest behind, however recent its instant
+/// (janiform#191).
+#[derive(Debug, Default)]
+struct Latest(Vec<(String, SystemTime)>);
+
+impl Latest {
+    /// `instance`'s instant, if it is held.
+    fn get(&self, instance: &str) -> Option<SystemTime> {
+        self.0
             .iter()
-            .min_by_key(|(_, at)| **at)
-            .map(|(id, _)| id.clone());
-        if let Some(earliest) = earliest {
-            map.remove(&earliest);
-        }
+            .find(|(id, _)| id == instance)
+            .map(|(_, at)| *at)
     }
-    map.insert(instance.to_string(), at);
+
+    /// Sets `instance`'s instant to `at`, as the latest set. When that
+    /// would hold more than [`MAX_DISPUTES`], the one set longest ago is
+    /// dropped.
+    fn set(&mut self, instance: &str, at: SystemTime) {
+        self.0.retain(|(id, _)| id != instance);
+        if self.0.len() >= MAX_DISPUTES {
+            self.0.remove(0);
+        }
+        self.0.push((instance.to_string(), at));
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 /// An in-process grant store for tests and examples. What it holds does
@@ -1837,17 +1861,17 @@ impl GrantStore for MemoryGrantStore {
             // to the maps, under the one lock.
             let mut charge = Charge {
                 clock: held.clock,
-                since: held.disputes.get(instance.as_str()).copied(),
-                gave_way: held.gave_way.get(instance.as_str()).copied(),
+                since: held.disputes.get(instance.as_str()),
+                gave_way: held.gave_way.get(instance.as_str()),
                 deployment: held.deployment,
                 share: held.shares.get(share).copied(),
             };
             let step = charge_step(&mut charge, limit, now);
             if step.began {
-                insert_capped(&mut held.disputes, instance.as_str(), now);
+                held.disputes.set(instance.as_str(), now);
             }
             if step.gave_way {
-                insert_capped(&mut held.gave_way, instance.as_str(), now);
+                held.gave_way.set(instance.as_str(), now);
                 for full_at in held.shares.values_mut() {
                     *full_at =
                         at_most_empty(Some(*full_at), &limit.client, now).unwrap_or(*full_at);
@@ -2453,15 +2477,15 @@ mod tests {
         }
         {
             let held = store.buckets();
-            assert_eq!(held.disputes.len(), 64);
-            assert!((36..100).all(|i| held.disputes.contains_key(&format!("b{i}"))));
+            assert_eq!(held.disputes.0.len(), 64);
+            assert!((36..100).all(|i| held.disputes.get(&format!("b{i}")).is_some()));
         }
         store
             .charge_issuance(&c, &limit, &good, at(t + 1))
             .await
             .unwrap();
         assert!(
-            store.buckets().disputes.is_empty(),
+            store.buckets().disputes.0.is_empty(),
             "a trusted call ends every dispute"
         );
     }
@@ -2509,13 +2533,19 @@ mod tests {
                 "b{i} given way: {then:?}"
             );
         }
-        assert_eq!(store.buckets().gave_way.len(), 64);
+        // The 64 given way to last, though each clock was further behind
+        // than the one before (janiform#191).
+        {
+            let held = store.buckets();
+            assert_eq!(held.gave_way.0.len(), 64);
+            assert!((36..100).all(|i| held.gave_way.get(&format!("b{i}")).is_some()));
+        }
         store
             .charge_issuance(&c, &limit, &good, at(t + 1))
             .await
             .unwrap();
         assert_eq!(
-            store.buckets().gave_way.len(),
+            store.buckets().gave_way.0.len(),
             64,
             "a trusted call ends no cooldown"
         );
