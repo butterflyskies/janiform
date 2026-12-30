@@ -29,6 +29,7 @@ use janiform::{
 };
 use openidconnect::url::form_urlencoded;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -1212,6 +1213,38 @@ impl Answer {
 
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// The names of the JSON object `body`'s own members, sorted, or a
+/// name given twice. They are read one by one from the bytes: a parsed
+/// [`Value`] keeps one member of a name and hides the repeat.
+pub fn members_once(body: &[u8]) -> Result<Vec<String>, String> {
+    struct Names;
+
+    impl<'de> Visitor<'de> for Names {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut names = Vec::new();
+            while let Some((name, IgnoredAny)) = map.next_entry()? {
+                names.push(name);
+            }
+            Ok(names)
+        }
+    }
+
+    let mut json = serde_json::Deserializer::from_slice(body);
+    let mut names = json.deserialize_map(Names).expect("a JSON object");
+    json.end().expect("nothing after the object");
+    names.sort_unstable();
+    match names.windows(2).find(|pair| pair[0] == pair[1]) {
+        Some(pair) => Err(pair[0].clone()),
+        None => Ok(names),
     }
 }
 

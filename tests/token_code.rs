@@ -257,6 +257,47 @@ async fn an_unknown_client_is_invalid_client_and_spends_nothing() {
     .await);
 }
 
+/// A redemption form of `web` for `code`, with the parameter `name` left
+/// out.
+fn redeem_form_without(name: &str, code: &str, verifier: &str) -> Vec<(String, String)> {
+    let mut form = redeem_form(WEB.id, code, Some(WEB_CB), Some(verifier), None);
+    form.retain(|(k, _)| k != name);
+    form
+}
+
+/// `code` is REQUIRED (RFC 6749, section 4.1.3): a redemption without it
+/// is `invalid_request`, and nothing is taken. The same form with the code
+/// is redeemed.
+#[tokio::test]
+async fn a_redemption_without_its_code_is_invalid_request() {
+    let mut s = setup().await;
+    let (code, v) = web_code(&mut s, 21).await;
+    let a = redeem(&s, &redeem_form_without("code", &code, &v)).await;
+    refused(&a, 400, "invalid_request");
+    assert_eq!(takes(&s.store), 0);
+    ok(&redeem(
+        &s,
+        &redeem_form(WEB.id, &code, Some(WEB_CB), Some(&v), None),
+    )
+    .await);
+}
+
+/// `grant_type` is REQUIRED (RFC 6749, section 4.1.3): a redemption
+/// without it is `invalid_request`, and its code is not spent.
+#[tokio::test]
+async fn a_redemption_without_a_grant_type_is_invalid_request() {
+    let mut s = setup().await;
+    let (code, v) = web_code(&mut s, 22).await;
+    let a = redeem(&s, &redeem_form_without("grant_type", &code, &v)).await;
+    refused(&a, 400, "invalid_request");
+    assert_eq!(takes(&s.store), 0);
+    ok(&redeem(
+        &s,
+        &redeem_form(WEB.id, &code, Some(WEB_CB), Some(&v), None),
+    )
+    .await);
+}
+
 #[tokio::test]
 async fn an_unknown_code_is_invalid_grant() {
     let mut s = setup().await;

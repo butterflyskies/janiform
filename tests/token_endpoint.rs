@@ -55,11 +55,11 @@ use serde_json::json;
 
 use common::audit::{Decide, Sink};
 use common::token::{
-    assertion, call, claims, encode, form, header, host, jwks, known, parts, post_token, router_on,
-    router_on_clock, router_with_clients, router_with_lead, router_with_ttl, router_with_ttl_on,
-    scopes, send, session_cookie, sign, t0, ClientKey, CountingGrantStore, CountingKeyStore,
-    FailingKeyStore, SlowGrantStore, SlowKeyStore, ASSERTION_TYPE, FILES, ISSUER, JWKS_PATH,
-    MAX_ASSERTION_LIFETIME, MCP, METADATA_PATH, REDIRECT, T0, TOKEN_PATH, TTL, UPSTREAM,
+    assertion, call, claims, encode, form, header, host, jwks, known, members_once, parts,
+    post_token, router_on, router_on_clock, router_with_clients, router_with_lead, router_with_ttl,
+    router_with_ttl_on, scopes, send, session_cookie, sign, t0, ClientKey, CountingGrantStore,
+    CountingKeyStore, FailingKeyStore, SlowGrantStore, SlowKeyStore, ASSERTION_TYPE, FILES, ISSUER,
+    JWKS_PATH, MAX_ASSERTION_LIFETIME, MCP, METADATA_PATH, REDIRECT, T0, TOKEN_PATH, TTL, UPSTREAM,
 };
 
 // ----- End to end -----
@@ -264,6 +264,37 @@ async fn the_success_response_is_rfc_6749_json_and_no_store() {
     );
     // A name asked for twice is granted once.
     assert_eq!(body["scope"], json!("admin calendar:read"));
+}
+
+/// A success response names each member once on the wire (RFC 6749, section
+/// 3.2). The check reads the bytes of the body, and refuses one written
+/// here with a name given twice, also when one copy is spelled with an
+/// escape.
+#[tokio::test]
+async fn a_success_response_names_each_member_once_on_the_wire() {
+    for twice in [
+        r#"{"scope":"a","token_type":"Bearer","scope":"a"}"#,
+        r#"{"scope":"a","token_type":"Bearer","sc\u006fpe":"b"}"#,
+    ] {
+        assert_eq!(
+            members_once(twice.as_bytes()),
+            Err("scope".to_string()),
+            "{twice}"
+        );
+    }
+    let k = known();
+    let h = host(&k, AuditMode::DiagnosticOnly).await;
+    let got = post_token(
+        &h.router,
+        &form(&assertion(&k[0], "once", T0), MCP, None),
+        &[],
+    )
+    .await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+    assert_eq!(
+        members_once(&got.body).unwrap(),
+        ["access_token", "expires_in", "scope", "token_type"]
+    );
 }
 
 /// `expires_in` and the token's `exp` are the configured access token

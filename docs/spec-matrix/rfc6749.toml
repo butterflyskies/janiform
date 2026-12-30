@@ -347,13 +347,12 @@ level = "MUST NOT"
 applies = "yes"
 decisions = []
 code = ["src/token.rs::params", "src/token.rs::token"]
-test = ["tests/token_endpoint.rs::a_malformed_request_is_invalid_request", "tests/token_endpoint.rs::the_success_response_is_rfc_6749_json_and_no_store"]
+test = ["tests/token_endpoint.rs::a_malformed_request_is_invalid_request", "tests/token_endpoint.rs::a_success_response_names_each_member_once_on_the_wire", "tests/refresh_rotation.rs::a_refresh_answer_names_each_member_once"]
 # resource alone may repeat (RFC 8707); more than one is then refused as invalid_target, not
 # invalid_request, at each grant's resource check.
-# Partly: the request half is tested. The response is built as a serde_json map, which cannot
-# hold a key twice, but no test reads the raw body: the second test counts keys after
-# parsing into a map, which would hide a repeated key on the wire.
-status = "partly"
+# The first test is the request half. The other two read the member names from the response's
+# bytes, for an answer without a refresh token and one with it.
+status = "met"
 read_by = "Taliesin (builder)"
 checked_by = ""
 
@@ -414,10 +413,9 @@ level = "REQUIRED; MUST"
 applies = "yes"
 decisions = []
 code = ["src/token.rs::check"]
-test = ["tests/token_code.rs::a_code_redeemed_by_its_public_client_gets_a_user_token", "tests/token_model.rs::token_requests_match_the_model"]
-# The first test sends the value; the model test's Grant::Missing omits grant_type and
-# expects invalid_request. It is a property test: the case is drawn at random, not a fixed
-# corner.
+test = ["tests/token_code.rs::a_code_redeemed_by_its_public_client_gets_a_user_token", "tests/token_code.rs::a_redemption_without_a_grant_type_is_invalid_request", "tests/token_model.rs::token_requests_match_the_model"]
+# The first test sends the value; the second leaves grant_type out of a redemption that
+# would otherwise succeed. The model test's Grant::Missing omits it too, drawn at random.
 status = "met"
 read_by = "Taliesin (builder)"
 checked_by = ""
@@ -431,11 +429,10 @@ level = "REQUIRED"
 applies = "yes"
 decisions = []
 code = ["src/token.rs::authorization_code"]
-test = ["tests/token_model.rs::token_requests_match_the_model"]
-# Its Grant::AuthorizationCode sends no code, from a client that authenticates by assertion,
-# and expects invalid_request when that authentication succeeds (a failed one is answered 401
-# first); drawn at random, as for grant_type, and no fixed test omits
-# code, for a public client or any other.
+test = ["tests/token_code.rs::a_redemption_without_its_code_is_invalid_request", "tests/token_model.rs::token_requests_match_the_model"]
+# The first test omits code for a public client. The model test's Grant::AuthorizationCode
+# sends none from a client that authenticates by assertion, and expects invalid_request when
+# that authentication succeeds (a failed one is answered 401 first); drawn at random.
 status = "met"
 read_by = "Taliesin (builder)"
 checked_by = ""
@@ -831,9 +828,9 @@ level = "REQUIRED; MUST"
 applies = "yes"
 decisions = []
 code = ["src/token.rs::check"]
-test = ["tests/refresh_rotation.rs::a_refresh_rotates_and_the_new_token_refreshes_again", "tests/token_model.rs::token_requests_match_the_model"]
-# As RFC6749-4.1.3-grant-type: the missing case is the model test's Grant::Missing, drawn at
-# random; check refuses a missing grant_type before any grant's code runs.
+test = ["tests/refresh_rotation.rs::a_refresh_rotates_and_the_new_token_refreshes_again", "tests/token_code.rs::a_redemption_without_a_grant_type_is_invalid_request", "tests/token_model.rs::token_requests_match_the_model"]
+# The missing case is a redemption's in the second test, and the model test's Grant::Missing;
+# neither is a refresh, but check refuses a missing grant_type before any grant's code runs.
 status = "met"
 read_by = "Taliesin (builder)"
 checked_by = ""
@@ -847,10 +844,8 @@ level = "REQUIRED"
 applies = "yes"
 decisions = []
 code = ["src/token.rs::refresh_token"]
-# The code answers a refresh with no refresh_token as invalid_request, but no test sends one;
-# the tests that send an unknown or revoked token are a different case (invalid_grant).
-test = []
-status = "open"
+test = ["tests/refresh_rotation.rs::a_refresh_without_its_refresh_token_is_invalid_request"]
+status = "met"
 read_by = "Taliesin (builder)"
 checked_by = ""
 
@@ -989,8 +984,9 @@ level = "MUST"
 applies = "yes"
 decisions = []
 code = ["src/token.rs::refresh_token", "src/grants.rs::GrantStore::rotate_refresh"]
-test = []
-# Open: the code reads as meeting it (rotate_refresh takes no scope), but no test shows it.
-status = "open"
+test = ["tests/refresh_rotation.rs::a_refresh_token_from_a_narrower_refresh_keeps_the_grants_scope"]
+# rotate_refresh takes no scope, so the new token has the grant's. The test runs on the memory
+# store.
+status = "met"
 read_by = "Taliesin (builder)"
 checked_by = ""

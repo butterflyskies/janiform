@@ -35,7 +35,7 @@ use common::refresh::{
     advance, refresh, refresh_form, refused, revoke, setup, tokens, web_grant, Setup, Tokens, DAY,
     GRANT_TTL, REFRESH_TTL, WEB,
 };
-use common::token::{post_token, FILES, MCP};
+use common::token::{members_once, post_token, FILES, MCP};
 use common::trace::{assert_events_name_whom_the_records_do, install, Collect};
 use janiform::{
     AuditOutcome, AuditPoint, BoxFut, GrantStore, GrantStoreError, MemoryGrantStore, OnFail,
@@ -520,6 +520,76 @@ async fn a_refresh_never_widens_its_grant_and_a_refusal_leaves_the_token_unspent
     )
     .await;
     assert_eq!(tokens(&narrower).scope, "notes:read");
+}
+
+/// A refresh that asks for less narrows its own access token, not the
+/// grant: the refresh token it answers has the scope of the one presented
+/// (RFC 6749, section 6), so the next refresh, with no `scope`, gets the
+/// grant's whole scope back.
+#[tokio::test]
+async fn a_refresh_token_from_a_narrower_refresh_keeps_the_grants_scope() {
+    // Invariants 6 and 44, step 5.
+    let mut s = setup(Opts::default()).await;
+    let desktop = common::refresh::DESKTOP;
+    let first = common::refresh::grant_of(
+        &mut s,
+        desktop,
+        common::refresh::DESKTOP_CB,
+        1,
+        "notes:read calendar:read",
+    )
+    .await;
+    let narrower = tokens(
+        &post_token(
+            &s.h.router,
+            &refresh_form(desktop, &first.refresh, Some("notes:read"), None),
+            &[],
+        )
+        .await,
+    );
+    assert_eq!(narrower.scope, "notes:read");
+    let next = tokens(&refresh(&s.h.router, desktop, &narrower.refresh).await);
+    assert_eq!(next.scope, "notes:read calendar:read");
+}
+
+// ----- The request and the answer -----
+
+/// `refresh_token` is REQUIRED (RFC 6749, section 6): a refresh that
+/// leaves it out, or sends it empty, is `invalid_request`. The same form
+/// with the token refreshes.
+#[tokio::test]
+async fn a_refresh_without_its_refresh_token_is_invalid_request() {
+    let mut s = setup(Opts::default()).await;
+    let first = web_grant(&mut s, 1).await;
+    let mut without = refresh_form(WEB, &first.refresh, None, None);
+    without.retain(|(name, _)| name != "refresh_token");
+    refused(
+        &post_token(&s.h.router, &without, &[]).await,
+        400,
+        "invalid_request",
+    );
+    refused(&refresh(&s.h.router, WEB, "").await, 400, "invalid_request");
+    tokens(&refresh(&s.h.router, WEB, &first.refresh).await);
+}
+
+/// A refresh's answer names each member once (RFC 6749, section 3.2), the
+/// refresh token among them.
+#[tokio::test]
+async fn a_refresh_answer_names_each_member_once() {
+    let mut s = setup(Opts::default()).await;
+    let first = web_grant(&mut s, 1).await;
+    let a = refresh(&s.h.router, WEB, &first.refresh).await;
+    assert_eq!(a.status, 200, "{}", a.text());
+    assert_eq!(
+        members_once(&a.body).unwrap(),
+        [
+            "access_token",
+            "expires_in",
+            "refresh_token",
+            "scope",
+            "token_type"
+        ]
+    );
 }
 
 // ----- Concurrency (invariant 20) -----
