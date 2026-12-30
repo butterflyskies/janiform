@@ -328,7 +328,7 @@ pub enum GrantActivation {
 /// The grant's end is the one given to [`GrantStore::activate_grant`]:
 /// where a [`GrantStore::rotate_refresh`]'s `next` names another,
 /// activation's wins, and a token is dead at that end whatever its own
-/// `expires_at` says (the stores table). The name is provisional.
+/// `expires_at` says (the stores table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefreshIssue {
     /// The SHA-256 digest of the refresh token.
@@ -429,7 +429,7 @@ pub enum Revocation {
 
 /// What [`GrantStore::revoke_subject`] did: the generation it advanced
 /// to, and the entries it wrote to the revocation list, for the revoking
-/// instance to hold at once (invariant 47). The name is provisional.
+/// instance to hold at once (invariant 47).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubjectRevocation {
     /// The subject's new generation: a grant taken from now on is at it.
@@ -863,8 +863,6 @@ pub trait GrantStore: Send + Sync + 'static {
     /// subject's entry is written and every instance refuses the token.
     /// Of concurrent calls from any instance sharing the store, each is
     /// ordered wholly before or wholly after a revocation.
-    ///
-    /// The name is provisional.
     fn issue_service<'a>(
         &'a self,
         issuer: &'a IssuerId,

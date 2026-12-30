@@ -85,8 +85,6 @@
 //! store that awaits between its read and its write lets the other call
 //! in there; one that answers within one poll is seen in some order,
 //! which the contract allows.
-//!
-//! Names and shape are provisional.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -125,8 +123,7 @@ const DIE: Duration = Duration::from_millis(75);
 /// would make tens of thousands of calls. Janiform's own tests use 3 and
 /// 4. Every case runs with caps of 2 or more; below that, every case but
 /// the four that fill a cap holds more rows of a kind than the cap
-/// admits, and is named in [`ContractRun::not_run`] instead. The name is
-/// provisional.
+/// admits, and is named in [`ContractRun::not_run`] instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingContractCaps {
     /// Live pending logins.

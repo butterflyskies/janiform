@@ -198,6 +198,20 @@ points clients to the metadata. If you set a required scope with
 `with_scope`, a valid token without it gets a 403. Tokens from Keycloak
 need [extra settings](docs/runbooks/keycloak.md) before they are accepted.
 
+If janiform issues the tokens itself
+([`with_authorization_server`](docs/authorization-server.md#host-facing-surface)),
+start its revocation refresher too, before you serve. Until the refresher
+has read the grant store once, this handle answers 503 to every token it
+issued whose signature and claims verify, unless it already holds that
+token's revocation, which is a 401:
+
+```rust
+use std::time::Duration;
+
+tokio::spawn(jf.revocation_refresher()?.run());
+tokio::time::timeout(Duration::from_secs(30), jf.revocations_ready()).await??;
+```
+
 ## Certificate-bound access tokens
 
 For static assertion clients, `Client::with_certificate_binding()` keeps

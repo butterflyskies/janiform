@@ -3,8 +3,8 @@
 
 ## Status
 
-Proposed for [#256](https://forgejo.svc.echoes/lacuna/janiform/issues/256),
-part 2 of [#239](https://forgejo.svc.echoes/lacuna/janiform/issues/239).
+Proposed for #256,
+part 2 of #239.
 The maintainer has settled D115, `ML-DSA-65` by
 default; the rest of D114–D122 are recommendations. D114 replaces
 ADR-0014's D4 ("EdDSA over Ed25519 only"); the rest of ADR-0014, the rotation
@@ -17,7 +17,7 @@ D120, D122; `src/keys.rs`, `src/export/format.rs`,
 `SigningKey::algorithm`, `KeyRing::current`), and a token's `alg` named
 `Ed25519` (D121).
 **Built for a separate resource server**
-([#257](https://forgejo.svc.echoes/lacuna/janiform/issues/257)): it accepts
+(#257): it accepts
 another issuer's ML-DSA tokens (D118, D119; `src/remote_keys.rs`,
 `verify_with` in `src/bearer.rs`). Its key set holds the keys openidconnect
 reads, as it reads them, and the `AKP` keys janiform reads from the same
@@ -26,7 +26,7 @@ response, so an outside issuer's Ed25519 tokens stay on openidconnect's plain
 server fetches the set again for an unknown `kid` and once it has reached its
 refresh age (ADR-0008; D28).
 **Built as the default**
-([#266](https://forgejo.svc.echoes/lacuna/janiform/issues/266)): with the
+(#266): with the
 setting unset, the first key of an empty ring is `ML-DSA-65` (D115, D116;
 `new_key_algorithm` in `src/keys.rs`).
 
@@ -46,7 +46,7 @@ A forged signature is only useful while the token would still be accepted, so
 tokens signed today are not at risk from a later break. The reason to act now
 is to make the change before `0.1.0`, while no released version has to migrate.
 Key exchange is the part where recorded traffic is at risk;
-[#255](https://forgejo.svc.echoes/lacuna/janiform/issues/255) covers it.
+#255 covers it.
 
 Three facts in the code shape the design (`16ce6976`):
 
@@ -66,11 +66,11 @@ Three facts in the code shape the design (`16ce6976`):
 
 - **D114. Algorithms.** Janiform can sign with `ML-DSA-65`, `ML-DSA-87` or
   Ed25519. `RS256` can be added later in the same way
-  ([#258](https://forgejo.svc.echoes/lacuna/janiform/issues/258)). `ML-DSA-44`
+  (#258). `ML-DSA-44`
   is left out: a host that can take 3.6 KB can nearly always take 4.8 KB, and
   each choice is one more to test.
 - **D115. The default for a new key ring is `ML-DSA-65`** (**Decided**), once
-  [#257](https://forgejo.svc.echoes/lacuna/janiform/issues/257)'s tests pass.
+  #257's tests pass.
   The limit is the request header, which carries the token on every request.
   Syne's figures for one `Authorization` line, with a small set of claims:
 

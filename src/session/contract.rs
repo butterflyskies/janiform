@@ -58,8 +58,6 @@
 //!   `sessions_of_a_person_end_when_revoked`;
 //! - a save under a stored digest that keeps the old person for the
 //!   lookup: `sessions_of_follow_a_replaced_record`.
-//!
-//! Names and shape are provisional.
 
 use std::collections::HashSet;
 use std::future::Future;

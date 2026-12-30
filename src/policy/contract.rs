@@ -37,8 +37,6 @@
 //! it; the Postgres store's own
 //! `concurrent_replacements_each_move_the_generation` holds the row and
 //! fails that store every time.
-//!
-//! Names and shape are provisional.
 
 use std::future::Future;
 use std::sync::Arc;

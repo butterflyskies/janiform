@@ -2,7 +2,7 @@
 
 These stories collect the operator outcomes behind the design, not a second
 set of decisions. ADRs remain authoritative. They reconcile the
-[base-functionality map][gap-map] with the recorded decisions and current docs.
+base-functionality map (#90) with the recorded decisions and current docs.
 
 ## Reading the status
 
@@ -25,11 +25,11 @@ OP-06 and OP-11 is read at main `9a990d6`, after
 reflects the JWT-SVID implementation in #253. Janiform is prerelease:
 there are no users until a live announcement and record explicitly change
 that status. A story here is not a release gate or a claim that a test passes.
-The gap map remains [issue #90][gap-map]; story ids are references, not a
+The gap map remains issue #90; story ids are references, not a
 replacement work queue.
 
-The planning sources are [issue #90][gap-map] and
-[SPIFFE requirement #96][spiffe-issue], read on 2026-11-13.
+The planning sources are issue #90 and
+SPIFFE requirement #96, read on 2026-11-13.
 Where the map leaves shared pending flows out on purpose, D93's decision
 brings them in. The map's F1 phrase “every administrative act is
 authorized” must be read with ADR-0020's distinction: public router calls
@@ -437,7 +437,7 @@ clients bind access tokens to the host's proven TLS leaf. It does not map a
 SPIFFE ID, validate a trust-domain bundle or authenticate an X.509-SVID.
 Do not infer those capabilities from the presence of mTLS binding.
 
-**Evidence:** [issue #96][spiffe-issue],
+**Evidence:** issue #96,
 [ADR-0025](adr/0025-spiffe-workload-identity.md),
 [endpoint tests](../tests/spiffe.rs),
 [ADR-0016](adr/0016-client-registration-order.md),
@@ -496,7 +496,7 @@ considered). A dry run must not be advertised as shipped.
 **Evidence:** [design: policy](design.md#policy),
 [ADR-0022, D95 to D98](adr/0022-policy-store-write-side.md),
 [ADR-0020, D84 and D85](adr/0020-management-surface.md),
-[store design, D90][store-design], [gap map P1][gap-map].
+[store design, D90][store-design], gap map P1 (#90).
 
 ### OP-18 — Obtain durable audit records and inspect them after an incident
 
@@ -531,9 +531,7 @@ inferred here.
 [design: open questions](design.md#open-questions),
 [ADR-0006](adr/0006-required-audit-delivery.md),
 [ADR-0020, D85 and D86](adr/0020-management-surface.md),
-[gap map P4][gap-map].
+gap map P4 (#90).
 
-[gap-map]: https://forgejo.svc.echoes/lacuna/janiform/issues/90
 [store-design]: adr/0021-what-a-shipped-store-keeps.md
 [sqlite-design]: adr/0019-embedded-sqlite-store.md
-[spiffe-issue]: https://forgejo.svc.echoes/lacuna/janiform/issues/96

@@ -313,7 +313,7 @@ The first public release, on crates.io.
   default to `MAX_PENDING_LOGINS` and `MAX_PENDING_AUTHORIZATIONS`. It
   passes `pending_store_contract` with the restart case, and agrees
   with the pending model (`agrees_with_the_model`, #152). A host hands
-  it to `Janiform::with_pending_store` for its logins. Provisional.
+  it to `Janiform::with_pending_store` for its logins.
 - SQLite schema version 4 (#153; ADR-0021 D91, ADR-0024): the `pending`
   table and an index on its `expires_at`. It only adds, and keeps the
   floor at 3, so a version-3 janiform still runs on a version-4 file; a
@@ -328,7 +328,7 @@ The first public release, on crates.io.
   counts, so two `put`s on two connections at one short of the cap add
   one row. Its clock is the database's: a host cannot set another.
   `with_caps` sets the caps. It passes `pending_store_contract` with the
-  restart case, and agrees with the pending model. Provisional.
+  restart case, and agrees with the pending model.
 - Postgres schema version 4 (#154; ADR-0021 D91, ADR-0024): the
   `pending` table, an index on its `expires_at`, and `pending_kinds`,
   one row per kind, which a `put` locks. It only adds, and keeps the
@@ -351,7 +351,7 @@ The first public release, on crates.io.
   puts it with a lifetime of 25 ms and waits on tokio's timer, so the
   store's clock must move with real time. Below a cap of 2, the cases
   that hold two rows of a kind are named in `not_run`. `MemoryPendingStore`
-  passes it, with the restart case not run. Provisional.
+  passes it, with the restart case not run.
 - `PendingStore`, a fifth host-supplied store trait, for pending logins
   and pending authorizations (#150; ADR-0024 Q4), and
   `MemoryPendingStore` behind it. A row is named by a `PendingKey`, a
@@ -374,7 +374,6 @@ The first public release, on crates.io.
   caps each kind at `MAX_PENDING_LOGINS` and
   `MAX_PENDING_AUTHORIZATIONS` unless `with_caps` sets others (Q1); a
   put at a cap is refused, and no live row is removed to make room.
-  Provisional.
 - `SessionStore::sessions_of(issuer, subject)`, a lookup of a person's
   sessions (#122; ADR-0021 D90, card P2): the digests of every session
   stored for that person, in one read, never their ids (D92), so a host
@@ -386,7 +385,7 @@ The first public release, on crates.io.
   restart case reading it after the reopen. `Janiform::revoke_subject`
   does not call it: revoking a person still leaves their sessions, which
   `Janiform::end_sessions` ends (the runbooks, "Revoke a person"). The
-  call on the store writes no audit record. Provisional.
+  call on the store writes no audit record.
 - Schema version 3, on both SQL backends (#122; ADR-0021 D90, D91):
   each session row carries a person digest, `person_h`, the key the
   grant stores keep the same principal under, with an index the lookup
@@ -417,12 +416,12 @@ The first public release, on crates.io.
   touched, so version 1's floor stays and a version-1 janiform still
   runs on a version-2 schema. An existing file or schema is refused
   until `migrate()` brings it up (a SQLite file with every instance
-  stopped; Postgres as a rolling deploy). Provisional.
+  stopped; Postgres as a rolling deploy).
 - `session_store_contract` and `policy_store_contract` (#108; ADR-0003,
   ADR-0021 D90): the contracts a host runs against its own session or
   policy store, with the restart case, as `grant_store_contract` and
   `signing_key_store_contract` are. The memory, SQLite and Postgres
-  stores each pass them. Names and shape are provisional.
+  stores each pass them.
 - `SessionDigest` (`of`, `from_bytes`, `as_bytes`), the SHA-256 of a
   session id: the only form in which a session id reaches a
   `SessionStore` (#108; ADR-0021 D92). A host that seeds a session saves
@@ -460,7 +459,7 @@ The first public release, on crates.io.
   whose floor is above it (`SqliteError::BelowFloor`), and one holding
   janiform tables with no version (`SqliteError::NotMigrated`). The
   file holds the signing keys' private seeds, unencrypted. Sessions and
-  policies joined it later in this release (above). Provisional.
+  policies joined it later in this release (above).
 - The `postgres` feature, off by default (#25 increment 6; ADR-0012, as
   amended): `PostgresGrantStore` and `PostgresSigningKeyStore`, a
   `GrantStore` and a `SigningKeyStore` on Postgres, built on sqlx. A host
@@ -504,13 +503,13 @@ The first public release, on crates.io.
   (`with_caps` and the others). A host that keeps its signing keys in the
   Postgres key store has the private seeds, unencrypted, in that
   database and in its backups. The revocation list is read by the poll
-  alone; a change notice is not wired. Provisional.
+  alone; a change notice is not wired.
 - `signing_key_store_contract(open)` (#25 increment 6): the
   `SigningKeyStore` contract a host runs against its own store, as
   `grant_store_contract` is for the grant store. `open` answers a
   `ContractStores<dyn SigningKeyStore>`; the answer is
   `Result<ContractRun, Vec<ContractFailure>>`, with `key_ring_restart`
-  in `not_run` for a store opened `without_restart()`. Provisional.
+  in `not_run` for a store opened `without_restart()`.
 - `ContractRun::ran_all_but(&[case, …])` (#25 increment 6): whether every
   case ran but those named, for a host whose store is opened
   `without_restart()`, for which `is_complete()` is never true.
@@ -548,8 +547,9 @@ The first public release, on crates.io.
   host bounds it with `tokio::time::timeout`. It proves that first
   read only: it does not see a refresher that stops later. Until it resolves,
   janiform's own resource server answers 503 to every bearer token
-  whose signature and claims verify, with either `StaleRevocations`;
-  a token refused on its signature or claims is still 401. Without an authorization server,
+  whose signature and claims verify, and that its list does not hold,
+  with either `StaleRevocations`; a token refused on its signature or
+  claims is still 401. Without an authorization server,
   `RevocationsError::NotConfigured` at once.
 - Refresh and revocation (#25 increment 5; invariants 44 to 50 and D74
   to D76, proposed). `grant_type=refresh_token` at `/token`, rotating
@@ -570,7 +570,7 @@ The first public release, on crates.io.
   Another instance refuses it from its refresher's next successful poll
   (`Janiform::revocation_refresher`, below). An instance whose list has
   never refreshed answers 503 to every token whose signature and claims
-  verify, with either choice.
+  verify, and that the list does not hold, with either choice.
   One whose refresher has stopped after a successful poll sees only
   what that poll read and the revocations made through it since: with
   `FallBackToExp` it accepts any other revoked access token until its
@@ -584,7 +584,8 @@ The first public release, on crates.io.
   (`DEFAULT_REVOCATION_MAX_AGE`, 30 s), each refused as
   `ConfigError::ZeroDuration` when zero, and `with_stale_revocations`
   (`StaleRevocations`, `FallBackToExp` by default; with either, a
-  token whose signature and claims verify is 503 until the list's
+  token whose signature and claims verify, and that the list does not
+  hold, is 503 until the list's
   first successful refresh, which `Janiform::revocations_ready` waits
   for; after it, with `FailClosed` such a token is 503 whenever the list
   is older
@@ -598,7 +599,7 @@ The first public release, on crates.io.
   `RevocationCursor`, `RevocationPage` and `SubjectRevocation`, built in
   `MemoryGrantStore`; and `grant_store_contract` with `ContractCaps` and
   `ContractFailure`, the `GrantStore` contract a host runs against its
-  own store. Every name is provisional.
+  own store.
 - A cap of live codes per principal across all clients (D57, invariant
   43; #25 increment 4): `DEFAULT_PRINCIPAL_TOTAL_CODE_CAP`, 100, set
   with `MemoryGrantStore::with_principal_total_code_cap` (under Breaks).
@@ -611,8 +612,7 @@ The first public release, on crates.io.
   and D73, which are decided; the draft is
   draft-ietf-oauth-client-id-metadata-document-03). Off unless the host
   calls `Janiform::with_client_metadata_documents(policy)` before
-  `compose`, in either order with `with_authorization_server` (names
-  provisional, D58); `compose` fails with `ConfigError::ClientScope` or
+  `compose`, in either order with `with_authorization_server` (D58); `compose` fails with `ConfigError::ClientScope` or
   `ConfigError::ClientResource`, naming the client `client metadata
   documents`, for a ceiling scope the server it holds does not declare
   or a resource it is not configured with. These errors, and
@@ -762,8 +762,8 @@ The first public release, on crates.io.
   metadata lists `authorization_endpoint`, `response_types_supported`
   `["code"]`, the grant `authorization_code` and the method `none`.
 - `Client::public(id, redirect_uris)`, and `Client::redirect_uris` for a
-  confidential client that uses the authorization code grant (name
-  provisional). `Clients::new` refuses a redirect URI that is not an
+  confidential client that uses the authorization code grant.
+  `Clients::new` refuses a redirect URI that is not an
   absolute URI, carries a fragment, even an empty one (RFC 6749,
   section 3.1.2), or is not written exactly as it parses, as
   `ClientError::InvalidRedirectUri { id, uri }`: the code is appended to
@@ -1510,13 +1510,13 @@ janiform from its repository, before `0.1.0`.
   `.with_reopen(reopen)` (whose `reopen` is fallible too, and must answer
   new handles) or `.without_restart()`; one that says neither fails
   `restart`, so a run that skipped it cannot read as a pass, and
-  `ContractRun` is `#[must_use]`. The harness was provisional, and
-  still is.
+  `ContractRun` is `#[must_use]`.
 - A host with janiform's authorization server must run the revocation
   list's refresher (#71, Decision 1). Until the list's first successful
   poll, janiform's own resource server answers 503 to every bearer
-  token whose signature and claims verify, with either
-  `StaleRevocations`, `FallBackToExp` included, where a host without
+  token whose signature and claims verify, and that the list does not
+  hold, with either `StaleRevocations`, `FallBackToExp` included,
+  where a host without
   the refresher used to serve those tokens. Start-up gains two lines,
   after `compose` and before serving:
   `tokio::spawn(jf.revocation_refresher()?.run());` and

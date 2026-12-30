@@ -85,9 +85,6 @@ impl Client {
     /// authorization code grant (#25 increment 3), as for
     /// [`Client::public`]. A confidential client redeems its codes with its
     /// `private_key_jwt` assertion.
-    ///
-    /// The name is provisional: the design names no builder for a
-    /// confidential client's redirect URIs.
     pub fn redirect_uris<I, S>(mut self, redirect_uris: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -200,9 +197,6 @@ impl Client {
     /// section 6; #25 increment 5): a code it redeems answers a refresh
     /// token beside the access token, and each refresh rotates it (D11).
     /// Without it a client gets no refresh token (design page, check 8).
-    ///
-    /// The name is provisional: the design says "registered for the
-    /// `refresh_token` grant" and names no builder.
     pub fn refresh_token(mut self) -> Self {
         self.refresh_token = true;
         self

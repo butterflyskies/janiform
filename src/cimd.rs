@@ -115,7 +115,7 @@ pub(crate) const MAX_REDIRECT_URIS: usize = 16;
 pub(crate) const MAX_REDIRECT_URI_BYTES: usize = 2_048;
 
 /// The host's policy for clients registered by metadata document (D55,
-/// D58; name provisional). CIMD is off unless the host gives one to
+/// D58). CIMD is off unless the host gives one to
 /// [`Janiform::with_client_metadata_documents`](crate::Janiform::with_client_metadata_documents).
 ///
 /// The ceiling has no default: a CIMD client may have exactly the scopes

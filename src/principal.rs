@@ -72,6 +72,11 @@ impl fmt::Debug for SessionId {
 /// the facts ([`Facts::entity_of`](crate::Facts::entity_of)), a probe's
 /// principal.
 ///
+/// `==` compares the session too, so a person signed in twice is two
+/// unequal values, and neither equals the `Principal` a host builds with
+/// no session. To ask whether two name one person, compare `issuer` and
+/// `subject`.
+///
 /// It is protocol-independent. It carries no protocol claim types and no
 /// tenant: tenant membership is a host fact.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -3,7 +3,7 @@
 
 ## Status
 
-Proposed for [#215](https://forgejo.svc.echoes/lacuna/janiform/issues/215),
+Proposed for #215,
 increment 7 of [#25](../authorization-server.md). D21 fixes the source of
 the certificate and forbids falling back between methods. D107–D113 are
 recommendations for the complete increment. The first implementation slice

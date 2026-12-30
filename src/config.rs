@@ -428,8 +428,6 @@ pub const DEFAULT_REVOCATION_MAX_AGE: Duration = Duration::from_secs(30);
 /// token whose signature and claims verify, and that the list does not
 /// hold, is 503 with either. The list is read only after those checks,
 /// so a token they refuse is still 401.
-///
-/// The name is provisional (#25 increment 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StaleRevocations {
     /// Accept a token the list does not name, until its `exp`.
@@ -509,16 +507,14 @@ impl AuthorizationServerConfig {
 
     /// Replaces a refresh token's own lifetime
     /// ([`DEFAULT_REFRESH_TOKEN_TTL`] by default); a token also ends at
-    /// its grant's absolute end (D6). The name is provisional (#25
-    /// increment 5).
+    /// its grant's absolute end (D6).
     pub fn with_refresh_token_ttl(mut self, ttl: Duration) -> Self {
         self.refresh_token_ttl = ttl;
         self
     }
 
     /// Replaces a grant's absolute lifetime ([`DEFAULT_GRANT_TTL`] by
-    /// default), from its activation (D6). The name is provisional (#25
-    /// increment 5).
+    /// default), from its activation (D6).
     pub fn with_grant_ttl(mut self, ttl: Duration) -> Self {
         self.grant_ttl = ttl;
         self
@@ -527,15 +523,14 @@ impl AuthorizationServerConfig {
     /// Replaces the revocation list's maximum trusted age
     /// ([`DEFAULT_REVOCATION_MAX_AGE`] by default), measured on the
     /// clock's monotonic reading from the last successful poll (D12;
-    /// invariant 47). The name is provisional (#25 increment 5).
+    /// invariant 47).
     pub fn with_revocation_max_age(mut self, max_age: Duration) -> Self {
         self.revocation_max_age = max_age;
         self
     }
 
     /// Chooses what a stale revocation list does with a revocation it has
-    /// not seen ([`StaleRevocations::FallBackToExp`] by default; D12). The
-    /// name is provisional (#25 increment 5).
+    /// not seen ([`StaleRevocations::FallBackToExp`] by default; D12).
     ///
     /// Either way the list is kept fresh by the handle's
     /// [`crate::RevocationRefresher`], which the host spawns; each variant
@@ -578,9 +573,6 @@ impl AuthorizationServerConfig {
     /// `max_age` this setting in whole seconds; the consent page and its
     /// answer refuse an authentication still too old (`auth_stale`). It is
     /// checked before a remembered consent can skip the page (D13).
-    ///
-    /// The design names the setting but not its builder; this name is
-    /// provisional.
     pub fn with_max_auth_age(mut self, max_age: Duration) -> Self {
         self.max_auth_age = Some(max_age);
         self

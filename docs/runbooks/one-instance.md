@@ -5,7 +5,7 @@ one instance of a host application running janiform's authorization
 server. So far it holds what an integrator and an operator need to know
 about the embedded SQLite store (#72; ADR-0019), built behind the
 `sqlite` feature, which is on by default (D78): a host that depends on
-janiform with `default-features = false` does not have it. Every type and setting name is provisional. Where this
+janiform with `default-features = false` does not have it. Where this
 page and an ADR disagree, the ADR is right and this page is stale.
 
 ## The SQLite store

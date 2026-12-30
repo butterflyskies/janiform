@@ -3,7 +3,7 @@
 
 ## Status
 
-Implementation for review under [#96](https://forgejo.svc.echoes/lacuna/janiform/issues/96).
+Implementation for review under #96.
 The choices below describe the opt-in implementation, not a requirement
 for existing hosts. No Workload API transport is built into janiform.
 
@@ -234,7 +234,7 @@ no `jf_idp` or session. The resource server never needs the SVID.
 - Keep `private_key_jwt` alone if workloads can maintain an OAuth signing
   key. It already rejects replayed assertions but does not use their SVID.
 - Start with [X.509-SVID](https://github.com/spiffe/spiffe/blob/main/standards/X509-SVID.md)
-  if possession of the workload key matters. [#215](https://forgejo.svc.echoes/lacuna/janiform/issues/215)
+  if possession of the workload key matters. #215
   owns verified certificate handoff, [RFC 8705](https://www.rfc-editor.org/rfc/rfc8705.html)
   methods and certificate-bound access tokens. SPIFFE would additionally
   need domain-specific chain validation and exact URI SAN identity mapping.

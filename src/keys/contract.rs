@@ -52,8 +52,6 @@
 //! `tests/signing_key_store_contract.rs` reopens a mutated memory store
 //! there. The restart case's own mutant is the store in that file whose
 //! reopen loses the ring: it fails `key_ring_restart` and no other case.
-//!
-//! Names and shape are provisional.
 
 use std::future::Future;
 use std::sync::Arc;

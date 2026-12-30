@@ -335,6 +335,14 @@ impl Janiform {
     /// Current key and publishes the same key set, and every handle that
     /// shares `grants` refuses a client assertion another has accepted.
     ///
+    /// **The host must also run [`Janiform::revocation_refresher`]** if this
+    /// handle checks these tokens itself, on a route behind
+    /// [`Janiform::resource_server`]. Until its first successful poll, each
+    /// of them whose signature and claims verify, and that the handle's
+    /// revocation list does not hold, is answered 503.
+    /// [`Janiform::revocations_ready`] shows how to wait for that before
+    /// serving.
+    ///
     /// # Errors
     ///
     /// [`ConfigError::ZeroDuration`] for a zero lifetime or deadline;
@@ -493,16 +501,13 @@ impl Janiform {
     /// janiform's plain default (D14). Janiform still sets the page's
     /// headers; escaping is the renderer's job. Give it before
     /// [`Janiform::compose`], which builds the consent route with it.
-    ///
-    /// The design names the trait but not where a host gives it; this
-    /// builder's name is provisional.
     pub fn with_consent_renderer(mut self, renderer: Arc<dyn ConsentRenderer>) -> Self {
         self.consent_renderer = Some(renderer);
         self
     }
 
     /// Turns on client registration by Client ID Metadata Documents (#25
-    /// increment 4; D58, name provisional): a `client_id` that is an
+    /// increment 4; D58): a `client_id` that is an
     /// `https` URL and names no pre-registered client is resolved by
     /// fetching its document, under `policy`'s ceiling of scopes and
     /// resources (D55). Without it nothing is ever fetched. Give it before
@@ -719,7 +724,8 @@ impl Janiform {
     /// [`RevocationRefresher::interval`] plus one poll while its
     /// [`Janiform::revocation_refresher`] runs. A handle whose list has
     /// never refreshed answers 503 to every token whose signature and
-    /// claims verify, under either [`StaleRevocations`]. One whose
+    /// claims verify, and that the list does not hold, under either
+    /// [`StaleRevocations`]. One whose
     /// refresher stopped before the revocation was written does not see
     /// it: with [`StaleRevocations::FallBackToExp`] it accepts the revoked
     /// access token until its `exp`; with [`StaleRevocations::FailClosed`]
@@ -1023,7 +1029,8 @@ impl Janiform {
     /// and it does not see a refresher that stops later, or polls that
     /// fail from then on. Until it resolves, the
     /// handle answers 503 to every bearer token whose signature and
-    /// claims verify, with either [`StaleRevocations`].
+    /// claims verify, and that its revocation list does not hold, with
+    /// either [`StaleRevocations`].
     ///
     /// # Errors
     ///

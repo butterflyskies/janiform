@@ -370,7 +370,8 @@ pub(crate) fn refresh_interval(max_age: Duration) -> Duration {
 /// slower than the interval lengthens this by as much as it is slower,
 /// since the next one waits for it. Until its first successful poll, a
 /// handle answers 503 to every bearer token whose signature and claims
-/// verify, with either [`StaleRevocations`].
+/// verify, and that its list does not hold, with either
+/// [`StaleRevocations`].
 /// A handle whose refresher stops after that polls no more: with
 /// [`StaleRevocations::FallBackToExp`] it refuses what its last poll read
 /// and the revocations made through it since, and accepts any other

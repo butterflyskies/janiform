@@ -10,7 +10,7 @@ finish a flow another started, and no route needs sticky routing
 (item 1 below). This runbook
 describes deploying janiform's authorization server ([the #25
 design](../authorization-server.md)) as merged to `main` with #30
-(`9f435eb`). Every type and setting name is provisional. Where this page
+(`9f435eb`). Where this page
 and the design page or an ADR disagree, they are right and this page is
 stale. It is the first of four runbooks ([index](README.md)).
 

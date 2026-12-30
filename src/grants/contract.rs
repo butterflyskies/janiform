@@ -144,8 +144,6 @@
 //! script: jack's check of the lowest code cap deleted
 //! (`restart-jack-unchecked`, a patch), which `Unkept::PrincipalCodeCap`
 //! is to pass (review 2977, P3). The key store contract's are in `src/keys/contract.rs`.
-//!
-//! Names and shape are provisional (increments 5 and 6).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -222,8 +220,7 @@ pub struct ContractFailure {
 /// For [`grant_store_contract`], `S` is `dyn GrantStore`; for
 /// [`crate::signing_key_store_contract`], `dyn SigningKeyStore`; for
 /// [`crate::session_store_contract`], `dyn SessionStore`; and for
-/// [`crate::policy_store_contract`], `dyn PolicyStore`. The name is
-/// provisional.
+/// [`crate::policy_store_contract`], `dyn PolicyStore`.
 pub struct ContractStores<S: ?Sized> {
     pub(crate) handles: [Arc<S>; 2],
     pub(crate) restart: Restart<S>,
@@ -315,8 +312,7 @@ impl<S: ?Sized> std::fmt::Debug for ContractStores<S> {
 /// nothing to check (a grant race at a code cap of one, a case that makes
 /// two grants at a grant cap of one). A host that claims its store
 /// survives a restart checks [`ContractRun::is_complete`]; one whose store
-/// cannot, [`ContractRun::ran_all_but`] with the restart case. The name is
-/// provisional.
+/// cannot, [`ContractRun::ran_all_but`] with the restart case.
 #[must_use = "a run that passed may have left cases unrun: read `not_run`, or `is_complete`"]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContractRun {
