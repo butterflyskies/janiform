@@ -14,8 +14,9 @@
 //!   D104, step 1); an export with a section for a store the handle lacks
 //!   is refused before any write;
 //! - a ring with keys at generation 0 is refused at export
-//!   (`UnwrittenRing`) and at decode; a policy store holding no set
-//!   exports no policy section, and that export imports;
+//!   (`UnwrittenRing`) and at decode, and a target holding one refuses an
+//!   import; a policy store holding no set exports no policy section, and
+//!   that export imports;
 //! - a set the target's probe refuses, its `Refused` holding none of the
 //!   probe's values in its text or sources, and a target whose ring, grants or
 //!   sessions are not empty, each alone, are refused with every store as it
@@ -968,6 +969,46 @@ async fn two_exports_of_one_state_at_one_now_are_the_same_bytes() {
     assert_clean(&src, &collect, &[]).await;
 }
 
+/// A ring of one key at generation 0, which a ring's deserialization lets
+/// in.
+fn unwritten_ring(at: std::time::SystemTime) -> KeyRing {
+    let mut stored = serde_json::to_value(ring(at, SEED_C, None)).unwrap();
+    stored["generation"] = json!(0);
+    let unwritten: KeyRing = serde_json::from_value(stored).unwrap();
+    assert_eq!((unwritten.generation(), unwritten.keys().len()), (0, 1));
+    unwritten
+}
+
+/// A target whose signing key store holds a key at generation 0 is not
+/// empty: the import, whose compare-and-set from generation 0 would
+/// replace that key, is refused before any write, and every store is as it
+/// was.
+#[tokio::test]
+async fn a_target_holding_keys_at_generation_0_refuses_the_import() {
+    let collect = Collect::default();
+    let _guard = install(&collect);
+    let src = source(AuditMode::DiagnosticOnly).await;
+    let export = src
+        .s
+        .h
+        .jf
+        .export(&JOB, ExportScope::default().with_signing_key_seeds())
+        .await
+        .unwrap();
+    let t = target(&src, memory_stores(), AuditMode::DiagnosticOnly).await;
+    let held = unwritten_ring(src.s.h.clock.now());
+    t.keys.replace(0, held.clone()).await.unwrap();
+    let before = state(&t).await;
+    assert_eq!(before.ring, held);
+    let err = t.h.jf.import(&JOB, export).await.unwrap_err();
+    assert!(
+        matches!(err, ImportError::NotEmpty(ExportSection::SigningKeys)),
+        "{err:?}"
+    );
+    assert_eq!(state(&t).await, before);
+    assert_clean(&src, &collect, &[text(&err, &err)]).await;
+}
+
 /// A signing key store holding keys at generation 0, which its own
 /// deserialization lets in, is refused at export as `UnwrittenRing`, no
 /// export is made and the refusal is audited; `decode` refuses such a ring
@@ -977,16 +1018,10 @@ async fn a_ring_with_keys_at_generation_0_is_refused_at_export() {
     let collect = Collect::default();
     let _guard = install(&collect);
     let src = source(AuditMode::DiagnosticOnly).await;
-    let mut unwritten = serde_json::to_value(ring(src.s.h.clock.now(), SEED_C, None)).unwrap();
-    unwritten["generation"] = json!(0);
-    let unwritten: KeyRing = serde_json::from_value(unwritten).unwrap();
-    assert_eq!(
-        (unwritten.generation(), unwritten.keys().len()),
-        (0, 1),
-        "the ring's deserialization lets it in"
-    );
     let keys = Arc::new(janiform::MemorySigningKeyStore::default());
-    keys.replace(0, unwritten).await.unwrap();
+    keys.replace(0, unwritten_ring(src.s.h.clock.now()))
+        .await
+        .unwrap();
     let sink = Sink::acking();
     let on_fail = Decide::new(OnFail::Proceed);
     let t = target(

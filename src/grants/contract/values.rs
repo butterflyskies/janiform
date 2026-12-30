@@ -223,12 +223,13 @@ pub(super) async fn values_round_trip([a, b]: [Arc<dyn GrantStore>; 2]) -> Outco
 /// assertion's client and `jti`; a token entry's issuer and `jti`; a
 /// code's client, issuer, subject and resource, read back by its take,
 /// and the grant id its take is given, read back by a second take, by
-/// `refresh`, by `rotate_refresh`, by `revoke_grant` twice and by
-/// `revoke_client`; a subject's issuer and subject through
-/// `issue_service` and `revoke_subject`; and each entry read through the
-/// other handle. Each id is kept apart from the id it is cut to at its
-/// NUL, so a store that cuts there is caught by what it then answers. A
-/// consent's four ids are `consent_keyed_by_all_four`'s.
+/// `refresh`, by `rotate_refresh`, by `revoke_grant`, whose second call
+/// may instead answer `None` (D47), and by `revoke_client`; a subject's
+/// issuer and subject through `issue_service` and `revoke_subject`; and
+/// each entry read through the other handle. Each id is kept apart from
+/// the id it is cut to at its NUL, so a store that cuts there is caught by
+/// what it then answers. A consent's four ids are
+/// `consent_keyed_by_all_four`'s.
 pub(super) async fn ids_holding_a_nul_round_trip([a, b]: [Arc<dyn GrantStore>; 2]) -> Outcome {
     let issuer = IssuerId::new("https://idp.contract.test/\0tenant");
     let client = ClientId::new("contract\0client");
@@ -357,10 +358,12 @@ pub(super) async fn ids_holding_a_nul_round_trip([a, b]: [Arc<dyn GrantStore>; 2
         Some(first_entry.clone()),
         "revoke_grant of the grant holding a NUL"
     );
-    ensure_eq!(
-        ok("revoke_grant", a.revoke_grant(&grant, at(T0 + 3)).await)?,
-        Some(first_entry.clone()),
-        "revoke_grant again, through the other handle: the live entry the list holds"
+    // `None` from a store that has forgotten the revoked grant (D47).
+    let again = ok("revoke_grant", a.revoke_grant(&grant, at(T0 + 3)).await)?;
+    ensure!(
+        again.as_ref().is_none_or(|entry| *entry == first_entry),
+        "revoke_grant again, through the other handle, answered neither the live entry the \
+         list holds nor None: {again:?}"
     );
     ensure_eq!(
         ok(

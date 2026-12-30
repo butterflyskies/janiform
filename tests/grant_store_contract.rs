@@ -7,8 +7,9 @@
 //!   store that breaks the single use of a refresh token (20) or a cap
 //!   (30), or skips the revoke on a reuse, racing the rotation or first
 //!   after it (20), or answers no entry to the racing reuse that revoked
-//!   (47), so a host's run of it can fail, and passes for a store that
-//!   forgets a revoked grant at once, as D47 allows;
+//!   (47), or answers another entry than the list's to a second
+//!   `revoke_grant` (47), so a host's run of it can fail, and passes for a
+//!   store that forgets a revoked grant at once, as D47 allows;
 //! - `rotate_refresh` is single-use under concurrency, and a used token
 //!   revokes its grant even once it has expired (20); a revoked grant
 //!   never rotates (21); the grant's end is the one given at activation,
@@ -145,8 +146,19 @@ struct LaxRotation(MemoryGrantStore);
 struct NoCodeCap(MemoryGrantStore);
 
 /// A store that forgets a grant the moment it is revoked, as D47 allows:
-/// its tokens then read as `None`, and a used one rotates as `Unknown`.
-struct ForgetsRevoked(MemoryGrantStore);
+/// its tokens then read as `None`, and a used one rotates as `Unknown`. It
+/// holds what it answers to a `revoke_grant` of a grant that call revoked
+/// before, and those grants.
+struct ForgetsRevoked(MemoryGrantStore, RevokedAgain, Mutex<Vec<GrantId>>);
+
+/// What a [`ForgetsRevoked`] answers to a second `revoke_grant`.
+#[derive(Clone, Copy)]
+enum RevokedAgain {
+    /// `None`, as the trait allows of a store that forgot the grant.
+    Nothing,
+    /// The grant's entry with an `until` a second later than the list's.
+    AnotherEntry,
+}
 
 /// A store that answers `Unknown`, and skips the revoke, to the first
 /// reuse it meets of a used token of a live grant at that token's
@@ -180,8 +192,14 @@ enum Unanswered {
     RacingForgotten,
 }
 
+/// `GrantStore` for a wrapper of the memory store that says itself how it
+/// puts a code, reads a refresh token and rotates one, and, where given,
+/// how it revokes a grant; the rest is the memory store's.
 macro_rules! wrapper {
     ($ty:ident) => {
+        wrapper!($ty, |store, grant, now| store.0.revoke_grant(grant, now));
+    };
+    ($ty:ident, |$store:ident, $grant:ident, $now:ident| $revoke:expr) => {
         impl GrantStore for $ty {
             fn use_assertion<'a>(
                 &'a self,
@@ -234,7 +252,8 @@ macro_rules! wrapper {
                 grant: &'a GrantId,
                 now: SystemTime,
             ) -> BoxFut<'a, Result<Option<Revocation>, GrantStoreError>> {
-                self.0.revoke_grant(grant, now)
+                let ($store, $grant, $now) = (self, grant, now);
+                $revoke
             }
 
             fn refresh<'a>(
@@ -404,6 +423,31 @@ impl ForgetsRevoked {
         self.0.put_code(code, now)
     }
 
+    /// The first revocation is the memory store's, its entry answered.
+    fn revoke_here<'a>(
+        &'a self,
+        grant: &'a GrantId,
+        now: SystemTime,
+    ) -> BoxFut<'a, Result<Option<Revocation>, GrantStoreError>> {
+        Box::pin(async move {
+            let got = self.0.revoke_grant(grant, now).await?;
+            let mut revoked = self.2.lock().unwrap();
+            if !revoked.contains(grant) {
+                revoked.push(grant.clone());
+                return Ok(got);
+            }
+            Ok(match (self.1, got) {
+                (RevokedAgain::AnotherEntry, Some(Revocation::Grant { grant, until })) => {
+                    Some(Revocation::Grant {
+                        grant,
+                        until: until + Duration::from_secs(1),
+                    })
+                }
+                _ => None,
+            })
+        })
+    }
+
     /// A token of a revoked grant is one the store no longer holds.
     fn refresh_here<'a>(
         &'a self,
@@ -564,7 +608,8 @@ impl NoCodeCap {
 
 wrapper!(LaxRotation);
 wrapper!(NoCodeCap);
-wrapper!(ForgetsRevoked);
+wrapper!(ForgetsRevoked, |store, grant, now| store
+    .revoke_here(grant, now));
 wrapper!(SkipsARacingRevoke);
 wrapper!(UnansweredReuse);
 
@@ -577,14 +622,41 @@ async fn unanswered(kind: Unanswered) -> Result<ContractStores<dyn GrantStore>, 
     )))
 }
 
+async fn forgets(again: RevokedAgain) -> Result<ContractStores<dyn GrantStore>, Infallible> {
+    both(Arc::new(ForgetsRevoked(memory(), again, Mutex::default())))
+}
+
 /// A store that forgets a revoked grant at once, as D47 lets it, passes
 /// the contract: a reuse met after the revocation may answer `Unknown`,
-/// and no token comes of it either way.
+/// and no token comes of it either way; and a second `revoke_grant` may
+/// answer `None`.
 #[tokio::test]
 async fn the_contract_accepts_a_store_that_forgets_a_revoked_grant() {
     // D47 against invariants 20 and 47, the harness's own check.
-    let open = || async { both(Arc::new(ForgetsRevoked(memory()))) };
-    assert!(grant_store_contract(open, CAPS).await.is_ok());
+    let got = grant_store_contract(|| forgets(RevokedAgain::Nothing), CAPS).await;
+    assert_eq!(
+        got,
+        Ok(ContractRun {
+            not_run: vec!["restart"]
+        })
+    );
+}
+
+/// A store that answers a second `revoke_grant` with an entry the list
+/// does not hold fails the contract, in the one case that revokes a grant
+/// twice: the instance would hold an entry no other reads.
+#[tokio::test]
+async fn the_contract_fails_a_store_that_answers_another_entry_to_a_second_revoke() {
+    // Invariant 47, the harness's own check.
+    let failures = grant_store_contract(|| forgets(RevokedAgain::AnotherEntry), CAPS)
+        .await
+        .unwrap_err();
+    let cases: Vec<_> = failures.iter().map(|f| f.case).collect();
+    assert_eq!(cases, ["ids_holding_a_nul_round_trip"], "{failures:?}");
+    assert!(
+        failures[0].detail.contains("revoke_grant again"),
+        "{failures:?}"
+    );
 }
 
 /// A store whose rotation is not single-use fails the contract, in a
@@ -904,6 +976,11 @@ async fn revocation_entries_live_until_their_until_and_a_subject_holds_one() {
             until: at(T0 + 400)
         }),
         "the entry written is answered"
+    );
+    assert_eq!(
+        store.revoke_grant(&grant, at(T0 + 2)).await.unwrap(),
+        written,
+        "and again to a second revocation, while it is live"
     );
     let issuer = IssuerId::new("https://app.test/oauth");
     store

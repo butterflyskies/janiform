@@ -125,7 +125,8 @@ The first public release, on crates.io.
   acknowledge it withholds the export
   (`ExportError::AuditUnacknowledged`). `import` needs each of the
   handle's ring, grant and session stores empty, whatever the export
-  holds (`ImportError::NotEmpty`, naming the store), and every section to
+  holds (`ImportError::NotEmpty`, naming the store; a ring that holds
+  keys is not empty, at generation 0 either), and every section to
   have a store on the handle (`ImportError::NoStore`); it replaces the
   policy set first, through the handle's store and so its probes
   (`ImportError::Refused`, which carries no `ReplaceError`: its text may
@@ -465,9 +466,12 @@ The first public release, on crates.io.
   `GrantStore` and a `SigningKeyStore` on Postgres, built on sqlx. A host
   gives a URL to `PostgresConfig::new(url)`, and janiform builds and owns
   each store's pool and its TLS: a URL that names no `sslmode` is
-  connected `verify-full`, and one whose query names a parameter sqlx
-  does not read is refused (`PostgresError::UrlParameter`, naming the
-  parameter, never its value). Where the URL leaves a field out, sqlx
+  connected `verify-full`, except over a Unix socket, whether the URL,
+  `PGHOST` or sqlx's default names it, and one whose query names a
+  parameter sqlx does not read is refused (`PostgresError::UrlParameter`,
+  giving the parameter's `position` in the query, from 1, never its name
+  or value, since a `&` left bare in a password makes the rest of it a
+  name). Where the URL leaves a field out, sqlx
   fills it from the `PG*` environment variables and `~/.pgpass`, as libpq
   clients do, and only with this feature. The schema is janiform's own: a
   schema that holds
@@ -484,9 +488,11 @@ The first public release, on crates.io.
   them (`PostgresError::BelowFloor`). A breaking version raises the
   floor; an ordinary one does not, so the previous release still runs
   on it. `migrate` never drops data. Concurrent `migrate` calls wait
-  for each other; once one holds the lock, the server ends its
-  transaction after 10 minutes open or idle, so a `migrate` whose
-  client has gone does not hold the next one off.
+  for each other, whatever `statement_timeout`, `lock_timeout` or
+  `transaction_timeout` the role or the database sets; once one holds the
+  lock, the server ends its transaction after 10 minutes open or idle, so
+  a `migrate` whose client has gone does not hold the next one off, and
+  no `statement_timeout` ends a long statement sooner.
   The tables live in the schema `janiform` unless `with_schema` names
   another. `with_max_connections`, `with_statement_timeout`,
   `with_lock_timeout`, `with_acquire_timeout` and `with_call_timeout`
@@ -518,7 +524,8 @@ The first public release, on crates.io.
   consent cases, races on every admission cap and the issuance limit
   across both handles, a race on the revocation list's cursor
   (invariant 51), and `restart` (invariant 52) for a store that can be
-  reopened.
+  reopened. A second `revoke_grant` of a grant may answer the live entry
+  or `None`, as the trait says, and any other answer fails.
 - The revocation list's refresher (#71, Decision 1).
   `Janiform::revocation_refresher()` answers `Result<RevocationRefresher,
   RevocationsError>`; the host spawns `RevocationRefresher::run` on its
@@ -1103,6 +1110,11 @@ The first public release, on crates.io.
 No release came before this one. These are for a host that built against
 janiform from its repository, before `0.1.0`.
 
+- `PostgresError::UrlParameter` holds `position`, the parameter's place in
+  the URL's query, in place of `key`, its name (#212): a `&` left bare in a
+  password makes the rest of it a name, which the error then showed. A host
+  that matches `UrlParameter { key }` matches `UrlParameter { position }`,
+  counted from 1 with empty parameters left out, or `UrlParameter { .. }`.
 - `Policies::parse` refuses, with `PolicyError::Invalid`, a policy
   template and a policy with a test a check can never answer (#212;
   ADR-0007). A check knows the caller, the resource and their

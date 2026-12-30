@@ -185,7 +185,9 @@ const ATTEMPTS: usize = 3;
 /// whatever `PGSSLMODE` says: the server's certificate is checked against
 /// the platform's roots, and any root the URL's `sslrootcert` or
 /// `PGSSLROOTCERT` names, and against the host name. A Unix socket gets
-/// `PGSSLMODE`'s mode, or `prefer`. A URL that names `sslmode` gets what
+/// `PGSSLMODE`'s mode, or `prefer`, whether the URL names its directory,
+/// `PGHOST` does, or neither names a host and sqlx finds one where
+/// Postgres puts it by default. A URL that names `sslmode` gets what
 /// it names, `disable` included, except that effective `verify-ca` needs
 /// a rustls provider already installed by the host. Without one,
 /// [`PostgresError::VerifyCaProviderMissing`] is returned before any
@@ -193,7 +195,8 @@ const ATTEMPTS: usize = 3;
 /// configure the host's provider for intentional chain-only verification.
 ///
 /// A query parameter sqlx does not read (libpq's `sslpassword`, say) is
-/// refused, [`PostgresError::UrlParameter`]: sqlx would log its value.
+/// refused, [`PostgresError::UrlParameter`]: sqlx would log its value. The
+/// error gives its position in the query and repeats none of the URL.
 ///
 /// Each attempt of a store's call, from waiting for its connection to its
 /// commit or rollback, is bounded by the call timeout
@@ -273,11 +276,16 @@ pub enum PostgresError {
     /// The URL's query names a parameter sqlx does not read, libpq's
     /// `sslpassword` for one. sqlx would log it, with its value, at
     /// `warn`, so it is refused before sqlx reads the URL. It carries the
-    /// parameter's name, never its value.
-    #[error("postgres store: the connection URL names {key:?}, a parameter sqlx does not read")]
+    /// parameter's position, never its name or its value: a `&` in a
+    /// password that is not written `%26` ends the password there, and
+    /// what follows it is then a parameter's name.
+    #[error(
+        "postgres store: parameter {position} of the connection URL's query is not one sqlx reads"
+    )]
     UrlParameter {
-        /// The parameter's name, decoded.
-        key: String,
+        /// The parameter's position in the query, from 1. An empty one, as
+        /// between the two of `&&`, is not counted.
+        position: usize,
     },
     /// The schema name is not a plain identifier: 1 to 63 bytes of `a-z`,
     /// `0-9` and `_`, not starting with a digit or `pg_`.
@@ -468,17 +476,24 @@ impl PostgresConfig {
     /// start. A schema at this version or a later one is left as it is,
     /// so a second call changes nothing. It never drops or rewrites data.
     /// Concurrent calls, and a store creating an empty schema, are
-    /// serialized by an advisory lock, which a call waits for with no lock
-    /// timeout: the second waits until the first is done. The lock timeout
-    /// bounds every other lock it takes.
+    /// serialized by an advisory lock, which `migrate` waits for with no
+    /// timeout, whatever `lock_timeout`, `statement_timeout` or
+    /// `transaction_timeout` the role or the database sets: the second
+    /// waits until the first is done. (A store waits for it under its own
+    /// timeouts, as in any call.) The lock timeout bounds every other lock
+    /// `migrate` takes.
     /// Once it holds the lock, each transaction is bounded by the server
     /// at 10 minutes, open or idle between statements
     /// (`transaction_timeout`, `idle_in_transaction_session_timeout`), so a
-    /// `migrate` whose client has gone frees the lock for the next one.
+    /// `migrate` whose client has gone frees the lock for the next one. No
+    /// statement has a bound of its own: neither the role's
+    /// `statement_timeout` nor the store's applies.
     ///
     /// # Errors
     ///
     /// [`PostgresError::SchemaName`], [`PostgresError::Url`],
+    /// [`PostgresError::UrlParameter`],
+    /// [`PostgresError::VerifyCaProviderMissing`],
     /// [`PostgresError::BelowFloor`] for a schema whose floor is above this
     /// janiform's version (it is left untouched),
     /// [`PostgresError::NotMigrated`] for one that holds tables with
@@ -506,11 +521,22 @@ impl PostgresConfig {
             // The advisory lock before the lock timeout, and with none:
             // a second `migrate` waits for the first however long it
             // runs, as the doc says, whatever the session's default. Nor
-            // does a session's own `transaction_timeout` end the wait.
-            sqlx::raw_sql("SET LOCAL lock_timeout = 0; SET LOCAL transaction_timeout = 0")
-                .execute(&mut *tx)
-                .await
-                .map_err(fail)?;
+            // does a session's own `transaction_timeout` or
+            // `statement_timeout` end the wait. The last stays off: a
+            // version's statement may be long, and once the lock is held
+            // the transaction's bound covers it. The idle bound is set
+            // already here: it does not count the wait for the lock, and a
+            // client that goes as the lock is given to it is ended by it.
+            sqlx::query(
+                "SELECT pg_catalog.set_config('lock_timeout', '0', true), \
+                 pg_catalog.set_config('transaction_timeout', '0', true), \
+                 pg_catalog.set_config('statement_timeout', '0', true), \
+                 pg_catalog.set_config('idle_in_transaction_session_timeout', $1, true)",
+            )
+            .bind(millis(self.migrate_timeout))
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
             sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
                 .bind(schema.lock(b"migrate"))
                 .execute(&mut *tx)
@@ -522,7 +548,6 @@ impl PostgresConfig {
             // lock, so the wait for it is not counted.
             sqlx::query(
                 "SELECT pg_catalog.set_config('lock_timeout', $1, true), \
-                 pg_catalog.set_config('idle_in_transaction_session_timeout', $2, true), \
                  pg_catalog.set_config('transaction_timeout', $2, true)",
             )
             .bind(millis(self.lock_timeout))
@@ -594,6 +619,8 @@ impl PostgresConfig {
     /// # Errors
     ///
     /// [`PostgresError::SchemaName`], [`PostgresError::Url`],
+    /// [`PostgresError::UrlParameter`],
+    /// [`PostgresError::VerifyCaProviderMissing`],
     /// [`PostgresError::NotMigrated`], [`PostgresError::CannotCreate`] for
     /// an empty schema the role may not create in,
     /// [`PostgresError::Behind`] (run [`PostgresConfig::migrate`]),
@@ -661,16 +688,16 @@ impl PostgresConfig {
         // the query sqlx reads, its keys decoded, and a fragment is no
         // part of it.
         let url = url::Url::parse(&self.url).map_err(|_| PostgresError::Url)?;
-        if let Some((key, _)) = url.query_pairs().find(|(key, _)| !sqlx_reads(key)) {
+        if let Some(before) = url.query_pairs().position(|(key, _)| !sqlx_reads(&key)) {
             return Err(PostgresError::UrlParameter {
-                key: key.into_owned(),
+                position: before + 1,
             });
         }
         let options = PgConnectOptions::from_url(&url).map_err(|_| PostgresError::Url)?;
-        let options = if names_sslmode(&url) || options.get_socket().is_some() {
+        let options = if names_sslmode(&url) {
             options
         } else {
-            options.ssl_mode(PgSslMode::VerifyFull)
+            unnamed_sslmode(options)
         };
         // SQLx's chain-only verifier calls rustls's ambient-provider
         // builder, unlike verify-full's explicit-provider builder. Read
@@ -728,6 +755,22 @@ impl PostgresConfig {
 fn names_sslmode(url: &url::Url) -> bool {
     url.query_pairs()
         .any(|(key, _)| key == "sslmode" || key == "ssl-mode")
+}
+
+/// `options`, from a URL that names no `sslmode`, with janiform's TLS
+/// default: `verify-full` over TCP, and over a Unix socket the mode the
+/// options already have.
+///
+/// sqlx connects to a socket when the options name one, and also when
+/// their host starts with `/`: it leaves a directory from `PGHOST`, or one
+/// it found itself for a URL and an environment naming no host, in the
+/// host, where [`PgConnectOptions::get_socket`] does not show it.
+fn unnamed_sslmode(options: PgConnectOptions) -> PgConnectOptions {
+    if options.get_socket().is_some() || options.get_host().starts_with('/') {
+        options
+    } else {
+        options.ssl_mode(PgSslMode::VerifyFull)
+    }
 }
 
 /// The query parameters sqlx 0.9 reads, the arms of
@@ -1508,6 +1551,26 @@ mod tests {
         assert!(!matches!(socket.get_ssl_mode(), PgSslMode::VerifyFull));
     }
 
+    /// A socket directory `PGHOST` names is a Unix socket too. sqlx keeps
+    /// it as the host, as `host` does here, so the test sets no variable of
+    /// the process.
+    #[test]
+    fn a_socket_directory_kept_as_the_host_is_not_verified_in_full() {
+        let with_host = |host: &str| {
+            let options = PgConnectOptions::new_without_pgpass()
+                .host(host)
+                .ssl_mode(PgSslMode::Prefer);
+            assert!(options.get_socket().is_none(), "{host}");
+            unnamed_sslmode(options).get_ssl_mode()
+        };
+        let socket = with_host("/var/run/postgresql");
+        assert!(matches!(socket, PgSslMode::Prefer), "{socket:?}");
+        for host in ["db.test", "127.0.0.1", "::1", ""] {
+            let tcp = with_host(host);
+            assert!(matches!(tcp, PgSslMode::VerifyFull), "{host}: {tcp:?}");
+        }
+    }
+
     /// The query janiform reads for `sslmode` is the one sqlx reads: an
     /// `sslmode` in the fragment names none, so the URL is verified in
     /// full, and one whose key is percent-encoded is named.
@@ -1536,10 +1599,11 @@ mod tests {
     }
 
     /// A parameter sqlx does not read is refused before sqlx reads the
-    /// URL, so sqlx never logs its value; the refusal names the key and
-    /// not the value. The control shows the capture sees sqlx's `warn`.
+    /// URL, so sqlx never logs its value; the refusal gives its position,
+    /// and neither its name nor its value. The control shows the capture
+    /// sees sqlx's `warn`.
     #[test]
-    fn a_url_parameter_sqlx_does_not_read_is_refused_and_its_value_never_shown() {
+    fn a_url_parameter_sqlx_does_not_read_is_refused_and_never_shown() {
         let logged = Logged::default();
         let _guard = capture(&logged);
         let secret = "SYNTHETIC-SECRET";
@@ -1548,8 +1612,12 @@ mod tests {
             Ok(_) => panic!("a URL naming sslpassword was accepted"),
             Err(e) => e,
         };
+        assert!(
+            matches!(e, PostgresError::UrlParameter { position: 2 }),
+            "{e:?}"
+        );
         let shown = format!("{e} {e:?}");
-        assert!(shown.contains("sslpassword"), "{shown}");
+        assert!(!shown.contains("sslpassword"), "{shown}");
         assert!(!shown.contains(secret), "{shown}");
         let text = logged.text();
         assert!(!text.contains(secret), "{text}");
@@ -2056,6 +2124,111 @@ mod tests {
             .unwrap()
             .expect("the migrate that waited for the lock ran once it was free");
         config.grant_store().await.unwrap();
+    }
+
+    /// The wait for the migrate lock is not idle time: a `migrate` waits
+    /// for another past its own migrate timeout, though the idle bound is
+    /// set before the lock. A side connection holds the lock for 3 s, and
+    /// the migrate timeout is 2 s.
+    #[tokio::test]
+    async fn pg_migrate_waits_for_another_past_the_migrate_timeout() {
+        let url = pg_url();
+        let name = format!("jf_test_{:016x}", rand::random::<u64>());
+        let mut config = PostgresConfig::new(&url).with_schema(&name);
+        config.migrate_timeout = Duration::from_secs(2);
+        let mut side = PgConnection::connect(&url).await.unwrap();
+        let mut held = side.begin().await.unwrap();
+        sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
+            .bind(Schema::new(&name).unwrap().lock(b"migrate"))
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let waiting = tokio::spawn({
+            let config = config.clone();
+            async move { config.migrate().await }
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!waiting.is_finished(), "{:?}", waiting.await);
+        held.commit().await.unwrap();
+        waiting
+            .await
+            .unwrap()
+            .expect("the migrate that waited for the lock ran once it was free");
+        config.grant_store().await.unwrap();
+    }
+
+    /// `url` with a session default of `statement_timeout` at 500 ms, as a
+    /// role or a database can set one, checked on a connection of its own.
+    async fn pg_url_with_a_statement_timeout(url: &str) -> String {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let short = format!("{url}{sep}options=-c%20statement_timeout%3D500");
+        let mut raw = PgConnection::connect(&short).await.unwrap();
+        let shown: String =
+            sqlx::query_scalar("SELECT pg_catalog.current_setting('statement_timeout')")
+                .fetch_one(&mut raw)
+                .await
+                .unwrap();
+        assert_eq!(shown, "500ms");
+        short
+    }
+
+    /// A `migrate` waits for the migrate lock past a `statement_timeout`
+    /// the session starts with, and then runs. A side connection holds the
+    /// lock for three times that timeout.
+    #[tokio::test]
+    async fn pg_migrate_waits_for_another_past_the_session_s_statement_timeout() {
+        let url = pg_url();
+        let name = format!("jf_test_{:016x}", rand::random::<u64>());
+        let config =
+            PostgresConfig::new(pg_url_with_a_statement_timeout(&url).await).with_schema(&name);
+        let mut side = PgConnection::connect(&url).await.unwrap();
+        let mut held = side.begin().await.unwrap();
+        sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
+            .bind(Schema::new(&name).unwrap().lock(b"migrate"))
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let waiting = tokio::spawn({
+            let config = config.clone();
+            async move { config.migrate().await }
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!waiting.is_finished(), "{:?}", waiting.await);
+        held.commit().await.unwrap();
+        waiting
+            .await
+            .unwrap()
+            .expect("the migrate that waited for the lock ran once it was free");
+        config.grant_store().await.unwrap();
+    }
+
+    /// Holding the migrate lock, a statement of `migrate` runs past a
+    /// `statement_timeout` the session starts with. The statement is made
+    /// long by a side connection holding `schema_version` exclusively for
+    /// three times that timeout, under the 5 s lock timeout.
+    #[tokio::test]
+    async fn pg_a_migrate_statement_runs_past_the_session_s_statement_timeout() {
+        let url = pg_url();
+        let name = format!("jf_test_{:016x}", rand::random::<u64>());
+        let config =
+            PostgresConfig::new(pg_url_with_a_statement_timeout(&url).await).with_schema(&name);
+        config.migrate().await.unwrap();
+        let mut side = PgConnection::connect(&url).await.unwrap();
+        let mut held = side.begin().await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "LOCK TABLE \"{name}\".schema_version IN ACCESS EXCLUSIVE MODE"
+        )))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+        let waiting = tokio::spawn(async move { config.migrate().await });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!waiting.is_finished(), "{:?}", waiting.await);
+        held.commit().await.unwrap();
+        waiting
+            .await
+            .unwrap()
+            .expect("the statement ran to its end once the table was free");
     }
 
     /// Holding the migrate lock, a `migrate` transaction is ended by the

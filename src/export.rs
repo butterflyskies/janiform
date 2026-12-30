@@ -347,10 +347,11 @@ pub enum ImportError {
     /// was written.
     #[error("the export holds a count past what a shipped store keeps; nothing was written")]
     OutOfRange,
-    /// The store is not empty: its ring was written, or its export at the
-    /// import's `now` would answer something. Every import needs each of
-    /// the handle's ring, grant and session stores empty, whatever the
-    /// export holds. Nothing was written.
+    /// The store is not empty: its ring was written, or holds keys at
+    /// generation 0, or its export at the import's `now` would answer
+    /// something. Every import needs each of the handle's ring, grant and
+    /// session stores empty, whatever the export holds. Nothing was
+    /// written.
     #[error("the {0} store is not empty; nothing was written")]
     NotEmpty(ExportSection),
     /// A probe of the handle's policy store refused the export's set
@@ -671,17 +672,19 @@ impl Janiform {
     ///    checked whole when it was made ([`Export`]).
     /// 2. Each of the ring, grant and session stores this handle holds
     ///    must be empty, whatever the export holds: the ring at generation
-    ///    0, a store never written, and the grant and session stores'
-    ///    `export` at `now` answering nothing. Merging is not offered. The
-    ///    policy store is not read: its set is replaced whole.
+    ///    0 with no keys, a store never written, and the grant and session
+    ///    stores' `export` at `now` answering nothing. Merging is not
+    ///    offered. The policy store is not read: its set is replaced whole.
     /// 3. The policies are written first, through this handle's store, so
     ///    that its probes run against the set (ADR-0022 D97).
     /// 4. Then the grants, the sessions and the ring, each in one atomic
-    ///    step that checks again that its store is empty
-    ///    ([`crate::GrantStore::import`], [`crate::SessionStore::import`],
-    ///    and [`crate::SigningKeyStore::replace`] from generation 0). An
-    ///    export without seeds, or with an empty ring, writes no ring, and
-    ///    the target makes a key at its first issuance.
+    ///    step. The first two check again that their store is empty
+    ///    ([`crate::GrantStore::import`], [`crate::SessionStore::import`]).
+    ///    The ring's, [`crate::SigningKeyStore::replace`] from generation
+    ///    0, checks the generation alone, so it would replace keys another
+    ///    writer put there at generation 0 after step 2. An export without
+    ///    seeds, or with an empty ring, writes no ring, and the target
+    ///    makes a key at its first issuance.
     ///
     /// Before it returns, this handle's own copies take what was written,
     /// as after [`Janiform::rotate_signing_key`] and
@@ -797,7 +800,7 @@ impl Janiform {
         let read_at = self.clock.monotonic();
         if let Some(server) = server {
             let ring = server.keys.load().await.map_err(ImportError::KeyStore)?;
-            if ring.generation() != 0 {
+            if ring.generation() != 0 || !ring.keys().is_empty() {
                 return Err(ImportError::NotEmpty(ExportSection::SigningKeys));
             }
             let held = server
