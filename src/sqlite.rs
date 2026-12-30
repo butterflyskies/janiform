@@ -943,6 +943,16 @@ impl std::ops::DerefMut for Tx {
 }
 
 impl Tx {
+    /// Refuses `operation` when the connection is gone, with the reason
+    /// kept for it.
+    fn held(&self, operation: &'static str) -> Result<(), SqliteError> {
+        if self.guard.conn.is_some() {
+            return Ok(());
+        }
+        let why = self.guard.gone.unwrap_or(Gone::Closed);
+        Err(backend(operation, Fail::Gone(why)))
+    }
+
     /// `fail` named for the host, and the connection given up first when
     /// `fail` loses it: the store does not open another (ADR-0019 D79).
     fn fail(&mut self, operation: &'static str, fail: Fail) -> SqliteError {
@@ -1051,15 +1061,10 @@ impl Db {
             .await
             .map_err(|_| SqliteError::Deadline { operation })?;
         let mut tx = Tx { guard };
-        if tx.guard.conn.is_none() {
-            let why = tx.guard.gone.unwrap_or(Gone::Closed);
-            return Err(backend(operation, Fail::Gone(why)));
-        }
+        tx.held(operation)?;
         if tx.guard.open {
             tx.rollback().await;
-            if tx.guard.conn.is_none() {
-                return Err(backend(operation, Fail::Gone(Gone::Lost)));
-            }
+            tx.held(operation)?;
         }
         // Set before it is sent: a call dropped while `BEGIN` is in flight
         // leaves it set, and the next call's `ROLLBACK` finds out.

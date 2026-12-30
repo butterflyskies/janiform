@@ -6,7 +6,8 @@
 //! disk injected with `max_page_count`, leaves the store as it was and
 //! answers `Backend`, never `Conflict`, with no value of the call in the
 //! error or the log (invariants 53, 54); a call dropped mid-transaction is
-//! rolled back before the next; a call that fails on an I/O code leaves
+//! rolled back before the next, which answers `connection lost` when that
+//! rollback fails; a call that fails on an I/O code leaves
 //! every later call `connection lost` (D79); a stored ring, grant state
 //! or subject generation that does not decode is an error, never an
 //! answer (53); a replaced
@@ -476,6 +477,22 @@ extern "C" {
         >,
         context: *mut c_void,
     ) -> c_int;
+
+    /// As above (<https://sqlite.org/c3ref/set_authorizer.html>).
+    fn sqlite3_set_authorizer(
+        db: *mut c_void,
+        callback: Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                c_int,
+                *const c_char,
+                *const c_char,
+                *const c_char,
+                *const c_char,
+            ) -> c_int,
+        >,
+        context: *mut c_void,
+    ) -> c_int;
 }
 
 /// Keeps each statement's text in [`SEEN`]. The mutex's one critical
@@ -928,6 +945,35 @@ async fn an_import_failing_part_way_on_a_full_disk_leaves_the_store_empty() {
     store.close().await.unwrap();
 }
 
+/// Drops a call on `store` once its first write has landed, mid-transaction,
+/// which leaves the transaction marked open.
+async fn drop_mid_transaction(store: &SqliteStore) {
+    let (wrote, written) = tokio::sync::oneshot::channel();
+    let call = store.db.transact("dropped", |mut tx| async move {
+        let r: Result<(), Fail> = async {
+            let done = sqlx::query("INSERT INTO consents (key, scope) VALUES ($1, '[]')")
+                .bind(&b"dropped-key"[..])
+                .execute(&mut *tx)
+                .await?;
+            let _ = wrote.send(done.rows_affected());
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+        .await;
+        (tx, r)
+    });
+    let rows = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            answer = call => panic!("the call answered: {answer:?}"),
+            rows = written => rows.expect("the write failed"),
+        }
+    })
+    .await
+    .expect("the write never finished");
+    assert_eq!(rows, 1, "the write changed no row");
+    assert!(store.db.state.lock().await.open, "left marked open");
+}
+
 /// A call whose future is dropped after its first write, mid-transaction,
 /// leaves the transaction marked open; the next call rolls it back before
 /// its own `BEGIN`, so nothing it wrote is kept (invariant 53).
@@ -935,26 +981,9 @@ async fn an_import_failing_part_way_on_a_full_disk_leaves_the_store_empty() {
 async fn a_call_dropped_mid_transaction_is_rolled_back_before_the_next() {
     let dir = Scratch::new();
     let store = SqliteConfig::new(dir.file()).open().await.unwrap();
-    let db = store.db.clone();
-    let dropped = tokio::time::timeout(
-        Duration::from_millis(200),
-        db.transact("dropped", |mut tx| async move {
-            let r: Result<(), Fail> = async {
-                sqlx::query("INSERT INTO consents (key, scope) VALUES ($1, '[]')")
-                    .bind(&b"dropped-key"[..])
-                    .execute(&mut *tx)
-                    .await?;
-                std::future::pending::<()>().await;
-                Ok(())
-            }
-            .await;
-            (tx, r)
-        }),
-    )
-    .await;
-    assert!(dropped.is_err(), "the call answered: {dropped:?}");
-    assert!(store.db.state.lock().await.open, "left marked open");
-    let rows: i64 = db
+    drop_mid_transaction(&store).await;
+    let rows: i64 = store
+        .db
         .transact("count", |mut tx| async move {
             let r = sqlx::query_scalar("SELECT count(*) FROM consents")
                 .fetch_one(&mut *tx)
@@ -967,6 +996,74 @@ async fn a_call_dropped_mid_transaction_is_rolled_back_before_the_next() {
     assert_eq!(rows, 0, "the dropped call's write was kept");
     assert!(!store.db.state.lock().await.open);
     store.close().await.unwrap();
+}
+
+/// `SQLITE_TRANSACTION`: the statement being prepared is a `BEGIN`,
+/// `COMMIT` or `ROLLBACK`, and the callback's third argument says which.
+const SQLITE_TRANSACTION: c_int = 22;
+
+/// Denies every `ROLLBACK` and allows all else.
+unsafe extern "C" fn deny_rollback(
+    _context: *mut c_void,
+    action: c_int,
+    which: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+) -> c_int {
+    // SAFETY: `which` is not null, and for SQLITE_TRANSACTION it is the
+    // statement's name, NUL-terminated, valid for the call.
+    let denied = action == SQLITE_TRANSACTION
+        && !which.is_null()
+        && unsafe { CStr::from_ptr(which) }.to_bytes() == b"ROLLBACK";
+    // SQLITE_DENY is 1, SQLITE_OK 0.
+    c_int::from(denied)
+}
+
+/// Makes SQLite refuse every `ROLLBACK` on `store`'s connection from now
+/// on, with `SQLITE_AUTH`.
+async fn refuse_rollback(store: &SqliteStore) {
+    let mut state = store.db.state.lock().await;
+    let conn = state.conn.as_mut().expect("the store is open");
+    let mut handle = conn.lock_handle().await.unwrap();
+    let db = handle.as_raw_handle().as_ptr().cast::<c_void>();
+    // SAFETY: the handle is locked out from the worker thread while it is
+    // held, `deny_rollback` has the signature SQLite calls, and it needs
+    // no context.
+    let rc = unsafe { sqlite3_set_authorizer(db, Some(deny_rollback), std::ptr::null_mut()) };
+    assert_eq!(rc, 0, "sqlite3_set_authorizer");
+}
+
+/// When the rollback of a dropped call's transaction fails, the call that
+/// ran it answers `connection lost`, never `closed`: the host closed
+/// nothing (ADR-0019 D79). The connection is still held when that call
+/// begins, so it is the rollback that gives it up.
+#[tokio::test]
+async fn a_call_whose_rollback_of_a_dropped_one_fails_answers_connection_lost() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    drop_mid_transaction(&store).await;
+    refuse_rollback(&store).await;
+    {
+        let state = store.db.state.lock().await;
+        assert!(state.conn.is_some() && state.open && state.gone.is_none());
+    }
+    let e = store
+        .db
+        .transact("next", |tx| async move { (tx, Ok(())) })
+        .await
+        .expect_err("a failed rollback is an error, not an answer");
+    assert!(
+        matches!(
+            e,
+            SqliteError::Backend {
+                operation: "next",
+                code: SqliteCode::ConnectionLost,
+            }
+        ),
+        "{e:?}"
+    );
+    assert!(store.db.state.lock().await.conn.is_none());
 }
 
 /// Every field of every event this thread's subscriber sees, as text.
