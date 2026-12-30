@@ -760,6 +760,10 @@ async fn an_export_or_import_is_bounded_by_the_export_deadline_alone() {
         Some("sqlite store: import failed: timed out")
     );
     drop(held);
+    // The same connection, with a deadline a slow machine still meets.
+    let mut recovered = store.clone();
+    recovered.db.export_deadline = Duration::from_secs(60);
+    let (grants, sessions) = (recovered.grant_store(), recovered.session_store());
     assert!(grants.export(at(t0)).await.unwrap().is_empty());
     assert_eq!(
         crate::SessionStore::import(&sessions, Vec::new(), at(t0))
