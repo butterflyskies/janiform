@@ -158,6 +158,39 @@ pinned by example tests. See `tests/session_model.rs` and
 The maintainer reviews pull requests and merges them. Expect review
 comments to be addressed with further commits on the same branch.
 
+## Publishing janiform
+
+Forgejo is the source of truth. Its mirror pushes release tags to
+`butterflyskies/janiform` on GitHub, where [release.yml](.github/workflows/release.yml)
+publishes to crates.io. Version `0.1.0` is already published. Do not
+recreate its tag or try to publish it again.
+
+Before the next release, the owners set up both sides:
+
+1. Protect `main` and release tags on Forgejo and GitHub. Limit creation of
+   `v*` tags to release maintainers on Forgejo and the mirror on GitHub.
+   Prevent moving or deleting them. Check that the mirror sends tags and
+   that its pushes trigger GitHub Actions.
+2. In GitHub's repository settings, create the `release` environment.
+   Allow deployments only from tags matching `v*`, not branches. Review
+   changes to the workflow on Forgejo: the tagged commit supplies it.
+3. In the settings for `janiform` on crates.io, add a
+   [trusted publisher](https://crates.io/docs/trusted-publishing) for
+   GitHub Actions: owner `butterflyskies`, repository `janiform`, workflow
+   filename `release.yml`, environment `release`. No API token secret is needed.
+
+Review the release on Forgejo, including the workflow, the new version
+in `Cargo.toml`, its lockfile and the changelog. After the reviewed change
+merges and CI passes, check that GitHub has the same commit on `main`.
+
+Creating the protected `vX.Y.Z` tag on that commit in Forgejo is the
+release decision. Match the manifest version exactly. The mirrored tag
+starts a read-only check and a locked dry run. Publishing then proceeds
+automatically, without a second approval on GitHub. The publish job
+rechecks the tag and ancestry and uses a short-lived crates.io token
+without rebuilding. Both jobs use Rust 1.98.0. Check the published version
+on crates.io before retrying a failed run.
+
 ## Licensing of contributions
 
 janiform is licensed under either of
