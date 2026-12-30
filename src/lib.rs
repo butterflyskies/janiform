@@ -58,6 +58,12 @@
 //! [guide-host]: https://github.com/butterflyskies/janiform/blob/v0.1.0/docs/authorization-server.md#host-facing-surface
 //! [guide-flows]: https://github.com/butterflyskies/janiform/blob/v0.1.0/docs/authorization-server.md#request-flows
 //!
+//! # Platforms
+//!
+//! Janiform is built and tested on Linux. Native Windows is not supported
+//! yet (#238): the `sqlite` feature, on by default, uses Unix file
+//! permissions. On Windows, use WSL; it has not been tested there.
+//!
 //! # Decision numbers
 //!
 //! A `Dn` in these docs and in comments (D14, D19a) names a design

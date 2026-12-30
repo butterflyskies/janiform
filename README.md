@@ -321,6 +321,10 @@ logins and authorizations) sit behind traits, and janiform ships each in
 memory, in an embedded SQLite file behind `sqlite`, and on Postgres
 behind `postgres` (ADR-0021 D90, ADR-0024).
 
+**Platforms:** janiform is built and tested on Linux. Native Windows is
+not supported yet (#238): the `sqlite` feature, on by default, uses Unix
+file permissions. On Windows, use WSL; it has not been tested there.
+
 The repository is public at
 [github.com/butterflyskies/janiform](https://github.com/butterflyskies/janiform).
 
