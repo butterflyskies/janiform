@@ -466,7 +466,8 @@ The first public release, on crates.io.
   `GrantStore` and a `SigningKeyStore` on Postgres, built on sqlx. A host
   gives a URL to `PostgresConfig::new(url)`, and janiform builds and owns
   each store's pool and its TLS: a URL that names no `sslmode` is
-  connected `verify-full`, and one whose query names a parameter sqlx
+  connected `verify-full`, except over a Unix socket, whether the URL,
+  `PGHOST` or sqlx's default names it, and one whose query names a parameter sqlx
   does not read is refused (`PostgresError::UrlParameter`, naming the
   parameter, never its value). Where the URL leaves a field out, sqlx
   fills it from the `PG*` environment variables and `~/.pgpass`, as libpq

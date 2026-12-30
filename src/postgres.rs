@@ -185,7 +185,9 @@ const ATTEMPTS: usize = 3;
 /// whatever `PGSSLMODE` says: the server's certificate is checked against
 /// the platform's roots, and any root the URL's `sslrootcert` or
 /// `PGSSLROOTCERT` names, and against the host name. A Unix socket gets
-/// `PGSSLMODE`'s mode, or `prefer`. A URL that names `sslmode` gets what
+/// `PGSSLMODE`'s mode, or `prefer`, whether the URL names its directory,
+/// `PGHOST` does, or neither names a host and sqlx finds one where
+/// Postgres puts it by default. A URL that names `sslmode` gets what
 /// it names, `disable` included, except that effective `verify-ca` needs
 /// a rustls provider already installed by the host. Without one,
 /// [`PostgresError::VerifyCaProviderMissing`] is returned before any
@@ -678,10 +680,10 @@ impl PostgresConfig {
             });
         }
         let options = PgConnectOptions::from_url(&url).map_err(|_| PostgresError::Url)?;
-        let options = if names_sslmode(&url) || options.get_socket().is_some() {
+        let options = if names_sslmode(&url) {
             options
         } else {
-            options.ssl_mode(PgSslMode::VerifyFull)
+            unnamed_sslmode(options)
         };
         // SQLx's chain-only verifier calls rustls's ambient-provider
         // builder, unlike verify-full's explicit-provider builder. Read
@@ -739,6 +741,22 @@ impl PostgresConfig {
 fn names_sslmode(url: &url::Url) -> bool {
     url.query_pairs()
         .any(|(key, _)| key == "sslmode" || key == "ssl-mode")
+}
+
+/// `options`, from a URL that names no `sslmode`, with janiform's TLS
+/// default: `verify-full` over TCP, and over a Unix socket the mode the
+/// options already have.
+///
+/// sqlx connects to a socket when the options name one, and also when
+/// their host starts with `/`: it leaves a directory from `PGHOST`, or one
+/// it found itself for a URL and an environment naming no host, in the
+/// host, where [`PgConnectOptions::get_socket`] does not show it.
+fn unnamed_sslmode(options: PgConnectOptions) -> PgConnectOptions {
+    if options.get_socket().is_some() || options.get_host().starts_with('/') {
+        options
+    } else {
+        options.ssl_mode(PgSslMode::VerifyFull)
+    }
 }
 
 /// The query parameters sqlx 0.9 reads, the arms of
@@ -1517,6 +1535,26 @@ mod tests {
             .unwrap();
         assert!(socket.get_socket().is_some());
         assert!(!matches!(socket.get_ssl_mode(), PgSslMode::VerifyFull));
+    }
+
+    /// A socket directory `PGHOST` names is a Unix socket too. sqlx keeps
+    /// it as the host, as `host` does here, so the test sets no variable of
+    /// the process.
+    #[test]
+    fn a_socket_directory_kept_as_the_host_is_not_verified_in_full() {
+        let with_host = |host: &str| {
+            let options = PgConnectOptions::new_without_pgpass()
+                .host(host)
+                .ssl_mode(PgSslMode::Prefer);
+            assert!(options.get_socket().is_none(), "{host}");
+            unnamed_sslmode(options).get_ssl_mode()
+        };
+        let socket = with_host("/var/run/postgresql");
+        assert!(matches!(socket, PgSslMode::Prefer), "{socket:?}");
+        for host in ["db.test", "127.0.0.1", "::1", ""] {
+            let tcp = with_host(host);
+            assert!(matches!(tcp, PgSslMode::VerifyFull), "{host}: {tcp:?}");
+        }
     }
 
     /// The query janiform reads for `sslmode` is the one sqlx reads: an
