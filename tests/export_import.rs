@@ -1009,6 +1009,36 @@ async fn a_target_holding_keys_at_generation_0_refuses_the_import() {
     assert_clean(&src, &collect, &[text(&err, &err)]).await;
 }
 
+/// A target whose signing key store was written and holds no key is not
+/// empty either: its generation is past 0, so the import's compare-and-set
+/// would conflict after other stores were written. It is refused before any
+/// write, and every store is as it was.
+#[tokio::test]
+async fn a_target_written_to_and_holding_no_keys_refuses_the_import() {
+    let collect = Collect::default();
+    let _guard = install(&collect);
+    let src = source(AuditMode::DiagnosticOnly).await;
+    let export = src
+        .s
+        .h
+        .jf
+        .export(&JOB, ExportScope::default().with_signing_key_seeds())
+        .await
+        .unwrap();
+    let t = target(&src, memory_stores(), AuditMode::DiagnosticOnly).await;
+    let held: KeyRing = serde_json::from_value(json!({"generation": 1, "keys": []})).unwrap();
+    t.keys.replace(0, held.clone()).await.unwrap();
+    let before = state(&t).await;
+    assert_eq!(before.ring, held);
+    let err = t.h.jf.import(&JOB, export).await.unwrap_err();
+    assert!(
+        matches!(err, ImportError::NotEmpty(ExportSection::SigningKeys)),
+        "{err:?}"
+    );
+    assert_eq!(state(&t).await, before);
+    assert_clean(&src, &collect, &[text(&err, &err)]).await;
+}
+
 /// A signing key store holding keys at generation 0, which its own
 /// deserialization lets in, is refused at export as `UnwrittenRing`, no
 /// export is made and the refusal is audited; `decode` refuses such a ring
