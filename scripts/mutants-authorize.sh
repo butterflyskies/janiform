@@ -211,7 +211,7 @@ mutant() {
 # 11, a replayed code answered invalid_grant without revoking the grant
 # the first redemption reserved.
 mutant 11-no-revoke token.rs \
-    '/let entry = grants\.revoke_grant(&first, now)\.await\.map_err(store)?;/{N;s#let entry = grants\.revoke_grant(&first, now)\.await\.map_err(store)?;\n *e\.server\.revocations\.add_all(entry, now);#let _ = (\&first, now);#;}' \
+    '/^            let entry = grants$/{N;/revoke_grant(&first, now)$/{N;N;N;s#let entry = grants\n.*\n *e\.server\.revocations\.add_all(entry, now);$#let _ = (\&first, now);#;};}' \
     code_replay authorize_model
 
 # 11, activate_grant's Revoked ignored: the token is issued anyway.
@@ -232,7 +232,7 @@ mutant 11-store-activate grants.rs \
 
 # D48, a check after the take that refuses leaves the grant Pending.
 mutant d48-check token.rs \
-    '/if let Err(refused) = after_take(p, &id, &rec, now) {/{n;s#abandon(e, &grant)\.await;#let _ = \&grant;#;}' \
+    '/if let Err(refused) = after_take(p, &id, &e.server.upstream, &rec, now) {/{n;s#abandon(e, &grant)\.await;#let _ = \&grant;#;}' \
     code_abandon
 
 # D48, a rejected Token write leaves the grant Pending.
@@ -242,7 +242,7 @@ mutant d48-reject token.rs \
 
 # D48, an issuance that fails after activation leaves the grant Active.
 mutant d48-issue token.rs \
-    '/"access token could not be issued"/,/let decision/s#abandon(&e, grant)\.await;#let _ = grant;#' \
+    '/^            issue_failed(&err);$/,/let decision/s#abandon(&e, grant)\.await;#let _ = grant;#' \
     code_abandon
 
 # ----- 12 (tier 1, expiry and validation) -----
@@ -519,7 +519,7 @@ mutant store-error-put-ignored consent.rs \
 # A store error at the take answered invalid_grant (ADR-0012: errors are
 # not answers).
 mutant store-error-take-refused token.rs \
-    's#Err(err) => return Err(store(err)),#Err(_) => return Err(Refused::InvalidGrant("invalid_grant").into()),#' \
+    's#Err(err) => return Err(store_failure("take_code")(err)),#Err(_) => return Err(Refused::InvalidGrant("invalid_grant").into()),#' \
     code_flow_limits
 
 # A parameter given twice at /authorize let through.
@@ -534,7 +534,7 @@ mutant pub-secret token.rs \
 
 # A public client's Authorization header let through.
 mutant pub-auth-header token.rs \
-    's#if headers\.contains_key(header::AUTHORIZATION) {#if false {#' \
+    '/^fn public_client/,/^}$/s#refuse_authorization(headers)?;#let _ = headers;#' \
     token_code
 
 # A public client's redemption not charged to the issuance limit (D35).
@@ -682,12 +682,12 @@ mutant rt-jf-idp-external bearer.rs \
 
 # The scope check reverted to an exact match (fails on admin).
 mutant rt-scope-exact bearer.rs \
-    's#scopes\.satisfies(&names, &\[required\.as_str()\])#names.contains(\&required.as_str())#' \
+    's#if !granted\.contains(required) {#if !self::listed(valid.scope.as_ref()).contains(\&required.as_str()) {#' \
     lib:issuer::round_trip
 
 # Any non-empty scope taken as satisfying (fails on calendar:read).
 mutant rt-scope-any bearer.rs \
-    's#scopes\.satisfies(&names, &\[required\.as_str()\])#!names.is_empty()#' \
+    's#if !granted\.contains(required) {#if !(match \&self.mode { Mode::External => granted.contains(required), Mode::Own { .. } => !self::listed(valid.scope.as_ref()).is_empty() }) {#' \
     lib:issuer::round_trip
 
 # An own token may have any `alg` at all.
