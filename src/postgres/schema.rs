@@ -1,4 +1,4 @@
-//! Janiform's schema, versions 1 to 5 (#25 increment 6, the maintainer's
+//! Janiform's schema, versions 1 to 6 (#25 increment 6, the maintainer's
 //! O4; #108, #122, ADR-0021 D90; ADR-0024; #156).
 //! `$S` is the quoted schema name. [`VERSIONS`] lists every version with
 //! its floor and its statements; [`super::PostgresConfig::migrate`] runs

@@ -561,7 +561,7 @@ src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   src/postgres/ holds PostgresGrantStore, PostgresSigningKeyStore,
                   PostgresSessionStore, PostgresPolicyStore, PostgresPendingStore
                   (the database's now(); a ManualClock only under cfg(test)) and
-                  the schema, versions 1 to 5 (ADR-0012, ADR-0021 D90, ADR-0024)
+                  the schema, versions 1 to 6 (ADR-0012, ADR-0021 D90, ADR-0024)
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   instants as seconds and nanoseconds, keys as SHA-256 digests
                   (grants::digest::key),
@@ -577,7 +577,7 @@ src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-00
                   transaction per call (Db::transact); src/sqlite/ holds
                   SqliteGrantStore, SqliteSigningKeyStore, SqliteSessionStore,
                   SqlitePolicyStore, SqlitePendingStore (the machine's clock; a
-                  ManualClock only under cfg(test)), the schema, versions 1 to 5,
+                  ManualClock only under cfg(test)), the schema, versions 1 to 6,
                   and the unit tests that need the crate's insides
 src/token.rs      the authorization server's routes for compose(), built through
                   a route table of cookie-free and cookie routes (D45): /token

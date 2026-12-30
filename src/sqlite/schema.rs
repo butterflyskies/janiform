@@ -1,4 +1,4 @@
-//! The SQLite store's schema, versions 1 to 5 (#72, #108, #122, #153,
+//! The SQLite store's schema, versions 1 to 6 (#72, #108, #122, #153,
 //! #156; ADR-0019, ADR-0021 D90, D91, ADR-0024).
 //! [`VERSIONS`] lists every version with its floor and its statements; a
 //! file that does not exist yet is given every version when it first

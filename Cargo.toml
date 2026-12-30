@@ -7,6 +7,10 @@ description = "Janiform — embedded identity, sessions, policy and audit for Ru
 repository = "https://github.com/butterflyskies/janiform"
 rust-version = "1.95"
 
+# docs.rs builds the default features only, and `postgres` is not one.
+[package.metadata.docs.rs]
+features = ["postgres"]
+
 [dependencies]
 http = "1"
 thiserror = "2"
