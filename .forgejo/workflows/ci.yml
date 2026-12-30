@@ -166,6 +166,13 @@ jobs:
             fi
           done
 
+      # nextest runs no doc tests, and some rules are held by one alone:
+      # what a host must not be able to write is a `compile_fail` example.
+      # Each doc test is a link of its own, so their number at once is held
+      # to that of the build jobs.
+      - name: Test the documentation examples
+        run: cargo test --workspace --doc --no-fail-fast --features postgres,sqlite -- --test-threads=2
+
       - name: Audit dependencies
         uses: https://github.com/EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:

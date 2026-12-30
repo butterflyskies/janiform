@@ -135,6 +135,14 @@ struct Inner {
     authorize_queries: Mutex<Vec<String>>,
     /// The discovery document's `claims_supported`, or none.
     claims_supported: Mutex<Option<Vec<String>>>,
+    /// The discovery document's `code_challenge_methods_supported`.
+    pkce_methods: Mutex<Vec<String>>,
+    /// The path answered with a redirect, if any ([`FakeIdp::move_away`]).
+    moved: Mutex<Option<&'static str>>,
+    /// The redirects answered there.
+    redirected: AtomicUsize,
+    /// Requests that followed such a redirect.
+    followed: AtomicUsize,
 }
 
 pub struct FakeIdp {
@@ -193,12 +201,23 @@ impl FakeIdp {
             subject: Mutex::new(SUBJECT.to_string()),
             authorize_queries: Mutex::new(Vec::new()),
             claims_supported: Mutex::new(None),
+            pkce_methods: Mutex::new(vec!["S256".to_string()]),
+            moved: Mutex::new(None),
+            redirected: AtomicUsize::new(0),
+            followed: AtomicUsize::new(0),
         });
-        let app = Router::new()
+        let endpoints = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
             .route("/jwks", get(jwks))
             .route("/authorize", get(authorize))
-            .route("/token", post(token))
+            .route("/token", post(token));
+        let app = endpoints
+            .clone()
+            .nest("/moved", endpoints)
+            .layer(axum::middleware::from_fn_with_state(
+                inner.clone(),
+                redirect,
+            ))
             .with_state(inner.clone());
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -236,6 +255,12 @@ impl FakeIdp {
     pub fn set_claims_supported(&self, claims: Option<&[&str]>) {
         *self.inner.claims_supported.lock().unwrap() =
             claims.map(|c| c.iter().map(|s| s.to_string()).collect());
+    }
+
+    /// Makes the discovery document list `methods` as its PKCE methods
+    /// (`S256` at first), from now on.
+    pub fn set_pkce_methods(&self, methods: &[&str]) {
+        *self.inner.pkce_methods.lock().unwrap() = methods.iter().map(|s| s.to_string()).collect();
     }
 
     /// Makes ID tokens name `subject` from now on ([`SUBJECT`] at first).
@@ -356,12 +381,31 @@ impl FakeIdp {
         format!("{input}.{}", b64(&sig))
     }
 
-    /// How many requests `/jwks` has received, including discovery's.
+    /// Makes `path` answer 307, which keeps the method and the body, from
+    /// now on: to a twin of it that answers as `path` did.
+    pub fn move_away(&self, path: &'static str) {
+        *self.inner.moved.lock().unwrap() = Some(path);
+    }
+
+    /// How many requests [`FakeIdp::move_away`] has answered with a redirect.
+    pub fn redirected(&self) -> usize {
+        self.inner.redirected.load(Ordering::SeqCst)
+    }
+
+    /// How many requests followed a redirect of [`FakeIdp::move_away`].
+    pub fn followed(&self) -> usize {
+        self.inner.followed.load(Ordering::SeqCst)
+    }
+
+    /// How many requests have reached the handler of `/jwks`, including
+    /// discovery's. One that [`FakeIdp::move_away`] redirects does not.
     pub fn jwks_requests(&self) -> usize {
         self.inner.jwks_requests.load(Ordering::SeqCst)
     }
 
-    /// Every token-endpoint call, including rejected code replays.
+    /// Every call that reached the token endpoint's handler, including
+    /// rejected code replays. One that [`FakeIdp::move_away`] redirects
+    /// does not.
     pub fn token_requests(&self) -> usize {
         self.inner.token_requests.load(Ordering::SeqCst)
     }
@@ -411,6 +455,22 @@ impl Drop for FakeIdp {
     }
 }
 
+async fn redirect(
+    State(idp): State<Arc<Inner>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = request.uri().path().to_string();
+    if path.starts_with("/moved/") {
+        idp.followed.fetch_add(1, Ordering::SeqCst);
+    }
+    if *idp.moved.lock().unwrap() == Some(path.as_str()) {
+        idp.redirected.fetch_add(1, Ordering::SeqCst);
+        return Redirect::temporary(&format!("/moved{path}")).into_response();
+    }
+    next.run(request).await
+}
+
 async fn discovery(State(idp): State<Arc<Inner>>) -> impl IntoResponse {
     let i = &idp.issuer;
     let mut doc = json!({
@@ -421,7 +481,7 @@ async fn discovery(State(idp): State<Arc<Inner>>) -> impl IntoResponse {
         "response_types_supported": ["code"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["EdDSA", "HS256"],
-        "code_challenge_methods_supported": ["S256"],
+        "code_challenge_methods_supported": *idp.pkce_methods.lock().unwrap(),
     });
     if let Some(claims) = idp.claims_supported.lock().unwrap().clone() {
         doc["claims_supported"] = json!(claims);
