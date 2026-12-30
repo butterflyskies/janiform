@@ -410,8 +410,8 @@ here weakens what a refusal, a forged logout or a full table may change.
     own, so a dropped request does not stop it. The fetched set replaces the
     cached one. Verification is retried once, refusals keep
     `id_token_invalid`, and the refetch's `tracing` event (`info`, or `warn`
-    when it fails) carries the outcome and key counts, never a key id. It is
-    not an audit point (`src/jwks.rs`; `tests/oidc_jwks_refresh.rs`).
+    when it fails) carries the outcome, key counts and why it failed, never a
+    key id. It is not an audit point (`src/jwks.rs`; `tests/oidc_jwks_refresh.rs`).
 
 ### 2.7 Bearer access tokens (ADR-0010)
 

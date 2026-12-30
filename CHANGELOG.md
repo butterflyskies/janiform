@@ -6,6 +6,12 @@ release has to change.
 
 ## Unreleased
 
+### Added
+
+- The `warn` event for a failed fetch of a provider's keys, "signing key set
+  refetched", says why in a new field, `error` (#317). It never quotes the
+  provider's answer. The `debug` event "signing key set fetch failed" is gone.
+
 ## 0.1.0
 
 The first public release, on crates.io.

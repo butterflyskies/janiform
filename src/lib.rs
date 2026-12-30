@@ -1095,6 +1095,11 @@ impl Janiform {
     /// if its request is dropped. Each resource server has its own keys:
     /// calling this again does not refresh one already built.
     ///
+    /// These waits come before a token's signature is checked, so anyone who
+    /// can send a well-formed token can be made to wait, and janiform does
+    /// not limit how many requests wait at once. A host that needs a limit
+    /// sets its own, such as a concurrency limit outside this layer.
+    ///
     /// Inside the layer, [`require_principal`] and the [`VerifiedPrincipal`]
     /// extractor refuse a request it did not authenticate with a
     /// `WWW-Authenticate: Bearer` challenge naming
