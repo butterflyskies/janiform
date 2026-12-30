@@ -468,13 +468,18 @@ impl PostgresConfig {
     /// start. A schema at this version or a later one is left as it is,
     /// so a second call changes nothing. It never drops or rewrites data.
     /// Concurrent calls, and a store creating an empty schema, are
-    /// serialized by an advisory lock, which a call waits for with no lock
-    /// timeout: the second waits until the first is done. The lock timeout
-    /// bounds every other lock it takes.
+    /// serialized by an advisory lock, which `migrate` waits for with no
+    /// timeout, whatever `lock_timeout`, `statement_timeout` or
+    /// `transaction_timeout` the role or the database sets: the second
+    /// waits until the first is done. (A store waits for it under its own
+    /// timeouts, as in any call.) The lock timeout bounds every other lock
+    /// `migrate` takes.
     /// Once it holds the lock, each transaction is bounded by the server
     /// at 10 minutes, open or idle between statements
     /// (`transaction_timeout`, `idle_in_transaction_session_timeout`), so a
-    /// `migrate` whose client has gone frees the lock for the next one.
+    /// `migrate` whose client has gone frees the lock for the next one. No
+    /// statement has a bound of its own: neither the role's
+    /// `statement_timeout` nor the store's applies.
     ///
     /// # Errors
     ///
@@ -506,11 +511,17 @@ impl PostgresConfig {
             // The advisory lock before the lock timeout, and with none:
             // a second `migrate` waits for the first however long it
             // runs, as the doc says, whatever the session's default. Nor
-            // does a session's own `transaction_timeout` end the wait.
-            sqlx::raw_sql("SET LOCAL lock_timeout = 0; SET LOCAL transaction_timeout = 0")
-                .execute(&mut *tx)
-                .await
-                .map_err(fail)?;
+            // does a session's own `transaction_timeout` or
+            // `statement_timeout` end the wait. The last stays off: a
+            // version's statement may be long, and once the lock is held
+            // the transaction's bound covers it.
+            sqlx::raw_sql(
+                "SET LOCAL lock_timeout = 0; SET LOCAL transaction_timeout = 0; \
+                 SET LOCAL statement_timeout = 0",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
             sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
                 .bind(schema.lock(b"migrate"))
                 .execute(&mut *tx)
@@ -2056,6 +2067,80 @@ mod tests {
             .unwrap()
             .expect("the migrate that waited for the lock ran once it was free");
         config.grant_store().await.unwrap();
+    }
+
+    /// `url` with a session default of `statement_timeout` at 500 ms, as a
+    /// role or a database can set one, checked on a connection of its own.
+    async fn pg_url_with_a_statement_timeout(url: &str) -> String {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let short = format!("{url}{sep}options=-c%20statement_timeout%3D500");
+        let mut raw = PgConnection::connect(&short).await.unwrap();
+        let shown: String =
+            sqlx::query_scalar("SELECT pg_catalog.current_setting('statement_timeout')")
+                .fetch_one(&mut raw)
+                .await
+                .unwrap();
+        assert_eq!(shown, "500ms");
+        short
+    }
+
+    /// A `migrate` waits for the migrate lock past a `statement_timeout`
+    /// the session starts with, and then runs. A side connection holds the
+    /// lock for three times that timeout.
+    #[tokio::test]
+    async fn pg_migrate_waits_for_another_past_the_session_s_statement_timeout() {
+        let url = pg_url();
+        let name = format!("jf_test_{:016x}", rand::random::<u64>());
+        let config =
+            PostgresConfig::new(pg_url_with_a_statement_timeout(&url).await).with_schema(&name);
+        let mut side = PgConnection::connect(&url).await.unwrap();
+        let mut held = side.begin().await.unwrap();
+        sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
+            .bind(Schema::new(&name).unwrap().lock(b"migrate"))
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let waiting = tokio::spawn({
+            let config = config.clone();
+            async move { config.migrate().await }
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!waiting.is_finished(), "{:?}", waiting.await);
+        held.commit().await.unwrap();
+        waiting
+            .await
+            .unwrap()
+            .expect("the migrate that waited for the lock ran once it was free");
+        config.grant_store().await.unwrap();
+    }
+
+    /// Holding the migrate lock, a statement of `migrate` runs past a
+    /// `statement_timeout` the session starts with. The statement is made
+    /// long by a side connection holding `schema_version` exclusively for
+    /// three times that timeout, under the 5 s lock timeout.
+    #[tokio::test]
+    async fn pg_a_migrate_statement_runs_past_the_session_s_statement_timeout() {
+        let url = pg_url();
+        let name = format!("jf_test_{:016x}", rand::random::<u64>());
+        let config =
+            PostgresConfig::new(pg_url_with_a_statement_timeout(&url).await).with_schema(&name);
+        config.migrate().await.unwrap();
+        let mut side = PgConnection::connect(&url).await.unwrap();
+        let mut held = side.begin().await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "LOCK TABLE \"{name}\".schema_version IN ACCESS EXCLUSIVE MODE"
+        )))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+        let waiting = tokio::spawn(async move { config.migrate().await });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!waiting.is_finished(), "{:?}", waiting.await);
+        held.commit().await.unwrap();
+        waiting
+            .await
+            .unwrap()
+            .expect("the statement ran to its end once the table was free");
     }
 
     /// Holding the migrate lock, a `migrate` transaction is ended by the
