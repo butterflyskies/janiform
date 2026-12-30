@@ -29,6 +29,7 @@ use cedar_policy::{
 };
 use serde_json::{json, Map, Value};
 
+use super::position::{self, Located, Operator, Position};
 use super::{PolicyError, PRINCIPAL_SCHEMA};
 use crate::check::PRINCIPAL_TYPE;
 
@@ -36,19 +37,28 @@ use crate::check::PRINCIPAL_TYPE;
 pub(super) fn answerable(
     set: &PolicySet,
     schema: &Schema,
+    policy_src: &str,
     schema_src: &str,
 ) -> Result<(), PolicyError> {
     let mut policies: Vec<&Policy> = set.policies().collect();
     policies.sort_by_key(|p| position(p.id()));
+    let located = position::policies(policy_src);
     let mut asked = Vec::new();
     for policy in policies {
         let est = policy.to_json().map_err(|e| internal(&e))?;
-        for test in tests_in(&est) {
-            asked.push((policy.id().to_string(), est.clone(), test));
+        let tests = tests_in(&est);
+        let places = places(&tests, located.get(position(policy.id()).0));
+        for ((_, test), place) in tests.found.into_iter().zip(places) {
+            let Some(test) = test else { continue };
+            let named = Named {
+                id: policy.id().to_string(),
+                place,
+            };
+            asked.push((named, est.clone(), test));
         }
     }
-    if let Some((id, _, _)) = asked.iter().find(|(_, _, t)| matches!(t, Test::Tag)) {
-        return Err(refusal(id, "an entity's tags"));
+    if let Some((named, _, _)) = asked.iter().find(|(_, _, t)| matches!(t, Test::Tag)) {
+        return Err(refusal(named, "an entity's tags"));
     }
     if asked.is_empty() {
         return Ok(());
@@ -102,7 +112,7 @@ pub(super) fn answerable(
             declared.run(&supplied.validator(action, true)?, &mut as_declared)?;
         }
     }
-    for (i, (id, _, test)) in asked.iter().enumerate() {
+    for (i, (named, _, test)) in asked.iter().enumerate() {
         let (mut live, mut dead, mut lost) = (false, false, false);
         for e in 0..envs {
             if found.never.contains(&format!("{i}/{e}/scope")) {
@@ -134,16 +144,16 @@ pub(super) fn answerable(
             // the other could be `in` it too: then the policy means both.
             Test::In(_) if lost => {
                 return Err(refusal(
-                    id,
+                    named,
                     "`in` an entity that the schema lets others be in",
                 ))
             }
             Test::In(_) if dead && !live => {
-                return Err(refusal(id, "`in` an entity of another type"))
+                return Err(refusal(named, "`in` an entity of another type"))
             }
             Test::Has { .. } if dead => {
                 return Err(refusal(
-                    id,
+                    named,
                     "`has` on an entity other than the caller or the resource",
                 ))
             }
@@ -153,13 +163,40 @@ pub(super) fn answerable(
     Ok(())
 }
 
-fn refusal(id: &str, what: &str) -> PolicyError {
+/// A policy as a refusal names it, and where its test is.
+struct Named {
+    id: String,
+    place: String,
+}
+
+fn refusal(Named { id, place }: &Named, what: &str) -> PolicyError {
     PolicyError::Invalid(format!(
-        "policy `{id}`: it tests {what}, which a check can never answer: it is given \
-         the attributes of the caller and of the resource, and no parents, tags or \
-         other entities. Compare with `==`, test a set with `contains`, or give the \
-         answer as a fact"
+        "policy `{id}`: it tests {what} ({place}), which a check can never answer: it \
+         is given the attributes of the caller and of the resource, and no parents, \
+         tags or other entities. Compare with `==`, test a set with `contains`, or \
+         give the answer as a fact"
     ))
+}
+
+/// Where each test is, for its refusal: the line and column of its
+/// operator, or of the policy when the operators found in the source are
+/// not the tests of the parsed policy one for one.
+fn places(tests: &Tests, located: Option<&Located>) -> Vec<String> {
+    let say = |at: Position| format!("line {}, column {}", at.line, at.column);
+    let Some(policy) = located else {
+        return vec!["position unknown".into(); tests.found.len()];
+    };
+    let same = tests.in_order
+        && tests.found.len() == policy.operators.len()
+        && tests
+            .found
+            .iter()
+            .zip(&policy.operators)
+            .all(|((test, _), (source, _))| test == source);
+    if same {
+        return policy.operators.iter().map(|(_, at)| say(*at)).collect();
+    }
+    vec![format!("in the policy at {}", say(policy.start)); tests.found.len()]
 }
 
 /// Cedar refused a policy or schema built here from ones it accepted.
@@ -188,22 +225,43 @@ enum Test {
     Tag,
 }
 
-/// Every such test in a policy's JSON form, its scope's included. An
-/// `action in` is left out: the schema supplies the action hierarchy.
-fn tests_in(policy: &Value) -> Vec<Test> {
-    let mut out = Vec::new();
-    for var in ["principal", "resource"] {
+/// The tests of a policy, in the order of its source.
+struct Tests {
+    /// Each operator, with its test. An `action in` has none, since the
+    /// schema supplies the action hierarchy. It is listed all the same, so
+    /// that these are every such operator in the source, and finding those
+    /// takes no guess at which are the action's.
+    found: Vec<(Operator, Option<Test>)>,
+    /// Whether that order is known. Cedar's JSON form sorts a record's
+    /// members by name, so it is not when two of them hold tests.
+    in_order: bool,
+}
+
+/// Every such test in a policy's JSON form, its scope's included.
+fn tests_in(policy: &Value) -> Tests {
+    let mut out = Tests {
+        found: Vec::new(),
+        in_order: true,
+    };
+    for var in ["principal", "action", "resource"] {
         let scope = &policy[var];
+        if var == "action" {
+            if scope["op"] == "in" {
+                out.found.push((Operator::In, None));
+            }
+            continue;
+        }
         let within = if scope["op"] == "in" {
             scope
         } else {
             &scope["in"]
         };
         if let Some(entity) = within.get("entity") {
-            out.push(Test::In(json!({"in": {
+            let test = Test::In(json!({"in": {
                 "left": {"Var": var},
                 "right": {"Value": {"__entity": entity}},
-            }})));
+            }}));
+            out.found.push((Operator::In, Some(test)));
         }
     }
     for condition in policy["conditions"].as_array().into_iter().flatten() {
@@ -233,24 +291,48 @@ fn operands<'a>(op: &str, args: &'a Value) -> Vec<&'a Value> {
     }
 }
 
-fn walk(expr: &Value, out: &mut Vec<Test>) {
+fn walk(expr: &Value, out: &mut Tests) {
     let Some((op, args)) = operator(expr) else {
         return;
     };
-    match op {
-        "in" if args["left"] != json!({"Var": "action"}) => out.push(Test::In(expr.clone())),
-        "is" if args.get("in").is_some() => out.push(Test::In(json!({"in": {
-            "left": args["left"], "right": args["in"],
-        }}))),
-        "has" => out.push(Test::Has {
-            expr: expr.clone(),
-            level: u32::from(!starts_from_context(&args["left"])),
-        }),
-        "hasTag" | "getTag" => out.push(Test::Tag),
-        _ => {}
+    let test = match op {
+        "in" => {
+            let of_action = args["left"] == json!({"Var": "action"});
+            let test = (!of_action).then(|| Test::In(expr.clone()));
+            Some((Operator::In, test))
+        }
+        "is" if args.get("in").is_some() => {
+            let test = Test::In(json!({"in": {
+                "left": args["left"], "right": args["in"],
+            }}));
+            Some((Operator::In, Some(test)))
+        }
+        "has" => {
+            let test = Test::Has {
+                expr: expr.clone(),
+                level: u32::from(!starts_from_context(&args["left"])),
+            };
+            Some((Operator::Has, Some(test)))
+        }
+        "hasTag" | "getTag" => Some((Operator::Tag, Some(Test::Tag))),
+        _ => None,
+    };
+    let mut operands = operands(op, args).into_iter();
+    // Each of these operators stands after its left operand, the first.
+    if test.is_some() {
+        if let Some(left) = operands.next() {
+            walk(left, out);
+        }
     }
-    for operand in operands(op, args) {
+    out.found.extend(test);
+    let mut holding = 0;
+    for operand in operands {
+        let before = out.found.len();
         walk(operand, out);
+        holding += usize::from(out.found.len() > before);
+    }
+    if op == "Record" && holding > 1 {
+        out.in_order = false;
     }
 }
 

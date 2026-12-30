@@ -12,6 +12,7 @@ use crate::BoxFut;
 
 mod answerable;
 pub(crate) mod contract;
+mod position;
 
 /// The namespace janiform's own Cedar types live in. A host schema refers
 /// to the types in it and declares nothing in it or in a namespace nested
@@ -102,7 +103,7 @@ impl Policies {
                 .join("; ");
             return Err(PolicyError::Invalid(msg));
         }
-        answerable::answerable(&set, &schema, schema_src)?;
+        answerable::answerable(&set, &schema, policy_src, schema_src)?;
         Ok(Self {
             set,
             schema,
@@ -215,7 +216,9 @@ pub enum PolicyError {
     /// A policy fails strict validation against the schema. The message
     /// names each failing policy by the id Cedar assigns it from its
     /// position in the policy source: `policy0` for the first, `policy1`
-    /// for the second, and so on.
+    /// for the second, and so on. For a test a check can never answer it
+    /// also gives the line and column of the test, or of its policy where
+    /// the test cannot be told from another.
     #[error("policy fails validation: {0}")]
     Invalid(String),
 }

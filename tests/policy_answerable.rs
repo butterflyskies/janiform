@@ -280,6 +280,20 @@ async fn a_test_a_check_can_answer_is_accepted_and_applies() {
     }
 }
 
+/// An `in` of the action is never one of these tests: the schema supplies
+/// the action's groups, so a check answers it, by a "no" too (#297).
+#[tokio::test]
+async fn an_action_in_no_group_named_is_accepted() {
+    let permit = "permit(principal, action, resource);";
+    for action in READ {
+        let src = format!(
+            "{permit}\nforbid(principal, {action}, resource) \
+             unless {{ action in Action::\"open\" }};"
+        );
+        assert_eq!(decide(&src, SCHEMA, &facts()).await, Deny, "{src}");
+    }
+}
+
 /// A policy is held to the actions and resources its scope lets it meet, not
 /// to every one in the schema. `meta` and `box` are records there, which a
 /// check gives whole, and elsewhere an entity, whose attributes it does not.
@@ -459,4 +473,116 @@ fn a_test_is_refused_whichever_action_it_is_for() {
             assert!(got.is_ok(), "control: {src}\n{got:?}");
         }
     }
+}
+
+/// A refusal says which test it means by the line and column of its
+/// operator (#297), and quotes nothing of the policy, whose entity ids may
+/// not belong in a log. Where the operator cannot be told apart it gives
+/// the policy's own position.
+#[test]
+fn a_refusal_says_where_the_test_is() {
+    let refused = |src: &str| match Policies::parse(src, SCHEMA) {
+        Err(PolicyError::Invalid(msg)) => msg,
+        other => panic!("{src}\n{other:?}"),
+    };
+    let first = "// Nobody who is in Group \"x\".\npermit(principal, action, resource);\n";
+    for (rule, place) in [
+        // The second `in` of three words that look like one.
+        (
+            "forbid(principal, action in [Action::\"read\"], resource)\nwhen { context has readers && principal in context.readers\n  || principal in Host::Group::\"secret-name\" };",
+            "(line 5, column 16)",
+        ),
+        (
+            "forbid(principal in Host::Group::\"secret-name\", action, resource);",
+            "(line 3, column 18)",
+        ),
+        (
+            "forbid(principal, action, resource is Host::Doc in Host::Folder::\"secret-name\");",
+            "(line 3, column 49)",
+        ),
+        // One test, though it names two attributes.
+        (
+            "forbid(principal, action == Action::\"read\", resource) when { resource has folder.secret };",
+            "(line 3, column 71)",
+        ),
+        // And the next test keeps its own place.
+        (
+            "forbid(principal, action == Action::\"read\", resource)\nwhen { context has box.secret\n  && resource.folder has secret };",
+            "(line 5, column 22)",
+        ),
+        (
+            "forbid(principal, action == Action::\"read\", resource)\nwhen { resource.hasTag(\"secret-name\") };",
+            "(line 4, column 17)",
+        ),
+        // Cedar's JSON form sorts the members, so which is which is lost.
+        (
+            "  forbid(principal, action, resource)\nwhen { {b: principal in Host::Group::\"secret-name\", a: principal in Host::Group::\"other\"}.a };",
+            "(in the policy at line 3, column 3)",
+        ),
+    ] {
+        let msg = refused(&format!("{first}{rule}"));
+        assert!(msg.starts_with("policy `policy1`: it tests "), "{rule}\n{msg}");
+        assert!(msg.contains(place), "{rule}\n{msg}");
+        assert!(!msg.contains("secret-name"), "{rule}\n{msg}");
+    }
+    // Here `¦` stands just before the word the message points at, and is
+    // taken out before the policy is read.
+    let points_at = |schema: &str, marked: &str| {
+        assert_eq!(marked.matches('¦').count(), 1, "{marked}");
+        let (before, after) = marked.split_once('¦').unwrap();
+        let line = before.matches('\n').count() + 1;
+        let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+        let msg = match Policies::parse(&format!("{before}{after}"), schema) {
+            Err(PolicyError::Invalid(msg)) => msg,
+            other => panic!("{marked}\n{other:?}"),
+        };
+        let place = format!("(line {line}, column {column})");
+        assert!(msg.contains(&place), "{marked}\nwant {place}\n{msg}");
+    };
+    for marked in [
+        // A string may hold what looks like an operator or a comment.
+        "forbid(principal, action == Action::\"read\", resource)\nunless { resource.sealed } when { resource.¦hasTag(\"in; //\") && resource.getTag(\"in; //\") == \"b\" };",
+        "forbid(principal, action == Action::\"read\", resource)\nwhen { \"// ; in\" == \"x\" || principal ¦in Host::Group::\"g\" };",
+    ] {
+        points_at(SCHEMA, marked);
+    }
+    // An `in` of the action is no refused test, however it is written, and
+    // an entity type may be named `action` too.
+    for test in [
+        r#"(action) in Action::"readers" && resource is Host::action ¦in Host::Folder::"f""#,
+        r#"resource is Host::action ¦in Host::Folder::"f" && (action) in Action::"readers""#,
+        r#"action in [Action::"readers"] && resource ¦in Host::Folder::"f""#,
+    ] {
+        points_at(
+            r#"
+            namespace Host { entity Folder; entity action in [Folder]; }
+            action readers;
+            action read in [readers] appliesTo {
+                principal: [Janiform::Principal],
+                resource: [Host::action],
+            };
+            "#,
+            &format!(
+                "forbid(principal, action in [Action::\"read\"], resource) when {{ {test} }};"
+            ),
+        );
+    }
+    // The type may be in no namespace, so that nothing stands before it.
+    points_at(
+        r#"
+        entity Folder;
+        entity action in [Folder];
+        action read appliesTo { principal: [Janiform::Principal], resource: [action] };
+        "#,
+        "forbid(principal, action, resource) when { resource is action ¦in Folder::\"f\" ||\n((action)) in Action::\"read\" };",
+    );
+    // A lone carriage return ends a comment, so the first policy starts
+    // after it, and the refused one is still the second.
+    let msg = refused(concat!(
+        "// note\rpermit(principal, action, resource);\n",
+        "forbid(principal in Host::Group::\"x\", action, resource);\n",
+        "permit(principal, action, resource);\n",
+    ));
+    assert!(msg.starts_with("policy `policy1`: "), "{msg}");
+    assert!(msg.contains("(line 2, column 18)"), "{msg}");
 }

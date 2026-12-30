@@ -1108,13 +1108,14 @@ janiform from its repository, before `0.1.0`.
   Group::"staff"`, `resource.hasTag("secret")`, and `resource.folder has
   secret` where `folder` is an entity, were false whatever the folder or
   group held: a `forbid` that rested on one never applied, and a `permit
-  … unless` allowed the people it named. Give the answer as a fact
-  instead, such as an attribute `sealed` or a set tested with
-  `contains`. A stored set that has such a policy no longer reads
-  (`CheckError::PolicyStore`) until it is replaced, and an export that
-  holds one no longer decodes. Action groups, comparisons (`resource ==
-  Folder::"private"` for that one folder), and `principal in
-  context.readers` for a set of principals are unchanged.
+  … unless` allowed the people it named. The message gives the line and
+  column of the test, or of its policy where the test cannot be told from
+  another (#297). Give the answer as a fact instead, such as an attribute
+  `sealed` or a set tested with `contains`. A stored set that has such a
+  policy no longer reads (`CheckError::PolicyStore`) until it is replaced,
+  and an export that holds one no longer decodes. Action groups,
+  comparisons (`resource == Folder::"private"` for that one folder), and
+  `principal in context.readers` for a set of principals are unchanged.
 - With no signing algorithm selected, the first signing key of an empty key
   store is ML-DSA-65, where it was Ed25519 (#266; ADR-0027 D115). In a
   store that holds keys, each keeps its algorithm and a new one takes the
