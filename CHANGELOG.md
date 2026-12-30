@@ -125,7 +125,8 @@ The first public release, on crates.io.
   acknowledge it withholds the export
   (`ExportError::AuditUnacknowledged`). `import` needs each of the
   handle's ring, grant and session stores empty, whatever the export
-  holds (`ImportError::NotEmpty`, naming the store), and every section to
+  holds (`ImportError::NotEmpty`, naming the store; a ring that holds
+  keys is not empty, at generation 0 either), and every section to
   have a store on the handle (`ImportError::NoStore`); it replaces the
   policy set first, through the handle's store and so its probes
   (`ImportError::Refused`, which carries no `ReplaceError`: its text may
