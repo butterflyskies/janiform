@@ -120,7 +120,10 @@
 //! an offer that was open at no moment. The clock is read before that statement
 //! and after it. If an offer on the list ended between the two, the statement is
 //! run again: an offer X can be withdrawn after the rows are read, and then an
-//! offer Y end, and X without Y was never the list.
+//! offer Y end, and X without Y was never the list. It is also run again if the
+//! second reading is before the first. If the clock is set back and forward again
+//! between the two, neither reading shows it, and the list can then be that of no
+//! moment.
 //!
 //! It waits for no other change, such as a withdrawal, a decline or a delete.
 //! Until that has committed, the list shows the offer as it was.
@@ -1732,13 +1735,16 @@ impl Call<'_> {
         let mut before = self.now().await?;
         // If an open offer ended between the two readings, another change can
         // have come before that end and after the rows, and the rest of the rows
-        // would then be the list of no moment. So all of it is read again. That
-        // ends by itself: while the person is held no offer to them is added, so
-        // each pass after the first is for an end that no later pass can cross.
+        // would then be the list of no moment. The same goes for a clock that was
+        // set back between them: an offer left out as ended is open again. So all
+        // of it is read again. That ends by itself: while the person is held no
+        // offer to them is added, so each pass after the first is for an end that
+        // no later pass can cross, or for one more step back of the clock.
         loop {
             let open = self.open_offers(who, before).await?;
             let after = self.now().await?;
-            if open.iter().all(|(_, offer)| after < offer.expires_at) {
+            let crossed = open.iter().any(|(_, offer)| offer.expires_at <= after);
+            if before <= after && !crossed {
                 return Ok(open);
             }
             before = after;

@@ -1693,6 +1693,27 @@ async fn pg_a_list_is_read_again_when_an_unblock_and_an_end_pass_it() {
     }
 }
 
+/// The clock is past A's end at the first reading, and is set back before it by
+/// the second. Bob is unblocked in B's workspace before the rows are read. The
+/// list was empty, then A, then A and B. It was never B alone.
+#[tokio::test]
+async fn pg_a_list_is_read_again_when_the_clock_is_set_back() {
+    let mut site = a_and_b([("a", 10), ("b", 20)]).await;
+    let block = WorkspaceBlock {
+        who: person("bob"),
+        label: "Bob".into(),
+    };
+    let blocked = site.store.block(WorkspaceId::new("b"), block, HOST).await;
+    assert_eq!(blocked.unwrap(), MemberBlock::Blocked);
+    let unblock = "DELETE FROM $S.workspace_blocks";
+    let readings = [(unblock, second(11)), ("", second(9)), ("", second(9))];
+    let clock = read_by(&mut site, readings).await;
+    let mut seen = offers_to_bob(&site).await;
+    seen.sort();
+    assert_eq!(seen, ["a", "b"]);
+    assert!(clock.left.lock().unwrap().is_empty(), "it was read again");
+}
+
 /// The list is read once if no offer on it ends between the two readings, and
 /// once more for each reading that finds one ended. An end is crossed by the
 /// reading at that very instant. One that is past at the first reading, or that
