@@ -240,10 +240,10 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Workspaces | `workspaces` | id, name, title | the title: until the workspace is deleted; the id and the name: for good, so that neither is given twice |
 | Members and blocked people | `workspace_members`, `workspace_blocks` | issuer, subject, roles, and the label someone typed | removed or unblocked, or the workspace is deleted |
 | Rules, and who has a workspace in their searches | `workspace_rules`, `workspace_yeses` | an attribute's name, the value asked for, and the roles; of the people, nothing (the digest of issuer and subject) | removed, or the workspace is deleted |
-| Invitations and offers | `workspace_invitations`, `workspace_offers` | id, roles, label, who made it, and for an offer the issuer and subject it is for and its message (an invitation's secret only as a digest, which keys the row) | used, withdrawn or declined, or its expiry, then deleted by a later `invite` or `make_offer` on any instance, each of which deletes up to 100, the oldest first |
+| Invitations and offers | `workspace_invitations`, `workspace_offers` | id, roles, label, who made it, and for an offer the issuer and subject it is for and its message (an invitation's secret only as a digest, which keys the row) | used, withdrawn or declined, or its expiry, then deleted by a later `invite` or `make_offer` that succeeds, on any instance; each such call deletes up to 100, the oldest first |
 | Workspace history | `workspace_history` | who did what to whom: issuers, subjects, labels, roles, ids | for good, after the workspace is deleted too |
 | Freshness of attributes | `attribute_generations`, `everyones_generation`, `attribute_floors` | an attribute's name and the least revision (of the person, only the digest) | for good |
-| Events acted on | `event_receipts` | the event's source and id, and the issuer and subject it was about | its end, seven days after the event when janiform sets it, then deleted by a later event on any instance, each of which deletes up to 100, the oldest first |
+| Events acted on | `event_receipts` | the event's source and id, and the issuer and subject it was about | its end, seven days after the event when janiform sets it, then deleted by a later call that moves a generation, on any instance; each such call deletes up to 100, the oldest first |
 
 Every row, and every value a call sent, also ends up in places a
 `DELETE` does not reach:

@@ -236,10 +236,9 @@ use Judged::{Crossed, Sure};
 ///
 /// While the clock doesn't step back, an end can come between the two times of
 /// one attempt only, so this goes on only while rows keep ending as fast as they
-/// are read. No attempt begins once
-/// the call timeout has passed since the first one began, and the call then
-/// fails as timed out: an error says that nothing is known, where an answer
-/// could leave out what was there all along.
+/// are read. No attempt begins once the call timeout has passed since the first
+/// one began, and the call then fails as timed out: an error says that nothing
+/// is known, where an answer could leave out what was there all along.
 macro_rules! read_ends {
     ($store:expr, $op:literal, |$call:ident, $began:ident| $body:expr) => {{
         let first = tokio::time::Instant::now();

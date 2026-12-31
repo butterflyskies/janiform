@@ -80,8 +80,8 @@
 //! which a host gives twice only by mistake; Postgres ends one, and it is run
 //! again. `src/postgres/workspaces.rs` says what each call waits for.
 //!
-//! A call of that store that refuses, or changes nothing, rolls back. The
-//! other stores commit such a call.
+//! A call of that store that refuses, or answers that there was nothing to
+//! change, rolls back. The other stores commit such a call.
 
 use std::time::Duration;
 
