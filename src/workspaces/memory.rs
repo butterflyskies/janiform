@@ -11,6 +11,11 @@ use crate::clock::Clock;
 /// what it holds does not survive a restart and is not shared between
 /// processes. Its clock is the host's [`Clock`] (ADR-0004). Everything is
 /// behind one lock, taken once per call.
+///
+/// A call that moves a generation reads through every receipt held, so an
+/// event about many people takes time that grows with their square: in a
+/// release build, about a millisecond in all for 1,000 people, and seconds
+/// for 50,000.
 pub struct MemoryWorkspaceStore {
     clock: Arc<dyn Clock>,
     tables: Mutex<Tables>,
