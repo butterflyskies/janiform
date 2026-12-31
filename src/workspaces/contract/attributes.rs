@@ -156,6 +156,7 @@ pub(super) async fn workspace_event_acted_on_for_each_target([a, b]: Handles) ->
         ("two", Some(&alice), Repeat),
         ("two", Some(&bob), Applied),
         ("two", Some(&bob), Repeat),
+        ("two", Some(&alice), Repeat),
         ("person-first", Some(&bob), Applied),
         ("person-first", None, Applied),
         ("everyone-first", None, Applied),

@@ -58,10 +58,11 @@
 //!   accepts an invitation or an offer stays out, and it isn't spent (D138);
 //! - `workspace_first_refusal_is_answered`: a call that could be refused for
 //!   two reasons answers the first in its doc's order: making a workspace
-//!   looks at the id before the name; the host's add, and accepting, at a
-//!   block before a membership; accepting, at the maker before a block; an
-//!   invitation, at the maker before the lifetime; and an offer, at its id
-//!   before a block;
+//!   looks at the actor, the id, then the name; the host's add at a block
+//!   before a membership; accepting at the maker, a block, then a
+//!   membership; an invitation or an offer at the workspace, the maker, the
+//!   lifetime, then its id; and an offer after that at a block, then a
+//!   membership;
 //! - `workspace_generations_move_apart`: one person's generation and
 //!   everyone's start at 0 and move by one, each alone (D140);
 //! - `workspace_floors_only_rise`: a floor never falls, is one person's for
@@ -95,6 +96,11 @@
 //! - `workspace_race_event_delivered_twice`: one event that reaches two
 //!   instances at once moves one person's generation once, and everyone's
 //!   once (D140);
+//! - `workspace_race_two_changes_to_attributes`: of two changes at once to
+//!   one person's generation or floors, or to everyone's generation, neither
+//!   is lost, and neither is an event's receipt (D140);
+//! - `workspace_race_two_offers_to_one_person`: of two offers made at once to
+//!   one person in one workspace, one replaces the other (D133);
 //! - `workspace_race_maker_loses_manage`: an invitation or an offer is
 //!   accepted while its maker is removed, demoted or blocked: nobody joins
 //!   after that change (D133);
@@ -194,7 +200,7 @@ macro_rules! cases {
 }
 
 /// Every case but the restart case, in the order run.
-const CASES: [(&str, Case); 38] = cases![
+const CASES: [(&str, Case); 40] = cases![
     members::workspace_made_with_its_manager,
     members::workspace_name_and_id_given_once,
     members::workspace_delete_ends_everything,
@@ -229,6 +235,8 @@ const CASES: [(&str, Case); 38] = cases![
     races::workspace_race_one_guest_comes_in_twice,
     races::workspace_race_yes_while_access_ends,
     races::workspace_race_event_delivered_twice,
+    races::workspace_race_two_changes_to_attributes,
+    races::workspace_race_two_offers_to_one_person,
     races::workspace_race_maker_loses_manage,
     races::workspace_race_removed_while_accepting,
     races::workspace_race_name_taken_twice,

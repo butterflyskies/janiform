@@ -742,19 +742,38 @@ pub(super) async fn workspace_first_refusal_is_answered([a, b]: Handles) -> Outc
     let work = alices(&*a, "work").await?;
     let got = call!(b.create(new_workspace("work", "bob"), by("bob")));
     ensure_eq!(got, WorkspaceCreate::IdTaken, "an id and a name both taken");
-
-    let over = INVITATION_LIFETIME + Duration::from_nanos(1);
-    let got = make(&*b, Way::Invitation, "over", &work, "", over, by("mallory")).await?;
+    let got = call!(b.create(new_workspace("work", "alice"), by("mallory")));
     ensure_eq!(
         got,
-        Put::MakerCannotManage,
-        "a stranger's invitation for more than seven days"
+        WorkspaceCreate::NotTheActor,
+        "Mallory makes one for Alice under an id that is taken"
     );
+
+    let over = INVITATION_LIFETIME + Duration::from_nanos(1);
+    for (at, want) in [
+        (&id("never-made"), Put::NoWorkspace),
+        (&work, Put::MakerCannotManage),
+    ] {
+        for way in WAYS {
+            let got = make(&*b, way, "over", at, "dave", over, by("mallory")).await?;
+            ensure_eq!(
+                got,
+                want.clone(),
+                "a stranger's {way:?} to {at:?} for more than seven days"
+            );
+        }
+    }
 
     let carol = member("carol", MemberKind::Person, managing("admin"));
     add(&*a, &work, carol).await?;
     for way in WAYS {
         made(&*a, way, "carols", &work, "bob", by("carol")).await?;
+        let got = make(&*b, way, "carols", &work, "dave", over, by("alice")).await?;
+        ensure_eq!(
+            got,
+            Put::TooLong,
+            "{way:?} for more than seven days, under an id that is held"
+        );
     }
     let bob = member("bob", MemberKind::Person, role("reader"));
     add(&*a, &work, bob.clone()).await?;
@@ -767,6 +786,8 @@ pub(super) async fn workspace_first_refusal_is_answered([a, b]: Handles) -> Outc
         Put::Exists,
         "an offer to someone blocked, under an id that is held"
     );
+    let got = make(&*b, Way::Offer, "new", &work, "bob", LIVE, by("alice")).await?;
+    ensure_eq!(got, Put::Blocked, "an offer to a blocked member");
     for way in WAYS {
         let got = accept(&*b, way, "carols", "bob").await?;
         ensure_eq!(

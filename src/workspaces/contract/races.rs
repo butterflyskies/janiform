@@ -228,6 +228,98 @@ pub(super) async fn workspace_race_event_delivered_twice([a, b]: Handles) -> Out
     Ok(())
 }
 
+pub(super) async fn workspace_race_two_changes_to_attributes([a, b]: Handles) -> Outcome {
+    let moves = |s: &Arc<dyn WorkspaceStore>, to: Option<WorkspacePerson>, id: &str| {
+        let (s, event) = (s.clone(), attributes::event("directory", id, LIVE));
+        async move {
+            Ok(match to {
+                Some(who) => call!(s.move_generation(who, event)),
+                None => call!(s.move_everyones_generation(event)),
+            })
+        }
+    };
+    let raises = |s: &Arc<dyn WorkspaceStore>, who: &WorkspacePerson, revision| {
+        let (s, who) = (s.clone(), who.clone());
+        async move {
+            let team = BTreeSet::from([AttributeName::new("team")]);
+            call!(s.raise_floors(who, team, revision));
+            Ok(())
+        }
+    };
+    let team_of = |held: &AttributeFreshness| held.floors.get(&AttributeName::new("team")).copied();
+
+    for (to, [one, two]) in [
+        (Some(person("bob")), ["one", "two"]),
+        (None, ["three", "four"]),
+    ] {
+        let what = format!("two events at once about {to:?}, None for everyone");
+        let answers = at_once(true, moves(&a, to.clone(), one), moves(&b, to.clone(), two)).await?;
+        ensure_eq!(answers, [AttributesChange::Applied; 2], "{what}");
+        for again in [one, two] {
+            let got = moves(&b, to.clone(), again).await?;
+            ensure_eq!(got, AttributesChange::Repeat, "{again} again, after {what}");
+        }
+        let held = call!(a.freshness(person("bob")));
+        let moved = to.map_or(held.everyone, |_| held.person);
+        ensure_eq!(moved, 2, "the generation after {what}");
+    }
+
+    for before in [None, Some(41)] {
+        for higher_first in [true, false] {
+            let who = person(&format!("raised-{before:?}-{higher_first}"));
+            if let Some(floor) = before {
+                raises(&a, &who, floor).await?;
+            }
+            at_once(higher_first, raises(&a, &who, 43), raises(&b, &who, 42)).await?;
+            ensure_eq!(
+                team_of(&call!(a.freshness(who))),
+                Some(43),
+                "a floor of {before:?} raised to 43 and to 42 at once"
+            );
+        }
+    }
+
+    for move_first in [true, false] {
+        let key = format!("both-{move_first}");
+        let who = person(&key);
+        let (m, w) = (moves(&a, Some(who.clone()), &key), who.clone());
+        let moved = async move { m.await.map(drop) };
+        at_once(move_first, moved, raises(&b, &w, 42)).await?;
+        let held = call!(a.freshness(who));
+        ensure_eq!(
+            (held.person, team_of(&held)),
+            (1, Some(42)),
+            "a generation and a floor, after a move and a raise at once"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn workspace_race_two_offers_to_one_person([a, b]: Handles) -> Outcome {
+    let work = alices(&*a, "work").await?;
+    let offers = |s: &Arc<dyn WorkspaceStore>, key: &str| {
+        let (s, new) = (s.clone(), joining::offer(key, &work, "bob", LIVE));
+        async move { Ok(call!(s.make_offer(new, by("alice")))) }
+    };
+    let answers = at_once(true, offers(&a, "one"), offers(&b, "two")).await?;
+    let offered = |replaced: Option<&str>| OfferPut::Offered {
+        replaced: replaced.map(OfferId::new),
+    };
+    let left = if answers == [offered(None), offered(Some("one"))] {
+        "two"
+    } else if answers == [offered(Some("two")), offered(None)] {
+        "one"
+    } else {
+        return Err(format!(
+            "two offers to Bob at once: {answers:?}, and neither replaced the other"
+        ));
+    };
+    let waiting: Vec<_> = roster(&*b, &work).await?.offers;
+    let waiting: Vec<_> = waiting.into_iter().map(|o| o.id).collect();
+    ensure_eq!(waiting, [OfferId::new(left)], "the offers that wait");
+    Ok(())
+}
+
 pub(super) async fn workspace_race_maker_loses_manage([a, b]: Handles) -> Outcome {
     for way in WAYS {
         for loss in LOSSES {
