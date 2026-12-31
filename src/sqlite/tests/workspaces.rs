@@ -260,24 +260,50 @@ async fn each_sweep_goes_through_the_index_on_the_end() {
 }
 
 /// A delete leaves the history, and one row that keeps the id and the name
-/// spent, without the title.
+/// spent, without the title. Nothing else is left in any of the workspace's
+/// tables, a block included, which no call could show.
 #[tokio::test]
 async fn a_delete_leaves_the_history_and_a_spent_row() {
     let dir = Scratch::new();
     let sql = SqliteConfig::new(dir.file()).open().await.unwrap();
     let store = sql.workspace_store();
     make(&store).await;
-    let gone = store.delete(WorkspaceId::new("w"), HOST).await.unwrap();
+    let w = || WorkspaceId::new("w");
+    let rule = WorkspaceRule {
+        attribute: AttributeName::new("team"),
+        value: AttributeValue::Text("blue".into()),
+        grant: WorkspaceGrant::default(),
+    };
+    store.set_rule(w(), rule, HOST).await.unwrap();
+    let block = WorkspaceBlock {
+        who: person("mallory"),
+        label: "Mallory".into(),
+    };
+    store.block(w(), block, HOST).await.unwrap();
+    store.show_in_searches(w(), person("alice")).await.unwrap();
+    store.invite(invitation("i", 7), HOST).await.unwrap();
+    store.make_offer(offer("o", "carol"), HOST).await.unwrap();
+    let emptied = [
+        "SELECT count(*) FROM workspace_members",
+        "SELECT count(*) FROM workspace_rules",
+        "SELECT count(*) FROM workspace_blocks",
+        "SELECT count(*) FROM workspace_yeses",
+        "SELECT count(*) FROM workspace_invitations",
+        "SELECT count(*) FROM workspace_offers",
+    ];
+    for left in emptied {
+        assert_eq!(scalar(&sql, left).await, 1, "{left}, before the delete");
+    }
+    let history = "SELECT count(*) FROM workspace_history";
+    let told = scalar(&sql, history).await;
+    let gone = store.delete(w(), HOST).await.unwrap();
     assert_eq!(gone, WorkspaceDelete::Deleted);
     let spent = "SELECT count(*) FROM workspaces WHERE name = 'work' AND title IS NULL";
     assert_eq!(scalar(&sql, spent).await, 1);
-    for (left, rows) in [
-        ("SELECT count(*) FROM workspaces", 1),
-        ("SELECT count(*) FROM workspace_history", 2),
-        ("SELECT count(*) FROM workspace_members", 0),
-        ("SELECT count(*) FROM workspace_yeses", 0),
-    ] {
-        assert_eq!(scalar(&sql, left).await, rows, "{left}");
+    assert_eq!(scalar(&sql, "SELECT count(*) FROM workspaces").await, 1);
+    assert_eq!(scalar(&sql, history).await, told + 1);
+    for left in emptied {
+        assert_eq!(scalar(&sql, left).await, 0, "{left}, after the delete");
     }
     sql.close().await.unwrap();
 }
