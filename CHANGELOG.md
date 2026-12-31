@@ -25,7 +25,8 @@ release has to change.
     includes two managers removing or blocking each other at once, and an
     invitation accepted while its maker is removed.
   - The store also keeps what says that an answer about someone's attributes
-    is out of date. An event from outside is acted on once. For seven days
+    is out of date. An event from outside is acted on once for each person it
+    is about, and once for everyone. For seven days
     (`EVENT_RECEIPT_LIFETIME`) a repeat of it changes nothing, and after that
     it is treated as a new event.
 

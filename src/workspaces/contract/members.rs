@@ -699,7 +699,8 @@ pub(super) async fn workspace_namesake_is_someone_else([a, b]: Handles) -> Outco
     let yes_and_event = async |who: WorkspacePerson| -> Outcome {
         let got = call!(a.show_in_searches(work.clone(), who.clone()));
         ensure_eq!(got, SearchShow::Shown, "{who:?} says yes");
-        let got = call!(a.move_generation(who.clone(), None));
+        let event = attributes::event("directory", "about-both", LIVE);
+        let got = call!(a.move_generation(who.clone(), event));
         ensure_eq!(got, AttributesChange::Applied, "moving {who:?}");
         Ok(())
     };
@@ -722,8 +723,7 @@ pub(super) async fn workspace_namesake_is_someone_else([a, b]: Handles) -> Outco
 
     yes_and_event(person("bob")).await?;
     let names = BTreeSet::from([rule.attribute.clone()]);
-    let got = call!(a.raise_floors(person("bob"), names, 42, None));
-    ensure_eq!(got, AttributesChange::Applied, "a floor for Bob");
+    call!(a.raise_floors(person("bob"), names, 42));
     let bobs = call!(b.freshness(person("bob")));
     let untouched = AttributeFreshness::default();
     namesake_is("after Bob's yes and events", false, untouched.clone()).await?;

@@ -208,12 +208,13 @@ pub enum SearchShow {
     NoWorkspace,
 }
 
-/// The answer of a call that says attributes changed.
+/// The answer of a call that moves one person's generation, or everyone's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttributesChange {
-    /// The change is made, and the event, if one was named, is held.
+    /// The generation moved, and the event's receipt for this person, or for
+    /// everyone, is held if an event was named.
     Applied,
-    /// The event is held already, so an earlier call made its change. It
+    /// That receipt is held already, so an earlier call made this change. It
     /// changed nothing now. This is a success: the event was dealt with.
     Repeat,
 }

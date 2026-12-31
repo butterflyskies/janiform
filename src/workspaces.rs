@@ -64,7 +64,9 @@ pub const INVITATION_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// source is down it can take away a good answer that can't be replaced.
 pub const EVENT_RECEIPT_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// An event a call acts on, and how long its receipt is held.
+/// An event a call acts on, and how long its receipt is held. The receipt is
+/// for the event and the call's target, which is one person or everyone
+/// (ADR-0030 D140).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventReceipt {
     /// The event.
@@ -367,13 +369,17 @@ pub trait WorkspaceStore: Send + Sync + 'static {
     /// Moves a person's generation up by one, so that no instance uses an
     /// answer about them from before.
     ///
-    /// With an `event`, the store holds its receipt, written in the same
-    /// step. While a receipt for the same source and id is held, whichever
-    /// of these three calls it came from, a call that names it changes
-    /// nothing and answers [`AttributesChange::Repeat`]. An event that
-    /// needs two calls therefore needs two ids. Each receipt is held for
-    /// its own lifetime, whatever comes after it, and once that is over a
-    /// repeat of the event is treated as a new one.
+    /// With an `event`, the store holds its receipt for `who`, written in
+    /// the same step. While that is held, a call that names the same source,
+    /// id and person changes nothing and answers
+    /// [`AttributesChange::Repeat`]. A receipt for someone else, or for
+    /// everyone, doesn't count here. So an event about two people is a call
+    /// for each, and if only the first went in, trying both again makes the
+    /// second's change alone. An app that uses one id for two different
+    /// events about one person loses the second.
+    ///
+    /// Each receipt is held for its own lifetime, whatever comes after it,
+    /// and once that is over a repeat of the event is treated as a new one.
     fn move_generation(
         &self,
         who: WorkspacePerson,
@@ -381,7 +387,9 @@ pub trait WorkspaceStore: Send + Sync + 'static {
     ) -> BoxFut<'_, Result<AttributesChange, WorkspaceStoreError>>;
 
     /// Moves everyone's generation up by one. `event` is as for
-    /// [`WorkspaceStore::move_generation`].
+    /// [`WorkspaceStore::move_generation`], with a receipt for everyone,
+    /// which is apart from any person's: one event can move one person's
+    /// generation and then everyone's.
     fn move_everyones_generation(
         &self,
         event: Option<EventReceipt>,
@@ -389,13 +397,13 @@ pub trait WorkspaceStore: Send + Sync + 'static {
 
     /// Raises to `revision` the least revision that will do for each of
     /// `names`, for one person. A floor that is there already or higher
-    /// stays. No generation moves, so an answer that is new enough goes on
-    /// being used. `event` is as for [`WorkspaceStore::move_generation`].
+    /// stays, so a second try changes nothing and the call needs no receipt.
+    /// No generation moves, so an answer that is new enough goes on being
+    /// used.
     fn raise_floors(
         &self,
         who: WorkspacePerson,
         names: BTreeSet<AttributeName>,
         revision: u64,
-        event: Option<EventReceipt>,
-    ) -> BoxFut<'_, Result<AttributesChange, WorkspaceStoreError>>;
+    ) -> BoxFut<'_, Result<(), WorkspaceStoreError>>;
 }

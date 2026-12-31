@@ -283,24 +283,49 @@ const MUTANTS: &[(Fault, &[&str])] = &[
     ),
     (
         Fault::EveryoneIsThoseSeen,
-        &["workspace_generations_move_apart"],
+        &[
+            "workspace_generations_move_apart",
+            "workspace_event_acted_on_for_each_target",
+        ],
     ),
     (Fault::FloorFalls, &["workspace_floors_only_rise"]),
     (
-        Fault::FloorMovesGeneration,
-        &[
-            "workspace_floors_only_rise",
-            "workspace_event_acted_on_once",
-        ],
+        Fault::FloorsRaisedAllOrNone,
+        &["workspace_floors_only_rise"],
     ),
+    (Fault::FloorMovesGeneration, &["workspace_floors_only_rise"]),
     (
         Fault::OnlyLastEvent,
         &[
             "workspace_event_acted_on_once",
+            "workspace_event_acted_on_for_each_target",
             "workspace_event_receipt_runs_out",
         ],
     ),
     (Fault::EventIdAlone, &["workspace_event_acted_on_once"]),
+    (
+        Fault::ReceiptForAnyTarget,
+        &[
+            "workspace_namesake_is_someone_else",
+            "workspace_event_acted_on_for_each_target",
+        ],
+    ),
+    (
+        Fault::ReceiptIssuerIgnored,
+        &["workspace_namesake_is_someone_else"],
+    ),
+    (
+        Fault::EveryonesReceiptIsAPersons,
+        &["workspace_event_acted_on_for_each_target"],
+    ),
+    (
+        Fault::APersonsReceiptIsEveryones,
+        &["workspace_event_acted_on_for_each_target"],
+    ),
+    (
+        Fault::EveryoneIsTheNamelessPerson,
+        &["workspace_event_acted_on_for_each_target"],
+    ),
     (
         Fault::ReceiptNeverRunsOut,
         &["workspace_event_receipt_runs_out"],
@@ -448,12 +473,7 @@ forward! {
     freshness(who: WorkspacePerson) -> AttributeFreshness;
     move_generation(who: WorkspacePerson, event: Option<EventReceipt>) -> AttributesChange;
     move_everyones_generation(event: Option<EventReceipt>) -> AttributesChange;
-    raise_floors(
-        who: WorkspacePerson,
-        names: BTreeSet<AttributeName>,
-        revision: u64,
-        event: Option<EventReceipt>
-    ) -> AttributesChange;
+    raise_floors(who: WorkspacePerson, names: BTreeSet<AttributeName>, revision: u64) -> ();
 }
 
 fn handles(data: &Arc<dyn WorkspaceStore>) -> [Arc<dyn WorkspaceStore>; 2] {

@@ -424,8 +424,9 @@ pub struct WorkspaceHistoryRow {
 
 /// An event from outside that says attributes changed, by the source that
 /// sent it and the source's own id for it (`jti` in a signed event). Two
-/// sources can use one id for two events, so they are one key together
-/// (ADR-0030 D140).
+/// sources can use one id for two events, so only both together name one. One
+/// event can be about several people, or everyone: a store holds a receipt
+/// for each (ADR-0030 D140).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AttributeEvent {
     /// Who sent it, by a name the app chooses.

@@ -35,7 +35,7 @@
 //!   one lets nobody in here, and isn't another manager here;
 //! - `workspace_namesake_is_someone_else`: one subject at two issuers is two
 //!   people to a block, to who may let others in, to a yes, and to
-//!   generations and floors;
+//!   generations, floors and an event's receipt;
 //! - `workspace_invitation_used_once`: an invitation is shown as it was
 //!   made, showing it changes nothing, it makes one member with its roles,
 //!   and is then gone; a withdrawn one is gone (D133);
@@ -61,7 +61,9 @@
 //!   one attribute, and moves no generation (D140);
 //! - `workspace_event_acted_on_once`: events A, B and A again from one
 //!   source move a generation twice, one id from two sources moves it
-//!   twice, and a repeat changes nothing whichever call names it (D140);
+//!   twice, and a repeat changes nothing (D140);
+//! - `workspace_event_acted_on_for_each_target`: one event moves each person
+//!   it is about, and everyone, once each, in either order (D140);
 //! - `workspace_event_receipt_runs_out`: a receipt older than its lifetime
 //!   no longer counts, and each one ends on its own (D140);
 //! - `workspace_event_receipt_with_its_change`: a call abandoned in the
@@ -176,7 +178,7 @@ macro_rules! cases {
 }
 
 /// Every case but the restart case, in the order run.
-const CASES: [(&str, Case); 33] = cases![
+const CASES: [(&str, Case); 34] = cases![
     members::workspace_made_with_its_manager,
     members::workspace_name_and_id_given_once,
     members::workspace_delete_ends_everything,
@@ -200,6 +202,7 @@ const CASES: [(&str, Case); 33] = cases![
     attributes::workspace_generations_move_apart,
     attributes::workspace_floors_only_rise,
     attributes::workspace_event_acted_on_once,
+    attributes::workspace_event_acted_on_for_each_target,
     attributes::workspace_event_receipt_runs_out,
     attributes::workspace_event_receipt_with_its_change,
     history::workspace_history_of_every_change,
@@ -225,7 +228,8 @@ const CASES: [(&str, Case); 33] = cases![
 /// - a yes to a workspace in searches is apart from access;
 /// - a change in one workspace leaves every other as it was, and one subject
 ///   at two issuers is two people;
-/// - generations move, floors only rise, and an event is acted on once;
+/// - generations move, floors only rise, and an event is acted on once for
+///   each person it is about, and once for everyone;
 /// - each change has its history row, and a refusal none;
 /// - and, for a store that can be opened again, all of it survives a
 ///   restart.

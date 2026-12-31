@@ -124,12 +124,26 @@ pub enum Fault {
     EveryoneIsThoseSeen,
     /// A floor is set, and not only raised.
     FloorFalls,
+    /// When one of several floors is higher already, none is raised.
+    FloorsRaisedAllOrNone,
     /// Raising a floor moves the person's generation too.
     FloorMovesGeneration,
     /// Only the last event is kept.
     OnlyLastEvent,
     /// An event is known by its id alone.
     EventIdAlone,
+    /// A receipt is held for the event alone, and counts for every target.
+    ReceiptForAnyTarget,
+    /// Two people with one subject are one person when a receipt is looked
+    /// for.
+    ReceiptIssuerIgnored,
+    /// Everyone's receipt counts as each person's.
+    EveryonesReceiptIsAPersons,
+    /// A person's receipt counts as everyone's.
+    APersonsReceiptIsEveryones,
+    /// A receipt for everyone is held as one for the person whose issuer and
+    /// subject are both empty.
+    EveryoneIsTheNamelessPerson,
     /// An event's receipt has no end.
     ReceiptNeverRunsOut,
     /// The receipt is written before the change, in a step of its own.
@@ -153,6 +167,9 @@ struct Space {
     rows: Vec<WorkspaceHistoryRow>,
 }
 
+/// Whose generation an event moves: one person's, or everyone's.
+type Target = Option<WorkspacePerson>;
+
 #[derive(Clone)]
 struct World {
     fault: Fault,
@@ -165,7 +182,7 @@ struct World {
     offers: Vec<WorkspaceOffer>,
     freshness: HashMap<WorkspacePerson, AttributeFreshness>,
     everyone: u64,
-    receipts: Vec<(AttributeEvent, SystemTime)>,
+    receipts: Vec<(AttributeEvent, Target, SystemTime)>,
     /// Rows not written yet, for `HistoryInItsOwnStep`.
     late: Vec<(WorkspaceId, WorkspaceActor, WorkspaceChange)>,
 }
@@ -848,25 +865,44 @@ impl World {
         })
     }
 
-    /// Whether `event`'s receipt is held.
-    fn acted_on(&self, event: &AttributeEvent) -> bool {
-        let held = self.receipts.iter();
-        let mut live =
-            held.filter(|(_, until)| self.now < *until || self.fault == Fault::ReceiptNeverRunsOut);
-        live.any(|(held, _)| {
-            held.id == event.id
-                && (held.source == event.source || self.fault == Fault::EventIdAlone)
+    /// Whether `event`'s receipt for `target` is held.
+    fn acted_on(&self, event: &AttributeEvent, target: &Target) -> bool {
+        self.receipts.iter().any(|(held, held_for, until)| {
+            let live = self.now < *until || self.fault == Fault::ReceiptNeverRunsOut;
+            let source = held.source == event.source || self.fault == Fault::EventIdAlone;
+            live && source && held.id == event.id && self.same_target(held_for, target)
         })
     }
 
-    fn write_receipt(&mut self, receipt: Option<&EventReceipt>) {
+    /// Whether a receipt for `held` counts as one for `target`.
+    fn same_target(&self, held: &Target, target: &Target) -> bool {
+        let nameless = |who: &WorkspacePerson| {
+            self.fault == Fault::EveryoneIsTheNamelessPerson
+                && who.issuer.as_str().is_empty()
+                && who.subject.as_str().is_empty()
+        };
+        self.fault == Fault::ReceiptForAnyTarget
+            || match (held, target) {
+                (Some(held), Some(who)) => self.same_to(Fault::ReceiptIssuerIgnored, held, who),
+                (None, None) => true,
+                (None, Some(who)) => {
+                    self.fault == Fault::EveryonesReceiptIsAPersons || nameless(who)
+                }
+                (Some(held), None) => {
+                    self.fault == Fault::APersonsReceiptIsEveryones || nameless(held)
+                }
+            }
+    }
+
+    fn write_receipt(&mut self, receipt: Option<&EventReceipt>, target: &Target) {
         let Some(EventReceipt { event, lifetime }) = receipt else {
             return;
         };
         if self.fault == Fault::OnlyLastEvent {
             self.receipts.clear();
         }
-        self.receipts.push((event.clone(), self.now + *lifetime));
+        let until = self.now + *lifetime;
+        self.receipts.push((event.clone(), target.clone(), until));
     }
 }
 
@@ -1009,28 +1045,30 @@ impl Reference {
         })
     }
 
-    /// Makes `change` unless `receipt`'s event was acted on.
+    /// Makes `change` unless `receipt`'s event was acted on for `target`.
     fn on_event<'a>(
         &'a self,
         receipt: Option<EventReceipt>,
+        target: Target,
         change: impl Fn(&mut World) + Send + 'a,
     ) -> Answer<'a, AttributesChange> {
         Box::pin(async move {
             let failure = || WorkspaceStoreError::Backend("the write failed".into());
             let fault = {
                 let mut world = self.step();
-                if receipt.as_ref().is_some_and(|r| world.acted_on(&r.event)) {
+                let held = |r: &EventReceipt| world.acted_on(&r.event, &target);
+                if receipt.as_ref().is_some_and(held) {
                     return Ok(AttributesChange::Repeat);
                 }
                 match world.fault {
-                    Fault::ReceiptBeforeChange => world.write_receipt(receipt.as_ref()),
+                    Fault::ReceiptBeforeChange => world.write_receipt(receipt.as_ref(), &target),
                     Fault::ReceiptAfterChange => change(&mut world),
                     _ => {
                         if self.fails.swap(false, Ordering::SeqCst) {
                             return Err(failure());
                         }
                         change(&mut world);
-                        world.write_receipt(receipt.as_ref());
+                        world.write_receipt(receipt.as_ref(), &target);
                         return Ok(AttributesChange::Applied);
                     }
                 }
@@ -1044,7 +1082,7 @@ impl Reference {
             if fault == Fault::ReceiptBeforeChange {
                 change(&mut world);
             } else {
-                world.write_receipt(receipt.as_ref());
+                world.write_receipt(receipt.as_ref(), &target);
             }
             Ok(AttributesChange::Applied)
         })
@@ -1273,7 +1311,7 @@ impl WorkspaceStore for Reference {
         who: WorkspacePerson,
         event: Option<EventReceipt>,
     ) -> Answer<'_, AttributesChange> {
-        self.on_event(event, move |w| {
+        self.on_event(event, Some(who.clone()), move |w| {
             w.freshness.entry(who.clone()).or_default().person += 1;
         })
     }
@@ -1282,7 +1320,7 @@ impl WorkspaceStore for Reference {
         &self,
         event: Option<EventReceipt>,
     ) -> Answer<'_, AttributesChange> {
-        self.on_event(event, |w| w.everyone += 1)
+        self.on_event(event, None, |w| w.everyone += 1)
     }
 
     fn raise_floors(
@@ -1290,11 +1328,14 @@ impl WorkspaceStore for Reference {
         who: WorkspacePerson,
         names: BTreeSet<AttributeName>,
         revision: u64,
-        event: Option<EventReceipt>,
-    ) -> Answer<'_, AttributesChange> {
-        self.on_event(event, move |w| {
+    ) -> Answer<'_, ()> {
+        self.once(move |w| {
             let fault = w.fault;
             let held = w.freshness.entry(who.clone()).or_default();
+            let higher = |name| held.floors.get(name).is_some_and(|floor| *floor > revision);
+            if fault == Fault::FloorsRaisedAllOrNone && names.iter().any(higher) {
+                return;
+            }
             for name in &names {
                 let floor = held.floors.entry(name.clone()).or_insert(revision);
                 if revision > *floor || fault == Fault::FloorFalls {
