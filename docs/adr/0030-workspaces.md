@@ -596,8 +596,9 @@ he is named, or he has said yes to this workspace (D138), and he isn't blocked.
 **Decided: by an event when there is one, and by the age limit when there isn't.**
 
 ```rust
-janiform.attributes_changed(&who, Changed { names: &["team"], revision: Some(42) }).await?;
-janiform.attributes_changed_for_everyone().await?;   // a team was renamed
+let event = Some(Event { source: "directory", id: "8f3c" });
+janiform.attributes_changed(&who, Changed { names: &["team"], revision: Some(42), event }).await?;
+janiform.attributes_changed_for_everyone(None).await?;   // a team was renamed
 ```
 
 The app calls this when its directory tells it something. **The event only says
@@ -605,10 +606,20 @@ The app calls this when its directory tells it something. **The event only says
 anything. It can still do harm. While the directory is down, it takes away a good
 answer that can't be replaced, and one with a revision far ahead would refuse
 every answer until the source got there. So whoever receives events from outside
-verifies them, and drops one it has seen before by its id (`jti` in a signed
-event). It counts an event as seen only after this call has succeeded.
-Otherwise a call that failed, and is tried again, would be dropped as a repeat,
-and the old answer would stand.
+verifies them, and passes on who sent the event and its id (`jti` in a signed
+event).
+
+**The store keeps a receipt for each event it has acted on.** The receipt is
+written in the same step as the change. A call that failed therefore leaves none,
+and trying it again works. When a receipt for the same source and id is already
+held, the call changes nothing and succeeds. The two are one key, since two
+sources can both send "42". An event about two people is two calls, so each needs
+an id of its own.
+
+Each receipt is held for seven days on the store's clock, whatever comes after
+it. After that, a repeated event is treated as a new one, and while the source is
+down it can again take away a good answer. An event given with no id is acted on
+every time.
 
 **Two numbers, which answer two questions:**
 
@@ -802,6 +813,9 @@ another, and beside one that does compile: `save` from `In<Read>`, `save` from
   second doesn't.
 - The store fails when an event arrives. The app sends the same event again, and
   the old answer is no longer used.
+- Events A, B and A again come from one source, and the generation moves twice.
+  The same id from two sources moves it twice. Once a receipt is more than seven
+  days old, its event moves the generation again.
 - An event names revision 42. An answer from 41 isn't used, nor is one without a
   revision. One from 43 is. The directory goes down, the event is sent again, and
   his Save still works.
