@@ -10,6 +10,8 @@ New here? Start with the [README](../README.md).
   code before other people use your app, and why you'd go either way.
 - [Settings and defaults](settings.md): tables of the stores, algorithms,
   outbound TLS, policy, audit and certificate-binding settings.
+- [Warnings and errors in the log](log-messages.md): for whoever runs the
+  app: what each line means, whether to act, and where to look next.
 - [What is built](status.md): each part, built or planned.
 - [`docs/design.md`](design.md): what janiform is for, how the work
   divides between janiform and its host, and where it is headed.

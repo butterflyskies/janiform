@@ -669,6 +669,8 @@ docs/design.md    design direction: concerns, host/janiform split, audit boundar
 docs/authorization-server.md  design for #25 (janiform issues access tokens);
                   built through increment 6b, and the first slice of increment 7
 docs/runbooks/    operator and integrator runbooks, one per deployment shape
+docs/log-messages.md  what each WARN and ERROR line means, for operators; a new or
+                  changed `warn!` or `error!` changes its row (tests/log_messages.rs)
 docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (proposed, #25);
                   ADR-0019 to ADR-0023 (proposed: the SQLite store, the management
                   surface, what a shipped store keeps, the policy store's write side,

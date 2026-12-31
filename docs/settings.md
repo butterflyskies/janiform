@@ -113,6 +113,7 @@ You pass an `AuditMode` to `Janiform::new`. There is no default.
 
 Janiform installs no `tracing` subscriber, so events go nowhere until your
 app installs one. It sets no time limit on a sink.
+[Warnings and errors in the log](log-messages.md) says what each line means.
 
 ## Certificate-bound access tokens
 
