@@ -285,32 +285,113 @@ async fn pg_a_move_that_fails_leaves_no_receipt() {
     assert_eq!(both(&site.store).await.0, (1 << 63) + 1);
 }
 
-/// What has run out is found through the index on its end, so a call reads
-/// none of what has not. The planner is told not to read the whole table,
-/// which it would choose for one as small as this.
+/// The plan of `sql`, a line for each step, with what `bind` gives it.
+async fn plan_of(
+    conn: &mut PgConnection,
+    sql: AssertSqlSafe<String>,
+    bind: impl FnOnce(Explained) -> Explained,
+) -> Vec<String> {
+    bind(sqlx::query_scalar(sql)).fetch_all(conn).await.unwrap()
+}
+
+type Explained =
+    sqlx::query::QueryScalar<'static, sqlx::Postgres, String, sqlx::postgres::PgArguments>;
+
+/// Receipts that have run out are found through the index on their end, so a
+/// call reads none that has not. The planner is told not to read the whole
+/// table, which it would choose for one as small as this.
 #[tokio::test]
-async fn pg_each_sweep_goes_through_the_index_on_the_end() {
+async fn pg_the_sweep_of_receipts_goes_through_the_index_on_the_end() {
     let mut site = Site::new().await;
     let mut tx = site.side.begin().await.unwrap();
     sqlx::raw_sql("SET LOCAL enable_seqscan = off")
         .execute(&mut *tx)
         .await
         .unwrap();
-    for (sweep, index) in [
-        (SWEEP_INVITATIONS, "workspace_invitations_expires"),
-        (SWEEP_OFFERS, "workspace_offers_expires"),
-        (SWEEP_RECEIPTS, "event_receipts_expires"),
+    let explained = format!("EXPLAIN (COSTS OFF) {SWEEP_RECEIPTS}");
+    let explained = site.schema.sql(&explained);
+    let plan = plan_of(&mut tx, explained, |q| {
+        q.bind(1i64).bind(1i32).bind(SWEPT_PER_CALL)
+    });
+    let plan = plan.await;
+    let through =
+        |step: &String| step.contains("Index Scan") && step.contains("event_receipts_expires");
+    assert!(plan.iter().any(through), "{plan:?}");
+}
+
+/// The oldest ended rows are W's, one more than a sweep's bound, and V has
+/// 10,000 behind them. A call in V clears W of all but its newest, and none of
+/// V. It reads neither the backlog nor all of W for that: each of its two
+/// statements finds its rows through an index, in the order it wants them.
+#[tokio::test]
+async fn pg_a_sweep_clears_the_workspace_that_has_the_oldest_row() {
+    let mut site = Site::new().await;
+    site.make("w").await;
+    site.make("v").await;
+    let ended = SWEPT_PER_CALL + 1;
+    for (table, sweep, columns) in [
+        (
+            "workspace_invitations",
+            SWEEP_INVITATIONS,
+            "(digest, id_h, id, workspace_h, roles, manage, label, actor, \
+             made_s, made_ns, expires_s, expires_ns) \
+             SELECT sha256(int4send(n)), sha256(int4send(n)), int4send(n), id_h, \
+             '[]', false, '', '', 0, 0, n, 0",
+        ),
+        (
+            "workspace_offers",
+            SWEEP_OFFERS,
+            "(id_h, id, workspace_h, person_h, issuer, subject, roles, manage, label, actor, \
+             made_s, made_ns, expires_s, expires_ns) \
+             SELECT sha256(int4send(n)), int4send(n), id_h, sha256(int4send(n)), '', '', \
+             '[]', false, '', '', 0, 0, n, 0",
+        ),
     ] {
-        let explained = site.schema.sql(&format!("EXPLAIN (COSTS OFF) {sweep}"));
-        let plan: Vec<String> = sqlx::query_scalar(explained)
-            .bind(1i64)
-            .bind(1i32)
-            .bind(SWEPT_PER_CALL)
-            .fetch_all(&mut *tx)
-            .await
-            .unwrap();
-        let through = |step: &String| step.contains("Index Scan") && step.contains(index);
-        assert!(plan.iter().any(through), "{sweep}: {plan:?}");
+        for (at, first, last) in [("w", 1, ended), ("v", ended + 1, ended + 10_000)] {
+            site.exec(&format!(
+                "INSERT INTO $S.{table} {columns} \
+                 FROM $S.workspaces, generate_series({first}, {last}) AS n WHERE name = '{at}'"
+            ))
+            .await;
+        }
+        site.exec(&format!("ANALYZE $S.{table}")).await;
+        let explain = |sql: &str| site.schema.sql(&format!("EXPLAIN (COSTS OFF) {sql}"));
+        let (oldest, clear) = (explain(sweep.oldest), explain(sweep.clear));
+        let at = crate::sql_encode::workspaces::workspace_key(&w());
+        let when = 1_000_000i64;
+        let oldest = plan_of(&mut site.side, oldest, |q| q.bind(when).bind(0i32)).await;
+        let clear = plan_of(&mut site.side, clear, |q| {
+            q.bind(when).bind(0i32).bind(at).bind(SWEPT_PER_CALL)
+        });
+        let clear = clear.await;
+        for (plan, index) in [(oldest, "expires"), (clear, "workspace")] {
+            let through = format!("Index Scan using {table}_{index} on");
+            assert!(plan.iter().any(|step| step.contains(&through)), "{plan:?}");
+            let slow = |step: &String| step.contains("Sort") || step.contains("Seq Scan");
+            assert!(!plan.iter().any(slow), "{plan:?}");
+        }
+
+        let v = || WorkspaceId::new("v");
+        if table == "workspace_offers" {
+            let new = NewOffer {
+                workspace: v(),
+                ..offer("o", "bob")
+            };
+            let put = site.store.make_offer(new, HOST).await.unwrap();
+            assert_eq!(put, OfferPut::Offered { replaced: None });
+        } else {
+            let new = NewInvitation {
+                workspace: v(),
+                ..invitation("i", WEEK)
+            };
+            let put = site.store.invite(new, HOST).await.unwrap();
+            assert_eq!(put, InvitationPut::Invited);
+        }
+        let left = format!("SELECT count(*) FROM $S.{table} WHERE expires_s <= {ended}");
+        assert_eq!(site.scalar(&left).await, 1, "{table}");
+        let newest = format!("SELECT min(expires_s) FROM $S.{table}");
+        assert_eq!(site.scalar(&newest).await, ended, "{table}");
+        assert_eq!(site.count(table).await, 10_002, "{table}");
     }
 }
 

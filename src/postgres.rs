@@ -80,11 +80,12 @@
 //! store would wait for one of the other, and no more. After those locks a call
 //! waits only for the row of an invitation, an offer or a receipt, or for
 //! another insert of one id, digest or name. Its sweep of what has run out
-//! comes last and skips the rows it would wait for, so no call waits for
-//! anything while it holds rows it has swept. A cycle needs two calls in two
-//! workspaces that insert or lock the same two ids or digests, which a host
-//! gives twice only by mistake; Postgres ends one, and it is run again.
-//! `src/postgres/workspaces.rs` says what each call waits for.
+//! comes last. It clears one workspace, whose lock it takes shared if that is
+//! free and not at all if it isn't, and it skips the rows it would wait for. So
+//! no call waits for anything while it holds rows it has swept. A cycle needs
+//! two calls in two workspaces that insert or lock the same two ids or digests,
+//! which a host gives twice only by mistake; Postgres ends one, and it is run
+//! again. `src/postgres/workspaces.rs` says what each call waits for.
 //!
 //! A call of that store that refuses, or answers that there was nothing to
 //! change, rolls back. The other stores commit such a call.

@@ -460,7 +460,7 @@ async fn pg_an_event_comes_again_while_its_receipt_ends_and_is_swept() {
             let (last, over) = (start() + day - NANO, start() + day + NANO);
             site.clock.set(if ended_before { over } else { last });
             let mut first = Held::on(&site).await;
-            first.call().sweep(SWEEP_RECEIPTS, over).await.unwrap();
+            first.call().sweep_receipts(over).await.unwrap();
             let clock = site.clock.clone();
             let second = site.store.move_generation(bob(), event("e", day));
             let got = first.then(second, || clock.set(over), end).await.unwrap();
@@ -474,11 +474,13 @@ async fn pg_an_event_comes_again_while_its_receipt_ends_and_is_swept() {
     }
 }
 
-/// Bob's offer O1 runs out, and another call's sweep deletes it, while O2 is
-/// being made. O2 replaced nothing, and it lasts its whole lifetime from when
-/// the call went on.
+/// Bob's offer O1 runs out while another call holds its row, and O2 waits for
+/// that row. O2 replaced nothing, and it lasts its whole lifetime from when the
+/// call went on. The first call is one of another workspace that takes O1's id,
+/// up to its delete: a call of the same workspace would hold O2 up before it
+/// came to the row.
 #[tokio::test]
-async fn pg_an_offer_ends_and_is_swept_while_another_is_made() {
+async fn pg_an_offer_ends_while_another_waits_for_its_row() {
     for end in ENDS {
         let site = Site::new().await;
         site.make("w").await;
@@ -487,7 +489,7 @@ async fn pg_an_offer_ends_and_is_swept_while_another_is_made() {
         let (last, over) = (start() + WEEK - NANO, start() + WEEK + NANO);
         site.clock.set(last);
         let mut first = Held::on(&site).await;
-        first.call().sweep(SWEEP_OFFERS, over).await.unwrap();
+        first.run("DELETE FROM $S.workspace_offers").await;
         let clock = site.clock.clone();
         let second = site.store.make_offer(offer("o2", "bob"), HOST);
         let got = first.then(second, || clock.set(over), end).await.unwrap();
@@ -608,6 +610,175 @@ async fn pg_two_sweeps_that_meet_wait_for_neither() {
     );
     assert_eq!(site.scalar(&left).await, 2);
     assert_eq!(site.count("workspace_offers").await, 2);
+}
+
+/// Carol is using the invitation I, just before its end, when a call in V
+/// sweeps. The oldest ended row it can have is another of W's, Bob's offer or
+/// the invitation I2. A read that found that row gone would have no workspace to
+/// wait for, and would say that it has ended while Carol is no member yet. So
+/// the sweep leaves it, waiting for nothing, and the read waits for Carol. The
+/// next call in V sweeps it.
+#[tokio::test]
+async fn pg_a_sweep_leaves_a_workspace_where_a_change_is_under_way() {
+    for end in ENDS {
+        for offers in [true, false] {
+            let mut site = nearly_over().await;
+            site.make("v").await;
+            site.clock.set(start());
+            let put = site.store.invite(invitation("i2", WEEK), HOST).await;
+            assert_eq!(put.unwrap(), InvitationPut::Invited);
+            site.clock.set(over() - NANO);
+            let mut first = Held::on(&site).await;
+            let (digest, carol) = (InvitationDigest::of("i"), person("carol"));
+            let came = first.call().accept_invitation(digest, &carol).await;
+            assert!(joined(Ok(done(came))));
+            site.clock.set(over());
+            let in_v = async |site: &Site, id: &str| {
+                if offers {
+                    let put = site.store.make_offer(offer_in("v", offer(id, id)), HOST);
+                    assert_eq!(put.await.unwrap(), OfferPut::Offered { replaced: None });
+                } else {
+                    let new = NewInvitation {
+                        workspace: WorkspaceId::new("v"),
+                        ..invitation(id, WEEK)
+                    };
+                    let put = site.store.invite(new, HOST).await.unwrap();
+                    assert_eq!(put, InvitationPut::Invited);
+                }
+            };
+            let shows_none = async |site: &Site| {
+                if offers {
+                    offers_to_bob(site).await.is_empty()
+                } else {
+                    let open = site.store.invitation(InvitationDigest::of("i2")).await;
+                    open.unwrap().is_none()
+                }
+            };
+            let case = format!("{end}, offers: {offers}");
+            let ended = match offers {
+                true => "SELECT count(*) FROM $S.workspace_offers WHERE id = 'o1'",
+                false => "SELECT count(*) FROM $S.workspace_invitations WHERE id = 'i2'",
+            };
+            in_v(&site, "x").await;
+            assert_eq!(site.scalar(ended).await, 1, "{case}: W is busy");
+            let gone = first.then(shows_none(&site), || {}, end).await;
+            assert!(gone, "{case}");
+            assert_eq!(is_member(&site, "carol").await, end == "COMMIT", "{case}");
+            in_v(&site, "y").await;
+            assert_eq!(site.scalar(ended).await, 0, "{case}: W is free");
+            assert!(shows_none(&site).await, "{case}");
+        }
+    }
+}
+
+/// Another call holds the row of I2, and W is free. The sweep deletes the other
+/// ended row of W and doesn't wait for that one.
+#[tokio::test]
+async fn pg_a_sweep_skips_a_row_that_another_call_holds() {
+    let mut site = nearly_over().await;
+    site.make("v").await;
+    site.clock.set(start());
+    let put = site.store.invite(invitation("i2", WEEK), HOST).await;
+    assert_eq!(put.unwrap(), InvitationPut::Invited);
+    site.clock.set(over());
+    let mut beside = Held::on(&site).await;
+    beside
+        .run("SELECT 1 FROM $S.workspace_invitations WHERE id = 'i2' FOR UPDATE")
+        .await;
+    let new = NewInvitation {
+        workspace: WorkspaceId::new("v"),
+        ..invitation("x", WEEK)
+    };
+    let put = site.store.invite(new, HOST).await;
+    assert_eq!(put.unwrap(), InvitationPut::Invited);
+    let ended = "SELECT count(*) FROM $S.workspace_invitations WHERE id = 'i'";
+    assert_eq!(site.scalar(ended).await, 0);
+    assert_eq!(site.count("workspace_invitations").await, 2);
+}
+
+/// Six workspaces have one ended invitation each. Two calls that sweep at once
+/// pick two of them, so each pair clears as many rows as it adds, and the table
+/// doesn't grow.
+#[tokio::test]
+async fn pg_two_sweeps_at_once_clear_two_workspaces() {
+    let mut site = Site::new().await;
+    let new = |at: &str, id: &str, lifetime: Duration| NewInvitation {
+        workspace: WorkspaceId::new(at),
+        ..invitation(id, lifetime)
+    };
+    site.make("w").await;
+    site.make("v").await;
+    for n in 0..6 {
+        let at = format!("u{n}");
+        site.make(&at).await;
+        let put = site.store.invite(new(&at, &at, NANO * (n + 1)), HOST).await;
+        assert_eq!(put.unwrap(), InvitationPut::Invited);
+    }
+    site.clock.advance(WEEK);
+    for round in 0..3 {
+        let (mut a, mut b) = (Held::on(&site).await, Held::on(&site).await);
+        for (held, at) in [(&mut a, "w"), (&mut b, "v")] {
+            let new = new(at, &format!("{at}{round}"), WEEK);
+            let put = held.call().invite(&new, &host()).await;
+            assert_eq!(done(put), InvitationPut::Invited);
+        }
+        a.run("COMMIT").await;
+        b.run("COMMIT").await;
+        assert_eq!(site.count("workspace_invitations").await, 6, "{round}");
+    }
+    let ended = "SELECT count(*) FROM $S.workspace_invitations WHERE id LIKE 'u%'";
+    assert_eq!(site.scalar(ended).await, 0);
+}
+
+/// A call in W is under way, and a call in V has picked Bob's ended offer to
+/// sweep and left it, since W was busy. It still holds that row. The call in W
+/// then wants it. It waits only until the other commits, and gets it.
+#[tokio::test]
+async fn pg_a_row_that_a_sweep_picked_and_left_is_free_once_it_commits() {
+    let mut site = nearly_over().await;
+    site.make("v").await;
+    site.clock.set(over());
+    let (mut in_w, mut in_v) = (Held::on(&site).await, Held::on(&site).await);
+    let held = in_w.call().lock(workspace_key(&w())).await;
+    assert!(held.unwrap().is_some());
+    let theirs = offer_in("v", offer("x", "dan"));
+    let put = in_v.call().make_offer(&theirs, &host()).await;
+    assert_eq!(done(put), OfferPut::Offered { replaced: None });
+    let new = offer("o2", "bob");
+    let second = async { done(in_w.call().make_offer(&new, &host()).await) };
+    let put = in_v.then(second, || {}, "COMMIT").await;
+    assert_eq!(put, OfferPut::Offered { replaced: None });
+    in_w.run("COMMIT").await;
+    assert_eq!(offers_to_bob(&site).await, ["o2"]);
+    assert_eq!(site.count("workspace_offers").await, 2);
+}
+
+/// A roster has its workspace's lock and has not read the clock when a call in
+/// V deletes the workspace's ended offer. The two hold W beside each other. The
+/// offer had ended by any clock the roster can read, so it doesn't show it.
+#[tokio::test]
+async fn pg_a_sweep_deletes_an_ended_offer_while_a_roster_is_read() {
+    let site = nearly_over().await;
+    site.make("v").await;
+    site.clock.set(over());
+    let mut holder = Held::holding(&site, "workspace_rules").await;
+    let ended = site
+        .schema
+        .sql("SELECT count(*) FROM $S.workspace_offers WHERE id = 'o1'");
+    let ([_, _, offers], left) = tokio::join!(roster_of(&site), async {
+        holder.is_waited_for_by(1).await;
+        let new = offer_in("v", offer("x", "dan"));
+        let put = site.store.make_offer(new, HOST).await;
+        assert_eq!(put.unwrap(), OfferPut::Offered { replaced: None });
+        let left: i64 = sqlx::query_scalar(ended)
+            .fetch_one(&mut holder.watch)
+            .await
+            .unwrap();
+        holder.run("COMMIT").await;
+        left
+    });
+    assert_eq!(left, 0, "it was deleted while the roster was read");
+    assert!(offers.is_empty(), "{offers:?}");
 }
 
 fn hex(bytes: &[u8]) -> String {

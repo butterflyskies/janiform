@@ -511,7 +511,8 @@ pub(super) const V8: &[&str] = &[
         made_s bigint NOT NULL, made_ns integer NOT NULL,
         expires_s bigint NOT NULL, expires_ns integer NOT NULL
     )",
-    "CREATE INDEX workspace_invitations_workspace ON $S.workspace_invitations (workspace_h)",
+    "CREATE INDEX workspace_invitations_workspace ON $S.workspace_invitations
+        (workspace_h, expires_s, expires_ns)",
     "CREATE INDEX workspace_invitations_expires ON $S.workspace_invitations (expires_s, expires_ns)",
     // One offer waits for each person in each workspace (D133).
     "CREATE TABLE $S.workspace_offers (
@@ -529,6 +530,8 @@ pub(super) const V8: &[&str] = &[
         UNIQUE (workspace_h, person_h)
     )",
     "CREATE INDEX workspace_offers_person ON $S.workspace_offers (person_h)",
+    "CREATE INDEX workspace_offers_workspace ON $S.workspace_offers
+        (workspace_h, expires_s, expires_ns)",
     "CREATE INDEX workspace_offers_expires ON $S.workspace_offers (expires_s, expires_ns)",
     // The history stays when its workspace is deleted (D135).
     "CREATE TABLE $S.workspace_history (

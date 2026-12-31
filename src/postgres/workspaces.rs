@@ -38,9 +38,15 @@
 //!   is seen by the second read.
 //! - **A row counts by its end,** and not by whether it is still in the table.
 //!   Ended rows are swept by each `invite` or `make_offer` that succeeds and by
-//!   each move of a generation, as its last statement, up to a bound
+//!   each move of a generation, as the last thing it does, up to a bound
 //!   ([`SWEPT_PER_CALL`]). A row that another call holds is skipped. So a sweep
 //!   waits for nothing, and a call that has swept waits for nothing after it.
+//! - **A row is swept under its workspace's lock,** shared. A read that finds no
+//!   row has no workspace to wait for, so a row may go only when no change to
+//!   its workspace is under way. A sweep therefore clears one workspace, that of
+//!   the oldest ended row, and nothing if a change to it is under way
+//!   ([`Call::sweep_workspace`]). A receipt is of no workspace, and no read
+//!   looks at one.
 //! - **A refusal leaves nothing.** A change that refuses, or answers that there
 //!   was nothing to change, rolls back whole ([`End::RollBack`]). `make_offer`
 //!   can then delete the offer it replaces before the insert that decides
@@ -67,6 +73,11 @@
 //! before the wait, so it ends early by as much, and never late. If it commits
 //! a row that has already ended, the answer is still `Exists`, and the same
 //! call made again finds the ended row and replaces it.
+//!
+//! Such a call also deletes the ended row that it replaces, which can be another
+//! workspace's, without that one's lock. A read that then finds no row can leave
+//! it out while a change to that workspace, judged before the row's end, is
+//! still under way.
 //!
 //! **What a read sees.** `access`, `history` and `freshness` look at no end.
 //! Each answers from the snapshot that its first statement takes. It takes no
@@ -125,13 +136,14 @@ use super::{col, Db, Fail, Mode, PostgresError};
 /// ([`super::PostgresConfig::with_lock_timeout`]) is an error.
 ///
 /// An invitation, an offer or a receipt that has run out counts for nothing
-/// from that instant, and its row is deleted later. Each
-/// [`WorkspaceStore::invite`] that succeeds deletes ended invitations, each
-/// [`WorkspaceStore::make_offer`] that succeeds ended offers, and each move of a
-/// generation ended receipts: at most 100, the oldest first, and none that
-/// another call holds. So a row can outlast the next such call, if that call is
-/// refused, if another holds the row, or if more than 100 had ended. If no such
-/// call comes, it stays.
+/// from that instant, and its row is deleted later, by best effort. Each
+/// [`WorkspaceStore::invite`] that succeeds deletes ended invitations, and each
+/// [`WorkspaceStore::make_offer`] that succeeds ended offers, of one workspace:
+/// the one that has the oldest. If a change to that workspace is under way, it
+/// deletes none. Each move of a generation deletes ended receipts. A call
+/// deletes at most 100, the oldest first and none that another call holds, in
+/// addition to any row that it replaces. So a row can outlast many such calls,
+/// and if none comes, it stays.
 pub struct PostgresWorkspaceStore {
     // Every field is private to this module, so only `new` and the
     // `#[cfg(test)]` `with_clock` can build one, and only `with_clock`
@@ -754,33 +766,57 @@ fn keyed<'q>(db: &Db, sql: &str, keys: &[Key]) -> Query<'q, Postgres, PgArgument
         .fold(sqlx::query(db.sql(sql)), |query, key| query.bind(*key))
 }
 
-/// The most rows one sweep deletes, the oldest first. Each call that sweeps
-/// adds one row at most, so a backlog shrinks, and a call that finds very many
-/// ended rows doesn't have to delete them all within its statement timeout.
+/// The most rows one sweep deletes, the oldest first, so that a call that finds
+/// very many ended rows doesn't have to delete them all within its statement
+/// timeout.
 pub(super) const SWEPT_PER_CALL: i64 = 100;
 
-/// Deletes the rows of a table, keyed by one column, whose end is at or before
-/// (`$1`, `$2`), through the index on it, but those another call holds.
+/// Deletes the receipts whose end is at or before (`$1`, `$2`), through the
+/// index on it, but those another call holds.
+pub(super) const SWEEP_RECEIPTS: &str = "DELETE FROM $S.event_receipts WHERE receipt_h IN \
+     (SELECT receipt_h FROM $S.event_receipts WHERE (expires_s, expires_ns) <= ($1, $2) \
+     ORDER BY expires_s, expires_ns LIMIT $3 FOR UPDATE SKIP LOCKED)";
+
+/// The two statements that sweep a table of what workspaces have.
+#[derive(Clone, Copy)]
+pub(super) struct Sweep {
+    /// Finds the workspace of the row that ended first, of those that ended at
+    /// or before (`$1`, `$2`), and locks that row. A second call at the same time
+    /// then finds another one, where both would clear the same.
+    pub(super) oldest: &'static str,
+    /// Deletes the rows of the workspace `$3` that ended by then, `$4` at most.
+    /// `ARRAY` has Postgres find them once: a join could find them again for each
+    /// row it looks at, and `SKIP LOCKED` would then go past the bound.
+    pub(super) clear: &'static str,
+}
+
 macro_rules! sweep {
     ($table:literal, $key:literal) => {
-        concat!(
-            "DELETE FROM $S.",
-            $table,
-            " WHERE ",
-            $key,
-            " IN (SELECT ",
-            $key,
-            " FROM $S.",
-            $table,
-            " WHERE (expires_s, expires_ns) <= ($1, $2) \
-             ORDER BY expires_s, expires_ns LIMIT $3 FOR UPDATE SKIP LOCKED)"
-        )
+        Sweep {
+            oldest: concat!(
+                "SELECT workspace_h FROM $S.",
+                $table,
+                " WHERE (expires_s, expires_ns) <= ($1, $2) \
+                 ORDER BY expires_s, expires_ns LIMIT 1 FOR UPDATE SKIP LOCKED"
+            ),
+            clear: concat!(
+                "DELETE FROM $S.",
+                $table,
+                " WHERE ",
+                $key,
+                " = ANY (ARRAY(SELECT ",
+                $key,
+                " FROM $S.",
+                $table,
+                " WHERE workspace_h = $3 AND (expires_s, expires_ns) <= ($1, $2) \
+                 ORDER BY expires_s, expires_ns LIMIT $4 FOR UPDATE SKIP LOCKED))"
+            ),
+        }
     };
 }
 
-pub(super) const SWEEP_INVITATIONS: &str = sweep!("workspace_invitations", "digest");
-pub(super) const SWEEP_OFFERS: &str = sweep!("workspace_offers", "id_h");
-pub(super) const SWEEP_RECEIPTS: &str = sweep!("event_receipts", "receipt_h");
+pub(super) const SWEEP_INVITATIONS: Sweep = sweep!("workspace_invitations", "digest");
+pub(super) const SWEEP_OFFERS: Sweep = sweep!("workspace_offers", "id_h");
 
 /// Whose generation a call moves.
 #[derive(Clone, Copy)]
@@ -1018,17 +1054,52 @@ impl Call<'_> {
         Ok(())
     }
 
-    /// Runs `sql`, one of the sweeps, for what has ended at `now`. It is the
-    /// last statement of its call: it skips every row it would have to wait
-    /// for, and the call waits for nothing while it holds the rows swept.
-    pub(super) async fn sweep(&mut self, sql: &str, now: SystemTime) -> Result<(), Fail> {
+    /// Deletes receipts that have ended at `now`. It is the last statement of
+    /// its call: it skips every row it would have to wait for, and the call
+    /// waits for nothing while it holds the rows swept.
+    pub(super) async fn sweep_receipts(&mut self, now: SystemTime) -> Result<(), Fail> {
         let at = split(now)?;
-        sqlx::query(self.db.sql(sql))
+        sqlx::query(self.db.sql(SWEEP_RECEIPTS))
             .bind(at.0)
             .bind(at.1)
             .bind(SWEPT_PER_CALL)
             .execute(&mut *self.c)
             .await?;
+        Ok(())
+    }
+
+    /// Deletes what has ended at `now` in the workspace that has the oldest such
+    /// row, and nothing if a change to that workspace is under way. It is the
+    /// last thing its call does, and like [`Call::sweep_receipts`] it waits for
+    /// nothing.
+    ///
+    /// Once the lock is held, every change that was judged before `now` has
+    /// committed, and those that come are judged later. So a read that doesn't
+    /// find a row deleted here misses no change that used it.
+    async fn sweep_workspace(&mut self, sweep: Sweep, now: SystemTime) -> Result<(), Fail> {
+        let when = split(now)?;
+        let oldest = sqlx::query(self.db.sql(sweep.oldest))
+            .bind(when.0)
+            .bind(when.1)
+            .fetch_optional(&mut *self.c)
+            .await?;
+        let Some(row) = oldest else {
+            return Ok(());
+        };
+        let at = digest(&row, 0)?;
+        let free = sqlx::query_scalar("SELECT pg_catalog.pg_try_advisory_xact_lock_shared($1)")
+            .bind(workspace_lock(self.db, at))
+            .fetch_one(&mut *self.c)
+            .await?;
+        if free {
+            sqlx::query(self.db.sql(sweep.clear))
+                .bind(when.0)
+                .bind(when.1)
+                .bind(at)
+                .bind(SWEPT_PER_CALL)
+                .execute(&mut *self.c)
+                .await?;
+        }
         Ok(())
     }
 
@@ -1378,7 +1449,7 @@ impl Call<'_> {
             label: new.label.clone(),
         };
         self.record(at, by, &change, now).await?;
-        self.sweep(SWEEP_INVITATIONS, now).await?;
+        self.sweep_workspace(SWEEP_INVITATIONS, now).await?;
         Ok(Commit(InvitationPut::Invited))
     }
 
@@ -1590,7 +1661,7 @@ impl Call<'_> {
             replaced: replaced.clone(),
         };
         self.record(at, by, &change, now).await?;
-        self.sweep(SWEEP_OFFERS, now).await?;
+        self.sweep_workspace(SWEEP_OFFERS, now).await?;
         Ok(Commit(OfferPut::Offered { replaced }))
     }
 
@@ -1963,7 +2034,7 @@ impl Call<'_> {
         if moved.execute(&mut *self.c).await?.rows_affected() != 1 {
             return Err(Fail::Decode("a generation that can move up by one"));
         }
-        self.sweep(SWEEP_RECEIPTS, now).await?;
+        self.sweep_receipts(now).await?;
         Ok(Commit(AttributesChange::Applied))
     }
 
