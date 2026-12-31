@@ -15,6 +15,13 @@
 //!   is read by the next statement: a workspace with none was deleted, perhaps
 //!   while this call waited. `create` takes no such lock, since no other call
 //!   can see the workspace before it commits.
+//! - **One person, one lock, for offers.** `offers_to` can't lock a workspace it
+//!   doesn't know of, and a first offer to someone can come from any. So
+//!   `make_offer` takes an advisory lock on the person before its workspace's
+//!   ([`LOCK_PERSON`]), and `offers_to` takes the same one shared before it looks
+//!   for the workspaces ([`SHARE_PERSON`]). While it reads, no offer to that
+//!   person can be added. The other changes to an offer don't take it: they only
+//!   end one, and its row names the workspace.
 //! - **One person, one lock, for events.** A move of a person's generation, or
 //!   of everyone's, first makes sure that its row is there and then locks it
 //!   ([`Call::lock_generation`]). These are two statements, because one can't
@@ -43,8 +50,9 @@
 //!   to end. An `invite` or a `make_offer` also looks for one that waits under
 //!   the same id, before it deletes anything.
 //!
-//! **What waits for what.** A change waits for the lock of its workspace, or
-//! of its person or everyone. Holding that, it can wait for the row of an
+//! **What waits for what.** A change waits for the lock of its workspace, or, if
+//! it moves a generation, for that of its person or everyone. Before its
+//! workspace's, a `make_offer` waits for the person's. With those, a change can wait for the row of an
 //! invitation, an offer or a receipt that a sweep is deleting, and a sweep is
 //! the last thing its call does. A `create` can wait for another that takes the
 //! same id or name. An `invite` or a `make_offer` can also wait for another
@@ -79,7 +87,8 @@
 //! wait, so a change waits for the reads that came before it, and those that come
 //! after wait for the change. `offers_to` can need several workspaces. While it
 //! waits for one it holds those it has, so one slow change can hold up calls to
-//! other workspaces too. Each wait has the lock timeout as its bound.
+//! other workspaces too. It also holds the person, so a new offer to them waits,
+//! whichever workspace it is from. Each wait has the lock timeout as its bound.
 //!
 //! What such a read says of one workspace says nothing of another. A roster of W
 //! can show that an end has passed while a change to V, judged before that end,
@@ -727,6 +736,17 @@ fn workspace_lock(db: &Db, at: Key) -> i64 {
     db.schema.lock(&[&b"workspace\0"[..], &at].concat())
 }
 
+/// The two keys of the advisory lock on the person `who`, for offers: the
+/// halves of 64 bits like those of [`workspace_lock`]. Postgres keeps the locks
+/// of two `integer`s apart from those of one `bigint`, so no person's is ever
+/// also a workspace's. If one could be, two calls could take the same two locks
+/// in opposite orders.
+fn person_lock(db: &Db, who: Key) -> [i32; 2] {
+    let bits = db.schema.lock(&[&b"person\0"[..], &who].concat());
+    let [a, b, c, d, e, f, g, h] = bits.to_be_bytes();
+    [[a, b, c, d], [e, f, g, h]].map(i32::from_be_bytes)
+}
+
 /// `sql`, whose every value is a digest: `$1` is the first of `keys`, and so
 /// on.
 fn keyed<'q>(db: &Db, sql: &str, keys: &[Key]) -> Query<'q, Postgres, PgArguments> {
@@ -863,6 +883,18 @@ impl Call<'_> {
         .bind(keys.into_iter().collect::<Vec<i64>>())
         .execute(&mut *self.c)
         .await?;
+        Ok(())
+    }
+
+    /// Takes the lock on the person `who` until the call ends, with `sql`, which
+    /// is [`LOCK_PERSON`] or [`SHARE_PERSON`]. It comes before any workspace's.
+    async fn take_person(&mut self, sql: &'static str, who: Key) -> Result<(), Fail> {
+        let [high, low] = person_lock(self.db, who);
+        sqlx::query(sql)
+            .bind(high)
+            .bind(low)
+            .execute(&mut *self.c)
+            .await?;
         Ok(())
     }
 
@@ -1488,6 +1520,7 @@ impl Call<'_> {
     ) -> Ended<OfferPut> {
         let at = encode::workspace_key(&new.workspace);
         let (id, to) = (encode::offer_key(&new.id), encode::person_key(&new.to));
+        self.take_person(LOCK_PERSON, to).await?;
         if self.lock(at).await?.is_none() {
             return Ok(RollBack(OfferPut::NoWorkspace));
         }
@@ -1563,10 +1596,14 @@ impl Call<'_> {
 
     /// The workspaces are found by every offer to `who`, those that have ended
     /// too: an accept that is under way can have used one just before its end.
+    /// They are found by the statement after the wait for the person, which sees
+    /// an offer that was committed meanwhile. From then on there can only be
+    /// fewer, so the second read finds none whose workspace isn't locked.
     pub(super) async fn offers_to(
         &mut self,
         who: Key,
     ) -> Result<Vec<(Workspace, WorkspaceOffer)>, Fail> {
+        self.take_person(SHARE_PERSON, who).await?;
         let sql = "SELECT workspace_h FROM $S.workspace_offers WHERE person_h = $1";
         let found = self.all(sql, &[who]).await?;
         let found: Vec<Key> = found
@@ -1963,5 +2000,11 @@ impl Call<'_> {
 }
 
 const FIND_INVITATION: &str = "SELECT workspace_h FROM $S.workspace_invitations WHERE digest = $1";
+
+/// For the one call that adds an offer to the person.
+const LOCK_PERSON: &str = "SELECT pg_catalog.pg_advisory_xact_lock($1, $2)";
+
+/// For a read of the offers to the person, beside other such reads.
+const SHARE_PERSON: &str = "SELECT pg_catalog.pg_advisory_xact_lock_shared($1, $2)";
 
 const DELETE_OFFER: &str = "DELETE FROM $S.workspace_offers WHERE id_h = $1";

@@ -152,6 +152,13 @@ fn on_workspace(site: &Site, at: &str, mode: &str) -> Advisory {
     (high, low, 1, mode.into(), true)
 }
 
+/// The lock on the person `who`, for offers, once held.
+fn on_person(site: &Site, who: &str, mode: &str) -> Advisory {
+    let key = person_key(&person(who));
+    let (high, low) = halves(site, &[&b"person\0"[..], &key].concat());
+    (high, low, 2, mode.into(), true)
+}
+
 /// The answer of a first call, which has to have made its change.
 fn done<T: std::fmt::Debug>(ended: Result<End<T>, Fail>) -> T {
     match ended.unwrap() {
@@ -557,9 +564,12 @@ async fn pg_two_sweeps_that_meet_wait_for_neither() {
     let mut site = Site::new().await;
     site.make("w").await;
     site.make("v").await;
-    let to_bob = |at: &str, id: &str| offer_in(at, offer(id, "bob"));
-    for (at, id) in [("w", "ended-w"), ("v", "ended-v")] {
-        let put = site.store.make_offer(to_bob(at, id), HOST).await;
+    let (to_bob, to_dan) = (
+        |id: &str| offer(id, "bob"),
+        |id: &str| offer_in("v", offer(id, "dan")),
+    );
+    for new in [to_bob("ended-w"), to_dan("ended-v")] {
+        let put = site.store.make_offer(new, HOST).await;
         assert_eq!(put.unwrap(), OfferPut::Offered { replaced: None });
     }
     site.clock.advance(WEEK);
@@ -582,8 +592,8 @@ async fn pg_two_sweeps_that_meet_wait_for_neither() {
         done(put)
     }
     let (in_w, in_v, ()) = tokio::join!(
-        make(&mut a, to_bob("w", "new-w")),
-        make(&mut b, to_bob("v", "new-v")),
+        make(&mut a, to_bob("new-w")),
+        make(&mut b, to_dan("new-v")),
         async {
             holder.is_waited_for_by(2).await;
             holder.run("COMMIT").await;
@@ -918,6 +928,7 @@ async fn pg_the_other_reads_wait_for_no_change() {
 }
 
 /// Each read that looks at an end holds its workspace, shared, until it ends.
+/// Bob's list holds him too.
 #[tokio::test]
 async fn pg_a_read_holds_its_workspace_shared() {
     let site = nearly_over().await;
@@ -938,7 +949,89 @@ async fn pg_a_read_holds_its_workspace_shared() {
     let waits = read.call().offers_to(person_key(&person("bob"))).await;
     assert_eq!(waits.unwrap().len(), 1);
     let held = advisory_locks(&mut read.watch, read.pid).await;
-    assert_eq!(held, want);
+    let [workspace] = want;
+    assert_eq!(held, [workspace, on_person(&site, "bob", "ShareLock")]);
+}
+
+/// The first offer ever to Bob is being made, so nothing yet names a workspace
+/// that his list could wait for. It waits for him, and then shows the offer, or
+/// nothing if that was rolled back.
+#[tokio::test]
+async fn pg_a_list_of_offers_waits_while_the_first_one_is_made() {
+    for end in ENDS {
+        let site = Site::new().await;
+        site.make("w").await;
+        let mut first = Held::on(&site).await;
+        let put = first.call().make_offer(&offer("o1", "bob"), &host()).await;
+        assert_eq!(done(put), OfferPut::Offered { replaced: None });
+        let waits = first.then(offers_to_bob(&site), || {}, end).await;
+        let want: &[&str] = if end == "COMMIT" { &["o1"] } else { &[] };
+        assert_eq!(waits, want, "{end}");
+    }
+}
+
+/// While Bob's list waits for the workspace that has an offer to him, another
+/// workspace makes him one. That waits for the list, which has not locked the
+/// other workspace, and it is not on the list.
+#[tokio::test]
+async fn pg_an_offer_made_while_a_list_waits_is_not_on_it() {
+    let site = Site::new().await;
+    site.make("w").await;
+    site.make("v").await;
+    let put = site.store.make_offer(offer("o1", "bob"), HOST).await;
+    assert_eq!(put.unwrap(), OfferPut::Offered { replaced: None });
+    let (mut first, mut read) = (Held::on(&site).await, Held::on(&site).await);
+    let (first_pid, read_pid) = (first.pid, read.pid);
+    let held = first.call().lock(workspace_key(&w())).await;
+    assert!(held.unwrap().is_some());
+    let mut watch = PgConnection::connect(&pg_url()).await.unwrap();
+    let (open, put, ()) = tokio::join!(
+        async {
+            let open = read.call().offers_to(person_key(&person("bob"))).await;
+            read.run("COMMIT").await;
+            open.unwrap()
+        },
+        async {
+            waited_for(&mut watch, first_pid, 1).await;
+            let late = offer_in("v", offer("o2", "bob"));
+            site.store.make_offer(late, HOST).await
+        },
+        async {
+            waited_for(&mut first.watch, read_pid, 1).await;
+            first.run("COMMIT").await;
+        }
+    );
+    assert_eq!(put.unwrap(), OfferPut::Offered { replaced: None });
+    let ids: Vec<&str> = open.iter().map(|(_, o)| o.id.as_str()).collect();
+    assert_eq!(ids, ["o1"]);
+    assert_eq!(offers_to_bob(&site).await.len(), 2);
+}
+
+/// A new offer to Bob holds him while it waits for its workspace. In the other
+/// order, it could hold the workspace that his list waits for while it waits for
+/// the list.
+#[tokio::test]
+async fn pg_a_new_offer_locks_the_person_before_the_workspace() {
+    let site = Site::new().await;
+    site.make("w").await;
+    let (mut first, mut second) = (Held::on(&site).await, Held::on(&site).await);
+    let held = first.call().lock(workspace_key(&w())).await;
+    assert!(held.unwrap().is_some());
+    let pid = second.pid;
+    let new = offer("o1", "bob");
+    let (put, held) = tokio::join!(
+        async { second.call().make_offer(&new, &host()).await },
+        async {
+            first.is_waited_for_by(1).await;
+            let held = advisory_locks(&mut first.watch, pid).await;
+            first.run("COMMIT").await;
+            held
+        }
+    );
+    assert_eq!(done(put), OfferPut::Offered { replaced: None });
+    let mut waiting = on_workspace(&site, "w", "ExclusiveLock");
+    waiting.4 = false;
+    assert_eq!(held, [waiting, on_person(&site, "bob", "ExclusiveLock")]);
 }
 
 /// A read holds the workspace, a change waits for it, and a second read comes.
@@ -1021,7 +1114,7 @@ fn in_lock_order(site: &Site) -> [String; 2] {
 /// holds that one while it waits for the other. The offers went in the other way
 /// round, and so are the workspaces' digests. Postgres can untangle two reads
 /// that took their locks in opposite orders with no error, so the order is
-/// looked at itself.
+/// looked at itself. Bob is held all the while.
 #[tokio::test]
 async fn pg_the_offers_workspaces_are_locked_in_the_order_of_their_keys() {
     let site = Site::new().await;
@@ -1040,9 +1133,10 @@ async fn pg_the_offers_workspaces_are_locked_in_the_order_of_their_keys() {
         lock.4 = false;
         lock
     };
+    let bob = on_person(&site, "bob", "ShareLock");
     for (busy, want) in [
-        (&ids[0], vec![waiting(&low)]),
-        (&ids[1], vec![low.clone(), waiting(&high)]),
+        (&ids[0], vec![waiting(&low), bob.clone()]),
+        (&ids[1], vec![low.clone(), waiting(&high), bob.clone()]),
     ] {
         let mut first = Held::on(&site).await;
         let at = workspace_key(&WorkspaceId::new(busy.as_str()));
