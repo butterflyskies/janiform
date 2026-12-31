@@ -34,6 +34,7 @@ use janiform::{
 use serde_json::json;
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
+use tracing::field::Field;
 use tracing::instrument::{Instrument as _, WithSubscriber as _};
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
@@ -563,15 +564,25 @@ async fn a_panic_after_the_request_is_gone_is_logged() {
     assert_eq!(from.elapsed(), Duration::ZERO, "it waited");
 }
 
-/// Keeps the name of the span each warning is in, `None` for one in no span.
+/// A warning's message and the name of the span it is in, `None` for one in
+/// no span.
+type Warning = (String, Option<&'static str>);
+
+/// Keeps every warning.
 #[derive(Clone, Default)]
-struct WarningSpans(Arc<Mutex<Vec<Option<&'static str>>>>);
+struct WarningSpans(Arc<Mutex<Vec<Warning>>>);
 
 impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for WarningSpans {
     fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
         if *event.metadata().level() == tracing::Level::WARN {
             let span = ctx.event_span(event).map(|s| s.name());
-            self.0.lock().unwrap().push(span);
+            let mut message = String::new();
+            event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+                if field.name() == "message" {
+                    message = format!("{value:?}");
+                }
+            });
+            self.0.lock().unwrap().push((message, span));
         }
     }
 }
@@ -617,7 +628,11 @@ async fn a_dropped_requests_reload_logs_in_that_requests_span() {
     store.release.notify_one();
 
     assert_eq!(second.await.unwrap(), StatusCode::UNAUTHORIZED);
-    assert_eq!(*spans.0.lock().unwrap(), [Some("starter")]);
-    let stray = fallback.with_message("signing key store load failed");
+    let failed = "signing key store load failed";
+    assert_eq!(
+        *spans.0.lock().unwrap(),
+        [(failed.to_string(), Some("starter"))]
+    );
+    let stray = fallback.with_message(failed);
     assert!(stray.is_empty(), "{stray:?}");
 }
