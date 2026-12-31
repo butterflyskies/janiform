@@ -92,7 +92,7 @@ class ReleaseTests(unittest.TestCase):
         with patch("release.api", return_value={"sha": "b" * 40}) as api:
             with self.assertRaisesRegex(ValueError, "tag moved"):
                 release.release(TAG, SHA, "notes", {})
-            api.assert_called_once_with("commits/tags/" + TAG)
+            api.assert_called_once_with("commits/refs/tags/" + TAG)
 
     def test_refuses_inconsistent_starting_states_before_writing(self):
         draft = new_draft()
@@ -125,7 +125,7 @@ class ReleaseTests(unittest.TestCase):
         move_after_upload = False
 
         def api(endpoint, *args, payload=None):
-            if endpoint == "commits/tags/" + TAG:
+            if endpoint == "commits/refs/tags/" + TAG:
                 return {"sha": "b" * 40 if move_after_upload and len(uploads) == 2 else SHA}
             if endpoint == "releases?per_page=100":
                 return [[], releases]
