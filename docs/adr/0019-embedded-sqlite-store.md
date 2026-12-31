@@ -30,6 +30,14 @@ and lints once with `--no-default-features` and checks that
 `libsqlite3-sys` is then not in the build, and ADR-0012's bullet now
 reads "none but the embedded store in the default build".
 
+**Status note, janiform#361, not an amendment of the decisions below:**
+D80's "SQL never computes on the generation column" is about the key ring
+and the grant stores. The workspace store (ADR-0030) keeps generations too,
+for a person and for everyone, and adds to them in SQL. Neither of D80's two
+reasons holds there: no row holds a second copy of the number, and the
+statement's `WHERE` refuses a generation at the end of the range before
+SQLite could turn it into a `REAL`.
+
 **D78 amends ADR-0012.** Increment 6 (janiform#88) amends
 ADR-0012 to say "Janiform ships optional SQL backends behind features,
 none in the default build". A default `sqlite` feature reverses the

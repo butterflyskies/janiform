@@ -6,8 +6,10 @@
 Proposed for [#341](https://forgejo.svc.echoes/lacuna/janiform/issues/341).
 The first step of the build order is built, behind the feature `workspaces`: the
 store trait, its memory store, its contract suite and the model (`src/workspaces.rs`,
-[#356](https://forgejo.svc.echoes/lacuna/janiform/issues/356)). Nothing else here
-is, and every other name in the code is provisional. Each choice
+[#356](https://forgejo.svc.echoes/lacuna/janiform/issues/356)). Of the second, the
+SQLite store is built (`src/sqlite/workspaces.rs`,
+[#361](https://forgejo.svc.echoes/lacuna/janiform/issues/361)), and the Postgres
+store isn't. Nothing else here is, and every other name in the code is provisional. Each choice
 still open is marked **Decision for review** and carries a recommendation. The
 maintainer has answered the four that were theirs: see "What the maintainer
 decided". The last answer added D138 to D140.
@@ -429,7 +431,9 @@ form token, no framing and no caching.
 **Decided:** in this crate, behind a feature, `workspaces`, off by default.
 **Compiling it doesn't turn it on,** since another dependency can enable a
 feature. An app that never asks for workspaces starts on its existing database
-and behaves as before. An app that already has users can add workspaces later on
+and behaves as before, once that database has this janiform's schema version. On
+SQLite that takes one `migrate` (ADR-0021 D91), and the version is the same with
+the feature and without it. An app that already has users can add workspaces later on
 the same database, and what was private stays private, at the address it had.
 
 It needs janiform's SQL stores and their schema

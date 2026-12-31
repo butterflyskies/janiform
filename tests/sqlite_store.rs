@@ -9,7 +9,9 @@
 //!   the same file again (invariants 8, 10, 11, 20, 21, 23, 30, 31, 43,
 //!   45, 46, 51, 52 and 55, the store halves; ADR-0021 D90), and
 //!   `SqlitePendingStore` passes `pending_store_contract`, the restart
-//!   case included (ADR-0024);
+//!   case included (ADR-0024); with the feature `workspaces`,
+//!   `SqliteWorkspaceStore` passes `workspace_store_contract` the same way,
+//!   and a second run on its file goes on from the first (ADR-0030);
 //! - a fresh file's policy store answers `Empty`, and its probes refuse a
 //!   candidate and leave the set in force;
 //! - the `sessions` table has the columns it should, and its row is
@@ -380,8 +382,122 @@ async fn the_sqlite_pending_store_passes_the_pending_store_contract() {
     assert!(got.unwrap().is_complete());
 }
 
-// The model test of the pending store is in `src/sqlite/tests.rs`, where
-// the store can be given the `ManualClock` the model test advances.
+// The model tests of the pending store and the workspace store are in
+// `src/sqlite/tests.rs` and beside it, where each store can be given the
+// `ManualClock` the model test advances.
+
+#[cfg(feature = "workspaces")]
+async fn open_workspaces(
+    dir: PathBuf,
+) -> Result<ContractStores<dyn janiform::WorkspaceStore>, SqliteError> {
+    let config = SqliteConfig::new(dir.join(format!("{:016x}.db", rand::random::<u64>())))
+        .with_connection_deadline(CONTRACT_DEADLINE);
+    let store = config.open().await?;
+    let handles = |store: &SqliteStore| -> [Arc<dyn janiform::WorkspaceStore>; 2] {
+        [
+            Arc::new(store.workspace_store()),
+            Arc::new(store.workspace_store()),
+        ]
+    };
+    let first = handles(&store);
+    Ok(ContractStores::new(first).with_reopen(move || async move {
+        store.close().await?;
+        let again = config.open().await?;
+        Ok::<_, SqliteError>(handles(&again))
+    }))
+}
+
+/// The workspace store passes every case of its contract, the restart case
+/// included (ADR-0030 D127).
+#[cfg(feature = "workspaces")]
+#[tokio::test]
+async fn the_sqlite_workspace_store_passes_the_workspace_store_contract() {
+    let dir = Scratch::new();
+    let got = janiform::workspace_store_contract(|| open_workspaces(dir.0.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+    assert!(got.unwrap().is_complete());
+}
+
+/// Two runs of an app, one after the other, on one file. In the first, two
+/// events about one person arrive at once, and each moves the generation. In
+/// the second both are sent again and are repeats, and the workspace made in
+/// the first is there, with its one history, to be changed.
+#[cfg(feature = "workspaces")]
+#[tokio::test]
+async fn a_second_run_on_the_file_goes_on_from_the_first() {
+    use janiform::{
+        Actor, AttributeEvent, AttributesChange, EventReceipt, MemberKind, NewWorkspace,
+        SqliteWorkspaceStore, Workspace, WorkspaceCreate, WorkspaceDelete, WorkspaceGrant,
+        WorkspaceId, WorkspaceMember, WorkspaceName, WorkspacePerson, WorkspaceStore as _,
+        EVENT_RECEIPT_LIFETIME,
+    };
+    let person = |subject: &str| WorkspacePerson {
+        issuer: IssuerId::new(ISSUER),
+        subject: SubjectId::new(subject),
+    };
+    let send = |store: SqliteWorkspaceStore, id: &'static str| {
+        let event = AttributeEvent {
+            source: "directory".into(),
+            id: id.into(),
+        };
+        let receipt = EventReceipt {
+            event,
+            lifetime: EVENT_RECEIPT_LIFETIME,
+        };
+        let bob = person("bob");
+        async move { store.move_generation(bob, Some(receipt)).await.unwrap() }
+    };
+    let host = Actor::Host("host");
+    let work = || WorkspaceId::new("w");
+    let new = NewWorkspace {
+        workspace: Workspace {
+            id: work(),
+            name: WorkspaceName::new("work").unwrap(),
+            title: "Work".into(),
+        },
+        manager: person("alice"),
+        roles: Default::default(),
+        label: "Alice".into(),
+    };
+
+    let dir = Scratch::new();
+    let config = SqliteConfig::new(dir.file());
+    let first = config.open().await.unwrap();
+    let made = first
+        .workspace_store()
+        .create(new.clone(), host.clone())
+        .await;
+    assert_eq!(made.unwrap(), WorkspaceCreate::Created);
+    let both = tokio::join!(
+        send(first.workspace_store(), "1"),
+        send(first.workspace_store(), "2")
+    );
+    assert_eq!(both, (AttributesChange::Applied, AttributesChange::Applied));
+    first.close().await.unwrap();
+
+    let second = config.open().await.unwrap();
+    let store = second.workspace_store();
+    for id in ["1", "2"] {
+        let again = send(second.workspace_store(), id).await;
+        assert_eq!(again, AttributesChange::Repeat, "the event {id}");
+    }
+    assert_eq!(store.freshness(person("bob")).await.unwrap().person, 2);
+    let made = store.create(new, host.clone()).await.unwrap();
+    assert_eq!(made, WorkspaceCreate::IdTaken);
+    let carol = WorkspaceMember {
+        who: person("carol"),
+        kind: MemberKind::Person,
+        grant: WorkspaceGrant::default(),
+        label: "Carol".into(),
+    };
+    store.add_member(work(), carol, "host").await.unwrap();
+    let gone = store.delete(work(), host).await.unwrap();
+    assert_eq!(gone, WorkspaceDelete::Deleted);
+    let rows = store.history(work(), None, 10).await.unwrap();
+    let seqs: Vec<u64> = rows.iter().map(|r| r.seq).collect();
+    assert_eq!(seqs, [3, 2, 1]);
+    second.close().await.unwrap();
+}
 
 // ----- A holder in a separate process -----
 

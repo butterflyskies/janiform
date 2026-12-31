@@ -61,6 +61,14 @@ first start. Every check reads the generation, one call on the
 connection, and parses the sources again only when it has moved. A
 handle's probes (`with_probes`) gate the replacements made through it.
 
+**Workspaces.** With the feature `workspaces`, `workspace_store()` gives a
+`WorkspaceStore` (ADR-0030) on the same connection. No part of janiform uses
+it yet. It keeps each member's and each blocked person's issuer and subject,
+the label someone gave them, and a history that stays after a workspace is
+deleted. An invitation is kept under the SHA-256 of its secret, never the
+secret. **`Janiform::export` does not carry any of this:** only a copy of the
+file does.
+
 **One holder.** The open takes SQLite's exclusive lock and holds it
 until `close()`. A second janiform on the same file, the `sqlite3`
 shell, or a backup tool that opens the file, is refused at its open
@@ -130,8 +138,9 @@ adds the `sessions` and `policies` tables, version 3 a person
 digest on each session, filled in by `migrate` for the sessions already
 there, version 4 the `pending` table for pending logins and
 authorizations, version 5 a creation time on each pending
-authorization, version 6 an index on a session's expiry, and version 7
-the order of the issuance limit's give-ways. A file at an older version is refused until `migrate`
+authorization, version 6 an index on a session's expiry, version 7
+the order of the issuance limit's give-ways, and version 8 the tables of
+the workspace store (ADR-0030), whether or not the app uses it. A file at an older version is refused until `migrate`
 brings it up. A version that only adds, and needs nothing kept that an
 older release cannot keep, keeps the floor (ADR-0021 D91): version 2
 keeps it at 1. Version 3 raises it to 3, since a release
@@ -145,8 +154,8 @@ with no creation time: a release before version 5 refuses a version-5
 file. A pending authorization made before the upgrade is refused after
 it, and the person starts the sign-in again. Version 6 only adds, and
 keeps the floor at 5, so a version-5 release still runs on a version-6
-file, and forgets no expired session. Version 7 only adds too, and keeps
-the floor at 5. Take a backup of
+file, and forgets no expired session. Versions 7 and 8 only add too, and
+keep the floor at 5. Take a backup of
 the file, with janiform stopped, before `migrate`: it writes no
 snapshot of its own yet.
 

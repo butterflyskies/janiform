@@ -4,6 +4,23 @@ Changes to janiform's public API, newest first. Each release lists what it
 adds, and under **Breaks** what a host that built against the previous
 release has to change.
 
+## Unreleased
+
+### Breaks
+
+- The SQLite schema is at version 8, and `SQLITE_SCHEMA_VERSION` is 8 (#361):
+  stop the app, run `SqliteConfig::migrate` once, and start it. Until then
+  the file is refused with `SqliteError::Behind`. The version adds the tables
+  for workspaces and changes nothing else. It is the same with the feature
+  `workspaces` and without it. The floor stays at 5, so 0.1.0 and 0.1.1 still
+  run on the file. The Postgres schema stays at version 7.
+
+### Added
+
+- With the features `workspaces` and `sqlite`, `SqliteStore::workspace_store`
+  gives a `SqliteWorkspaceStore`, which keeps workspaces in the file with
+  everything else (#361). `Janiform::export` doesn't carry them yet.
+
 ## 0.1.1
 
 ### Added

@@ -6,7 +6,8 @@
 //! same digests (ADR-0023 D105), so every shipped store holds them in one
 //! form. This module is compiled in every build, the ones with neither SQL
 //! feature included: the memory store and the three public digests need
-//! it there.
+//! it there. The SQL workspace store keys its tables by [`key`] too, under
+//! kinds of its own.
 
 use sha2::Digest as _;
 
@@ -36,6 +37,16 @@ pub(crate) enum Kind {
     Consent = 8,
     #[cfg(any(feature = "postgres", feature = "sqlite"))]
     TokenEntry = 9,
+    #[cfg(all(feature = "sqlite", feature = "workspaces"))]
+    Workspace = 10,
+    #[cfg(all(feature = "sqlite", feature = "workspaces"))]
+    WorkspaceInvitation = 11,
+    #[cfg(all(feature = "sqlite", feature = "workspaces"))]
+    WorkspaceOffer = 12,
+    #[cfg(all(feature = "sqlite", feature = "workspaces"))]
+    WorkspaceRule = 13,
+    #[cfg(all(feature = "sqlite", feature = "workspaces"))]
+    Attribute = 14,
 }
 
 /// The SHA-256 of `kind` and each of `parts`, each part preceded by its

@@ -92,6 +92,12 @@ extern crate self as janiform;
 #[path = "../tests/common/pending_model.rs"]
 mod pending_model;
 
+/// The workspace model (`tests/common/workspace_model.rs`), for the same
+/// reason.
+#[cfg(all(test, feature = "sqlite", feature = "workspaces"))]
+#[path = "../tests/common/workspace_model.rs"]
+mod workspace_model;
+
 mod audit;
 mod bearer;
 mod check;
@@ -213,6 +219,8 @@ pub use session::{
     SessionsEnded, StoreError, SESSION_KEPT_AFTER_EXPIRY,
 };
 pub use spiffe::{SpiffeError, SpiffeTrust};
+#[cfg(all(feature = "sqlite", feature = "workspaces"))]
+pub use sqlite::SqliteWorkspaceStore;
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
     SqliteCode, SqliteConfig, SqliteError, SqliteGrantStore, SqlitePendingStore, SqlitePolicyStore,

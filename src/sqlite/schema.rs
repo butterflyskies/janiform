@@ -1,5 +1,5 @@
-//! The SQLite store's schema, versions 1 to 7 (#72, #108, #122, #153,
-//! #156; ADR-0019, ADR-0021 D90, D91, ADR-0024).
+//! The SQLite store's schema, versions 1 to 8 (#72, #108, #122, #153,
+//! #156, #361; ADR-0019, ADR-0021 D90, D91, ADR-0024, ADR-0030).
 //! [`VERSIONS`] lists every version with its floor and its statements; a
 //! file that does not exist yet is given every version when it first
 //! opens, and [`super::SqliteConfig::migrate`] runs each version an older
@@ -86,6 +86,22 @@
 //! early at worst, as version 6 did. So it keeps version 5's floor, and a
 //! version-6 janiform still runs on a file at version 7. The migration
 //! fills nothing.
+//!
+//! Version 8 adds the workspace store's tables (ADR-0030 D127), in every
+//! build, with the feature `workspaces` or without it: another dependency
+//! can turn a feature on, and that must not change which files open (D137).
+//! It only adds: no version-7 janiform reads or writes them, so it keeps
+//! version 5's floor, and a version-7 janiform still runs on a file at
+//! version 8.
+//!
+//! In those tables a person is their digest, `person_h`, with the issuer and
+//! the subject beside it where a call reads them back. Words someone typed
+//! (a title, a label, a message) are bytes, as ids are, since they can hold a
+//! NUL. `roles` is a JSON list, `actor` and `change` are JSON objects
+//! (`sql_encode::workspaces`), and an attribute's value is JSON text or a
+//! JSON boolean. A generation and a floor are any `u64`, kept so that they
+//! order and add up as they do outside: 0 is the least integer
+//! (`sql_encode::workspaces::ordered`).
 
 /// The tables of every version, by name: a file that holds any of them
 /// and records no version is neither new nor migrated (ADR-0021 D91).
@@ -106,6 +122,18 @@ pub(super) const TABLES: &[&str] = &[
     "sessions",
     "policies",
     "pending",
+    "workspaces",
+    "workspace_members",
+    "workspace_rules",
+    "workspace_blocks",
+    "workspace_yeses",
+    "workspace_invitations",
+    "workspace_offers",
+    "workspace_history",
+    "attribute_generations",
+    "everyones_generation",
+    "attribute_floors",
+    "event_receipts",
 ];
 
 /// The table that records the file's version and its floor, the oldest
@@ -182,6 +210,12 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
         version: 7,
         floor: 5,
         statements: V7,
+        backfill: None,
+    },
+    SchemaVersion {
+        version: 8,
+        floor: 5,
+        statements: V8,
         backfill: None,
     },
 ];
@@ -403,6 +437,127 @@ pub(super) const V6: &[&str] =
 /// Version 7: the order of the give-ways (janiform#191). It adds a column
 /// and changes nothing else.
 pub(super) const V7: &[&str] = &["ALTER TABLE issuance_instances ADD COLUMN gave_way_n INTEGER"];
+
+/// Version 8, statement by statement: the workspace store's tables and
+/// their indexes (ADR-0030 D127, D140). It creates them and changes nothing
+/// version 7 reads or writes.
+pub(super) const V8: &[&str] = &[
+    // Every workspace there was, so that no name or id is given twice
+    // (D128). `title` is `NULL` once the workspace is deleted.
+    "CREATE TABLE workspaces (
+        id_h BLOB PRIMARY KEY,
+        id BLOB NOT NULL,
+        name TEXT NOT NULL UNIQUE,
+        title BLOB
+    ) STRICT",
+    // `kind` is 0 a person, 1 an agent.
+    "CREATE TABLE workspace_members (
+        workspace_h BLOB NOT NULL REFERENCES workspaces (id_h),
+        person_h BLOB NOT NULL,
+        issuer BLOB NOT NULL, subject BLOB NOT NULL,
+        kind INTEGER NOT NULL,
+        roles TEXT NOT NULL, manage INTEGER NOT NULL,
+        label BLOB NOT NULL,
+        PRIMARY KEY (workspace_h, person_h)
+    ) STRICT",
+    // One rule for each attribute and value, whose digest is `rule_h`. No
+    // rule gives `Manage` (D138), so there is no column to say so.
+    "CREATE TABLE workspace_rules (
+        workspace_h BLOB NOT NULL REFERENCES workspaces (id_h),
+        rule_h BLOB NOT NULL,
+        attribute BLOB NOT NULL, value TEXT NOT NULL,
+        roles TEXT NOT NULL,
+        PRIMARY KEY (workspace_h, rule_h)
+    ) STRICT",
+    "CREATE TABLE workspace_blocks (
+        workspace_h BLOB NOT NULL REFERENCES workspaces (id_h),
+        person_h BLOB NOT NULL,
+        issuer BLOB NOT NULL, subject BLOB NOT NULL,
+        label BLOB NOT NULL,
+        PRIMARY KEY (workspace_h, person_h)
+    ) STRICT",
+    // Who said yes to finding a workspace in their searches (D138), by the
+    // digest alone: nothing reads the person back.
+    "CREATE TABLE workspace_yeses (
+        workspace_h BLOB NOT NULL REFERENCES workspaces (id_h),
+        person_h BLOB NOT NULL,
+        PRIMARY KEY (workspace_h, person_h)
+    ) STRICT",
+    // Invitations by the digest of their secret, never the secret (D133).
+    "CREATE TABLE workspace_invitations (
+        digest BLOB PRIMARY KEY,
+        id_h BLOB NOT NULL UNIQUE,
+        id BLOB NOT NULL,
+        workspace_h BLOB NOT NULL REFERENCES workspaces (id_h),
+        roles TEXT NOT NULL, manage INTEGER NOT NULL,
+        label BLOB NOT NULL,
+        actor TEXT NOT NULL,
+        made_s INTEGER NOT NULL, made_ns INTEGER NOT NULL,
+        expires_s INTEGER NOT NULL, expires_ns INTEGER NOT NULL
+    ) STRICT",
+    "CREATE INDEX workspace_invitations_workspace ON workspace_invitations (workspace_h)",
+    "CREATE INDEX workspace_invitations_expires ON workspace_invitations (expires_s, expires_ns)",
+    // One offer waits for each person in each workspace (D133).
+    "CREATE TABLE workspace_offers (
+        id_h BLOB PRIMARY KEY,
+        id BLOB NOT NULL,
+        workspace_h BLOB NOT NULL REFERENCES workspaces (id_h),
+        person_h BLOB NOT NULL,
+        issuer BLOB NOT NULL, subject BLOB NOT NULL,
+        roles TEXT NOT NULL, manage INTEGER NOT NULL,
+        label BLOB NOT NULL,
+        message BLOB,
+        actor TEXT NOT NULL,
+        made_s INTEGER NOT NULL, made_ns INTEGER NOT NULL,
+        expires_s INTEGER NOT NULL, expires_ns INTEGER NOT NULL,
+        UNIQUE (workspace_h, person_h)
+    ) STRICT",
+    "CREATE INDEX workspace_offers_person ON workspace_offers (person_h)",
+    "CREATE INDEX workspace_offers_expires ON workspace_offers (expires_s, expires_ns)",
+    // The history stays when its workspace is deleted (D135).
+    "CREATE TABLE workspace_history (
+        workspace_h BLOB NOT NULL REFERENCES workspaces (id_h),
+        seq INTEGER NOT NULL,
+        at_s INTEGER NOT NULL, at_ns INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        change TEXT NOT NULL,
+        PRIMARY KEY (workspace_h, seq)
+    ) STRICT",
+    // Each person's generation once it has moved, everyone's from the start,
+    // and the floors events have named (D140), never an attribute's value.
+    "CREATE TABLE attribute_generations (
+        person_h BLOB PRIMARY KEY,
+        generation INTEGER NOT NULL
+    ) STRICT",
+    "CREATE TABLE everyones_generation (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        generation INTEGER NOT NULL
+    ) STRICT",
+    "INSERT INTO everyones_generation (id, generation) VALUES (1, -9223372036854775808)",
+    "CREATE TABLE attribute_floors (
+        person_h BLOB NOT NULL,
+        attribute_h BLOB NOT NULL,
+        attribute BLOB NOT NULL,
+        revision INTEGER NOT NULL,
+        PRIMARY KEY (person_h, attribute_h)
+    ) STRICT",
+    // The receipt of an event acted on, for whom it was acted on (D140).
+    // `target_kind` is 0 for one person and 1 for everyone, who have an empty
+    // issuer and subject. So can a person, who is still not everyone. No
+    // column of the key is `NULL`, since two `NULL`s are never equal and the
+    // key would hold nothing.
+    "CREATE TABLE event_receipts (
+        source BLOB NOT NULL,
+        event_id BLOB NOT NULL,
+        target_kind INTEGER NOT NULL CHECK (target_kind IN (0, 1)),
+        issuer BLOB NOT NULL,
+        subject BLOB NOT NULL,
+        expires_s INTEGER NOT NULL, expires_ns INTEGER NOT NULL,
+        PRIMARY KEY (source, event_id, target_kind, issuer, subject),
+        CHECK (target_kind = 0 OR (length(issuer) = 0 AND length(subject) = 0))
+    ) STRICT",
+    "CREATE INDEX event_receipts_expires ON event_receipts (expires_s, expires_ns)",
+];
 
 #[cfg(test)]
 mod tests {
@@ -640,5 +795,37 @@ mod tests {
             V7,
             ["ALTER TABLE issuance_instances ADD COLUMN gave_way_n INTEGER"]
         );
+    }
+
+    /// Version 8 only adds, and so keeps version 5's floor: a store at
+    /// version 7 still opens a file at version 8. Every statement creates a
+    /// table no earlier version has, or an index on one, or fills a row of
+    /// one (ADR-0021 D91; ADR-0030).
+    #[test]
+    fn version_8_only_adds_and_keeps_the_floor() {
+        use super::super::admits_at;
+        assert_eq!((VERSIONS[7].version, VERSIONS[7].floor), (8, 5));
+        assert!(admits_at(7, 8, 5).is_ok());
+        assert_eq!(VERSIONS[7].backfill, None);
+        let earlier: Vec<&str> = VERSIONS[..7]
+            .iter()
+            .flat_map(|v| v.statements)
+            .filter_map(|s| s.strip_prefix("CREATE TABLE ")?.split_whitespace().next())
+            .collect();
+        let mut made = Vec::new();
+        for statement in V8 {
+            let words: Vec<&str> = statement.split_whitespace().collect();
+            match words[..] {
+                ["CREATE", "TABLE", name, ..] => {
+                    assert!(!earlier.contains(&name), "version 8 makes {name} again");
+                    made.push(name);
+                }
+                ["CREATE", "INDEX", _, "ON", name, ..] | ["INSERT", "INTO", name, ..] => {
+                    assert!(made.contains(&name), "{statement}")
+                }
+                _ => panic!("version 8 does more than add: {statement}"),
+            }
+        }
+        assert_eq!(made, TABLES[TABLES.len() - made.len()..]);
     }
 }

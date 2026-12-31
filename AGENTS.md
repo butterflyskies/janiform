@@ -584,15 +584,18 @@ src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   the key ring's generation as its 64 bits; a session's columns, its
                   person digest (person_key, the grant stores' principal key) and
                   a policy store's parsed copy (PolicyCache); a pending row's
-                  columns and JSON fields (sql_encode/pending.rs); Undecodable. Compiled
+                  columns and JSON fields (sql_encode/pending.rs); a workspace
+                  store's keys and JSON, and a u64 that SQL can order and add to
+                  (sql_encode/workspaces.rs); Undecodable. Compiled
                   under either SQL store's feature, `postgres` or `sqlite`
 src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-0019 D78):
                   SqliteConfig (path, deadlines; open, migrate), SqliteStore (one
                   connection, no pool; close), SqliteError, one BEGIN IMMEDIATE
                   transaction per call (Db::transact); src/sqlite/ holds
                   SqliteGrantStore, SqliteSigningKeyStore, SqliteSessionStore,
-                  SqlitePolicyStore, SqlitePendingStore (the machine's clock; a
-                  ManualClock only under cfg(test)), the schema, versions 1 to 7,
+                  SqlitePolicyStore, SqlitePendingStore and, with the feature
+                  `workspaces`, SqliteWorkspaceStore (both on the machine's clock; a
+                  ManualClock only under cfg(test)), the schema, versions 1 to 8,
                   and the unit tests that need the crate's insides
 src/token.rs      the authorization server's routes for compose(), built through
                   a route table of cookie-free and cookie routes (D45): /token
@@ -710,7 +713,9 @@ models/workspaces/  janiform-workspace-model, a workspace member like the one ab
                   and offers (ADR-0030). agrees_with_the_model, in
                   tests/common/workspace_model.rs, drives a WorkspaceStore against
                   its Store; tests/workspace_store_model.rs runs it on the memory
-                  store and on the broken stores of tests/common/workspaces.rs
+                  store and on the broken stores of tests/common/workspaces.rs, and
+                  src/sqlite/tests/workspaces.rs on the SQLite store, over fewer
+                  sequences
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI
