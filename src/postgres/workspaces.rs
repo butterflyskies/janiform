@@ -27,9 +27,10 @@
 //!   read again.** Whatever ended it while the call waited for the workspace
 //!   is seen by the second read.
 //! - **A row counts by its end,** and not by whether it is still in the table.
-//!   The ended rows are swept by the calls that add new ones, as their last
-//!   statement, and a row that another call holds is skipped. So a sweep waits
-//!   for nothing, and a call that has swept waits for nothing after it.
+//!   Ended rows are swept by each `invite` or `make_offer` that succeeds and by
+//!   each move of a generation, as its last statement, up to a bound
+//!   ([`SWEPT_PER_CALL`]). A row that another call holds is skipped. So a sweep
+//!   waits for nothing, and a call that has swept waits for nothing after it.
 //! - **A refusal leaves nothing.** A change that refuses, or answers that there
 //!   was nothing to change, rolls back whole ([`End::RollBack`]). `make_offer`
 //!   can then delete the offer it replaces before the insert that decides
@@ -112,10 +113,13 @@ use super::{backend, col, Db, Fail, Mode, PostgresError};
 /// with [`super::PostgresCode::TimedOut`].
 ///
 /// An invitation, an offer or a receipt that has run out counts for nothing
-/// from that instant, and its row is deleted later: invitations at the next
-/// [`WorkspaceStore::invite`], offers at the next
-/// [`WorkspaceStore::make_offer`], and receipts at the next call that moves a
-/// generation. Each such call deletes at most 100 rows, the oldest first.
+/// from that instant, and its row is deleted later. Each
+/// [`WorkspaceStore::invite`] that succeeds deletes ended invitations, each
+/// [`WorkspaceStore::make_offer`] that succeeds ended offers, and each move of a
+/// generation ended receipts: at most 100, the oldest first, and none that
+/// another call holds. So a row can outlast the next such call, if that call is
+/// refused, if another holds the row, or if more than 100 had ended. If no such
+/// call comes, it stays.
 pub struct PostgresWorkspaceStore {
     // Every field is private to this module, so only `new` and the
     // `#[cfg(test)]` `with_clock` can build one, and only `with_clock`
@@ -753,8 +757,8 @@ fn keyed<'q>(db: &Db, sql: &str, keys: &[Key]) -> Query<'q, Postgres, PgArgument
 }
 
 /// The most rows one sweep deletes, the oldest first. Each call that sweeps
-/// adds one row, so the ended ones are gone sooner than they come, and a call
-/// that finds very many of them still ends within its statement timeout.
+/// adds one row at most, so a backlog shrinks, and a call that finds very many
+/// ended rows doesn't have to delete them all within its statement timeout.
 pub(super) const SWEPT_PER_CALL: i64 = 100;
 
 /// Deletes the rows of a table, keyed by one column, whose end is at or before
