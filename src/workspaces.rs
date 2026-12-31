@@ -67,6 +67,10 @@ pub const EVENT_RECEIPT_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 6
 /// An event a call acts on, and how long its receipt is held. The receipt is
 /// for the event and the call's target, which is one person or everyone
 /// (ADR-0030 D140).
+///
+/// A store in SQL needs a column that says which of the two it is, since both
+/// of a person's names can be empty, and no column of the key can be null: a
+/// null equals nothing, so a repeat would count as new.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventReceipt {
     /// The event.
