@@ -35,6 +35,7 @@ use crate::audit::Actor;
 use crate::BoxFut;
 
 mod answers;
+pub(crate) mod contract;
 mod memory;
 mod rows;
 
@@ -98,7 +99,8 @@ pub enum WorkspaceStoreError {
 ///
 /// Methods return boxed futures so the trait is dyn-compatible and can be
 /// held as `Arc<dyn WorkspaceStore>`. Janiform ships it in memory
-/// ([`MemoryWorkspaceStore`]).
+/// ([`MemoryWorkspaceStore`]); [`crate::workspace_store_contract`] is the
+/// contract a store passes.
 pub trait WorkspaceStore: Send + Sync + 'static {
     /// Makes a workspace with its first manager in it.
     ///

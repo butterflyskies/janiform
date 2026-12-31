@@ -221,6 +221,8 @@ pub use sqlite::{
 };
 pub use tls::TlsPolicy;
 #[cfg(feature = "workspaces")]
+pub use workspaces::contract::workspace_store_contract;
+#[cfg(feature = "workspaces")]
 pub use workspaces::{
     AttributeEvent, AttributeFreshness, AttributeName, AttributeValue, AttributesChange,
     EventReceipt, GrantSet, InvitationDigest, InvitationId, InvitationPut, JoinedThrough,
