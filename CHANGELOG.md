@@ -8,9 +8,24 @@ release has to change.
 
 ### Added
 
-- The `warn` event for a failed fetch of a provider's keys, "signing key set
-  refetched", says why in a new field, `error` (#317). It never quotes the
-  provider's answer. The `debug` event "signing key set fetch failed" is gone.
+- The `warn` event for a failed fetch of a provider's keys says why in a new
+  field, `error` (#317). It never quotes the provider's answer. The `debug`
+  event "signing key set fetch failed" is gone.
+- A failed pending store at `/login` and `/callback` logs a `warn` with a
+  message, beside the audit line (#354).
+
+### Changed
+
+- The `warn` event for a failed fetch of a provider's keys reads "signing key
+  set could not be fetched" (#354). It read "signing key set refetched", as
+  the `info` event for a fetch that worked still does: change an alert that
+  matches the text.
+- A session store that fails at `/authorize` or the consent page is logged at
+  `warn`, not `debug`: "session store load failed; the person counts as
+  signed out" (#354).
+- The `error` event for too many entries in the revocation list no longer
+  says that an issuance limit failed (#354). Clocks that differ can cause it
+  too.
 
 ## 0.1.0
 

@@ -155,7 +155,8 @@ than `DEFAULT_SQLITE_CONNECTION_DEADLINE` (5 s,
 `with_connection_deadline`) answers `SqliteError::Deadline`. An I/O or
 corruption error from SQLite, or the driver's thread ending, loses the
 connection: every later call answers `Backend` with
-`SqliteCode::ConnectionLost` (`connection lost` in the log), and the
-instance must be restarted. Errors name the operation and
-SQLite's extended result code (`sqlite code 13` is a full disk), never
+`SqliteCode::ConnectionLost`, and the instance must be restarted.
+janiform's own log lines never carry the store's error, so `connection
+lost` appears only where the app logs an error it was given.
+Errors name the operation and SQLite's extended result code (`sqlite code 13` is a full disk), never
 a value.

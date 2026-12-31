@@ -324,7 +324,7 @@ impl<S: FetchedKeys> KeySet<S> {
                     error = %fetch_error(&err),
                     keys_before = before,
                     keys_after = before,
-                    "signing key set refetched"
+                    "signing key set could not be fetched"
                 );
                 false
             }

@@ -537,7 +537,10 @@ async fn live_session(e: &Endpoint, headers: &HeaderMap, now: SystemTime) -> Opt
         }
         Ok(_) => None,
         Err(_) => {
-            tracing::debug!(operation = "load", "session store load failed");
+            tracing::warn!(
+                operation = "load",
+                "session store load failed; the person counts as signed out"
+            );
             None
         }
     }

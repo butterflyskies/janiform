@@ -79,8 +79,9 @@ loosen what a token has to pass.
   verified once more. If it still fails, the callback is refused as before,
   with 400 and `id_token_invalid`. No reason tag is added.
 - **A refetch is logged, not audited.** Each fetch attempt that does not panic
-  emits one `tracing` event, "signing key set refetched", at `info`, or at
-  `warn` when the fetch failed, with `outcome` (`replaced` or `failed`),
+  emits one `tracing` event: "signing key set refetched" at `info`, or
+  "signing key set could not be fetched" at `warn` when the fetch failed,
+  with `outcome` (`replaced` or `failed`),
   `keys_before` and `keys_after`. It never carries a key id: the `kid` that
   triggered it is attacker-controlled. A failed fetch adds `error`: the HTTP
   status, that the answer was not JSON or did not parse and where, or why the

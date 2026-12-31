@@ -48,8 +48,11 @@ const INTERVAL: Duration = Duration::from_secs(60);
 /// lock.
 const WAITING: &str = "unknown signing key id; refreshing the key set";
 
-/// The message of a refresh: at `info` when it succeeds, `warn` when it fails.
+/// The message of a refresh that succeeds, at `info`.
 const REFRESHED: &str = "signing key set refetched";
+
+/// The message of a refresh that fails, at `warn`.
+const NOT_FETCHED: &str = "signing key set could not be fetched";
 
 struct Setup {
     idp: FakeIdp,
@@ -406,7 +409,8 @@ async fn a_refetch_is_logged_with_counts_and_never_a_key_id() {
     s.idp.rotate();
     s.idp.fail_jwks(true);
     assert_eq!(login(&s).await, StatusCode::BAD_REQUEST);
-    let events = s.events.with_message(REFRESHED);
+    let mut events = s.events.with_message(REFRESHED);
+    events.extend(s.events.with_message(NOT_FETCHED));
     let shape: Vec<_> = events
         .iter()
         .map(|e| {

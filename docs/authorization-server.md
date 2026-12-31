@@ -804,8 +804,8 @@ observed, which checks the accounting; it does not bound what
 scheduling allows. So the entry count is the bound, and the byte figure
 stays an estimate unless retained snapshots get an enforced limit.
 The list in memory carries no separate cap: a count
-above that bound means a limit failed, which is a bug, logged at
-error.
+above that bound is logged at error. It means that the instances'
+clocks differ (D35), or that a limit failed, which is a bug.
 
 **Freshness.** The list has a maximum trusted age (default 30 s): a
 failed poll keeps the old list and its age, and never counts as fresh.

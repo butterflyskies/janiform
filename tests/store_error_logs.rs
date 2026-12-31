@@ -320,7 +320,11 @@ async fn a_failed_session_load_at_authorize_is_logged_without_the_stores_text() 
     assert_eq!(c.since(from), control_audit);
     assert!(s.b.cookies.contains_key(SESSION_COOKIE));
     answer_clean(&a);
-    c.logged("DEBUG", "session store load failed", "load");
+    c.logged(
+        "WARN",
+        "session store load failed; the person counts as signed out",
+        "load",
+    );
 }
 
 // Grant store, client credentials.

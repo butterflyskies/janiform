@@ -719,8 +719,10 @@ entry is always written while it has live tokens.
   or, on any host, one that has never polled successfully: its
   refresher was never spawned, its runtime has no timer, or every poll
   since start-up has failed (#71, Decision 1).
-- An error-level count of list entries above 3 × (`I` × `T` + `B`): a
-  limit failed, which is a bug (D12a).
+- An error-level count of list entries above 3 × (`I` × `T` + `B`): the
+  instances' clocks differ, or a limit failed, which is a bug (D12a).
+  Clocks up to 60 s apart allow up to 129,000 at the defaults; see
+  "Revocation list" in [Numbers at the defaults](#numbers-at-the-defaults).
 
 ## Open in the design
 

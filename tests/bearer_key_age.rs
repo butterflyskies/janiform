@@ -188,7 +188,11 @@ impl Reader {
     /// Waits until `n` fetches have ended, as janiform logs them.
     async fn fetches_ended(&self, n: usize) {
         let ended = async {
-            while self.events.with_message("signing key set refetched").len() < n {
+            let logged = |message| self.events.with_message(message).len();
+            while logged("signing key set refetched")
+                + logged("signing key set could not be fetched")
+                < n
+            {
                 tokio::task::yield_now().await;
             }
         };

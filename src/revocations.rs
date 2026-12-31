@@ -76,8 +76,8 @@ pub(crate) struct RevocationList {
     max_age: Duration,
     /// What a stale list does with a revocation it has not seen.
     stale: StaleRevocations,
-    /// D12a's bound on live entries, 3 × (`I` × `T` + `B`): a count above
-    /// it means a limit failed, and is logged at `error` (invariant 46).
+    /// D12a's bound on live entries with clocks in step, 3 × (`I` × `T` +
+    /// `B`): a count above it is logged at `error` (invariant 46).
     bound: usize,
     /// The current snapshot.
     held: ArcSwap<Held>,
@@ -277,14 +277,16 @@ impl RevocationList {
         self.check_bound(self.held.load().live_at(now));
     }
 
-    /// Logs at `error` a count above the bound: a limit failed, which is
-    /// a bug (D12a). The list carries no cap of its own.
+    /// Logs at `error` a count above the bound (D12a). The bound is for
+    /// clocks in step, so the count alone does not say why: clocks that
+    /// differ loosen the issuance limits (D35), or a limit failed, which is
+    /// a bug. The list carries no cap of its own.
     fn check_bound(&self, count: usize) {
         if count > self.bound {
             tracing::error!(
                 entries = count,
                 bound = self.bound,
-                "the revocation list holds more entries than its bound: an issuance limit failed (D12a)"
+                "the revocation list holds more entries than the issuance limits allow while every clock agrees (D12a)"
             );
         }
     }
@@ -1093,8 +1095,7 @@ mod tests {
         }
     }
 
-    /// A count above the bound means a limit failed, and is logged at
-    /// `error`.
+    /// A count above the bound is logged at `error`.
     #[tokio::test]
     async fn a_count_above_the_bound_is_logged_at_error() {
         // Invariant 46.

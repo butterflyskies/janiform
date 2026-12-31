@@ -739,7 +739,17 @@ impl Oidc {
         {
             Ok(PendingPut::Created) => None,
             Ok(PendingPut::AtCapacity) => Some("too_many_pending"),
-            Ok(PendingPut::Exists) | Err(_) => Some("pending_store"),
+            Ok(PendingPut::Exists) => {
+                tracing::warn!("a fresh pending login id is already held");
+                Some("pending_store")
+            }
+            Err(_) => {
+                tracing::warn!(
+                    operation = "put",
+                    "pending store failed holding a pending login"
+                );
+                Some("pending_store")
+            }
         };
         if let Some(reason) = reason {
             let decision = self
@@ -831,6 +841,7 @@ async fn callback(
     let pending = match oidc.pending.take(key).await {
         Ok(PendingTake::Taken(PendingRow::Login(pending))) => pending,
         Ok(PendingTake::Taken(PendingRow::Authorization(_))) => {
+            tracing::warn!("callback: the pending store answered an authorization");
             let decision = oidc
                 .audit(AuditPoint::Callback, Outcome::Error("pending_store"), None)
                 .await;
@@ -843,6 +854,7 @@ async fn callback(
             return reject(&oidc, "unknown_state", StatusCode::BAD_REQUEST).await
         }
         Err(_) => {
+            tracing::warn!(operation = "take", "callback: pending store failed");
             let decision = oidc
                 .audit(AuditPoint::Callback, Outcome::Error("pending_store"), None)
                 .await;
