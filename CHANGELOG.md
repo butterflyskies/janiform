@@ -43,6 +43,15 @@ release has to change.
   says that an issuance limit failed (#354). Clocks that differ can cause it
   too.
 
+### Breaks
+
+- The SQLite schema is at version 8, and `SQLITE_SCHEMA_VERSION` is 8 (#361):
+  stop the app, run `SqliteConfig::migrate` once, and start it. Until then
+  the file is refused with `SqliteError::Behind`. The version adds the tables
+  for workspaces and changes nothing else. It is the same with the feature
+  `workspaces` and without it. The floor stays at 5, so 0.1.0 still runs on
+  the file. The Postgres schema stays at version 7.
+
 ## 0.1.0
 
 The first public release, on crates.io.

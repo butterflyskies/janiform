@@ -592,7 +592,7 @@ src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-00
                   transaction per call (Db::transact); src/sqlite/ holds
                   SqliteGrantStore, SqliteSigningKeyStore, SqliteSessionStore,
                   SqlitePolicyStore, SqlitePendingStore (the machine's clock; a
-                  ManualClock only under cfg(test)), the schema, versions 1 to 7,
+                  ManualClock only under cfg(test)), the schema, versions 1 to 8,
                   and the unit tests that need the crate's insides
 src/token.rs      the authorization server's routes for compose(), built through
                   a route table of cookie-free and cookie routes (D45): /token

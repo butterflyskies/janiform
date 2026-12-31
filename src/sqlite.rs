@@ -81,8 +81,10 @@ pub use sessions::SqliteSessionStore;
 /// none, so no older janiform opens a file at version 5. Version 6 adds an
 /// index on a session's expiry (janiform#123), and version 7 the order of
 /// the issuance limit's give-ways (janiform#191); neither does anything
-/// else, so both keep version 5's floor.
-pub const SQLITE_SCHEMA_VERSION: i32 = 7;
+/// else, so both keep version 5's floor. Version 8 adds the workspace
+/// store's tables (ADR-0030), with the feature `workspaces` or without it,
+/// and keeps that floor too.
+pub const SQLITE_SCHEMA_VERSION: i32 = 8;
 
 /// How long a store's call waits for the one connection, behind the calls
 /// queued before it, unless the host sets it

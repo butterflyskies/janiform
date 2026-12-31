@@ -2134,10 +2134,7 @@ async fn schema_of(path: &std::path::Path) -> Vec<(String, String, Option<String
 async fn rows_of_version_3(path: &std::path::Path) -> Vec<(&'static str, Vec<String>)> {
     let mut conn = plain(path).await;
     let mut all = Vec::new();
-    for table in schema::TABLES {
-        if matches!(*table, "schema_version" | "pending") {
-            continue;
-        }
+    for table in made_by(1..=3) {
         let columns: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
         )))
@@ -2152,10 +2149,20 @@ async fn rows_of_version_3(path: &std::path::Path) -> Vec<(&'static str, Vec<Str
         .fetch_all(&mut conn)
         .await
         .unwrap();
-        all.push((*table, rows));
+        all.push((table, rows));
     }
     conn.close().await.unwrap();
     all
+}
+
+/// The tables the statements of `versions` create, in order.
+fn made_by(versions: std::ops::RangeInclusive<i32>) -> Vec<&'static str> {
+    schema::VERSIONS
+        .iter()
+        .filter(|v| versions.contains(&v.version))
+        .flat_map(|v| v.statements)
+        .filter_map(|s| s.strip_prefix("CREATE TABLE ")?.split_whitespace().next())
+        .collect()
 }
 
 /// A file at version 3 holding a grant, a code, a consent, a key ring, a
@@ -2166,8 +2173,8 @@ async fn rows_of_version_3(path: &std::path::Path) -> Vec<(&'static str, Vec<Str
 /// ADR-0024).
 ///
 /// The rows are written by this janiform's own stores, on a file it made,
-/// and what versions 4 to 7 added is then taken off by hand: a column, two
-/// indexes and a table dropped and the version set to 3. That the result is
+/// and what versions 4 to 8 added is then taken off by hand: a column, two
+/// indexes and the tables dropped and the version set to 3. That the result is
 /// a version-3 file is checked, not assumed: its schema is the one a file
 /// made at version 3, statement by statement, records.
 #[tokio::test]
@@ -2246,6 +2253,13 @@ async fn a_file_at_version_3_migrates_to_the_latest_and_keeps_what_it_held() {
     }
     {
         let mut conn = plain(&path).await;
+        // Newest first, so that no table goes before those that refer to it.
+        for table in made_by(8..=8).iter().rev() {
+            sqlx::raw_sql(AssertSqlSafe(format!("DROP TABLE {table}")))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
         sqlx::raw_sql(
             "ALTER TABLE issuance_instances DROP COLUMN gave_way_n; \
              DROP INDEX sessions_expires; DROP INDEX pending_expires; DROP TABLE pending; \
@@ -2444,6 +2458,119 @@ async fn a_file_at_version_4_migrates_and_a_pending_authorization_with_no_creati
         )
         .await,
         1
+    );
+    store.close().await.unwrap();
+}
+
+// ----- Version 8: the workspace store's tables (ADR-0030; ADR-0021 D91) -----
+
+/// A file at version 7 holding a key ring is refused at open until
+/// `migrate`, which changes nothing it held, adds version 8's tables, empty
+/// but for everyone's generation, and keeps version 5's floor. It is so in a
+/// build without the feature `workspaces` too (ADR-0021 D91; ADR-0030 D137).
+#[tokio::test]
+async fn a_file_at_version_7_migrates_to_8_and_keeps_what_it_held() {
+    let dir = Scratch::new();
+    let path = dir.file();
+    made_at(&path, 7).await;
+    let held = big_ring(3, 1);
+    {
+        let mut conn = plain(&path).await;
+        sqlx::query("UPDATE key_ring SET generation = 3, ring = $1 WHERE id = 1")
+            .bind(serde_json::to_string(&held).unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
+    let before = schema_of(&path).await;
+    let config = SqliteConfig::new(&path);
+    let e = config.open().await.map(|_| ()).unwrap_err();
+    assert!(matches!(e, SqliteError::Behind { version: 7 }), "{e:?}");
+    assert_eq!(schema_of(&path).await, before, "the refused open");
+    config.migrate().await.unwrap();
+    let store = config.open().await.unwrap();
+    assert_eq!(
+        (
+            scalar(&store, "SELECT version FROM schema_version").await,
+            scalar(&store, "SELECT floor FROM schema_version").await,
+        ),
+        (8, 5)
+    );
+    assert_eq!(store.signing_key_store().load().await.unwrap(), held);
+    store.close().await.unwrap();
+    let after = schema_of(&path).await;
+    assert!(before.iter().all(|made| after.contains(made)));
+    let mut conn = plain(&path).await;
+    for table in made_by(8..=8) {
+        let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(rows, i64::from(table == "everyones_generation"), "{table}");
+    }
+    conn.close().await.unwrap();
+}
+
+/// SQLite's extended result code for `sql` on `store`'s connection, or
+/// `None` when it ran.
+async fn code_of(store: &SqliteStore, sql: String) -> Option<String> {
+    let mut state = store.db.state.lock().await;
+    let conn = state.conn.as_mut().expect("the store is open");
+    let ran = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut *conn).await;
+    let e = ran.err()?;
+    let e = e.as_database_error().expect("SQLite refused it");
+    Some(e.code().expect("with a code").into_owned())
+}
+
+/// The receipts' table itself refuses a `NULL` in any column of the key, a
+/// target that is neither a person nor everyone, everyone with an issuer or a
+/// subject, and a second receipt under one key. The person whose issuer and
+/// subject are both empty is a target of their own beside everyone
+/// (ADR-0030 D140).
+#[tokio::test]
+async fn the_receipts_table_refuses_half_a_key() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let insert = |key: [&str; 5]| {
+        format!(
+            "INSERT INTO event_receipts \
+             (source, event_id, target_kind, issuer, subject, expires_s, expires_ns) \
+             VALUES ({}, 1, 0)",
+            key.join(", ")
+        )
+    };
+    let bob = ["x'aa'", "x'01'", "0", "x'bb'", "x'cc'"];
+    let nameless = ["x'aa'", "x'01'", "0", "x''", "x''"];
+    let everyone = ["x'aa'", "x'01'", "1", "x''", "x''"];
+    for key in [bob, nameless, everyone] {
+        assert_eq!(code_of(&store, insert(key)).await, None, "{key:?}");
+    }
+    // SQLITE_CONSTRAINT_PRIMARYKEY, _NOTNULL and _CHECK.
+    let (twice, null, check) = ("1555", "1299", "275");
+    for key in [bob, nameless, everyone] {
+        let got = code_of(&store, insert(key)).await;
+        assert_eq!(got.as_deref(), Some(twice), "{key:?}");
+        for column in 0..key.len() {
+            let mut key = key;
+            key[1] = "x'02'";
+            key[column] = "NULL";
+            let got = code_of(&store, insert(key)).await;
+            assert_eq!(got.as_deref(), Some(null), "{key:?}");
+        }
+    }
+    for key in [
+        ["x'aa'", "x'02'", "1", "x'bb'", "x''"],
+        ["x'aa'", "x'02'", "1", "x''", "x'cc'"],
+        ["x'aa'", "x'02'", "1", "x'bb'", "x'cc'"],
+        ["x'aa'", "x'02'", "2", "x''", "x''"],
+    ] {
+        let got = code_of(&store, insert(key)).await;
+        assert_eq!(got.as_deref(), Some(check), "{key:?}");
+    }
+    assert_eq!(
+        scalar(&store, "SELECT count(*) FROM event_receipts").await,
+        3
     );
     store.close().await.unwrap();
 }
