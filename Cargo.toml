@@ -7,9 +7,9 @@ description = "Add sign-in, sessions, permissions, and audit logging to Rust web
 repository = "https://github.com/butterflyskies/janiform"
 rust-version = "1.95"
 
-# docs.rs builds the default features only, and `postgres` is not one.
+# docs.rs builds the default features only, and these are not among them.
 [package.metadata.docs.rs]
-features = ["postgres"]
+features = ["postgres", "workspaces"]
 
 [dependencies]
 http = "1"
@@ -92,6 +92,9 @@ postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs-native-roots
 # nothing else: not sqlx's `sqlite`, which adds extension loading,
 # `deserialize` and unlock notification, none of which the store uses.
 sqlite = ["dep:sqlx", "sqlx/sqlite-bundled"]
+# `WorkspaceStore`: workspaces, their members and who may join them
+# (ADR-0030 D137). Off by default, and it adds no dependency.
+workspaces = []
 
 [dev-dependencies]
 rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
