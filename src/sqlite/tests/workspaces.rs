@@ -2,8 +2,10 @@
 //! contract on a file migrated from version 7; the model; the exact end of a receipt, on
 //! a clock the test sets; a move that fails leaves neither its receipt nor its
 //! sweep; a generation up to the last `u64` there is; each sweep goes through
-//! its index; what a delete leaves; and a row that does not decode is an error
-//! that names no value (invariants 53, 54). That it sends no bare `BEGIN` is in
+//! its index; what a delete leaves; a row that does not decode is an error
+//! that names no value (invariants 53, 54); a call that waited reads the clock
+//! after the wait; a change whose last write fails leaves nothing; and texts
+//! of any shape are kept as the memory store keeps them. That it sends no bare `BEGIN` is in
 //! `every_transaction_the_store_begins_is_immediate`, with the others.
 
 use std::collections::BTreeSet;
@@ -12,7 +14,9 @@ use super::super::workspaces::{SWEEP_INVITATIONS, SWEEP_OFFERS, SWEEP_RECEIPTS};
 use super::*;
 use crate::workspace_model;
 use crate::workspaces::*;
-use crate::{workspace_store_contract, Actor, ContractRun, ManualClock};
+use crate::{
+    workspace_store_contract, Actor, ContractRun, ManualClock, MemoryWorkspaceStore, Principal,
+};
 
 const WEEK: Duration = Duration::from_secs(604_800);
 const NANO: Duration = Duration::from_nanos(1);
@@ -304,4 +308,243 @@ async fn a_row_that_does_not_decode_is_an_error_with_no_value() {
     }
     assert_eq!(format!("{store:?}"), "SqliteWorkspaceStore { .. }");
     sql.close().await.unwrap();
+}
+
+fn invitation(id: &str, by_days: u32) -> NewInvitation {
+    NewInvitation {
+        id: InvitationId::new(id),
+        digest: InvitationDigest::of(id),
+        workspace: WorkspaceId::new("w"),
+        grant: WorkspaceGrant::default(),
+        label: "Guest".into(),
+        lifetime: WEEK / 7 * by_days,
+    }
+}
+
+fn offer(id: &str, to: &str) -> NewOffer {
+    NewOffer {
+        id: OfferId::new(id),
+        workspace: WorkspaceId::new("w"),
+        to: person(to),
+        grant: WorkspaceGrant::default(),
+        label: "Guest".into(),
+        message: None,
+        lifetime: WEEK,
+    }
+}
+
+/// A call that waits for the connection while an invitation or a receipt runs
+/// out finds it run out: the clock is read once the wait is over.
+#[tokio::test]
+async fn a_call_that_waited_reads_the_clock_after_the_wait() {
+    let dir = Scratch::new();
+    let sql = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let clock = Arc::new(ManualClock::new(at(2_000_000_000)));
+    let store = SqliteWorkspaceStore::with_clock(sql.db.clone(), clock.clone());
+    make(&store).await;
+    let day = WEEK / 7;
+    store.invite(invitation("i", 1), HOST).await.unwrap();
+    let sent = store.move_generation(person("bob"), event("e", day));
+    assert_eq!(sent.await.unwrap(), AttributesChange::Applied);
+
+    let held = sql.db.state.clone().lock_owned().await;
+    let (joined, sent, ()) = tokio::join!(
+        store.accept_invitation(InvitationDigest::of("i"), person("bob")),
+        store.move_generation(person("bob"), event("e", day)),
+        async {
+            clock.advance(day);
+            drop(held);
+        }
+    );
+    assert_eq!(joined.unwrap(), WorkspaceJoin::Gone);
+    assert_eq!(sent.unwrap(), AttributesChange::Applied);
+    sql.close().await.unwrap();
+}
+
+/// A change whose history row can't be written, its last write or nearly, is
+/// an error that leaves the workspace as it was. Each works once the row can
+/// be written.
+#[tokio::test]
+async fn a_change_whose_history_fails_leaves_nothing() {
+    let dir = Scratch::new();
+    let sql = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let store = sql.workspace_store();
+    make(&store).await;
+    let w = || WorkspaceId::new("w");
+    let bob = WorkspaceMember {
+        who: person("bob"),
+        kind: MemberKind::Person,
+        grant: WorkspaceGrant::default(),
+        label: "Bob".into(),
+    };
+    store.add_member(w(), bob, "test").await.unwrap();
+    store.show_in_searches(w(), person("bob")).await.unwrap();
+    store.invite(invitation("i", 7), HOST).await.unwrap();
+    store.make_offer(offer("o", "carol"), HOST).await.unwrap();
+    let seen = async || {
+        let name = WorkspaceName::new("work").unwrap();
+        (
+            store.roster(w()).await.unwrap(),
+            store.access(name, person("bob")).await.unwrap(),
+            store.history(w(), None, 100).await.unwrap(),
+        )
+    };
+    let before = seen().await;
+    exec(
+        &sql,
+        "CREATE TRIGGER full BEFORE INSERT ON workspace_history \
+         BEGIN SELECT RAISE(ABORT, 'full'); END"
+            .to_owned(),
+    )
+    .await;
+    let block = WorkspaceBlock {
+        who: person("bob"),
+        label: "Bob".into(),
+    };
+    let digest = InvitationDigest::of("i");
+    let failed = [
+        store.remove_member(w(), person("bob"), HOST).await.is_err(),
+        store.block(w(), block, HOST).await.is_err(),
+        store
+            .accept_invitation(digest, person("dan"))
+            .await
+            .is_err(),
+        store.make_offer(offer("p", "carol"), HOST).await.is_err(),
+        store
+            .accept_offer(OfferId::new("o"), person("carol"), MemberKind::Person)
+            .await
+            .is_err(),
+        store.delete(w(), HOST).await.is_err(),
+    ];
+    assert_eq!(failed, [true; 6]);
+    assert_eq!(seen().await, before);
+    exec(&sql, "DROP TRIGGER full".to_owned()).await;
+    let joined = store.accept_invitation(digest, person("dan")).await;
+    assert!(matches!(joined.unwrap(), WorkspaceJoin::Joined(_)));
+    assert_eq!(
+        store.delete(w(), HOST).await.unwrap(),
+        WorkspaceDelete::Deleted
+    );
+    sql.close().await.unwrap();
+}
+
+/// A text a host passes may be empty, or hold a NUL, a quote or a character
+/// outside the basic plane. In every place one can go, the store shows what
+/// the memory store shows, and two texts that differ after a NUL stay two.
+#[tokio::test]
+async fn texts_of_any_shape_are_kept_as_the_memory_store_keeps_them() {
+    let dir = Scratch::new();
+    let sql = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let clock = Arc::new(ManualClock::new(at(2_000_000_000)));
+    let ours = SqliteWorkspaceStore::with_clock(sql.db.clone(), clock.clone());
+    let memory = MemoryWorkspaceStore::new(clock);
+    for (n, odd) in ["", "a\0b", "a\0c", "'\"\\", "\u{1f9b6}\u{feff}"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut seen = Vec::new();
+        for store in [&ours as &dyn WorkspaceStore, &memory] {
+            seen.push(walked(store, n, odd).await);
+        }
+        assert_eq!(seen[0], seen[1], "{odd:?}");
+    }
+    sql.close().await.unwrap();
+}
+
+/// Puts `odd` in every text a workspace holds, and answers all that is seen of
+/// it. `n` makes its name.
+async fn walked(store: &dyn WorkspaceStore, n: usize, odd: &str) -> String {
+    let who = |issuer: &str| WorkspacePerson {
+        issuer: IssuerId::new(issuer),
+        subject: SubjectId::new(odd),
+    };
+    let grant = |manage| WorkspaceGrant {
+        roles: BTreeSet::from([RoleName::new(odd)]),
+        manage,
+    };
+    let (w, label) = (|| WorkspaceId::new(odd), || odd.to_owned());
+    let name = || WorkspaceName::new(format!("w{n}")).unwrap();
+    let alice = || {
+        Actor::Person(Principal {
+            subject: SubjectId::new(odd),
+            issuer: IssuerId::new(odd),
+            session: None,
+        })
+    };
+    let mut seen = Vec::new();
+    macro_rules! see {
+        ($call:expr) => {
+            seen.push(format!("{:?}", $call.await.unwrap()))
+        };
+    }
+    let new = NewWorkspace {
+        workspace: Workspace {
+            id: w(),
+            name: name(),
+            title: label(),
+        },
+        manager: who(odd),
+        roles: grant(true).roles,
+        label: label(),
+    };
+    see!(store.create(new, alice()));
+    let attribute = AttributeName::new(odd);
+    let rule = WorkspaceRule {
+        attribute: attribute.clone(),
+        value: AttributeValue::Text(label()),
+        grant: grant(false),
+    };
+    see!(store.set_rule(w(), rule, alice()));
+    let block = WorkspaceBlock {
+        who: who("blocked"),
+        label: label(),
+    };
+    see!(store.block(w(), block, alice()));
+    let new = NewInvitation {
+        id: InvitationId::new(odd),
+        digest: InvitationDigest::of(odd),
+        workspace: w(),
+        grant: grant(false),
+        label: label(),
+        lifetime: WEEK,
+    };
+    see!(store.invite(new, alice()));
+    let new = NewOffer {
+        id: OfferId::new(odd),
+        workspace: w(),
+        to: who("offered"),
+        grant: grant(false),
+        label: label(),
+        message: Some(label()),
+        lifetime: WEEK,
+    };
+    see!(store.make_offer(new, alice()));
+    see!(store.roster(w()));
+    see!(store.offers_to(who("offered")));
+    see!(store.accept_invitation(InvitationDigest::of(odd), who("invited")));
+    let id = OfferId::new(odd);
+    see!(store.accept_offer(id, who("offered"), MemberKind::Agent));
+    let sent = EventReceipt {
+        event: AttributeEvent {
+            source: label(),
+            id: label(),
+        },
+        lifetime: WEEK,
+    };
+    for _ in 0..2 {
+        see!(store.move_generation(who(odd), Some(sent.clone())));
+        see!(store.move_everyones_generation(Some(sent.clone())));
+    }
+    see!(store.raise_floors(who(odd), BTreeSet::from([attribute]), 7));
+    see!(store.access(name(), who(odd)));
+    for (before, most) in [
+        (None, usize::MAX),
+        (Some(u64::MAX), usize::MAX),
+        (Some(3), 1),
+        (Some(0), 1),
+        (None, 0),
+    ] {
+        see!(store.history(w(), before, most));
+    }
+    seen.join("\n")
 }
