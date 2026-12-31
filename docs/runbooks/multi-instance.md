@@ -249,7 +249,7 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Invitations and offers | `workspace_invitations`, `workspace_offers` | id, roles, label, who made it, and for an offer the issuer and subject it is for and its message (an invitation's secret only as a digest, which keys the row) | used, withdrawn or declined, or its expiry, then deleted by a later `invite` or `make_offer` that succeeds, on any instance; this is best effort: each such call deletes up to 100 ended rows of one workspace, the one that has the oldest, in addition to any row it replaces, and none if a change to that workspace is under way |
 | Workspace history | `workspace_history` | who did what to whom: issuers, subjects, labels, roles, ids | for good, after the workspace is deleted too |
 | Freshness of attributes | `attribute_generations`, `everyones_generation`, `attribute_floors` | an attribute's name and the least revision (of the person, only the digest) | for good |
-| Events acted on | `event_receipts` | the event's source and id, and the issuer and subject it was about | its end, seven days after the event when janiform sets it, then deleted by a later call that moves a generation, on any instance; each such call deletes up to 100, the oldest first |
+| Events acted on | `event_receipts` | the event's source and id, and the issuer and subject it was about | its end, seven days after the event when janiform sets it, then deleted by a later call that moves a generation, on any instance; each such call deletes up to 100, the oldest first, in addition to any receipt it replaces |
 
 Every row, and every value a call sent, also ends up in places a
 `DELETE` does not reach:

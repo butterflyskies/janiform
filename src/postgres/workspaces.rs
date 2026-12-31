@@ -55,13 +55,13 @@
 //!   to end. An `invite` or a `make_offer` also looks for one that waits under
 //!   the same id, before it deletes anything.
 //!
-//! **What waits for what.** Every call takes its locks in this order, so no two
-//! calls ever wait for each other:
+//! **What waits for what.** A call waits for its locks in this order. A call that
+//! waits for one therefore holds none that comes after it, and two calls can't
+//! each wait for the other. There are two exceptions, said below.
 //!
 //! 1. A person's, or everyone's. For offers, `make_offer`, `accept_offer` and
 //!    `offers_to` take it. For events, it is the only one before a receipt's row.
-//! 2. A workspace's. No call takes two but to sweep, and it doesn't wait for the
-//!    second.
+//! 2. A workspace's. No call waits for two.
 //! 3. The rows of invitations, offers and receipts, in the order of their keys.
 //!    One can be held by a sweep, which is the last thing its call does, or by
 //!    another workspace's call that was given the same id or digest.
@@ -69,9 +69,18 @@
 //!    taken or freed the same one, and that call takes no lock of these kinds
 //!    after it but the rows of offers that a `delete` still has to come to.
 //!
-//! `delete` takes all the invitations of its workspace, so it first locks them in
-//! the order of their keys. Its offers need no such order. A `make_offer`
-//! elsewhere can want only the one with its own id.
+//! The exceptions, and why each is safe:
+//!
+//! - A sweep locks a row before it tries that row's workspace, which can be a
+//!   second one for its call. It waits for neither: it skips a row that is held,
+//!   and if the workspace isn't free it sweeps nothing.
+//! - `delete` locks the offers of its workspace in no order, and after it has
+//!   freed the ids and digests of the invitations. Only a sweep, which waits for
+//!   nothing, and a `make_offer` elsewhere can hold one of those offers. The
+//!   `make_offer` wants only the one with its own id, so it never waits for
+//!   another of them, and it wants no invitation. An `invite` elsewhere can want
+//!   two of the invitations, by its digest and by its id, so `delete` first locks
+//!   those in the order of their keys.
 //!
 //! **What a host that gives an id or digest twice can see.** `invite` and
 //! `make_offer` read the clock before an insert that can wait for the other

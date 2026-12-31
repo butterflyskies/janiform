@@ -82,10 +82,9 @@
 //! another insert of one id, digest or name. Its sweep of what has run out
 //! comes last. It clears one workspace, whose lock it takes shared if that is
 //! free and not at all if it isn't, and it skips the rows it would wait for. So
-//! no call waits for anything while it holds rows it has swept. Every call takes
-//! these locks in one order: the person's, the workspace's, then the rows', in
-//! the order of their keys. So no two calls wait for each other.
-//! `src/postgres/workspaces.rs` says what each call waits for.
+//! no call waits for anything while it holds rows it has swept.
+//! `src/postgres/workspaces.rs` says in which order a call waits for these locks,
+//! what the exceptions are, and why no deadlock follows from them.
 //!
 //! A call of that store that refuses, or answers that there was nothing to
 //! change, rolls back. The other stores commit such a call.
