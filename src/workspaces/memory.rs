@@ -370,7 +370,10 @@ impl MemoryWorkspaceStore {
         }
         live.members.retain(|m| m.who != who);
         live.end_lost_yeses();
-        history.record(now, by.into(), WorkspaceChange::Removed(who));
+        history.record(now, by.into(), WorkspaceChange::Removed(who.clone()));
+        tables
+            .offers
+            .retain(|_, o| o.workspace != *id || o.to != who);
         MemberRemove::Removed
     }
 

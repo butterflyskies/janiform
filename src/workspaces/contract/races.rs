@@ -1,6 +1,6 @@
 //! The cases with two calls at once.
 
-use super::joining::{accept, lose, made, LOSSES, WAYS};
+use super::joining::{accept, lose, made, Loss, Way, LOSSES, WAYS};
 use super::*;
 
 /// Polls two calls together, `first` first if `in_order`: what each
@@ -129,6 +129,41 @@ pub(super) async fn workspace_race_maker_loses_manage([a, b]: Handles) -> Outcom
                 );
             }
         }
+    }
+    Ok(())
+}
+
+pub(super) async fn workspace_race_removed_while_accepting([a, b]: Handles) -> Outcome {
+    for accept_first in [true, false] {
+        let at = format!("work-{accept_first}");
+        let work = alices(&*a, &at).await?;
+        made(&*a, Way::Offer, &at, &work, "bob", by("alice")).await?;
+        add(
+            &*a,
+            &work,
+            member("bob", MemberKind::Person, role("reader")),
+        )
+        .await?;
+        let (s, key) = (a.clone(), at.clone());
+        let accepted = async move { accept(&*s, Way::Offer, &key, "bob").await.map(Ok) };
+        let (s, w) = (b.clone(), work.clone());
+        let lost = async move { lose(&*s, Loss::Removed, &w, "bob", "alice").await.map(Err) };
+        let answers = at_once(accept_first, accepted, lost).await?;
+        ensure!(
+            matches!(
+                answers,
+                [
+                    Ok(WorkspaceJoin::AlreadyMember | WorkspaceJoin::Gone),
+                    Err(true)
+                ]
+            ),
+            "a member accepts an offer while they are removed: {answers:?}"
+        );
+        ensure_eq!(
+            membership(&*b, &at, "bob").await?,
+            None,
+            "someone removed while they accepted an offer"
+        );
     }
     Ok(())
 }

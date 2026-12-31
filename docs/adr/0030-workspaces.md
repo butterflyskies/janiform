@@ -355,7 +355,10 @@ withdrawn, and never changes someone who is already a member. The one it names
 can decline it. It is worth no more than the person who made it: the store checks
 that they can still manage members in the same step that spends the offer and
 adds the member. A workspace has one offer waiting for the same person or agent,
-and a new one replaces it. That doesn't limit someone who makes many workspaces,
+and a new one replaces it. Removing someone ends the offer waiting for them in
+the same step, so that being removed stands until someone who can manage invites
+them again. A link can't be ended that way, since the store doesn't know whom it
+was sent to; blocking them keeps them out. One offer each doesn't limit someone who makes many workspaces,
 which belongs with who may make one (D134).
 
 **Accepting is a call of its own that names one offer.** It is never part of a
@@ -755,7 +758,8 @@ another, and beside one that does compile: `save` from `In<Read>`, `save` from
   has already noticed, his draft stays, Save is disabled, and nothing is sent.
 - The store's contract suite runs on every backend, with two calls at once for:
   two people using one invitation; two admins removing each other; an invitation
-  or an offer accepted while its maker is removed; a name taken twice.
+  or an offer accepted while its maker is removed; an offer accepted by a member
+  who is being removed; a name taken twice.
 - Two offers wait under the same title, and the maker of the first is removed.
   Accepting the first adds nobody, and the other still works. A second offer to
   the same person from one workspace leaves one waiting, and offers to two people

@@ -24,11 +24,18 @@
 //!   place of another (D138);
 //! - `workspace_block_beats_everything`: someone blocked has no membership
 //!   and no rules in the answer to a request, can't be added, and has their
-//!   membership back once the block is lifted (D138);
+//!   membership back once the block is lifted, which removing them doesn't
+//!   do; their yes ends with it, and they can't say it again (D138);
 //! - `workspace_yes_is_apart_from_access`: a yes gives no membership,
 //!   ending it takes none, and the history doesn't mention it (D138);
 //! - `workspace_yes_ends_with_the_last_way_in`: a yes ends with a block, and
 //!   when neither a membership nor a rule is left, and not before (D138);
+//! - `workspace_is_apart_from_another`: a change in one workspace leaves the
+//!   same people as they were in another, and someone who manages only that
+//!   one lets nobody in here, and isn't another manager here;
+//! - `workspace_namesake_is_someone_else`: one subject at two issuers is two
+//!   people to a block, to who may let others in, to a yes, and to
+//!   generations and floors;
 //! - `workspace_invitation_used_once`: an invitation is shown as it was
 //!   made, showing it changes nothing, it makes one member with its roles,
 //!   and is then gone; a withdrawn one is gone (D133);
@@ -43,6 +50,9 @@
 //!   was blocked adds nobody and isn't spent (D133);
 //! - `workspace_join_never_changes_a_member`: a member who accepts an
 //!   invitation or an offer keeps their roles, and it isn't spent (D133);
+//! - `workspace_removal_ends_their_offer`: someone removed, or who left,
+//!   can't come back by an offer made before that; a new one, another
+//!   workspace's, or one to someone else, still works (D133);
 //! - `workspace_join_keeps_a_blocked_person_out`: someone blocked who
 //!   accepts an invitation or an offer stays out, and it isn't spent (D138);
 //! - `workspace_generations_move_apart`: one person's generation and
@@ -70,6 +80,8 @@
 //! - `workspace_race_maker_loses_manage`: an invitation or an offer is
 //!   accepted while its maker is removed, demoted or blocked: nobody joins
 //!   after that change (D133);
+//! - `workspace_race_removed_while_accepting`: a member is removed while
+//!   they accept an offer: they end up out (D133);
 //! - `workspace_race_name_taken_twice`: of two workspaces made at once with
 //!   one name, one is (D128);
 //! - `workspace_race_history_with_its_change`: a change that can be seen
@@ -164,7 +176,7 @@ macro_rules! cases {
 }
 
 /// Every case but the restart case, in the order run.
-const CASES: [(&str, Case); 29] = cases![
+const CASES: [(&str, Case); 33] = cases![
     members::workspace_made_with_its_manager,
     members::workspace_name_and_id_given_once,
     members::workspace_delete_ends_everything,
@@ -175,12 +187,15 @@ const CASES: [(&str, Case); 29] = cases![
     members::workspace_block_beats_everything,
     members::workspace_yes_is_apart_from_access,
     members::workspace_yes_ends_with_the_last_way_in,
+    members::workspace_is_apart_from_another,
+    members::workspace_namesake_is_someone_else,
     joining::workspace_invitation_used_once,
     joining::workspace_offer_answered_by_its_recipient,
     joining::workspace_offer_replaces_the_one_waiting,
     joining::workspace_join_runs_out,
     joining::workspace_join_needs_its_maker,
     joining::workspace_join_never_changes_a_member,
+    joining::workspace_removal_ends_their_offer,
     joining::workspace_join_keeps_a_blocked_person_out,
     attributes::workspace_generations_move_apart,
     attributes::workspace_floors_only_rise,
@@ -192,6 +207,7 @@ const CASES: [(&str, Case); 29] = cases![
     races::workspace_race_last_two_managers,
     races::workspace_race_one_place_taken_twice,
     races::workspace_race_maker_loses_manage,
+    races::workspace_race_removed_while_accepting,
     races::workspace_race_name_taken_twice,
     races::workspace_race_history_with_its_change,
 ];
@@ -207,6 +223,8 @@ const CASES: [(&str, Case); 29] = cases![
 ///   lets in nobody who is blocked, and is worth no more than its maker, in
 ///   the step that adds the member too;
 /// - a yes to a workspace in searches is apart from access;
+/// - a change in one workspace leaves every other as it was, and one subject
+///   at two issuers is two people;
 /// - generations move, floors only rise, and an event is acted on once;
 /// - each change has its history row, and a refusal none;
 /// - and, for a store that can be opened again, all of it survives a
@@ -305,9 +323,21 @@ fn person(subject: &str) -> WorkspacePerson {
     }
 }
 
-/// `subject` as an actor, with a session, which no row may keep.
+/// Someone else with `subject`: theirs at the provider `https://other.test`.
+fn namesake(subject: &str) -> WorkspacePerson {
+    WorkspacePerson {
+        issuer: IssuerId::new("https://other.test"),
+        ..person(subject)
+    }
+}
+
+/// `subject` as an actor.
 fn by(subject: &str) -> Actor {
-    let who = person(subject);
+    acting(person(subject))
+}
+
+/// `who` as an actor, with a session, which no row may keep.
+fn acting(who: WorkspacePerson) -> Actor {
     Actor::Person(Principal {
         subject: who.subject,
         issuer: who.issuer,

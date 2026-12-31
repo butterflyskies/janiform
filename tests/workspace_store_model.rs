@@ -26,7 +26,7 @@ use reference::{Fault, Reference};
 use workspace_model::{agrees_with_the_model, Step};
 
 /// The faults that break a rule the model has.
-const MUTANTS: [Fault; 23] = [
+const MUTANTS: [Fault; 27] = [
     Fault::DeleteKeepsInvitations,
     Fault::LastManagerRemoved,
     Fault::LastManagerDemoted,
@@ -37,6 +37,8 @@ const MUTANTS: [Fault; 23] = [
     Fault::RuleGivesManage,
     Fault::BlockSparesRules,
     Fault::BlockEndsMembership,
+    Fault::RemovalLiftsBlock,
+    Fault::BlockedKeepsYes,
     Fault::HostSaysYes,
     Fault::YesOutlivesAccess,
     Fault::InvitationNotSpent,
@@ -48,6 +50,8 @@ const MUTANTS: [Fault; 23] = [
     Fault::BlockedJoins,
     Fault::OfferIsForAnyone,
     Fault::OffersPileUp,
+    Fault::OfferOutlivesRemoval,
+    Fault::OfferEndedApart,
     Fault::NeverRunsOut,
     Fault::UnchangedRecorded,
 ];

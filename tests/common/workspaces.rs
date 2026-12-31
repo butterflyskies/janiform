@@ -33,6 +33,14 @@ pub enum Fault {
     DeleteKeepsInvitations,
     /// Two people with one subject are one person.
     IssuerIgnored,
+    /// They are one person when a maker is checked.
+    MakerIssuerIgnored,
+    /// They are one person to a block.
+    BlockIssuerIgnored,
+    /// They are one person when a yes is read.
+    YesIssuerIgnored,
+    /// They are one person when generations and floors are read.
+    FreshnessIssuerIgnored,
     /// The last manager can be removed.
     LastManagerRemoved,
     /// The last manager can step down.
@@ -43,9 +51,17 @@ pub enum Fault {
     AgentsCount,
     /// A blocked manager counts as one.
     BlockedCount,
+    /// A manager of any workspace counts as one.
+    ManagersElsewhereCount,
     /// The last manager is looked for in one step, and removed, demoted or
     /// blocked in another.
     ManagerLostInTwoSteps,
+    /// Someone removed is removed from every workspace.
+    RemovedEverywhere,
+    /// A rule removed is removed from every workspace.
+    RuleRemovedEverywhere,
+    /// A block lifted is lifted in every workspace.
+    UnblockedEverywhere,
     /// A rule set again is a second rule.
     RulesPileUp,
     /// A rule can give `Manage`.
@@ -55,10 +71,18 @@ pub enum Fault {
     BlockSparesRules,
     /// A block removes the membership.
     BlockEndsMembership,
+    /// Removing a blocked member lifts the block.
+    RemovalLiftsBlock,
+    /// A blocked member keeps their yes, and can say it again.
+    BlockedKeepsYes,
     /// Being added by the host is a yes in searches.
     HostSaysYes,
     /// A yes stays when nothing could let its giver in.
     YesOutlivesAccess,
+    /// A yes to one workspace shows in every one.
+    YesShowsEverywhere,
+    /// Hiding one workspace hides every one.
+    HiddenEverywhere,
     /// A used invitation still waits.
     InvitationNotSpent,
     /// An invitation or an offer is checked in one step, and spent in
@@ -72,6 +96,8 @@ pub enum Fault {
     MakerCheckedApart,
     /// Anyone can make an invitation or an offer.
     AnyoneInvites,
+    /// Someone who manages any workspace can make one for every other.
+    ManagersElsewhereInvite,
     /// Accepting gives a member the new roles.
     MemberOverwritten,
     /// Someone blocked can accept.
@@ -80,6 +106,16 @@ pub enum Fault {
     OfferIsForAnyone,
     /// A second offer to one person waits beside the first.
     OffersPileUp,
+    /// An offer to someone who is removed still waits.
+    OfferOutlivesRemoval,
+    /// The offer to someone removed is ended in a step after the removal.
+    OfferEndedApart,
+    /// A removal ends the offer to anyone with that subject.
+    OfferEndedBySubject,
+    /// A removal ends their offers from every workspace.
+    OffersEndedEverywhere,
+    /// A removal ends the offers to everyone at that issuer.
+    OffersEndedForEveryone,
     /// An invitation or an offer has no end.
     NeverRunsOut,
     /// One can be made for any time.
@@ -141,7 +177,25 @@ impl World {
     }
 
     fn same(&self, a: &WorkspacePerson, b: &WorkspacePerson) -> bool {
-        a.subject == b.subject && (a.issuer == b.issuer || self.fault == Fault::IssuerIgnored)
+        self.same_to(Fault::IssuerIgnored, a, b)
+    }
+
+    /// Whether `a` and `b` are one person, where `ignored` is the fault that
+    /// leaves out the issuer.
+    fn same_to(&self, ignored: Fault, a: &WorkspacePerson, b: &WorkspacePerson) -> bool {
+        let ignores = self.fault == ignored || self.fault == Fault::IssuerIgnored;
+        a.subject == b.subject && (a.issuer == b.issuer || ignores)
+    }
+
+    /// The workspaces a call about `at` reads or changes: only that one, or
+    /// every live one if `everywhere` is the fault.
+    fn reach(&self, at: &WorkspaceId, everywhere: Fault) -> Vec<WorkspaceId> {
+        if self.fault == everywhere {
+            let live = self.spaces.iter().filter(|(_, s)| s.live);
+            live.map(|(at, _)| at.clone()).collect()
+        } else {
+            vec![at.clone()]
+        }
     }
 
     fn space(&self, at: &WorkspaceId) -> Option<&Space> {
@@ -160,7 +214,10 @@ impl World {
 
     fn blocked(&self, at: &WorkspaceId, who: &WorkspacePerson) -> bool {
         let blocks = self.spaces.get(at).map(|s| &s.blocks);
-        blocks.is_some_and(|all| all.iter().any(|b| self.same(&b.who, who)))
+        blocks.is_some_and(|all| {
+            all.iter()
+                .any(|b| self.same_to(Fault::BlockIssuerIgnored, &b.who, who))
+        })
     }
 
     fn manages(&self, at: &WorkspaceId, who: &WorkspacePerson) -> bool {
@@ -172,19 +229,29 @@ impl World {
 
     /// Whether `who` manages and no one else counts as managing.
     fn last(&self, at: &WorkspaceId, who: &WorkspacePerson) -> bool {
-        let others = self.spaces[at].members.iter().filter(|m| {
-            !self.same(&m.who, who)
-                && m.grant.manage
-                && (m.kind == MemberKind::Person || self.fault == Fault::AgentsCount)
-                && (!self.blocked(at, &m.who) || self.fault == Fault::BlockedCount)
-        });
-        self.manages(at, who) && others.count() == 0
+        let another = |at: &WorkspaceId| {
+            self.spaces[at].members.iter().any(|m| {
+                !self.same(&m.who, who)
+                    && m.grant.manage
+                    && (m.kind == MemberKind::Person || self.fault == Fault::AgentsCount)
+                    && (!self.blocked(at, &m.who) || self.fault == Fault::BlockedCount)
+            })
+        };
+        let counted = self.reach(at, Fault::ManagersElsewhereCount);
+        self.manages(at, who) && !counted.iter().any(another)
     }
 
     fn maker_ok(&self, at: &WorkspaceId, maker: &WorkspaceActor) -> bool {
         match maker {
             WorkspaceActor::Host(_) => true,
-            WorkspaceActor::Person(who) => self.manages(at, who),
+            WorkspaceActor::Person(who) if self.fault == Fault::MakerIssuerIgnored => {
+                let mut members = self.spaces[at].members.iter().map(|m| &m.who);
+                members.any(|m| m.subject == who.subject && self.manages(at, m))
+            }
+            WorkspaceActor::Person(who) => {
+                let counted = self.reach(at, Fault::ManagersElsewhereInvite);
+                counted.iter().any(|at| self.manages(at, who))
+            }
         }
     }
 
@@ -230,7 +297,9 @@ impl World {
 
     fn way_in(&self, at: &WorkspaceId, who: &WorkspacePerson) -> bool {
         let ruled = !self.spaces[at].rules.is_empty();
-        !self.blocked(at, who) && (ruled || self.member(at, who).is_some())
+        let member = self.member(at, who).is_some();
+        let open = !self.blocked(at, who) || (member && self.fault == Fault::BlockedKeepsYes);
+        open && (ruled || member)
     }
 
     fn create(&mut self, new: &NewWorkspace, by: &Actor) -> WorkspaceCreate {
@@ -375,10 +444,32 @@ impl World {
         if self.refuse(self.last(at, who) && self.fault != Fault::LastManagerRemoved) {
             return MemberRemove::LastManager;
         }
-        self.drop_member(at, who);
+        for at in self.reach(at, Fault::RemovedEverywhere) {
+            self.drop_member(&at, who);
+        }
+        if self.fault == Fault::RemovalLiftsBlock {
+            self.drop_block(at, who);
+        }
         self.end_yeses(at);
         self.record(at, by.into(), WorkspaceChange::Removed(who.clone()));
+        if !matches!(
+            self.fault,
+            Fault::OfferOutlivesRemoval | Fault::OfferEndedApart
+        ) {
+            self.drop_offer_to(at, who);
+        }
         MemberRemove::Removed
+    }
+
+    fn drop_offer_to(&mut self, at: &WorkspaceId, who: &WorkspacePerson) {
+        let fault = self.fault;
+        self.offers.retain(|o| {
+            let here = o.workspace == *at || fault == Fault::OffersEndedEverywhere;
+            let subject = o.to.subject == who.subject || fault == Fault::OffersEndedForEveryone;
+            let issuer = o.to.issuer == who.issuer
+                || matches!(fault, Fault::IssuerIgnored | Fault::OfferEndedBySubject);
+            !(here && subject && issuer)
+        });
     }
 
     fn set_rule(&mut self, at: &WorkspaceId, rule: &WorkspaceRule, by: &Actor) -> RuleSet {
@@ -417,7 +508,9 @@ impl World {
         let Some(rule) = space.rules.iter().find(|r| named(r)).cloned() else {
             return RuleRemove::NoRule;
         };
-        self.found(at).rules.retain(|r| !named(r));
+        for at in self.reach(at, Fault::RuleRemovedEverywhere) {
+            self.found(&at).rules.retain(|r| !named(r));
+        }
         self.end_yeses(at);
         self.record(at, by.into(), WorkspaceChange::RuleRemoved(rule));
         RuleRemove::Removed
@@ -442,13 +535,7 @@ impl World {
         MemberBlock::Blocked
     }
 
-    fn unblock(&mut self, at: &WorkspaceId, who: &WorkspacePerson, by: &Actor) -> MemberUnblock {
-        if self.space(at).is_none() {
-            return MemberUnblock::NoWorkspace;
-        }
-        if !self.blocked(at, who) {
-            return MemberUnblock::NotBlocked;
-        }
+    fn drop_block(&mut self, at: &WorkspaceId, who: &WorkspacePerson) {
         let left = self.spaces[at]
             .blocks
             .iter()
@@ -456,6 +543,18 @@ impl World {
             .cloned()
             .collect();
         self.found(at).blocks = left;
+    }
+
+    fn unblock(&mut self, at: &WorkspaceId, who: &WorkspacePerson, by: &Actor) -> MemberUnblock {
+        if self.space(at).is_none() {
+            return MemberUnblock::NoWorkspace;
+        }
+        if !self.blocked(at, who) {
+            return MemberUnblock::NotBlocked;
+        }
+        for at in self.reach(at, Fault::UnblockedEverywhere) {
+            self.drop_block(&at, who);
+        }
         self.record(at, by.into(), WorkspaceChange::Unblocked(who.clone()));
         MemberUnblock::Unblocked
     }
@@ -691,7 +790,11 @@ impl World {
     }
 
     fn freshness(&self, who: &WorkspacePerson) -> AttributeFreshness {
-        let held = self.freshness.get(who).cloned();
+        let held = self
+            .freshness
+            .iter()
+            .find(|(held, _)| self.same_to(Fault::FreshnessIssuerIgnored, held, who))
+            .map(|(_, freshness)| freshness.clone());
         if held.is_none() && self.fault == Fault::EveryoneIsThoseSeen {
             return AttributeFreshness::default();
         }
@@ -711,13 +814,15 @@ impl World {
         if blocked && self.fault != Fault::BlockSparesRules {
             return WorkspaceStanding::Blocked(workspace);
         }
+        let shown = self.reach(&workspace.id, Fault::YesShowsEverywhere);
+        let mut yeses = shown.iter().flat_map(|at| &self.spaces[at].yes);
         WorkspaceStanding::Open {
             member: self
                 .member(&workspace.id, who)
                 .filter(|_| !blocked)
                 .cloned(),
             rules: space.rules.clone(),
-            in_searches: space.yes.iter().any(|w| self.same(w, who)),
+            in_searches: yeses.any(|w| self.same_to(Fault::YesIssuerIgnored, w, who)),
             workspace,
         }
     }
@@ -988,11 +1093,21 @@ impl WorkspaceStore for Reference {
         who: WorkspacePerson,
         by: Actor,
     ) -> Answer<'_, MemberRemove> {
-        self.write(
-            Fault::ManagerLostInTwoSteps,
-            |a| *a == MemberRemove::Removed,
-            move |w| w.remove(&at, &who, &by),
-        )
+        Box::pin(async move {
+            let (space, person) = (at.clone(), who.clone());
+            let answer = self
+                .write(
+                    Fault::ManagerLostInTwoSteps,
+                    |a| *a == MemberRemove::Removed,
+                    move |w| w.remove(&at, &who, &by),
+                )
+                .await?;
+            if self.step().fault == Fault::OfferEndedApart && answer == MemberRemove::Removed {
+                yield_once().await;
+                self.step().drop_offer_to(&space, &person);
+            }
+            Ok(answer)
+        })
     }
 
     fn set_rule(&self, at: WorkspaceId, rule: WorkspaceRule, by: Actor) -> Answer<'_, RuleSet> {
@@ -1116,7 +1231,9 @@ impl WorkspaceStore for Reference {
     fn hide_from_searches(&self, at: WorkspaceId, who: WorkspacePerson) -> Answer<'_, ()> {
         self.once(move |w| {
             if w.space(&at).is_some() {
-                w.found(&at).yes.retain(|y| *y != who);
+                for at in w.reach(&at, Fault::HiddenEverywhere) {
+                    w.found(&at).yes.retain(|y| *y != who);
+                }
             }
         })
     }

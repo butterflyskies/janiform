@@ -303,11 +303,7 @@ pub(super) async fn workspace_offer_answered_by_its_recipient([a, b]: Handles) -
         "an offer nobody accepted is in a search"
     );
 
-    let namesake = WorkspacePerson {
-        issuer: IssuerId::new("https://other.test"),
-        ..person("bob")
-    };
-    for other in [person("mallory"), namesake] {
+    for other in [person("mallory"), namesake("bob")] {
         let id = OfferId::new("to-work");
         ensure_eq!(call!(b.offers_to(other.clone())), vec![], "their offers");
         let got = call!(b.accept_offer(id.clone(), other.clone(), MemberKind::Person));
@@ -592,14 +588,104 @@ pub(super) async fn workspace_join_never_changes_a_member([a, b]: Handles) -> Ou
             lose(&*a, Loss::Removed, &work, "bob", "alice").await?,
             "Bob is no manager, and can't be removed"
         );
-        joins(&*b, way, &key, "work", "bob").await?;
-        ensure!(
-            lose(&*a, Loss::Removed, &work, "bob", "alice").await?,
-            "Bob is no manager, and can't be removed"
-        );
+        if way == Way::Invitation {
+            joins(&*b, way, &key, "work", "bob").await?;
+            ensure!(
+                lose(&*a, Loss::Removed, &work, "bob", "alice").await?,
+                "Bob is no manager, and can't be removed"
+            );
+        }
     }
     let got = make(&*b, Way::Offer, "to-her", &work, "alice", LIVE, by("alice")).await?;
     ensure_eq!(got, Put::AlreadyMember, "an offer to a member");
+    Ok(())
+}
+
+pub(super) async fn workspace_removal_ends_their_offer([a, b]: Handles) -> Outcome {
+    for remover in ["alice", "bob"] {
+        let [choir, work] = ["choir", "work"].map(|at| format!("{at}-{remover}"));
+        for at in [&choir, &work] {
+            alices(&*a, at).await?;
+        }
+        let key = |what: &str| format!("{what}-{remover}");
+        let ended = key("bobs");
+        let kept = [
+            (key("elsewhere"), &work, person("bob")),
+            (key("namesakes"), &choir, namesake("bob")),
+            (key("carols"), &choir, person("carol")),
+        ];
+        made(&*a, Way::Offer, &ended, &id(&choir), "bob", by("alice")).await?;
+        for (key, at, to) in &kept {
+            let new = NewOffer {
+                to: to.clone(),
+                ..offer(key, &id(at), "", LIVE)
+            };
+            let got = call!(a.make_offer(new, by("alice")));
+            ensure_eq!(got, OfferPut::Offered { replaced: None }, "offering {key}");
+        }
+
+        let link = key("link");
+        made(&*a, Way::Invitation, &link, &id(&choir), "", by("alice")).await?;
+        joins(&*b, Way::Invitation, &link, &choir, "bob").await?;
+        ensure!(
+            lose(&*b, Loss::Removed, &id(&choir), "bob", remover).await?,
+            "Bob is no manager, and can't be removed"
+        );
+        let got = accept(&*a, Way::Offer, &ended, "bob").await?;
+        ensure_eq!(
+            got,
+            WorkspaceJoin::Gone,
+            "Bob, removed by {remover}, accepts an offer made before that"
+        );
+        ensure_eq!(membership(&*b, &choir, "bob").await?, None, "Bob, removed");
+        for (key, at, to) in kept {
+            let got = call!(a.accept_offer(OfferId::new(&key), to.clone(), MemberKind::Person));
+            ensure_eq!(
+                got,
+                WorkspaceJoin::Joined(workspace(at)),
+                "accepting {key} once Bob is removed from the choir"
+            );
+            let members = roster(&*b, &id(at)).await?.members;
+            ensure!(
+                members.iter().any(|m| m.who == to),
+                "the members after {key} was accepted: {members:?}"
+            );
+        }
+        ensure_eq!(
+            roster(&*b, &id(&choir)).await?.offers,
+            vec![],
+            "the offers that wait once the others are accepted"
+        );
+
+        made(
+            &*a,
+            Way::Offer,
+            &key("new"),
+            &id(&choir),
+            "bob",
+            by("alice"),
+        )
+        .await?;
+        joins(&*b, Way::Offer, &key("new"), &choir, "bob").await?;
+    }
+    // Removed while blocked: the block stays, and lifting it brings back
+    // no offer.
+    let work = alices(&*a, "work").await?;
+    made(&*a, Way::Offer, "to-dave", &work, "dave", by("alice")).await?;
+    let dave = member("dave", MemberKind::Person, role("reader"));
+    add(&*a, &work, dave).await?;
+    block(&*a, &work, "dave").await?;
+    ensure!(
+        lose(&*b, Loss::Removed, &work, "dave", "alice").await?,
+        "Dave is no manager, and can't be removed"
+    );
+    let got = call!(a.unblock(work.clone(), person("dave"), by("alice")));
+    ensure_eq!(got, MemberUnblock::Unblocked, "unblocking them");
+    ensure_eq!(
+        accept(&*b, Way::Offer, "to-dave", "dave").await?,
+        WorkspaceJoin::Gone,
+        "an offer made before they were blocked, removed and unblocked"
+    );
     Ok(())
 }
 

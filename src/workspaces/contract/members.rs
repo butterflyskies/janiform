@@ -214,10 +214,7 @@ pub(super) async fn workspace_member_answers([a, b]: Handles) -> Outcome {
         "a member after they were added again"
     );
 
-    let other = WorkspacePerson {
-        issuer: IssuerId::new("https://other.test"),
-        ..person("bob")
-    };
+    let other = namesake("bob");
     let access = call!(a.access(name("work"), other.clone()));
     ensure!(
         matches!(
@@ -475,6 +472,30 @@ pub(super) async fn workspace_block_beats_everything([a, b]: Handles) -> Outcome
         blocked.clone(),
         "someone else's block, after one was lifted"
     );
+
+    let say_yes = async || Ok::<_, String>(call!(a.show_in_searches(work.clone(), person("bob"))));
+    ensure_eq!(say_yes().await?, SearchShow::Shown, "a member's yes");
+    block(&*a, &work, "bob").await?;
+    ensure_eq!(
+        say_yes().await?,
+        SearchShow::NoWayIn,
+        "a blocked member's yes"
+    );
+    let got = call!(b.unblock(work.clone(), person("bob"), by("alice")));
+    ensure_eq!(got, MemberUnblock::Unblocked, "lifting the second block");
+    ensure!(
+        !in_searches(&*b, "work", "bob").await?,
+        "a member's yes outlived a block"
+    );
+
+    block(&*a, &work, "bob").await?;
+    let got = call!(b.remove_member(work.clone(), person("bob"), by("alice")));
+    ensure_eq!(got, MemberRemove::Removed, "removing a blocked member");
+    ensure_eq!(
+        standing(&*a, "work", "bob").await?,
+        blocked,
+        "someone removed while blocked"
+    );
     Ok(())
 }
 
@@ -598,4 +619,127 @@ pub(super) async fn workspace_yes_ends_with_the_last_way_in([a, b]: Handles) -> 
         "Bob's yes outlived a block"
     );
     Ok(())
+}
+
+pub(super) async fn workspace_is_apart_from_another([a, b]: Handles) -> Outcome {
+    let work = alices(&*a, "work").await?;
+    let choir = alices(&*a, "choir").await?;
+    let rule = team("Engineering", role("editor"));
+    for (at, bobs) in [(&work, role("reader")), (&choir, managing("admin"))] {
+        add(&*a, at, member("bob", MemberKind::Person, bobs)).await?;
+        add(&*a, at, member("carol", MemberKind::Person, role("reader"))).await?;
+        set_rule(&*a, at, rule.clone()).await?;
+        block(&*a, at, "eve").await?;
+        let got = call!(a.show_in_searches(at.clone(), person("carol")));
+        ensure_eq!(got, SearchShow::Shown, "Carol says yes");
+    }
+    let mut before = Vec::new();
+    for subject in ["alice", "bob", "carol", "eve"] {
+        before.push((subject, standing(&*b, "work", subject).await?));
+    }
+    let work_is_as_it_was = async |change: &str| -> Outcome {
+        for (subject, stood) in &before {
+            ensure_eq!(
+                &standing(&*b, "work", subject).await?,
+                stood,
+                "{subject} at one workspace, after {change} another"
+            );
+        }
+        Ok(())
+    };
+
+    let got = call!(a.show_in_searches(choir.clone(), person("bob")));
+    ensure_eq!(got, SearchShow::Shown, "Bob says yes");
+    work_is_as_it_was("Bob said yes to").await?;
+    call!(a.hide_from_searches(choir.clone(), person("carol")));
+    work_is_as_it_was("Carol hid").await?;
+    let got = call!(a.remove_member(choir.clone(), person("carol"), by("alice")));
+    ensure_eq!(got, MemberRemove::Removed, "removing Carol");
+    work_is_as_it_was("Carol was removed from").await?;
+    let got = call!(a.remove_rule(choir.clone(), rule.attribute, rule.value, by("alice")));
+    ensure_eq!(got, RuleRemove::Removed, "removing a rule");
+    work_is_as_it_was("the same rule was removed from").await?;
+    let got = call!(a.unblock(choir.clone(), person("eve"), by("alice")));
+    ensure_eq!(got, MemberUnblock::Unblocked, "unblocking Eve");
+    work_is_as_it_was("Eve was unblocked in").await?;
+
+    for way in joining::WAYS {
+        let got = joining::make(&*b, way, "no", &work, "dana", LIVE, by("bob")).await?;
+        ensure_eq!(
+            got,
+            joining::Put::MakerCannotManage,
+            "{way:?} by someone who manages only another workspace"
+        );
+    }
+    last_manager(&*b, &work, "alice", "beside another workspace's manager").await
+}
+
+pub(super) async fn workspace_namesake_is_someone_else([a, b]: Handles) -> Outcome {
+    let work = alices(&*a, "work").await?;
+    add(
+        &*a,
+        &work,
+        member("bob", MemberKind::Person, managing("admin")),
+    )
+    .await?;
+    for way in joining::WAYS {
+        let by_namesake = acting(namesake("bob"));
+        let got = joining::make(&*b, way, "one", &work, "carol", LIVE, by_namesake).await?;
+        ensure_eq!(
+            got,
+            joining::Put::MakerCannotManage,
+            "{way:?} by a manager's namesake"
+        );
+        joining::made(&*b, way, "one", &work, "carol", by("bob")).await?;
+    }
+
+    // With a rule, someone who is no member can say yes too.
+    let rule = team("Engineering", role("editor"));
+    set_rule(&*a, &work, rule.clone()).await?;
+    let yes_and_event = async |who: WorkspacePerson| -> Outcome {
+        let got = call!(a.show_in_searches(work.clone(), who.clone()));
+        ensure_eq!(got, SearchShow::Shown, "{who:?} says yes");
+        let got = call!(a.move_generation(who.clone(), None));
+        ensure_eq!(got, AttributesChange::Applied, "moving {who:?}");
+        Ok(())
+    };
+    let namesake_is = async |when: &str, in_searches, freshness| -> Outcome {
+        ensure_eq!(
+            call!(b.access(name("work"), namesake("bob"))),
+            WorkspaceAccess {
+                standing: WorkspaceStanding::Open {
+                    workspace: workspace("work"),
+                    member: None,
+                    rules: vec![rule.clone()],
+                    in_searches,
+                },
+                freshness,
+            },
+            "Bob's namesake, {when}"
+        );
+        Ok(())
+    };
+
+    yes_and_event(person("bob")).await?;
+    let names = BTreeSet::from([rule.attribute.clone()]);
+    let got = call!(a.raise_floors(person("bob"), names, 42, None));
+    ensure_eq!(got, AttributesChange::Applied, "a floor for Bob");
+    let bobs = call!(b.freshness(person("bob")));
+    let untouched = AttributeFreshness::default();
+    namesake_is("after Bob's yes and events", false, untouched.clone()).await?;
+
+    yes_and_event(namesake("bob")).await?;
+    ensure_eq!(
+        call!(b.freshness(person("bob"))),
+        bobs,
+        "Bob's generation and floor, after his namesake's event"
+    );
+    call!(a.hide_from_searches(work.clone(), person("bob")));
+    let own = AttributeFreshness {
+        person: 1,
+        ..untouched
+    };
+    namesake_is("once Bob hid the workspace", true, own.clone()).await?;
+    block(&*a, &work, "bob").await?;
+    namesake_is("once Bob is blocked", true, own).await
 }

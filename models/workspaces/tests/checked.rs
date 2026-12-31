@@ -29,9 +29,10 @@ const MAKER: &str = "one is worth no more than its maker";
 const KEPT_OUT: &str = "a block keeps out";
 const UNCHANGED: &str = "accepting never changes a member";
 const WAY_IN: &str = "a yes needs a way in";
+const STANDS: &str = "a removal stands";
 
 /// Each fault, a property it breaks, and the actions it takes.
-const COUNTEREXAMPLES: [(Fault, &str, usize); 11] = [
+const COUNTEREXAMPLES: [(Fault, &str, usize); 12] = [
     (Fault::SplitLoss, MANAGED, 5),
     (Fault::BlockUnguarded, MANAGED, 1),
     (Fault::AgentsCount, MANAGED, 2),
@@ -43,6 +44,7 @@ const COUNTEREXAMPLES: [(Fault, &str, usize); 11] = [
     (Fault::BlockedJoins, KEPT_OUT, 3),
     (Fault::MemberOverwritten, UNCHANGED, 2),
     (Fault::YesOutlivesAccess, WAY_IN, 2),
+    (Fault::OfferOutlivesRemoval, STANDS, 4),
 ];
 
 impl Model for Checked {
@@ -69,6 +71,7 @@ impl Model for Checked {
             Property::always(KEPT_OUT, |_, s| p::a_block_keeps_out(s)),
             Property::always(UNCHANGED, |_, s| p::a_member_is_never_changed(s)),
             Property::always(WAY_IN, |_, s| p::a_yes_needs_a_way_in(s)),
+            Property::always(STANDS, |_, s| p::a_removal_stands(s)),
             Property::sometimes("someone joins", |_, s| p::someone_joins(s)),
             Property::sometimes("the maker leaves", |_, s| p::the_maker_leaves(s)),
             Property::sometimes("a maker is refused", |_, s| p::a_maker_is_refused(s)),

@@ -55,8 +55,8 @@ const TICK: Duration = Duration::from_secs(1);
 /// Sequences per run.
 const CASES: u32 = 512;
 
-/// The most parts in a sequence: a part is one step, or the three or
-/// four of [`place_story`].
+/// The most parts in a sequence: a part is one step, or the three to
+/// five of [`place_story`].
 const PARTS: usize = 40;
 
 /// One step of a sequence.
@@ -151,7 +151,7 @@ fn race() -> impl Strategy<Value = Step> {
 fn place_story() -> impl Strategy<Value = Vec<Step>> {
     let people = Just([1, 2, 3].map(Person)).prop_shuffle();
     let id = (0..PLACES, 1..PLACES - FIRST_OFFER);
-    (people, id, grant(), loss_of(), 0..13u8).prop_map(
+    (people, id, grant(), loss_of(), 0..15u8).prop_map(
         |([maker, guest, other], (id, on), grant, loss, end)| {
             let offers = PLACES - FIRST_OFFER;
             let make = |id| Call::Make {
@@ -186,6 +186,14 @@ fn place_story() -> impl Strategy<Value = Vec<Step>> {
                 }
                 // Seldom, since little can happen after it.
                 9 => vec![Step::One(Call::Delete), Step::One(accept(id, guest))],
+                10 | 11 => {
+                    let offer = id.max(FIRST_OFFER);
+                    vec![
+                        Step::One(make(offer)),
+                        Step::One(Call::Add(guest, Kind::Person, grant)),
+                        Step::Both(Call::Remove(guest), accept(offer, guest)),
+                    ]
+                }
                 _ => {
                     let first = id.max(FIRST_OFFER);
                     let second = FIRST_OFFER + (first - FIRST_OFFER + on) % offers;

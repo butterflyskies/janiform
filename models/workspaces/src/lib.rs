@@ -104,6 +104,8 @@ pub enum Fault {
     MemberOverwritten,
     /// A yes stays when nothing could let its giver in.
     YesOutlivesAccess,
+    /// An offer to someone who is removed still waits.
+    OfferOutlivesRemoval,
 }
 
 /// One call of the store.
@@ -278,6 +280,16 @@ impl Store {
         }
     }
 
+    /// Takes `who` out of the members, and ends the offer that waits for
+    /// them, so that only a new one lets them back in (ADR-0030 D133).
+    fn take_out(&mut self, who: Person, f: Option<Fault>) {
+        self.members.remove(&who);
+        self.end_yeses(f);
+        if f != Some(Fault::OfferOutlivesRemoval) {
+            self.places.retain(|_, p| p.to != Some(who));
+        }
+    }
+
     /// The one that waits under `id`, dead ones apart. Dead ones are
     /// forgotten, since no call can tell them from ones never made.
     fn waiting(&mut self, id: Id, now: Tick) -> Option<Place> {
@@ -350,8 +362,7 @@ impl Store {
                 if self.last_manager(who, f) {
                     return Said::LastManager;
                 }
-                self.members.remove(&who);
-                self.end_yeses(f);
+                self.take_out(who, f);
             }
             Call::SetRule { manage: true } => return Said::GivesManage,
             Call::SetRule { manage: false } => {
@@ -499,10 +510,7 @@ impl Store {
                     m.grant = grant;
                 }
             }
-            (Call::Remove(who), _) => {
-                self.members.remove(&who);
-                self.end_yeses(f);
-            }
+            (Call::Remove(who), _) => self.take_out(who, f),
             (Call::Block(who), _) => {
                 self.blocked.insert(who);
                 self.end_yeses(f);
@@ -573,6 +581,10 @@ pub struct History {
     pub joined_blocked: bool,
     /// Accepting changed someone who was a member.
     pub member_changed: bool,
+    /// The offers made to someone before they were removed.
+    pub before_removal: BTreeSet<Id>,
+    /// Someone came back in through one of those.
+    pub came_back: bool,
     /// An accept was refused because its maker could not manage.
     pub saw_maker_refused: bool,
     /// The last manager was kept by the guard.
@@ -756,6 +768,11 @@ impl WorkspaceModel {
                 history.made.insert(id);
                 return;
             }
+            Call::Remove(who) if said == Said::Done => {
+                let theirs = s.store.places.iter().filter(|(_, p)| p.to == Some(who));
+                history.before_removal.extend(theirs.map(|(id, _)| *id));
+                return;
+            }
             Call::AcceptInvitation(id, who) | Call::AcceptOffer(id, who, _) => (id, who),
             _ => {
                 history.saw_last_manager |= said == Said::LastManager;
@@ -769,6 +786,7 @@ impl WorkspaceModel {
         };
         *history.used.entry(id).or_insert(0) += 1;
         history.joined_on_no_right |= !s.store.may_let_in(place.maker);
+        history.came_back |= history.before_removal.contains(&id);
         history.joined_blocked |= s.store.blocked.contains(&who);
         history.member_changed |= s.store.members.contains_key(&who);
     }
@@ -799,6 +817,12 @@ pub mod properties {
     /// Nobody comes in while they are blocked (D138).
     pub fn a_block_keeps_out(s: &State) -> bool {
         !s.history.joined_blocked
+    }
+
+    /// Nobody who was removed comes back by an offer made before that
+    /// (D133).
+    pub fn a_removal_stands(s: &State) -> bool {
+        !s.history.came_back
     }
 
     /// Accepting never changes a member (D133).

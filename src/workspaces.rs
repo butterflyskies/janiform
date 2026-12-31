@@ -162,6 +162,11 @@ pub trait WorkspaceStore: Send + Sync + 'static {
     /// ([`WorkspaceStore::show_in_searches`]). While there are rules, the
     /// yes stays.
     ///
+    /// It ends the offer that waits for them in this workspace, in the same
+    /// step, so that only a new one lets them back in. An invitation can't be
+    /// ended this way, since the store doesn't know whom it was meant for: to
+    /// keep out someone who may hold one, block them.
+    ///
     /// Refusals: [`MemberRemove::NoWorkspace`],
     /// [`MemberRemove::NotAMember`], and [`MemberRemove::LastManager`].
     fn remove_member(

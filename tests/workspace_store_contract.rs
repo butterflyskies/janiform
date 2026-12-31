@@ -46,13 +46,32 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         Fault::IssuerIgnored,
         &[
             "workspace_member_answers",
+            "workspace_namesake_is_someone_else",
             "workspace_offer_answered_by_its_recipient",
+            "workspace_removal_ends_their_offer",
         ],
+    ),
+    (
+        Fault::MakerIssuerIgnored,
+        &["workspace_namesake_is_someone_else"],
+    ),
+    (
+        Fault::BlockIssuerIgnored,
+        &["workspace_namesake_is_someone_else"],
+    ),
+    (
+        Fault::YesIssuerIgnored,
+        &["workspace_namesake_is_someone_else"],
+    ),
+    (
+        Fault::FreshnessIssuerIgnored,
+        &["workspace_namesake_is_someone_else"],
     ),
     (
         Fault::LastManagerRemoved,
         &[
             "workspace_last_manager_stays",
+            "workspace_is_apart_from_another",
             "workspace_history_leaves_out_refusals",
             "workspace_race_last_two_managers",
         ],
@@ -61,6 +80,7 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         Fault::LastManagerDemoted,
         &[
             "workspace_last_manager_stays",
+            "workspace_is_apart_from_another",
             "workspace_history_leaves_out_refusals",
             "workspace_race_last_two_managers",
         ],
@@ -69,6 +89,7 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         Fault::LastManagerBlocked,
         &[
             "workspace_last_manager_stays",
+            "workspace_is_apart_from_another",
             "workspace_history_leaves_out_refusals",
             "workspace_race_last_two_managers",
         ],
@@ -88,8 +109,24 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         ],
     ),
     (
+        Fault::ManagersElsewhereCount,
+        &["workspace_is_apart_from_another"],
+    ),
+    (
         Fault::ManagerLostInTwoSteps,
         &["workspace_race_last_two_managers"],
+    ),
+    (
+        Fault::RemovedEverywhere,
+        &["workspace_is_apart_from_another"],
+    ),
+    (
+        Fault::RuleRemovedEverywhere,
+        &["workspace_is_apart_from_another"],
+    ),
+    (
+        Fault::UnblockedEverywhere,
+        &["workspace_is_apart_from_another"],
     ),
     (Fault::RulesPileUp, &["workspace_rule_answers"]),
     (
@@ -112,12 +149,35 @@ const MUTANTS: &[(Fault, &[&str])] = &[
             "workspace_last_manager_stays",
             "workspace_block_beats_everything",
             "workspace_join_needs_its_maker",
+            "workspace_removal_ends_their_offer",
         ],
+    ),
+    (
+        Fault::RemovalLiftsBlock,
+        &[
+            "workspace_block_beats_everything",
+            "workspace_removal_ends_their_offer",
+        ],
+    ),
+    (
+        Fault::BlockedKeepsYes,
+        &["workspace_block_beats_everything"],
     ),
     (Fault::HostSaysYes, &["workspace_yes_is_apart_from_access"]),
     (
         Fault::YesOutlivesAccess,
-        &["workspace_yes_ends_with_the_last_way_in"],
+        &[
+            "workspace_block_beats_everything",
+            "workspace_yes_ends_with_the_last_way_in",
+        ],
+    ),
+    (
+        Fault::YesShowsEverywhere,
+        &["workspace_is_apart_from_another"],
+    ),
+    (
+        Fault::HiddenEverywhere,
+        &["workspace_is_apart_from_another"],
     ),
     (
         Fault::InvitationNotSpent,
@@ -147,15 +207,22 @@ const MUTANTS: &[(Fault, &[&str])] = &[
     (
         Fault::AnyoneInvites,
         &[
+            "workspace_is_apart_from_another",
+            "workspace_namesake_is_someone_else",
             "workspace_join_needs_its_maker",
             "workspace_history_leaves_out_refusals",
         ],
+    ),
+    (
+        Fault::ManagersElsewhereInvite,
+        &["workspace_is_apart_from_another"],
     ),
     (
         Fault::MemberOverwritten,
         &[
             "workspace_join_never_changes_a_member",
             "workspace_history_leaves_out_refusals",
+            "workspace_race_removed_while_accepting",
         ],
     ),
     (
@@ -177,6 +244,33 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         &[
             "workspace_offer_replaces_the_one_waiting",
             "workspace_history_of_every_change",
+        ],
+    ),
+    (
+        Fault::OfferOutlivesRemoval,
+        &[
+            "workspace_removal_ends_their_offer",
+            "workspace_race_removed_while_accepting",
+        ],
+    ),
+    (
+        Fault::OfferEndedApart,
+        &["workspace_race_removed_while_accepting"],
+    ),
+    (
+        Fault::OfferEndedBySubject,
+        &["workspace_removal_ends_their_offer"],
+    ),
+    (
+        Fault::OffersEndedEverywhere,
+        &["workspace_removal_ends_their_offer"],
+    ),
+    (
+        Fault::OffersEndedForEveryone,
+        &[
+            "workspace_join_needs_its_maker",
+            "workspace_removal_ends_their_offer",
+            "workspace_race_maker_loses_manage",
         ],
     ),
     (Fault::NeverRunsOut, &["workspace_join_runs_out"]),
