@@ -578,7 +578,8 @@ src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   (the database's now(); a ManualClock only under cfg(test)), with
                   the feature `workspaces` PostgresWorkspaceStore (the same, but
                   clock_timestamp(), read after its locks; the locks are in its
-                  module doc; its tests in src/postgres/tests/workspaces.rs) and
+                  module doc; its tests in src/postgres/tests/workspaces.rs, and two calls
+                  that overlap, held in a known order, in overlaps.rs) and
                   the schema, versions 1 to 8 (ADR-0012, ADR-0021 D90, ADR-0024)
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   instants as seconds and nanoseconds, keys as SHA-256 digests

@@ -6,10 +6,12 @@
 //! not decode is an error that names no value (invariants 53, 54); a change
 //! whose history row can't be written leaves nothing; texts of any shape are
 //! kept as the memory store keeps them; and the clock is the database's, read
-//! at the statement.
+//! at the statement. Two calls that overlap are in `overlaps`.
 
 use std::collections::BTreeSet;
 use std::time::SystemTime;
+
+mod overlaps;
 
 use super::super::workspaces::{
     Call, PostgresWorkspaceStore, SWEEP_INVITATIONS, SWEEP_OFFERS, SWEEP_RECEIPTS, SWEPT_PER_CALL,
@@ -91,6 +93,7 @@ fn w() -> WorkspaceId {
 /// A fresh schema, a store on it whose clock the test sets, and a connection
 /// of the test's own beside the store's pool.
 struct Site {
+    config: PostgresConfig,
     schema: Schema,
     store: PostgresWorkspaceStore,
     clock: Arc<ManualClock>,
@@ -107,6 +110,7 @@ impl Site {
             store: PostgresWorkspaceStore::with_clock(db, clock.clone()),
             clock,
             side: PgConnection::connect(&pg_url()).await.unwrap(),
+            config,
         }
     }
 

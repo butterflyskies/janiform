@@ -128,6 +128,7 @@ fn workspace_error(e: PostgresError) -> WorkspaceStoreError {
 }
 
 /// How a call that did not fail ends its transaction.
+#[derive(Debug)]
 pub(super) enum End<T> {
     /// It made its change, which is committed with this answer.
     Commit(T),

@@ -10,13 +10,13 @@ success-output = "final"
 # The Postgres tests (#25 increment 6) share one small database: each case
 # opens two pools of two connections, and its reopen two more, so at most
 # two of these tests run at once, whatever the machine's thread count. The
-# lib's own (`postgres::tests::pg_` and `postgres::tests::workspaces::pg_`) are
-# in the group too.
+# lib's own (`pg_` under `postgres::tests` and the modules in it) are in the
+# group too.
 [test-groups]
 postgres = { max-threads = 2 }
 
 [[profile.default.overrides]]
-filter = 'binary_id(janiform::postgres_store) | (binary_id(janiform) & test(/^postgres::tests::(workspaces::)?pg_/)) | (binary_id(janiform::export_round_trip) & test(/^pg_/))'
+filter = 'binary_id(janiform::postgres_store) | (binary_id(janiform) & test(/^postgres::tests::(workspaces::(overlaps::)?)?pg_/)) | (binary_id(janiform::export_round_trip) & test(/^pg_/))'
 test-group = 'postgres'
 
 # Five holder cases hung CI run 414 for over 35 minutes (#72): cap each
