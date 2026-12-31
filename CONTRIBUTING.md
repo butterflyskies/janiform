@@ -167,7 +167,7 @@ publishes to crates.io. A published version stays published: never move or
 recreate its tag, or try to publish it again. (`v0.1.0` was tagged after
 `0.1.0` was published by hand.)
 
-Both sides are set up like this. If one has to be made again:
+Both sides need this:
 
 1. Protect `main` and release tags on Forgejo and GitHub. Limit creation of
    `v*` tags to release maintainers on Forgejo and the mirror on GitHub.
@@ -193,16 +193,17 @@ passes, check that GitHub has the same commit on `main`.
    release's issue that this version ships, naming the commit by its full ID.
    A different commit needs new votes.
 2. A release maintainer who isn't one of the two reads the issue for
-   objections, checks that `main` is that commit on both forges with CI
-   green, that the version and the changelog match, and that crates.io
-   doesn't have the version yet.
+   objections. They check that the commit is on `main` on both forges, with
+   its CI green, that the version and the changelog match, and that
+   crates.io doesn't have the version yet. For each forge, after a fetch:
+   `git merge-base --is-ancestor <the voted commit> <remote>/main`.
 3. They push a signed, annotated `vX.Y.Z` tag on that commit, with a link to
    the issue in its message, and post the result there.
 
 If no release maintainer is around, an ordinary release waits.
 
-Creating the protected `vX.Y.Z` tag on that commit in Forgejo is the
-release decision. Match the manifest version exactly. The mirrored tag
+The tag starts the release and can't be taken back. It has to match the
+manifest version exactly. The mirrored tag
 starts a read-only check and a locked dry run. Publishing then proceeds
 automatically, without a second approval on GitHub. The publish job
 rechecks the tag and ancestry and uses a short-lived crates.io token
