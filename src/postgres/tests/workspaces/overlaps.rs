@@ -1669,21 +1669,28 @@ async fn pg_a_list_is_read_again_when_a_delete_and_an_end_pass_it() {
 /// Bob is blocked in B's workspace. After the list has its rows he is unblocked,
 /// and then A ends. The list was A, then A and B, then B. It was never empty, so
 /// what each offer needs is read again too, and not only the ends.
+///
+/// The clock can also reach A's end exactly, and stay there. That end is crossed
+/// by the reading that reaches it, and not again by the next: a third pass would
+/// need a fourth reading, and there is none.
 #[tokio::test]
 async fn pg_a_list_is_read_again_when_an_unblock_and_an_end_pass_it() {
-    let mut site = a_and_b([("a", 10), ("b", 20)]).await;
-    let block = WorkspaceBlock {
-        who: person("bob"),
-        label: "Bob".into(),
-    };
-    let blocked = site.store.block(WorkspaceId::new("b"), block, HOST).await;
-    assert_eq!(blocked.unwrap(), MemberBlock::Blocked);
-    assert_eq!(offers_to_bob(&site).await, ["a"]);
-    let unblock = "DELETE FROM $S.workspace_blocks";
-    let readings = [("", second(8)), (unblock, second(11)), ("", second(11))];
-    let clock = read_by(&mut site, readings).await;
-    assert_eq!(offers_to_bob(&site).await, ["b"]);
-    assert!(clock.left.lock().unwrap().is_empty(), "it was read again");
+    for after in [11, 10] {
+        let mut site = a_and_b([("a", 10), ("b", 20)]).await;
+        let block = WorkspaceBlock {
+            who: person("bob"),
+            label: "Bob".into(),
+        };
+        let blocked = site.store.block(WorkspaceId::new("b"), block, HOST).await;
+        assert_eq!(blocked.unwrap(), MemberBlock::Blocked);
+        assert_eq!(offers_to_bob(&site).await, ["a"]);
+        let unblock = "DELETE FROM $S.workspace_blocks";
+        let after = second(after);
+        let readings = [("", second(8)), (unblock, after), ("", after)];
+        let clock = read_by(&mut site, readings).await;
+        assert_eq!(offers_to_bob(&site).await, ["b"], "{after:?}");
+        assert!(clock.left.lock().unwrap().is_empty(), "it was read again");
+    }
 }
 
 /// The list is read once if no offer on it ends between the two readings, and
