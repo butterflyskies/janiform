@@ -36,6 +36,100 @@ The header grows with the token's scopes. There are
 [measured sizes](authorization-server.md#signing-keys-and-rotation) for
 longer ones.
 
+## How long access lasts
+
+After a person approves an app (a *client*), the client exchanges a one-time
+code for its first token. From then on, Janiform keeps the access it has as a
+*grant*. These apply only if your app
+[issues its own tokens](authorization-server.md#host-facing-surface). The
+settings are on `AuthorizationServerConfig`.
+
+| Setting | Default | Change it with |
+|---|---|---|
+| How long a refresh token lasts if it isn't used | 7 days | `with_refresh_token_ttl` |
+| How long a client can go on refreshing under one grant. After that it has to send the person to `/authorize` again | 30 days | `with_grant_ttl` |
+| How long a client has to exchange its one-time code for a token | 120 seconds | You can't. It leaves a minute to spare when the clocks of two copies of your app differ by the 60 seconds Janiform allows |
+| How recently the person must have signed in when a client asks for access | No limit | `with_max_auth_age` |
+| Whether an approval is remembered, so that the next request skips the consent page | Yes, except for a [public client](#public-clients) | You can't |
+
+With `with_max_auth_age`:
+
+- **The age is measured when the client asks,** and in whole seconds. The
+  person has up to 10 minutes after that to approve on the consent page, and
+  refreshing a token doesn't check it again.
+- **Someone whose sign-in is too old** is sent to sign in again. A
+  remembered approval doesn't get around it.
+- **Your sign-in service has to send the time of the sign-in** (`auth_time`)
+  in its ID token. If it doesn't, every approval is refused with a 400. Dex
+  v2.41.1 doesn't send it, so don't set this if people sign in through that
+  version.
+- **Test it before your users do.** When it first reads the sign-in
+  service's settings, Janiform logs
+  [a warning](log-messages.md#approving-a-client) if the service lists what
+  it sends and `auth_time` isn't there. It starts anyway, because that list
+  can be incomplete. If there's no list, it logs a note at `INFO`. Approve a
+  client once as a test.
+
+## Limits on tokens and approvals
+
+These also apply only if your app
+[issues its own tokens](authorization-server.md#host-facing-surface). The
+limit on token requests is counted in the grant store, so every copy of your app that
+shares the store shares it. Give each copy the same settings.
+
+| Limit | Default | Change it with | Over it |
+|---|---|---|---|
+| Token requests for the whole deployment | 100 a second, with bursts of 1,000 | `with_issuance_rate`, `with_issuance_capacity` | 503. Usually with a `Retry-After`; see [public clients](#public-clients) |
+| Token requests from one client | A tenth of both | `with_client_share` | The same |
+| Grants in use, for one person and for one client | 100,000 each | `with_caps`, or `with_client_grant_cap` for the client's alone | `/token` answers `invalid_grant`, and the code is used up. The client has to send the person to `/authorize` again |
+| Unused codes that haven't run out, for one client | 1,000 | `with_caps` | The client is sent back with `temporarily_unavailable` |
+| Unused codes that haven't run out, for one person | 20 at one client, 100 in all | `with_principal_code_cap`, `with_principal_total_code_cap` | The same |
+
+The first two are on `AuthorizationServerConfig`. The others are on the
+grant store you use: `MemoryGrantStore`, `SqliteGrantStore` or
+`PostgresGrantStore`.
+
+- **One client can't use up everyone's tokens** while its share is below the
+  whole. A bigger share lets one client, or a stolen credential, take more.
+- **A grant stops counting** about a minute after its last access token runs
+  out. With the default 5-minute access tokens, that's about six minutes
+  after the last refresh. Its refresh token still works after that, and using it makes the
+  grant count again. So the limit is on grants in use, not on every approval
+  anyone has given. A revoked grant stops counting at once, and its refresh
+  token stops working.
+- **When a token request is refused after its code was used,** Janiform
+  revokes the grant. If the store fails just then, the unused grant stops
+  counting about a minute after the code would have run out. Either way the
+  client has to start again.
+
+The runbook for several instances says
+[what to do about a 503](runbooks/multi-instance.md#token-or-revoke-answers-503).
+
+## Public clients
+
+A *public client* is one that can't keep a secret, such as a command-line
+tool or a desktop app. You register one with `Client::public`. A client that
+identifies itself with a [metadata document](adr/0016-client-registration-order.md)
+is public too. Three things are different, and none has a setting:
+
+- **The person sees the consent page every time.** Another program on the
+  same computer could pretend to be this client, so an earlier approval
+  isn't enough. A client with refresh tokens can get new access tokens
+  without the page. For a client you register, you decide that with
+  `Client::refresh_token`. A client with a metadata document decides it
+  itself, by listing `refresh_token` in the document's `grant_types`.
+- **Made-up codes and tokens don't count toward the limits.** Anyone can send
+  one in a public client's name, so a request counts only once its code or
+  token has passed the checks. Janiform still has to look each one up, so
+  put a rate limit in front of `/token`. A client with a metadata document
+  has no share of its own, since anyone can make up more clients of that
+  kind. Its token requests count against a share kept for the person who
+  approved it.
+- **Over the limit, its code is already used up.** The 503 has no
+  `Retry-After`, because trying the same code again can't work. The client
+  has to start again. A refresh token isn't used up: that 503 has a
+  `Retry-After`, and the same token works later.
+
 ## Tokens Janiform accepts from others
 
 There is no setting for these.

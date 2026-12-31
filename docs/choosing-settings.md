@@ -68,6 +68,20 @@ choose another. Before you choose ML-DSA or RS256, upgrade every copy of your
 app. An older one can't read the store once such a key is in it.
 [ADR-0027](adr/0027-signature-algorithms.md) has the steps, both ways.
 
+## Should people sign in again before they approve an app?
+
+By default, someone who is already signed in goes straight to the page where
+they approve the app, however long ago that was, as long as their session is
+still open. If whoever is at an unlocked computer shouldn't be able to give
+an app access, set `AuthorizationServerConfig::with_max_auth_age`. Five
+minutes, say, means the person signed in no more than five minutes before
+the app asked.
+
+It depends on your sign-in service. If you set this and that service doesn't
+tell Janiform when the person signed in, nobody can approve anything.
+[Settings and defaults](settings.md#how-long-access-lasts) says how
+to find out before your users do.
+
 ## How strict should outgoing connections be?
 
 Someone can record encrypted traffic now and decrypt it years later, if
