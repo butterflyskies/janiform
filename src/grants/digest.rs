@@ -37,16 +37,18 @@ pub(crate) enum Kind {
     Consent = 8,
     #[cfg(any(feature = "postgres", feature = "sqlite"))]
     TokenEntry = 9,
-    #[cfg(all(feature = "sqlite", feature = "workspaces"))]
+    #[cfg(all(any(feature = "postgres", feature = "sqlite"), feature = "workspaces"))]
     Workspace = 10,
-    #[cfg(all(feature = "sqlite", feature = "workspaces"))]
+    #[cfg(all(any(feature = "postgres", feature = "sqlite"), feature = "workspaces"))]
     WorkspaceInvitation = 11,
-    #[cfg(all(feature = "sqlite", feature = "workspaces"))]
+    #[cfg(all(any(feature = "postgres", feature = "sqlite"), feature = "workspaces"))]
     WorkspaceOffer = 12,
-    #[cfg(all(feature = "sqlite", feature = "workspaces"))]
+    #[cfg(all(any(feature = "postgres", feature = "sqlite"), feature = "workspaces"))]
     WorkspaceRule = 13,
-    #[cfg(all(feature = "sqlite", feature = "workspaces"))]
+    #[cfg(all(any(feature = "postgres", feature = "sqlite"), feature = "workspaces"))]
     Attribute = 14,
+    #[cfg(all(feature = "postgres", feature = "workspaces"))]
+    EventReceipt = 15,
 }
 
 /// The SHA-256 of `kind` and each of `parts`, each part preceded by its

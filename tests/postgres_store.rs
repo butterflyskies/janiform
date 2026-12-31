@@ -26,6 +26,10 @@
 //!   `AtCapacity`, and two `take`s of one row give it to one, each race
 //!   run 200 times (ADR-0024 Q1, Q4); its model run, which needs the test
 //!   clock, is in `src/postgres.rs`;
+//! - with the feature `workspaces`, `PostgresWorkspaceStore` passes
+//!   `workspace_store_contract`, the restart case included, each handle on a
+//!   pool of its own, and again on hostile session defaults (ADR-0030 D127);
+//!   what needs the test clock is in `src/postgres/tests/workspaces.rs`;
 //! - a schema that holds no janiform table, or is not there, is given the
 //!   schema at this version by the first store that connects, which logs
 //!   it once, and a schema of the host's own tables keeps them; stores
@@ -2082,4 +2086,53 @@ async fn the_postgres_grant_store_drops_a_give_way_with_no_number_first() {
         same
     })
     .await;
+}
+
+// ----- The workspace store (ADR-0030) -----
+
+#[cfg(feature = "workspaces")]
+async fn open_workspaces(
+    url: String,
+) -> Result<ContractStores<dyn janiform::WorkspaceStore>, PostgresError> {
+    async fn two(
+        config: &PostgresConfig,
+    ) -> Result<[Arc<dyn janiform::WorkspaceStore>; 2], PostgresError> {
+        let a = Arc::new(config.workspace_store().await?);
+        Ok([a, Arc::new(config.workspace_store().await?)])
+    }
+    let config = migrated(&url).await?;
+    let handles = two(&config).await?;
+    Ok(ContractStores::new(handles).with_reopen(move || async move { two(&config).await }))
+}
+
+/// The workspace store passes every case of its contract, the restart case
+/// included. The two handles are two pools, so the two calls of a race run on
+/// two connections at once.
+#[cfg(feature = "workspaces")]
+#[tokio::test]
+async fn the_postgres_workspace_store_passes_the_workspace_store_contract() {
+    let url = url();
+    let got = janiform::workspace_store_contract(|| open_workspaces(url.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+    assert!(got.unwrap().is_complete());
+}
+
+/// No answer depends on the connections' session defaults (invariant 56): the
+/// contract passes where they would fail every write, answer races with
+/// serialization failures, find the catalog's functions in another schema
+/// ([`shadowing_schema`]), and give up a lock after a millisecond.
+#[cfg(feature = "workspaces")]
+#[tokio::test]
+async fn the_workspace_contract_passes_whatever_the_session_defaults() {
+    let plain = url();
+    let shadow = shadowing_schema(&plain).await;
+    let url = with_options(
+        &plain,
+        &format!(
+            "-c default_transaction_isolation=serializable -c default_transaction_read_only=on \
+             -c search_path={shadow},pg_catalog -c lock_timeout=1"
+        ),
+    );
+    let got = janiform::workspace_store_contract(|| open_workspaces(url.clone())).await;
+    assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
 }

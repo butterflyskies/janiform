@@ -13,7 +13,13 @@ release has to change.
   the file is refused with `SqliteError::Behind`. The version adds the tables
   for workspaces and changes nothing else. It is the same with the feature
   `workspaces` and without it. The floor stays at 5, so 0.1.0 and 0.1.1 still
-  run on the file. The Postgres schema stays at version 7.
+  run on the file.
+- The Postgres schema is at version 8 too, and `POSTGRES_SCHEMA_VERSION` is 8
+  (#361): run `PostgresConfig::migrate` once, before the new instances start.
+  Until then they are refused with `PostgresError::Behind`. It adds the same
+  tables and changes nothing else, with the feature `workspaces` or without
+  it. The floor stays at 5, so instances at 0.1.0 and 0.1.1 go on running
+  beside the new ones, and you can roll back to them.
 - `SigningAlgorithm` has the new variant `Rs256`, so a host's `match` on it
   needs an arm for it.
 - An export is written as format version 3, whichever keys it holds (ADR-0027
@@ -27,6 +33,11 @@ release has to change.
 - With the features `workspaces` and `sqlite`, `SqliteStore::workspace_store`
   gives a `SqliteWorkspaceStore`, which keeps workspaces in the file with
   everything else (#361). `Janiform::export` doesn't carry them yet.
+- With the features `workspaces` and `postgres`,
+  `PostgresConfig::workspace_store` gives a `PostgresWorkspaceStore`, which
+  every instance of the app can share (#361). Invitations, offers and the
+  receipts of events run out on the database's clock. `Janiform::export`
+  doesn't carry workspaces from here either.
 - Janiform can sign its own access tokens with RS256 (#258; ADR-0027 D123 to
   D126), for resource servers that can check neither ML-DSA nor Ed25519. A
   host selects it with

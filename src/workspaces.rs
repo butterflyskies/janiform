@@ -37,6 +37,8 @@ use crate::BoxFut;
 mod answers;
 pub(crate) mod contract;
 mod memory;
+#[cfg(all(test, any(feature = "postgres", feature = "sqlite")))]
+pub(crate) mod odd_texts;
 mod rows;
 
 pub use answers::{
@@ -100,7 +102,12 @@ pub enum WorkspaceStoreError {
 ///
 /// The rules every call keeps are these:
 ///
-/// - each call is one atomic read, check and write, on the store's clock;
+/// - each call is one atomic read, check and write. A change is judged at one
+///   time on the store's clock, and that is the time its history row has. It
+///   may become visible to other calls a little later. A call that leaves
+///   something out because it has ended does not miss a change to the same
+///   workspace that used it before its end. All of this holds while the store's
+///   clock is not set back;
 /// - a workspace always has a member who can manage it: a
 ///   [`MemberKind::Person`] whose own grant has
 ///   [`manage`](WorkspaceGrant::manage), and who is not blocked;
@@ -112,8 +119,9 @@ pub enum WorkspaceStoreError {
 ///
 /// Methods return boxed futures so the trait is dyn-compatible and can be
 /// held as `Arc<dyn WorkspaceStore>`. Janiform ships it in memory
-/// ([`MemoryWorkspaceStore`]) and, with the feature `sqlite`, in an embedded
-/// SQLite file (`SqliteWorkspaceStore`); [`crate::workspace_store_contract`]
+/// ([`MemoryWorkspaceStore`]), with the feature `sqlite` in an embedded SQLite
+/// file (`SqliteWorkspaceStore`), and with the feature `postgres` in a Postgres
+/// database (`PostgresWorkspaceStore`); [`crate::workspace_store_contract`]
 /// is the contract a store passes.
 pub trait WorkspaceStore: Send + Sync + 'static {
     /// Makes a workspace with its first manager in it.

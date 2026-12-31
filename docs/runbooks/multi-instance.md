@@ -5,7 +5,7 @@ this page deploys is built through increment 6b of #25, and CI runs the
 Postgres store's contract tests against Postgres 18 (increment 6, D30).
 ADR-0021 D93 is built (janiform#155, #156; ADR-0024): pending logins
 and pending authorizations live in one pending store every instance
-shares, `PostgresPendingStore` at schema version 7, so any instance can
+shares, `PostgresPendingStore` at schema version 8, so any instance can
 finish a flow another started, and no route needs sticky routing
 (item 1 below). This runbook
 describes deploying janiform's authorization server ([the #25
@@ -53,7 +53,7 @@ N instances of one host application, each embedding janiform with its own
 issuer, behind one load balancer, sharing one `GrantStore` and one
 `SigningKeyStore` (ADR-0012), one `PendingStore` (ADR-0024), and, for
 cookie sessions and checks, one `SessionStore` and one `PolicyStore`
-(ADR-0021 D90): on Postgres, all five in one schema at schema version 7
+(ADR-0021 D90): on Postgres, all five in one schema at schema version 8
 (`POSTGRES_SCHEMA_VERSION`). The load balancer may send any request to
 any instance. Clients reach every instance at the same
 issuer URL. That URL has a path (`https://example.com/oauth`): `compose`
@@ -132,7 +132,9 @@ composed.
    adds the order of the issuance limit's give-ways and keeps the floor at
    5 too, so a version-5 or version-6 release still runs on it; what that
    does to the order is under [`/token` or `/revoke` answers
-   503](#token-or-revoke-answers-503). A breaking version
+   503](#token-or-revoke-answers-503). Version 8 adds the tables of the
+   workspace store (ADR-0030), whether or not the app uses it, and keeps the
+   floor at 5, so a release at version 5, 6 or 7 still runs on it. A breaking version
    raises the floor, and its changelog entry says so. A store reads the
    floor when it connects, not after: an instance already running does
    not see a floor raised under it, so stop every instance before a
@@ -204,9 +206,25 @@ composed.
    sticky routing a per-instance session store works; without it, the
    session store must be shared too.
 
+6. **Workspaces, if the app uses them.** With the features `postgres` and
+   `workspaces`, `PostgresConfig::workspace_store()` gives a `WorkspaceStore`
+   (ADR-0030) that every instance shares. No part of janiform uses it yet. A
+   change to a workspace waits for the one before it to the same workspace,
+   and a move of someone's attribute generation for the one before it to the
+   same person, or to everyone; one that waits past the lock timeout is an
+   error that changed nothing. `roster` and `invitation` wait for changes to
+   their one workspace, and those changes for them. `offers_to` waits only for a
+   new offer to the same person and for their accept of one, and these for it.
+   So these reads can also fail on the lock timeout. `offers_to` doesn't wait
+   for a withdrawal, a decline or a delete that has not committed, and shows
+   the offer as it was. What runs out does so on the
+   database's clock, read when the call has its locks, so the instances' own
+   clocks don't matter here. **`Janiform::export` does not carry any of
+   this:** only a backup of the database does.
+
 ## What the store holds, and where it ends up
 
-For the Postgres stores, schema version 7. "In the clear" means the
+For the Postgres stores, schema version 8. "In the clear" means the
 value itself; "digest" means only its SHA-256, which keys the row.
 
 | What | Table | Kept in the clear | Kept until |
@@ -225,6 +243,13 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Pending logins | `pending` | the OIDC `nonce` and the PKCE verifier; the key of the pending authorization it serves (the login's state value only as a digest, which keys the row) | taken by its callback, or its expiry, then deleted by the next call of the pending store on any instance |
 | Pending authorizations | `pending` | issuer and subject once bound, the issuer of the authorization server that holds it, when the request was made, client id, redirect URI, the client's `state`, PKCE challenge, resource, scope, and a client document's name, redirect URIs and refresh flag (the request id only as a digest, with the authorization server's issuer) | taken by its consent, removed, or its expiry, then deleted by the next call of the pending store on any instance |
 | Pending kind locks | `pending_kinds` | nothing (one row per kind, locked by every `put`) | for good |
+| Workspaces | `workspaces` | id, name, title | the title: until the workspace is deleted; the id and the name: for good, so that neither is given twice |
+| Members and blocked people | `workspace_members`, `workspace_blocks` | issuer, subject, roles, and the label someone typed | removed or unblocked, or the workspace is deleted |
+| Rules, and who has a workspace in their searches | `workspace_rules`, `workspace_yeses` | an attribute's name, the value asked for, and the roles; of the people, nothing (the digest of issuer and subject) | removed, or the workspace is deleted |
+| Invitations and offers | `workspace_invitations`, `workspace_offers` | id, roles, label, who made it, and for an offer the issuer and subject it is for and its message (an invitation's secret only as a digest, which keys the row) | used, withdrawn or declined, or its expiry, then deleted by a later `invite` or `make_offer` that succeeds, on any instance; this is best effort: each such call deletes up to 100 ended rows of one workspace, the one that has the oldest, in addition to any row it replaces, and none if a change to that workspace is under way |
+| Workspace history | `workspace_history` | who did what to whom: issuers, subjects, labels, roles, ids | for good, after the workspace is deleted too |
+| Freshness of attributes | `attribute_generations`, `everyones_generation`, `attribute_floors` | an attribute's name and the least revision (of the person, only the digest) | for good |
+| Events acted on | `event_receipts` | the event's source and id, and the issuer and subject it was about | its end, seven days after the event when janiform sets it, then deleted by a later call that moves a generation, on any instance; each such call deletes up to 100, the oldest first, in addition to any receipt it replaces |
 
 Every row, and every value a call sent, also ends up in places a
 `DELETE` does not reach:

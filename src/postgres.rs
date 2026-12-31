@@ -1,7 +1,8 @@
 //! The Postgres stores (#25 increment 6; ADR-0012, as amended): grants,
-//! signing keys, sessions and policies (ADR-0021 D90), and pending logins
-//! and authorizations (ADR-0024), behind the
-//! `postgres` feature, which is off by default.
+//! signing keys, sessions and policies (ADR-0021 D90), pending logins
+//! and authorizations (ADR-0024), and, with the feature `workspaces`,
+//! workspaces (ADR-0030), behind the `postgres` feature, which is off by
+//! default.
 //!
 //! The host gives a URL; janiform builds and owns the connection pool and
 //! its TLS ([`PostgresConfig`]; the maintainer's O2). The schema is
@@ -66,6 +67,27 @@
 //! so each can meet a `put` of the other kind the same way: each delete of
 //! the dead holding a dead row the other waits on. Postgres ends one with
 //! 40P01 and that call is run again, as above.
+//!
+//! The workspace store (ADR-0030) shares no row with the others. A change to
+//! a workspace first takes an advisory lock on it, keyed as those above are
+//! but with a prefix of its own. A read of one workspace that leaves out what
+//! has ended takes the same lock shared. A new offer to someone and their accept
+//! of one first take a lock on that person, whose key is two `integer`s and so
+//! is never one of the others'. A read of the offers to them takes that one
+//! shared, and no workspace's. A move of a generation locks the row of that
+//! person or of everyone. So two changes to one of them run one after the other.
+//! If the key of a workspace were also that of a client or a principal, a call
+//! of one store would wait for one of the other, and no more. After those locks a
+//! call waits only for the row of an invitation, an offer or a receipt, or for
+//! another insert of one id, digest or name. Its sweep of what has run out
+//! comes last. It clears one workspace, whose lock it takes shared if that is
+//! free and not at all if it isn't, and it skips the rows it would wait for. So
+//! no call waits for anything while it holds rows it has swept.
+//! `src/postgres/workspaces.rs` says in which order a call waits for these locks,
+//! what the exceptions are, and why no deadlock follows from them.
+//!
+//! A call of that store that refuses, or answers that there was nothing to
+//! change, rolls back. The other stores commit such a call.
 
 use std::time::Duration;
 
@@ -80,12 +102,16 @@ mod pending;
 mod policies;
 mod schema;
 mod sessions;
+#[cfg(feature = "workspaces")]
+mod workspaces;
 
 pub use grants::PostgresGrantStore;
 pub use keys::PostgresSigningKeyStore;
 pub use pending::PostgresPendingStore;
 pub use policies::PostgresPolicyStore;
 pub use sessions::PostgresSessionStore;
+#[cfg(feature = "workspaces")]
+pub use workspaces::PostgresWorkspaceStore;
 
 /// The version of the schema this janiform's Postgres stores read and
 /// write. A store that creates an empty schema, and
@@ -104,9 +130,11 @@ pub use sessions::PostgresSessionStore;
 /// creation time (D18b) and raises the floor to 5, as version 3 did: an
 /// older janiform could put a pending authorization with none, so no older
 /// janiform runs on a schema at version 5. Version 6 adds an index on a
-/// session's expiry (janiform#123), and version 7 the order of the issuance
-/// limit's give-ways (janiform#191); both keep the floor at 5.
-pub const POSTGRES_SCHEMA_VERSION: i32 = 7;
+/// session's expiry (janiform#123), version 7 the order of the issuance
+/// limit's give-ways (janiform#191), and version 8 the workspace store's
+/// tables (ADR-0030), with the feature `workspaces` or without it; all three
+/// keep the floor at 5.
+pub const POSTGRES_SCHEMA_VERSION: i32 = 8;
 
 /// The schema janiform's tables live in unless the host names another
 /// ([`PostgresConfig::with_schema`]).
@@ -683,6 +711,21 @@ impl PostgresConfig {
         Ok(PostgresPendingStore::new(self.connect().await?))
     }
 
+    /// Connects a workspace store: a pool of its own, onto a schema as
+    /// [`PostgresConfig::grant_store`] says (ADR-0030). What has an end is
+    /// judged on the database's clock. It keeps the issuer and subject of each
+    /// member, of each person blocked, and of whom an offer or an event is
+    /// for, and an invitation under the digest of its secret, never the
+    /// secret. `Janiform::export` doesn't carry it yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`PostgresConfig::grant_store`].
+    #[cfg(feature = "workspaces")]
+    pub async fn workspace_store(&self) -> Result<PostgresWorkspaceStore, PostgresError> {
+        Ok(PostgresWorkspaceStore::new(self.connect().await?))
+    }
+
     /// The connect options from the URL, with janiform's TLS default.
     fn options(&self) -> Result<PgConnectOptions, PostgresError> {
         // Parsed once, and the one parse handed to sqlx: janiform reads
@@ -1181,11 +1224,12 @@ impl Drop for Tx {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Mode {
     /// Read Committed, read-write: every writer, and the reads that need
-    /// no snapshot beyond one statement.
+    /// no snapshot beyond one statement, or that wait for a lock first.
     Write,
     /// Repeatable Read, read-only: the poll of the revocation list, whose
-    /// counter and entries are read in one snapshot, and a policy store's
-    /// `current`, whose generation and sources are.
+    /// counter and entries are read in one snapshot; a policy store's
+    /// `current`, whose generation and sources are; an export; and each read
+    /// of the workspace store that looks at no end.
     Snapshot,
 }
 
@@ -1405,6 +1449,9 @@ mod tests {
     use super::*;
     use std::str::FromStr as _;
     use std::sync::Arc;
+
+    #[cfg(feature = "workspaces")]
+    mod workspaces;
 
     /// Every field of every event this thread's subscriber sees, as text.
     #[derive(Clone, Default)]
@@ -3141,6 +3188,139 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(held, 1);
+        conn.close().await.unwrap();
+    }
+
+    // ----- Version 8: the workspace store's tables (ADR-0030; ADR-0021 D91) -----
+
+    /// The columns of every table in `schema` whose name is not in
+    /// `without`, in their order.
+    async fn pg_columns(
+        conn: &mut PgConnection,
+        schema: &Schema,
+        without: &[&str],
+    ) -> Vec<(String, String, String)> {
+        sqlx::query_as(
+            "SELECT table_name::text, column_name::text, data_type::text \
+             FROM information_schema.columns \
+             WHERE table_schema = $1 AND NOT table_name = ANY($2) \
+             ORDER BY table_name, ordinal_position",
+        )
+        .bind(&schema.name)
+        .bind(without)
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap()
+    }
+
+    /// A schema at version 7 holding a key ring is refused until `migrate`,
+    /// which changes nothing it held, adds version 8's tables, empty but for
+    /// everyone's generation, and keeps version 5's floor. It is so in a build
+    /// without the feature `workspaces` too (ADR-0021 D91; ADR-0030 D137).
+    #[tokio::test]
+    async fn pg_a_schema_at_version_7_migrates_to_8_and_keeps_what_it_held() {
+        use crate::keys::{KeyRing, KeyState, SigningKey};
+        use crate::SigningKeyStore as _;
+        let config = pg_made_at(7).await;
+        let schema = Schema::new(&config.schema).unwrap();
+        let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let current = SigningKey::new([0xc0; 32], t, KeyState::Current { since: t });
+        let held = KeyRing::checked(3, vec![current]).expect("one Current");
+        let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+        // The floor version 7 records, as a version-7 janiform made it.
+        sqlx::query(schema.sql("UPDATE $S.schema_version SET floor = 5"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(schema.sql("UPDATE $S.key_ring SET generation = 3, ring = $1 WHERE id = 1"))
+            .bind(serde_json::to_string(&held).unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let made: Vec<&str> = schema::V8
+            .iter()
+            .filter_map(|s| {
+                s.strip_prefix("CREATE TABLE $S.")?
+                    .split_whitespace()
+                    .next()
+            })
+            .collect();
+        let before = pg_columns(&mut conn, &schema, &[]).await;
+        let e = config.signing_key_store().await.map(|_| ()).unwrap_err();
+        assert!(
+            matches!(e, PostgresError::Behind { version: 7, .. }),
+            "{e:?}"
+        );
+        config.migrate().await.unwrap();
+        let recorded: (i32, i32) =
+            sqlx::query_as(schema.sql("SELECT version, floor FROM $S.schema_version"))
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(recorded, (8, 5));
+        assert_eq!(pg_columns(&mut conn, &schema, &made).await, before);
+        for table in made {
+            let rows: i64 =
+                sqlx::query_scalar(schema.sql(&format!("SELECT count(*) FROM $S.{table}")))
+                    .fetch_one(&mut conn)
+                    .await
+                    .unwrap();
+            assert_eq!(rows, i64::from(table == "everyones_generation"), "{table}");
+        }
+        conn.close().await.unwrap();
+        let keys = config.signing_key_store().await.unwrap();
+        assert_eq!(keys.load().await.unwrap(), held);
+    }
+
+    /// The SQLSTATE `sql` is refused with, or `None` when it ran.
+    async fn pg_code_of(conn: &mut PgConnection, sql: AssertSqlSafe<String>) -> Option<String> {
+        let e = sqlx::raw_sql(sql).execute(&mut *conn).await.err()?;
+        let e = e.as_database_error().expect("Postgres refused it");
+        Some(e.code().expect("with a code").into_owned())
+    }
+
+    /// The receipts' table itself refuses a `NULL` in any of the five values,
+    /// a target that is neither a person nor everyone, everyone with an issuer
+    /// or a subject, and a second receipt under one digest. The person whose
+    /// issuer and subject are both empty is a target of their own beside
+    /// everyone (ADR-0030 D140).
+    #[tokio::test]
+    async fn pg_the_receipts_table_refuses_half_a_key() {
+        let config = pg_made_at(8).await;
+        let schema = Schema::new(&config.schema).unwrap();
+        let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+        let insert = |digest: usize, key: [&str; 5]| {
+            schema.sql(&format!(
+                "INSERT INTO $S.event_receipts (receipt_h, source, event_id, target_kind, \
+                 issuer, subject, expires_s, expires_ns) VALUES ('\\x{digest:02x}', {}, 1, 0)",
+                key.join(", ")
+            ))
+        };
+        let bob = ["'\\xaa'", "'\\x01'", "0", "'\\xbb'", "'\\xcc'"];
+        let nameless = ["'\\xaa'", "'\\x01'", "0", "''", "''"];
+        let everyone = ["'\\xaa'", "'\\x01'", "1", "''", "''"];
+        for (n, key) in [bob, nameless, everyone].into_iter().enumerate() {
+            assert_eq!(pg_code_of(&mut conn, insert(n, key)).await, None, "{key:?}");
+        }
+        let (unique, null, check) = ("23505", "23502", "23514");
+        let again = pg_code_of(&mut conn, insert(0, bob)).await;
+        assert_eq!(again.as_deref(), Some(unique));
+        for i in 0..5 {
+            let mut key = bob;
+            key[i] = "NULL";
+            let got = pg_code_of(&mut conn, insert(9, key)).await;
+            assert_eq!(got.as_deref(), Some(null), "{key:?}");
+        }
+        let mut neither = bob;
+        neither[2] = "2";
+        let mut with_issuer = everyone;
+        with_issuer[3] = "'\\xbb'";
+        let mut with_subject = everyone;
+        with_subject[4] = "'\\xcc'";
+        for key in [neither, with_issuer, with_subject] {
+            let got = pg_code_of(&mut conn, insert(9, key)).await;
+            assert_eq!(got.as_deref(), Some(check), "{key:?}");
+        }
         conn.close().await.unwrap();
     }
 
