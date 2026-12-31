@@ -212,10 +212,12 @@ composed.
    change to a workspace waits for the one before it to the same workspace,
    and a move of someone's attribute generation for the one before it to the
    same person, or to everyone; one that waits past the lock timeout is an
-   error that changed nothing. `roster`, `invitation` and `offers_to` wait for
-   changes too, and changes for them, so these reads can also fail on the lock
-   timeout. `offers_to` holds every workspace that has an offer to the person,
-   so one slow change can delay calls to those. What runs out does so on the
+   error that changed nothing. `roster` and `invitation` wait for changes to
+   their one workspace, and those changes for them. `offers_to` waits only for a
+   new offer to the same person and for their accept of one, and these for it.
+   So these reads can also fail on the lock timeout. `offers_to` doesn't wait
+   for a withdrawal, a decline or a delete that has not committed, and shows
+   the offer as it was. What runs out does so on the
    database's clock, read when the call has its locks, so the instances' own
    clocks don't matter here. **`Janiform::export` does not carry any of
    this:** only a backup of the database does.

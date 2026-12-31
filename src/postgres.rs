@@ -70,21 +70,21 @@
 //!
 //! The workspace store (ADR-0030) shares no row with the others. A change to
 //! a workspace first takes an advisory lock on it, keyed as those above are
-//! but with a prefix of its own. A read that leaves out what has ended takes
-//! the same lock shared, for each workspace it reads from, in the order of
-//! their keys. A new offer to someone, their accept of one, and a read of the
-//! offers to them first take a lock on that person, whose key is two `integer`s
-//! and so is never one of the others'. A move of a generation locks the row of that person or of
-//! everyone. So two changes to one of them run one after the other. If the key
-//! of a workspace were also that of a client or a principal, a call of one
-//! store would wait for one of the other, and no more. After those locks a call
-//! waits only for the row of an invitation, an offer or a receipt, or for
+//! but with a prefix of its own. A read of one workspace that leaves out what
+//! has ended takes the same lock shared. A new offer to someone and their accept
+//! of one first take a lock on that person, whose key is two `integer`s and so
+//! is never one of the others'. A read of the offers to them takes that one
+//! shared, and no workspace's. A move of a generation locks the row of that
+//! person or of everyone. So two changes to one of them run one after the other.
+//! If the key of a workspace were also that of a client or a principal, a call
+//! of one store would wait for one of the other, and no more. After those locks a
+//! call waits only for the row of an invitation, an offer or a receipt, or for
 //! another insert of one id, digest or name. Its sweep of what has run out
 //! comes last. It clears one workspace, whose lock it takes shared if that is
 //! free and not at all if it isn't, and it skips the rows it would wait for. So
 //! no call waits for anything while it holds rows it has swept. Every call takes
-//! these locks in one order: the person's, the workspaces', then the rows', the
-//! last two in the order of their keys. So no two calls wait for each other.
+//! these locks in one order: the person's, the workspace's, then the rows', in
+//! the order of their keys. So no two calls wait for each other.
 //! `src/postgres/workspaces.rs` says what each call waits for.
 //!
 //! A call of that store that refuses, or answers that there was nothing to

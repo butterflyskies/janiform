@@ -15,13 +15,12 @@
 //!   is read by the next statement: a workspace with none was deleted, perhaps
 //!   while this call waited. `create` takes no such lock, since no other call
 //!   can see the workspace before it commits.
-//! - **One person, one lock, for offers.** `offers_to` can't lock a workspace it
-//!   doesn't know of, and a first offer to someone can come from any. So
-//!   `make_offer` takes an advisory lock on the person before its workspace's
-//!   ([`LOCK_PERSON`]), and `offers_to` takes the same one shared before it looks
-//!   for the workspaces ([`SHARE_PERSON`]). `accept_offer` takes it first too. So
-//!   while `offers_to` reads, no offer to that person can be added or used. The
-//!   other changes to an offer don't take it: they only end one.
+//! - **One person, one lock, for offers.** Only two calls use an offer:
+//!   `accept_offer` spends one, and a `make_offer` can replace one. Both take an
+//!   advisory lock on the person before their workspace's ([`LOCK_PERSON`]), and
+//!   `offers_to` takes the same one shared ([`SHARE_PERSON`]). So while it reads,
+//!   no offer to that person is added or used. The other changes to an offer
+//!   don't take it: they only end one.
 //! - **One person, one lock, for events.** A move of a person's generation, or
 //!   of everyone's, first makes sure that its row is there and then locks it
 //!   ([`Call::lock_generation`]). These are two statements, because one can't
@@ -41,12 +40,12 @@
 //!   each move of a generation, as the last thing it does, up to a bound
 //!   ([`SWEPT_PER_CALL`]). A row that another call holds is skipped. So a sweep
 //!   waits for nothing, and a call that has swept waits for nothing after it.
-//! - **A row is swept under its workspace's lock,** shared. A read that finds no
-//!   row has no workspace to wait for, so a row may go only when no change to
-//!   its workspace is under way. A sweep therefore clears one workspace, that of
-//!   the oldest ended row, and nothing if a change to it is under way
-//!   ([`Call::sweep_workspace`]). A receipt is of no workspace, and no read
-//!   looks at one.
+//! - **A row is swept under its workspace's lock,** shared. An `invitation` that
+//!   finds no row has no workspace to wait for, so a row may go only when no
+//!   change to its workspace is under way. A sweep therefore clears one
+//!   workspace, that of the oldest ended row, and nothing if a change to it is
+//!   under way ([`Call::sweep_workspace`]). A receipt is of no workspace, and no
+//!   read looks at one.
 //! - **A refusal leaves nothing.** A change that refuses, or answers that there
 //!   was nothing to change, rolls back whole ([`End::RollBack`]). `make_offer`
 //!   can then delete the offer it replaces before the insert that decides
@@ -61,8 +60,8 @@
 //!
 //! 1. A person's, or everyone's. For offers, `make_offer`, `accept_offer` and
 //!    `offers_to` take it. For events, it is the only one before a receipt's row.
-//! 2. Workspaces'. A change takes one, and `offers_to` takes them in the order of
-//!    their keys.
+//! 2. A workspace's. No call takes two but to sweep, and it doesn't wait for the
+//!    second.
 //! 3. The rows of invitations, offers and receipts, in the order of their keys.
 //!    One can be held by a sweep, which is the last thing its call does, or by
 //!    another workspace's call that was given the same id or digest.
@@ -82,9 +81,9 @@
 //! call made again finds the ended row and replaces it.
 //!
 //! Such a call also deletes the ended row that it replaces, which can be another
-//! workspace's, without that one's lock. A read that then finds no row can leave
-//! it out while a change to that workspace, judged before the row's end, is
-//! still under way.
+//! workspace's, without that one's lock. An `invitation` that then finds no row
+//! can leave it out while a change to that workspace, judged before the row's
+//! end, is still under way.
 //!
 //! **What a read sees.** `access`, `history` and `freshness` look at no end.
 //! Each answers from the snapshot that its first statement takes. It takes no
@@ -93,20 +92,35 @@
 //! three can miss one that is between the two.
 //!
 //! `roster`, `invitation` and `offers_to` leave out what has ended. Each first
-//! takes the lock of every workspace it reads from, shared ([`Call::share`]), and
-//! reads the clock after every row whose end it looks at. At that time no change
-//! to those workspaces is under way: every one has committed, and is seen, or
-//! will read a later clock. Without the lock, a read just after an offer's end
-//! could show neither the offer nor its guest, and an accept that was judged just
-//! before the end could then succeed.
+//! takes a lock, shared, and reads the clock after every row whose end it looks
+//! at. Without the lock, a read just after an offer's end could show neither the
+//! offer nor its guest, and an accept that was judged just before the end could
+//! then succeed.
 //!
-//! These reads hold the lock side by side, and nothing they look at under it can
-//! change, but that an ended row can be deleted. Postgres queues the calls that
-//! wait, so a change waits for the reads that came before it, and those that come
-//! after wait for the change. `offers_to` can need several workspaces. While it
-//! waits for one it holds those it has, so one slow change can hold up calls to
-//! other workspaces too. It also holds the person, so a new offer to them waits,
-//! whichever workspace it is from, and so does an accept of theirs. Each wait has the lock timeout as its bound.
+//! `roster` and `invitation` take the lock of the one workspace they read from
+//! ([`Call::share`]). When they read the clock no change to it is under way:
+//! every one has committed, and is seen, or will read a later clock. Nothing they
+//! look at under the lock can change, but that an ended row can be deleted.
+//!
+//! `offers_to` takes the lock of the person and of no workspace, however many
+//! have an offer to them. That is enough, because no offer to them is being used
+//! while it is held. If a sweep has deleted an offer's row, it held the offer's
+//! workspace, so no accept was under way then either. But the workspaces can
+//! change while it reads. So one statement reads the offers and all that decides
+//! whether each is open ([`OFFERS_TO`]). With two statements, the list could show
+//! an offer that was open at no moment. The clock is read before that statement
+//! and after it. If an offer on the list ended between the two, the statement is
+//! run again: an offer X can be withdrawn after the rows are read, and then an
+//! offer Y end, and X without Y was never the list.
+//!
+//! It waits for no other change, such as a withdrawal, a decline or a delete.
+//! Until that has committed, the list shows the offer as it was.
+//!
+//! Reads hold these locks side by side. Postgres queues the calls that wait, so
+//! a change waits for the reads that came before it, and those that come after
+//! wait for the change. An `offers_to` keeps a new offer to its person waiting,
+//! and their accept of one, and no other call. Each wait has the lock timeout as
+//! its bound.
 //!
 //! What such a read says of one workspace says nothing of another. A roster of W
 //! can show that an end has passed while a change to V, judged before that end,
@@ -137,10 +151,13 @@ use super::{col, Db, Fail, Mode, PostgresError};
 /// Its clock is the database's, so every instance of the host reads one
 /// clock. A host cannot set another.
 ///
-/// [`WorkspaceStore::roster`], [`WorkspaceStore::invitation`] and
-/// [`WorkspaceStore::offers_to`] wait for a change under way in a workspace they
-/// read from, and a change waits for them. One that waits past the lock timeout
-/// ([`super::PostgresConfig::with_lock_timeout`]) is an error.
+/// [`WorkspaceStore::roster`] and [`WorkspaceStore::invitation`] wait for a change
+/// under way in the workspace they read from, and a change to it waits for them.
+/// [`WorkspaceStore::offers_to`] waits only for a new offer to the same person and
+/// for their accept of one, and these wait for it. It shows an offer as it was
+/// while a withdrawal, a decline or a delete of it has not committed. A call that
+/// waits past the lock timeout ([`super::PostgresConfig::with_lock_timeout`]) is an
+/// error.
 ///
 /// An invitation, an offer or a receipt that has run out counts for nothing
 /// from that instant, and its row is deleted later, by best effort. Each
@@ -628,19 +645,19 @@ macro_rules! workspaces {
     };
 }
 
-/// A workspace and its key, or `None` for one that was deleted, whose row has
-/// no title.
-fn workspace_of(row: &PgRow) -> Result<Option<(Key, Workspace)>, Fail> {
-    let Some(title) = col::<Option<Vec<u8>>>(row, 3)? else {
+/// The workspace in the four columns from `i` of `row`, and its key, or `None`
+/// for one that was deleted, whose row has no title.
+fn workspace_of(row: &PgRow, i: usize) -> Result<Option<(Key, Workspace)>, Fail> {
+    let Some(title) = col::<Option<Vec<u8>>>(row, i + 3)? else {
         return Ok(None);
     };
-    let name: String = col(row, 2)?;
+    let name: String = col(row, i + 2)?;
     let workspace = Workspace {
-        id: WorkspaceId::new(text(row, 1)?),
+        id: WorkspaceId::new(text(row, i + 1)?),
         name: WorkspaceName::new(name).map_err(|_| Fail::Decode("a workspace's name"))?,
         title: utf8(title)?,
     };
-    Ok(Some((digest(row, 0)?, workspace)))
+    Ok(Some((digest(row, i)?, workspace)))
 }
 
 /// The columns [`member_of`] reads.
@@ -662,13 +679,17 @@ fn member_of(row: &PgRow) -> Result<WorkspaceMember, Fail> {
     })
 }
 
-/// Those who can manage the workspace `$1`: a person, by their own grant,
-/// and not blocked (ADR-0030 D134).
+/// Those who can manage the workspace `$1`, or the one that `$at` names: a
+/// person, by their own grant, and not blocked (ADR-0030 D134).
 macro_rules! managers {
     ($rest:literal) => {
+        managers!("$1", $rest)
+    };
+    ($at:literal, $rest:literal) => {
         concat!(
-            "SELECT m.person_h FROM $S.workspace_members m \
-             WHERE m.workspace_h = $1 AND m.kind = 0 AND m.manage \
+            "SELECT m.person_h FROM $S.workspace_members m WHERE m.workspace_h = ",
+            $at,
+            " AND m.kind = 0 AND m.manage \
              AND NOT EXISTS (SELECT 1 FROM $S.workspace_blocks b \
              WHERE b.workspace_h = m.workspace_h AND b.person_h = m.person_h) ",
             $rest
@@ -721,16 +742,38 @@ fn invitation_of(row: &PgRow, of: &WorkspaceId) -> Result<WorkspaceInvitation, F
     })
 }
 
-/// The columns [`offer_of`] reads, and the key of the workspace.
+/// The columns [`offer_of`] reads, the key of the workspace, and then `$more`.
 macro_rules! offers {
     ($rest:literal) => {
+        offers!("", $rest)
+    };
+    ($more:expr, $rest:literal) => {
         concat!(
-            "SELECT id, issuer, subject, roles, manage, label, message, actor, \
-             made_s, made_ns, expires_s, expires_ns, workspace_h FROM $S.workspace_offers ",
+            "SELECT o.id, o.issuer, o.subject, o.roles, o.manage, o.label, o.message, o.actor, \
+             o.made_s, o.made_ns, o.expires_s, o.expires_ns, o.workspace_h",
+            $more,
+            " FROM $S.workspace_offers o ",
             $rest
         )
     };
 }
+
+/// The offers to the person `$1` in every workspace where they are no member and
+/// not blocked, those that have ended too. After an offer's columns come its
+/// workspace's, and the keys of all who can manage it. Whether its maker is one
+/// of them is left to the caller, since the maker's key is not in the row.
+const OFFERS_TO: &str = offers!(
+    concat!(
+        ", w.id_h, w.id, w.name, w.title, ARRAY(",
+        managers!("o.workspace_h", ""),
+        ")"
+    ),
+    "JOIN $S.workspaces w ON w.id_h = o.workspace_h WHERE o.person_h = $1 \
+     AND NOT EXISTS (SELECT 1 FROM $S.workspace_blocks b \
+     WHERE b.workspace_h = o.workspace_h AND b.person_h = o.person_h) \
+     AND NOT EXISTS (SELECT 1 FROM $S.workspace_members m \
+     WHERE m.workspace_h = o.workspace_h AND m.person_h = o.person_h)"
+);
 
 /// An offer of a place in the workspace `of`.
 fn offer_of(row: &PgRow, of: &WorkspaceId) -> Result<WorkspaceOffer, Fail> {
@@ -853,8 +896,9 @@ impl Call<'_> {
 
     /// The call's clock: a test's, or the database's at this statement.
     ///
-    /// A call reads it once: a change after it has locked every row whose end
-    /// it looks at, and a read after it has read them. The epoch is `numeric`,
+    /// A change reads it once, after it has locked every row whose end it looks
+    /// at. A read of one workspace reads it once, after it has read them, and
+    /// [`Call::offers_to`] before and after it reads them. The epoch is `numeric`,
     /// which holds the microseconds exactly.
     pub(super) async fn now(&mut self) -> Result<SystemTime, Fail> {
         if let Some(clock) = self.clock {
@@ -909,23 +953,14 @@ impl Call<'_> {
         self.live(at).await
     }
 
-    /// Waits for every change under way in the workspaces `at`, and keeps the
-    /// next ones waiting until the call ends. Other reads can hold the same
-    /// locks beside it.
-    ///
-    /// They are asked for in the order of their keys, and each key once. A
-    /// change that waits makes the reads after it wait too, so two reads that
-    /// took two locks in opposite orders could each wait behind a change that
-    /// waits for the other. `unnest` gives the keys in the order of the array.
-    async fn share(&mut self, at: &[Key]) -> Result<(), Fail> {
-        let keys: BTreeSet<i64> = at.iter().map(|at| workspace_lock(self.db, *at)).collect();
-        sqlx::query(
-            "SELECT pg_catalog.pg_advisory_xact_lock_shared(k) \
-             FROM pg_catalog.unnest($1) AS k",
-        )
-        .bind(keys.into_iter().collect::<Vec<i64>>())
-        .execute(&mut *self.c)
-        .await?;
+    /// Waits for every change under way in the workspace `at`, and keeps the next
+    /// ones waiting until the call ends. Other reads can hold the same lock
+    /// beside it.
+    async fn share(&mut self, at: Key) -> Result<(), Fail> {
+        sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock_shared($1)")
+            .bind(workspace_lock(self.db, at))
+            .execute(&mut *self.c)
+            .await?;
         Ok(())
     }
 
@@ -947,7 +982,7 @@ impl Call<'_> {
         let Some(row) = self.one(sql, &[at]).await? else {
             return Ok(None);
         };
-        Ok(workspace_of(&row)?.map(|(_, workspace)| workspace))
+        Ok(workspace_of(&row, 0)?.map(|(_, workspace)| workspace))
     }
 
     async fn blocked(&mut self, at: Key, who: Key) -> Result<bool, Fail> {
@@ -1345,7 +1380,7 @@ impl Call<'_> {
         Ok(Commit(RuleRemove::Removed))
     }
 
-    async fn block(
+    pub(super) async fn block(
         &mut self,
         at: Key,
         block: &WorkspaceBlock,
@@ -1379,7 +1414,7 @@ impl Call<'_> {
         Ok(Commit(MemberBlock::Blocked))
     }
 
-    async fn unblock(
+    pub(super) async fn unblock(
         &mut self,
         at: Key,
         who: &WorkspacePerson,
@@ -1475,7 +1510,7 @@ impl Call<'_> {
             return Ok(None);
         };
         let at = digest(&found, 0)?;
-        self.share(&[at]).await?;
+        self.share(at).await?;
         let Some(workspace) = self.live(at).await? else {
             return Ok(None);
         };
@@ -1678,39 +1713,52 @@ impl Call<'_> {
         Ok(Commit(OfferPut::Offered { replaced }))
     }
 
-    /// The workspaces are found by every offer to `who`, those that have ended
-    /// too: an accept that is under way can have used one just before its end.
-    /// They are found by the statement after the wait for the person, which sees
-    /// an offer that was committed meanwhile. From then on there can only be
-    /// fewer, so the second read finds none whose workspace isn't locked.
+    /// The person's lock is a statement of its own, so that the next one sees an
+    /// offer that was made or used while this waited.
     pub(super) async fn offers_to(
         &mut self,
         who: Key,
     ) -> Result<Vec<(Workspace, WorkspaceOffer)>, Fail> {
         self.take_person(SHARE_PERSON, who).await?;
-        let sql = "SELECT workspace_h FROM $S.workspace_offers WHERE person_h = $1";
-        let found = self.all(sql, &[who]).await?;
-        let found: Vec<Key> = found
-            .iter()
-            .map(|row| digest(row, 0))
-            .collect::<Result<_, _>>()?;
-        self.share(&found).await?;
-        let rows = self.all(offers!("WHERE person_h = $1"), &[who]).await?;
-        let now = self.now().await?;
+        let mut before = self.now().await?;
+        // If an open offer ended between the two readings, another change can
+        // have come before that end and after the rows, and the rest of the rows
+        // would then be the list of no moment. So all of it is read again. That
+        // ends by itself: while the person is held no offer to them is added, so
+        // each pass after the first is for an end that no later pass can cross.
+        loop {
+            let open = self.open_offers(who, before).await?;
+            let after = self.now().await?;
+            if open.iter().all(|(_, offer)| after < offer.expires_at) {
+                return Ok(open);
+            }
+            before = after;
+        }
+    }
+
+    /// The offers that `who` could accept, from one statement, but for those that
+    /// had ended at `before`.
+    async fn open_offers(
+        &mut self,
+        who: Key,
+        before: SystemTime,
+    ) -> Result<Vec<(Workspace, WorkspaceOffer)>, Fail> {
         let mut open = Vec::new();
-        for row in &rows {
-            if instant(row, 10)? <= now {
+        for row in &self.all(OFFERS_TO, &[who]).await? {
+            if instant(row, 10)? <= before {
                 continue;
             }
-            let at = digest(row, 12)?;
-            let Some(workspace) = self.live(at).await? else {
+            let Some((_, workspace)) = workspace_of(row, 13)? else {
                 continue;
             };
             let offer = offer_of(row, &workspace.id)?;
-            if self.may_let_in(at, &offer.made_by).await?
-                && !self.blocked(at, who).await?
-                && self.member(at, who).await?.is_none()
-            {
+            let maker_may = match &offer.made_by {
+                WorkspaceActor::Host(_) => true,
+                WorkspaceActor::Person(maker) => {
+                    col::<Vec<Key>>(row, 17)?.contains(&encode::person_key(maker))
+                }
+            };
+            if maker_may {
                 open.push((workspace, offer));
             }
         }
@@ -1840,7 +1888,11 @@ impl Call<'_> {
             .bind(name.as_str())
             .fetch_optional(&mut *self.c)
             .await?;
-        let named = row.as_ref().map(workspace_of).transpose()?.flatten();
+        let named = row
+            .as_ref()
+            .map(|row| workspace_of(row, 0))
+            .transpose()?
+            .flatten();
         let standing = match named {
             None => WorkspaceStanding::NoWorkspace,
             Some((at, workspace)) if self.blocked(at, who).await? => {
@@ -1864,7 +1916,7 @@ impl Call<'_> {
     }
 
     pub(super) async fn roster(&mut self, at: Key) -> Result<Option<WorkspaceRoster>, Fail> {
-        self.share(&[at]).await?;
+        self.share(at).await?;
         let Some(workspace) = self.live(at).await? else {
             return Ok(None);
         };
