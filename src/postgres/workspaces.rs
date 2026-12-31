@@ -19,9 +19,9 @@
 //!   doesn't know of, and a first offer to someone can come from any. So
 //!   `make_offer` takes an advisory lock on the person before its workspace's
 //!   ([`LOCK_PERSON`]), and `offers_to` takes the same one shared before it looks
-//!   for the workspaces ([`SHARE_PERSON`]). While it reads, no offer to that
-//!   person can be added. The other changes to an offer don't take it: they only
-//!   end one, and its row names the workspace.
+//!   for the workspaces ([`SHARE_PERSON`]). `accept_offer` takes it first too. So
+//!   while `offers_to` reads, no offer to that person can be added or used. The
+//!   other changes to an offer don't take it: they only end one.
 //! - **One person, one lock, for events.** A move of a person's generation, or
 //!   of everyone's, first makes sure that its row is there and then locks it
 //!   ([`Call::lock_generation`]). These are two statements, because one can't
@@ -59,8 +59,8 @@
 //! **What waits for what.** Every call takes its locks in this order, so no two
 //! calls ever wait for each other:
 //!
-//! 1. A person's, or everyone's. For offers, `make_offer` and `offers_to` take
-//!    it. For events, it is the only one before a receipt's row.
+//! 1. A person's, or everyone's. For offers, `make_offer`, `accept_offer` and
+//!    `offers_to` take it. For events, it is the only one before a receipt's row.
 //! 2. Workspaces'. A change takes one, and `offers_to` takes them in the order of
 //!    their keys.
 //! 3. The rows of invitations, offers and receipts, in the order of their keys.
@@ -106,7 +106,7 @@
 //! after wait for the change. `offers_to` can need several workspaces. While it
 //! waits for one it holds those it has, so one slow change can hold up calls to
 //! other workspaces too. It also holds the person, so a new offer to them waits,
-//! whichever workspace it is from. Each wait has the lock timeout as its bound.
+//! whichever workspace it is from, and so does an accept of theirs. Each wait has the lock timeout as its bound.
 //!
 //! What such a read says of one workspace says nothing of another. A roster of W
 //! can show that an end has passed while a change to V, judged before that end,
@@ -1750,6 +1750,8 @@ impl Call<'_> {
         who: &WorkspacePerson,
         kind: MemberKind,
     ) -> Ended<WorkspaceJoin> {
+        self.take_person(LOCK_PERSON, encode::person_key(who))
+            .await?;
         let Some((at, workspace, held, now)) = self.waiting_offer(id, who).await? else {
             return Ok(RollBack(WorkspaceJoin::Gone));
         };
@@ -2085,7 +2087,7 @@ impl Call<'_> {
 
 const FIND_INVITATION: &str = "SELECT workspace_h FROM $S.workspace_invitations WHERE digest = $1";
 
-/// For the one call that adds an offer to the person.
+/// For the two calls that add or use an offer to the person.
 const LOCK_PERSON: &str = "SELECT pg_catalog.pg_advisory_xact_lock($1, $2)";
 
 /// For a read of the offers to the person, beside other such reads.

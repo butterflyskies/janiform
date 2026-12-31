@@ -1307,31 +1307,65 @@ async fn pg_an_offer_made_while_a_list_waits_is_not_on_it() {
     assert_eq!(offers_to_bob(&site).await.len(), 2);
 }
 
-/// A new offer to Bob holds him while it waits for its workspace. In the other
-/// order, it could hold the workspace that his list waits for while it waits for
-/// the list.
+/// A new offer to Bob holds him while it waits for its workspace, and so does his
+/// accept of one. If one of the two took them in the other order, each could hold
+/// what the other waits for.
 #[tokio::test]
-async fn pg_a_new_offer_locks_the_person_before_the_workspace() {
-    let site = Site::new().await;
-    site.make("w").await;
-    let (mut first, mut second) = (Held::on(&site).await, Held::on(&site).await);
-    let held = first.call().lock(workspace_key(&w())).await;
-    assert!(held.unwrap().is_some());
-    let pid = second.pid;
-    let new = offer("o1", "bob");
-    let (put, held) = tokio::join!(
-        async { second.call().make_offer(&new, &host()).await },
-        async {
-            first.is_waited_for_by(1).await;
-            let held = advisory_locks(&mut first.watch, pid).await;
-            first.run("COMMIT").await;
-            held
-        }
-    );
-    assert_eq!(done(put), OfferPut::Offered { replaced: None });
-    let mut waiting = on_workspace(&site, "w", "ExclusiveLock");
-    waiting.4 = false;
-    assert_eq!(held, [waiting, on_person(&site, "bob", "ExclusiveLock")]);
+async fn pg_a_call_that_adds_or_uses_an_offer_locks_the_person_first() {
+    for accepts in [true, false] {
+        let site = nearly_over().await;
+        let (mut first, mut second) = (Held::on(&site).await, Held::on(&site).await);
+        let held = first.call().lock(workspace_key(&w())).await;
+        assert!(held.unwrap().is_some());
+        let pid = second.pid;
+        let (made, held) = tokio::join!(
+            async {
+                let mut call = second.call();
+                if accepts {
+                    let (id, bob) = (OfferId::new("o1"), person("bob"));
+                    let answer = call.accept_offer(&id, &bob, MemberKind::Person).await;
+                    joined(Ok(done(answer)))
+                } else {
+                    let put = call.make_offer(&offer("o2", "bob"), &host()).await;
+                    let replaced = Some(OfferId::new("o1"));
+                    done(put) == OfferPut::Offered { replaced }
+                }
+            },
+            async {
+                first.is_waited_for_by(1).await;
+                let held = advisory_locks(&mut first.watch, pid).await;
+                first.run("COMMIT").await;
+                held
+            }
+        );
+        assert!(made, "accepts: {accepts}");
+        let mut waiting = on_workspace(&site, "w", "ExclusiveLock");
+        waiting.4 = false;
+        let want = [waiting, on_person(&site, "bob", "ExclusiveLock")];
+        assert_eq!(held, want, "accepts: {accepts}");
+    }
+}
+
+/// Bob's list has begun, and his accept waits for it. It reads the clock after
+/// that wait, so if the offer has ended meanwhile it is gone.
+#[tokio::test]
+async fn pg_an_accept_waits_for_a_list_and_then_reads_the_clock() {
+    for ends in [true, false] {
+        let site = nearly_over().await;
+        let mut list = Held::on(&site).await;
+        let open = list.call().offers_to(person_key(&person("bob"))).await;
+        assert_eq!(open.unwrap().len(), 1);
+        let (id, kind) = (OfferId::new("o1"), MemberKind::Person);
+        let accept = site.store.accept_offer(id, person("bob"), kind);
+        let pass = || {
+            if ends {
+                site.clock.set(over());
+            }
+        };
+        let came = joined(list.then(accept, pass, "COMMIT").await);
+        assert_eq!(came, !ends, "ends: {ends}");
+        assert_eq!(is_member(&site, "bob").await, came, "ends: {ends}");
+    }
 }
 
 /// A read holds the workspace, a change waits for it, and a second read comes.

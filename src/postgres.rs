@@ -72,9 +72,9 @@
 //! a workspace first takes an advisory lock on it, keyed as those above are
 //! but with a prefix of its own. A read that leaves out what has ended takes
 //! the same lock shared, for each workspace it reads from, in the order of
-//! their keys. A new offer to someone, and a read of the offers to them, first
-//! takes a lock on that person, whose key is two `integer`s and so is never one
-//! of the others'. A move of a generation locks the row of that person or of
+//! their keys. A new offer to someone, their accept of one, and a read of the
+//! offers to them first take a lock on that person, whose key is two `integer`s
+//! and so is never one of the others'. A move of a generation locks the row of that person or of
 //! everyone. So two changes to one of them run one after the other. If the key
 //! of a workspace were also that of a client or a principal, a call of one
 //! store would wait for one of the other, and no more. After those locks a call
