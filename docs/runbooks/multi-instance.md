@@ -217,10 +217,14 @@ composed.
    new offer to the same person and for their accept of one, and these for it.
    So these reads can also fail on the lock timeout. `offers_to` doesn't wait
    for a withdrawal, a decline or a delete that has not committed, and shows
-   the offer as it was. What runs out does so on the
-   database's clock, read when the call has its locks, so the instances' own
-   clocks don't matter here. **`Janiform::export` does not carry any of
-   this:** only a backup of the database does.
+   the offer as it was. A call that waits holds one of this store's
+   connections until it is done, on the instance that made it. There are 5
+   unless `with_max_connections` says otherwise, so 5 calls waiting on one
+   slow change make that instance's calls for every other workspace wait too,
+   and one that gets no connection within the acquire timeout is an error.
+   What runs out does so on the database's clock, read when the call has its
+   locks, so the instances' own clocks don't matter here. **`Janiform::export`
+   does not carry any of this:** only a backup of the database does.
 
 ## What the store holds, and where it ends up
 

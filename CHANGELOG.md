@@ -65,6 +65,13 @@ release has to change.
   first sees on a retry, since it can no longer tell the two apart. On an
   empty store it writes a first key if the handle ever began one; before, it
   left every empty store as it was.
+- `WorkspaceStore`'s rule about one atomic call says more than it did (#368),
+  so check it if your app has its own store. A change is judged at one time on
+  the store's clock, and other calls may see it a little later. A call that
+  leaves something out because it has ended must not miss a change to the same
+  workspace that used it before its end. The rules now say, too, that they
+  hold while the store's clock is not set back. The stores that come with
+  janiform keep the rule as it now reads.
 
 ## 0.1.1
 
