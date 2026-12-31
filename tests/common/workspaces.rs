@@ -1,8 +1,8 @@
 //! A workspace store written from the `WorkspaceStore` trait's doc alone,
 //! with one rule broken at a time (`Fault`): the recorded mutants (ADR-0003,
 //! tier 1) of the store's contract suite
-//! (`tests/workspace_store_contract.rs`) and of its model oracle
-//! (`tests/workspace_store_model.rs`).
+//! (`tests/workspace_store_contract.rs`) and, for those it lists, of its
+//! model oracle (`tests/workspace_store_model.rs`).
 //!
 //! Every write is a function on the whole `World`. A fault that splits a
 //! call in two runs it on a copy, lets another call in, and then forces the
@@ -79,6 +79,9 @@ pub enum Fault {
     HostSaysYes,
     /// A yes stays when nothing could let its giver in.
     YesOutlivesAccess,
+    /// Whether anything could let someone in is checked in a step before the
+    /// one that holds their yes.
+    WayInCheckedApart,
     /// A yes to one workspace shows in every one.
     YesShowsEverywhere,
     /// Hiding one workspace hides every one.
@@ -94,6 +97,11 @@ pub enum Fault {
     /// Whether the maker can manage is checked in a step before the one
     /// that adds the member.
     MakerCheckedApart,
+    /// Whether someone who accepts is a member already is checked in a step
+    /// before the one that adds them.
+    MemberCheckedApart,
+    /// The same, when the host adds them.
+    AddedMemberCheckedApart,
     /// Anyone can make an invitation or an offer.
     AnyoneInvites,
     /// Someone who manages any workspace can make one for every other.
@@ -106,6 +114,12 @@ pub enum Fault {
     OfferIsForAnyone,
     /// A second offer to one person waits beside the first.
     OffersPileUp,
+    /// A new offer is said to replace one that ran out.
+    DeadOfferReplaced,
+    /// An offer refused as too long ends the one that waits.
+    RefusedOfferReplaces,
+    /// An offer that a member accepts is spent.
+    MemberSpendsOffer,
     /// An offer to someone who is removed still waits.
     OfferOutlivesRemoval,
     /// The offer to someone removed is ended in a step after the removal.
@@ -124,18 +138,83 @@ pub enum Fault {
     EveryoneIsThoseSeen,
     /// A floor is set, and not only raised.
     FloorFalls,
+    /// When one of several floors is higher already, none is raised.
+    FloorsRaisedAllOrNone,
     /// Raising a floor moves the person's generation too.
     FloorMovesGeneration,
     /// Only the last event is kept.
     OnlyLastEvent,
     /// An event is known by its id alone.
     EventIdAlone,
+    /// A receipt is held for the event alone, and counts for every target.
+    ReceiptForAnyTarget,
+    /// Two people with one subject are one person when a receipt is looked
+    /// for.
+    ReceiptIssuerIgnored,
+    /// Everyone's receipt counts as each person's.
+    EveryonesReceiptIsAPersons,
+    /// A person's receipt counts as everyone's.
+    APersonsReceiptIsEveryones,
+    /// A receipt for everyone is held as one for the person whose issuer and
+    /// subject are both empty.
+    EveryoneIsTheNamelessPerson,
     /// An event's receipt has no end.
     ReceiptNeverRunsOut,
+    /// A repeat holds the event's receipt for the repeat's own lifetime.
+    RepeatRenewsReceipt,
     /// The receipt is written before the change, in a step of its own.
     ReceiptBeforeChange,
     /// The receipt is written after the change, in a step of its own.
     ReceiptAfterChange,
+    /// Whether the receipt is held is checked in a step before the one that
+    /// writes it with the change.
+    ReceiptCheckedApart,
+    /// Two events that move one person's generation at once each add one to
+    /// what it was before both.
+    GenerationReadApart,
+    /// The same, for everyone's generation.
+    EveryonesGenerationReadApart,
+    /// Floors are read in a step before the one that writes them.
+    FloorsReadApart,
+    /// Raising a floor writes back the generation read in a step before.
+    FloorWritesGenerationBack,
+    /// An event's receipt is written with the receipts read in a step before,
+    /// in place of those held by then.
+    ReceiptsWrittenBack,
+    /// The offer that waits for someone is looked for in a step before the
+    /// one that makes a new offer to them.
+    WaitingOfferReadApart,
+    /// An event's receipt is held for the last person it was about.
+    ReceiptForLastPerson,
+    /// Someone who makes a workspace for another is told that its id is taken.
+    CreateLooksAtIdFirst,
+    /// A workspace whose name and id are both taken is refused for its name.
+    CreateLooksAtNameFirst,
+    /// The host is told that a blocked member is a member.
+    AddLooksAtMemberFirst,
+    /// A blocked member who accepts is told that they are a member.
+    AcceptLooksAtMemberFirst,
+    /// Someone blocked who accepts is told so, though the maker can't manage.
+    AcceptLooksAtBlockFirst,
+    /// A stranger's invitation to a workspace that isn't there is refused for
+    /// its maker.
+    InviteLooksAtMakerFirst,
+    /// Someone who can't manage is told that their invitation is too long.
+    InviteLooksAtLifetimeFirst,
+    /// An invitation that is too long, under an id that is held, is refused
+    /// for the id.
+    InviteLooksAtIdFirst,
+    /// `InviteLooksAtMakerFirst`, for an offer.
+    OfferLooksAtMakerFirst,
+    /// `InviteLooksAtLifetimeFirst`, for an offer.
+    OfferLooksAtLifetimeFirst,
+    /// `InviteLooksAtIdFirst`, for an offer.
+    OfferLooksAtIdFirst,
+    /// An offer to someone blocked, under an id that is held, is refused for
+    /// the block.
+    OfferLooksAtBlockFirst,
+    /// An offer to a blocked member is refused for the membership.
+    OfferLooksAtMemberFirst,
     /// A call that finds nothing to change leaves a history row.
     UnchangedRecorded,
     /// The history row is written after the change, in a step of its own.
@@ -153,6 +232,9 @@ struct Space {
     rows: Vec<WorkspaceHistoryRow>,
 }
 
+/// Whose generation an event moves: one person's, or everyone's.
+type Target = Option<WorkspacePerson>;
+
 #[derive(Clone)]
 struct World {
     fault: Fault,
@@ -165,7 +247,7 @@ struct World {
     offers: Vec<WorkspaceOffer>,
     freshness: HashMap<WorkspacePerson, AttributeFreshness>,
     everyone: u64,
-    receipts: Vec<(AttributeEvent, SystemTime)>,
+    receipts: Vec<(AttributeEvent, Target, SystemTime)>,
     /// Rows not written yet, for `HistoryInItsOwnStep`.
     late: Vec<(WorkspaceId, WorkspaceActor, WorkspaceChange)>,
 }
@@ -255,6 +337,17 @@ impl World {
         }
     }
 
+    /// What `made_by` is refused for before an invitation or an offer is
+    /// looked at any closer: the workspace, and the maker.
+    fn cannot_make(&self, at: &WorkspaceId, made_by: &WorkspaceActor) -> [bool; 2] {
+        let there = self.space(at).is_some();
+        let may = match made_by {
+            WorkspaceActor::Person(_) if !there => false,
+            _ => self.maker_ok(at, made_by) || self.fault == Fault::AnyoneInvites,
+        };
+        [!there, !may]
+    }
+
     fn waits(&self, until: SystemTime) -> bool {
         self.now < until || self.fault == Fault::NeverRunsOut
     }
@@ -306,13 +399,21 @@ impl World {
         let by = WorkspaceActor::from(by);
         let own = by == WorkspaceActor::Person(new.manager.clone());
         let host = matches!(by, WorkspaceActor::Host(_));
+        let taken = self.spaces.contains_key(&new.workspace.id);
+        if taken && self.fault == Fault::CreateLooksAtIdFirst {
+            return WorkspaceCreate::IdTaken;
+        }
         if !own && !host && self.fault != Fault::MadeForAnyone {
             return WorkspaceCreate::NotTheActor;
         }
-        if self.refuse(self.spaces.contains_key(&new.workspace.id)) {
+        let named = self.names.contains(&new.workspace.name);
+        if named && self.fault == Fault::CreateLooksAtNameFirst {
+            return WorkspaceCreate::NameTaken;
+        }
+        if self.refuse(taken) {
             return WorkspaceCreate::IdTaken;
         }
-        if self.refuse(self.names.contains(&new.workspace.name)) {
+        if self.refuse(named) {
             return WorkspaceCreate::NameTaken;
         }
         let manager = WorkspaceMember {
@@ -366,10 +467,14 @@ impl World {
         if self.space(at).is_none() {
             return MemberAdd::NoWorkspace;
         }
+        let already = self.member(at, &new.who).is_some();
+        if already && self.fault == Fault::AddLooksAtMemberFirst {
+            return MemberAdd::AlreadyMember;
+        }
         if self.blocked(at, &new.who) {
             return MemberAdd::Blocked;
         }
-        if self.member(at, &new.who).is_some() {
+        if already && self.fault != Fault::AddedMemberCheckedApart {
             return MemberAdd::AlreadyMember;
         }
         let says_yes = self.fault == Fault::HostSaysYes;
@@ -561,20 +666,25 @@ impl World {
 
     fn invite(&mut self, new: &NewInvitation, by: &Actor) -> InvitationPut {
         let made_by = WorkspaceActor::from(by);
-        if self.space(&new.workspace).is_none() {
-            return InvitationPut::NoWorkspace;
-        }
-        if !self.maker_ok(&new.workspace, &made_by) && self.fault != Fault::AnyoneInvites {
-            return InvitationPut::MakerCannotManage;
-        }
-        if new.lifetime > INVITATION_LIFETIME && self.fault != Fault::AnyLifetime {
-            return InvitationPut::TooLong;
-        }
         let taken = |(digest, i): &(InvitationDigest, WorkspaceInvitation)| {
             self.waits(i.expires_at) && (*digest == new.digest || i.id == new.id)
         };
-        if self.invitations.iter().any(taken) {
-            return InvitationPut::Exists;
+        let [nowhere, unfit] = self.cannot_make(&new.workspace, &made_by);
+        let too_long = new.lifetime > INVITATION_LIFETIME && self.fault != Fault::AnyLifetime;
+        let refusals = [
+            (nowhere, InvitationPut::NoWorkspace),
+            (unfit, InvitationPut::MakerCannotManage),
+            (too_long, InvitationPut::TooLong),
+            (self.invitations.iter().any(taken), InvitationPut::Exists),
+        ];
+        let early = match self.fault {
+            Fault::InviteLooksAtMakerFirst => 1,
+            Fault::InviteLooksAtLifetimeFirst => 2,
+            Fault::InviteLooksAtIdFirst => 3,
+            _ => 0,
+        };
+        if let Some(refused) = first_refusal(refusals, early) {
+            return refused;
         }
         let invitation = WorkspaceInvitation {
             id: new.id.clone(),
@@ -626,16 +736,24 @@ impl World {
             self.fault,
             Fault::MakerCheckedOnlyWhenMade | Fault::MakerCheckedApart
         );
+        let blocked = self.blocked(at, &new.who);
+        if blocked && self.fault == Fault::AcceptLooksAtBlockFirst {
+            return WorkspaceJoin::Blocked;
+        }
         if self.refuse(!self.maker_ok(at, maker) && !unchecked) {
             return WorkspaceJoin::MakerCannotManage;
         }
-        if self.refuse(self.blocked(at, &new.who) && self.fault != Fault::BlockedJoins) {
+        if self.member(at, &new.who).is_some() && self.fault == Fault::AcceptLooksAtMemberFirst {
+            return WorkspaceJoin::AlreadyMember;
+        }
+        if self.refuse(blocked && self.fault != Fault::BlockedJoins) {
             return WorkspaceJoin::Blocked;
         }
         if self.fault == Fault::MemberOverwritten {
             self.drop_member(at, &new.who);
         }
-        if self.refuse(self.member(at, &new.who).is_some()) {
+        let already = self.member(at, &new.who).is_some();
+        if self.refuse(already && self.fault != Fault::MemberCheckedApart) {
             return WorkspaceJoin::AlreadyMember;
         }
         let who = new.who.clone();
@@ -685,7 +803,10 @@ impl World {
         };
         let through = JoinedThrough::Offer(held.id.clone());
         let answer = self.join(&held.workspace, &held.made_by, new, through);
-        if matches!(answer, WorkspaceJoin::Joined(_)) {
+        let already = answer == WorkspaceJoin::AlreadyMember;
+        if matches!(answer, WorkspaceJoin::Joined(_))
+            || (already && self.fault == Fault::MemberSpendsOffer)
+        {
             self.offers.retain(|o| o.id != held.id);
         }
         answer
@@ -705,34 +826,52 @@ impl World {
         Withdraw::Withdrawn
     }
 
-    fn make_offer(&mut self, new: &NewOffer, by: &Actor) -> OfferPut {
+    /// The offer that a new one to `to` replaces.
+    fn waiting_offer(&self, at: &WorkspaceId, to: &WorkspacePerson) -> Option<OfferId> {
+        let waiting = self.offers.iter().find(|o| {
+            let waits = self.waits(o.expires_at) || self.fault == Fault::DeadOfferReplaced;
+            o.workspace == *at && self.same(&o.to, to) && waits
+        });
+        waiting
+            .filter(|_| self.fault != Fault::OffersPileUp)
+            .map(|o| o.id.clone())
+    }
+
+    /// Makes an offer. `read` is the one it replaces, where that was read in
+    /// an earlier step.
+    fn make_offer(
+        &mut self,
+        new: &NewOffer,
+        by: &Actor,
+        read: Option<Option<OfferId>>,
+    ) -> OfferPut {
         let made_by = WorkspaceActor::from(by);
         let at = &new.workspace;
-        if self.space(at).is_none() {
-            return OfferPut::NoWorkspace;
+        let [nowhere, unfit] = self.cannot_make(at, &made_by);
+        let too_long = new.lifetime > INVITATION_LIFETIME && self.fault != Fault::AnyLifetime;
+        let refusals = [
+            (nowhere, OfferPut::NoWorkspace),
+            (unfit, OfferPut::MakerCannotManage),
+            (too_long, OfferPut::TooLong),
+            (self.offer(&new.id).is_some(), OfferPut::Exists),
+            (self.blocked(at, &new.to), OfferPut::Blocked),
+            (self.member(at, &new.to).is_some(), OfferPut::AlreadyMember),
+        ];
+        let early = match self.fault {
+            Fault::OfferLooksAtMakerFirst => 1,
+            Fault::OfferLooksAtLifetimeFirst => 2,
+            Fault::OfferLooksAtIdFirst => 3,
+            Fault::OfferLooksAtBlockFirst => 4,
+            Fault::OfferLooksAtMemberFirst => 5,
+            _ => 0,
+        };
+        if let Some(refused) = first_refusal(refusals, early) {
+            if refused == OfferPut::TooLong && self.fault == Fault::RefusedOfferReplaces {
+                self.drop_offer_to(at, &new.to);
+            }
+            return refused;
         }
-        if !self.maker_ok(at, &made_by) && self.fault != Fault::AnyoneInvites {
-            return OfferPut::MakerCannotManage;
-        }
-        if new.lifetime > INVITATION_LIFETIME && self.fault != Fault::AnyLifetime {
-            return OfferPut::TooLong;
-        }
-        if self.offer(&new.id).is_some() {
-            return OfferPut::Exists;
-        }
-        if self.blocked(at, &new.to) {
-            return OfferPut::Blocked;
-        }
-        if self.member(at, &new.to).is_some() {
-            return OfferPut::AlreadyMember;
-        }
-        let waiting = self
-            .offers
-            .iter()
-            .find(|o| o.workspace == *at && self.same(&o.to, &new.to) && self.waits(o.expires_at));
-        let replaced = waiting
-            .filter(|_| self.fault != Fault::OffersPileUp)
-            .map(|o| o.id.clone());
+        let replaced = read.unwrap_or_else(|| self.waiting_offer(at, &new.to));
         self.offers.retain(|o| Some(&o.id) != replaced.as_ref());
         self.offers.push(WorkspaceOffer {
             id: new.id.clone(),
@@ -848,26 +987,57 @@ impl World {
         })
     }
 
-    /// Whether `event`'s receipt is held.
-    fn acted_on(&self, event: &AttributeEvent) -> bool {
-        let held = self.receipts.iter();
-        let mut live =
-            held.filter(|(_, until)| self.now < *until || self.fault == Fault::ReceiptNeverRunsOut);
-        live.any(|(held, _)| {
-            held.id == event.id
-                && (held.source == event.source || self.fault == Fault::EventIdAlone)
+    /// Whether `event`'s receipt for `target` is held.
+    fn acted_on(&self, event: &AttributeEvent, target: &Target) -> bool {
+        self.receipts.iter().any(|(held, held_for, until)| {
+            let live = self.now < *until || self.fault == Fault::ReceiptNeverRunsOut;
+            let source = held.source == event.source || self.fault == Fault::EventIdAlone;
+            live && source && held.id == event.id && self.same_target(held_for, target)
         })
     }
 
-    fn write_receipt(&mut self, receipt: Option<&EventReceipt>) {
+    /// Whether a receipt for `held` counts as one for `target`.
+    fn same_target(&self, held: &Target, target: &Target) -> bool {
+        let nameless = |who: &WorkspacePerson| {
+            self.fault == Fault::EveryoneIsTheNamelessPerson
+                && who.issuer.as_str().is_empty()
+                && who.subject.as_str().is_empty()
+        };
+        self.fault == Fault::ReceiptForAnyTarget
+            || match (held, target) {
+                (Some(held), Some(who)) => self.same_to(Fault::ReceiptIssuerIgnored, held, who),
+                (None, None) => true,
+                (None, Some(who)) => {
+                    self.fault == Fault::EveryonesReceiptIsAPersons || nameless(who)
+                }
+                (Some(held), None) => {
+                    self.fault == Fault::APersonsReceiptIsEveryones || nameless(held)
+                }
+            }
+    }
+
+    fn write_receipt(&mut self, receipt: Option<&EventReceipt>, target: &Target) {
         let Some(EventReceipt { event, lifetime }) = receipt else {
             return;
         };
         if self.fault == Fault::OnlyLastEvent {
             self.receipts.clear();
         }
-        self.receipts.push((event.clone(), self.now + *lifetime));
+        if self.fault == Fault::ReceiptForLastPerson && target.is_some() {
+            self.receipts
+                .retain(|(held, held_for, _)| held != event || held_for.is_none());
+        }
+        let until = self.now + *lifetime;
+        self.receipts.push((event.clone(), target.clone(), until));
     }
+}
+
+/// The first of `refusals`, in their order, that holds. The one at `early`,
+/// unless that is 0, is looked at before the one it comes after.
+fn first_refusal<T, const N: usize>(mut refusals: [(bool, T); N], early: usize) -> Option<T> {
+    refusals.swap(early.saturating_sub(1), early);
+    let mut held = refusals.into_iter().filter(|(holds, _)| *holds);
+    held.next().map(|(_, refusal)| refusal)
 }
 
 /// A workspace store written from the trait's doc alone, on `clock`, with
@@ -920,6 +1090,44 @@ impl Reference {
     /// change.
     pub fn fail_next_change(&self) {
         self.fails.store(true, Ordering::SeqCst);
+    }
+
+    /// Under `apart`, a fault that makes one check of `op` in a step of its
+    /// own: that step. It answers what `op` would if that is `refusal`, which
+    /// `op` itself no longer looks for, and else lets another call in.
+    async fn checked_apart<T: PartialEq>(
+        &self,
+        apart: Fault,
+        refusal: T,
+        op: &(impl Fn(&mut World) -> T + Sync),
+    ) -> Option<T> {
+        let answer = {
+            let mut copy = self.step().clone();
+            if copy.fault != apart {
+                return None;
+            }
+            copy.fault = Fault::None;
+            op(&mut copy)
+        };
+        if answer == refusal {
+            return Some(refusal);
+        }
+        yield_once().await;
+        None
+    }
+
+    /// Under `apart`, a fault that reads what a call writes in a step of its
+    /// own: that read, after which it lets another call in.
+    async fn read_apart<T>(&self, apart: Fault, read: impl FnOnce(&World) -> T) -> Option<T> {
+        let read = {
+            let world = self.step();
+            if world.fault != apart {
+                return None;
+            }
+            read(&world)
+        };
+        yield_once().await;
+        Some(read)
     }
 
     /// The world, its `now` read from the clock.
@@ -975,19 +1183,20 @@ impl Reference {
     fn accept<'a, H: Send + Sync + 'a>(
         &'a self,
         find: impl Fn(&World) -> Option<H> + Send + Sync + 'a,
-        made_by: impl Fn(&World, &H) -> bool + Send + 'a,
         op: impl Fn(&mut World, &H) -> WorkspaceJoin + Send + Sync + 'a,
     ) -> Answer<'a, WorkspaceJoin> {
         Box::pin(async move {
-            if self.step().fault == Fault::MakerCheckedApart {
-                let refused = {
-                    let world = self.step();
-                    find(&world).is_some_and(|held| !made_by(&world, &held))
-                };
-                if refused {
-                    return Ok(WorkspaceJoin::MakerCannotManage);
+            let whole = |world: &mut World| match find(world) {
+                None => WorkspaceJoin::Gone,
+                Some(held) => op(world, &held),
+            };
+            for (apart, refusal) in [
+                (Fault::MakerCheckedApart, WorkspaceJoin::MakerCannotManage),
+                (Fault::MemberCheckedApart, WorkspaceJoin::AlreadyMember),
+            ] {
+                if let Some(refused) = self.checked_apart(apart, refusal, &whole).await {
+                    return Ok(refused);
                 }
-                yield_once().await;
             }
             // What was found is kept between the two steps of a split.
             let found = Mutex::new(None);
@@ -1009,28 +1218,39 @@ impl Reference {
         })
     }
 
-    /// Makes `change` unless `receipt`'s event was acted on.
+    /// Makes `change` unless `receipt`'s event was acted on for `target`.
     fn on_event<'a>(
         &'a self,
         receipt: Option<EventReceipt>,
+        target: Target,
         change: impl Fn(&mut World) + Send + 'a,
     ) -> Answer<'a, AttributesChange> {
         Box::pin(async move {
             let failure = || WorkspaceStoreError::Backend("the write failed".into());
+            let receipts = |w: &World| w.receipts.clone();
+            let read = self.read_apart(Fault::ReceiptsWrittenBack, receipts).await;
             let fault = {
                 let mut world = self.step();
-                if receipt.as_ref().is_some_and(|r| world.acted_on(&r.event)) {
+                let held = |r: &EventReceipt| world.acted_on(&r.event, &target);
+                if receipt.as_ref().is_some_and(held) {
+                    if world.fault == Fault::RepeatRenewsReceipt {
+                        world.write_receipt(receipt.as_ref(), &target);
+                    }
                     return Ok(AttributesChange::Repeat);
                 }
                 match world.fault {
-                    Fault::ReceiptBeforeChange => world.write_receipt(receipt.as_ref()),
+                    Fault::ReceiptBeforeChange => world.write_receipt(receipt.as_ref(), &target),
                     Fault::ReceiptAfterChange => change(&mut world),
+                    Fault::ReceiptCheckedApart => {}
                     _ => {
                         if self.fails.swap(false, Ordering::SeqCst) {
                             return Err(failure());
                         }
                         change(&mut world);
-                        world.write_receipt(receipt.as_ref());
+                        if let Some(read) = read {
+                            world.receipts = read;
+                        }
+                        world.write_receipt(receipt.as_ref(), &target);
                         return Ok(AttributesChange::Applied);
                     }
                 }
@@ -1041,10 +1261,11 @@ impl Reference {
                 return Err(failure());
             }
             let mut world = self.step();
-            if fault == Fault::ReceiptBeforeChange {
+            if fault != Fault::ReceiptAfterChange {
                 change(&mut world);
-            } else {
-                world.write_receipt(receipt.as_ref());
+            }
+            if fault != Fault::ReceiptBeforeChange {
+                world.write_receipt(receipt.as_ref(), &target);
             }
             Ok(AttributesChange::Applied)
         })
@@ -1070,7 +1291,15 @@ impl WorkspaceStore for Reference {
         member: WorkspaceMember,
         host: &'static str,
     ) -> Answer<'_, MemberAdd> {
-        self.once(move |w| w.add(&at, &member, host))
+        Box::pin(async move {
+            let op = move |w: &mut World| w.add(&at, &member, host);
+            let refusal = MemberAdd::AlreadyMember;
+            let apart = self.checked_apart(Fault::AddedMemberCheckedApart, refusal, &op);
+            match apart.await {
+                Some(refused) => Ok(refused),
+                None => self.once(op).await,
+            }
+        })
     }
 
     fn set_grant(
@@ -1164,7 +1393,6 @@ impl WorkspaceStore for Reference {
     ) -> Answer<'_, WorkspaceJoin> {
         self.accept(
             move |w| w.invitation(&digest),
-            |w, held| w.maker_ok(&held.workspace, &held.made_by),
             move |w, held| w.accept_invitation(held, &who),
         )
     }
@@ -1179,7 +1407,12 @@ impl WorkspaceStore for Reference {
     }
 
     fn make_offer(&self, new: NewOffer, by: Actor) -> Answer<'_, OfferPut> {
-        self.once(move |w| w.make_offer(&new, &by))
+        Box::pin(async move {
+            let waiting = |w: &World| w.waiting_offer(&new.workspace, &new.to);
+            let read = self.read_apart(Fault::WaitingOfferReadApart, waiting).await;
+            self.once(move |w| w.make_offer(&new, &by, read.clone()))
+                .await
+        })
     }
 
     fn offers_to(&self, who: WorkspacePerson) -> Answer<'_, Vec<(Workspace, WorkspaceOffer)>> {
@@ -1195,7 +1428,6 @@ impl WorkspaceStore for Reference {
         let to = who.clone();
         self.accept(
             move |w| w.offer_to(&id, &to),
-            |w, held| w.maker_ok(&held.workspace, &held.made_by),
             move |w, held| w.accept_offer(held, &who, kind),
         )
     }
@@ -1216,15 +1448,23 @@ impl WorkspaceStore for Reference {
     }
 
     fn show_in_searches(&self, at: WorkspaceId, who: WorkspacePerson) -> Answer<'_, SearchShow> {
-        self.once(move |w| {
-            if w.space(&at).is_none() {
-                return SearchShow::NoWorkspace;
+        Box::pin(async move {
+            let op = move |w: &mut World| {
+                if w.space(&at).is_none() {
+                    return SearchShow::NoWorkspace;
+                }
+                if !w.way_in(&at, &who) && w.fault != Fault::WayInCheckedApart {
+                    return SearchShow::NoWayIn;
+                }
+                w.found(&at).yes.push(who.clone());
+                SearchShow::Shown
+            };
+            let refusal = SearchShow::NoWayIn;
+            let apart = self.checked_apart(Fault::WayInCheckedApart, refusal, &op);
+            match apart.await {
+                Some(refused) => Ok(refused),
+                None => self.once(op).await,
             }
-            if !w.way_in(&at, &who) {
-                return SearchShow::NoWayIn;
-            }
-            w.found(&at).yes.push(who.clone());
-            SearchShow::Shown
         })
     }
 
@@ -1273,8 +1513,14 @@ impl WorkspaceStore for Reference {
         who: WorkspacePerson,
         event: Option<EventReceipt>,
     ) -> Answer<'_, AttributesChange> {
-        self.on_event(event, move |w| {
-            w.freshness.entry(who.clone()).or_default().person += 1;
+        Box::pin(async move {
+            let person = |w: &World| w.freshness(&who).person;
+            let read = self.read_apart(Fault::GenerationReadApart, person).await;
+            self.on_event(event, Some(who.clone()), move |w| {
+                let person = &mut w.freshness.entry(who.clone()).or_default().person;
+                *person = read.unwrap_or(*person) + 1;
+            })
+            .await
         })
     }
 
@@ -1282,7 +1528,14 @@ impl WorkspaceStore for Reference {
         &self,
         event: Option<EventReceipt>,
     ) -> Answer<'_, AttributesChange> {
-        self.on_event(event, |w| w.everyone += 1)
+        Box::pin(async move {
+            let apart = Fault::EveryonesGenerationReadApart;
+            let read = self.read_apart(apart, |w| w.everyone).await;
+            self.on_event(event, None, move |w| {
+                w.everyone = read.unwrap_or(w.everyone) + 1;
+            })
+            .await
+        })
     }
 
     fn raise_floors(
@@ -1290,20 +1543,35 @@ impl WorkspaceStore for Reference {
         who: WorkspacePerson,
         names: BTreeSet<AttributeName>,
         revision: u64,
-        event: Option<EventReceipt>,
-    ) -> Answer<'_, AttributesChange> {
-        self.on_event(event, move |w| {
-            let fault = w.fault;
-            let held = w.freshness.entry(who.clone()).or_default();
-            for name in &names {
-                let floor = held.floors.entry(name.clone()).or_insert(revision);
-                if revision > *floor || fault == Fault::FloorFalls {
-                    *floor = revision;
+    ) -> Answer<'_, ()> {
+        Box::pin(async move {
+            let floors = |w: &World| w.freshness(&who).floors;
+            let floors = self.read_apart(Fault::FloorsReadApart, floors).await;
+            let person = |w: &World| w.freshness(&who).person;
+            let apart = Fault::FloorWritesGenerationBack;
+            let person = self.read_apart(apart, person).await;
+            self.once(move |w| {
+                let fault = w.fault;
+                let held = w.freshness.entry(who.clone()).or_default();
+                if let Some(read) = &floors {
+                    held.floors = read.clone();
                 }
-            }
-            if fault == Fault::FloorMovesGeneration {
-                held.person += 1;
-            }
+                held.person = person.unwrap_or(held.person);
+                let higher = |name| held.floors.get(name).is_some_and(|floor| *floor > revision);
+                if fault == Fault::FloorsRaisedAllOrNone && names.iter().any(higher) {
+                    return;
+                }
+                for name in &names {
+                    let floor = held.floors.entry(name.clone()).or_insert(revision);
+                    if revision > *floor || fault == Fault::FloorFalls {
+                        *floor = revision;
+                    }
+                }
+                if fault == Fault::FloorMovesGeneration {
+                    held.person += 1;
+                }
+            })
+            .await
         })
     }
 }

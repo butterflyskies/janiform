@@ -1,4 +1,4 @@
-<!-- design-meta: status=proposed; last-updated=2026-12-30; phase=architecture -->
+<!-- design-meta: status=proposed; last-updated=2026-12-31; phase=architecture -->
 # ADR-0030: Workspaces, members and invitations
 
 ## Status
@@ -456,8 +456,11 @@ value, or is a set that holds it, and gives roles. What those roles may do is
 still for the app's policies (D129). Alice picks from a list, and never writes
 code that decides for others.
 
-**Decision for review: a rule can't give `Manage`.** Recommended for the first
-version: whoever manages is named. An invitation is worth no more than the person
+**Decided, in the store's contract: a rule can't give `Manage`.**
+`WorkspaceStore::set_rule` refuses such a rule with `RuleSet::GivesManage`, and
+the case `workspace_rule_never_gives_manage` holds every store to it
+([#356](https://forgejo.svc.echoes/lacuna/janiform/issues/356)). Whoever manages
+is named. An invitation is worth no more than the person
 who made it (D133), and that is checked when Bob accepts, in the same step that
 adds him. If Alice could manage only through her team, that step would need the
 directory's answer about Alice, who may be offline. Named managers keep the
@@ -615,12 +618,22 @@ every answer until the source got there. So whoever receives events from outside
 verifies them, and passes on who sent the event and its id (`jti` in a signed
 event).
 
-**The store keeps a receipt for each event it has acted on.** The receipt is
-written in the same step as the change. A call that failed therefore leaves none,
-and trying it again works. When a receipt for the same source and id is already
-held, the call changes nothing and succeeds. The two are one key, since two
-sources can both send "42". An event about two people is two calls, so each needs
-an id of its own.
+**The store keeps a receipt for each event it has acted on, and for whom.** The
+receipt is written in the same step as the change. A call that failed therefore
+leaves none, and trying it again works. Its key is the source, the id, and the
+target: one person, or everyone. When that receipt is already held, the call
+changes nothing and succeeds.
+
+- **The source is in the key** because two sources can both send "42".
+- **The target is in the key** because one event can be about several people. An
+  event about Alice and Bob is two calls with one id. If only Alice's went in, the
+  app tries both again: hers is a repeat, and Bob's is acted on. An event can also
+  move Bob's generation and then everyone's.
+- **One id for two different events about one person still loses the second.** The
+  store can't tell it from a repeat, so an app passes on the source's own id and
+  doesn't make one up from less.
+- **An event that names a revision needs no receipt.** It only raises a floor
+  (below), and raising it twice does what raising it once did.
 
 Each receipt is held for seven days on the store's clock, whatever comes after
 it. After that, a repeated event is treated as a new one, and while the source is
@@ -759,7 +772,8 @@ another, and beside one that does compile: `save` from `In<Read>`, `save` from
 - The store's contract suite runs on every backend, with two calls at once for:
   two people using one invitation; two admins removing each other; an invitation
   or an offer accepted while its maker is removed; an offer accepted by a member
-  who is being removed; a name taken twice.
+  who is being removed; a name taken twice; one person using two invitations; a
+  yes to a workspace while its giver is removed; one event delivered twice.
 - Two offers wait under the same title, and the maker of the first is removed.
   Accepting the first adds nobody, and the other still works. A second offer to
   the same person from one workspace leaves one waiting, and offers to two people
@@ -823,6 +837,10 @@ another, and beside one that does compile: `save` from `In<Read>`, `save` from
 - Events A, B and A again come from one source, and the generation moves twice.
   The same id from two sources moves it twice. Once a receipt is more than seven
   days old, its event moves the generation again.
+- One event is about Alice and Bob, and the store fails after Alice's call. The
+  app sends both again. Each generation has moved once.
+- One event moves Bob's generation and then everyone's, and another moves
+  everyone's and then Bob's. All four move.
 - An event names revision 42. An answer from 41 isn't used, nor is one without a
   revision. One from 43 is. The directory goes down, the event is sent again, and
   his Save still works.

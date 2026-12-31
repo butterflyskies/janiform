@@ -11,6 +11,11 @@ use crate::clock::Clock;
 /// what it holds does not survive a restart and is not shared between
 /// processes. Its clock is the host's [`Clock`] (ADR-0004). Everything is
 /// behind one lock, taken once per call.
+///
+/// A call that moves a generation reads through every receipt held, so an
+/// event about many people takes time that grows with their square: in a
+/// release build, about a millisecond in all for 1,000 people, and seconds
+/// for 50,000.
 pub struct MemoryWorkspaceStore {
     clock: Arc<dyn Clock>,
     tables: Mutex<Tables>,
@@ -38,7 +43,14 @@ struct Tables {
     people: HashMap<WorkspacePerson, Attributes>,
     everyone: u64,
     /// The receipts, each with the instant it stops counting.
-    receipts: HashMap<AttributeEvent, SystemTime>,
+    receipts: HashMap<(AttributeEvent, Target), SystemTime>,
+}
+
+/// Whose generation an event moved.
+#[derive(PartialEq, Eq, Hash)]
+enum Target {
+    Person(WorkspacePerson),
+    Everyone,
 }
 
 /// What is held about one person's attributes: never a value.
@@ -185,22 +197,26 @@ impl Tables {
         }
     }
 
-    /// Makes `change`, unless a receipt for the event is held, and holds
-    /// the event's. A `change` that fails has changed nothing, and leaves
-    /// no receipt.
+    /// Makes `change`, which is `target`'s, unless a receipt for the event
+    /// and `target` is held, and holds theirs. A `change` that fails has
+    /// changed nothing, and leaves no receipt.
     fn on_event(
         &mut self,
         now: SystemTime,
         event: Option<EventReceipt>,
+        target: Target,
         change: impl FnOnce(&mut Self) -> Result<(), WorkspaceStoreError>,
     ) -> Result<AttributesChange, WorkspaceStoreError> {
         self.receipts.retain(|_, until| now < *until);
         let receipt = match event {
             None => None,
-            Some(EventReceipt { event, .. }) if self.receipts.contains_key(&event) => {
-                return Ok(AttributesChange::Repeat);
+            Some(EventReceipt { event, lifetime }) => {
+                let key = (event, target);
+                if self.receipts.contains_key(&key) {
+                    return Ok(AttributesChange::Repeat);
+                }
+                Some((key, after(now, lifetime)?))
             }
-            Some(EventReceipt { event, lifetime }) => Some((event, after(now, lifetime)?)),
         };
         change(self)?;
         self.receipts.extend(receipt);
@@ -773,7 +789,7 @@ impl MemoryWorkspaceStore {
         event: Option<EventReceipt>,
     ) -> Result<AttributesChange, WorkspaceStoreError> {
         let (mut tables, now) = self.step();
-        tables.on_event(now, event, |t| {
+        tables.on_event(now, event, Target::Person(who.clone()), |t| {
             let held = t.people.entry(who).or_default();
             held.generation = moved(held.generation)?;
             Ok(())
@@ -785,7 +801,7 @@ impl MemoryWorkspaceStore {
         event: Option<EventReceipt>,
     ) -> Result<AttributesChange, WorkspaceStoreError> {
         let (mut tables, now) = self.step();
-        tables.on_event(now, event, |t| {
+        tables.on_event(now, event, Target::Everyone, |t| {
             t.everyone = moved(t.everyone)?;
             Ok(())
         })
@@ -796,17 +812,13 @@ impl MemoryWorkspaceStore {
         who: WorkspacePerson,
         names: BTreeSet<AttributeName>,
         revision: u64,
-        event: Option<EventReceipt>,
-    ) -> Result<AttributesChange, WorkspaceStoreError> {
-        let (mut tables, now) = self.step();
-        tables.on_event(now, event, |t| {
-            let held = t.people.entry(who).or_default();
-            for name in names {
-                let floor = held.floors.entry(name).or_insert(revision);
-                *floor = revision.max(*floor);
-            }
-            Ok(())
-        })
+    ) {
+        let mut tables = self.tables();
+        let held = tables.people.entry(who).or_default();
+        for name in names {
+            let floor = held.floors.entry(name).or_insert(revision);
+            *floor = revision.max(*floor);
+        }
     }
 }
 
@@ -1041,8 +1053,10 @@ impl WorkspaceStore for MemoryWorkspaceStore {
         who: WorkspacePerson,
         names: BTreeSet<AttributeName>,
         revision: u64,
-        event: Option<EventReceipt>,
-    ) -> BoxFut<'_, Result<AttributesChange, WorkspaceStoreError>> {
-        Box::pin(async move { self.raise_floors_now(who, names, revision, event) })
+    ) -> BoxFut<'_, Result<(), WorkspaceStoreError>> {
+        Box::pin(async move {
+            self.raise_floors_now(who, names, revision);
+            Ok(())
+        })
     }
 }

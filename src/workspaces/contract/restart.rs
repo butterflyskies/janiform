@@ -33,17 +33,11 @@ pub(super) async fn workspace_restart(
     let got = accept(&*b, Way::Invitation, "used", "dana").await?;
     ensure_eq!(got, WorkspaceJoin::Joined(workspace("work")), "a join");
     call!(b.delete(spent, by("alice")));
-    let event = EventReceipt {
-        event: AttributeEvent {
-            source: "directory".into(),
-            id: "42".into(),
-        },
-        lifetime: LIVE,
-    };
-    call!(a.move_generation(person("bob"), Some(event.clone())));
-    call!(a.move_everyones_generation(None));
+    let event = attributes::event("directory", "42", LIVE);
+    call!(a.move_generation(person("bob"), event.clone()));
+    call!(a.move_everyones_generation(event.clone()));
     let floor = BTreeSet::from([AttributeName::new("team")]);
-    call!(a.raise_floors(person("bob"), floor, u64::MAX, None));
+    call!(a.raise_floors(person("bob"), floor, u64::MAX));
 
     let people = ["alice", "bob", "bot", "dana", "eve"];
     let mut held = Vec::new();
@@ -101,8 +95,14 @@ pub(super) async fn workspace_restart(
     ensure_eq!(got, WorkspaceCreate::NameTaken, "a deleted one's name");
     let got = accept(&*d, Way::Invitation, "used", "late").await?;
     ensure_eq!(got, WorkspaceJoin::Gone, "an invitation used before it");
-    let got = call!(d.move_generation(person("bob"), Some(event)));
+    let got = call!(d.move_generation(person("bob"), event.clone()));
     ensure_eq!(got, AttributesChange::Repeat, "an event acted on before it");
+    let got = call!(d.move_everyones_generation(event.clone()));
+    ensure_eq!(got, AttributesChange::Repeat, "the same event for everyone");
+    let everyone = call!(c.freshness(person("bob"))).everyone;
+    ensure_eq!(everyone, 1, "everyone's generation, after that repeat");
+    let got = call!(d.move_generation(person("carol"), event));
+    ensure_eq!(got, AttributesChange::Applied, "it for someone it missed");
     let got = accept(&*d, Way::Offer, "waiting", "carol").await?;
     ensure_eq!(
         got,

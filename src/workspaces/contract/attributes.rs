@@ -6,7 +6,7 @@ use std::task::Poll;
 
 use super::*;
 
-fn event(source: &str, id: &str, lifetime: Duration) -> Option<EventReceipt> {
+pub(super) fn event(source: &str, id: &str, lifetime: Duration) -> Option<EventReceipt> {
     Some(EventReceipt {
         event: AttributeEvent {
             source: source.into(),
@@ -60,8 +60,7 @@ pub(super) async fn workspace_generations_move_apart([a, b]: Handles) -> Outcome
 
 pub(super) async fn workspace_floors_only_rise([a, b]: Handles) -> Outcome {
     let raise = async |at: BTreeSet<AttributeName>, revision| -> Outcome {
-        let got = call!(a.raise_floors(person("bob"), at, revision, None));
-        ensure_eq!(got, AttributesChange::Applied, "raising to {revision}");
+        call!(a.raise_floors(person("bob"), at, revision));
         Ok(())
     };
     let bobs = |floors| AttributeFreshness {
@@ -79,14 +78,24 @@ pub(super) async fn workspace_floors_only_rise([a, b]: Handles) -> Outcome {
             "a floor of 42, raised to {revision}"
         );
     }
-    raise(names(["team", "suspended"]), 43).await?;
-    let want = bobs(floors([("team", 43), ("suspended", 43)]));
+    raise(names(["team"]), 43).await?;
+    for again in ["", " again"] {
+        raise(names(["team", "suspended"]), 42).await?;
+        let want = bobs(floors([("team", 43), ("suspended", 42)]));
+        ensure_eq!(
+            fresh(&*b, "bob").await?,
+            want,
+            "a floor of 43 and a new one, both raised to 42{again}"
+        );
+    }
+    raise(names(["team", "suspended"]), 44).await?;
+    let want = bobs(floors([("team", 44), ("suspended", 44)]));
     ensure_eq!(fresh(&*b, "bob").await?, want, "two raised at once");
     raise(names(["new"]), 0).await?;
     raise(names(["top"]), u64::MAX).await?;
     let want = bobs(floors([
-        ("team", 43),
-        ("suspended", 43),
+        ("team", 44),
+        ("suspended", 44),
         ("new", 0),
         ("top", u64::MAX),
     ]));
@@ -124,28 +133,59 @@ pub(super) async fn workspace_event_acted_on_once([a, b]: Handles) -> Outcome {
         "one id, two sources"
     );
 
-    let got = call!(b.move_everyones_generation(event("directory", "a", LIVE)));
-    ensure_eq!(got, Repeat, "a held event that moves everyone's");
-    let got = call!(b.raise_floors(bob(), names(["team"]), 9, event("directory", "a", LIVE)));
-    ensure_eq!(got, Repeat, "a held event that raises a floor");
-    let got = call!(b.move_generation(person("carol"), event("directory", "a", LIVE)));
-    ensure_eq!(got, Repeat, "a held event about someone else");
-    ensure_eq!(fresh(&*a, "bob").await?, want.clone(), "Bob after repeats");
-    ensure_eq!(
-        fresh(&*a, "carol").await?,
-        AttributeFreshness::default(),
-        "Carol after a repeat"
-    );
-
     for again in [Applied, Repeat] {
         let got = call!(a.move_everyones_generation(event("directory", "c", LIVE)));
         ensure_eq!(got, again, "an event that moves everyone's");
-        let got = call!(a.raise_floors(bob(), names(["team"]), 42, event("directory", "d", LIVE)));
-        ensure_eq!(got, again, "an event that raises a floor");
     }
     want.everyone = 1;
-    want.floors = floors([("team", 42)]);
-    ensure_eq!(fresh(&*b, "bob").await?, want, "after one of each");
+    ensure_eq!(fresh(&*b, "bob").await?, want, "after everyone's moved");
+    Ok(())
+}
+
+pub(super) async fn workspace_event_acted_on_for_each_target([a, b]: Handles) -> Outcome {
+    use AttributesChange::{Applied, Repeat};
+    // Both ids may be empty, and this is still one person and not everyone.
+    let nameless = WorkspacePerson {
+        issuer: IssuerId::new(""),
+        subject: SubjectId::new(""),
+    };
+    let (alice, bob) = (person("alice"), person("bob"));
+    let steps = [
+        // An app that failed after the first of two people tries both again.
+        ("two", Some(&alice), Applied),
+        ("two", Some(&alice), Repeat),
+        ("two", Some(&bob), Applied),
+        ("two", Some(&bob), Repeat),
+        ("two", Some(&alice), Repeat),
+        ("person-first", Some(&bob), Applied),
+        ("person-first", None, Applied),
+        ("everyone-first", None, Applied),
+        ("everyone-first", Some(&bob), Applied),
+        ("everyone-first", None, Repeat),
+        ("nameless-first", Some(&nameless), Applied),
+        ("nameless-first", None, Applied),
+        ("nameless-first", Some(&nameless), Repeat),
+        ("nameless-first", None, Repeat),
+        ("nameless-last", None, Applied),
+        ("nameless-last", Some(&nameless), Applied),
+    ];
+    for (id, to, want) in steps {
+        let event = event("directory", id, LIVE);
+        let got = match to {
+            Some(who) => call!(a.move_generation(who.clone(), event)),
+            None => call!(a.move_everyones_generation(event)),
+        };
+        ensure_eq!(got, want, "the event {id} about {to:?}, None for everyone");
+    }
+    for (who, moved) in [(alice, 1), (bob, 3), (nameless, 2), (person("carol"), 0)] {
+        let want = AttributeFreshness {
+            person: moved,
+            everyone: 4,
+            floors: BTreeMap::new(),
+        };
+        let got = call!(b.freshness(who.clone()));
+        ensure_eq!(got, want, "{who:?} after them all");
+    }
     Ok(())
 }
 
@@ -167,7 +207,28 @@ pub(super) async fn workspace_event_receipt_runs_out([a, b]: Handles) -> Outcome
     }
     let got = fresh(&*a, "bob").await?.person;
     ensure_eq!(got, 3, "Bob's generation");
-    Ok(())
+    a_repeat_lengthens_no_receipt(&*a, &*b).await
+}
+
+/// An event sent again, with a longer lifetime than before, is new once the
+/// first receipt's own time is over. The second call has to come before
+/// that, so a store too slow for one lifetime is given a longer one.
+async fn a_repeat_lengthens_no_receipt(a: &dyn WorkspaceStore, b: &dyn WorkspaceStore) -> Outcome {
+    use AttributesChange::{Applied, Repeat};
+    let bob = || person("bob");
+    for lifetime in [SHORT, SHORT * 8, SHORT * 64] {
+        let id = format!("repeated-within-{lifetime:?}");
+        let got = call!(a.move_generation(bob(), event("directory", &id, lifetime)));
+        ensure_eq!(got, Applied, "the first {id}");
+        if call!(b.move_generation(bob(), event("directory", &id, LIVE))) != Repeat {
+            continue;
+        }
+        tokio::time::sleep(lifetime * 3).await;
+        let got = call!(a.move_generation(bob(), event("directory", &id, LIVE)));
+        ensure_eq!(got, Applied, "{id}, once its first receipt ran out");
+        return Ok(());
+    }
+    Err("an event sent twice in a row was never a repeat, whatever its receipt's lifetime".into())
 }
 
 /// Starts a call and gives it up at its first wait, as when its caller goes
@@ -196,13 +257,6 @@ pub(super) async fn workspace_event_receipt_with_its_change([a, b]: Handles) -> 
         fresh(&*b, "bob").await?.everyone,
         1,
         "everyone's generation, after the same"
-    );
-    abandon(a.raise_floors(bob(), names(["team"]), 42, on("floor"))).await;
-    call!(b.raise_floors(bob(), names(["team"]), 42, on("floor")));
-    ensure_eq!(
-        fresh(&*b, "bob").await?.floors,
-        floors([("team", 42)]),
-        "a floor, after the same"
     );
     Ok(())
 }

@@ -35,16 +35,17 @@
 //!   one lets nobody in here, and isn't another manager here;
 //! - `workspace_namesake_is_someone_else`: one subject at two issuers is two
 //!   people to a block, to who may let others in, to a yes, and to
-//!   generations and floors;
+//!   generations, floors and an event's receipt;
 //! - `workspace_invitation_used_once`: an invitation is shown as it was
 //!   made, showing it changes nothing, it makes one member with its roles,
 //!   and is then gone; a withdrawn one is gone (D133);
 //! - `workspace_offer_answered_by_its_recipient`: only the one it names
 //!   sees, accepts or declines an offer, as a person or as an agent (D133);
 //! - `workspace_offer_replaces_the_one_waiting`: one offer waits for each
-//!   workspace and recipient (D133);
+//!   workspace and recipient, and one that is refused replaces none (D133);
 //! - `workspace_join_runs_out`: an invitation or an offer is dead at its
-//!   end, and one for more than seven days is refused (D133);
+//!   end, a new offer doesn't replace a dead one, and one for more than seven
+//!   days is refused (D133);
 //! - `workspace_join_needs_its_maker`: someone who can't manage makes no
 //!   invitation or offer, and one whose maker was removed, stepped down or
 //!   was blocked adds nobody and isn't spent (D133);
@@ -55,15 +56,25 @@
 //!   workspace's, or one to someone else, still works (D133);
 //! - `workspace_join_keeps_a_blocked_person_out`: someone blocked who
 //!   accepts an invitation or an offer stays out, and it isn't spent (D138);
+//! - `workspace_first_refusal_is_answered`: a call that could be refused for
+//!   two reasons answers the first in its doc's order: making a workspace
+//!   looks at the actor, the id, then the name; the host's add at a block
+//!   before a membership; accepting at the maker, a block, then a
+//!   membership; an invitation or an offer at the workspace, the maker, the
+//!   lifetime, then its id; and an offer after that at a block, then a
+//!   membership;
 //! - `workspace_generations_move_apart`: one person's generation and
 //!   everyone's start at 0 and move by one, each alone (D140);
 //! - `workspace_floors_only_rise`: a floor never falls, is one person's for
 //!   one attribute, and moves no generation (D140);
 //! - `workspace_event_acted_on_once`: events A, B and A again from one
 //!   source move a generation twice, one id from two sources moves it
-//!   twice, and a repeat changes nothing whichever call names it (D140);
+//!   twice, and a repeat changes nothing (D140);
+//! - `workspace_event_acted_on_for_each_target`: one event moves each person
+//!   it is about, and everyone, once each, in either order (D140);
 //! - `workspace_event_receipt_runs_out`: a receipt older than its lifetime
-//!   no longer counts, and each one ends on its own (D140);
+//!   no longer counts, each one ends on its own, and a repeat of the event
+//!   doesn't lengthen it (D140);
 //! - `workspace_event_receipt_with_its_change`: a call abandoned in the
 //!   middle and tried again has made its change exactly once (D140);
 //! - `workspace_history_of_every_change`: one row for each kind of change,
@@ -77,6 +88,19 @@
 //! - `workspace_race_one_place_taken_twice`: an invitation used by two
 //!   people at once, or an offer accepted twice at once, adds one member
 //!   (D133);
+//! - `workspace_race_one_guest_comes_in_twice`: someone who uses two
+//!   invitations at once, or one while they accept an offer or the host adds
+//!   them, is one member (D133);
+//! - `workspace_race_yes_while_access_ends`: someone says yes while the last
+//!   thing that could let them in ends: no yes is held after both (D138);
+//! - `workspace_race_event_delivered_twice`: one event that reaches two
+//!   instances at once moves one person's generation once, and everyone's
+//!   once (D140);
+//! - `workspace_race_two_changes_to_attributes`: of two changes at once to
+//!   one person's generation or floors, or to everyone's generation, neither
+//!   is lost, and neither is an event's receipt (D140);
+//! - `workspace_race_two_offers_to_one_person`: of two offers made at once to
+//!   one person in one workspace, one replaces the other (D133);
 //! - `workspace_race_maker_loses_manage`: an invitation or an offer is
 //!   accepted while its maker is removed, demoted or blocked: nobody joins
 //!   after that change (D133);
@@ -176,7 +200,7 @@ macro_rules! cases {
 }
 
 /// Every case but the restart case, in the order run.
-const CASES: [(&str, Case); 33] = cases![
+const CASES: [(&str, Case); 40] = cases![
     members::workspace_made_with_its_manager,
     members::workspace_name_and_id_given_once,
     members::workspace_delete_ends_everything,
@@ -197,15 +221,22 @@ const CASES: [(&str, Case); 33] = cases![
     joining::workspace_join_never_changes_a_member,
     joining::workspace_removal_ends_their_offer,
     joining::workspace_join_keeps_a_blocked_person_out,
+    joining::workspace_first_refusal_is_answered,
     attributes::workspace_generations_move_apart,
     attributes::workspace_floors_only_rise,
     attributes::workspace_event_acted_on_once,
+    attributes::workspace_event_acted_on_for_each_target,
     attributes::workspace_event_receipt_runs_out,
     attributes::workspace_event_receipt_with_its_change,
     history::workspace_history_of_every_change,
     history::workspace_history_leaves_out_refusals,
     races::workspace_race_last_two_managers,
     races::workspace_race_one_place_taken_twice,
+    races::workspace_race_one_guest_comes_in_twice,
+    races::workspace_race_yes_while_access_ends,
+    races::workspace_race_event_delivered_twice,
+    races::workspace_race_two_changes_to_attributes,
+    races::workspace_race_two_offers_to_one_person,
     races::workspace_race_maker_loses_manage,
     races::workspace_race_removed_while_accepting,
     races::workspace_race_name_taken_twice,
@@ -225,7 +256,8 @@ const CASES: [(&str, Case); 33] = cases![
 /// - a yes to a workspace in searches is apart from access;
 /// - a change in one workspace leaves every other as it was, and one subject
 ///   at two issuers is two people;
-/// - generations move, floors only rise, and an event is acted on once;
+/// - generations move, floors only rise, and an event is acted on once for
+///   each person it is about, and once for everyone;
 /// - each change has its history row, and a refusal none;
 /// - and, for a store that can be opened again, all of it survives a
 ///   restart.
@@ -239,7 +271,9 @@ const CASES: [(&str, Case); 33] = cases![
 /// says neither.
 ///
 /// No call is given a clock reading, so a case that needs something to run
-/// out makes it with a lifetime of 25 ms and waits 75 ms on tokio's timer.
+/// out makes it with a lifetime of 25 ms and waits 75 ms on tokio's timer. One
+/// that needs a second call within that time tries longer lifetimes, up to
+/// 1.6 s, on a store too slow for it.
 /// Run the contract on a tokio runtime whose timer is not paused, against a
 /// store whose clock moves with real time and keeps more than whole
 /// seconds.

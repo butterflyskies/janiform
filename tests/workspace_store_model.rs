@@ -6,8 +6,10 @@
 //! `tests/common/workspace_model.rs`, which each backend calls once.
 //!
 //! The recorded mutants (ADR-0003, tier 1) are the faults of the reference
-//! store in `tests/common/workspaces.rs` that break a rule the model has:
-//! each is seen to disagree on every run.
+//! store in `tests/common/workspaces.rs` that are listed in `MUTANTS`: each
+//! is seen to disagree on every run. Other faults there break a rule the
+//! model has too, and are held by the contract suite alone: random calls come
+//! to some of them too seldom.
 #![cfg(feature = "workspaces")]
 
 use std::sync::Arc;
@@ -25,7 +27,7 @@ mod reference;
 use reference::{Fault, Reference};
 use workspace_model::{agrees_with_the_model, Step};
 
-/// The faults that break a rule the model has.
+/// The faults this test has to catch.
 const MUTANTS: [Fault; 27] = [
     Fault::DeleteKeepsInvitations,
     Fault::LastManagerRemoved,

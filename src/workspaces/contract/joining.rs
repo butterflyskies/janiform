@@ -369,12 +369,15 @@ pub(super) async fn workspace_offer_replaces_the_one_waiting([a, b]: Handles) ->
         fresh.clone(),
         "elsewhere"
     );
+    let over = INVITATION_LIFETIME + Duration::from_nanos(1);
+    let got = call!(b.make_offer(offer("over", &work, "bob", over), by("alice")));
+    ensure_eq!(got, OfferPut::TooLong, "an offer for more than seven days");
     ensure_eq!(
         put("second", &work, "bob").await?,
         OfferPut::Offered {
             replaced: Some(OfferId::new("first"))
         },
-        "a second offer to the same person from one workspace"
+        "a second offer to the same person from one workspace, after one was refused as too long"
     );
     let mut waiting: Vec<_> = roster(&*a, &work)
         .await?
@@ -434,6 +437,12 @@ pub(super) async fn workspace_join_runs_out([a, b]: Handles) -> Outcome {
     ensure!(
         seen.invitations.len() == 1 && seen.offers.len() == 1,
         "what waits once the rest ran out: {seen:?}"
+    );
+    let got = call!(b.make_offer(offer("late", &work, "short", LIVE), by("alice")));
+    ensure_eq!(
+        got,
+        OfferPut::Offered { replaced: None },
+        "an offer to someone whose last one ran out"
     );
     Ok(())
 }
@@ -584,6 +593,13 @@ pub(super) async fn workspace_join_never_changes_a_member([a, b]: Handles) -> Ou
             Some(bob),
             "a member who accepted {way:?}"
         );
+        // Removing Bob ends his offer, so whether it was spent is read first.
+        let seen = roster(&*b, &work).await?;
+        let waiting = match way {
+            Way::Invitation => seen.invitations.len(),
+            Way::Offer => seen.offers.len(),
+        };
+        ensure_eq!(waiting, 1, "{way:?} that waits once a member accepted it");
         ensure!(
             lose(&*a, Loss::Removed, &work, "bob", "alice").await?,
             "Bob is no manager, and can't be removed"
@@ -719,5 +735,78 @@ pub(super) async fn workspace_join_keeps_a_blocked_person_out([a, b]: Handles) -
     block(&*a, &work, "eve").await?;
     let got = make(&*b, Way::Offer, "to-eve", &work, "eve", LIVE, by("alice")).await?;
     ensure_eq!(got, Put::Blocked, "an offer to someone blocked");
+    Ok(())
+}
+
+pub(super) async fn workspace_first_refusal_is_answered([a, b]: Handles) -> Outcome {
+    let work = alices(&*a, "work").await?;
+    let got = call!(b.create(new_workspace("work", "bob"), by("bob")));
+    ensure_eq!(got, WorkspaceCreate::IdTaken, "an id and a name both taken");
+    let got = call!(b.create(new_workspace("work", "alice"), by("mallory")));
+    ensure_eq!(
+        got,
+        WorkspaceCreate::NotTheActor,
+        "Mallory makes one for Alice under an id that is taken"
+    );
+
+    let over = INVITATION_LIFETIME + Duration::from_nanos(1);
+    for (at, want) in [
+        (&id("never-made"), Put::NoWorkspace),
+        (&work, Put::MakerCannotManage),
+    ] {
+        for way in WAYS {
+            let got = make(&*b, way, "over", at, "dave", over, by("mallory")).await?;
+            ensure_eq!(
+                got,
+                want.clone(),
+                "a stranger's {way:?} to {at:?} for more than seven days"
+            );
+        }
+    }
+
+    let carol = member("carol", MemberKind::Person, managing("admin"));
+    add(&*a, &work, carol).await?;
+    for way in WAYS {
+        made(&*a, way, "carols", &work, "bob", by("carol")).await?;
+        let got = make(&*b, way, "carols", &work, "dave", over, by("alice")).await?;
+        ensure_eq!(
+            got,
+            Put::TooLong,
+            "{way:?} for more than seven days, under an id that is held"
+        );
+    }
+    let bob = member("bob", MemberKind::Person, role("reader"));
+    add(&*a, &work, bob.clone()).await?;
+    block(&*a, &work, "bob").await?;
+    let got = call!(b.add_member(work.clone(), bob, HOST));
+    ensure_eq!(got, MemberAdd::Blocked, "the host adds a blocked member");
+    let got = make(&*b, Way::Offer, "carols", &work, "bob", LIVE, by("alice")).await?;
+    ensure_eq!(
+        got,
+        Put::Exists,
+        "an offer to someone blocked, under an id that is held"
+    );
+    let got = make(&*b, Way::Offer, "new", &work, "bob", LIVE, by("alice")).await?;
+    ensure_eq!(got, Put::Blocked, "an offer to a blocked member");
+    for way in WAYS {
+        let got = accept(&*b, way, "carols", "bob").await?;
+        ensure_eq!(
+            got,
+            WorkspaceJoin::Blocked,
+            "a blocked member accepts {way:?}"
+        );
+    }
+    ensure!(
+        lose(&*a, Loss::Demoted, &work, "carol", "alice").await?,
+        "Carol is not the last manager, and stays one"
+    );
+    for way in WAYS {
+        let got = accept(&*b, way, "carols", "bob").await?;
+        ensure_eq!(
+            got,
+            WorkspaceJoin::MakerCannotManage,
+            "a blocked member accepts {way:?} whose maker was demoted"
+        );
+    }
     Ok(())
 }

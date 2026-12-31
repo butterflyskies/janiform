@@ -29,7 +29,13 @@ const RESTART: &str = "workspace_restart";
 
 /// Each fault, and the cases it fails, in the order run.
 const MUTANTS: &[(Fault, &[&str])] = &[
-    (Fault::MadeForAnyone, &["workspace_made_with_its_manager"]),
+    (
+        Fault::MadeForAnyone,
+        &[
+            "workspace_made_with_its_manager",
+            "workspace_first_refusal_is_answered",
+        ],
+    ),
     (
         Fault::NameFreedByDelete,
         &["workspace_name_and_id_given_once"],
@@ -161,7 +167,10 @@ const MUTANTS: &[(Fault, &[&str])] = &[
     ),
     (
         Fault::BlockedKeepsYes,
-        &["workspace_block_beats_everything"],
+        &[
+            "workspace_block_beats_everything",
+            "workspace_race_yes_while_access_ends",
+        ],
     ),
     (Fault::HostSaysYes, &["workspace_yes_is_apart_from_access"]),
     (
@@ -169,7 +178,12 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         &[
             "workspace_block_beats_everything",
             "workspace_yes_ends_with_the_last_way_in",
+            "workspace_race_yes_while_access_ends",
         ],
+    ),
+    (
+        Fault::WayInCheckedApart,
+        &["workspace_race_yes_while_access_ends"],
     ),
     (
         Fault::YesShowsEverywhere,
@@ -190,6 +204,7 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         Fault::SpentInTwoSteps,
         &[
             "workspace_race_one_place_taken_twice",
+            "workspace_race_one_guest_comes_in_twice",
             "workspace_race_maker_loses_manage",
         ],
     ),
@@ -197,6 +212,7 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         Fault::MakerCheckedOnlyWhenMade,
         &[
             "workspace_join_needs_its_maker",
+            "workspace_first_refusal_is_answered",
             "workspace_race_maker_loses_manage",
         ],
     ),
@@ -205,11 +221,20 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         &["workspace_race_maker_loses_manage"],
     ),
     (
+        Fault::MemberCheckedApart,
+        &["workspace_race_one_guest_comes_in_twice"],
+    ),
+    (
+        Fault::AddedMemberCheckedApart,
+        &["workspace_race_one_guest_comes_in_twice"],
+    ),
+    (
         Fault::AnyoneInvites,
         &[
             "workspace_is_apart_from_another",
             "workspace_namesake_is_someone_else",
             "workspace_join_needs_its_maker",
+            "workspace_first_refusal_is_answered",
             "workspace_history_leaves_out_refusals",
         ],
     ),
@@ -222,6 +247,7 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         &[
             "workspace_join_never_changes_a_member",
             "workspace_history_leaves_out_refusals",
+            "workspace_race_one_guest_comes_in_twice",
             "workspace_race_removed_while_accepting",
         ],
     ),
@@ -229,8 +255,33 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         Fault::BlockedJoins,
         &[
             "workspace_join_keeps_a_blocked_person_out",
+            "workspace_first_refusal_is_answered",
             "workspace_history_leaves_out_refusals",
         ],
+    ),
+    (
+        Fault::CreateLooksAtNameFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::AddLooksAtMemberFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::AcceptLooksAtMemberFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::AcceptLooksAtBlockFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::InviteLooksAtLifetimeFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::OfferLooksAtBlockFirst,
+        &["workspace_first_refusal_is_answered"],
     ),
     (
         Fault::OfferIsForAnyone,
@@ -244,7 +295,17 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         &[
             "workspace_offer_replaces_the_one_waiting",
             "workspace_history_of_every_change",
+            "workspace_race_two_offers_to_one_person",
         ],
+    ),
+    (Fault::DeadOfferReplaced, &["workspace_join_runs_out"]),
+    (
+        Fault::RefusedOfferReplaces,
+        &["workspace_offer_replaces_the_one_waiting"],
+    ),
+    (
+        Fault::MemberSpendsOffer,
+        &["workspace_join_never_changes_a_member"],
     ),
     (
         Fault::OfferOutlivesRemoval,
@@ -277,32 +338,76 @@ const MUTANTS: &[(Fault, &[&str])] = &[
     (
         Fault::AnyLifetime,
         &[
+            "workspace_offer_replaces_the_one_waiting",
             "workspace_join_runs_out",
+            "workspace_first_refusal_is_answered",
             "workspace_history_leaves_out_refusals",
         ],
     ),
     (
         Fault::EveryoneIsThoseSeen,
-        &["workspace_generations_move_apart"],
+        &[
+            "workspace_generations_move_apart",
+            "workspace_event_acted_on_for_each_target",
+        ],
     ),
-    (Fault::FloorFalls, &["workspace_floors_only_rise"]),
+    (
+        Fault::FloorFalls,
+        &[
+            "workspace_floors_only_rise",
+            "workspace_race_two_changes_to_attributes",
+        ],
+    ),
+    (
+        Fault::FloorsRaisedAllOrNone,
+        &["workspace_floors_only_rise"],
+    ),
     (
         Fault::FloorMovesGeneration,
         &[
             "workspace_floors_only_rise",
-            "workspace_event_acted_on_once",
+            "workspace_race_two_changes_to_attributes",
         ],
     ),
     (
         Fault::OnlyLastEvent,
         &[
             "workspace_event_acted_on_once",
+            "workspace_event_acted_on_for_each_target",
             "workspace_event_receipt_runs_out",
+            "workspace_race_two_changes_to_attributes",
         ],
     ),
     (Fault::EventIdAlone, &["workspace_event_acted_on_once"]),
     (
+        Fault::ReceiptForAnyTarget,
+        &[
+            "workspace_namesake_is_someone_else",
+            "workspace_event_acted_on_for_each_target",
+        ],
+    ),
+    (
+        Fault::ReceiptIssuerIgnored,
+        &["workspace_namesake_is_someone_else"],
+    ),
+    (
+        Fault::EveryonesReceiptIsAPersons,
+        &["workspace_event_acted_on_for_each_target"],
+    ),
+    (
+        Fault::APersonsReceiptIsEveryones,
+        &["workspace_event_acted_on_for_each_target"],
+    ),
+    (
+        Fault::EveryoneIsTheNamelessPerson,
+        &["workspace_event_acted_on_for_each_target"],
+    ),
+    (
         Fault::ReceiptNeverRunsOut,
+        &["workspace_event_receipt_runs_out"],
+    ),
+    (
+        Fault::RepeatRenewsReceipt,
         &["workspace_event_receipt_runs_out"],
     ),
     (
@@ -311,7 +416,70 @@ const MUTANTS: &[(Fault, &[&str])] = &[
     ),
     (
         Fault::ReceiptAfterChange,
-        &["workspace_event_receipt_with_its_change"],
+        &[
+            "workspace_event_receipt_with_its_change",
+            "workspace_race_event_delivered_twice",
+        ],
+    ),
+    (
+        Fault::ReceiptCheckedApart,
+        &["workspace_race_event_delivered_twice"],
+    ),
+    (
+        Fault::GenerationReadApart,
+        &["workspace_race_two_changes_to_attributes"],
+    ),
+    (
+        Fault::EveryonesGenerationReadApart,
+        &["workspace_race_two_changes_to_attributes"],
+    ),
+    (
+        Fault::FloorsReadApart,
+        &["workspace_race_two_changes_to_attributes"],
+    ),
+    (
+        Fault::FloorWritesGenerationBack,
+        &["workspace_race_two_changes_to_attributes"],
+    ),
+    (
+        Fault::ReceiptsWrittenBack,
+        &["workspace_race_two_changes_to_attributes"],
+    ),
+    (
+        Fault::WaitingOfferReadApart,
+        &["workspace_race_two_offers_to_one_person"],
+    ),
+    (
+        Fault::ReceiptForLastPerson,
+        &["workspace_event_acted_on_for_each_target"],
+    ),
+    (
+        Fault::CreateLooksAtIdFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::InviteLooksAtMakerFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::InviteLooksAtIdFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::OfferLooksAtMakerFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::OfferLooksAtLifetimeFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::OfferLooksAtIdFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::OfferLooksAtMemberFirst,
+        &["workspace_first_refusal_is_answered"],
     ),
     (
         Fault::UnchangedRecorded,
@@ -448,12 +616,7 @@ forward! {
     freshness(who: WorkspacePerson) -> AttributeFreshness;
     move_generation(who: WorkspacePerson, event: Option<EventReceipt>) -> AttributesChange;
     move_everyones_generation(event: Option<EventReceipt>) -> AttributesChange;
-    raise_floors(
-        who: WorkspacePerson,
-        names: BTreeSet<AttributeName>,
-        revision: u64,
-        event: Option<EventReceipt>
-    ) -> AttributesChange;
+    raise_floors(who: WorkspacePerson, names: BTreeSet<AttributeName>, revision: u64) -> ();
 }
 
 fn handles(data: &Arc<dyn WorkspaceStore>) -> [Arc<dyn WorkspaceStore>; 2] {
