@@ -299,8 +299,8 @@ async fn a_damaged_foreign_or_invalid_export_is_refused_and_every_store_is_as_it
     let cases: Vec<(&str, Vec<u8>, DecodeError)> = vec![
         (
             "a newer version",
-            rewrite(&bytes, |h, _| h["version"] = json!(3)),
-            DecodeError::Version { version: 3 },
+            rewrite(&bytes, |h, _| h["version"] = json!(4)),
+            DecodeError::Version { version: 4 },
         ),
         (
             "another format",
@@ -952,7 +952,7 @@ async fn two_exports_of_one_state_at_one_now_are_the_same_bytes() {
     assert_eq!(one, two);
     let (header, body) = split(&one);
     assert_eq!(header["format"], json!("janiform-export"));
-    assert_eq!(header["version"], json!(2));
+    assert_eq!(header["version"], json!(3));
     assert_eq!(header["body_length"], json!(body.len()));
     assert_eq!(
         header["body_sha256"],

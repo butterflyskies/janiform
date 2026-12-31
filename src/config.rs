@@ -613,7 +613,8 @@ impl AuthorizationServerConfig {
     /// algorithm of the Current key it follows, and the first key of an
     /// empty store is ML-DSA-65 (D115). A host whose tokens are checked by a
     /// server without ML-DSA, or pass a proxy that refuses a header of the
-    /// size below, selects Ed25519.
+    /// size below, selects Ed25519, or RS256 for a server that knows neither
+    /// (RFC 9068, section 2.1, has every one support RS256).
     ///
     /// What each choice protects against, and what it costs:
     ///
@@ -622,16 +623,18 @@ impl AuthorizationServerConfig {
     /// | [`SigningAlgorithm::MlDsa65`] | yes | at least about 4.8 KB on every request, the `Authorization` header; a server that checks the tokens must support ML-DSA |
     /// | [`SigningAlgorithm::MlDsa87`] | yes, with a larger margin | at least about 6.6 KB, which some proxies refuse |
     /// | [`SigningAlgorithm::Ed25519`] | **no** | at least about 0.5 KB; older servers can check the tokens |
+    /// | [`SigningAlgorithm::Rs256`] | **no** | at least about 0.9 KB; nearly every server can check the tokens; a new key takes far longer to make, and the request that needs one waits for it |
     ///
     /// **The token grows with its scopes**, and those sizes are for a scope
     /// of a few bytes. With 64 workspace scopes, `workspace:000:notes:read`
     /// to `workspace:063:notes:read` (1,599 bytes), the header line is 6,933
     /// bytes with ML-DSA-65, which nginx accepts by default, and 8,691 with
     /// ML-DSA-87, which it refuses with 400. That was tested with nginx
-    /// 1.28.3 on its defaults, over loopback; test the proxies you run. To
-    /// measure your own without logging a token, log only this number where
-    /// the request is sent: `"Authorization: Bearer ".len() + token.len() +
-    /// 2`. A request a proxy refuses never reaches janiform's logs.
+    /// 1.28.3 on its defaults, over loopback; test the proxies you run.
+    /// RS256's line is always 426 bytes longer than Ed25519's. To measure
+    /// your own without logging a token, log only this number where the
+    /// request is sent: `"Authorization: Bearer ".len() + token.len() + 2`.
+    /// A request a proxy refuses never reaches janiform's logs.
     ///
     /// **A change can take two rotations to reach the Current key.** A
     /// rotation promotes the Next key whatever its algorithm, so a Next key
@@ -658,7 +661,12 @@ impl AuthorizationServerConfig {
     /// read each key's algorithm ([`SigningKey::algorithm`]), not this
     /// setting. While instances of both kinds share a store whose ring is
     /// still empty, select Ed25519 until every one is upgraded, or the first
-    /// upgraded one to issue writes an ML-DSA key.
+    /// upgraded one to issue writes an ML-DSA key. The same holds for RS256
+    /// and a janiform that knows only Ed25519 and ML-DSA, 0.1.1 included
+    /// (D124): upgrade every instance before selecting it.
+    ///
+    /// **An RS256 key is generated on tokio's blocking pool** (D125), so the
+    /// handle must be used inside a tokio runtime.
     ///
     /// Instances that select differently share one ring all the same: each
     /// signs with whichever key is Current.

@@ -30,6 +30,7 @@ The algorithms you can choose (`SigningAlgorithm`):
 | `MlDsa65` | yes | at least about 4.8 KB |
 | `MlDsa87` | yes, with a larger margin | at least about 6.6 KB |
 | `Ed25519` | no | at least about 0.5 KB |
+| `Rs256` | no | at least about 0.9 KB |
 
 The header grows with the token's scopes. There are
 [measured sizes](authorization-server.md#signing-keys-and-rotation) for

@@ -56,8 +56,7 @@ New here? Start with the [README](../README.md).
   - [0012](adr/0012-host-supplied-authorization-server-stores.md):
     authorization-server state lives behind host-supplied stores.
   - [0013](adr/0013-access-token-format-and-audience.md): issued
-    access tokens are RFC 9068 JWTs for exactly one resource. RS256,
-    which that profile requires support for, is still missing (#258).
+    access tokens are RFC 9068 JWTs for exactly one resource.
   - [0014](adr/0014-signing-key-rotation.md): signing keys rotated
     through the key store with overlap. ADR-0027 replaces its choice of
     Ed25519 only.
@@ -94,7 +93,8 @@ New here? Start with the [README](../README.md).
     clients that use `private_key_jwt`, is built.
   - [0027](adr/0027-signature-algorithms.md): more than one
     signature algorithm for janiform's own tokens, with ML-DSA-65 as the
-    default for the first key of an empty store.
+    default for the first key of an empty store, and RS256 for servers that
+    can check nothing else.
   - [0028](adr/0028-outbound-hybrid-tls.md): hybrid key exchange
     for the TLS connections janiform opens, preferred by default, with a
     strict mode for HTTPS.

@@ -54,11 +54,12 @@
 //! reopen loses the ring: it fails `key_ring_restart` and no other case.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use super::{
-    CompareAndSet, KeyRing, KeyState, KeyStoreError, SigningAlgorithm, SigningKey, SigningKeyStore,
+    CompareAndSet, KeyRing, KeyState, KeyStoreError, PrivateKey, SigningAlgorithm, SigningKey,
+    SigningKeyStore,
 };
 use crate::grants::contract::{
     join_all, ContractFailure, ContractRun, ContractStores, Reopen, Restart, RESTART_UNSAID,
@@ -206,11 +207,13 @@ fn at(secs: u64, nanos: u32) -> SystemTime {
 }
 
 /// A ring at `generation` whose Current key's seed is all `seed`: with a
-/// Next key and a Retired one when `full`. Every instant has
+/// Next key and two Retired ones when `full`. Every instant has
 /// nanoseconds, so a store that keeps less than a `SystemTime` holds
-/// answers another ring, and the Retired key is an ML-DSA one, whose stored
-/// form has other members than an Ed25519 key's (ADR-0027 D117), so a store
-/// that keeps only the members it knows does too, or answers none.
+/// answers another ring. The Retired keys are an ML-DSA and an RS256 one,
+/// whose stored forms have other members than an Ed25519 key's (ADR-0027
+/// D117, D124), the last about 2.4 KB long, so a store that keeps only the
+/// members it knows, or less of one than it is given, does too, or answers
+/// none.
 fn ring(generation: u64, seed: u8, full: bool) -> KeyRing {
     let mut keys = vec![SigningKey::new(
         [seed; 32],
@@ -225,14 +228,28 @@ fn ring(generation: u64, seed: u8, full: bool) -> KeyRing {
             at(3, 1),
             KeyState::Next,
         ));
-        keys.push(SigningKey::with_algorithm(
-            SigningAlgorithm::MlDsa65,
-            [seed.wrapping_add(2); 32],
+        keys.push(SigningKey::from_private(
+            PrivateKey::MlDsa65([seed.wrapping_add(2); 32]),
             at(0, 999_999_999),
             KeyState::Retired { at: at(4, 5) },
         ));
+        keys.push(SigningKey::from_private(
+            rs256_key(),
+            at(0, 1),
+            KeyState::Retired { at: at(4, 6) },
+        ));
     }
-    KeyRing::checked(generation, keys).expect("one Current, at most one Next, distinct seeds")
+    KeyRing::checked(generation, keys).expect("one Current, at most one Next, distinct keys")
+}
+
+/// The contract's one RS256 key, the same in every ring: generated at its
+/// first use, since janiform's source holds no private key.
+fn rs256_key() -> PrivateKey {
+    static KEY: OnceLock<PrivateKey> = OnceLock::new();
+    KEY.get_or_init(|| {
+        PrivateKey::generate(SigningAlgorithm::Rs256).expect("aws-lc-rs generates an RSA key")
+    })
+    .clone()
 }
 
 /// A store never written loads the empty ring, generation 0, through
@@ -272,7 +289,7 @@ async fn key_ring_replaced_at_its_generation([a, b]: [Arc<dyn SigningKeyStore>; 
     let read = load(&*a).await?;
     ensure!(
         read == second,
-        "a ring of three keys, loaded through the other handle: {read:?}, not {second:?}"
+        "a ring of four keys, loaded through the other handle: {read:?}, not {second:?}"
     );
     Ok(())
 }

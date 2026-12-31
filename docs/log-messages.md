@@ -131,7 +131,7 @@ person present. They appear only if your app issues its own access tokens.
 |---|---|---|
 | `key_store` | In `reason`: the signing key store failed. A `signing key store failed` line comes just before | See [When a store fails](#when-a-store-fails) |
 | `the key ring could not be updated within` | The log goes on with `8 attempts`. Each try to read or change the signing keys was lost to another copy, or took more than 30 seconds | If it repeats, look for a slow key store |
-| `the random number generator failed` | The operating system could not supply random numbers for a new key. More text follows | Check the machine |
+| `no signing key could be made` | The operating system could not supply random numbers for a new key, or the generation of an RSA key failed. More text follows | Check the machine |
 | `the host clock reads before 1970` | The machine's clock is wrong | Correct the clock |
 | `the token expired before it could be answered` | The key store took longer than the token lives, the clock moved forward, or the SPIFFE credential the client used ran out | If it repeats, check the clock and the speed of the key store |
 | `the resource is not configured` | A check that passed earlier failed here. The same is true of `a scope is not declared`, `the upstream issuer is not configured` and `an identifier is empty` | Report it to Janiform's maintainers |

@@ -10,11 +10,13 @@ ignore = [
     # Marvin attack (timing side channel) in the `rsa` crate, pulled in by
     # openidconnect for RS256 ID-token signatures. The attack recovers a
     # private key from the timing of decryption or signing with it. janiform
-    # holds no RSA private key: it only verifies provider signatures with
-    # public keys, which the advisory does not affect. No fixed `rsa`
-    # release exists; drop this once one does. Review again by 2027-04-17
-    # even if nothing has changed.
-    { id = "RUSTSEC-2023-0071", reason = "janiform only verifies RSA signatures with public keys; no private-key operations" },
+    # gives this crate public keys alone, to verify provider signatures,
+    # which the advisory does not affect. Its own RS256 signing keys are
+    # made, read and used by aws-lc-rs, never by this crate (ADR-0027 D124);
+    # only the tests give it a private key. No fixed `rsa` release exists;
+    # drop this once one does. Review again by 2027-04-17 even if nothing
+    # has changed.
+    { id = "RUSTSEC-2023-0071", reason = "janiform uses the rsa crate only to verify signatures with public keys; its own RSA private keys are used by aws-lc-rs alone" },
     # `chrono` is unmaintained, all versions (an unmaintained notice, not a
     # vulnerability). openidconnect, oauth2 and cedar-policy-core depend on
     # it, and janiform's own uses are openidconnect's API (`set_time_fn`

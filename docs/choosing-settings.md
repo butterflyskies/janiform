@@ -60,9 +60,12 @@ If either is a problem, choose Ed25519 with
 token is issued if you can: a later change can take two key rotations to
 reach the key that signs.
 
+If a server can't check Ed25519 either, choose RS256 the same way. Neither
+resists a quantum computer.
+
 If your store already has only Ed25519 keys, nothing changes until you
-choose ML-DSA. Before you do, upgrade every copy of your app. An older one
-can't read the store once an ML-DSA key is in it.
+choose another. Before you choose ML-DSA or RS256, upgrade every copy of your
+app. An older one can't read the store once such a key is in it.
 [ADR-0027](adr/0027-signature-algorithms.md) has the steps, both ways.
 
 ## How strict should outgoing connections be?

@@ -39,7 +39,7 @@ use proptest::test_runner::TestRunner;
 use serde_json::{json, Map, Value};
 
 use super::oracle;
-use super::ring_model::{server_selecting, TestStore};
+use super::ring_model::{seeded, server_selecting, TestStore};
 use super::{Holder, IssueError, TokenRequest};
 use crate::bearer::{Bearer, Refusal};
 use crate::clock::{Clock, ManualClock};
@@ -341,6 +341,7 @@ async fn the_oracle_refuses_a_token_signed_by_an_unpublished_key_or_for_another_
         (SigningAlgorithm::Ed25519, "x"),
         (SigningAlgorithm::MlDsa65, "pub"),
         (SigningAlgorithm::MlDsa87, "pub"),
+        (SigningAlgorithm::Rs256, "n"),
     ] {
         let store = Arc::new(TestStore::default());
         let s = server_selecting(Some(algorithm), store.clone());
@@ -406,9 +407,9 @@ async fn a_paused_signer_signs_from_its_snapshot_within_the_budget_and_rereads_p
                     ring = if compromised {
                         let leaked: Vec<String> =
                             ring.keys().iter().map(|k| k.kid().to_string()).collect();
-                        crate::keys::drop_compromised(&ring, &leaked, now, &r, || Ok::<_, ()>(seed))
+                        crate::keys::drop_compromised(&ring, &leaked, now, &r, seeded(seed))
                     } else {
-                        crate::keys::rotate_away(&ring, &from, now, &r, || Ok::<_, ()>(seed))
+                        crate::keys::rotate_away(&ring, &from, now, &r, seeded(seed))
                     }
                     .unwrap()
                     .unwrap();
@@ -573,6 +574,10 @@ async fn one_reading_decides_whether_a_token_is_answered_and_for_how_long() {
             step,
         });
         let s = server(Arc::new(TestStore::default()));
+        let from = SystemTime::UNIX_EPOCH + Duration::from_secs(T0);
+        // The key is made first: making one reads the clock again.
+        let still: Arc<dyn Clock> = Arc::new(ManualClock::new(from));
+        s.signing_ring(&still).await.unwrap();
         let req = TokenRequest {
             holder: Holder::Client { expires_by: None },
             client_id: "nightly-indexer".into(),
@@ -580,7 +585,6 @@ async fn one_reading_decides_whether_a_token_is_answered_and_for_how_long() {
             scope: vec![],
             generation: 0,
         };
-        let from = SystemTime::UNIX_EPOCH + Duration::from_secs(T0);
         let got = s.issue(&req, &clock, from).await;
         match want {
             Some(left) => assert_eq!(got.unwrap().expires_in, left, "{step:?}"),

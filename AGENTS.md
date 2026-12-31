@@ -446,8 +446,8 @@ See ADR-0026 for rollout, refresh and replay ordering.
     first: it is the ring's key with the token's `kid`, which must be
     there, and the token's `alg` must be one that key accepts, `EdDSA` or
     `Ed25519` for an Ed25519 key, its algorithm's own name for an ML-DSA
-    one (ADR-0027). A token whose `alg` no key of janiform's
-    accepts is refused before the key store is read (`verify_own` in
+    one, `RS256` alone for an RSA one (ADR-0027). A token whose `alg` no key
+    of janiform's accepts is refused before the key store is read (`verify_own` in
     `src/bearer.rs`; `SigningAlgorithm` in `src/keys.rs`;
     `src/issuer/round_trip.rs`, `src/issuer/algorithms.rs`). Then `iss`
     equals the configured
@@ -533,13 +533,19 @@ src/clock.rs      Clock trait (now, monotonic), SystemClock (default), ManualClo
                   (set moves the wall time only; advance moves both)
 src/scopes.rs     Scope, Scopes (new, satisfies, effective), DefaultScopes, ScopeError
                   (ADR-0015)
-src/keys.rs       SigningAlgorithm (Ed25519, ML-DSA-65, ML-DSA-87), PublicKey
+src/keys.rs       SigningAlgorithm (Ed25519, ML-DSA-65, ML-DSA-87, RS256), PublicKey
                   (crate-private: a ring key's public half, which verifies), KeyRing,
                   SigningKey and its stored form, KeyState,
                   SigningKeyStore, MemorySigningKeyStore,
                   CompareAndSet, KeyStoreError; lazy rotation (plan), the host's
                   rotation (rotate_away), the PKCS#8 wrapper and RFC 7638 key ids
                   (ADR-0012, ADR-0014, ADR-0027)
+                  src/keys/rs256.rs: RSA keys, 3,072 bits and through aws-lc-rs
+                  alone (D123, D124)
+src/key_maker.rs  KeyMaker: a handle's new private keys; an RSA one is generated on
+                  tokio's blocking pool, shared by the callers that wait and kept
+                  for the next when they give up; it tells which keys may have
+                  been begun before a compromise rotation (ADR-0027 D125)
 src/issuer.rs     AuthorizationServer: config checks, the signer's ring read with the
                   30 s budget, rotate, crate-internal issue (D26), the RFC 8414
                   metadata as a value, SigningKeyError;
@@ -942,8 +948,7 @@ cargo deny check                                      # advisories, bans, licens
   `## Unreleased` in `CHANGELOG.md`, under `### Added`, or `### Breaks` with
   what a host has to change ("Each release lists what it adds, and under
   **Breaks** what a host that built against the previous release has to
-  change"). Until `0.1.0` is on crates.io, the entry goes under
-  `## 0.1.0` instead.
+  change").
 - **Keep `new()` stable** (Recommendation, from the pattern in §3.1 and
   ADR-0004's rejected "every host would have to supply one"). Add optional
   settings as defaulted `with_*` builders rather than new parameters to
@@ -979,7 +984,8 @@ cargo deny check                                      # advisories, bans, licens
   features only: `sync` for the key refresh mutex (ADR-0008) and the
   key set owners' ask and answer, `time` for the revocation list's poll
   (#71), `rt` for the task a provider's key set is fetched in (ADR-0008),
-  the task each reload of janiform's own ring runs in (#50, a stopgap)
+  the task each reload of janiform's own ring runs in (#50, a stopgap),
+  to generate an RSA signing key on the blocking pool (ADR-0027 D125)
   and, once built, to spawn and abort the key set owners that the host
   starts and stops (ADR-0018). `tokio` already reaches hosts through `reqwest`,
   and axum's `tokio` feature
