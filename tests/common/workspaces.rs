@@ -1,8 +1,8 @@
 //! A workspace store written from the `WorkspaceStore` trait's doc alone,
 //! with one rule broken at a time (`Fault`): the recorded mutants (ADR-0003,
 //! tier 1) of the store's contract suite
-//! (`tests/workspace_store_contract.rs`) and of its model oracle
-//! (`tests/workspace_store_model.rs`).
+//! (`tests/workspace_store_contract.rs`) and, for those it lists, of its
+//! model oracle (`tests/workspace_store_model.rs`).
 //!
 //! Every write is a function on the whole `World`. A fault that splits a
 //! call in two runs it on a copy, lets another call in, and then forces the

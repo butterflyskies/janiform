@@ -173,8 +173,9 @@ pub enum WorkspaceJoin {
     /// spent.
     Joined(Workspace),
     /// None waits: it was never made, or it was used, withdrawn, declined
-    /// or replaced, or it ran out, or its workspace was deleted. An offer
-    /// made to someone else answers this too.
+    /// or replaced, or it ran out, or its workspace was deleted, or, for an
+    /// offer, its person was removed. An offer made to someone else answers
+    /// this too.
     Gone,
     /// Whoever made it can't manage the workspace now. It is not spent.
     MakerCannotManage,

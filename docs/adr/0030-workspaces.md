@@ -456,8 +456,11 @@ value, or is a set that holds it, and gives roles. What those roles may do is
 still for the app's policies (D129). Alice picks from a list, and never writes
 code that decides for others.
 
-**Decision for review: a rule can't give `Manage`.** Recommended for the first
-version: whoever manages is named. An invitation is worth no more than the person
+**Decided, in the store's contract: a rule can't give `Manage`.**
+`WorkspaceStore::set_rule` refuses such a rule with `RuleSet::GivesManage`, and
+the case `workspace_rule_never_gives_manage` holds every store to it
+([#356](https://forgejo.svc.echoes/lacuna/janiform/issues/356)). Whoever manages
+is named. An invitation is worth no more than the person
 who made it (D133), and that is checked when Bob accepts, in the same step that
 adds him. If Alice could manage only through her team, that step would need the
 directory's answer about Alice, who may be offline. Named managers keep the
