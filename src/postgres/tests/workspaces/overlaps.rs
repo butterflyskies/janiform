@@ -531,6 +531,64 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A new offer looks at two rows, the one with its id and the one that waits for
+/// the same person, and they can be in two workspaces. So can the two that an
+/// invitation looks at, by its id and by its digest. Each call locks the row
+/// with the lower key first, and holds neither while it waits for that one. So
+/// two calls that name each other's rows never wait for each other. The higher
+/// row went in first, so a scan that took them as it met them would lock it
+/// first. The store would run a deadlock's victim again and hide it.
+#[tokio::test]
+async fn pg_two_rows_a_new_id_meets_are_locked_in_key_order() {
+    for offers in [true, false] {
+        let site = Site::new().await;
+        site.make("w").await;
+        site.make("v").await;
+        let key = |id: &str| match offers {
+            true => offer_key(&OfferId::new(id)),
+            false => *InvitationDigest::of(id).as_bytes(),
+        };
+        let put = async |at: &str, id: &str, digest: &str, to: &str| {
+            if offers {
+                let put = site.store.make_offer(offer_in(at, offer(id, to)), HOST);
+                put.await.unwrap() != OfferPut::Exists
+            } else {
+                let new = NewInvitation {
+                    digest: InvitationDigest::of(digest),
+                    workspace: WorkspaceId::new(at),
+                    ..invitation(id, WEEK)
+                };
+                site.store.invite(new, HOST).await.unwrap() != InvitationPut::Exists
+            }
+        };
+        let mut ids = ["p", "q"];
+        ids.sort_by_key(|id| key(id));
+        let [low, high] = ids;
+        assert!(put("w", high, high, "bob").await);
+        assert!(put("v", low, low, "dan").await);
+        let (table, column) = match offers {
+            true => ("workspace_offers", "id_h"),
+            false => ("workspace_invitations", "digest"),
+        };
+        let lock = |id: &str| {
+            let key = hex(&key(id));
+            format!("SELECT 1 FROM $S.{table} WHERE {column} = '\\x{key}' FOR UPDATE NOWAIT")
+        };
+        for (at, id, digest, to) in [("w", low, high, "bob"), ("v", high, low, "dan")] {
+            let mut holder = Held::on(&site).await;
+            holder.run(&lock(low)).await;
+            let (new, ()) = tokio::join!(put(at, id, digest, to), async {
+                holder.is_waited_for_by(1).await;
+                let mut beside = Held::on(&site).await;
+                beside.run(&lock(high)).await;
+                beside.run("ROLLBACK").await;
+                holder.run("ROLLBACK").await;
+            });
+            assert!(!new, "offers: {offers}, in {at}");
+        }
+    }
+}
+
 /// Bob's generation moves, and then everyone's, while they are being read. To
 /// see the second without the first would be to see what never was. The reader
 /// is stopped between the two by a lock on the second table, which a read
