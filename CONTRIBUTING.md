@@ -154,8 +154,7 @@ pinned by example tests. See `tests/session_model.rs` and
   in [`CHANGELOG.md`](CHANGELOG.md), under `### Added` for new behaviour or
   `### Breaks` for anything a host built against the previous release has
   to change. Write the entry for a host author: what they can now do, or
-  what they must change. Until `0.1.0` is on crates.io, the entry goes
-  under `## 0.1.0` instead.
+  what they must change.
 
 The maintainer reviews pull requests and merges them. Expect review
 comments to be addressed with further commits on the same branch.
@@ -164,10 +163,11 @@ comments to be addressed with further commits on the same branch.
 
 Forgejo is the source of truth. Its mirror pushes release tags to
 `butterflyskies/janiform` on GitHub, where [release.yml](.github/workflows/release.yml)
-publishes to crates.io. Version `0.1.0` is already published. Do not
-recreate its tag or try to publish it again.
+publishes to crates.io. A published version stays published: never move or
+recreate its tag, or try to publish it again. (`v0.1.0` was tagged after
+`0.1.0` was published by hand.)
 
-Before the next release, the owners set up both sides:
+Both sides are set up like this. If one has to be made again:
 
 1. Protect `main` and release tags on Forgejo and GitHub. Limit creation of
    `v*` tags to release maintainers on Forgejo and the mirror on GitHub.
@@ -186,6 +186,20 @@ in `Cargo.toml`, its lockfile and a nonempty `## X.Y.Z` section in the
 changelog. Preflight rejects notes over GitHub's 125,000-character limit
 before publishing to crates.io. After the reviewed change merges and CI
 passes, check that GitHub has the same commit on `main`.
+
+**Two people decide, and a third pushes the tag.**
+
+1. Two of the people who review pull requests here each comment on the
+   release's issue that this version ships, naming the commit by its full ID.
+   A different commit needs new votes.
+2. A release maintainer who isn't one of the two reads the issue for
+   objections, checks that `main` is that commit on both forges with CI
+   green, that the version and the changelog match, and that crates.io
+   doesn't have the version yet.
+3. They push a signed, annotated `vX.Y.Z` tag on that commit, with a link to
+   the issue in its message, and post the result there.
+
+If no release maintainer is around, an ordinary release waits.
 
 Creating the protected `vX.Y.Z` tag on that commit in Forgejo is the
 release decision. Match the manifest version exactly. The mirrored tag
@@ -208,7 +222,16 @@ If only the GitHub Release failed, use **Re-run failed jobs** on the same
 run, not **Re-run all jobs**. The job resumes a matching draft, adds only
 missing files and accepts an already complete release. If the notes, tag
 or assets disagree, investigate the mismatch rather than replacing files
-or moving the tag. If an interrupted upload left an empty `starter` asset,
+or moving the tag. A re-run uses the script at the tagged commit. If the
+fault is in the script, fix it on `main`, and have someone who can write to
+the GitHub repository run it once from a clean checkout of the fix, where the
+changelog's section has to be as it was tagged:
+
+```
+GITHUB_REF_NAME=vX.Y.Z GITHUB_SHA=<the tagged commit> python3 scripts/release.py
+```
+
+If an interrupted upload left an empty `starter` asset,
 verify the draft and remove only that incomplete upload before retrying.
 Check crates.io before retrying any failed publish:
 a version already published cannot be published again.
