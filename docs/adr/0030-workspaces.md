@@ -4,7 +4,10 @@
 ## Status
 
 Proposed for [#341](https://forgejo.svc.echoes/lacuna/janiform/issues/341).
-Nothing here is built, and every name in the code is provisional. Each choice
+The first step of the build order is built, behind the feature `workspaces`: the
+store trait, its memory store, its contract suite and the model (`src/workspaces.rs`,
+[#356](https://forgejo.svc.echoes/lacuna/janiform/issues/356)). Nothing else here
+is, and every other name in the code is provisional. Each choice
 still open is marked **Decision for review** and carries a recommendation. The
 maintainer has answered the four that were theirs: see "What the maintainer
 decided". The last answer added D138 to D140.

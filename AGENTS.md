@@ -647,6 +647,11 @@ src/pending.rs    PendingStore trait (put, take, bind, mark_stale, unmark_stale,
                   the dead) (ADR-0024 Q1, Q2, Q4)
                   src/pending/contract.rs: pending_store_contract,
                   PendingContractCaps
+src/workspaces.rs  the `workspaces` feature, off by default (ADR-0030): WorkspaceStore
+                  trait, each call one step on the store's clock; nothing uses it
+                  yet. src/workspaces/rows.rs: what it holds; answers.rs: what each
+                  call answers; memory.rs: MemoryWorkspaceStore; contract.rs:
+                  workspace_store_contract, its case files in contract/
 src/policy.rs     Policies (parse: strict validation, reserved Janiform namespace;
                   policy_source, schema_source), PolicyError, PolicyStore trait
                   (current, replace), PolicyStoreError, MemoryPolicyStore (ArcSwap;
@@ -686,7 +691,7 @@ docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (propose
                   ADR-0029 (proposed, #280: a service acts for a user by
                   token exchange, not built);
                   ADR-0030 (proposed, #341: workspaces, members and
-                  invitations, not built)
+                  invitations; its store trait and memory store built, #356)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),
                   no dependencies and none on janiform; tests/checked.rs runs it
@@ -700,6 +705,12 @@ models/pending/   janiform-pending-model, a workspace member: the checked model 
                   contract test fails too; src/sqlite/tests.rs and src/postgres.rs
                   run it on the SQLite and Postgres stores, on a ManualClock, over
                   fewer sequences
+models/workspaces/  janiform-workspace-model, a workspace member like the one above:
+                  the checked model of a workspace's members, blocks, invitations
+                  and offers (ADR-0030). agrees_with_the_model, in
+                  tests/common/workspace_model.rs, drives a WorkspaceStore against
+                  its Store; tests/workspace_store_model.rs runs it on the memory
+                  store and on the broken stores of tests/common/workspaces.rs
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI
@@ -710,7 +721,8 @@ CHANGELOG.md      public API changes, newest first, with a Breaks section
 ### 3.1 Public seams
 
 - **Host-supplied traits**: `SessionStore`, `AuditSink`, `OnAuditFailure`,
-  `Clock`, `PolicyStore`, `SigningKeyStore`, `GrantStore` and `PendingStore`. Janiform holds them as `Arc<dyn Trait>`, so
+  `Clock`, `PolicyStore`, `SigningKeyStore`, `GrantStore`, `PendingStore`
+  and, with the `workspaces` feature, `WorkspaceStore`. Janiform holds them as `Arc<dyn Trait>`, so
   they must stay dyn-compatible. Async methods return `BoxFut<'_, T>`, not `async fn`
   (`src/lib.rs` doc on `BoxFut`). `tests/dyn_compat.rs` "failing to compile
   is the failure". Every host trait is `Send + Sync + 'static`.
@@ -765,6 +777,9 @@ cargo deny check                                      # advisories, bans, licens
   --all-targets --no-default-features -- -D warnings`, and with
   `--no-default-features --features postgres` for the Postgres stores
   alone.
+- `WorkspaceStore` and its tests build only with `--features workspaces`
+  (ADR-0030 D137): without it their test files compile to nothing. They need
+  no service. Lint the feature too.
 - Without `JANIFORM_DEX_BIN`, the Dex-backed tests panic, and the message
   tells you how to set it (`tests/common/dex.rs`). `scripts/fetch-dex.sh`
   downloads a linux/amd64 Dex v2.41.1 layer by digest, checks the sha256
@@ -776,7 +791,8 @@ cargo deny check                                      # advisories, bans, licens
 - `cargo test` at the root runs janiform's tests only. The pending-row
   model (ADR-0024) is a second workspace member: `cargo test -p
   janiform-pending-model` runs it (about 15 seconds in a debug build),
-  and so does any command with `--workspace`, as CI's are.
+  and so does any command with `--workspace`, as CI's are. The workspace
+  model (ADR-0030) is a third, `janiform-workspace-model`.
 - **CI** (`.forgejo/workflows/ci.yml`) runs on every pull request and on
   pushes to `main`, using stable Rust: `cargo fmt --all -- --check`, then
   `cargo clippy --workspace --all-targets -- -D warnings`, then fetch Dex,
