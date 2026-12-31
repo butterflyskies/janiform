@@ -12,7 +12,7 @@ use http::{Request, StatusCode};
 use janiform::{
     require_principal, AuditMode, AuthorizationServerConfig, Config, Janiform, ManualClock,
     MemoryGrantStore, MemorySessionStore, MemorySigningKeyStore, ProtectedResource, ProviderConfig,
-    SigningAlgorithm::{self, Ed25519, MlDsa65},
+    SigningAlgorithm::{self, Ed25519, MlDsa65, Rs256},
     VerifiedPrincipal, DEFAULT_JWKS_REFETCH_INTERVAL,
 };
 use serde_json::{json, Value};
@@ -318,4 +318,27 @@ fn ed25519_to_ml_dsa() {
 #[test]
 fn ml_dsa_to_ed25519() {
     probe("ml_dsa_to_ed25519", MlDsa65, Ed25519, "ML-DSA-65", "EdDSA")
+}
+
+// Each RSA key here is one the issuer generates, and the server that checks
+// its tokens reads it with openidconnect, whose RSA is the `rsa` crate's.
+#[test]
+fn rs256_to_rs256() {
+    probe("rs256_to_rs256", Rs256, Rs256, "RS256", "RS256")
+}
+#[test]
+fn rs256_to_ed25519() {
+    probe("rs256_to_ed25519", Rs256, Ed25519, "RS256", "EdDSA")
+}
+#[test]
+fn ed25519_to_rs256() {
+    probe("ed25519_to_rs256", Ed25519, Rs256, "EdDSA", "RS256")
+}
+#[test]
+fn rs256_to_ml_dsa() {
+    probe("rs256_to_ml_dsa", Rs256, MlDsa65, "RS256", "ML-DSA-65")
+}
+#[test]
+fn ml_dsa_to_rs256() {
+    probe("ml_dsa_to_rs256", MlDsa65, Rs256, "ML-DSA-65", "RS256")
 }

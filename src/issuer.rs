@@ -13,9 +13,10 @@ use crate::clients::{Clients, SPIFFE_JWT};
 use crate::clock::Clock;
 use crate::config::{AuthorizationServerConfig, ConfigError, ProviderConfig};
 use crate::grants::{GrantStore, IssuanceBucket, IssuanceLimit, MemoryGrantStore};
+use crate::key_maker::KeyMaker;
 use crate::keys::{
-    drop_compromised, fresh_seed, plan, rotate_away, CompareAndSet, KeyRing, KeyStoreError,
-    Rotation, SigningKeyStore,
+    drop_compromised, plan, rotate_away, CompareAndSet, KeyRing, KeyStoreError, Rotation,
+    SigningKeyStore,
 };
 use crate::own_keys::OwnKeys;
 use crate::published_keys::PublishedKeys;
@@ -43,9 +44,9 @@ pub enum SigningKeyError {
     /// The key store failed.
     #[error(transparent)]
     Store(#[from] KeyStoreError),
-    /// The operating system's random number generator failed, so no key
-    /// could be made.
-    #[error("the random number generator failed")]
+    /// No key could be made: the random number generator failed, or the
+    /// generation of an RSA key did.
+    #[error("no signing key could be made")]
     Random(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// Every attempt lost a compare-and-set to another writer or overran
     /// the signing budget.
@@ -95,6 +96,8 @@ pub(crate) struct AuthorizationServer {
     pub(crate) config: AuthorizationServerConfig,
     pub(crate) scopes: Scopes,
     pub(crate) keys: Arc<dyn SigningKeyStore>,
+    /// Makes this handle's new signing keys.
+    pub(crate) maker: KeyMaker,
     /// The one configured upstream issuer, `ProviderConfig::issuer_url`: the
     /// only value a user token's `jf_idp` may carry (ADR-0017).
     pub(crate) upstream: String,
@@ -267,6 +270,7 @@ impl AuthorizationServer {
             config,
             scopes,
             keys,
+            maker: KeyMaker::default(),
             upstream: provider.issuer_url.clone(),
             own_keys,
             published,
@@ -383,8 +387,11 @@ impl AuthorizationServer {
     /// ring is read from the store, lazy rotation writes its change by
     /// compare-and-set, and a writer that loses uses the ring that won. An
     /// attempt that overran [`SIGNING_BUDGET`] is discarded and the ring
-    /// read again. A failed store call is logged by its operation
-    /// ([`key_store_failed`]).
+    /// read again: making an RSA key counts towards the budget, and a key
+    /// that took longer is written all the same, for the next attempt to
+    /// sign with. A new key is dated once it is made, so a Next key is
+    /// published for the whole lead. A failed store call is logged by its
+    /// operation ([`key_store_failed`]).
     pub(crate) async fn signing_ring(
         &self,
         clock: &Arc<dyn Clock>,
@@ -398,7 +405,19 @@ impl AuthorizationServer {
             // published by `/jwks`'s next answer (#45). Its age counts from
             // before the read.
             self.published.take(&ring, started);
-            let ring = match plan(&ring, now, &self.rotation(), seed)? {
+            // The plan is made again once the key it asks for is there.
+            let (mut made, mut planned_at) = (None, now);
+            let planned = loop {
+                let make = |a| made.take().ok_or(a);
+                match plan(&ring, planned_at, &self.rotation(), make) {
+                    Ok(planned) => break planned,
+                    Err(algorithm) => {
+                        made = Some(self.maker.make(algorithm).await?);
+                        planned_at = clock.now();
+                    }
+                }
+            };
+            let ring = match planned {
                 None => ring,
                 Some(next) => match self
                     .keys
@@ -431,9 +450,15 @@ impl AuthorizationServer {
     /// Rotates away from the key Current now, at once (ADR-0014). Routinely,
     /// the Next key, or a new key, becomes Current, and the old one is
     /// retired. When `compromised`, every key in the ring first read is
-    /// dropped, Retired ones too, since a compromise yields every seed in
-    /// the ring, and a new key becomes Current (#291). Returns the ring
-    /// written, or `None` when the ring had no key to rotate.
+    /// dropped, Retired ones too, since a compromise yields every private key
+    /// in the ring (#291), and a new key, begun after this call was, becomes
+    /// Current. A key this handle began before the call is dropped too, if
+    /// another call writes it meanwhile; once the maker no longer holds the
+    /// ids of all of those, so is every key it does not know. Returns the ring
+    /// written, or `None` when the ring had no key to rotate. With
+    /// `compromised` an empty ring gains a key if this handle ever began one:
+    /// a call that still waits for that key would otherwise write it, and now
+    /// conflicts.
     pub(crate) async fn rotate(
         &self,
         compromised: bool,
@@ -443,18 +468,40 @@ impl AuthorizationServer {
         // published key set (#45) and of this handle's validators' copy
         // (#304).
         let mut read_at = clock.monotonic();
+        // Before the read, so that a key begun earlier is either in the ring
+        // read or one the maker says may predate this.
+        let boundary = compromised.then(|| self.maker.forget());
         let first = self.keys.load().await?;
-        let Some(from) = first.current().map(|k| k.kid().to_string()) else {
-            return Ok(None);
+        let from = match first.current() {
+            Some(current) => current.kid().to_string(),
+            // Only a routine rotation reads the name.
+            None if compromised && self.maker.has_begun() => String::new(),
+            None => return Ok(None),
         };
         let leaked: Vec<String> = first.keys().iter().map(|k| k.kid().to_string()).collect();
         let mut ring = first;
         for _ in 0..MAX_ATTEMPTS {
-            let now = clock.now();
-            let planned = if compromised {
-                drop_compromised(&ring, &leaked, now, &self.rotation(), seed)?
-            } else {
-                rotate_away(&ring, &from, now, &self.rotation(), seed)?
+            let dropped: Option<Vec<String>> = boundary.map(|epoch| {
+                let kids = ring.keys().iter().map(|k| k.kid().to_string());
+                let earlier = kids.filter(|kid| self.maker.may_predate(epoch, kid));
+                leaked.iter().cloned().chain(earlier).collect()
+            });
+            let mut made = None;
+            let planned = loop {
+                // Read again once a key is made: until the ring is written
+                // the old key still signs, so a retirement dated before the
+                // making could end before a token signed during it.
+                let now = clock.now();
+                let make = |a| made.take().ok_or(a);
+                let planned = match &dropped {
+                    Some(_) if ring.keys().is_empty() => plan(&ring, now, &self.rotation(), make),
+                    Some(kids) => drop_compromised(&ring, kids, now, &self.rotation(), make),
+                    None => rotate_away(&ring, &from, now, &self.rotation(), make),
+                };
+                match planned {
+                    Ok(planned) => break planned,
+                    Err(algorithm) => made = Some(self.maker.make(algorithm).await?),
+                }
             };
             let Some(next) = planned else {
                 // Another rotation already moved off the key.
@@ -711,10 +758,6 @@ impl AuthorizationServer {
     }
 }
 
-fn seed() -> Result<[u8; 32], SigningKeyError> {
-    fresh_seed().map_err(|e| SigningKeyError::Random(Box::new(e)))
-}
-
 /// One second, in nanoseconds.
 const SECOND_NANOS: u128 = 1_000_000_000;
 
@@ -828,6 +871,8 @@ mod oracle;
 mod ring_model;
 #[cfg(test)]
 mod round_trip;
+#[cfg(test)]
+mod rs256;
 #[cfg(test)]
 mod verified_clients;
 #[cfg(test)]

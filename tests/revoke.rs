@@ -348,17 +348,23 @@ async fn an_own_token_that_names_ed25519_is_accepted_and_can_be_revoked() {
 }
 
 /// A signature algorithm by the `alg` janiform writes for it.
-const ALGS: [&str; 3] = ["EdDSA", "ML-DSA-65", "ML-DSA-87"];
+const ALGS: [&str; 4] = ["EdDSA", "ML-DSA-65", "ML-DSA-87", "RS256"];
 
-/// A key of `alg` made from `seed` as a store holds it, in `state`.
+/// A key of `alg` as a store holds it, in `state`: the one `seed` makes, or
+/// for RS256 the fixed key of that number.
 fn stored_key(alg: &str, seed: u8, state: Value) -> Value {
     let t = json!({ "secs_since_epoch": 1_700_000_000u64, "nanos_since_epoch": 0 });
     let mut key = json!({ "created_at": t, "state": state });
-    if alg == "EdDSA" {
-        key["seed"] = json!(b64(&[seed; 32]));
-    } else {
-        key["alg"] = json!(alg);
-        key["ml_dsa_seed"] = json!(b64(&[seed; 32]));
+    match alg {
+        "EdDSA" => key["seed"] = json!(b64(&[seed; 32])),
+        "RS256" => {
+            key["alg"] = json!(alg);
+            key["rsa_pkcs8"] = json!(b64(common::rs256::pkcs8(seed.into())));
+        }
+        _ => {
+            key["alg"] = json!(alg);
+            key["ml_dsa_seed"] = json!(b64(&[seed; 32]));
+        }
     }
     key
 }
@@ -410,7 +416,8 @@ async fn an_access_token_of_each_algorithm_is_refused_once_revoked() {
     }
 }
 
-/// A rotation from a key of one algorithm to one of another, each way: a
+/// A rotation from a key of one algorithm to one of another, each way, and
+/// from one RSA key to the next: a
 /// token the now Retired key signed is accepted until `/revoke` is given
 /// it, and refused from then on, while the new key's token is accepted.
 #[tokio::test]
@@ -422,6 +429,11 @@ async fn a_live_token_of_a_retired_key_is_revoked_across_a_rollover() {
         ("EdDSA", "ML-DSA-87"),
         ("ML-DSA-87", "EdDSA"),
         ("ML-DSA-65", "ML-DSA-87"),
+        ("RS256", "EdDSA"),
+        ("EdDSA", "RS256"),
+        ("RS256", "ML-DSA-65"),
+        ("ML-DSA-65", "RS256"),
+        ("RS256", "RS256"),
     ] {
         let keys = stored(from, Some(to)).await;
         let mut s = setup(Opts {

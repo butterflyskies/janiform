@@ -1,15 +1,16 @@
 //! The independent oracle for issued access tokens. It uses no JWT crate:
 //! the compact JWS is split and decoded here, its header and claims parsed
-//! with `serde_json`, and an EdDSA signature verified with `ring`'s
-//! Ed25519, not the ed25519-dalek code janiform signs with. An ML-DSA one
-//! is verified with `aws-lc-rs`, the library janiform signs with, since
-//! `ring` has no ML-DSA; what is independent there is the reading of the
-//! token and of the published key. The rules are RFC 9068 section 2.1 for
-//! the header and section 2.2 for the claims, written out below.
+//! with `serde_json`, and an EdDSA or RS256 signature verified with `ring`,
+//! not the ed25519-dalek and `aws-lc-rs` code janiform signs with. An
+//! ML-DSA one is verified with `aws-lc-rs`, the library janiform signs
+//! with, since `ring` has no ML-DSA; what is independent there is the
+//! reading of the token and of the published key. The rules are RFC 9068
+//! section 2.1 for the header and section 2.2 for the claims, written out
+//! below.
 
 use aws_lc_rs::signature::{ML_DSA_65, ML_DSA_87};
 use base64::Engine as _;
-use ring::signature::ED25519;
+use ring::signature::{ED25519, RSA_PKCS1_2048_8192_SHA256};
 use serde_json::{Map, Value};
 
 /// The claims of `token` if it passes, or why it does not:
@@ -19,11 +20,12 @@ use serde_json::{Map, Value};
 /// - RFC 9068 section 2.1: `typ` is `at+jwt`; `kid` is present and is
 ///   `expected_kid`, and names a published key;
 /// - RFC 8725 section 3.1 and ADR-0027 D118: `alg` is the one that key is
-///   published with, `EdDSA` for an `OKP` `Ed25519` key (RFC 8037), or
-///   `ML-DSA-65` or `ML-DSA-87` for an `AKP` key (RFC 9964);
+///   published with, `EdDSA` for an `OKP` `Ed25519` key (RFC 8037),
+///   `ML-DSA-65` or `ML-DSA-87` for an `AKP` key (RFC 9964), or `RS256` for
+///   an `RSA` key (RFC 7518);
 /// - the signature over `header.payload` verifies with that key's `x`, the
 ///   raw 32-byte public key, or its `pub`, 1,952 or 2,592 bytes (FIPS 204),
-///   under the empty context string;
+///   under the empty context string, or its `n`, 384 bytes, and `e`, 65,537;
 /// - RFC 9068 section 2.2: `iss` is a string equal to `issuer`; `exp` and
 ///   `iat` are NumericDates, here integers, with `exp` after `iat`; `aud`
 ///   is present, and here one non-empty string (ADR-0013); `sub`,
@@ -88,6 +90,15 @@ pub(crate) fn verify(
         }
         ("ML-DSA-65", Some("AKP"), None) => ml_dsa(&ML_DSA_65, public("pub", 1952)?),
         ("ML-DSA-87", Some("AKP"), None) => ml_dsa(&ML_DSA_87, public("pub", 2592)?),
+        ("RS256", Some("RSA"), None) => {
+            let (n, e) = (public("n", 384)?, public("e", 3)?);
+            if e != [1, 0, 1] {
+                return Err("e is not 65,537".into());
+            }
+            ring::signature::RsaPublicKeyComponents { n, e }
+                .verify(&RSA_PKCS1_2048_8192_SHA256, input, &signature)
+                .is_ok()
+        }
         (_, kty, crv) => return Err(format!("alg {alg} with kty {kty:?}, crv {crv:?}")),
     };
     if !verifies {

@@ -29,13 +29,13 @@ pub use format::DecodeError;
 
 /// What an export holds beyond what it always holds (ADR-0023 D101).
 /// [`ExportScope::default`] leaves out the signing key ring's private
-/// seeds and the sessions; each is added by a call a reviewer finds by
+/// keys and the sessions; each is added by a call a reviewer finds by
 /// name at the call site.
 ///
 /// ```
 /// use janiform::ExportScope;
 ///
-/// // A backup: no seeds, no sessions.
+/// // A backup: no private keys, no sessions.
 /// let backup = ExportScope::default();
 /// // A move with the traffic stopped (D106): nothing lost.
 /// let mv = ExportScope::default().with_signing_key_seeds().with_sessions();
@@ -48,7 +48,9 @@ pub struct ExportScope {
 }
 
 impl ExportScope {
-    /// Adds the signing key ring's private seeds. They let their holder
+    /// Adds the signing key ring's private keys, whatever the name says: the
+    /// seed of each Ed25519 or ML-DSA key, and the whole PKCS#8 document of
+    /// each RS256 key, which has no seed. They let their holder
     /// sign as the deployment: the encoded export is then a secret. With
     /// them, an import moves the ring whole and every unexpired access
     /// token still verifies; without them the target makes a key at its
@@ -154,7 +156,8 @@ pub struct GrantCounts {
 pub struct SigningKeyCounts {
     /// The keys in the ring, Next, Current and Retired.
     pub keys: u64,
-    /// Whether their private seeds are in: only when
+    /// Whether their private halves are in, seeds and an RS256 key's PKCS#8
+    /// document alike: only when
     /// [`ExportScope::with_signing_key_seeds`] asked.
     pub seeds: bool,
 }
@@ -239,9 +242,10 @@ impl Export {
     /// own order. Two exports of one state at one `now` have the same body,
     /// byte for byte, whatever backend wrote them.
     ///
-    /// The bytes are always of version 2, the one this release writes, an
-    /// export decoded from version 1 included. A release that reads version
-    /// 1 alone refuses them (ADR-0027 D117).
+    /// The bytes are always of version 3, the one this release writes, an
+    /// export decoded from an older version included. A release that reads
+    /// no version past 2, 0.1.1 included, refuses them, whether or not they
+    /// hold an RS256 key (ADR-0027 D126).
     ///
     /// With the seeds in, the bytes are a secret: they let their holder
     /// sign as the deployment. janiform writes no file and encrypts
@@ -252,12 +256,12 @@ impl Export {
 
     /// Reads an export [`Export::encode`] wrote, checking, in this order,
     /// before anything is used: the format name, the version (this release
-    /// reads 1 and 2), the header, strictly, the body's length and SHA-256,
+    /// reads 1 to 3), the header, strictly, the body's length and SHA-256,
     /// the body, strictly, so that a field its version does not have is
     /// refused, the counts against the header, and what each section must
     /// be: every count one every shipped store holds, the ring a valid
     /// ring, the policies ones [`Policies::parse`] accepts. Every signing
-    /// key of version 1 is Ed25519.
+    /// key of version 1 is Ed25519, and none of version 2 is RS256.
     ///
     /// The digest catches damage and truncation. It is not authentication:
     /// whoever can edit the bytes can compute it again. A host imports only

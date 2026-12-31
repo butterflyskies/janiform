@@ -111,6 +111,7 @@ mod export;
 mod grants;
 mod issuer;
 mod jwks;
+mod key_maker;
 mod keys;
 mod layer;
 mod oidc;
@@ -627,7 +628,7 @@ impl Janiform {
     ///
     /// With `compromised`, every key in the ring is dropped instead,
     /// Current, Next and Retired, and a new key becomes Current: whoever
-    /// read the key store has all their seeds. **Every token those keys
+    /// read the key store has all of them. **Every token those keys
     /// signed stops verifying, honest ones included**, so clients have to
     /// refresh or sign in again.
     ///
@@ -637,7 +638,20 @@ impl Janiform {
     /// {issuer}/jwks` serves, take the new ring at once; other instances'
     /// take it once they load the rotated ring, and so do this handle's
     /// after an error. A remote validator drops the old keys once it fetches
-    /// a key set without them. A store with no key yet is left as it is.
+    /// a key set without them.
+    ///
+    /// With `compromised`, the first read of the ring decides which keys are
+    /// dropped: every one in it, whichever instance wrote it and however
+    /// recently. A key this handle began before the call is dropped too, if
+    /// another call on it writes that key meanwhile. A key another instance
+    /// had begun but not yet written is out of its reach, and that instance
+    /// may still publish it afterwards. Another instance's key that is absent
+    /// from the first read and first seen on a retry is kept, unless this
+    /// handle has made too many keys to tell it from an earlier one of its
+    /// own: then it is dropped, and tokens it signed stop verifying (ADR-0027
+    /// D125). A store with no key yet is left as it is, unless with
+    /// `compromised` this handle has begun a key: then a first key is
+    /// written, and a call that still waits for the earlier one uses it.
     ///
     /// A new key has the algorithm
     /// [`AuthorizationServerConfig::with_signing_algorithm`] selects, and a

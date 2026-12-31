@@ -30,7 +30,7 @@ planned, meaning it is designed or tracked and does not exist on `main`.
 | Authorization server, increment 7: certificate-bound tokens | first static-assertion binding slice; certificate authentication and durable public binding deferred | [ADR-0026](adr/0026-certificate-bound-tokens.md) |
 | Signing janiform's own tokens with ML-DSA-65, by default for a new key store, or ML-DSA-87 | built | #256, #266, ADR-0027 |
 | Accepting another issuer's ML-DSA-65 and ML-DSA-87 access tokens at a resource server | built | #257, ADR-0027 |
-| Signing and accepting janiform's own tokens with RS256, which RFC 9068 section 2.1 requires support for | planned | #258 |
+| Signing and accepting janiform's own tokens with RS256, which RFC 9068 section 2.1 requires support for | built | #258, ADR-0027 |
 | Hybrid post-quantum key exchange for janiform's outbound HTTPS, preferred by default and required where the host selects it | built | #255, ADR-0028, [outbound TLS](runbooks/outbound-tls.md) |
 | A management API and admin router | planned | #90, ADR-0020 |
 | Every administrative act on the handle names its actor (`Actor`), asserted by the host | built | #143, ADR-0020 D86 |

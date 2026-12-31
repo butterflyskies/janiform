@@ -159,7 +159,8 @@ composed.
    (`charge_issuance`, D35), so the limit holds across instances. Run
    janiform's store contract tests against the backend before it carries
    traffic (ADR-0012, Consequences). The store holds private signing keys
-   as 32-byte seeds; protect it at rest (ADR-0012).
+   as 32-byte seeds, or a PKCS#8 document for an RS256 one; protect it at
+   rest (ADR-0012).
 3. **The revocation refresher, running on every instance.** Revocations
    made on one instance reach the others only by each one's poll of the
    store, which the handle's refresher drives (#71, Decision 1): the
@@ -218,7 +219,7 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Revocation list entries | `revocations` | issuer, subject, a token's `jti`, a grant id | the revoked tokens' `exp` plus 60 s, then deleted by the next revocation, or refresh token reuse, on any instance |
 | Client assertions used | `assertions` | nothing (digest of client id and `jti`) | their `exp` plus 60 s, then deleted by the next `use_assertion` |
 | Issuance buckets | `issuance_shares`, `issuance_instances` | nothing (digests of a client, a person or an instance id) | a full share: until its bucket refills; an instance's give-way record: until it is the one made longest ago of 65 (at most 64 are kept) |
-| Signing keys | `key_ring` | the private seeds, unencrypted | the next rotation that drops them |
+| Signing keys | `key_ring` | the private seeds, and an RS256 key's PKCS#8 document, unencrypted | the next rotation that drops them |
 | Browser sessions | `sessions` | issuer, subject, expiry, and the provider's `auth_time` when its ID token carried one (the digest of the session id, never the id; the person digest of issuer and subject, the key `grants` and `subjects` keep the person under) | `revoke` (logout, or each digest `sessions_of` answers) or a save under the same digest; an expired one, the first sign-ins at least 60 s past its expiry, each deleting up to 100, the oldest first |
 | Policies in force | `policies` | the Cedar policy and schema sources, as written: a policy that names a subject keeps the name | the next replacement |
 | Pending logins | `pending` | the OIDC `nonce` and the PKCE verifier; the key of the pending authorization it serves (the login's state value only as a digest, which keys the row) | taken by its callback, or its expiry, then deleted by the next call of the pending store on any instance |
@@ -238,7 +239,7 @@ Every row, and every value a call sent, also ends up in places a
   (`log_min_duration_sample` with `log_statement_sample_rate`, and
   `log_transaction_sample_rate`), unless `log_parameter_max_length` is 0.
   Those parameters are ids, scopes and, from the key store, the
-  private seeds. So for the role the stores connect as,
+  private keys. So for the role the stores connect as,
   `log_parameter_max_length` must be 0 (a superuser runs
   `ALTER ROLE <role> SET log_parameter_max_length = 0`), whatever the
   other settings are, and `log_parameter_max_length_on_error` stays at
@@ -279,7 +280,7 @@ exposing.
 | Grant, absolute | 30 days | operator | longer: a leaked refresh token is useful for longer; shorter: everyone signs in again more often |
 | Key rotation period | 6 hours | operator | longer: a key is exposed for longer; shorter: more key store writes, one per rotation |
 | Key publish lead | 1 hour | code | shorter: an idle remote validator may meet a new key cold, though its unknown-`kid` refetch, unless it is on cooldown, still finds a key published with its lead; below twice the refetch interval, it also shortens `/jwks`'s refresh period (to half the lead) and so adds key store reads (janiform#45). A key that signs with no lead (the first key, a host rotation with no Next key, a compromise rotation) may be missing from another instance's `/jwks` for up to that period (ADR-0014, Consequences) |
-| Signing algorithm of a new key (`with_signing_algorithm`) | the Current key's; `ML-DSA-65` for the first key (ADR-0027 D115, D116) | operator | `ML-DSA-65` protects against a quantum computer and puts at least about 4.8 KB in the `Authorization` header of every request, which every proxy on the path must accept and every server that checks the tokens must understand; `ML-DSA-87` has a larger margin at 6.6 KB or more, which some proxies refuse; Ed25519 does not protect, at 0.5 KB or more. Each grows with the token's scopes: measure it first ([Signing keys and rotation](../authorization-server.md#signing-keys-and-rotation)). Upgrade every instance before selecting ML-DSA: from the first such key written, an older one cannot read the ring. On a store with no key yet, upgrade every instance before the first token is issued, or select Ed25519 until they all are. A change can take two rotations to reach the key that signs |
+| Signing algorithm of a new key (`with_signing_algorithm`) | the Current key's; `ML-DSA-65` for the first key (ADR-0027 D115, D116) | operator | `ML-DSA-65` protects against a quantum computer and puts at least about 4.8 KB in the `Authorization` header of every request, which every proxy on the path must accept and every server that checks the tokens must understand; `ML-DSA-87` has a larger margin at 6.6 KB or more, which some proxies refuse; Ed25519 does not protect, at 0.5 KB or more; `RS256` does not protect either, at 0.9 KB or more, and is for a server that can check nothing else. Each grows with the token's scopes: measure it first ([Signing keys and rotation](../authorization-server.md#signing-keys-and-rotation)). Upgrade every instance before selecting ML-DSA: from the first such key written, an older one cannot read the ring, and the same holds for `RS256`, which neither 0.1.0 nor 0.1.1 can read. The request that needs a new RS256 key waits while it is made ([Signing keys and rotation](../authorization-server.md#signing-keys-and-rotation)). On a store with no key yet, upgrade every instance before the first token is issued, or select Ed25519 until they all are. A change can take two rotations to reach the key that signs |
 | Own key ring hard deadline (`with_key_ring_deadline`) | 5 min (D28), reloaded before it | operator | longer: another instance accepts a compromised key for longer; shorter: more key store reads, and a store outage refuses bearer requests sooner (below) |
 | External key set's refresh age (`with_jwks_refresh_age`) | 5 min (D28) | operator | read by a resource server for another issuer's tokens. Longer: a key that issuer withdraws is accepted for longer; shorter: more requests to the issuer, each made by a request that waits for it |
 | External key set's hard deadline (`with_jwks_deadline`) | 15 min (D28), longer than the refresh age | operator | longer: an issuer that can't be reached is trusted for longer, a key it withdrew included; shorter: its outage refuses bearer requests sooner. A server that had no requests for this long has made no attempt to fetch either, so one failed fetch then refuses every token until the next attempt, up to the refetch interval later |
@@ -381,13 +382,17 @@ own, and keeps the bytes where it keeps the database's backups.
   entries, consents, used assertions, the key ring's generation and
   each key's state, and the policy set. Never the issuance buckets: the
   target's start full (D100).
-- **What is out unless asked.** The ring's private seeds
+- **What is out unless asked.** The ring's private keys
   (`with_signing_key_seeds()`) and the sessions (`with_sessions()`).
   Without the seeds, a restore makes a new key at its first issuance,
   every access token signed before is refused once, and each client
   refreshes; without the sessions, every person signs in once. An export
   holding the seeds lets its holder sign as the deployment: treat it as
   the key itself, and delete it when it is no longer needed.
+- **Before an upgrade from 0.1.0 or 0.1.1,** take an export with it and keep
+  it. The new version's exports are version 3, which neither can import, even
+  where no key is RS256. The export from before the upgrade holds nothing
+  written after it: going back with it loses that.
 - **Each store is read in one consistent step,** in the order grants,
   keys, sessions, policies; nothing spans the stores, and writes go on
   while it reads (D102). On Postgres a whole read runs under
@@ -401,8 +406,9 @@ own, and keeps the bytes where it keeps the database's backups.
   whether the seeds are in, each section's count, and the body's length
   and SHA-256), then the body. A release reads every version up to its
   own and refuses a newer one: going back a release means an export that
-  release took. The digest catches damage, not tampering: whoever can
-  edit the file can compute it again.
+  release took. This release writes version 3, which 0.1.0 and 0.1.1 refuse.
+  The digest catches damage, not tampering: whoever can edit the file can compute it
+  again.
 
 ### Restoring the store from a backup
 
@@ -575,7 +581,7 @@ browser session.
 
 `rotate_signing_key(actor, compromised: true)` drops every key in the
 ring, the Current key, the Next key and any Retired one, since whoever
-read the key store has all their seeds (D5, ADR-0014). Every token those
+read the key store has all of them (D5, ADR-0014). Every token those
 keys signed stops verifying, honest ones included, so clients refresh or
 sign in again. The call writes a
 `RotateSigningKey` record naming `actor` (ADR-0020 D86): outcome `Ok`,
@@ -583,6 +589,19 @@ or `Error` with reason `key_store` or `random` when the call failed. After
 `SigningKeyError::Store` the key may have rotated all the same. A second
 call is safe against the leaked key, and drops the key the first one
 made if it did rotate, so tokens signed with that one stop verifying.
+
+**The call drops every key it finds at its first read of the store, and any
+key its own handle had begun before the call.** It can't reach a key that
+another instance has begun and not yet written: that instance may still
+publish it afterwards, even on the new ring, and nothing in the store shows
+it (ADR-0027 D125). So when more than the store may have leaked, an
+instance's memory say:
+
+1. stop every instance whose memory may have leaked, which discards the keys
+   it had begun;
+2. rotate with `compromised` from an instance started since;
+3. start the others again.
+
 Once it has rotated:
 
 - every instance signs with the new key from its next issuance;

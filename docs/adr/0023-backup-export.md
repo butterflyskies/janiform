@@ -212,7 +212,8 @@ guessed subject. It needs the retention policy a backup needs.
 
 ### D101. Private seeds and sessions are out unless asked, each by name
 Proposed: `ExportScope::default()` holds neither.
-`ExportScope::with_signing_key_seeds()` adds the ring's seeds, and
+`ExportScope::with_signing_key_seeds()` adds the ring's seeds, and since
+ADR-0027 D126 the PKCS#8 document of an RS256 key, which has none; and
 `ExportScope::with_sessions()` adds the sessions. Each is a call a
 reviewer finds by name at the call site, as ADR-0020 D86 wants a
 left-out actor to be "a constant someone wrote and a reviewer can see".
@@ -301,7 +302,9 @@ the body, one JSON object with a section for each store.
 
 - **The header** holds `format` (`"janiform-export"`), `version` (1;
   since ADR-0027 D117 2, whose signing keys each name their algorithm,
-  `alg`; version 1 is still read, each of its keys as Ed25519),
+  `alg`; since D126 3, which can hold an RS256 key, its private half
+  `rsa_pkcs8` in place of `seed`; versions 1 and 2 are still read, each
+  key of version 1 as Ed25519),
   the janiform version that wrote it, `exported_at` (D100's `now`), the
   sections present, whether the seeds and the sessions are in (D101),
   the count of records in each section, and the body's length and

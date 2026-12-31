@@ -170,11 +170,11 @@ and policies behind `PolicyStore` (`src/policy.rs`), held as
   `src/oidc.rs`). The store is given and queried by the SHA-256 digest of
   the token, never the token. A copy of the store does not yield a usable
   code or refresh token. Private signing keys are the exception: the key
-  store must hold them, as 32-byte seeds (ADR-0014, ADR-0027), and the host
-  protects them at rest. `PostgresSigningKeyStore` stores the ring as
-  `KeyRing`'s serde form, seeds included, unencrypted: a host that
-  chooses it has the seeds in that database and in every backup of it.
-  Janiform encrypts nothing at rest.
+  store must hold them, as 32-byte seeds, or a PKCS#8 document for an RS256
+  key (ADR-0014, ADR-0027), and the host protects them at rest.
+  `PostgresSigningKeyStore` stores the ring as `KeyRing`'s serde form, seeds
+  included, unencrypted: a host that chooses it has the seeds in that database
+  and in every backup of it. Janiform encrypts nothing at rest.
 - **The atomicity contract is part of the trait.** Each operation below is
   linearizable: concurrent calls behave as if they ran one at a time.
   - `take_code(digest, grant, now)` reserves the grant atomically. Of two

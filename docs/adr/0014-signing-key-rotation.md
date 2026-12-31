@@ -3,10 +3,11 @@
 ## Status
 Proposed (#25). [ADR-0027](0027-signature-algorithms.md) replaces D4
 (Ed25519 only) and keeps the rest: where this ADR says a key, its `alg` or
-its published form is Ed25519's, an ML-DSA key's is in ADR-0027. Increment 1 built the Ed25519 keys from 32-byte seeds
-with RFC 7638 key ids, the three-state ring, lazy rotation by
-compare-and-set before each signing with the 30 s signing budget, and
-`rotate_signing_key(compromised)` (`src/keys.rs`, `src/issuer.rs`); and
+its published form is Ed25519's, an ML-DSA or RS256 key's is in ADR-0027.
+Increment 1 built the Ed25519 keys from 32-byte seeds with RFC 7638 key ids,
+the three-state ring, lazy rotation by compare-and-set before each signing
+with the 30 s signing budget, and `rotate_signing_key(compromised)`
+(`src/keys.rs`, `src/issuer.rs`); and
 the own validator's copy of the ring (`src/own_keys.rs`): reloaded from
 half its deadline and on an unknown `kid`, each on its own stamp of the
 interval, refused past its hard deadline on the monotonic reading (D28),
@@ -16,7 +17,7 @@ EdDSA with ed25519-dalek's `verify_strict` (D32, RFC 8725 section 3.4;
 `src/bearer.rs`), refusing a small-order public key or `R`, finds the key
 by the token's `kid`, which must be there, and requires an `alg` that key
 accepts: `EdDSA`, or `Ed25519`, its name in RFC 9864 (#256), and for an
-ML-DSA key its algorithm's one name; an external
+ML-DSA or RS256 key its algorithm's one name; an external
 authorization server's Ed25519 tokens stay on openidconnect's plain
 `verify`.
 Increment 2 serves the published key set at `GET {issuer}/jwks`, from a
@@ -183,10 +184,11 @@ it are still live.
   exception. Rotation is not an audit point.
 
 ## Alternatives considered
-- **ES256 or RS256 through `p256` or `rsa`.** Wider support among
-  third-party JWT libraries, but each is a private-key operation with a
-  crate whose advisory janiform ignores on the ground that it never does
-  one.
+- **ES256 or RS256 through `p256` or `rsa`.** (RS256 was added later through
+  `aws-lc-rs`, ADR-0027 D123, so the advisory ignore still holds.) Wider
+  support among third-party JWT libraries, but each is a private-key operation
+  with a crate whose advisory janiform ignores on the ground that it never
+  does one.
 - **ES256 or RS256 through `ring`** (in the tree through `rustls`). It is
   possible, as a new direct dependency. It can be added beside EdDSA if a
   host needs a third-party validator without EdDSA support.
@@ -287,6 +289,7 @@ it are still live.
   alternative. The full shape is on the design page (Signing keys and
   rotation).
 - Third-party validators must support EdDSA for an Ed25519 key, and ML-DSA
-  for the key a new ring now starts with (ADR-0027 D115).
+  for the key a new ring now starts with (ADR-0027 D115). A host whose
+  validators support neither selects RS256 (ADR-0027 D123).
 - The `deny.toml` ignore reasons stay true, and their wording should say
   "RSA" and "ECDSA" private-key operations, which it already does.

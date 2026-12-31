@@ -16,6 +16,7 @@ use super::{AuthorizationServer, Holder, TokenRequest};
 use crate::bearer::{Bearer, Refusal};
 use crate::clock::{Clock, ManualClock};
 use crate::config::{AuthorizationServerConfig, Config, ProviderConfig};
+use crate::key_maker::KeyMaker;
 use crate::keys::{KeyState, SigningAlgorithm, SigningKey, SigningKeyStore};
 use crate::principal::VerifiedPrincipal;
 use crate::resource::ProtectedResource;
@@ -119,7 +120,8 @@ pub(crate) async fn host(
     host_selecting(None, store, clock, settings).await
 }
 
-/// [`host`], selecting `algorithm`, if any, for new signing keys.
+/// [`host`], selecting `algorithm`, if any, for new signing keys. Its RSA
+/// keys are fixed ones.
 pub(crate) async fn host_selecting(
     algorithm: Option<SigningAlgorithm>,
     store: Arc<dyn SigningKeyStore>,
@@ -137,7 +139,7 @@ pub(crate) async fn host_selecting(
     if let Some(algorithm) = algorithm {
         server = server.with_signing_algorithm(algorithm);
     }
-    let jf = Janiform::new(
+    let mut jf = Janiform::new(
         Config {
             provider,
             session_ttl: Duration::from_secs(3600),
@@ -155,6 +157,8 @@ pub(crate) async fn host_selecting(
         store,
     )
     .unwrap();
+    let server = jf.authorization_server.as_mut().and_then(Arc::get_mut);
+    server.expect("not shared yet").maker = KeyMaker::fixed();
     refresh_once(&jf, &clock).await;
     let mut servers = Vec::new();
     for (i, resource) in RESOURCES.into_iter().enumerate() {

@@ -9,7 +9,8 @@
 # and the mutants of
 # src/issuer/round_trip.rs and tests/bearer_upstream_claim.rs (ADR-0017);
 # the mutants src/issuer/algorithms.rs and tests/remote_ml_dsa.rs list
-# (ADR-0027);
+# (ADR-0027); the mutants of an RS256 key that src/key_maker.rs,
+# src/issuer/rs256.rs, tests/rs256_keys.rs and tests/export_versions.rs list;
 # and the default admission caps, pinned by src/grants.rs's unit tests.
 # The token endpoint's are in scripts/mutants-token.sh.
 #
@@ -45,7 +46,7 @@
 
 set -u
 
-FILES="consent.rs token.rs grants.rs bearer.rs clients.rs oidc.rs pending.rs keys.rs remote_keys.rs"
+FILES="consent.rs token.rs grants.rs bearer.rs clients.rs oidc.rs pending.rs keys.rs remote_keys.rs key_maker.rs issuer.rs keys/rs256.rs export/format.rs"
 
 for f in Cargo.toml $(for x in $FILES; do echo "src/$x"; done); do
     if [ ! -f "$f" ]; then
@@ -55,6 +56,7 @@ for f in Cargo.toml $(for x in $FILES; do echo "src/$x"; done); do
 done
 
 ORIG=$(mktemp -d)
+mkdir "$ORIG/keys" "$ORIG/export"
 for f in $FILES; do
     cp "src/$f" "$ORIG/$f"
 done
@@ -108,7 +110,8 @@ else
     for t in authorize_model code_replay code_abandon grant_store_codes token_code consent consent_pending authorize_audit \
         authorize_endpoint authorize_location authorize_cors authorize_upstream token_endpoint \
         bearer_upstream_claim code_flow_limits authorize_trace discovery_auth_time pending_model lib:consent::tests \
-        lib:issuer::round_trip lib:grants::tests lib:issuer::algorithms lib:keys::tests signing_keys remote_ml_dsa remote_rollover; do
+        lib:issuer::round_trip lib:grants::tests lib:issuer::algorithms lib:keys::tests signing_keys remote_ml_dsa remote_rollover \
+        lib:key_maker lib:keys::rs256 lib:issuer::rs256 rs256_keys export_versions; do
         cargo_target baseline "$t"
         if [ "$rc" -ne 0 ]; then
             baseline="FAIL ($t, exit $rc, $log)"
@@ -747,8 +750,145 @@ mutant new-alg-selection-ignored keys.rs \
 # D117, a stored key that names an algorithm beside the old seed read as
 # Ed25519.
 mutant stored-alg-with-old-seed keys.rs \
-    's#(None, Some(seed), None) => (SigningAlgorithm::Ed25519, seed),#(_, Some(seed), None) => (SigningAlgorithm::Ed25519, seed),#' \
+    's#(None, (Some(text), None, None)) =>#(_, (Some(text), None, None)) =>#' \
     signing_keys
+
+# ----- ADR-0027 D123 to D126: an RS256 key -----
+
+# An RS256 key's token may name PS256, and its own signature then passes.
+mutant rs256-accepts-ps256 keys.rs \
+    's#^                alg == self\.name()$#                alg == self.name() || (self == Self::Rs256 \&\& alg == "PS256")#' \
+    lib:issuer::rs256
+
+# A PSS signature by the key accepted as RS256.
+mutant rs256-verifies-pss keys/rs256.rs \
+    's#^        RsaPublicKeyComponents {$#        RsaPublicKeyComponents { n: \&self.n, e: \&self.e }.verify(\&aws_lc_rs::signature::RSA_PSS_2048_8192_SHA256, input, signature).is_ok() || RsaPublicKeyComponents {#' \
+    lib:issuer::rs256
+
+# The key id taken over the members in another order.
+mutant rs256-kid-order keys.rs \
+    's#{{"e":"{e}","kty":"RSA","n":"{n}"}}#{{"kty":"RSA","e":"{e}","n":"{n}"}}#' \
+    lib:keys::rs256
+
+# A published RSA key with a member of the private one's name.
+mutant rs256-jwk-private-member keys.rs \
+    's#"n": b64url(&public\.n),#"n": b64url(\&public.n), "d": "",#' \
+    lib:keys::rs256
+
+# A key of another size made.
+mutant rs256-generates-2048 keys/rs256.rs \
+    's#KeyPair::generate(KeySize::Rsa3072)#KeyPair::generate(KeySize::Rsa2048)#' \
+    lib:keys::rs256
+
+# A stored RSA key of any size read.
+mutant rs256-any-size keys/rs256.rs \
+    's#0x02, 0x82, 0x01, 0x81, 0x00, rest @#0x02, 0x82, hi, lo, 0x00, rest @#; s#rest\.split_at_checked(MODULUS_LEN)#rest.split_at_checked(usize::from(u16::from_be_bytes([*hi, *lo])) - 1)#' \
+    rs256_keys
+
+# One with bytes after it read.
+mutant rs256-trailing-bytes keys/rs256.rs \
+    's#if !is_whole(pkcs8) {#if pkcs8.is_empty() \&\& !is_whole(pkcs8) {#' \
+    rs256_keys
+
+# An `alg` other than RS256 read with `rsa_pkcs8`.
+mutant rs256-stored-any-alg keys.rs \
+    's#if alg != SigningAlgorithm::Rs256\.name() {#if alg.is_empty() {#' \
+    rs256_keys
+
+# A seed beside the document ignored.
+mutant rs256-stored-two-halves keys.rs \
+    's#(Some(alg), (None, None, Some(text))) =>#(Some(alg), (_, _, Some(text))) =>#' \
+    rs256_keys
+
+# The error for a document janiform refuses quotes it.
+mutant rs256-error-quotes-document keys.rs \
+    's#\.ok_or("a key.s rsa_pkcs8 is an RSA key of 3,072 bits in PKCS\#8")#.ok_or_else(|| format!("not a key: {text}"))#' \
+    rs256_keys
+
+# A key's Debug output shows its private half.
+mutant rs256-debug-shows-key keys.rs \
+    's#\.field("private", &"<redacted>")#.field("private", \&StoredKey::from(self.clone()).rsa_pkcs8)#' \
+    lib:keys::rs256 rs256_keys
+
+# An RS256 key read from a version 1 or 2 export.
+mutant rs256-export-old-version export/format.rs \
+    's#if version < 3 && (#if version < 1 \&\& (#' \
+    export_versions
+
+# A seed beside the document in an export ignored.
+mutant rs256-export-two-halves export/format.rs \
+    's#(SigningAlgorithm::Rs256, None, Some(Pkcs8(pkcs8))) =>#(SigningAlgorithm::Rs256, _, Some(Pkcs8(pkcs8))) =>#' \
+    export_versions
+
+# A document given as null read as left out: with the private keys asked for
+# it is refused all the same, for another reason.
+mutant rs256-export-null export/format.rs \
+    '/deserialize_with = "present_pkcs8",/d' \
+    export_versions
+
+# The generation run on the thread that asks for it. One test only: where a
+# key is made, this mutant deadlocks on the maker's own lock.
+mutant rs256-on-worker key_maker.rs \
+    '/fn join(/,/fn making(/{s#tokio::task::spawn_blocking(move || {#let run = move || {#; s#^                });$#                }; run();#;}' \
+    lib:key_maker::tests::callers_share_one_generation_which_holds_no_worker
+
+# Each caller, the one after a cancelled one included, begins its own.
+mutant rs256-no-sharing key_maker.rs \
+    's#\.get_or_insert_with(|| {#.insert({#' \
+    lib:key_maker lib:issuer::rs256
+
+# A generation's key, or its failure, given to later callers too.
+mutant rs256-key-kept key_maker.rs \
+    's#^            \*slot = None;$##' \
+    lib:key_maker
+
+# A caller that waited clears the slot of the generation after its own.
+mutant rs256-clears-another key_maker.rs \
+    's#m\.same_channel(&making)#m.same_channel(\&making) || true#' \
+    lib:key_maker
+
+# A compromise rotation takes a key begun before it.
+mutant rs256-compromise-old-key key_maker.rs \
+    's#^        state\.making = None;$##' \
+    lib:issuer::rs256
+
+# A compromise rotation keeps a key begun before it that an earlier call
+# wrote after its first read.
+mutant rs256-compromise-live-writer issuer.rs \
+    's#self\.maker\.may_predate(epoch, kid)#false \&\& self.maker.may_predate(epoch, kid)#' \
+    lib:issuer::rs256
+
+# A compromise rotation keeps such a key once the maker no longer holds its
+# id.
+mutant rs256-compromise-evicted-id key_maker.rs \
+    's#^            None => state\.evicted,$#            None => state.evicted.filter(|_| false),#' \
+    lib:issuer::ring_model
+
+# A compromise rotation keeps a key already Retired at its first read, if
+# another instance made it.
+mutant rs256-compromise-keeps-retired issuer.rs \
+    's#= first\.keys()\.iter()\.map(#= first.keys().iter().filter(|k| !matches!(k.state(), crate::keys::KeyState::Retired { .. })).map(#' \
+    lib:issuer::ring_model
+
+# A compromise rotation leaves an empty ring to a call that waits for a key.
+mutant rs256-compromise-empty-ring issuer.rs \
+    's#None if compromised && self\.maker\.has_begun()#None if false \&\& self.maker.has_begun()#' \
+    lib:issuer::rs256
+
+# A Next key dated before it was made, so its making counts towards its lead.
+mutant rs256-lead-from-making issuer.rs \
+    's#^                        planned_at = clock\.now();$#                        planned_at = now;#' \
+    lib:issuer::rs256
+
+# A rotation dated before its key was made.
+mutant rs256-rotation-date issuer.rs \
+    '/let dropped: Option/,/let make = /{s#^            let mut made = None;$#            let mut made = None; let now = clock.now();#; s#^                let now = clock\.now();$##;}' \
+    lib:issuer::rs256
+
+# The time a key took not counted towards the signing budget.
+mutant rs256-budget-doubled issuer.rs \
+    's#saturating_sub(started) > SIGNING_BUDGET {#saturating_sub(started) > SIGNING_BUDGET * 2 {#' \
+    lib:issuer::rs256
 
 # ----- ADR-0027 D118, D119: src/remote_keys.rs, tests/remote_ml_dsa.rs -----
 # ML-DSA let into the ID token list is not here: ASYMMETRIC_ALGS is of

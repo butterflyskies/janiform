@@ -1,6 +1,7 @@
-//! Own tokens under each signature algorithm (ADR-0027): an ML-DSA key
+//! Own tokens under each signature algorithm (ADR-0027): a key of each
 //! signs a token the bearer path accepts and `/revoke` recognizes, and the
-//! key decides the `alg`, never the token (D118).
+//! key decides the `alg`, never the token (D118). What only an RSA key
+//! brings is in `rs256.rs`.
 //!
 //! Each token here is signed over the very header it carries, so a header
 //! that names another algorithm comes with a signature that verifies: the
@@ -36,14 +37,15 @@ use crate::keys::{
 };
 use crate::Actor;
 
-use SigningAlgorithm::{Ed25519, MlDsa65, MlDsa87};
+use SigningAlgorithm::{Ed25519, MlDsa65, MlDsa87, Rs256};
 
 /// Each algorithm, with the `alg` names its key's tokens may have, the
 /// first of them the one janiform writes.
-const NAMES: [(SigningAlgorithm, &[&str]); 3] = [
+const NAMES: [(SigningAlgorithm, &[&str]); 4] = [
     (Ed25519, &["EdDSA", "Ed25519"]),
     (MlDsa65, &["ML-DSA-65"]),
     (MlDsa87, &["ML-DSA-87"]),
+    (Rs256, &["RS256"]),
 ];
 
 /// A store holding a Current key of `current` and a Next key of `next`.
@@ -163,7 +165,11 @@ impl Deployment {
     }
 }
 
-const PAIRS: [(SigningAlgorithm, SigningAlgorithm); 6] = [
+const PAIRS: [(SigningAlgorithm, SigningAlgorithm); 10] = [
+    (Rs256, Ed25519),
+    (Ed25519, Rs256),
+    (Rs256, MlDsa65),
+    (MlDsa65, Rs256),
     (Ed25519, MlDsa65),
     (MlDsa65, Ed25519),
     (Ed25519, MlDsa87),
@@ -344,7 +350,15 @@ async fn an_alg_of_another_algorithm_than_its_keys_is_refused() {
 /// `kid`, is refused by its signature: the key is the one the `kid` names.
 #[tokio::test]
 async fn a_token_signed_by_the_rings_key_of_another_algorithm_is_refused() {
-    for (algorithm, other) in [(Ed25519, MlDsa65), (MlDsa65, Ed25519), (MlDsa65, MlDsa87)] {
+    for (algorithm, other) in [
+        (Ed25519, MlDsa65),
+        (MlDsa65, Ed25519),
+        (MlDsa65, MlDsa87),
+        (Rs256, Ed25519),
+        (Ed25519, Rs256),
+        (Rs256, MlDsa65),
+        (Rs256, Rs256),
+    ] {
         let h = instance(store(algorithm, other)).await;
         let (header, claims) = parts(&issued(&h).await);
         let next = SigningKey::with_algorithm(other, [2; 32], t0(), KeyState::Next);

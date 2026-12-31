@@ -61,21 +61,30 @@
 //! - T5, the ring a rotation wrote stamped after the load;
 //! - T6, no new reading after a rotation's write conflicts;
 //! - T7, the ring that overtook a rotation stamped after the load.
+//!
+//! Five more hold which keys a compromise rotation drops when others write
+//! while it runs (ADR-0027 D125). Their mutants, in
+//! `scripts/mutants-authorize.sh`: a key of this handle kept once its maker
+//! no longer holds the id (`rs256-compromise-evicted-id`), and a key already
+//! Retired at the first read kept (`rs256-compromise-keeps-retired`).
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
+use tokio::sync::oneshot;
 
 use super::{AuthorizationServer, SigningKeyError};
 use crate::clock::{Clock, ManualClock};
 use crate::config::{AuthorizationServerConfig, ProviderConfig};
+use crate::key_maker::{KeyMaker, REMEMBERED};
 use crate::keys::{
-    CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, SigningAlgorithm,
-    SigningKey, SigningKeyStore,
+    CompareAndSet, KeyRing, KeyState, KeyStoreError, MemorySigningKeyStore, PrivateKey,
+    SigningAlgorithm, SigningKey, SigningKeyStore,
 };
 use crate::scopes::{DefaultScopes, Scope, Scopes};
 use crate::BoxFut;
@@ -121,8 +130,9 @@ pub(crate) struct Stall {
 /// alone), to yield once inside `load` after reading the snapshot and
 /// before returning it, so that two concurrent signers both read before
 /// either writes, to run a hook between reading a snapshot and returning
-/// it, and to stall its loads. It counts its loads and the compare-and-sets
-/// that conflicted.
+/// it, to stall its loads, and to hold a write until a test lets it land
+/// ([`TestStore::hold_replace`]). It counts its loads and the
+/// compare-and-sets that conflicted.
 #[derive(Default)]
 pub(crate) struct TestStore {
     pub(crate) inner: MemorySigningKeyStore,
@@ -131,8 +141,18 @@ pub(crate) struct TestStore {
     pub(crate) yield_in_load: AtomicBool,
     pub(crate) after_load: std::sync::Mutex<Option<AfterLoad>>,
     pub(crate) stall: std::sync::Mutex<Option<Stall>>,
+    pub(crate) held: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
     pub(crate) loads: AtomicUsize,
     pub(crate) conflicts: AtomicUsize,
+}
+
+impl TestStore {
+    /// Holds the next `replace` until the sender is used.
+    pub(crate) fn hold_replace(&self) -> oneshot::Sender<()> {
+        let (lands, held) = oneshot::channel();
+        *self.held.lock().unwrap() = Some(held);
+        lands
+    }
 }
 
 impl SigningKeyStore for TestStore {
@@ -168,6 +188,10 @@ impl SigningKeyStore for TestStore {
         ring: KeyRing,
     ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
         Box::pin(async move {
+            let held = self.held.lock().unwrap().take();
+            if let Some(held) = held {
+                held.await.expect("the test lets the write land");
+            }
             if self.fail.load(Ordering::SeqCst) || self.fail_replace.load(Ordering::SeqCst) {
                 return Err(KeyStoreError::Backend("store down".into()));
             }
@@ -184,7 +208,8 @@ pub(crate) fn server(store: Arc<TestStore>) -> AuthorizationServer {
     server_selecting(None, store)
 }
 
-/// An instance whose host selects `algorithm`, or none.
+/// An instance whose host selects `algorithm`, or none, and whose RSA keys
+/// are fixed ones.
 pub(crate) fn server_selecting(
     algorithm: Option<SigningAlgorithm>,
     store: Arc<TestStore>,
@@ -197,7 +222,7 @@ pub(crate) fn server_selecting(
     if let Some(algorithm) = algorithm {
         config = config.with_signing_algorithm(algorithm);
     }
-    AuthorizationServer::new(
+    let mut server = AuthorizationServer::new(
         config,
         // The scopes `issue_model` treats as declared; the ring model
         // issues with none and does not read them.
@@ -209,7 +234,17 @@ pub(crate) fn server_selecting(
         store,
         &ProviderConfig::new("https://idp.test", "app", "https://app.test/auth/callback"),
     )
-    .unwrap()
+    .unwrap();
+    server.maker = KeyMaker::fixed();
+    server
+}
+
+/// A generator that yields the key `seed` makes, for a rotation another
+/// instance runs.
+pub(crate) fn seeded(
+    seed: [u8; 32],
+) -> impl FnOnce(SigningAlgorithm) -> Result<PrivateKey, std::convert::Infallible> {
+    move |algorithm| Ok(PrivateKey::fixed(algorithm, seed))
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +270,7 @@ fn step() -> impl Strategy<Value = Step> {
             Some(SigningAlgorithm::Ed25519),
             Some(SigningAlgorithm::MlDsa65),
             Some(SigningAlgorithm::MlDsa87),
+            Some(SigningAlgorithm::Rs256),
         ]))
         .prop_map(|(handle, algorithm)| Step::Select(handle, algorithm)),
     ]
@@ -516,22 +552,29 @@ fn the_key_ring_matches_the_three_state_model() {
     }
 }
 
+/// With RS256 selected each handle generates a key of its own, outside the
+/// thread both run on, and one of the two is written.
 #[tokio::test]
 async fn two_handles_signing_first_on_an_empty_store_make_exactly_one_key() {
-    let store = Arc::new(TestStore::default());
-    store.yield_in_load.store(true, Ordering::SeqCst);
-    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(t0()));
-    let (a, b) = (server(store.clone()), server(store.clone()));
-    let (ra, rb) = tokio::join!(a.signing_ring(&clock), b.signing_ring(&clock));
-    let (ra, rb) = (ra.unwrap().0, rb.unwrap().0);
-    // Both read the empty ring before either wrote, so one write lost.
-    assert_eq!(store.conflicts.load(Ordering::SeqCst), 1);
-    let stored = store.inner.load().await.unwrap();
-    assert_eq!(stored.keys().len(), 1, "{stored:?}");
-    assert_eq!(stored.generation(), 1);
-    let kid = stored.keys()[0].kid();
-    assert_eq!(ra.current().unwrap().kid(), kid);
-    assert_eq!(rb.current().unwrap().kid(), kid);
+    for algorithm in [None, Some(SigningAlgorithm::Rs256)] {
+        let store = Arc::new(TestStore::default());
+        store.yield_in_load.store(true, Ordering::SeqCst);
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(t0()));
+        let (a, b) = (
+            server_selecting(algorithm, store.clone()),
+            server_selecting(algorithm, store.clone()),
+        );
+        let (ra, rb) = tokio::join!(a.signing_ring(&clock), b.signing_ring(&clock));
+        let (ra, rb) = (ra.unwrap().0, rb.unwrap().0);
+        // Both read the empty ring before either wrote, so one write lost.
+        assert_eq!(store.conflicts.load(Ordering::SeqCst), 1);
+        let stored = store.inner.load().await.unwrap();
+        assert_eq!(stored.keys().len(), 1, "{stored:?}");
+        assert_eq!(stored.generation(), 1);
+        let kid = stored.keys()[0].kid();
+        assert_eq!(ra.current().unwrap().kid(), kid);
+        assert_eq!(rb.current().unwrap().kid(), kid);
+    }
 }
 
 /// Two signers read the same ring, due for a Next key, before either
@@ -762,7 +805,7 @@ async fn a_rotation_overtaken_by_another_moves_off_what_it_first_read() {
         // rotation's first read is in flight.
         *store.after_load.lock().unwrap() = Some(Box::new(move |inner| {
             let ring = super::issue_model::inner_ring(inner);
-            let theirs = crate::keys::rotate_away(&ring, &from, now, &r, || Ok::<_, ()>([90; 32]))
+            let theirs = crate::keys::rotate_away(&ring, &from, now, &r, seeded([90; 32]))
                 .unwrap()
                 .unwrap();
             inner.set(theirs);
@@ -810,10 +853,9 @@ async fn a_compromise_rotation_overtaken_by_another_keeps_the_key_it_made() {
     *store.after_load.lock().unwrap() = Some(Box::new(move |inner| {
         let ring = super::issue_model::inner_ring(inner);
         let leaked: Vec<String> = ring.keys().iter().map(|k| k.kid().to_string()).collect();
-        let theirs =
-            crate::keys::drop_compromised(&ring, &leaked, now, &r, || Ok::<_, ()>([90; 32]))
-                .unwrap()
-                .unwrap();
+        let theirs = crate::keys::drop_compromised(&ring, &leaked, now, &r, seeded([90; 32]))
+            .unwrap()
+            .unwrap();
         inner.set(theirs);
     }));
     let got = s.rotate(true, &dyn_clock).await.unwrap().unwrap();
@@ -827,6 +869,225 @@ async fn a_compromise_rotation_overtaken_by_another_keeps_the_key_it_made() {
         KeyState::Current { since: now },
     );
     assert_eq!(got.keys(), [theirs], "the key the other made is dropped");
+}
+
+/// An instance that makes Ed25519 keys, its store and its clock, whose ring
+/// holds the one key it made at [`t0`].
+async fn with_a_first_key() -> (
+    AuthorizationServer,
+    Arc<TestStore>,
+    Arc<ManualClock>,
+    String,
+) {
+    let store = Arc::new(TestStore::default());
+    let clock = Arc::new(ManualClock::new(t0()));
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let s = server_selecting(Some(SigningAlgorithm::Ed25519), store.clone());
+    let (ring, _) = s.signing_ring(&dyn_clock).await.unwrap();
+    let kid = current_kid(&ring);
+    (s, store, clock, kid)
+}
+
+fn current_kid(ring: &KeyRing) -> String {
+    ring.current().unwrap().kid().to_string()
+}
+
+fn state_of(ring: &KeyRing, kid: &str) -> Option<KeyState> {
+    let key = ring.keys().iter().find(|k| k.kid() == kid);
+    key.map(|k| k.state())
+}
+
+/// Runs `call` until it waits, for a write the store holds.
+async fn until_held<T>(mut call: std::pin::Pin<&mut impl Future<Output = T>>) {
+    tokio::select! {
+        biased;
+        _ = &mut call => panic!("its write is held"),
+        _ = std::future::ready(()) => {}
+    }
+}
+
+/// Makes as many keys as the maker remembers, none of them written, so that
+/// it no longer holds the id of any key it made before.
+async fn evict_all(s: &AuthorizationServer, store: &TestStore, clock: &Arc<dyn Clock>) {
+    store.fail_replace.store(true, Ordering::SeqCst);
+    for _ in 0..REMEMBERED {
+        let failed = s.rotate(false, clock).await;
+        assert!(matches!(failed, Err(SigningKeyError::Store(_))));
+    }
+    store.fail_replace.store(false, Ordering::SeqCst);
+}
+
+/// Another instance rotates routinely off the Current key, to the key
+/// `seed` makes. Returns that key's id.
+async fn another_rotates(s: &AuthorizationServer, store: &TestStore, seed: u8) -> String {
+    let ring = store.inner.load().await.unwrap();
+    let (from, r) = (current_kid(&ring), s.rotation());
+    let theirs = crate::keys::rotate_away(&ring, &from, t0(), &r, seeded([seed; 32]))
+        .unwrap()
+        .unwrap();
+    let kid = current_kid(&theirs);
+    store.inner.set(theirs);
+    kid
+}
+
+/// A write can stay outstanding while any number of keys are made. A
+/// routine rotation begins its key before a compromise rotation does and
+/// writes it after that one's first read, and the replacements that fail
+/// meanwhile, before the compromise rotation begins or after, push the
+/// key's id out of the maker. The key is dropped all the same.
+#[tokio::test]
+async fn a_compromise_rotation_drops_an_earlier_key_after_many_failed_replacements() {
+    for evicted_first in [true, false] {
+        let (s, store, clock, first) = with_a_first_key().await;
+        let clock: Arc<dyn Clock> = clock;
+        let earlier_lands = store.hold_replace();
+        let mut earlier = std::pin::pin!(s.rotate(false, &clock));
+        until_held(earlier.as_mut()).await;
+        if evicted_first {
+            evict_all(&s, &store, &clock).await;
+        }
+        let rotation_lands = store.hold_replace();
+        let mut rotation = std::pin::pin!(s.rotate(true, &clock));
+        until_held(rotation.as_mut()).await;
+        if !evicted_first {
+            evict_all(&s, &store, &clock).await;
+        }
+
+        earlier_lands.send(()).unwrap();
+        let old = current_kid(&earlier.await.unwrap().unwrap());
+        rotation_lands.send(()).unwrap();
+        let rotated = rotation.await.unwrap().unwrap();
+        assert_eq!(store.conflicts.load(Ordering::SeqCst), 1);
+        assert_eq!(rotated, store.inner.load().await.unwrap());
+        assert_eq!(state_of(&rotated, &old), None, "{evicted_first}");
+        assert_eq!(state_of(&rotated, &first), None, "{evicted_first}");
+    }
+}
+
+/// The same on a store that never fails, where signers that found a Next
+/// key due each made one and wait to write it.
+#[tokio::test]
+async fn a_compromise_rotation_drops_an_earlier_key_after_many_concurrent_signers() {
+    let (s, store, clock, first) = with_a_first_key().await;
+    clock.advance(Duration::from_secs((P - L) as u64));
+    let clock: Arc<dyn Clock> = clock;
+    let earlier_lands = store.hold_replace();
+    let mut earlier = std::pin::pin!(s.rotate(false, &clock));
+    until_held(earlier.as_mut()).await;
+    let mut signers = Vec::new();
+    for _ in 0..REMEMBERED {
+        let lands = store.hold_replace();
+        let mut signer = Box::pin(s.signing_ring(&clock));
+        until_held(signer.as_mut()).await;
+        signers.push((lands, signer));
+    }
+    let rotation_lands = store.hold_replace();
+    let mut rotation = std::pin::pin!(s.rotate(true, &clock));
+    until_held(rotation.as_mut()).await;
+
+    earlier_lands.send(()).unwrap();
+    let old = current_kid(&earlier.await.unwrap().unwrap());
+    rotation_lands.send(()).unwrap();
+    let rotated = rotation.await.unwrap().unwrap();
+    assert_eq!(state_of(&rotated, &old), None);
+    assert_eq!(state_of(&rotated, &first), None);
+    for (lands, signer) in signers {
+        lands.send(()).unwrap();
+        assert_eq!(signer.await.unwrap().0, rotated);
+    }
+    assert_eq!(rotated, store.inner.load().await.unwrap());
+}
+
+/// A key already Retired when a compromise rotation first reads the ring
+/// is dropped with the rest, whether this handle made it or another
+/// instance did (ADR-0014): whether or not the rotation has to read again,
+/// and whether or not the maker still holds the ids of the keys it made.
+#[tokio::test]
+async fn a_compromise_rotation_drops_a_key_retired_at_its_first_read() {
+    for (evicted, conflicts) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("evicted: {evicted}, conflicts: {conflicts}");
+        let (s, store, clock, ours) = with_a_first_key().await;
+        let clock: Arc<dyn Clock> = clock;
+        let theirs = another_rotates(&s, &store, 91).await;
+        let ring = s.rotate(false, &clock).await.unwrap().unwrap();
+        let retired = Some(KeyState::Retired { at: t0() });
+        assert_eq!(state_of(&ring, &ours), retired, "{what}");
+        assert_eq!(state_of(&ring, &theirs), retired, "{what}");
+        let leaked = current_kid(&ring);
+        if evicted {
+            evict_all(&s, &store, &clock).await;
+        }
+        let lands = store.hold_replace();
+        let mut rotation = std::pin::pin!(s.rotate(true, &clock));
+        until_held(rotation.as_mut()).await;
+        if conflicts {
+            another_rotates(&s, &store, 92).await;
+        }
+        lands.send(()).unwrap();
+        let rotated = rotation.await.unwrap().unwrap();
+        let conflicted = store.conflicts.load(Ordering::SeqCst);
+        assert_eq!(conflicted, usize::from(conflicts), "{what}");
+        for kid in [&ours, &theirs, &leaked] {
+            assert_eq!(state_of(&rotated, kid), None, "{what}");
+        }
+    }
+}
+
+/// While the maker holds the id of every key it made, a key it does not
+/// know is another instance's: one written after a compromise rotation's
+/// first read is kept, and stays Current.
+#[tokio::test]
+async fn a_compromise_rotation_keeps_another_instances_new_key() {
+    let (s, store, clock, first) = with_a_first_key().await;
+    let clock: Arc<dyn Clock> = clock;
+    let lands = store.hold_replace();
+    let mut rotation = std::pin::pin!(s.rotate(true, &clock));
+    until_held(rotation.as_mut()).await;
+    let theirs = another_rotates(&s, &store, 93).await;
+    lands.send(()).unwrap();
+    let rotated = rotation.await.unwrap().unwrap();
+    assert_eq!(store.conflicts.load(Ordering::SeqCst), 1);
+    assert_eq!(current_kid(&rotated), theirs);
+    assert_eq!(state_of(&rotated, &first), None);
+}
+
+/// Once the maker has let go of an id, a compromise rotation cannot tell
+/// another instance's new key from an earlier one of its own, and drops
+/// both. It still makes eight attempts in all: overtaken seven times it
+/// leaves its own key alone in the ring, and overtaken eight times it gives
+/// up as `Contended`. The count is written out, not read from
+/// `MAX_ATTEMPTS`, so that changing the constant fails here.
+#[tokio::test]
+async fn a_compromise_rotation_that_drops_unknown_keys_gives_up_after_eight_attempts() {
+    for overtaken in [7, 8] {
+        let (s, store, clock, _) = with_a_first_key().await;
+        let clock: Arc<dyn Clock> = clock;
+        evict_all(&s, &store, &clock).await;
+        let mut lands = store.hold_replace();
+        let mut rotation = std::pin::pin!(s.rotate(true, &clock));
+        let mut theirs = Vec::new();
+        for i in 1..=overtaken {
+            until_held(rotation.as_mut()).await;
+            theirs.push(another_rotates(&s, &store, 100 + i).await);
+            let next = store.hold_replace();
+            lands.send(()).unwrap();
+            lands = next;
+        }
+        if overtaken == 7 {
+            until_held(rotation.as_mut()).await;
+            lands.send(()).unwrap();
+            let rotated = rotation.await.unwrap().unwrap();
+            assert_eq!(rotated.keys().len(), 1, "{rotated:?}");
+            assert!(!theirs.contains(&current_kid(&rotated)));
+        } else {
+            // A ninth write fails the test, and does not wait.
+            drop(lands);
+            let got = rotation.await;
+            assert!(matches!(got, Err(SigningKeyError::Contended)), "{got:?}");
+        }
+        let conflicts = store.conflicts.load(Ordering::SeqCst);
+        assert_eq!(conflicts, usize::from(overtaken));
+    }
 }
 
 /// The `max-age` `/jwks` would answer with now, which is how a client
@@ -933,7 +1194,7 @@ async fn a_host_rotation_that_conflicts_ages_its_set_from_the_second_read() {
         });
         *store.after_load.lock().unwrap() = Some(Box::new(move |inner| {
             let ring = super::issue_model::inner_ring(inner);
-            let theirs = crate::keys::rotate_away(&ring, &from, now, &r, || Ok::<_, ()>([91; 32]))
+            let theirs = crate::keys::rotate_away(&ring, &from, now, &r, seeded([91; 32]))
                 .unwrap()
                 .unwrap();
             inner.set(theirs);

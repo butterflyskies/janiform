@@ -35,7 +35,8 @@ ring = { version = "=0.17.14", default-features = false, features = ["alloc"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # `time`: the revocation list's refresher sleeps between polls (#71). `rt`: a
 # fetch of a provider's key set outlives the request that started it
-# (ADR-0008).
+# (ADR-0008), and an RSA signing key is generated on the blocking pool
+# (ADR-0027 D125).
 tokio = { version = "1.33", default-features = false, features = ["rt", "sync", "time"] }
 # Already in the tree through openidconnect: the RFC 7638 key thumbprint of
 # a signing key (ADR-0014).
@@ -51,7 +52,8 @@ ed25519-dalek = { version = "3", default-features = false }
 # Already in the tree through rustls, at this version: ML-DSA, for the
 # signatures of janiform's own access tokens (ADR-0027 D120). Without the
 # `unstable` feature it signs and verifies with the empty context string
-# alone, the one RFC 9964 allows.
+# alone, the one RFC 9964 allows. RS256 too, its private keys included
+# (D124).
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 # Already in the tree through url's idna (idna_adapter), at this version
 # and with its compiled data: General_Category, so a CIMD client name made
