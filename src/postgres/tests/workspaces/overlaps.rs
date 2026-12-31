@@ -61,6 +61,22 @@ impl Held {
         held
     }
 
+    /// Such a transaction that keeps every insert into `table` waiting for it.
+    async fn gating(site: &mut Site, table: &str) -> Self {
+        let gate: i64 = rand::random();
+        site.exec(&format!(
+            "CREATE FUNCTION $S.gate() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN \
+             PERFORM pg_catalog.pg_advisory_xact_lock_shared({gate}); RETURN NEW; END'; \
+             CREATE TRIGGER gate BEFORE INSERT ON $S.{table} \
+             FOR EACH ROW EXECUTE FUNCTION $S.gate()"
+        ))
+        .await;
+        let mut held = Self::on(site).await;
+        held.run(&format!("SELECT pg_catalog.pg_advisory_xact_lock({gate})"))
+            .await;
+        held
+    }
+
     /// The next call on this transaction.
     fn call(&mut self) -> Call<'_> {
         Call {
@@ -502,6 +518,24 @@ async fn pg_an_offer_ends_while_another_waits_for_its_row() {
     }
 }
 
+/// The same for an invitation. I runs out while another call holds its row, and
+/// a new one with the same id and digest waits for that row. I had ended, and
+/// the new one lasts its whole lifetime from when the call went on.
+#[tokio::test]
+async fn pg_an_invitation_ends_while_another_waits_for_its_row() {
+    for end in ENDS {
+        let site = nearly_over().await;
+        let mut first = Held::on(&site).await;
+        first.run("DELETE FROM $S.workspace_invitations").await;
+        let second = site.store.invite(invitation("i", WEEK), HOST);
+        let got = first.then(second, || site.clock.set(over()), end).await;
+        assert_eq!(got.unwrap(), InvitationPut::Invited, "{end}");
+        let open = site.store.invitation(InvitationDigest::of("i")).await;
+        let (_, waiting) = open.unwrap().expect("the new invitation waits");
+        assert_eq!(waiting.expires_at, over() + WEEK, "{end}");
+    }
+}
+
 /// A new offer to someone whose last one has run out replaces nothing, though
 /// the ended row was still in the table, and the history says so too.
 #[tokio::test]
@@ -575,18 +609,7 @@ async fn pg_two_sweeps_that_meet_wait_for_neither() {
         assert_eq!(put.unwrap(), OfferPut::Offered { replaced: None });
     }
     site.clock.advance(WEEK);
-    let gate: i64 = rand::random();
-    site.exec(&format!(
-        "CREATE FUNCTION $S.gate() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN \
-         PERFORM pg_catalog.pg_advisory_xact_lock_shared({gate}); RETURN NEW; END'; \
-         CREATE TRIGGER gate BEFORE INSERT ON $S.workspace_history \
-         FOR EACH ROW EXECUTE FUNCTION $S.gate()"
-    ))
-    .await;
-    let mut holder = Held::on(&site).await;
-    holder
-        .run(&format!("SELECT pg_catalog.pg_advisory_xact_lock({gate})"))
-        .await;
+    let mut holder = Held::gating(&mut site, "workspace_history").await;
     let (mut a, mut b) = (Held::on(&site).await, Held::on(&site).await);
     async fn make(held: &mut Held, new: NewOffer) -> OfferPut {
         let put = held.call().make_offer(&new, &host()).await;
@@ -610,6 +633,36 @@ async fn pg_two_sweeps_that_meet_wait_for_neither() {
     );
     assert_eq!(site.scalar(&left).await, 2);
     assert_eq!(site.count("workspace_offers").await, 2);
+}
+
+/// The same for receipts. Bob's event and Dan's each come again after their
+/// receipts have ended, at once, and each call finds the other's when it
+/// sweeps. Both are held at their new receipt, after they have deleted their own
+/// and before they sweep. If they swept first, one would wait for its own
+/// receipt, which the other had deleted.
+#[tokio::test]
+async fn pg_two_events_that_sweep_each_other_s_receipt_wait_for_neither() {
+    let mut site = Site::new().await;
+    for who in ["bob", "dan"] {
+        let sent = site.store.move_generation(person(who), event("e", WEEK));
+        assert_eq!(sent.await.unwrap(), Applied);
+    }
+    site.clock.advance(WEEK);
+    let mut holder = Held::gating(&mut site, "event_receipts").await;
+    let (mut a, mut b) = (Held::on(&site).await, Held::on(&site).await);
+    async fn send(held: &mut Held, who: &str) -> crate::AttributesChange {
+        let (who, sent) = (person(who), event("e", WEEK));
+        let target = Target::Person(&who);
+        let moved = held.call().on_event(target, sent.as_ref()).await;
+        held.run("COMMIT").await;
+        done(moved)
+    }
+    let (bob, dan, ()) = tokio::join!(send(&mut a, "bob"), send(&mut b, "dan"), async {
+        holder.is_waited_for_by(2).await;
+        holder.run("COMMIT").await;
+    });
+    assert_eq!((bob, dan), (Applied, Applied));
+    assert_eq!(site.count("event_receipts").await, 2);
 }
 
 /// Carol is using the invitation I, just before its end, when a call in V
@@ -668,6 +721,47 @@ async fn pg_a_sweep_leaves_a_workspace_where_a_change_is_under_way() {
             assert_eq!(site.scalar(ended).await, 0, "{case}: W is free");
             assert!(shows_none(&site).await, "{case}");
         }
+    }
+}
+
+/// A new offer or invitation in V is held at its history row, the last thing it
+/// writes. It has not swept yet: W's ended row is still free. A call that swept
+/// earlier would hold that row, and W, while it waits.
+#[tokio::test]
+async fn pg_a_call_sweeps_a_workspace_after_all_it_waits_for() {
+    for offers in [true, false] {
+        let mut site = nearly_over().await;
+        site.make("v").await;
+        site.clock.set(over());
+        let mut holder = Held::gating(&mut site, "workspace_history").await;
+        let mut beside = Held::on(&site).await;
+        let table = match offers {
+            true => "workspace_offers",
+            false => "workspace_invitations",
+        };
+        let made = async {
+            if offers {
+                let put = site
+                    .store
+                    .make_offer(offer_in("v", offer("x", "dan")), HOST);
+                put.await.unwrap() == OfferPut::Offered { replaced: None }
+            } else {
+                let new = NewInvitation {
+                    workspace: WorkspaceId::new("v"),
+                    ..invitation("x", WEEK)
+                };
+                site.store.invite(new, HOST).await.unwrap() == InvitationPut::Invited
+            }
+        };
+        let (made, ()) = tokio::join!(made, async {
+            holder.is_waited_for_by(1).await;
+            let free = format!("SELECT 1 FROM $S.{table} FOR UPDATE NOWAIT");
+            beside.run(&free).await;
+            beside.run("ROLLBACK").await;
+            holder.run("COMMIT").await;
+        });
+        assert!(made, "{table}");
+        assert_eq!(site.count(table).await, 1, "{table}: swept in the end");
     }
 }
 
