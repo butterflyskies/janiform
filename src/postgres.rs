@@ -70,17 +70,19 @@
 //!
 //! The workspace store (ADR-0030) shares no row with the others. A change to
 //! a workspace first takes an advisory lock on it, keyed as those above are
-//! but with a prefix of its own. A move of a generation locks the row of that
-//! person or of everyone. So two changes to one of them run one after the
-//! other. If the key of a workspace were also that of a client or a principal,
-//! a call of one store would wait for one of the other, and no more. After its
-//! lock a call waits only for the row of an invitation, an offer or a receipt,
-//! or for another insert of one id, digest or name. Its sweep of what
-//! has run out comes last and skips the rows it would wait for, so no call
-//! waits for anything while it holds rows it has swept. A cycle needs two
-//! calls in two workspaces that insert or lock the same two ids or digests,
-//! which a host gives twice only by mistake; Postgres ends one, and it is run
-//! again. `src/postgres/workspaces.rs` says what each call waits for.
+//! but with a prefix of its own. A read that leaves out what has ended takes
+//! the same lock shared, for each workspace it reads from, in the order of
+//! their keys. A move of a generation locks the row of that person or of
+//! everyone. So two changes to one of them run one after the other. If the key
+//! of a workspace were also that of a client or a principal, a call of one
+//! store would wait for one of the other, and no more. After its lock a call
+//! waits only for the row of an invitation, an offer or a receipt, or for
+//! another insert of one id, digest or name. Its sweep of what has run out
+//! comes last and skips the rows it would wait for, so no call waits for
+//! anything while it holds rows it has swept. A cycle needs two calls in two
+//! workspaces that insert or lock the same two ids or digests, which a host
+//! gives twice only by mistake; Postgres ends one, and it is run again.
+//! `src/postgres/workspaces.rs` says what each call waits for.
 //!
 //! A call of that store that refuses, or answers that there was nothing to
 //! change, rolls back. The other stores commit such a call.
@@ -1220,12 +1222,12 @@ impl Drop for Tx {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Mode {
     /// Read Committed, read-write: every writer, and the reads that need
-    /// no snapshot beyond one statement.
+    /// no snapshot beyond one statement, or that wait for a lock first.
     Write,
     /// Repeatable Read, read-only: the poll of the revocation list, whose
     /// counter and entries are read in one snapshot; a policy store's
     /// `current`, whose generation and sources are; an export; and each read
-    /// of the workspace store.
+    /// of the workspace store that looks at no end.
     Snapshot,
 }
 

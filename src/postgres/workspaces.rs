@@ -1,7 +1,8 @@
 //! [`PostgresWorkspaceStore`]: workspaces, their members and who may join
 //! them on Postgres (ADR-0030), in schema version 8's tables. A call that
 //! changes something is one Read Committed transaction ([`Mode::Write`]), and
-//! a call that only reads answers from one snapshot ([`Mode::Snapshot`]).
+//! so is a read that leaves out what has ended. Every other read answers from
+//! one snapshot ([`Mode::Snapshot`]).
 //!
 //! Every answer, and the order of the refusals, is
 //! [`crate::MemoryWorkspaceStore`]'s, but for what a read can miss, said last
@@ -20,10 +21,11 @@
 //!   see a row that another call has inserted since it began. A receipt is for
 //!   a target, so two calls with one receipt always meet at this lock, and
 //!   neither looks for the receipt before it.
-//! - **A change reads the clock late,** after every row whose end it looks at
-//!   is locked ([`Call::now`]). A call that read it before a wait would judge
-//!   by a time that is past, and would write an end counted from it. It is
-//!   `clock_timestamp()`, because `now()` is when the transaction began.
+//! - **The clock is read late.** A change reads it after every row whose end it
+//!   looks at is locked, and a read after it has every such row ([`Call::now`]).
+//!   A call that read it before a wait would judge by a time that is past, and
+//!   would write an end counted from it. It is `clock_timestamp()`, because
+//!   `now()` is when the transaction began.
 //! - **An invitation or an offer is found, its workspace is locked, and it is
 //!   read again.** Whatever ended it while the call waited for the workspace
 //!   is seen by the second read.
@@ -58,30 +60,30 @@
 //! a row that has already ended, the answer is still `Exists`, and the same
 //! call made again finds the ended row and replaces it.
 //!
-//! **What a read sees.** It takes no lock on a row, so it waits for no call and
-//! no call waits for it. Its first statement takes the snapshot that all of its
-//! rows come from. `access`, `history` and `freshness` look at no end, so they
-//! read no clock.
+//! **What a read sees.** `access`, `history` and `freshness` look at no end.
+//! Each answers from the snapshot that its first statement takes. It takes no
+//! lock and reads no clock, so it waits for no call and no call waits for it. A
+//! change is judged at the time it reads, and commits a little later. These
+//! three can miss one that is between the two.
 //!
-//! `offers_to` and `roster` leave out what has ended, and the clock can't be
-//! read at the snapshot itself. Read only later, it could pass the end of an
-//! offer whose replacement was made after the snapshot: the answer would have
-//! neither, though one of them always waited. So these two take a time from
-//! before the snapshot and one from after their rows ([`Call::now_if_sure`]).
-//! A row that counts the same at both counted so at the snapshot. If one ended
-//! in between, the answer is thrown away and the read is made again
-//! ([`read_ends!`]).
+//! `roster`, `invitation` and `offers_to` leave out what has ended. Each first
+//! takes the lock of every workspace it reads from, shared ([`Call::share`]), and
+//! reads the clock after every row whose end it looks at. At that time no change
+//! to those workspaces is under way: every one has committed, and is seen, or
+//! will read a later clock. Without the lock, a read just after an offer's end
+//! could show neither the offer nor its guest, and an accept that was judged just
+//! before the end could then succeed.
 //!
-//! `invitation` needs only the later time, since it answers for one digest, and
-//! no call ends an invitation that still counts and puts another under its
-//! digest in one step. So if its row had ended by that time, there was an
-//! instant during the call when the digest let nobody in: the snapshot, if it
-//! had ended by then, or else its end, or when it was spent or withdrawn.
+//! These reads hold the lock side by side, and nothing they look at under it can
+//! change, but that an ended row can be deleted. Postgres queues the calls that
+//! wait, so a change waits for the reads that came before it, and those that come
+//! after wait for the change. `offers_to` can need several workspaces. While it
+//! waits for one it holds those it has, so one slow change can hold up calls to
+//! other workspaces too. Each wait has the lock timeout as its bound.
 //!
-//! A change reads its clock before it commits, and a read sees only what was
-//! committed. So a read between the two can find that an offer has ended, and
-//! not see that it was replaced or accepted just before its end. The memory
-//! store has no such gap, since its calls run one at a time.
+//! What such a read says of one workspace says nothing of another. A roster of W
+//! can show that an end has passed while a change to V, judged before that end,
+//! can't be seen yet.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -99,7 +101,7 @@ use crate::sql_encode::{join, limit, split, uncount};
 use crate::workspaces::*;
 use crate::BoxFut;
 
-use super::{backend, col, Db, Fail, Mode, PostgresError};
+use super::{col, Db, Fail, Mode, PostgresError};
 
 /// A [`WorkspaceStore`] on Postgres, made by
 /// [`super::PostgresConfig::workspace_store`], on a pool of its own (ADR-0030
@@ -108,10 +110,10 @@ use super::{backend, col, Db, Fail, Mode, PostgresError};
 /// Its clock is the database's, so every instance of the host reads one
 /// clock. A host cannot set another.
 ///
-/// [`WorkspaceStore::offers_to`] and [`WorkspaceStore::roster`] read again if
-/// something they read ends meanwhile. If that still happens once the call
-/// timeout has passed ([`super::PostgresConfig::with_call_timeout`]), they fail
-/// with [`super::PostgresCode::TimedOut`].
+/// [`WorkspaceStore::roster`], [`WorkspaceStore::invitation`] and
+/// [`WorkspaceStore::offers_to`] wait for a change under way in a workspace they
+/// read from, and a change waits for them. One that waits past the lock timeout
+/// ([`super::PostgresConfig::with_lock_timeout`]) is an error.
 ///
 /// An invitation, an offer or a receipt that has run out counts for nothing
 /// from that instant, and its row is deleted later. Each
@@ -201,11 +203,13 @@ macro_rules! change {
 }
 
 /// Runs `$body`, a method of the [`Call`] `$call` that only reads, in one
-/// snapshot: all of its statements see the same instant.
+/// transaction of `$mode`. In a `Snapshot` all of its statements see the same
+/// instant. One that waits for a lock first is a `Write`, since a snapshot would
+/// be from before the wait.
 macro_rules! read {
-    ($store:expr, $op:literal, |$call:ident| $body:expr) => {{
+    ($store:expr, $mode:ident, $op:literal, |$call:ident| $body:expr) => {{
         let (db, clock) = (&$store.db, $store.clock.as_deref());
-        db.transact($op, Mode::Snapshot, move |mut tx| async move {
+        db.transact($op, Mode::$mode, move |mut tx| async move {
             let answered = {
                 let mut $call = Call {
                     c: &mut tx,
@@ -218,40 +222,6 @@ macro_rules! read {
         })
         .await
         .map_err(workspace_error)
-    }};
-}
-
-/// What a read that leaves out ended rows can say from its snapshot.
-enum Judged<T> {
-    Sure(T),
-    /// A row it read ended between the two times, so whether that row counted
-    /// at the snapshot can't be told.
-    Crossed,
-}
-
-use Judged::{Crossed, Sure};
-
-/// Runs `$body` as [`read!`] does, in a new transaction each time, until it is
-/// [`Sure`]. `$began` is a test's clock from before the transaction; the
-/// database's own is read inside it.
-///
-/// While the clock doesn't step back, an end can come between the two times of
-/// one attempt only, so this goes on only while rows keep ending as fast as they
-/// are read. No attempt begins once the call timeout has passed since the first
-/// one began, and the call then fails as timed out: an error says that nothing
-/// is known, where an answer could leave out what was there all along.
-macro_rules! read_ends {
-    ($store:expr, $op:literal, |$call:ident, $began:ident| $body:expr) => {{
-        let first = tokio::time::Instant::now();
-        loop {
-            let $began = $store.clock.as_deref().map(Clock::now);
-            if let Sure(answer) = read!($store, $op, |$call| $body)? {
-                break Ok(answer);
-            }
-            if first.elapsed() >= $store.db.call_timeout {
-                break Err(workspace_error(backend($op, Fail::TimedOut)));
-            }
-        }
     }};
 }
 
@@ -386,7 +356,7 @@ impl WorkspaceStore for PostgresWorkspaceStore {
         &self,
         digest: InvitationDigest,
     ) -> BoxFut<'_, Result<Option<(Workspace, WorkspaceInvitation)>, WorkspaceStoreError>> {
-        Box::pin(async move { read!(self, "invitation", |call| call.invitation(digest)) })
+        Box::pin(async move { read!(self, Write, "invitation", |call| call.invitation(digest)) })
     }
 
     fn accept_invitation(
@@ -432,7 +402,7 @@ impl WorkspaceStore for PostgresWorkspaceStore {
     ) -> BoxFut<'_, Result<Vec<(Workspace, WorkspaceOffer)>, WorkspaceStoreError>> {
         Box::pin(async move {
             let who = encode::person_key(&who);
-            read_ends!(self, "offers_to", |call, began| call.offers_to(who, began))
+            read!(self, Write, "offers_to", |call| call.offers_to(who))
         })
     }
 
@@ -503,7 +473,7 @@ impl WorkspaceStore for PostgresWorkspaceStore {
     ) -> BoxFut<'_, Result<WorkspaceAccess, WorkspaceStoreError>> {
         Box::pin(async move {
             let (name, who) = (&name, encode::person_key(&who));
-            read!(self, "access", |call| call.access(name, who))
+            read!(self, Snapshot, "access", |call| call.access(name, who))
         })
     }
 
@@ -513,7 +483,7 @@ impl WorkspaceStore for PostgresWorkspaceStore {
     ) -> BoxFut<'_, Result<Option<WorkspaceRoster>, WorkspaceStoreError>> {
         Box::pin(async move {
             let at = encode::workspace_key(&workspace);
-            read_ends!(self, "roster", |call, began| call.roster(at, began))
+            read!(self, Write, "roster", |call| call.roster(at))
         })
     }
 
@@ -525,7 +495,8 @@ impl WorkspaceStore for PostgresWorkspaceStore {
     ) -> BoxFut<'_, Result<Vec<WorkspaceHistoryRow>, WorkspaceStoreError>> {
         Box::pin(async move {
             let at = encode::workspace_key(&workspace);
-            read!(self, "history", |call| call.history(at, before, limit))
+            read!(self, Snapshot, "history", |call| call
+                .history(at, before, limit))
         })
     }
 
@@ -535,7 +506,7 @@ impl WorkspaceStore for PostgresWorkspaceStore {
     ) -> BoxFut<'_, Result<AttributeFreshness, WorkspaceStoreError>> {
         Box::pin(async move {
             let who = encode::person_key(&who);
-            read!(self, "freshness", |call| call.freshness(who))
+            read!(self, Snapshot, "freshness", |call| call.freshness(who))
         })
     }
 
@@ -791,20 +762,6 @@ pub(super) const SWEEP_INVITATIONS: &str = sweep!("workspace_invitations", "dige
 pub(super) const SWEEP_OFFERS: &str = sweep!("workspace_offers", "id_h");
 pub(super) const SWEEP_RECEIPTS: &str = sweep!("event_receipts", "receipt_h");
 
-/// Reads the database's time `$of` as whole seconds and nanoseconds. The epoch
-/// is `numeric`, which holds the microseconds exactly.
-macro_rules! time {
-    ($of:literal) => {
-        concat!(
-            "SELECT pg_catalog.floor(e)::bigint, \
-             ((e - pg_catalog.floor(e)) * 1000000000)::integer \
-             FROM (SELECT EXTRACT(epoch FROM pg_catalog.",
-            $of,
-            ") AS e) AS t"
-        )
-    };
-}
-
 /// Whose generation a call moves.
 #[derive(Clone, Copy)]
 pub(super) enum Target<'a> {
@@ -833,38 +790,21 @@ impl Call<'_> {
 
     /// The call's clock: a test's, or the database's at this statement.
     ///
-    /// A change reads it once, after it has locked every row whose end it
-    /// looks at.
+    /// A call reads it once: a change after it has locked every row whose end
+    /// it looks at, and a read after it has read them. The epoch is `numeric`,
+    /// which holds the microseconds exactly.
     pub(super) async fn now(&mut self) -> Result<SystemTime, Fail> {
         if let Some(clock) = self.clock {
             return Ok(clock.now());
         }
-        self.time(time!("clock_timestamp()")).await
-    }
-
-    async fn time(&mut self, sql: &'static str) -> Result<SystemTime, Fail> {
-        let (s, ns): (i64, i32) = sqlx::query_as(sql).fetch_one(&mut *self.c).await?;
+        let (s, ns): (i64, i32) = sqlx::query_as(
+            "SELECT pg_catalog.floor(e)::bigint, \
+             ((e - pg_catalog.floor(e)) * 1000000000)::integer \
+             FROM (SELECT EXTRACT(epoch FROM pg_catalog.clock_timestamp()) AS e) AS t",
+        )
+        .fetch_one(&mut *self.c)
+        .await?;
         Ok(join(s, ns)?)
-    }
-
-    /// The clock, for a read that has its rows, whose ends are `ends`. `None` if
-    /// one of them lies between a time before the read's snapshot and this one.
-    ///
-    /// The time before is `began`, a test's, or when the transaction began. That
-    /// is when the server received `BEGIN`, a message of its own ([`Db::transact`]),
-    /// and the snapshot is taken by a later one.
-    pub(super) async fn now_if_sure(
-        &mut self,
-        began: Option<SystemTime>,
-        ends: &[SystemTime],
-    ) -> Result<Option<SystemTime>, Fail> {
-        let now = self.now().await?;
-        let before = match began {
-            Some(began) => began,
-            None => self.time(time!("transaction_timestamp()")).await?,
-        };
-        let sure = ends.iter().all(|end| (*end <= before) == (*end <= now));
-        Ok(sure.then_some(now))
     }
 
     // ----- Statements whose every value is a digest -----
@@ -904,6 +844,26 @@ impl Call<'_> {
             .execute(&mut *self.c)
             .await?;
         self.live(at).await
+    }
+
+    /// Waits for every change under way in the workspaces `at`, and keeps the
+    /// next ones waiting until the call ends. Other reads can hold the same
+    /// locks beside it.
+    ///
+    /// They are asked for in the order of their keys, and each key once. A
+    /// change that waits makes the reads after it wait too, so two reads that
+    /// took two locks in opposite orders could each wait behind a change that
+    /// waits for the other. `unnest` gives the keys in the order of the array.
+    async fn share(&mut self, at: &[Key]) -> Result<(), Fail> {
+        let keys: BTreeSet<i64> = at.iter().map(|at| workspace_lock(self.db, *at)).collect();
+        sqlx::query(
+            "SELECT pg_catalog.pg_advisory_xact_lock_shared(k) \
+             FROM pg_catalog.unnest($1) AS k",
+        )
+        .bind(keys.into_iter().collect::<Vec<i64>>())
+        .execute(&mut *self.c)
+        .await?;
+        Ok(())
     }
 
     /// The workspace `at`: `None` if there is none, or if it was deleted.
@@ -1390,16 +1350,21 @@ impl Call<'_> {
         Ok(Commit(InvitationPut::Invited))
     }
 
-    async fn invitation(
+    pub(super) async fn invitation(
         &mut self,
         secret: InvitationDigest,
     ) -> Result<Option<(Workspace, WorkspaceInvitation)>, Fail> {
-        let sql = invitations!("WHERE digest = $1");
-        let Some(row) = self.one(sql, &[*secret.as_bytes()]).await? else {
+        let secret = *secret.as_bytes();
+        let Some(found) = self.one(FIND_INVITATION, &[secret]).await? else {
             return Ok(None);
         };
-        let at = digest(&row, 9)?;
+        let at = digest(&found, 0)?;
+        self.share(&[at]).await?;
         let Some(workspace) = self.live(at).await? else {
+            return Ok(None);
+        };
+        let sql = invitations!("WHERE digest = $1 AND workspace_h = $2");
+        let Some(row) = self.one(sql, &[secret, at]).await? else {
             return Ok(None);
         };
         let invitation = invitation_of(&row, &workspace.id)?;
@@ -1450,8 +1415,7 @@ impl Call<'_> {
         who: &WorkspacePerson,
     ) -> Ended<WorkspaceJoin> {
         let secret = *secret.as_bytes();
-        let sql = "SELECT workspace_h FROM $S.workspace_invitations WHERE digest = $1";
-        let Some(found) = self.one(sql, &[secret]).await? else {
+        let Some(found) = self.one(FIND_INVITATION, &[secret]).await? else {
             return Ok(RollBack(WorkspaceJoin::Gone));
         };
         let at = digest(&found, 0)?;
@@ -1597,20 +1561,24 @@ impl Call<'_> {
         Ok(Commit(OfferPut::Offered { replaced }))
     }
 
-    async fn offers_to(
+    /// The workspaces are found by every offer to `who`, those that have ended
+    /// too: an accept that is under way can have used one just before its end.
+    pub(super) async fn offers_to(
         &mut self,
         who: Key,
-        began: Option<SystemTime>,
-    ) -> Result<Judged<Vec<(Workspace, WorkspaceOffer)>>, Fail> {
+    ) -> Result<Vec<(Workspace, WorkspaceOffer)>, Fail> {
+        let sql = "SELECT workspace_h FROM $S.workspace_offers WHERE person_h = $1";
+        let found = self.all(sql, &[who]).await?;
+        let found: Vec<Key> = found
+            .iter()
+            .map(|row| digest(row, 0))
+            .collect::<Result<_, _>>()?;
+        self.share(&found).await?;
         let rows = self.all(offers!("WHERE person_h = $1"), &[who]).await?;
-        let ends = rows.iter().map(|row| instant(row, 10));
-        let ends = ends.collect::<Result<Vec<_>, _>>()?;
-        let Some(now) = self.now_if_sure(began, &ends).await? else {
-            return Ok(Crossed);
-        };
+        let now = self.now().await?;
         let mut open = Vec::new();
-        for (row, end) in rows.iter().zip(ends) {
-            if end <= now {
+        for row in &rows {
+            if instant(row, 10)? <= now {
                 continue;
             }
             let at = digest(row, 12)?;
@@ -1625,7 +1593,7 @@ impl Call<'_> {
                 open.push((workspace, offer));
             }
         }
-        Ok(Sure(open))
+        Ok(open)
     }
 
     /// Finds the offer `id` made to `who`, locks its workspace, and locks and
@@ -1696,7 +1664,7 @@ impl Call<'_> {
         Ok(Commit(Withdraw::Withdrawn))
     }
 
-    async fn withdraw_offer(
+    pub(super) async fn withdraw_offer(
         &mut self,
         at: Key,
         id: &OfferId,
@@ -1772,13 +1740,10 @@ impl Call<'_> {
         })
     }
 
-    async fn roster(
-        &mut self,
-        at: Key,
-        began: Option<SystemTime>,
-    ) -> Result<Judged<Option<WorkspaceRoster>>, Fail> {
+    pub(super) async fn roster(&mut self, at: Key) -> Result<Option<WorkspaceRoster>, Fail> {
+        self.share(&[at]).await?;
         let Some(workspace) = self.live(at).await? else {
-            return Ok(Sure(None));
+            return Ok(None);
         };
         let members = self.all(members!("WHERE workspace_h = $1"), &[at]).await?;
         let rules = self.rules_of(at).await?;
@@ -1787,6 +1752,7 @@ impl Call<'_> {
         let sql = invitations!("WHERE workspace_h = $1");
         let invitations = self.all(sql, &[at]).await?;
         let offers = self.all(offers!("WHERE workspace_h = $1"), &[at]).await?;
+        let now = self.now().await?;
         let block_of = |row: &PgRow| {
             Ok(WorkspaceBlock {
                 who: person(row, 0)?,
@@ -1807,15 +1773,9 @@ impl Call<'_> {
                 .collect::<Result<_, _>>()?,
             workspace,
         };
-        let invited = roster.invitations.iter().map(|i| i.expires_at);
-        let offered = roster.offers.iter().map(|o| o.expires_at);
-        let ends: Vec<SystemTime> = invited.chain(offered).collect();
-        let Some(now) = self.now_if_sure(began, &ends).await? else {
-            return Ok(Crossed);
-        };
         roster.invitations.retain(|i| now < i.expires_at);
         roster.offers.retain(|o| now < o.expires_at);
-        Ok(Sure(Some(roster)))
+        Ok(Some(roster))
     }
 
     async fn history(
@@ -2001,5 +1961,7 @@ impl Call<'_> {
         Ok(Commit(()))
     }
 }
+
+const FIND_INVITATION: &str = "SELECT workspace_h FROM $S.workspace_invitations WHERE digest = $1";
 
 const DELETE_OFFER: &str = "DELETE FROM $S.workspace_offers WHERE id_h = $1";

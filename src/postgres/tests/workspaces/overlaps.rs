@@ -7,16 +7,14 @@
 //! A race that the contract runs is any order the two happen to take. These are
 //! the orders that a lock left out, or taken too late, answers wrongly.
 //!
-//! The same is done to a read that is halfway, by a lock on a table it has yet
-//! to read. Its snapshot is older than that wait, since the first statement of
-//! every transaction of the store takes it. So what the first call commits is
-//! not in it, and the clock moves before the read goes on.
+//! Where a read is stopped halfway, that is by a lock on a table it has yet to
+//! read, or by the clock it reads, which a test sets.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use super::super::super::workspaces::{End, Target};
 use super::*;
-use crate::sql_encode::workspaces::{offer_key, workspace_key};
+use crate::sql_encode::workspaces::{offer_key, person_key, workspace_key};
 use crate::AttributesChange::{Applied, Repeat};
 use crate::Clock;
 
@@ -58,13 +56,9 @@ impl Held {
     /// Such a transaction that holds `table`, so that a read of it waits.
     async fn holding(site: &Site, table: &str) -> Self {
         let mut held = Self::on(site).await;
-        held.lock(table).await;
-        held
-    }
-
-    async fn lock(&mut self, table: &str) {
         let sql = format!("LOCK TABLE $S.{table} IN ACCESS EXCLUSIVE MODE");
-        self.run(&sql).await;
+        held.run(&sql).await;
+        held
     }
 
     /// The next call on this transaction.
@@ -84,21 +78,7 @@ impl Held {
 
     /// Returns once `n` other backends wait for a lock this one holds.
     async fn is_waited_for_by(&mut self, n: i64) {
-        for _ in 0..250 {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_catalog.pg_locks \
-                 WHERE NOT granted AND $1 = ANY (pg_catalog.pg_blocking_pids(pid))",
-            )
-            .bind(self.pid)
-            .fetch_one(&mut self.watch)
-            .await
-            .unwrap();
-            if waiting == n {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("{n} calls did not come to wait for the first");
+        waited_for(&mut self.watch, self.pid, n).await;
     }
 
     /// Runs `second` until it waits for this transaction, then `meanwhile`,
@@ -116,30 +96,26 @@ impl Held {
         });
         answer
     }
+}
 
-    /// Runs `read` until it waits for the table this transaction holds, then
-    /// `change` here, and commits that once the clock is at `then`.
-    async fn during<T>(
-        &mut self,
-        read: impl std::future::Future<Output = T>,
-        change: impl AsyncFnOnce(&mut Self),
-        then: SystemTime,
-    ) -> T {
-        let (answer, ()) = tokio::join!(read, async {
-            self.is_waited_for_by(1).await;
-            change(self).await;
-            self.clock.set(then);
-            self.run("COMMIT").await;
-        });
-        answer
+/// Returns once `n` backends wait for `pid`: for a lock it holds, or behind it
+/// in the queue for one.
+async fn waited_for(watch: &mut PgConnection, pid: i32, n: i64) {
+    for _ in 0..250 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_catalog.pg_locks \
+             WHERE NOT granted AND $1 = ANY (pg_catalog.pg_blocking_pids(pid))",
+        )
+        .bind(pid)
+        .fetch_one(&mut *watch)
+        .await
+        .unwrap();
+        if waiting == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-
-    /// Makes `new`, which replaces the offer `old`.
-    async fn replace(&mut self, old: &str, new: NewOffer) {
-        let put = self.call().make_offer(&new, &host()).await;
-        let replaced = Some(OfferId::new(old));
-        assert_eq!(done(put), OfferPut::Offered { replaced });
-    }
+    panic!("{n} calls did not come to wait for the first");
 }
 
 /// An advisory lock as `pg_locks` shows it: the two halves of its key, 1 for a
@@ -711,46 +687,6 @@ async fn pg_freshness_is_read_at_one_instant() {
     assert_eq!((after.person, after.everyone), (1, 1));
 }
 
-/// Alice's link is withdrawn, and then she can manage again, while it is being
-/// read. There was no instant when it could be used, so it isn't shown. The
-/// other link, which was not withdrawn, shows that hers are good again.
-#[tokio::test]
-async fn pg_an_invitation_is_read_at_one_instant() {
-    let site = Site::new().await;
-    site.make("w").await;
-    let alice = Actor::Person(crate::Principal {
-        issuer: person("alice").issuer,
-        subject: person("alice").subject,
-        session: None,
-    });
-    let added = site.store.add_member(w(), named("carol", true), AS_HOST);
-    assert_eq!(added.await.unwrap(), MemberAdd::Added);
-    for id in ["i", "j"] {
-        let put = site.store.invite(invitation(id, WEEK), alice.clone()).await;
-        assert_eq!(put.unwrap(), InvitationPut::Invited);
-    }
-    let grant = WorkspaceGrant::default();
-    let demoted = site.store.set_grant(w(), person("alice"), grant, HOST);
-    assert_eq!(demoted.await.unwrap(), GrantSet::Changed);
-    let mut holder = Held::on(&site).await;
-    holder
-        .run("LOCK TABLE $S.workspace_members IN ACCESS EXCLUSIVE MODE")
-        .await;
-    let digest = InvitationDigest::of;
-    let (read, ()) = tokio::join!(site.store.invitation(digest("i")), async {
-        holder.is_waited_for_by(1).await;
-        let id = InvitationId::new("i");
-        let gone = site.store.withdraw_invitation(w(), id, HOST).await;
-        assert_eq!(gone.unwrap(), Withdraw::Withdrawn);
-        holder
-            .run("UPDATE $S.workspace_members SET manage = true; COMMIT")
-            .await;
-    });
-    assert_eq!(read.unwrap(), None);
-    let other = site.store.invitation(digest("j")).await.unwrap();
-    assert!(other.is_some(), "Alice's links are good again");
-}
-
 /// The offer O1 to Bob and the invitation I, made at the start, end now.
 fn over() -> SystemTime {
     start() + WEEK
@@ -784,136 +720,476 @@ async fn roster_of(site: &Site) -> [Vec<String>; 3] {
     ]
 }
 
-/// O2 replaces O1 just before it ends, after the read's snapshot, and the read
-/// goes on once O1 has ended. An offer waited for Bob all along, so he is shown
-/// one.
-#[tokio::test]
-async fn pg_offers_are_read_while_one_is_replaced_and_ends() {
-    let site = nearly_over().await;
-    let mut first = Held::holding(&site, "workspace_offers").await;
-    let replace = async |first: &mut Held| first.replace("o1", offer("o2", "bob")).await;
-    let got = first.during(offers_to_bob(&site), replace, over()).await;
-    assert_eq!(got, ["o2"]);
+/// The ids of the invitation that the digest of I lets someone use.
+async fn invitation_i(site: &Site) -> Option<String> {
+    let open = site.store.invitation(InvitationDigest::of("i")).await;
+    open.unwrap().map(|(_, i)| i.id.as_str().to_owned())
 }
 
-/// The same for the managers' view of the offers.
-#[tokio::test]
-async fn pg_a_roster_is_read_while_an_offer_is_replaced_and_ends() {
-    let site = nearly_over().await;
-    let mut first = Held::holding(&site, "workspace_offers").await;
-    let replace = async |first: &mut Held| first.replace("o1", offer("o2", "bob")).await;
-    let [members, _, offers] = first.during(roster_of(&site), replace, over()).await;
-    assert_eq!(members, ["alice"]);
-    assert_eq!(offers, ["o2"]);
-}
-
-/// Bob comes in just before what lets him in ends, after the read's snapshot,
-/// and the read goes on once it has ended. The roster has him as a member: it
-/// never has neither him nor what waited for him.
-#[tokio::test]
-async fn pg_a_roster_is_read_while_a_guest_comes_in_and_the_way_in_ends() {
-    for by_offer in [true, false] {
-        let site = nearly_over().await;
-        let table = match by_offer {
-            true => "workspace_offers",
-            false => "workspace_invitations",
-        };
-        let mut first = Held::holding(&site, table).await;
-        let come_in = async |first: &mut Held| {
-            let (id, bob) = (OfferId::new("o1"), person("bob"));
-            let answer = if by_offer {
-                let kind = MemberKind::Person;
-                first.call().accept_offer(&id, &bob, kind).await
-            } else {
-                let digest = InvitationDigest::of("i");
-                first.call().accept_invitation(digest, &bob).await
-            };
-            assert!(joined(Ok(done(answer))));
-        };
-        let [members, invitations, offers] = first.during(roster_of(&site), come_in, over()).await;
-        assert_eq!(members, ["alice", "bob"], "by offer: {by_offer}");
-        assert!(invitations.is_empty(), "{invitations:?}");
-        assert!(offers.is_empty(), "{offers:?}");
+/// Whether `who` is a member, as a request of theirs would find.
+async fn is_member(site: &Site, who: &str) -> bool {
+    let name = WorkspaceName::new("w").unwrap();
+    let access = site.store.access(name, person(who)).await.unwrap();
+    match access.standing {
+        WorkspaceStanding::Open { member, .. } => member.is_some(),
+        other => panic!("{other:?}"),
     }
 }
 
-/// O1 and I end while they are being read, and nothing took their place. The
-/// answer is without them, though their rows are still in the tables.
+/// O2 replaced O1 just before its end, and has not committed when a read
+/// begins, past that end. The read waits, and shows O2. If the change is rolled
+/// back, it shows neither.
 #[tokio::test]
-async fn pg_what_ends_while_it_is_read_is_left_out() {
-    let mut site = nearly_over().await;
-    let mut first = Held::holding(&site, "workspace_offers").await;
-    let got = first.during(offers_to_bob(&site), async |_| (), over());
-    assert!(got.await.is_empty());
-    site.clock.set(over() - NANO);
-    let mut first = Held::holding(&site, "workspace_offers").await;
-    let [members, invitations, offers] = first.during(roster_of(&site), async |_| (), over()).await;
-    assert_eq!(members, ["alice"]);
-    assert!(invitations.is_empty(), "{invitations:?}");
-    assert!(offers.is_empty(), "{offers:?}");
-    assert_eq!(site.count("workspace_offers").await, 1);
-    assert_eq!(site.count("workspace_invitations").await, 1);
-}
-
-/// O1 is replaced by O2 and ends during the first attempt, and O2 by O3 during
-/// the second. The third finds O3. The second holder asks for the table while
-/// the first attempt waits for it, so it has the table once that attempt ends,
-/// and the second attempt waits in its turn.
-#[tokio::test]
-async fn pg_offers_are_read_while_two_end_one_after_the_other() {
-    let site = nearly_over().await;
-    let day = WEEK / 7;
-    let mut first = Held::holding(&site, "workspace_offers").await;
-    let mut second = Held::on(&site).await;
-    let (got, ()) = tokio::join!(offers_to_bob(&site), async {
-        first.is_waited_for_by(1).await;
-        let short = NewOffer {
-            lifetime: day,
-            ..offer("o2", "bob")
-        };
-        first.replace("o1", short).await;
-        tokio::join!(second.lock("workspace_offers"), async {
-            first.is_waited_for_by(2).await;
+async fn pg_a_read_waits_while_an_offer_is_replaced() {
+    for end in ENDS {
+        for by_bob in [true, false] {
+            let site = nearly_over().await;
+            let mut first = Held::on(&site).await;
+            let put = first.call().make_offer(&offer("o2", "bob"), &host()).await;
+            let replaced = Some(OfferId::new("o1"));
+            assert_eq!(done(put), OfferPut::Offered { replaced });
             site.clock.set(over());
-            first.run("COMMIT").await;
-        });
-        second.is_waited_for_by(1).await;
-        second.replace("o2", offer("o3", "bob")).await;
-        site.clock.set(over() - NANO + day);
-        second.run("COMMIT").await;
-    });
-    assert_eq!(got, ["o3"]);
-}
-
-/// A clock on which O1 and I end during every attempt of a read: of its two
-/// readings, the first is just before their end and the second is at it.
-struct AlwaysEnding(AtomicUsize);
-
-impl Clock for AlwaysEnding {
-    fn now(&self) -> SystemTime {
-        match self.0.fetch_add(1, Ordering::SeqCst) % 2 {
-            0 => over() - NANO,
-            _ => over(),
+            let got = if by_bob {
+                first.then(offers_to_bob(&site), || {}, end).await
+            } else {
+                let [members, invitations, offers] = first.then(roster_of(&site), || {}, end).await;
+                assert_eq!(members, ["alice"]);
+                assert!(invitations.is_empty(), "{invitations:?}");
+                offers
+            };
+            let want: &[&str] = if end == "COMMIT" { &["o2"] } else { &[] };
+            assert_eq!(got, want, "{end}, read by Bob: {by_bob}");
         }
     }
 }
 
-/// A read that can't be sure of any attempt goes on until the call timeout, and
-/// is then an error. It never answers without what might have been replaced.
+/// Bob came in just before what let him in ended, and that has not committed
+/// when a read begins, past the end. The read waits. Then what let him in is
+/// gone and he is a member. If his coming in is rolled back, it has ended and he
+/// is none. So a read that no longer shows it is never followed by one that has
+/// him outside, and then by one that has him inside.
 #[tokio::test]
-async fn pg_a_read_whose_every_attempt_meets_an_end_times_out() {
+async fn pg_a_read_waits_while_a_guest_comes_in() {
+    for end in ENDS {
+        for by_offer in [true, false] {
+            for by_roster in [true, false] {
+                let site = nearly_over().await;
+                let mut first = Held::on(&site).await;
+                let (id, bob) = (OfferId::new("o1"), person("bob"));
+                let answer = if by_offer {
+                    let kind = MemberKind::Person;
+                    first.call().accept_offer(&id, &bob, kind).await
+                } else {
+                    let digest = InvitationDigest::of("i");
+                    first.call().accept_invitation(digest, &bob).await
+                };
+                assert!(joined(Ok(done(answer))));
+                site.clock.set(over());
+                let case = format!("{end}, by offer: {by_offer}, by roster: {by_roster}");
+                let came = end == "COMMIT";
+                if by_roster {
+                    let [members, invitations, offers] =
+                        first.then(roster_of(&site), || {}, end).await;
+                    let want: &[&str] = if came { &["alice", "bob"] } else { &["alice"] };
+                    assert_eq!(members, want, "{case}");
+                    assert!(invitations.is_empty(), "{case}: {invitations:?}");
+                    assert!(offers.is_empty(), "{case}: {offers:?}");
+                } else if by_offer {
+                    let waits = first.then(offers_to_bob(&site), || {}, end).await;
+                    assert!(waits.is_empty(), "{case}: {waits:?}");
+                } else {
+                    let open = first.then(invitation_i(&site), || {}, end).await;
+                    assert_eq!(open, None, "{case}");
+                }
+                assert_eq!(is_member(&site, "bob").await, came, "{case}");
+            }
+        }
+    }
+}
+
+/// The workspace is being deleted, and O1 and I have not ended. Each read waits
+/// for that. Then there is nothing to show, or all is as before.
+#[tokio::test]
+async fn pg_a_read_waits_while_the_workspace_is_deleted() {
+    async fn deleting(site: &Site) -> Held {
+        let mut first = Held::on(site).await;
+        let gone = first.call().delete(workspace_key(&w()), &host()).await;
+        assert_eq!(done(gone), WorkspaceDelete::Deleted);
+        first
+    }
+    for end in ENDS {
+        let gone = end == "COMMIT";
+        let site = nearly_over().await;
+        let mut first = deleting(&site).await;
+        let waits = first.then(offers_to_bob(&site), || {}, end).await;
+        assert_eq!(waits.is_empty(), gone, "{end}: {waits:?}");
+
+        let site = nearly_over().await;
+        let mut first = deleting(&site).await;
+        let roster = first.then(site.store.roster(w()), || {}, end).await;
+        assert_eq!(roster.unwrap().is_none(), gone, "{end}");
+
+        let site = nearly_over().await;
+        let mut first = deleting(&site).await;
+        let open = first.then(invitation_i(&site), || {}, end).await;
+        assert_eq!(open.is_none(), gone, "{end}: {open:?}");
+    }
+}
+
+/// O1 or I is being withdrawn, and has not ended. What a read found before it
+/// waited is not what it shows: it reads the row again.
+#[tokio::test]
+async fn pg_a_read_waits_while_what_it_found_is_withdrawn() {
+    for end in ENDS {
+        for an_offer in [true, false] {
+            let site = nearly_over().await;
+            let mut first = Held::on(&site).await;
+            let (at, by) = (workspace_key(&w()), host());
+            let gone = if an_offer {
+                first
+                    .call()
+                    .withdraw_offer(at, &OfferId::new("o1"), &by)
+                    .await
+            } else {
+                let id = InvitationId::new("i");
+                first.call().withdraw_invitation(at, &id, &by).await
+            };
+            assert_eq!(done(gone), Withdraw::Withdrawn);
+            let shows_none = if an_offer {
+                first
+                    .then(offers_to_bob(&site), || {}, end)
+                    .await
+                    .is_empty()
+            } else {
+                first.then(invitation_i(&site), || {}, end).await.is_none()
+            };
+            assert_eq!(shows_none, end == "COMMIT", "{end}, an offer: {an_offer}");
+        }
+    }
+}
+
+/// I has ended, and while a read of its digest waits for its workspace, another
+/// workspace makes an invitation with the same digest. The read has not locked
+/// that one, and doesn't answer it as if it were this one's.
+#[tokio::test]
+async fn pg_an_invitation_s_digest_goes_to_another_workspace_while_it_is_read() {
     let site = nearly_over().await;
-    let config = site.config.clone();
-    let config = config.with_call_timeout(Duration::from_millis(500));
-    let clock = Arc::new(AlwaysEnding(AtomicUsize::new(0)));
-    let db = config.connect().await.unwrap();
-    let store = PostgresWorkspaceStore::with_clock(db, clock.clone());
-    let offers = store.offers_to(person("bob")).await.unwrap_err();
-    let readings = clock.0.load(Ordering::SeqCst);
-    assert!(readings > 2, "one attempt is not all: {readings}");
-    let roster = store.roster(w()).await.unwrap_err();
-    for (e, read) in [(offers, "offers_to"), (roster, "roster")] {
-        let source = std::error::Error::source(&e).unwrap().to_string();
-        assert_eq!(source, format!("postgres store: {read} failed: timed out"));
+    site.make("v").await;
+    site.clock.set(over());
+    let mut first = Held::on(&site).await;
+    assert!(first
+        .call()
+        .lock(workspace_key(&w()))
+        .await
+        .unwrap()
+        .is_some());
+    let (read, ()) = tokio::join!(invitation_i(&site), async {
+        first.is_waited_for_by(1).await;
+        let theirs = NewInvitation {
+            id: InvitationId::new("j"),
+            workspace: WorkspaceId::new("v"),
+            ..invitation("i", WEEK)
+        };
+        let put = site.store.invite(theirs, HOST).await;
+        assert_eq!(put.unwrap(), InvitationPut::Invited);
+        first.run("COMMIT").await;
+    });
+    assert_eq!(read, None);
+    assert_eq!(invitation_i(&site).await.as_deref(), Some("j"));
+}
+
+/// The reads that look at no end wait for no change. They answer while a delete
+/// is held, from before it.
+#[tokio::test]
+async fn pg_the_other_reads_wait_for_no_change() {
+    let site = nearly_over().await;
+    let mut first = Held::on(&site).await;
+    let gone = first.call().delete(workspace_key(&w()), &host()).await;
+    assert_eq!(done(gone), WorkspaceDelete::Deleted);
+    assert!(is_member(&site, "alice").await);
+    let told = site.store.history(w(), None, 1).await.unwrap();
+    assert!(
+        matches!(told[0].change, WorkspaceChange::Invited { .. }),
+        "{told:?}"
+    );
+    let fresh = site.store.freshness(person("bob")).await.unwrap();
+    assert_eq!((fresh.person, fresh.everyone), (0, 0));
+    first.run("COMMIT").await;
+}
+
+/// Each read that looks at an end holds its workspace, shared, until it ends.
+#[tokio::test]
+async fn pg_a_read_holds_its_workspace_shared() {
+    let site = nearly_over().await;
+    let want = [on_workspace(&site, "w", "ShareLock")];
+    let mut read = Held::on(&site).await;
+    let roster = read.call().roster(workspace_key(&w())).await;
+    assert!(roster.unwrap().is_some());
+    let held = advisory_locks(&mut read.watch, read.pid).await;
+    assert_eq!(held, want);
+
+    let mut read = Held::on(&site).await;
+    let open = read.call().invitation(InvitationDigest::of("i")).await;
+    assert!(open.unwrap().is_some());
+    let held = advisory_locks(&mut read.watch, read.pid).await;
+    assert_eq!(held, want);
+
+    let mut read = Held::on(&site).await;
+    let waits = read.call().offers_to(person_key(&person("bob"))).await;
+    assert_eq!(waits.unwrap().len(), 1);
+    let held = advisory_locks(&mut read.watch, read.pid).await;
+    assert_eq!(held, want);
+}
+
+/// A read holds the workspace, a change waits for it, and a second read comes.
+/// It waits behind the change, though the first read's lock would let it in, and
+/// so sees what the change did. If it went first, enough reads could keep a
+/// change waiting for good.
+#[tokio::test]
+async fn pg_a_read_waits_behind_a_change_that_waits() {
+    let site = Site::new().await;
+    site.make("w").await;
+    let at = workspace_key(&w());
+    let (mut first, mut change) = (Held::on(&site).await, Held::on(&site).await);
+    let mut second = Held::on(&site).await;
+    let (first_pid, change_pid) = (first.pid, change.pid);
+    assert!(first.call().roster(at).await.unwrap().is_some());
+    let (carol, by) = (named("carol", false), host());
+    let (added, seen, ()) = tokio::join!(
+        async {
+            let added = change.call().add(at, &carol, &by).await;
+            waited_for(&mut change.watch, change_pid, 1).await;
+            change.run("COMMIT").await;
+            done(added)
+        },
+        async {
+            waited_for(&mut second.watch, first_pid, 1).await;
+            second.call().roster(at).await.unwrap().unwrap()
+        },
+        async {
+            waited_for(&mut first.watch, change_pid, 1).await;
+            first.run("COMMIT").await;
+        }
+    );
+    assert_eq!(added, MemberAdd::Added);
+    assert!(seen.members.iter().any(|m| m.who == person("carol")));
+}
+
+/// Four connections read the roster without a pause, and one change comes. It
+/// gets its turn within the lock timeout, or it would be an error.
+#[tokio::test]
+async fn pg_a_change_gets_its_turn_among_many_reads() {
+    let site = Site::new().await;
+    site.make("w").await;
+    let config = site.config.clone().with_max_connections(4);
+    let reads = config.workspace_store().await.unwrap();
+    let (seen, changed) = (Cell::new(0), Cell::new(false));
+    let read = async || {
+        while !changed.get() {
+            assert!(reads.roster(w()).await.unwrap().is_some());
+            seen.set(seen.get() + 1);
+        }
+    };
+    tokio::join!(read(), read(), read(), read(), async {
+        while seen.get() < 8 {
+            tokio::task::yield_now().await;
+        }
+        let added = site.store.add_member(w(), named("carol", false), AS_HOST);
+        let added = added.await;
+        changed.set(true);
+        assert_eq!(added.unwrap(), MemberAdd::Added);
+    });
+}
+
+/// The ids of two workspaces, the one whose lock is asked for first and the
+/// other. Their digests are in the opposite order.
+fn in_lock_order(site: &Site) -> [String; 2] {
+    let digest = |id: &String| workspace_key(&WorkspaceId::new(id.as_str()));
+    let lock = |id: &String| {
+        let (high, low) = halves(site, &[&b"workspace\0"[..], &digest(id)].concat());
+        high << 32 | low
+    };
+    let ids: Vec<String> = (0..20).map(|n| format!("w{n}")).collect();
+    let pairs = ids.iter().flat_map(|a| ids.iter().map(move |b| (a, b)));
+    let mut pairs = pairs.filter(|(a, b)| lock(a) < lock(b) && digest(a) > digest(b));
+    let (a, b) = pairs.next().expect("twenty ids in one order both ways");
+    [a.clone(), b.clone()]
+}
+
+/// Offers from two workspaces wait for Bob. The read asks for the lock that is
+/// first in the order of the keys, and holds nothing while it waits for it. It
+/// holds that one while it waits for the other. The offers went in the other way
+/// round, and so are the workspaces' digests. Postgres can untangle two reads
+/// that took their locks in opposite orders with no error, so the order is
+/// looked at itself.
+#[tokio::test]
+async fn pg_the_offers_workspaces_are_locked_in_the_order_of_their_keys() {
+    let site = Site::new().await;
+    let ids = in_lock_order(&site);
+    for (n, id) in ids.iter().rev().enumerate() {
+        site.make(id).await;
+        let put = offer_in(id, offer(&format!("o{n}"), "bob"));
+        let put = site.store.make_offer(put, HOST).await;
+        assert_eq!(put.unwrap(), OfferPut::Offered { replaced: None });
+    }
+    let [low, high] = ids
+        .each_ref()
+        .map(|id| on_workspace(&site, id, "ShareLock"));
+    let waiting = |lock: &Advisory| {
+        let mut lock = lock.clone();
+        lock.4 = false;
+        lock
+    };
+    for (busy, want) in [
+        (&ids[0], vec![waiting(&low)]),
+        (&ids[1], vec![low.clone(), waiting(&high)]),
+    ] {
+        let mut first = Held::on(&site).await;
+        let at = workspace_key(&WorkspaceId::new(busy.as_str()));
+        assert!(first.call().lock(at).await.unwrap().is_some());
+        let mut read = Held::on(&site).await;
+        let pid = read.pid;
+        let (open, held) = tokio::join!(
+            async { read.call().offers_to(person_key(&person("bob"))).await },
+            async {
+                first.is_waited_for_by(1).await;
+                let held = advisory_locks(&mut first.watch, pid).await;
+                first.run("COMMIT").await;
+                held
+            }
+        );
+        assert_eq!(open.unwrap().len(), 2);
+        let sorted = |mut locks: Vec<Advisory>| {
+            locks.sort();
+            locks
+        };
+        assert_eq!(sorted(held), sorted(want), "while {busy} is busy");
+    }
+}
+
+/// Bob and Carol each have offers from the same two workspaces, and both look at
+/// them while a change waits in each. All four finish. They run on connections
+/// of the test's, since the store would run a deadlock's victim again and hide
+/// it.
+#[tokio::test]
+async fn pg_two_reads_of_two_workspaces_pass_a_change_in_each() {
+    let site = Site::new().await;
+    let ids = in_lock_order(&site);
+    for id in &ids {
+        site.make(id).await;
+        for to in ["bob", "carol"] {
+            let put = offer_in(id, offer(&format!("{id}-{to}"), to));
+            let put = site.store.make_offer(put, HOST).await;
+            assert_eq!(put.unwrap(), OfferPut::Offered { replaced: None });
+        }
+    }
+    let [low, high] = ids
+        .each_ref()
+        .map(|id| workspace_key(&WorkspaceId::new(id.as_str())));
+    async fn read(held: &mut Held, who: &str) -> usize {
+        let open = held.call().offers_to(person_key(&person(who))).await;
+        held.run("COMMIT").await;
+        open.unwrap().len()
+    }
+    async fn change(held: &mut Held, at: [u8; 32]) -> MemberAdd {
+        let added = held.call().add(at, &named("dan", false), &host()).await;
+        held.run("COMMIT").await;
+        done(added)
+    }
+    let mut first = Held::on(&site).await;
+    assert!(first.call().lock(high).await.unwrap().is_some());
+    let (mut bob, mut carol) = (Held::on(&site).await, Held::on(&site).await);
+    let (mut in_low, mut in_high) = (Held::on(&site).await, Held::on(&site).await);
+    let (first_pid, bob_pid, low_pid) = (first.pid, bob.pid, in_low.pid);
+    let (for_bob, for_carol, one, other, ()) = tokio::join!(
+        read(&mut bob, "bob"),
+        async {
+            waited_for(&mut carol.watch, bob_pid, 1).await;
+            read(&mut carol, "carol").await
+        },
+        async {
+            waited_for(&mut in_low.watch, first_pid, 1).await;
+            change(&mut in_low, low).await
+        },
+        async {
+            waited_for(&mut in_high.watch, low_pid, 1).await;
+            change(&mut in_high, high).await
+        },
+        async {
+            first.is_waited_for_by(2).await;
+            first.run("COMMIT").await;
+        }
+    );
+    assert_eq!((for_bob, for_carol), (2, 2));
+    assert_eq!((one, other), (MemberAdd::Added, MemberAdd::Added));
+}
+
+/// O1 and I end while a read of them is stopped before it has them, and nothing
+/// took their place. The answer is without them, though their rows are still in
+/// the tables.
+#[tokio::test]
+async fn pg_what_ends_while_it_is_read_is_left_out() {
+    let mut site = nearly_over().await;
+    let clock = site.clock.clone();
+    let end = || clock.set(over());
+    let mut first = Held::holding(&site, "workspace_offers").await;
+    let waits = first.then(offers_to_bob(&site), end, "COMMIT").await;
+    assert!(waits.is_empty(), "{waits:?}");
+    site.clock.set(over() - NANO);
+    let mut first = Held::holding(&site, "workspace_offers").await;
+    let [members, invitations, offers] = first.then(roster_of(&site), end, "COMMIT").await;
+    assert_eq!(members, ["alice"]);
+    assert!(invitations.is_empty(), "{invitations:?}");
+    assert!(offers.is_empty(), "{offers:?}");
+    site.clock.set(over() - NANO);
+    let mut first = Held::holding(&site, "workspaces").await;
+    let open = first.then(invitation_i(&site), end, "COMMIT").await;
+    assert_eq!(open, None);
+    assert_eq!(site.count("workspace_offers").await, 1);
+    assert_eq!(site.count("workspace_invitations").await, 1);
+}
+
+/// A clock that deletes O1 and I as it is read, as another call's sweep can that
+/// reads its own a moment later.
+struct SweptAsItIsRead(Schema);
+
+impl Clock for SweptAsItIsRead {
+    fn now(&self) -> SystemTime {
+        let sql = "DELETE FROM $S.workspace_offers; DELETE FROM $S.workspace_invitations";
+        let sql = self.0.sql(sql);
+        let swept = std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+                sqlx::raw_sql(sql).execute(&mut conn).await.unwrap();
+            });
+        });
+        swept.join().unwrap();
+        over() - NANO
+    }
+}
+
+/// A read has every row whose end it looks at when it reads the clock. If it
+/// read the clock first, a row that still counted by it could be swept before
+/// the read came to it, and the answer would be without it.
+#[tokio::test]
+async fn pg_a_read_has_its_rows_before_it_reads_the_clock() {
+    for read in ["offers_to", "roster", "invitation"] {
+        let mut site = nearly_over().await;
+        let clock = Arc::new(SweptAsItIsRead(site.schema.clone()));
+        let db = site.config.connect().await.unwrap();
+        site.store = PostgresWorkspaceStore::with_clock(db, clock);
+        match read {
+            "offers_to" => assert_eq!(offers_to_bob(&site).await, ["o1"]),
+            "roster" => {
+                let [_, invitations, offers] = roster_of(&site).await;
+                assert_eq!((invitations, offers), (vec!["i".into()], vec!["o1".into()]));
+            }
+            _ => assert_eq!(invitation_i(&site).await.as_deref(), Some("i")),
+        }
+        assert_eq!(site.count("workspace_offers").await, 0, "{read}");
     }
 }
