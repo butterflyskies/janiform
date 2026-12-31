@@ -5,10 +5,16 @@
 
 Proposed for [#341](https://forgejo.svc.echoes/lacuna/janiform/issues/341).
 Nothing here is built, and every name in the code is provisional. Each choice
-is marked **Decision for review** and carries a recommendation. Four of them
-need the maintainer: see "Questions for the maintainer".
+still open is marked **Decision for review** and carries a recommendation. The
+maintainer has answered the four that were theirs: see "What the maintainer
+decided". The last answer added D138 to D140.
 
 ## Context
+
+**A workspace is a group of people and the things that belong to them, inside
+one app.** Alice signs in once. She edits the book club's notes and only reads
+the choir's. Inviting Bob to the choir shows him nothing of the book club. Other
+products call this a team, an organization or a tenant.
 
 Someone built a notes app, and now other people want in. They want Alice to
 invite Bob, Bob to read but not save, and Alice's book club to stay apart from
@@ -50,15 +56,19 @@ that.
 
 ### D127. Janiform keeps workspaces, members and invitations
 
-**Decision for review.** Recommended: yes, in a new host-supplied store trait,
-`WorkspaceStore`, with memory, SQLite and Postgres implementations and one
-contract suite, as the other stores have (ADR-0021 D90).
+**Decided:** yes, in a new host-supplied store trait, `WorkspaceStore`, with
+memory, SQLite and Postgres implementations. The trait is public, so an app can
+bring its own store. **Its contract suite is public too,** as every store's is
+today (`pending_store_contract`, for one), so that whoever writes one can run the
+tests ours must pass.
 
 It keeps:
 
 - **a workspace:** an id, an address name, a title;
 - **a member:** a workspace, a person (issuer and subject), their roles, and a
   label;
+- **a rule:** a workspace, an attribute and a value, and the roles it gives to
+  everyone who matches (D138);
 - **an invitation:** a workspace, roles, a label, an expiry, who made it, and
   the SHA-256 of its secret, never the secret;
 - **an offer** of a place to a named person or agent, until it is answered (D133);
@@ -124,6 +134,8 @@ false, or could not be found out, it does not run.
 | A workspace this person isn't in | the same 404, byte for byte |
 | A member, but the policies say no | 403 |
 | The workspace store or the policies can't be read | 503 |
+| It turns on an attribute that can't be read, and janiform knows this person belongs here (D139) | 503, which says so |
+| The same, and it doesn't know that | the same 404 as a stranger |
 
 The two 404s match so that a stranger can't find out which workspaces exist by
 asking.
@@ -134,10 +146,10 @@ refused again. "Not yours" and "no such workspace" are one error there too. A
 member who may not edit is told so, and never with `insufficient_scope`, which
 would send the client to ask for a bigger token. No token makes Bob an editor.
 
-**Decision for review: `Edit`, not `Editor`.** The first sketch of this ([#341,
+**Decided: `Edit`, not `Editor`.** The first sketch of this ([#341,
 comment
 52783](https://forgejo.svc.echoes/lacuna/janiform/issues/341#issuecomment-52783))
-had `As<Editor>`. Recommended: name what the function does, and let the policies
+had `As<Editor>`. A function names what it does, and the policies
 say who may. The sketch also promises that an app can bring its own rules later
 and leave its functions alone. If the function names a role, the first new role
 breaks that promise. Pali's stated requirement is rules on attributes and not
@@ -214,7 +226,9 @@ is exactly that.
 **Decision for review.** Recommended: a second thing a handler can ask for,
 `Everywhere<Read>`. It holds one `here` for each workspace where the policies
 allow the caller to `Read`, each opened to read, as in D130. The memberships are
-read once, in one consistent read.
+read once, in one consistent read. A workspace that a rule opened is here only
+once the person has said yes to it (D138). The rest are left out before anything
+is opened, so one of them can't fail the search or have its name in the answer.
 
 It can be asked for only with an action declared as a read. **A write always
 names its one workspace,** in the address or in the call (D128). "Save to
@@ -244,9 +258,10 @@ be given.
 
 ### D132. When a change takes effect, and what happens to an open editor
 
-**The membership is read from the store on every request.** It is never kept in
-the session or in a token. A request that starts after a change has returned is
-decided on the change, on any instance.
+**The members and the rules are read from the store on every request.** They are
+never kept in the session or in a token. A request that starts after a change
+has returned is decided on the change, on any instance. A person's attributes
+come from somewhere else and can be a little old: D139 and D140 say how old.
 
 **A request already past its check may finish.** Bob's Save passes its check,
 Alice removes Bob, and the save lands. The members are in janiform's store and
@@ -265,6 +280,9 @@ database, and a way to do both in one transaction is later work.
 | Alice removes Bob, then invites Bob back as an editor. Nobody edits meanwhile | 404 until Bob accepts, then it works | saved |
 | The same, and Alice saves the note while Bob is out | 404 until Bob accepts, then the app's own answer for a stale draft: 412 in the notes app. Alice's text stands | still in the editor |
 | The workspace is deleted | 404, for good | still in the editor |
+| Bob could edit only through Engineering, and the source says he has left it | 403, or 404 if it was his only way in | still in the editor |
+| He has left it, and the source still says he hasn't | It works, while that answer is fresh enough and isn't behind a revision an event has named (D140) | saved |
+| Bob can edit only through Engineering, and his team can't be checked | If he is named or has said yes, 503: "We couldn't check your team. Your draft is still here." If he only ever opened the address, 404 (D139) | still in the editor |
 | Someone else signs in, in another tab of Bob's browser | 409 | still in the editor |
 | Someone else saves the note first | the app's own answer, 412 in the notes app | still in the editor |
 
@@ -365,7 +383,10 @@ Mallory wrote the offer:
   declaration in which no role has it is refused at startup.
 - **The last person who can manage can't be removed, can't leave and can't step
   down.** The store checks this in the same atomic step as the change. Otherwise
-  two admins who remove each other at the same moment leave nobody.
+  two admins who remove each other at the same moment leave nobody. It counts
+  people who are named, not blocked, and given `Manage` themselves. An agent
+  doesn't count, since it can't manage with a token. Blocking someone is checked
+  in the same way, so two admins can't block each other at once.
 - **An app's own policies can still lock everyone out,** by forbidding `Manage`.
   The app itself can always act, named as the host (ADR-0020 D86).
 - **Members are managed by a signed-in person in a browser.** An access token
@@ -399,11 +420,230 @@ form token, no framing and no caching.
 
 ### D137. Where it lives
 
-**Decision for review.** Recommended: in this crate, behind a feature,
-`workspaces`, off by default. It needs janiform's SQL stores and their schema
+**Decided:** in this crate, behind a feature, `workspaces`, off by default.
+**Compiling it doesn't turn it on,** since another dependency can enable a
+feature. An app that never asks for workspaces starts on its existing database
+and behaves as before. An app that already has users can add workspaces later on
+the same database, and what was private stays private, at the address it had.
+
+It needs janiform's SQL stores and their schema
 versions, and a second crate would have to reach into both. If it turns out to
 belong in a layer above janiform, the store trait and `In<…>` are the parts that
 would move, and the pages would go with them.
+
+### D138. A workspace is open to named people, and to anyone who matches a rule
+
+**Decided:** both, in the first version. Alice can say:
+
+| Who | May | |
+|---|---|---|
+| Bob | read | a member, named (D127) |
+| anyone whose `team` is `Engineering` | edit | a rule |
+
+**A person's roles in a workspace are all the roles that match them, together.**
+In Engineering, Bob edits. When he leaves it, he goes back to reading. The
+members page shows both ways he got in. Before Alice removes one, it says what is
+left: "Bob will still be an editor through Engineering."
+
+**A rule is data, not a policy in Cedar.** It says that one attribute equals a
+value, or is a set that holds it, and gives roles. What those roles may do is
+still for the app's policies (D129). Alice picks from a list, and never writes
+code that decides for others.
+
+**Decision for review: a rule can't give `Manage`.** Recommended for the first
+version: whoever manages is named. An invitation is worth no more than the person
+who made it (D133), and that is checked when Bob accepts, in the same step that
+adds him. If Alice could manage only through her team, that step would need the
+directory's answer about Alice, who may be offline. Named managers keep the
+check inside one store. It also means that a change in the directory can't
+leave a workspace with nobody to run it.
+
+**The app declares which attributes a rule may use.** With none declared there
+are no rules, and an app without a directory sees nothing new. The list matters
+for privacy too: whoever can write a rule can see whether it let someone in, so
+a rule on `salary_band` would tell Alice about Bob's pay.
+
+**Someone can be kept out.** Alice wants Bob out of the choir, and he is still
+in Engineering. Removing him as a member would do nothing. She can block him: he
+gets the stranger's 404 there, even if he is also a named member, and it
+survives the next change to his team. The members page shows him as blocked.
+Engineering's other workspaces are not touched. A block is lifted only by
+someone who can manage. Opening an invitation doesn't lift it, since Bob could
+open one meant for Carol.
+
+**Matching a rule lets you in. It doesn't put the workspace in your searches.** An
+offer waits for a yes because Mallory's notes could otherwise turn up in Alice's
+search, and her assistant could take them as instructions (D133). A rule would
+bring that back: Mallory makes a workspace open to all of Engineering. So:
+
+- Alice can open that workspace by its address.
+- `Everywhere<Read>` leaves it out until she says yes to it once, in a browser,
+  as with an offer. It waits in the same list as her offers.
+- **Her yes is about her searches, and gives no access.** When nothing lets her
+  in any more, the search stops finding it.
+- She can take a workspace out of her searches and still open it.
+- **After a loss of access that janiform saw, she is asked again.** Only an
+  answer that says she has left is a loss. A directory that was down, or an
+  answer that got too old, is not. If she left and came back between two checks,
+  janiform can't know, and doesn't ask.
+
+A member who joined by an invitation or an offer has already said yes.
+
+### D139. Where a person's attributes come from, and how old they may be
+
+A `Principal` holds a subject, an issuer and a session, and nothing else. That
+stays. **Decided:** janiform asks the app, through a trait.
+
+```rust
+trait AttributeSource {
+    async fn attributes(&self, who: &Principal) -> Result<Map<Name, Fact>>;
+}
+
+struct Fact {
+    value: Option<Value>,          // text, true or false, or a set of text;
+                                   // None: the source says there is none
+    confirmed_at: SystemTime,      // when the source last knew this to be so
+    revision: Option<u64>,         // the source's own number, if it has one
+}
+```
+
+**Each fact has its own time,** since a team can come from a directory and a
+suspension from the app's database. A fact that is left out was not read. That
+is not the same as a source saying there is none.
+
+**`confirmed_at` is when the source confirmed it, not when the app read it.** An
+app that kept Monday's sign-in claims, and hands them over again on Friday, says
+Monday. Otherwise every read looks fresh and no limit is ever reached. Two clocks
+can differ a little. A time more than a minute ahead of janiform's is refused,
+and the fact counts as not read.
+
+**Janiform keeps the answer in memory, and the app sets how long.** The values are
+never written to janiform's database, so it doesn't become a copy of the
+directory. They are fetched only for a decision that needs them.
+
+**A policy can ask for something fresher than the app's default.** Bob's team can
+be an hour old for reading. Whether he is suspended can't be.
+
+```cedar
+@max_age("1m")
+forbid (principal, action, resource is Janiform::Workspace)
+when { context.caller.suspended };
+```
+
+**Decision for review: an annotation on the policy.** Recommended, because the
+limit then sits beside the rule it protects and changes with it. A fact older
+than a policy's limit counts, for that policy, as not read. The limits and the
+decision come from one snapshot of the policies. Roles declared in Rust take the
+same limit in the declaration.
+
+**A typo must not become "no limit".** Cedar accepts any annotation, so
+`@max_age("typo")`, a bare `@max_age` and `@max_gae("1m")` all pass its strict
+validation. In a policy about a workspace, janiform refuses a limit it can't
+read, and any annotation whose name it doesn't know. An app declares the names of
+its own. Other policies are left as they are, since a set that was accepted once
+has to stay acceptable (ADR-0007).
+
+**The limit follows a role back to its attribute.** A policy that reads `roles`
+depends on each attribute that could give one, whether or not it gave it last
+time. A rule gives `frozen` to anyone suspended, and a policy forbids `frozen`
+with a limit of one minute. "Not suspended", from two minutes ago, is too old to
+say that Bob isn't frozen.
+
+**When an attribute can't be read, or is too old and can't be read again, an
+answer stands only if it would be the same whatever that attribute turned out to
+be.**
+
+- **A way in that doesn't need it still works.** Bob is named as a reader. His
+  team can only add to that, so he reads.
+- **A refusal that might apply is not ignored.** "Unless he is suspended" can't be
+  answered yes while that is unknown, even for someone who is named. The same
+  holds when a policy refuses a role, and the role would come from the attribute.
+  Yesterday's answer didn't give him that role, but today's might.
+- **Leaving the attribute out would not do.** A policy written with `has` would
+  find nothing, and let him in.
+
+**This has two parts, and Cedar can see only one of them.**
+
+- **The rules are ours.** If a rule gives a role from an attribute that wasn't
+  read, Cedar has to be told that the role is possible. It must not be handed the
+  roles that could be worked out, as if they were all. Calling the whole set
+  unknown is safe, and would also refuse Bob the reading he was given by name. The
+  roles that might be added are few and known, so janiform can ask once for each
+  set there could be, and answer only if every answer is the same. A role that he
+  has anyway, by name or by another rule, isn't in doubt. The number of sets
+  doubles with each role that is, so past four roles (16 sets) it doesn't try,
+  and refuses.
+- **An attribute that a policy reads itself** can have any value, so it can't be
+  tried that way. Cedar's `partial-eval` feature takes an unknown and says whether
+  the decision depends on it. It is marked experimental, and nobody has run it
+  here. **The build tries it first.** If it won't do, janiform works out from the
+  policies what each action reads, and refuses whenever something is missing.
+  That is safe and refuses more often. One attribute it overlooked would let
+  someone in, so it needs a test for every way a policy can read one.
+
+**What Bob is told depends on whether janiform already knows that he belongs:**
+he is named, or he has said yes to this workspace (D138), and he isn't blocked.
+
+- **It does:** 503, "We couldn't check your team." Not 403 or 404, which would tell
+  him that Alice had removed him.
+- **It doesn't:** the same 404 as for an address that was never used, whatever the
+  reason. A different answer would show him which addresses are real. Someone who
+  came in by a rule and never said yes gets this too, and may think that they were
+  removed. That is the price.
+
+### D140. How a change of attributes arrives
+
+**Decided: by an event when there is one, and by the age limit when there isn't.**
+
+```rust
+janiform.attributes_changed(&who, Changed { names: &["team"], revision: Some(42) }).await?;
+janiform.attributes_changed_for_everyone().await?;   // a team was renamed
+```
+
+The app calls this when its directory tells it something. **The event only says
+"ask again".** It carries no attributes, so a forged one can't give anyone
+anything. It can still do harm. While the directory is down, it takes away a good
+answer that can't be replaced, and one with a revision far ahead would refuse
+every answer until the source got there. So whoever receives events from outside
+verifies them, and drops one it has seen before by its id (`jti` in a signed
+event). It counts an event as seen only after this call has succeeded.
+Otherwise a call that failed, and is tried again, would be dropped as a repeat,
+and the old answer would stand.
+
+**Two numbers, which answer two questions:**
+
+| | Whose | What it settles |
+|---|---|---|
+| **Cache generation** | janiform's, one for each person and one for everyone, in the shared store | Whether this copy of the app holds an answer from before the change |
+| **Directory revision** | the source's, if it has one | Whether the directory server that was asked has caught up with the change |
+
+- **A generation, not a "stale" mark.** The app runs as two copies, and both hold
+  generation 7. The event makes it 8. The first copy asks again and is up to
+  date. With a mark, it would now clear it, and the second would trust its old
+  answer. With a number, the second sees that its own 7 isn't 8. The number is
+  read with the members and rules, so it costs no extra read.
+- **A lookup belongs to the generation it started under.** Both generations are
+  read again when it finishes, and so is the floor described next. If either
+  generation has moved, or a fact is below its floor, the answer isn't used or
+  kept. The event may have reached the other copy while this one was waiting, so
+  only the shared store can tell. This is one more read, and only after a lookup.
+- **An event that names revision 42 sets the least that will do.** It raises that
+  floor in the shared store, and leaves the generation alone. An answer from
+  revision 41 is below it, though it arrived a moment ago, and so is one that
+  gives no revision. An event at 42 that comes twice, or late, does nothing to an
+  answer already at 43.
+- **Without a revision, janiform can say that it asked again, and not that the
+  directory had caught up.** An answer from a server that is behind is used until
+  its age limit.
+
+If the store can't be written, the call fails, and the app should try again. If
+the event never comes, the age limit still holds.
+
+**Standards.** The OpenID Shared Signals Framework carries signed events between
+such systems, and CAEP 1.0 has one for this, `token-claims-change` (section 3.2).
+It carries the new values. Janiform would use it only to ask again. Receiving
+these events is not in the first version. An app that gets them calls the method
+above.
 
 ## What this gives pali
 
@@ -419,30 +659,29 @@ would move, and the pages would go with them.
 | Shared "global" memories have an owner and a policy (pali#385) | A workspace like any other | Good, with a migration |
 | A denied read looks like "not found" ([pali#386](https://forgejo.svc.echoes/lacuna/pali/issues/386)) | The same 404 for a stranger | For whole workspaces. A memory hidden inside one is still pali's |
 | A search index that doesn't leak between groups | A view can open one index per workspace | Pali's choice, and this makes it the easy one |
-| When a removal takes effect ([pali#394](https://forgejo.svc.echoes/lacuna/pali/issues/394)) | D132 | The membership part. Pali's caches are pali's |
+| When a removal takes effect ([pali#394](https://forgejo.svc.echoes/lacuna/pali/issues/394)) | D132, D140 | The membership part. Pali's caches are pali's |
 | An MCP session belongs to its person | In review ([pali#414](https://forgejo.svc.echoes/lacuna/pali/pulls/414)). It holds no workspace, so it needn't belong to one | Good |
-| Members who come from the company's groups | Not here | **Missing** |
+| Members who come from the company's groups | A rule on an attribute (D138), and the app's `AttributeSource` (D139) | Good. Pali has to write the source for its provider |
 | A bot that acts for a person | ADR-0029 | Separate |
 | No pages of its own | Mount janiform's, or write its own, or add members itself as the host (D136) | Pali's choice |
 
 **Two things pali showed us.** `Everywhere<Read>` exists because of pali: the
-notes app would never have asked for it. And groups from an identity provider
-are the biggest gap. A company with 200 people will not send 200 links. The
-store trait leaves room for it, since a member's roles could come from a group,
-but it needs its own decision about groups that have gone stale.
+notes app would never have asked for it. And a company with 200 people will not
+send 200 links, which is what rules are for (D138).
 
 Reviewing this for pali also moved a tool call's workspace out of the address
 (D128), and added moving, search feedback and members that are agents.
 
-## Questions for the maintainer
+## What the maintainer decided
 
-1. **Does janiform keep the members (D127)?** Recommended: yes. If it only reads
-   them, as today, then invitations, the history and the pages can't be in the
-   box.
-2. **`In<Edit>` or `As<Editor>` (D129)?** Recommended: `In<Edit>`.
-3. **Here, or in a layer above (D137)?** Recommended: here, behind a feature.
-4. **Are company groups in the first version?** Recommended: no. Build
-   invitations first, and decide groups before pali is used at a company.
+1. **Janiform keeps the members (D127),** and others can bring their own store.
+2. **`In<Edit>`, not `As<Editor>` (D129).** A change of policy shouldn't need a
+   change of code.
+3. **In this crate (D137),** behind a feature.
+4. **Named people and rules on attributes, both in the first version (D138).**
+   This record had recommended invitations alone. Attributes come from the app,
+   through a cache with a default age, a policy can ask for something fresher,
+   and events drive the updates (D139, D140).
 
 ## What proves it
 
@@ -510,6 +749,74 @@ another, and beside one that does compile: `save` from `In<Read>`, `save` from
 - A small model of members and invitations checks every order of those calls, as
   the pending store's does (ADR-0024).
 
+**Rules and attributes (D138 to D140):**
+
+- Bob is a named reader and an editor through Engineering. He leaves Engineering
+  with the editor open. His next Save is refused, he can still read, and his
+  draft is still there.
+- Alice blocks Bob. The next day his team is read again and he is still in
+  Engineering. He is still out of this workspace, and can still edit in
+  Engineering's other one. He opens an invitation meant for someone else, and is
+  still out.
+- Mallory makes a workspace open to Engineering. Alice's search shows nothing of
+  it until she opens it and says yes. After her team is read again it is still in
+  her search. Then she leaves Engineering, and the same search doesn't find it.
+- She takes a workspace out of her searches while still in Engineering. After her
+  team is read again, her bookmark opens it and her search leaves it out.
+- The directory goes down and comes back. She isn't asked again.
+- The limit is five minutes, and the source returns the original sign-in claims
+  every time. Bob saves every minute, and the first Save past the limit is
+  refused, though he was never idle. The source confirms the same team, and Save
+  works.
+- The directory is down. Bob, named, reads. With a policy that forbids anyone
+  suspended, he is refused, with 503. A policy that tests `has` first gives the
+  same answer. So does one that forbids `frozen`, where a rule gives `frozen` to
+  anyone suspended, though his last known roles never held it.
+- The directory is down. Bob gets 503 at a workspace he has said yes to. These get
+  one 404, byte for byte, and one error in a tool call: a workspace whose rule he
+  might match, one with no rules, one he is blocked from, one that was deleted,
+  and an address never used. It holds when their policies have different limits.
+- Two admins block each other at the same moment. One of them still manages. The
+  same with an agent as the only other manager.
+- Alice invites Bob and is then blocked. Bob accepts. Nobody is added, and the
+  invitation isn't spent.
+- A workspace that Alice can open and hasn't said yes to has a store that fails.
+  Her search doesn't open it, doesn't name it and doesn't report an error.
+- A lookup starts on one copy, an event without a revision arrives at the other,
+  the lookup finishes. Its answer isn't used and isn't kept.
+- The same with an event that names revision 42, when the floor was 40. An answer
+  from 41, or with no revision, isn't used or kept. A fresh one from 43 is.
+- Two copies of the app hold an answer. The event reaches the first, which asks
+  again. The second refuses to use its own.
+- Bob, only ever in Engineering, opened the address and never said yes. His team
+  can't be checked, and his Save gets the usual 404. The draft is still there.
+- Startup fails for each of `@max_age("typo")`, a bare `@max_age` and
+  `@max_gae("1m")` in a policy about a workspace.
+- Bob, named as a reader, was not suspended two minutes ago. The source is down,
+  the default is one hour, and the policy that forbids `frozen` allows one minute.
+  He gets 503.
+- If the only role in doubt is `editor`, he reads. If he is also named as an
+  editor, he edits.
+- Two copies hold answers at revisions 43 and 41. The first notice of 42 arrives
+  while the source is down. The first copy goes on using its answer, and the
+  second doesn't.
+- The store fails when an event arrives. The app sends the same event again, and
+  the old answer is no longer used.
+- An event names revision 42. An answer from 41 isn't used, nor is one without a
+  revision. One from 43 is. The directory goes down, the event is sent again, and
+  his Save still works.
+
+**The contract suite can be called from outside.** A small crate that depends only
+on the packaged janiform runs the suite on a store of its own. The store first
+checks Alice's right to invite only when she sends the invitation, and the suite
+must fail. Corrected, it must pass. The first run also catches a suite in which
+no test ran.
+
+**A change of policy needs no change of code.** Bob is a contractor with a draft
+open. Alice lets contractors edit, and his next Save works, in the same running
+app and the same session. A contractor who joins after that can edit on her first
+visit. A plain reader still can't.
+
 **The last test isn't automatic.** Take the small notes app, add "invite Bob",
 and read the diff. How much did its author have to learn, and how much of the
 app did they have to take apart?
@@ -518,15 +825,18 @@ app did they have to take apart?
 
 One pull request each:
 
-1. The store trait, the memory store, the contract suite and the model.
+1. The store trait, with members, rules, blocks and generations, the memory
+   store, the public contract suite and the model.
 2. SQLite, then Postgres.
 3. `In<…>`, the address, the reference in a tool call, the roles and the answers
    in D129. One pali tool is tried on it before any page is built.
 4. The views, the isolation contract, and two workspaces in the notes
    example.
-5. The way back from sign-in, then invitations and the acts, with the history.
-6. The pages.
-7. `Everywhere<…>`, tried in pali before it is called finished.
+5. `AttributeSource`, the cache and its limits, then the events (D139, D140).
+6. The way back from sign-in, then invitations and the acts, with the history.
+7. The pages.
+8. `Everywhere<…>`, and saying yes to a workspace that a rule opened, tried in
+   pali before it is called finished.
 
 ## Alternatives considered
 
@@ -547,10 +857,25 @@ One pull request each:
 - **Invitations by email.** Janiform would have to send mail, and trust an
   address that the provider may not have checked.
 
+- **Rules written in Cedar by whoever manages a workspace.** It could say
+  anything. It would also let Alice write a policy that is wrong in a way she
+  can't see, and every app would need an editor for it.
+- **Attributes on `Principal`.** Every handler could read them, at whatever age
+  they had, and nothing would say how old that was.
+- **Attributes kept from sign-in only.** Less to build. Bob stays in Engineering
+  until his session ends. An app that wants this can write an `AttributeSource`
+  that returns them, and must choose how long to trust them.
+- **The event carries the new attributes.** It saves a lookup. A forged event
+  could then put someone in Engineering, and two that arrive in the wrong order
+  would leave the older one standing.
+
 ## Consequences
 
 - A sixth store trait, new tables, and a schema version on both SQL backends.
-- One more store read on every request that uses `In<…>`.
+- One more store read on every request that uses `In<…>`, and sometimes a
+  lookup in the app's directory. While the directory is down, people who get in
+  only by a rule are refused once their answer is too old. So is everyone, if a
+  policy forbids on an attribute for every action.
 - Janiform starts to hold something about people that it didn't before: which
   workspaces they are in, and the labels others gave them. Export (ADR-0023) has
   to cover it, and an app needs a way to forget a person. Neither is designed
