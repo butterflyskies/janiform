@@ -414,6 +414,13 @@ D85: written first, in one step, then recorded.
 **The history is in the workspace's own store,** written in the same step as the
 change. An admin can read it: who was let in, by whom, and when.
 
+**"When" is the time the change was judged.** Each call is one atomic read, check
+and write. A change is judged at one time on the store's clock, and that is the
+time its history row has. It may become visible to other calls a little later. A
+call that leaves something out because it has ended does not miss a change to the
+same workspace that used it before its end. So once an invitation is shown as over,
+either Bob has used it by then or he never will.
+
 **Refusals aren't in it.** The first sketch said they would be. A stranger can
 cause as many refusals as they like, and each would be a write to the store.
 They stay in the audit log, where they are today, and the history page says so.

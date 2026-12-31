@@ -102,7 +102,11 @@ pub enum WorkspaceStoreError {
 ///
 /// The rules every call keeps are these:
 ///
-/// - each call is one atomic read, check and write, on the store's clock;
+/// - each call is one atomic read, check and write. A change is judged at one
+///   time on the store's clock, and that is the time its history row has. It
+///   may become visible to other calls a little later. A call that leaves
+///   something out because it has ended does not miss a change to the same
+///   workspace that used it before its end;
 /// - a workspace always has a member who can manage it: a
 ///   [`MemberKind::Person`] whose own grant has
 ///   [`manage`](WorkspaceGrant::manage), and who is not blocked;
