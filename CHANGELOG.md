@@ -13,7 +13,13 @@ release has to change.
   the file is refused with `SqliteError::Behind`. The version adds the tables
   for workspaces and changes nothing else. It is the same with the feature
   `workspaces` and without it. The floor stays at 5, so 0.1.0 and 0.1.1 still
-  run on the file. The Postgres schema stays at version 7.
+  run on the file.
+- The Postgres schema is at version 8 too, and `POSTGRES_SCHEMA_VERSION` is 8
+  (#361): run `PostgresConfig::migrate` once, before the new instances start.
+  Until then they are refused with `PostgresError::Behind`. It adds the same
+  tables and changes nothing else, with the feature `workspaces` or without
+  it. The floor stays at 5, so instances at 0.1.0 and 0.1.1 go on running
+  beside the new ones, and you can roll back to them.
 
 ### Added
 

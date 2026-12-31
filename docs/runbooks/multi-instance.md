@@ -5,7 +5,7 @@ this page deploys is built through increment 6b of #25, and CI runs the
 Postgres store's contract tests against Postgres 18 (increment 6, D30).
 ADR-0021 D93 is built (janiform#155, #156; ADR-0024): pending logins
 and pending authorizations live in one pending store every instance
-shares, `PostgresPendingStore` at schema version 7, so any instance can
+shares, `PostgresPendingStore` at schema version 8, so any instance can
 finish a flow another started, and no route needs sticky routing
 (item 1 below). This runbook
 describes deploying janiform's authorization server ([the #25
@@ -53,7 +53,7 @@ N instances of one host application, each embedding janiform with its own
 issuer, behind one load balancer, sharing one `GrantStore` and one
 `SigningKeyStore` (ADR-0012), one `PendingStore` (ADR-0024), and, for
 cookie sessions and checks, one `SessionStore` and one `PolicyStore`
-(ADR-0021 D90): on Postgres, all five in one schema at schema version 7
+(ADR-0021 D90): on Postgres, all five in one schema at schema version 8
 (`POSTGRES_SCHEMA_VERSION`). The load balancer may send any request to
 any instance. Clients reach every instance at the same
 issuer URL. That URL has a path (`https://example.com/oauth`): `compose`
@@ -132,7 +132,9 @@ composed.
    adds the order of the issuance limit's give-ways and keeps the floor at
    5 too, so a version-5 or version-6 release still runs on it; what that
    does to the order is under [`/token` or `/revoke` answers
-   503](#token-or-revoke-answers-503). A breaking version
+   503](#token-or-revoke-answers-503). Version 8 adds the tables of the
+   workspace store (ADR-0030), whether or not the app uses it, and keeps the
+   floor at 5, so a release at version 5, 6 or 7 still runs on it. A breaking version
    raises the floor, and its changelog entry says so. A store reads the
    floor when it connects, not after: an instance already running does
    not see a floor raised under it, so stop every instance before a
@@ -205,7 +207,7 @@ composed.
 
 ## What the store holds, and where it ends up
 
-For the Postgres stores, schema version 7. "In the clear" means the
+For the Postgres stores, schema version 8. "In the clear" means the
 value itself; "digest" means only its SHA-256, which keys the row.
 
 | What | Table | Kept in the clear | Kept until |

@@ -576,7 +576,7 @@ src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   src/postgres/ holds PostgresGrantStore, PostgresSigningKeyStore,
                   PostgresSessionStore, PostgresPolicyStore, PostgresPendingStore
                   (the database's now(); a ManualClock only under cfg(test)) and
-                  the schema, versions 1 to 7 (ADR-0012, ADR-0021 D90, ADR-0024)
+                  the schema, versions 1 to 8 (ADR-0012, ADR-0021 D90, ADR-0024)
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   instants as seconds and nanoseconds, keys as SHA-256 digests
                   (grants::digest::key),

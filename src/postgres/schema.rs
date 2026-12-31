@@ -1,5 +1,5 @@
-//! Janiform's schema, versions 1 to 7 (#25 increment 6, the maintainer's
-//! O4; #108, #122, ADR-0021 D90; ADR-0024; #156).
+//! Janiform's schema, versions 1 to 8 (#25 increment 6, the maintainer's
+//! O4; #108, #122, ADR-0021 D90; ADR-0024; #156; #361, ADR-0030).
 //! `$S` is the quoted schema name. [`VERSIONS`] lists every version with
 //! its floor and its statements; [`super::PostgresConfig::migrate`] runs
 //! each version the schema has not recorded, in order, each in one
@@ -87,6 +87,23 @@
 //! Each ends a cooldown early at worst, as version 6 did. So it keeps
 //! version 5's floor, and a version-6 janiform still runs on a schema at
 //! version 7. The migration fills nothing.
+//!
+//! Version 8 adds the workspace store's tables (ADR-0030 D127), the SQLite
+//! store's version 8, in every build, with the feature `workspaces` or
+//! without it: another dependency can turn a feature on, and that must not
+//! change which schemas a store runs on (D137). It only adds: no version-7
+//! janiform reads or writes them, so it keeps version 5's floor, and a
+//! version-7 janiform still runs on a schema at version 8.
+//!
+//! In those tables a person is their digest, `person_h`, with the issuer and
+//! the subject beside it where a call reads them back. Words someone typed
+//! (a title, a label, a message) are `bytea`, as ids are, since they can hold
+//! a NUL. `roles` is a JSON list, `actor` and `change` are JSON objects
+//! (`sql_encode::workspaces`), and an attribute's value is JSON text or a
+//! JSON boolean. A generation and a floor are any `u64`, kept so that they
+//! order and add up as they do outside: 0 is the least `bigint`
+//! (`sql_encode::workspaces::ordered`). A receipt's key is one digest of its
+//! five values, where SQLite's is the five themselves.
 
 /// The tables of every version, by name: a schema that holds a relation
 /// of any of these names and records no version is neither new nor
@@ -110,6 +127,18 @@ pub(super) const TABLES: &[&str] = &[
     "policies",
     "pending",
     "pending_kinds",
+    "workspaces",
+    "workspace_members",
+    "workspace_rules",
+    "workspace_blocks",
+    "workspace_yeses",
+    "workspace_invitations",
+    "workspace_offers",
+    "workspace_history",
+    "attribute_generations",
+    "everyones_generation",
+    "attribute_floors",
+    "event_receipts",
 ];
 
 /// The table that records the schema's version and its floor, the oldest
@@ -168,6 +197,11 @@ pub(super) const VERSIONS: &[SchemaVersion] = &[
         version: 7,
         floor: 5,
         statements: V7,
+    },
+    SchemaVersion {
+        version: 8,
+        floor: 5,
+        statements: V8,
     },
 ];
 
@@ -420,6 +454,128 @@ pub(super) const V6: &[&str] =
 /// and changes nothing else.
 pub(super) const V7: &[&str] = &["ALTER TABLE $S.issuance_instances ADD COLUMN gave_way_n bigint"];
 
+/// Version 8, statement by statement: the workspace store's tables and
+/// their indexes (ADR-0030 D127, D140). It creates them and changes nothing
+/// version 7 reads or writes.
+pub(super) const V8: &[&str] = &[
+    // Every workspace there was, so that no name or id is given twice
+    // (D128). `title` is `NULL` once the workspace is deleted.
+    "CREATE TABLE $S.workspaces (
+        id_h bytea PRIMARY KEY,
+        id bytea NOT NULL,
+        name text NOT NULL UNIQUE,
+        title bytea
+    )",
+    // `kind` is 0 a person, 1 an agent.
+    "CREATE TABLE $S.workspace_members (
+        workspace_h bytea NOT NULL REFERENCES $S.workspaces (id_h),
+        person_h bytea NOT NULL,
+        issuer bytea NOT NULL, subject bytea NOT NULL,
+        kind smallint NOT NULL,
+        roles text NOT NULL, manage boolean NOT NULL,
+        label bytea NOT NULL,
+        PRIMARY KEY (workspace_h, person_h)
+    )",
+    // One rule for each attribute and value, whose digest is `rule_h`. No
+    // rule gives `Manage` (D138), so there is no column to say so.
+    "CREATE TABLE $S.workspace_rules (
+        workspace_h bytea NOT NULL REFERENCES $S.workspaces (id_h),
+        rule_h bytea NOT NULL,
+        attribute bytea NOT NULL, value text NOT NULL,
+        roles text NOT NULL,
+        PRIMARY KEY (workspace_h, rule_h)
+    )",
+    "CREATE TABLE $S.workspace_blocks (
+        workspace_h bytea NOT NULL REFERENCES $S.workspaces (id_h),
+        person_h bytea NOT NULL,
+        issuer bytea NOT NULL, subject bytea NOT NULL,
+        label bytea NOT NULL,
+        PRIMARY KEY (workspace_h, person_h)
+    )",
+    // Who said yes to finding a workspace in their searches (D138), by the
+    // digest alone: nothing reads the person back.
+    "CREATE TABLE $S.workspace_yeses (
+        workspace_h bytea NOT NULL REFERENCES $S.workspaces (id_h),
+        person_h bytea NOT NULL,
+        PRIMARY KEY (workspace_h, person_h)
+    )",
+    // Invitations by the digest of their secret, never the secret (D133).
+    "CREATE TABLE $S.workspace_invitations (
+        digest bytea PRIMARY KEY,
+        id_h bytea NOT NULL UNIQUE,
+        id bytea NOT NULL,
+        workspace_h bytea NOT NULL REFERENCES $S.workspaces (id_h),
+        roles text NOT NULL, manage boolean NOT NULL,
+        label bytea NOT NULL,
+        actor text NOT NULL,
+        made_s bigint NOT NULL, made_ns integer NOT NULL,
+        expires_s bigint NOT NULL, expires_ns integer NOT NULL
+    )",
+    "CREATE INDEX workspace_invitations_workspace ON $S.workspace_invitations (workspace_h)",
+    "CREATE INDEX workspace_invitations_expires ON $S.workspace_invitations (expires_s, expires_ns)",
+    // One offer waits for each person in each workspace (D133).
+    "CREATE TABLE $S.workspace_offers (
+        id_h bytea PRIMARY KEY,
+        id bytea NOT NULL,
+        workspace_h bytea NOT NULL REFERENCES $S.workspaces (id_h),
+        person_h bytea NOT NULL,
+        issuer bytea NOT NULL, subject bytea NOT NULL,
+        roles text NOT NULL, manage boolean NOT NULL,
+        label bytea NOT NULL,
+        message bytea,
+        actor text NOT NULL,
+        made_s bigint NOT NULL, made_ns integer NOT NULL,
+        expires_s bigint NOT NULL, expires_ns integer NOT NULL,
+        UNIQUE (workspace_h, person_h)
+    )",
+    "CREATE INDEX workspace_offers_person ON $S.workspace_offers (person_h)",
+    "CREATE INDEX workspace_offers_expires ON $S.workspace_offers (expires_s, expires_ns)",
+    // The history stays when its workspace is deleted (D135).
+    "CREATE TABLE $S.workspace_history (
+        workspace_h bytea NOT NULL REFERENCES $S.workspaces (id_h),
+        seq bigint NOT NULL,
+        at_s bigint NOT NULL, at_ns integer NOT NULL,
+        actor text NOT NULL,
+        change text NOT NULL,
+        PRIMARY KEY (workspace_h, seq)
+    )",
+    // Each person's generation once it has moved, everyone's from the start,
+    // and the floors events have named (D140), never an attribute's value.
+    "CREATE TABLE $S.attribute_generations (
+        person_h bytea PRIMARY KEY,
+        generation bigint NOT NULL
+    )",
+    "CREATE TABLE $S.everyones_generation (
+        id integer PRIMARY KEY CHECK (id = 1),
+        generation bigint NOT NULL
+    )",
+    "INSERT INTO $S.everyones_generation (id, generation) VALUES (1, -9223372036854775808)",
+    "CREATE TABLE $S.attribute_floors (
+        person_h bytea NOT NULL,
+        attribute_h bytea NOT NULL,
+        attribute bytea NOT NULL,
+        revision bigint NOT NULL,
+        PRIMARY KEY (person_h, attribute_h)
+    )",
+    // The receipt of an event acted on, for whom it was acted on (D140).
+    // `target_kind` is 0 for one person and 1 for everyone, who have an empty
+    // issuer and subject. So can a person, who is still not everyone.
+    // `receipt_h` is the digest of the five values, since a source, an id, an
+    // issuer and a subject together can be longer than an index entry may be.
+    // The five are kept beside it, and none of them is ever `NULL`.
+    "CREATE TABLE $S.event_receipts (
+        receipt_h bytea PRIMARY KEY,
+        source bytea NOT NULL,
+        event_id bytea NOT NULL,
+        target_kind smallint NOT NULL CHECK (target_kind IN (0, 1)),
+        issuer bytea NOT NULL,
+        subject bytea NOT NULL,
+        expires_s bigint NOT NULL, expires_ns integer NOT NULL,
+        CHECK (target_kind = 0 OR (length(issuer) = 0 AND length(subject) = 0))
+    )",
+    "CREATE INDEX event_receipts_expires ON $S.event_receipts (expires_s, expires_ns)",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,5 +788,37 @@ mod tests {
             V7,
             ["ALTER TABLE $S.issuance_instances ADD COLUMN gave_way_n bigint"]
         );
+    }
+
+    /// Version 8 only adds, and so keeps version 5's floor: a store at
+    /// version 7 still runs on a schema at version 8. Every statement creates
+    /// a table no earlier version has, or an index on one, or fills a row of
+    /// one (ADR-0021 D91; ADR-0030).
+    #[test]
+    fn version_8_only_adds_and_keeps_the_floor() {
+        use super::super::admits_at;
+        assert_eq!((VERSIONS[7].version, VERSIONS[7].floor), (8, 5));
+        assert!(admits_at(7, "jf", 8, 5).is_ok());
+        let earlier: Vec<&str> = VERSIONS[..7]
+            .iter()
+            .flat_map(|v| v.statements)
+            .filter_map(|s| s.strip_prefix("CREATE TABLE ")?.split_whitespace().next())
+            .collect();
+        let mut made = Vec::new();
+        for statement in V8 {
+            let words: Vec<&str> = statement.split_whitespace().collect();
+            match words[..] {
+                ["CREATE", "TABLE", name, ..] => {
+                    assert!(!earlier.contains(&name), "version 8 makes {name} again");
+                    made.push(name);
+                }
+                ["CREATE", "INDEX", _, "ON", name, ..] | ["INSERT", "INTO", name, ..] => {
+                    assert!(made.contains(&name), "{statement}")
+                }
+                _ => panic!("version 8 does more than add: {statement}"),
+            }
+        }
+        let made: Vec<&str> = made.iter().map(|t| t.trim_start_matches("$S.")).collect();
+        assert_eq!(made, TABLES[TABLES.len() - made.len()..]);
     }
 }
