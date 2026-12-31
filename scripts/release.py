@@ -71,7 +71,7 @@ def api(endpoint, *args, payload=None):
 
 
 def check_tag(tag, commit):
-    if api(f"commits/tags/{tag}")["sha"] != commit:
+    if api(f"commits/refs/tags/{tag}")["sha"] != commit:
         raise ValueError("Release tag moved")
 
 
