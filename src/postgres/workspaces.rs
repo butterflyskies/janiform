@@ -56,16 +56,23 @@
 //!   to end. An `invite` or a `make_offer` also looks for one that waits under
 //!   the same id, before it deletes anything.
 //!
-//! **What waits for what.** A change waits for the lock of its workspace, or, if
-//! it moves a generation, for that of its person or everyone. Before its
-//! workspace's, a `make_offer` waits for the person's. With those, a change can wait for the row of an
-//! invitation, an offer or a receipt that a sweep is deleting, and a sweep is
-//! the last thing its call does. A `create` can wait for another that takes the
-//! same id or name. An `invite` or a `make_offer` can also wait for another
-//! workspace's call that uses the same id or digest, which happens only if a
-//! host gives one twice. If two calls do that with the same two, in opposite
-//! orders, each can wait for the other. Postgres then ends one of them, and
-//! [`Db::transact`] runs it again.
+//! **What waits for what.** Every call takes its locks in this order, so no two
+//! calls ever wait for each other:
+//!
+//! 1. A person's, or everyone's. For offers, `make_offer` and `offers_to` take
+//!    it. For events, it is the only one before a receipt's row.
+//! 2. Workspaces'. A change takes one, and `offers_to` takes them in the order of
+//!    their keys.
+//! 3. The rows of invitations, offers and receipts, in the order of their keys.
+//!    One can be held by a sweep, which is the last thing its call does, or by
+//!    another workspace's call that was given the same id or digest.
+//! 4. The insert of an id, a digest or a name. It waits only for a call that has
+//!    taken or freed the same one, and that call takes no lock of these kinds
+//!    after it but the rows of offers that a `delete` still has to come to.
+//!
+//! `delete` takes all the invitations of its workspace, so it first locks them in
+//! the order of their keys. Its offers need no such order. A `make_offer`
+//! elsewhere can want only the one with its own id.
 //!
 //! **What a host that gives an id or digest twice can see.** `invite` and
 //! `make_offer` read the clock before an insert that can wait for the other
@@ -1171,6 +1178,12 @@ impl Call<'_> {
         if self.lock(at).await?.is_none() {
             return Ok(RollBack(WorkspaceDelete::NoWorkspace));
         }
+        // A `DELETE` locks rows as it meets them. An `invite` in another
+        // workspace that was given the digest of one of these and the id of
+        // another locks both, in the order of the digests.
+        let sql = "SELECT 1 FROM $S.workspace_invitations WHERE workspace_h = $1 \
+                   ORDER BY digest FOR UPDATE";
+        self.all(sql, &[at]).await?;
         for sql in [
             "UPDATE $S.workspaces SET title = NULL WHERE id_h = $1",
             "DELETE FROM $S.workspace_members WHERE workspace_h = $1",

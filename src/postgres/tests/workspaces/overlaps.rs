@@ -843,6 +843,41 @@ async fn pg_two_rows_a_new_id_meets_are_locked_in_key_order() {
     }
 }
 
+/// A delete locks its workspace's invitations in the order of their digests, as
+/// a new one elsewhere does that was given the digest of one of them and the id
+/// of another. So it holds neither while it waits for the lower. The higher went
+/// in first and ends first, so a `DELETE` alone would lock it first, whichever
+/// way it found them.
+#[tokio::test]
+async fn pg_a_delete_locks_its_invitations_in_key_order() {
+    let site = Site::new().await;
+    site.make("w").await;
+    let key = |id: &str| *InvitationDigest::of(id).as_bytes();
+    let mut ids = ["p", "q"];
+    ids.sort_by_key(|id| key(id));
+    let [low, high] = ids;
+    for (id, lifetime) in [(high, WEEK - NANO), (low, WEEK)] {
+        let put = site.store.invite(invitation(id, lifetime), HOST).await;
+        assert_eq!(put.unwrap(), InvitationPut::Invited);
+    }
+    let lock = |id: &str| {
+        let key = hex(&key(id));
+        format!(
+            "SELECT 1 FROM $S.workspace_invitations WHERE digest = '\\x{key}' FOR UPDATE NOWAIT"
+        )
+    };
+    let mut holder = Held::on(&site).await;
+    holder.run(&lock(low)).await;
+    let (gone, ()) = tokio::join!(site.store.delete(w(), HOST), async {
+        holder.is_waited_for_by(1).await;
+        let mut beside = Held::on(&site).await;
+        beside.run(&lock(high)).await;
+        beside.run("ROLLBACK").await;
+        holder.run("ROLLBACK").await;
+    });
+    assert_eq!(gone.unwrap(), WorkspaceDelete::Deleted);
+}
+
 /// Bob's generation moves, and then everyone's, while they are being read. To
 /// see the second without the first would be to see what never was. The reader
 /// is stopped between the two by a lock on the second table, which a read
