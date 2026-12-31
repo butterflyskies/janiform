@@ -43,7 +43,7 @@ pub use self::export::{
 /// expired. It errs the safe way, as the revocation entries' retention
 /// does (the authorization server guide's [§ Revocation][guide-revocation]).
 ///
-/// [guide-revocation]: https://github.com/butterflyskies/janiform/blob/v0.1.0/docs/authorization-server.md#revocation-increment-5
+/// [guide-revocation]: https://github.com/butterflyskies/janiform/blob/v0.1.1/docs/authorization-server.md#revocation-increment-5
 pub const ASSERTION_KEPT_AFTER_EXP: Duration = crate::bearer::EXP_ALLOWANCE;
 
 /// The most the clocks of instances sharing a store may differ, 60 s (the

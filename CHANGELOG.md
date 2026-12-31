@@ -4,7 +4,7 @@ Changes to janiform's public API, newest first. Each release lists what it
 adds, and under **Breaks** what a host that built against the previous
 release has to change.
 
-## Unreleased
+## 0.1.1
 
 ### Added
 
