@@ -6,6 +6,23 @@ release has to change.
 
 ## Unreleased
 
+### Breaks
+
+- The SQLite schema is at version 8, and `SQLITE_SCHEMA_VERSION` is 8 (#361):
+  stop the app, run `SqliteConfig::migrate` once, and start it. Until then
+  the file is refused with `SqliteError::Behind`. The version adds the tables
+  for workspaces and changes nothing else. It is the same with the feature
+  `workspaces` and without it. The floor stays at 5, so 0.1.0 and 0.1.1 still
+  run on the file. The Postgres schema stays at version 7.
+
+### Added
+
+- With the features `workspaces` and `sqlite`, `SqliteStore::workspace_store`
+  gives a `SqliteWorkspaceStore`, which keeps workspaces in the file with
+  everything else (#361). `Janiform::export` doesn't carry them yet.
+
+## 0.1.1
+
 ### Added
 
 - The `warn` event for a failed fetch of a provider's keys says why in a new
@@ -15,15 +32,14 @@ release has to change.
   message, beside the audit line (#354).
 - A new feature, `workspaces`, off by default, with the store that workspaces
   will be built on (#356; ADR-0030). Nothing in janiform uses it yet: there
-  are no routes, no checks and no Postgres store. An app that leaves the
-  feature off builds as before.
+  are no routes, no checks and no SQL store. An app that leaves the feature
+  off builds as before. It is unfinished: expect breaking changes to what it
+  exports in 0.2.0, and maybe in later minor releases. A patch release
+  doesn't break it.
   - `WorkspaceStore` is a trait an app can implement. It keeps workspaces,
     members with their roles, rules on an attribute, blocks, invitations,
     offers and a history of the changes to them. `MemoryWorkspaceStore` keeps
-    them in one process. With the feature `sqlite` too,
-    `SqliteStore::workspace_store` gives a `SqliteWorkspaceStore`, which keeps
-    them in the file with everything else (#361). `Janiform::export` doesn't
-    carry them yet.
+    them in one process.
   - `workspace_store_contract` is the suite any such store has to pass. It
     includes two managers removing or blocking each other at once, and an
     invitation accepted while its maker is removed.
@@ -45,15 +61,6 @@ release has to change.
 - The `error` event for too many entries in the revocation list no longer
   says that an issuance limit failed (#354). Clocks that differ can cause it
   too.
-
-### Breaks
-
-- The SQLite schema is at version 8, and `SQLITE_SCHEMA_VERSION` is 8 (#361):
-  stop the app, run `SqliteConfig::migrate` once, and start it. Until then
-  the file is refused with `SqliteError::Behind`. The version adds the tables
-  for workspaces and changes nothing else. It is the same with the feature
-  `workspaces` and without it. The floor stays at 5, so 0.1.0 still runs on
-  the file. The Postgres schema stays at version 7.
 
 ## 0.1.0
 

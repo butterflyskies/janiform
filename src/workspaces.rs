@@ -91,7 +91,14 @@ pub enum WorkspaceStoreError {
 }
 
 /// Host-supplied storage for workspaces (ADR-0030 D127), shared by every
-/// instance of the host. The rules every call keeps are these:
+/// instance of the host.
+///
+/// **Unfinished.** Expect breaking changes to everything behind the
+/// `workspaces` feature in 0.2.0, and maybe in later minor releases: this
+/// trait, its types and [`crate::workspace_store_contract`]. A patch release
+/// doesn't break them.
+///
+/// The rules every call keeps are these:
 ///
 /// - each call is one atomic read, check and write, on the store's clock;
 /// - a workspace always has a member who can manage it: a

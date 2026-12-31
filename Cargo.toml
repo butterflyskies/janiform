@@ -1,6 +1,6 @@
 [package]
 name = "janiform"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Add sign-in, sessions, permissions, and audit logging to Rust web apps, APIs, and MCP servers. Runs inside your app."
@@ -94,7 +94,8 @@ postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs-native-roots
 # `deserialize` and unlock notification, none of which the store uses.
 sqlite = ["dep:sqlx", "sqlx/sqlite-bundled"]
 # `WorkspaceStore`: workspaces, their members and who may join them
-# (ADR-0030 D137). Off by default, and it adds no dependency.
+# (ADR-0030 D137). Off by default, and it adds no dependency. Unfinished:
+# expect breaking changes to it in 0.2.0, and maybe in later minor releases.
 workspaces = []
 
 [dev-dependencies]
