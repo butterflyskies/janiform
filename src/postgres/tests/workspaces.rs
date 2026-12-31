@@ -1,5 +1,5 @@
 //! The workspace store's cases that need the crate's insides (ADR-0030): the
-//! contract on a schema migrated from version 7; the exact end of a receipt,
+//! contract on a schema migrated from version 7; the model; the exact end of a receipt,
 //! on a clock the test sets; a move that fails leaves neither its receipt nor
 //! anything else; a generation up to the last `u64` there is; each sweep goes
 //! through its index and has a bound; what a delete leaves; a row that does
@@ -168,6 +168,24 @@ async fn pg_the_workspace_contract_passes_on_a_schema_migrated_from_version_7() 
     })
     .await;
     assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+/// The store agrees with the model on every generated sequence of calls,
+/// ticks and races, answer by answer and, after every step, in all that can
+/// be seen of the workspace, as the memory and SQLite stores do (ADR-0030,
+/// "What proves it"). Its pool holds two connections, so the two calls of a
+/// race run on two connections at once, and the answer has to be one that
+/// some order of the two gives. It runs 64 sequences, as the SQLite store's
+/// run does, since each step is ten transactions or more.
+#[test]
+fn pg_the_workspace_store_agrees_with_the_model() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let site = rt.block_on(Site::new());
+    let (store, clock) = (Arc::new(site.store), site.clock);
+    crate::workspace_model::agrees_with_the_model_in(&rt, store, clock, 64).unwrap();
 }
 
 /// An event is a repeat until just before its receipt ends, and new at that
