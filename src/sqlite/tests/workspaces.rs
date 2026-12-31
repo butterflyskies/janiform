@@ -167,7 +167,7 @@ async fn a_receipt_ends_at_its_instant_on_the_store_s_clock() {
 /// A generation moves up to `u64::MAX` and no further: the move past it is
 /// an error. It leaves no receipt for its event, and it is rolled back
 /// whole, so the receipt it had swept is there again. The same event works
-/// once the generation can move.
+/// once the generation can move, and is a repeat after that.
 #[tokio::test]
 async fn a_move_that_fails_leaves_no_receipt() {
     let dir = Scratch::new();
@@ -218,6 +218,9 @@ async fn a_move_that_fails_leaves_no_receipt() {
     exec(&sql, set(0)).await;
     let sent = store.move_generation(bob(), event("new", WEEK)).await;
     assert_eq!(sent.unwrap(), AttributesChange::Applied);
+    let sent = store.move_generation(bob(), event("new", WEEK)).await;
+    assert_eq!(sent.unwrap(), AttributesChange::Repeat);
+    assert_eq!(both().await.0, (1 << 63) + 1);
     let sent = store.move_generation(bob(), event("x", Duration::MAX));
     assert!(
         sent.await.is_err(),

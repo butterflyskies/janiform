@@ -27,9 +27,9 @@ pub(crate) fn workspace_key(id: &WorkspaceId) -> Key {
 
 /// The key every table keeps a person under (ADR-0021 D90).
 pub(crate) fn person_key(who: &WorkspacePerson) -> Key {
-    key(
-        Kind::Principal,
-        &[who.issuer.as_str(), who.subject.as_str()],
+    super::person_key(
+        who.issuer.as_str().as_bytes(),
+        who.subject.as_str().as_bytes(),
     )
 }
 

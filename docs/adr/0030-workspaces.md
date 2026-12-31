@@ -431,7 +431,9 @@ form token, no framing and no caching.
 **Decided:** in this crate, behind a feature, `workspaces`, off by default.
 **Compiling it doesn't turn it on,** since another dependency can enable a
 feature. An app that never asks for workspaces starts on its existing database
-and behaves as before. An app that already has users can add workspaces later on
+and behaves as before, once that database has this janiform's schema version. On
+SQLite that takes one `migrate` (ADR-0021 D91), and the version is the same with
+the feature and without it. An app that already has users can add workspaces later on
 the same database, and what was private stays private, at the address it had.
 
 It needs janiform's SQL stores and their schema
