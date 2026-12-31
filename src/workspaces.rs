@@ -105,8 +105,9 @@ pub enum WorkspaceStoreError {
 ///
 /// Methods return boxed futures so the trait is dyn-compatible and can be
 /// held as `Arc<dyn WorkspaceStore>`. Janiform ships it in memory
-/// ([`MemoryWorkspaceStore`]); [`crate::workspace_store_contract`] is the
-/// contract a store passes.
+/// ([`MemoryWorkspaceStore`]) and, with the feature `sqlite`, in an embedded
+/// SQLite file (`SqliteWorkspaceStore`); [`crate::workspace_store_contract`]
+/// is the contract a store passes.
 pub trait WorkspaceStore: Send + Sync + 'static {
     /// Makes a workspace with its first manager in it.
     ///

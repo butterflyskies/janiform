@@ -15,12 +15,15 @@ release has to change.
   message, beside the audit line (#354).
 - A new feature, `workspaces`, off by default, with the store that workspaces
   will be built on (#356; ADR-0030). Nothing in janiform uses it yet: there
-  are no routes, no checks and no SQL store. An app that leaves the feature
-  off builds as before.
+  are no routes, no checks and no Postgres store. An app that leaves the
+  feature off builds as before.
   - `WorkspaceStore` is a trait an app can implement. It keeps workspaces,
     members with their roles, rules on an attribute, blocks, invitations,
     offers and a history of the changes to them. `MemoryWorkspaceStore` keeps
-    them in one process.
+    them in one process. With the feature `sqlite` too,
+    `SqliteStore::workspace_store` gives a `SqliteWorkspaceStore`, which keeps
+    them in the file with everything else (#361). `Janiform::export` doesn't
+    carry them yet.
   - `workspace_store_contract` is the suite any such store has to pass. It
     includes two managers removing or blocking each other at once, and an
     invitation accepted while its maker is removed.

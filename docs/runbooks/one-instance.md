@@ -61,6 +61,14 @@ first start. Every check reads the generation, one call on the
 connection, and parses the sources again only when it has moved. A
 handle's probes (`with_probes`) gate the replacements made through it.
 
+**Workspaces.** With the feature `workspaces`, `workspace_store()` gives a
+`WorkspaceStore` (ADR-0030) on the same connection. No part of janiform uses
+it yet. It keeps each member's and each blocked person's issuer and subject,
+the label someone gave them, and a history that stays after a workspace is
+deleted. An invitation is kept under the SHA-256 of its secret, never the
+secret. **`Janiform::export` does not carry any of this:** only a copy of the
+file does.
+
 **One holder.** The open takes SQLite's exclusive lock and holds it
 until `close()`. A second janiform on the same file, the `sqlite3`
 shell, or a backup tool that opens the file, is refused at its open

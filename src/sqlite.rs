@@ -1,7 +1,8 @@
 //! The embedded SQLite stores (#72, increment 6b of #25; ADR-0019): grants,
 //! signing keys, sessions and policies (ADR-0021 D90), and pending logins
 //! and authorizations (ADR-0024), behind the `sqlite` feature, which is on
-//! by default (D78).
+//! by default (D78); and workspaces (ADR-0030), with the feature
+//! `workspaces` too.
 //!
 //! The host names a file ([`SqliteConfig::new`]) and nothing else: no URL,
 //! no connect options (invariant 56). [`SqliteConfig::open`] opens it once,
@@ -57,12 +58,16 @@ mod pending;
 mod policies;
 mod schema;
 mod sessions;
+#[cfg(feature = "workspaces")]
+mod workspaces;
 
 pub use grants::SqliteGrantStore;
 pub use keys::SqliteSigningKeyStore;
 pub use pending::SqlitePendingStore;
 pub use policies::SqlitePolicyStore;
 pub use sessions::SqliteSessionStore;
+#[cfg(feature = "workspaces")]
+pub use workspaces::SqliteWorkspaceStore;
 
 /// The version of the schema this janiform's SQLite stores read and
 /// write. The file records its version and its floor, the oldest janiform
@@ -711,6 +716,14 @@ impl SqliteStore {
     /// ([`SqlitePendingStore::with_caps`]).
     pub fn pending_store(&self) -> SqlitePendingStore {
         SqlitePendingStore::new(self.db.clone())
+    }
+
+    /// The workspace store in this file, on its one connection (ADR-0030):
+    /// workspaces, their members and who may join them. It reads the
+    /// machine's clock. With the feature `workspaces`.
+    #[cfg(feature = "workspaces")]
+    pub fn workspace_store(&self) -> SqliteWorkspaceStore {
+        SqliteWorkspaceStore::new(self.db.clone())
     }
 
     /// Closes the connection, once every call queued before has run, and
