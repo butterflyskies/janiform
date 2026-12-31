@@ -4,7 +4,10 @@
 ## Status
 
 Proposed for [#341](https://forgejo.svc.echoes/lacuna/janiform/issues/341).
-Nothing here is built, and every name in the code is provisional. Each choice
+The first step of the build order is built, behind the feature `workspaces`: the
+store trait, its memory store, its contract suite and the model (`src/workspaces.rs`,
+[#356](https://forgejo.svc.echoes/lacuna/janiform/issues/356)). Nothing else here
+is, and every other name in the code is provisional. Each choice
 still open is marked **Decision for review** and carries a recommendation. The
 maintainer has answered the four that were theirs: see "What the maintainer
 decided". The last answer added D138 to D140.
@@ -352,7 +355,10 @@ withdrawn, and never changes someone who is already a member. The one it names
 can decline it. It is worth no more than the person who made it: the store checks
 that they can still manage members in the same step that spends the offer and
 adds the member. A workspace has one offer waiting for the same person or agent,
-and a new one replaces it. That doesn't limit someone who makes many workspaces,
+and a new one replaces it. Removing someone ends the offer waiting for them in
+the same step, so that being removed stands until someone who can manage invites
+them again. A link can't be ended that way, since the store doesn't know whom it
+was sent to; blocking them keeps them out. One offer each doesn't limit someone who makes many workspaces,
 which belongs with who may make one (D134).
 
 **Accepting is a call of its own that names one offer.** It is never part of a
@@ -596,8 +602,9 @@ he is named, or he has said yes to this workspace (D138), and he isn't blocked.
 **Decided: by an event when there is one, and by the age limit when there isn't.**
 
 ```rust
-janiform.attributes_changed(&who, Changed { names: &["team"], revision: Some(42) }).await?;
-janiform.attributes_changed_for_everyone().await?;   // a team was renamed
+let event = Some(Event { source: "directory", id: "8f3c" });
+janiform.attributes_changed(&who, Changed { names: &["team"], revision: Some(42), event }).await?;
+janiform.attributes_changed_for_everyone(None).await?;   // a team was renamed
 ```
 
 The app calls this when its directory tells it something. **The event only says
@@ -605,10 +612,20 @@ The app calls this when its directory tells it something. **The event only says
 anything. It can still do harm. While the directory is down, it takes away a good
 answer that can't be replaced, and one with a revision far ahead would refuse
 every answer until the source got there. So whoever receives events from outside
-verifies them, and drops one it has seen before by its id (`jti` in a signed
-event). It counts an event as seen only after this call has succeeded.
-Otherwise a call that failed, and is tried again, would be dropped as a repeat,
-and the old answer would stand.
+verifies them, and passes on who sent the event and its id (`jti` in a signed
+event).
+
+**The store keeps a receipt for each event it has acted on.** The receipt is
+written in the same step as the change. A call that failed therefore leaves none,
+and trying it again works. When a receipt for the same source and id is already
+held, the call changes nothing and succeeds. The two are one key, since two
+sources can both send "42". An event about two people is two calls, so each needs
+an id of its own.
+
+Each receipt is held for seven days on the store's clock, whatever comes after
+it. After that, a repeated event is treated as a new one, and while the source is
+down it can again take away a good answer. An event given with no id is acted on
+every time.
 
 **Two numbers, which answer two questions:**
 
@@ -741,7 +758,8 @@ another, and beside one that does compile: `save` from `In<Read>`, `save` from
   has already noticed, his draft stays, Save is disabled, and nothing is sent.
 - The store's contract suite runs on every backend, with two calls at once for:
   two people using one invitation; two admins removing each other; an invitation
-  or an offer accepted while its maker is removed; a name taken twice.
+  or an offer accepted while its maker is removed; an offer accepted by a member
+  who is being removed; a name taken twice.
 - Two offers wait under the same title, and the maker of the first is removed.
   Accepting the first adds nobody, and the other still works. A second offer to
   the same person from one workspace leaves one waiting, and offers to two people
@@ -802,6 +820,9 @@ another, and beside one that does compile: `save` from `In<Read>`, `save` from
   second doesn't.
 - The store fails when an event arrives. The app sends the same event again, and
   the old answer is no longer used.
+- Events A, B and A again come from one source, and the generation moves twice.
+  The same id from two sources moves it twice. Once a receipt is more than seven
+  days old, its event moves the generation again.
 - An event names revision 42. An answer from 41 isn't used, nor is one without a
   revision. One from 43 is. The directory goes down, the event is sent again, and
   his Save still works.

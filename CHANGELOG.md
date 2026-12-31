@@ -13,6 +13,21 @@ release has to change.
   event "signing key set fetch failed" is gone.
 - A failed pending store at `/login` and `/callback` logs a `warn` with a
   message, beside the audit line (#354).
+- A new feature, `workspaces`, off by default, with the store that workspaces
+  will be built on (#356; ADR-0030). Nothing in janiform uses it yet: there
+  are no routes, no checks and no SQL store. An app that leaves the feature
+  off builds as before.
+  - `WorkspaceStore` is a trait an app can implement. It keeps workspaces,
+    members with their roles, rules on an attribute, blocks, invitations,
+    offers and a history of the changes to them. `MemoryWorkspaceStore` keeps
+    them in one process.
+  - `workspace_store_contract` is the suite any such store has to pass. It
+    includes two managers removing or blocking each other at once, and an
+    invitation accepted while its maker is removed.
+  - The store also keeps what says that an answer about someone's attributes
+    is out of date. An event from outside is acted on once. For seven days
+    (`EVENT_RECEIPT_LIFETIME`) a repeat of it changes nothing, and after that
+    it is treated as a new event.
 
 ### Changed
 

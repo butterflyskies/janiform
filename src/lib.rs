@@ -130,6 +130,8 @@ mod sql_encode;
 mod sqlite;
 mod tls;
 mod token;
+#[cfg(feature = "workspaces")]
+mod workspaces;
 
 pub use audit::{
     Actor, ActorEvidence, AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink,
@@ -218,6 +220,21 @@ pub use sqlite::{
     DEFAULT_SQLITE_EXPORT_DEADLINE, SQLITE_SCHEMA_VERSION,
 };
 pub use tls::TlsPolicy;
+#[cfg(feature = "workspaces")]
+pub use workspaces::contract::workspace_store_contract;
+#[cfg(feature = "workspaces")]
+pub use workspaces::{
+    AttributeEvent, AttributeFreshness, AttributeName, AttributeValue, AttributesChange,
+    EventReceipt, GrantSet, InvitationDigest, InvitationId, InvitationPut, JoinedThrough,
+    MemberAdd, MemberBlock, MemberKind, MemberRemove, MemberUnblock, MemoryWorkspaceStore,
+    NewInvitation, NewOffer, NewWorkspace, OfferId, OfferPut, RoleName, RuleRemove, RuleSet,
+    SearchShow, Withdraw, Workspace, WorkspaceAccess, WorkspaceActor, WorkspaceBlock,
+    WorkspaceChange, WorkspaceCreate, WorkspaceDelete, WorkspaceGrant, WorkspaceHistoryRow,
+    WorkspaceId, WorkspaceInvitation, WorkspaceJoin, WorkspaceMember, WorkspaceName,
+    WorkspaceNameError, WorkspaceOffer, WorkspacePerson, WorkspaceRoster, WorkspaceRule,
+    WorkspaceStanding, WorkspaceStore, WorkspaceStoreError, EVENT_RECEIPT_LIFETIME,
+    INVITATION_LIFETIME,
+};
 
 /// A boxed, sendable future. Trait methods return it so the traits stay
 /// dyn-compatible (`async fn` in a trait is not).

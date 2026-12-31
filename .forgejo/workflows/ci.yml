@@ -67,6 +67,10 @@ jobs:
       - name: Lint with the Postgres stores alone
         run: cargo clippy --workspace --all-targets --no-default-features --features postgres -- -D warnings
 
+      # ADR-0030 D137: off by default, so no other step builds it alone.
+      - name: Lint with workspaces
+        run: cargo clippy --workspace --all-targets --features workspaces -- -D warnings
+
       - name: Lint with no features
         run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 
@@ -134,7 +138,8 @@ jobs:
       - name: Test
         # With the `postgres` and `sqlite` features, so both stores'
         # tests run; the Postgres ones without the URL would fail, not
-        # skip, and the SQLite ones need no service. Without a feature
+        # skip, and the SQLite ones need no service. With `workspaces`,
+        # for the workspace store's. Without a feature
         # its test file compiles to nothing and the run is still green,
         # so the step also fails unless the output shows each store
         # contract test of each SQL backend passed.
@@ -143,7 +148,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo nextest run --workspace --no-fail-fast --features postgres,sqlite 2>&1 | tee /tmp/nextest.log
+          cargo nextest run --workspace --no-fail-fast --features postgres,sqlite,workspaces 2>&1 | tee /tmp/nextest.log
           # nextest colours its lines, so the codes are taken out before the match.
           sed -E 's/\x1b\[[0-9;]*m//g' /tmp/nextest.log > /tmp/nextest.plain
           for t in \
@@ -158,7 +163,10 @@ jobs:
             'sqlite_store the_sqlite_policy_store_passes_the_policy_store_contract' \
             'sqlite_store the_sqlite_pending_store_passes_the_pending_store_contract' \
             'sqlite::tests::the_pending_store_agrees_with_the_model' \
-            'postgres::tests::pg_the_pending_store_agrees_with_the_model'; do
+            'postgres::tests::pg_the_pending_store_agrees_with_the_model' \
+            'workspace_store_contract the_memory_store_passes_the_workspace_store_contract' \
+            'workspace_store_contract each_broken_rule_fails_the_cases_named_for_it' \
+            'workspace_store_model the_memory_store_agrees_with_the_model'; do
             # An integration test shows as `janiform::<binary> <name>`, a lib unit test as `janiform <path>`.
             if ! grep -E "PASS .*janiform(::| )${t}" /tmp/nextest.plain > /dev/null; then
               echo "the contract test ${t} did not run and pass"
@@ -171,7 +179,7 @@ jobs:
       # Each doc test is a link of its own, so their number at once is held
       # to that of the build jobs.
       - name: Test the documentation examples
-        run: cargo test --workspace --doc --no-fail-fast --features postgres,sqlite -- --test-threads=2
+        run: cargo test --workspace --doc --no-fail-fast --features postgres,sqlite,workspaces -- --test-threads=2
 
       - name: Audit dependencies
         uses: https://github.com/EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1

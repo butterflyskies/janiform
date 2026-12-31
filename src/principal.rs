@@ -27,6 +27,9 @@ macro_rules! string_id {
     };
 }
 
+#[cfg(feature = "workspaces")]
+pub(crate) use string_id;
+
 string_id!(
     /// The subject identifier the identity provider asserted for the caller.
     #[derive(Debug)]
