@@ -27,7 +27,9 @@ jobs:
     # one pinned Postgres major, 18, the only one janiform claims until a
     # second is tested. Digest of `18.6-alpine3.24` as Docker Hub listed it
     # on 2026-11-10. Disposable: the data directory is a tmpfs, and fsync
-    # is off. The memory limit is a guess, not yet sized from a smoke run
+    # is off. What is in a tmpfs counts against the memory limit, so the
+    # write-ahead log is kept small; it may take 1 GB by default. The memory
+    # limit is a guess, not yet sized from a smoke run
     # on the runner as the design asks; Forgejo allows no CPU limit on a
     # service, so Postgres's own settings and the nextest test group
     # (`.config/nextest.toml`) bound it. The service's host name is its
@@ -37,7 +39,7 @@ jobs:
         image: postgres:18.6-alpine3.24@sha256:123b17998ccaf47e53b502e8c6a1e79afd8f579c6f3eec83c563da026f957395
         env:
           POSTGRES_PASSWORD: janiform-ci
-        cmd: ["postgres", "-c", "max_connections=50", "-c", "shared_buffers=64MB", "-c", "fsync=off"]
+        cmd: ["postgres", "-c", "max_connections=50", "-c", "shared_buffers=64MB", "-c", "fsync=off", "-c", "max_wal_size=64MB", "-c", "min_wal_size=32MB"]
         options: >-
           --memory=1g
           --tmpfs /var/lib/postgresql
