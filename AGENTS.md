@@ -713,7 +713,9 @@ models/workspaces/  janiform-workspace-model, a workspace member like the one ab
                   and offers (ADR-0030). agrees_with_the_model, in
                   tests/common/workspace_model.rs, drives a WorkspaceStore against
                   its Store; tests/workspace_store_model.rs runs it on the memory
-                  store and on the broken stores of tests/common/workspaces.rs
+                  store and on the broken stores of tests/common/workspaces.rs, and
+                  src/sqlite/tests/workspaces.rs on the SQLite store, over fewer
+                  sequences
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI

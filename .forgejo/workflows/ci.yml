@@ -164,6 +164,7 @@ jobs:
             'sqlite_store the_sqlite_pending_store_passes_the_pending_store_contract' \
             'sqlite_store the_sqlite_workspace_store_passes_the_workspace_store_contract' \
             'sqlite::tests::the_pending_store_agrees_with_the_model' \
+            'sqlite::tests::workspaces::the_workspace_store_agrees_with_the_model' \
             'postgres::tests::pg_the_pending_store_agrees_with_the_model' \
             'workspace_store_contract the_memory_store_passes_the_workspace_store_contract' \
             'workspace_store_contract each_broken_rule_fails_the_cases_named_for_it' \

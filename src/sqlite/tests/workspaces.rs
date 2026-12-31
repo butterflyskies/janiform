@@ -1,5 +1,5 @@
 //! The workspace store's cases that need the crate's insides (ADR-0030): the
-//! contract on a file migrated from version 7; the exact end of a receipt, on
+//! contract on a file migrated from version 7; the model; the exact end of a receipt, on
 //! a clock the test sets; a move that fails leaves neither its receipt nor its
 //! sweep; a generation up to the last `u64` there is; each sweep goes through
 //! its index; what a delete leaves; and a row that does not decode is an error
@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 use super::super::workspaces::{SWEEP_INVITATIONS, SWEEP_OFFERS, SWEEP_RECEIPTS};
 use super::*;
+use crate::workspace_model;
 use crate::workspaces::*;
 use crate::{workspace_store_contract, Actor, ContractRun, ManualClock};
 
@@ -99,6 +100,28 @@ async fn the_workspace_contract_passes_on_a_file_migrated_from_version_7() {
     };
     let got = workspace_store_contract(|| migrated(dir.file())).await;
     assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+/// The store agrees with the model on every generated sequence of calls,
+/// ticks and races, answer by answer and, after every step, in all that can
+/// be seen of the workspace, as the memory store does in
+/// `tests/workspace_store_model.rs` (ADR-0030, "What proves it"). It is on a
+/// `ManualClock` that only janiform's own tests can give it, so the run is
+/// here. It runs 64 sequences, an eighth of the memory store's, since each
+/// step is ten transactions on the file or more.
+#[test]
+fn the_workspace_store_agrees_with_the_model() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = Scratch::new();
+    let sql = rt.block_on(SqliteConfig::new(dir.file()).open()).unwrap();
+    let clock = Arc::new(ManualClock::new(at(2_000_000_000)));
+    let store = SqliteWorkspaceStore::with_clock(sql.db.clone(), clock.clone());
+    let got = workspace_model::agrees_with_the_model_in(&rt, Arc::new(store), clock, 64);
+    rt.block_on(sql.close()).unwrap();
+    got.unwrap();
 }
 
 /// The structural guard of the store: the one connection, and no pool

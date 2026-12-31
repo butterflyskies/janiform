@@ -92,6 +92,12 @@ extern crate self as janiform;
 #[path = "../tests/common/pending_model.rs"]
 mod pending_model;
 
+/// The workspace model (`tests/common/workspace_model.rs`), for the same
+/// reason.
+#[cfg(all(test, feature = "sqlite", feature = "workspaces"))]
+#[path = "../tests/common/workspace_model.rs"]
+mod workspace_model;
+
 mod audit;
 mod bearer;
 mod check;
