@@ -16,7 +16,7 @@
 mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use axum::body::Body;
@@ -34,6 +34,10 @@ use janiform::{
 use serde_json::json;
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
+use tracing::instrument::{Instrument as _, WithSubscriber as _};
+use tracing_subscriber::layer::{Context, SubscriberExt as _};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::Layer;
 
 /// A memory store whose `load`, once `hang` is set, does not complete
 /// until `release` is notified, and says when a load has started hanging.
@@ -557,4 +561,63 @@ async fn a_panic_after_the_request_is_gone_is_logged() {
     let from = tokio::time::Instant::now();
     assert_eq!(send_token(r, token()).await, StatusCode::UNAUTHORIZED);
     assert_eq!(from.elapsed(), Duration::ZERO, "it waited");
+}
+
+/// Keeps the name of the span each warning is in, `None` for one in no span.
+#[derive(Clone, Default)]
+struct WarningSpans(Arc<Mutex<Vec<Option<&'static str>>>>);
+
+impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for WarningSpans {
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
+        if *event.metadata().level() == tracing::Level::WARN {
+            let span = ctx.event_span(event).map(|s| s.name());
+            self.0.lock().unwrap().push(span);
+        }
+    }
+}
+
+/// #50: a reload's warning carries the span of the request that started it,
+/// and goes to that request's subscriber, though that request is gone when
+/// the load fails and another is waiting for it. The two requests are in
+/// different spans, so a warning in the waiting request's span would show.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_requests_reload_logs_in_that_requests_span() {
+    // The test runtime has one thread, whose default subscriber every task
+    // on it falls back to. So the requests bring their own, and a warning
+    // that lost its request's lands here.
+    let fallback = CollectAll::default();
+    let _guard = install_all(&fallback);
+    let spans = WarningSpans::default();
+    let logs = tracing::Dispatch::new(tracing_subscriber::registry().with(spans.clone()));
+
+    let age = Duration::from_secs(301);
+    let (r, store) = holding_seed_1(age).await;
+    let request = || send_token(r.clone(), signed_at(T0 + age.as_secs(), 1, "u"));
+    store.hang.store(true, Ordering::SeqCst);
+    store.fail.store(true, Ordering::SeqCst);
+    let (starter, waiter) = tracing::dispatcher::with_default(&logs, || {
+        (
+            tracing::info_span!("starter"),
+            tracing::info_span!("waiter"),
+        )
+    });
+    let first = tokio::spawn(request().instrument(starter).with_subscriber(logs.clone()));
+    tokio::time::timeout(Duration::from_secs(2), store.hanging.notified())
+        .await
+        .expect("the first request never started its reload");
+    let second = tokio::spawn(request().instrument(waiter).with_subscriber(logs));
+    // Paused time moves only once the second request is waiting.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !second.is_finished(),
+        "the second request did not wait for the reload"
+    );
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    store.release.notify_one();
+
+    assert_eq!(second.await.unwrap(), StatusCode::UNAUTHORIZED);
+    assert_eq!(*spans.0.lock().unwrap(), [Some("starter")]);
+    let stray = fallback.with_message("signing key store load failed");
+    assert!(stray.is_empty(), "{stray:?}");
 }
