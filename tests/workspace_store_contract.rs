@@ -161,7 +161,10 @@ const MUTANTS: &[(Fault, &[&str])] = &[
     ),
     (
         Fault::BlockedKeepsYes,
-        &["workspace_block_beats_everything"],
+        &[
+            "workspace_block_beats_everything",
+            "workspace_race_yes_while_access_ends",
+        ],
     ),
     (Fault::HostSaysYes, &["workspace_yes_is_apart_from_access"]),
     (
@@ -169,7 +172,12 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         &[
             "workspace_block_beats_everything",
             "workspace_yes_ends_with_the_last_way_in",
+            "workspace_race_yes_while_access_ends",
         ],
+    ),
+    (
+        Fault::WayInCheckedApart,
+        &["workspace_race_yes_while_access_ends"],
     ),
     (
         Fault::YesShowsEverywhere,
@@ -190,6 +198,7 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         Fault::SpentInTwoSteps,
         &[
             "workspace_race_one_place_taken_twice",
+            "workspace_race_one_guest_comes_in_twice",
             "workspace_race_maker_loses_manage",
         ],
     ),
@@ -203,6 +212,14 @@ const MUTANTS: &[(Fault, &[&str])] = &[
     (
         Fault::MakerCheckedApart,
         &["workspace_race_maker_loses_manage"],
+    ),
+    (
+        Fault::MemberCheckedApart,
+        &["workspace_race_one_guest_comes_in_twice"],
+    ),
+    (
+        Fault::AddedMemberCheckedApart,
+        &["workspace_race_one_guest_comes_in_twice"],
     ),
     (
         Fault::AnyoneInvites,
@@ -222,6 +239,7 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         &[
             "workspace_join_never_changes_a_member",
             "workspace_history_leaves_out_refusals",
+            "workspace_race_one_guest_comes_in_twice",
             "workspace_race_removed_while_accepting",
         ],
     ),
@@ -336,7 +354,14 @@ const MUTANTS: &[(Fault, &[&str])] = &[
     ),
     (
         Fault::ReceiptAfterChange,
-        &["workspace_event_receipt_with_its_change"],
+        &[
+            "workspace_event_receipt_with_its_change",
+            "workspace_race_event_delivered_twice",
+        ],
+    ),
+    (
+        Fault::ReceiptCheckedApart,
+        &["workspace_race_event_delivered_twice"],
     ),
     (
         Fault::UnchangedRecorded,

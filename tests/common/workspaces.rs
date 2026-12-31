@@ -79,6 +79,9 @@ pub enum Fault {
     HostSaysYes,
     /// A yes stays when nothing could let its giver in.
     YesOutlivesAccess,
+    /// Whether anything could let someone in is checked in a step before the
+    /// one that holds their yes.
+    WayInCheckedApart,
     /// A yes to one workspace shows in every one.
     YesShowsEverywhere,
     /// Hiding one workspace hides every one.
@@ -94,6 +97,11 @@ pub enum Fault {
     /// Whether the maker can manage is checked in a step before the one
     /// that adds the member.
     MakerCheckedApart,
+    /// Whether someone who accepts is a member already is checked in a step
+    /// before the one that adds them.
+    MemberCheckedApart,
+    /// The same, when the host adds them.
+    AddedMemberCheckedApart,
     /// Anyone can make an invitation or an offer.
     AnyoneInvites,
     /// Someone who manages any workspace can make one for every other.
@@ -150,6 +158,9 @@ pub enum Fault {
     ReceiptBeforeChange,
     /// The receipt is written after the change, in a step of its own.
     ReceiptAfterChange,
+    /// Whether the receipt is held is checked in a step before the one that
+    /// writes it with the change.
+    ReceiptCheckedApart,
     /// A call that finds nothing to change leaves a history row.
     UnchangedRecorded,
     /// The history row is written after the change, in a step of its own.
@@ -386,7 +397,7 @@ impl World {
         if self.blocked(at, &new.who) {
             return MemberAdd::Blocked;
         }
-        if self.member(at, &new.who).is_some() {
+        if self.member(at, &new.who).is_some() && self.fault != Fault::AddedMemberCheckedApart {
             return MemberAdd::AlreadyMember;
         }
         let says_yes = self.fault == Fault::HostSaysYes;
@@ -652,7 +663,8 @@ impl World {
         if self.fault == Fault::MemberOverwritten {
             self.drop_member(at, &new.who);
         }
-        if self.refuse(self.member(at, &new.who).is_some()) {
+        let already = self.member(at, &new.who).is_some();
+        if self.refuse(already && self.fault != Fault::MemberCheckedApart) {
             return WorkspaceJoin::AlreadyMember;
         }
         let who = new.who.clone();
@@ -958,6 +970,30 @@ impl Reference {
         self.fails.store(true, Ordering::SeqCst);
     }
 
+    /// Under `apart`, a fault that makes one check of `op` in a step of its
+    /// own: that step. It answers what `op` would if that is `refusal`, which
+    /// `op` itself no longer looks for, and else lets another call in.
+    async fn checked_apart<T: PartialEq>(
+        &self,
+        apart: Fault,
+        refusal: T,
+        op: &(impl Fn(&mut World) -> T + Sync),
+    ) -> Option<T> {
+        let answer = {
+            let mut copy = self.step().clone();
+            if copy.fault != apart {
+                return None;
+            }
+            copy.fault = Fault::None;
+            op(&mut copy)
+        };
+        if answer == refusal {
+            return Some(refusal);
+        }
+        yield_once().await;
+        None
+    }
+
     /// The world, its `now` read from the clock.
     fn step(&self) -> std::sync::MutexGuard<'_, World> {
         let mut world = self.world.lock().unwrap();
@@ -1011,19 +1047,20 @@ impl Reference {
     fn accept<'a, H: Send + Sync + 'a>(
         &'a self,
         find: impl Fn(&World) -> Option<H> + Send + Sync + 'a,
-        made_by: impl Fn(&World, &H) -> bool + Send + 'a,
         op: impl Fn(&mut World, &H) -> WorkspaceJoin + Send + Sync + 'a,
     ) -> Answer<'a, WorkspaceJoin> {
         Box::pin(async move {
-            if self.step().fault == Fault::MakerCheckedApart {
-                let refused = {
-                    let world = self.step();
-                    find(&world).is_some_and(|held| !made_by(&world, &held))
-                };
-                if refused {
-                    return Ok(WorkspaceJoin::MakerCannotManage);
+            let whole = |world: &mut World| match find(world) {
+                None => WorkspaceJoin::Gone,
+                Some(held) => op(world, &held),
+            };
+            for (apart, refusal) in [
+                (Fault::MakerCheckedApart, WorkspaceJoin::MakerCannotManage),
+                (Fault::MemberCheckedApart, WorkspaceJoin::AlreadyMember),
+            ] {
+                if let Some(refused) = self.checked_apart(apart, refusal, &whole).await {
+                    return Ok(refused);
                 }
-                yield_once().await;
             }
             // What was found is kept between the two steps of a split.
             let found = Mutex::new(None);
@@ -1063,6 +1100,7 @@ impl Reference {
                 match world.fault {
                     Fault::ReceiptBeforeChange => world.write_receipt(receipt.as_ref(), &target),
                     Fault::ReceiptAfterChange => change(&mut world),
+                    Fault::ReceiptCheckedApart => {}
                     _ => {
                         if self.fails.swap(false, Ordering::SeqCst) {
                             return Err(failure());
@@ -1079,9 +1117,10 @@ impl Reference {
                 return Err(failure());
             }
             let mut world = self.step();
-            if fault == Fault::ReceiptBeforeChange {
+            if fault != Fault::ReceiptAfterChange {
                 change(&mut world);
-            } else {
+            }
+            if fault != Fault::ReceiptBeforeChange {
                 world.write_receipt(receipt.as_ref(), &target);
             }
             Ok(AttributesChange::Applied)
@@ -1108,7 +1147,15 @@ impl WorkspaceStore for Reference {
         member: WorkspaceMember,
         host: &'static str,
     ) -> Answer<'_, MemberAdd> {
-        self.once(move |w| w.add(&at, &member, host))
+        Box::pin(async move {
+            let op = move |w: &mut World| w.add(&at, &member, host);
+            let refusal = MemberAdd::AlreadyMember;
+            let apart = self.checked_apart(Fault::AddedMemberCheckedApart, refusal, &op);
+            match apart.await {
+                Some(refused) => Ok(refused),
+                None => self.once(op).await,
+            }
+        })
     }
 
     fn set_grant(
@@ -1202,7 +1249,6 @@ impl WorkspaceStore for Reference {
     ) -> Answer<'_, WorkspaceJoin> {
         self.accept(
             move |w| w.invitation(&digest),
-            |w, held| w.maker_ok(&held.workspace, &held.made_by),
             move |w, held| w.accept_invitation(held, &who),
         )
     }
@@ -1233,7 +1279,6 @@ impl WorkspaceStore for Reference {
         let to = who.clone();
         self.accept(
             move |w| w.offer_to(&id, &to),
-            |w, held| w.maker_ok(&held.workspace, &held.made_by),
             move |w, held| w.accept_offer(held, &who, kind),
         )
     }
@@ -1254,15 +1299,23 @@ impl WorkspaceStore for Reference {
     }
 
     fn show_in_searches(&self, at: WorkspaceId, who: WorkspacePerson) -> Answer<'_, SearchShow> {
-        self.once(move |w| {
-            if w.space(&at).is_none() {
-                return SearchShow::NoWorkspace;
+        Box::pin(async move {
+            let op = move |w: &mut World| {
+                if w.space(&at).is_none() {
+                    return SearchShow::NoWorkspace;
+                }
+                if !w.way_in(&at, &who) && w.fault != Fault::WayInCheckedApart {
+                    return SearchShow::NoWayIn;
+                }
+                w.found(&at).yes.push(who.clone());
+                SearchShow::Shown
+            };
+            let refusal = SearchShow::NoWayIn;
+            let apart = self.checked_apart(Fault::WayInCheckedApart, refusal, &op);
+            match apart.await {
+                Some(refused) => Ok(refused),
+                None => self.once(op).await,
             }
-            if !w.way_in(&at, &who) {
-                return SearchShow::NoWayIn;
-            }
-            w.found(&at).yes.push(who.clone());
-            SearchShow::Shown
         })
     }
 

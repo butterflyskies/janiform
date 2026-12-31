@@ -769,7 +769,8 @@ another, and beside one that does compile: `save` from `In<Read>`, `save` from
 - The store's contract suite runs on every backend, with two calls at once for:
   two people using one invitation; two admins removing each other; an invitation
   or an offer accepted while its maker is removed; an offer accepted by a member
-  who is being removed; a name taken twice.
+  who is being removed; a name taken twice; one person using two invitations; a
+  yes to a workspace while its giver is removed; one event delivered twice.
 - Two offers wait under the same title, and the maker of the first is removed.
   Accepting the first adds nobody, and the other still works. A second offer to
   the same person from one workspace leaves one waiting, and offers to two people

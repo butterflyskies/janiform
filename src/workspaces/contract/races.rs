@@ -88,6 +88,146 @@ pub(super) async fn workspace_race_one_place_taken_twice([a, b]: Handles) -> Out
     Ok(())
 }
 
+/// Has Bob come in by `way`, or added by the host for `None`: whether that
+/// made him a member, or he was one already.
+async fn bob_enters(
+    s: &dyn WorkspaceStore,
+    way: Option<Way>,
+    key: &str,
+    at: &WorkspaceId,
+) -> Result<bool, String> {
+    let Some(way) = way else {
+        let bob = member("bob", MemberKind::Person, role("reader"));
+        return match call!(s.add_member(at.clone(), bob, HOST)) {
+            MemberAdd::Added => Ok(true),
+            MemberAdd::AlreadyMember => Ok(false),
+            other => Err(format!("the host adds Bob: {other:?}")),
+        };
+    };
+    match accept(s, way, key, "bob").await? {
+        WorkspaceJoin::Joined(_) => Ok(true),
+        WorkspaceJoin::AlreadyMember => Ok(false),
+        other => Err(format!("Bob accepts {way:?}: {other:?}")),
+    }
+}
+
+pub(super) async fn workspace_race_one_guest_comes_in_twice([a, b]: Handles) -> Outcome {
+    let entries = [Some(Way::Invitation), Some(Way::Offer), None];
+    for (i, first) in entries.into_iter().enumerate() {
+        for (j, second) in entries.into_iter().enumerate() {
+            // One offer waits for one person in a workspace, so two can't be
+            // accepted at once.
+            if first == Some(Way::Offer) && first == second {
+                continue;
+            }
+            let at = format!("work-{i}-{j}");
+            let work = alices(&*a, &at).await?;
+            let enters = async |s: &Arc<dyn WorkspaceStore>, entry: Option<Way>, nth: &str| {
+                let key = format!("{at}-{nth}");
+                if let Some(way) = entry {
+                    made(&*a, way, &key, &work, "bob", by("alice")).await?;
+                }
+                let (s, w) = (s.clone(), work.clone());
+                Ok::<_, String>(async move { bob_enters(&*s, entry, &key, &w).await })
+            };
+            let one = enters(&a, first, "first").await?;
+            let other = enters(&b, second, "second").await?;
+            let [came_in, too] = at_once(true, one, other).await?;
+            ensure!(
+                came_in != too,
+                "Bob comes in by {first:?} and by {second:?} at once, None for the host: \
+                 {came_in} and {too}, not one of them"
+            );
+            let members = roster(&*a, &work).await?.members;
+            ensure_eq!(members.len(), 2, "the members after it: {members:?}");
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn workspace_race_yes_while_access_ends([a, b]: Handles) -> Outcome {
+    #[derive(Debug, Clone, Copy)]
+    enum End {
+        Removed,
+        Blocked,
+        RuleRemoved,
+    }
+    let rule = || team("Engineering", role("editor"));
+    for end in [End::Removed, End::Blocked, End::RuleRemoved] {
+        for yes_first in [true, false] {
+            let at = format!("{end:?}-{yes_first}").to_lowercase();
+            let work = alices(&*a, &at).await?;
+            if let End::RuleRemoved = end {
+                set_rule(&*a, &work, rule()).await?;
+            } else {
+                let bob = member("bob", MemberKind::Person, role("reader"));
+                add(&*a, &work, bob).await?;
+            }
+            let (s, w) = (a.clone(), work.clone());
+            let yes = async move { Ok(Ok(call!(s.show_in_searches(w, person("bob"))))) };
+            let (s, w) = (b.clone(), work.clone());
+            let ended = async move {
+                Ok(Err(match end {
+                    End::Removed => lose(&*s, Loss::Removed, &w, "bob", "alice").await?,
+                    End::Blocked => lose(&*s, Loss::Blocked, &w, "bob", "alice").await?,
+                    End::RuleRemoved => {
+                        let (name, value) = (rule().attribute, rule().value);
+                        let got = call!(s.remove_rule(w, name, value, by("alice")));
+                        got == RuleRemove::Removed
+                    }
+                }))
+            };
+            let what = format!("a yes while the last way in is {end:?}");
+            let answers = at_once(yes_first, yes, ended).await?;
+            ensure!(
+                matches!(
+                    answers,
+                    [Ok(SearchShow::Shown | SearchShow::NoWayIn), Err(true)]
+                ),
+                "{what}: {answers:?}"
+            );
+            // A yes that is still held shows once there is a way in again.
+            if let End::Blocked = end {
+                let got = call!(a.unblock(work.clone(), person("bob"), by("alice")));
+                ensure_eq!(got, MemberUnblock::Unblocked, "unblocking Bob");
+            } else {
+                set_rule(&*a, &work, rule()).await?;
+            }
+            ensure!(
+                !in_searches(&*b, &at, "bob").await?,
+                "{what}, answered {answers:?}, is still held"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn workspace_race_event_delivered_twice([a, b]: Handles) -> Outcome {
+    for to in [Some("bob"), None] {
+        let send = |s: &Arc<dyn WorkspaceStore>| {
+            let event = attributes::event("directory", to.unwrap_or("everyone"), LIVE);
+            let s = s.clone();
+            async move {
+                Ok(match to {
+                    Some(subject) => call!(s.move_generation(person(subject), event)),
+                    None => call!(s.move_everyones_generation(event)),
+                })
+            }
+        };
+        let what = format!("one event about {to:?}, None for everyone, delivered twice at once");
+        let answers = at_once(true, send(&a), send(&b)).await?;
+        ensure!(
+            answers.contains(&AttributesChange::Applied)
+                && answers.contains(&AttributesChange::Repeat),
+            "{what}: {answers:?}, not one Applied and one Repeat"
+        );
+        let held = call!(a.freshness(person("bob")));
+        let moved = to.map_or(held.everyone, |_| held.person);
+        ensure_eq!(moved, 1, "the generation after {what}");
+    }
+    Ok(())
+}
+
 pub(super) async fn workspace_race_maker_loses_manage([a, b]: Handles) -> Outcome {
     for way in WAYS {
         for loss in LOSSES {

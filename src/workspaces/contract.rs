@@ -79,6 +79,14 @@
 //! - `workspace_race_one_place_taken_twice`: an invitation used by two
 //!   people at once, or an offer accepted twice at once, adds one member
 //!   (D133);
+//! - `workspace_race_one_guest_comes_in_twice`: someone who uses two
+//!   invitations at once, or one while they accept an offer or the host adds
+//!   them, is one member (D133);
+//! - `workspace_race_yes_while_access_ends`: someone says yes while the last
+//!   thing that could let them in ends: no yes is held after both (D138);
+//! - `workspace_race_event_delivered_twice`: one event that reaches two
+//!   instances at once moves one person's generation once, and everyone's
+//!   once (D140);
 //! - `workspace_race_maker_loses_manage`: an invitation or an offer is
 //!   accepted while its maker is removed, demoted or blocked: nobody joins
 //!   after that change (D133);
@@ -178,7 +186,7 @@ macro_rules! cases {
 }
 
 /// Every case but the restart case, in the order run.
-const CASES: [(&str, Case); 34] = cases![
+const CASES: [(&str, Case); 37] = cases![
     members::workspace_made_with_its_manager,
     members::workspace_name_and_id_given_once,
     members::workspace_delete_ends_everything,
@@ -209,6 +217,9 @@ const CASES: [(&str, Case); 34] = cases![
     history::workspace_history_leaves_out_refusals,
     races::workspace_race_last_two_managers,
     races::workspace_race_one_place_taken_twice,
+    races::workspace_race_one_guest_comes_in_twice,
+    races::workspace_race_yes_while_access_ends,
+    races::workspace_race_event_delivered_twice,
     races::workspace_race_maker_loses_manage,
     races::workspace_race_removed_while_accepting,
     races::workspace_race_name_taken_twice,
