@@ -224,13 +224,14 @@ pub use tls::TlsPolicy;
 pub use workspaces::{
     AttributeEvent, AttributeFreshness, AttributeName, AttributeValue, AttributesChange,
     EventReceipt, GrantSet, InvitationDigest, InvitationId, InvitationPut, JoinedThrough,
-    MemberAdd, MemberBlock, MemberKind, MemberRemove, MemberUnblock, NewInvitation, NewOffer,
-    NewWorkspace, OfferId, OfferPut, RoleName, RuleRemove, RuleSet, SearchShow, Withdraw,
-    Workspace, WorkspaceAccess, WorkspaceActor, WorkspaceBlock, WorkspaceChange, WorkspaceCreate,
-    WorkspaceDelete, WorkspaceGrant, WorkspaceHistoryRow, WorkspaceId, WorkspaceInvitation,
-    WorkspaceJoin, WorkspaceMember, WorkspaceName, WorkspaceNameError, WorkspaceOffer,
-    WorkspacePerson, WorkspaceRoster, WorkspaceRule, WorkspaceStanding, WorkspaceStore,
-    WorkspaceStoreError, EVENT_RECEIPT_LIFETIME, INVITATION_LIFETIME,
+    MemberAdd, MemberBlock, MemberKind, MemberRemove, MemberUnblock, MemoryWorkspaceStore,
+    NewInvitation, NewOffer, NewWorkspace, OfferId, OfferPut, RoleName, RuleRemove, RuleSet,
+    SearchShow, Withdraw, Workspace, WorkspaceAccess, WorkspaceActor, WorkspaceBlock,
+    WorkspaceChange, WorkspaceCreate, WorkspaceDelete, WorkspaceGrant, WorkspaceHistoryRow,
+    WorkspaceId, WorkspaceInvitation, WorkspaceJoin, WorkspaceMember, WorkspaceName,
+    WorkspaceNameError, WorkspaceOffer, WorkspacePerson, WorkspaceRoster, WorkspaceRule,
+    WorkspaceStanding, WorkspaceStore, WorkspaceStoreError, EVENT_RECEIPT_LIFETIME,
+    INVITATION_LIFETIME,
 };
 
 /// A boxed, sendable future. Trait methods return it so the traits stay

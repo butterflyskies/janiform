@@ -1,5 +1,6 @@
 //! Workspaces, their members and who may join them (ADR-0030): the
-//! host-supplied [`WorkspaceStore`], its rows and its answers.
+//! host-supplied [`WorkspaceStore`], its rows and answers, and
+//! [`MemoryWorkspaceStore`].
 //!
 //! The rules every store keeps (ADR-0030):
 //! - **Every call is one read, check and write.** A caller names no
@@ -34,6 +35,7 @@ use crate::audit::Actor;
 use crate::BoxFut;
 
 mod answers;
+mod memory;
 mod rows;
 
 pub use answers::{
@@ -42,6 +44,7 @@ pub use answers::{
     WorkspaceAccess, WorkspaceCreate, WorkspaceDelete, WorkspaceJoin, WorkspaceRoster,
     WorkspaceStanding,
 };
+pub use memory::MemoryWorkspaceStore;
 pub use rows::{
     AttributeEvent, AttributeName, AttributeValue, InvitationDigest, InvitationId, JoinedThrough,
     MemberKind, NewInvitation, NewOffer, NewWorkspace, OfferId, RoleName, Workspace,
@@ -94,7 +97,8 @@ pub enum WorkspaceStoreError {
 /// in the order its doc gives.
 ///
 /// Methods return boxed futures so the trait is dyn-compatible and can be
-/// held as `Arc<dyn WorkspaceStore>`.
+/// held as `Arc<dyn WorkspaceStore>`. Janiform ships it in memory
+/// ([`MemoryWorkspaceStore`]).
 pub trait WorkspaceStore: Send + Sync + 'static {
     /// Makes a workspace with its first manager in it.
     ///
