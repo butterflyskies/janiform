@@ -1472,6 +1472,7 @@ dependencies = [
  "http",
  "icu_properties",
  "janiform-pending-model",
+ "janiform-workspace-model",
  "openidconnect",
  "p256",
  "proptest",
@@ -1499,6 +1500,13 @@ dependencies = [
 
 [[package]]
 name = "janiform-pending-model"
+version = "0.0.0"
+dependencies = [
+ "stateright",
+]
+
+[[package]]
+name = "janiform-workspace-model"
 version = "0.0.0"
 dependencies = [
  "stateright",

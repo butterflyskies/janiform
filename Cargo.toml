@@ -69,11 +69,12 @@ sqlx = { version = "0.9.1", optional = true, default-features = false, features 
 # does.
 url = { version = "2.5.8", optional = true }
 
-# The model of pending logins and authorizations in a shared store
-# (ADR-0024) is its own crate, so its checker is a dependency of the model
-# alone, never of janiform, and the model cannot call janiform's code.
+# The models of pending logins and authorizations in a shared store
+# (ADR-0024) and of a workspace's members (ADR-0030) are crates of their
+# own, so their checker is a dependency of the models alone, never of
+# janiform, and a model cannot call janiform's code.
 [workspace]
-members = [".", "models/pending"]
+members = [".", "models/pending", "models/workspaces"]
 
 [features]
 # The embedded store is on unless a host sets `default-features = false`
@@ -125,6 +126,9 @@ regex = { version = "1.13", default-features = false, features = ["std", "unicod
 # drives a `PendingStore` against. Dev-only, so no published code depends
 # on it, and it never depends on janiform (ADR-0003).
 janiform-pending-model = { path = "models/pending" }
+# The same for a workspace's members, blocks, invitations and offers
+# (ADR-0030): the oracle of `tests/workspace_store_model.rs`.
+janiform-workspace-model = { path = "models/workspaces" }
 
 # The signature, key and TLS code the tests run on every request and every
 # provider client: unoptimized, a 2048-bit RSA key takes minutes to
