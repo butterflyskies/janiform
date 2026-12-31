@@ -721,3 +721,55 @@ pub(super) async fn workspace_join_keeps_a_blocked_person_out([a, b]: Handles) -
     ensure_eq!(got, Put::Blocked, "an offer to someone blocked");
     Ok(())
 }
+
+pub(super) async fn workspace_first_refusal_is_answered([a, b]: Handles) -> Outcome {
+    let work = alices(&*a, "work").await?;
+    let got = call!(b.create(new_workspace("work", "bob"), by("bob")));
+    ensure_eq!(got, WorkspaceCreate::IdTaken, "an id and a name both taken");
+
+    let over = INVITATION_LIFETIME + Duration::from_nanos(1);
+    let got = make(&*b, Way::Invitation, "over", &work, "", over, by("mallory")).await?;
+    ensure_eq!(
+        got,
+        Put::MakerCannotManage,
+        "a stranger's invitation for more than seven days"
+    );
+
+    let carol = member("carol", MemberKind::Person, managing("admin"));
+    add(&*a, &work, carol).await?;
+    for way in WAYS {
+        made(&*a, way, "carols", &work, "bob", by("carol")).await?;
+    }
+    let bob = member("bob", MemberKind::Person, role("reader"));
+    add(&*a, &work, bob.clone()).await?;
+    block(&*a, &work, "bob").await?;
+    let got = call!(b.add_member(work.clone(), bob, HOST));
+    ensure_eq!(got, MemberAdd::Blocked, "the host adds a blocked member");
+    let got = make(&*b, Way::Offer, "carols", &work, "bob", LIVE, by("alice")).await?;
+    ensure_eq!(
+        got,
+        Put::Exists,
+        "an offer to someone blocked, under an id that is held"
+    );
+    for way in WAYS {
+        let got = accept(&*b, way, "carols", "bob").await?;
+        ensure_eq!(
+            got,
+            WorkspaceJoin::Blocked,
+            "a blocked member accepts {way:?}"
+        );
+    }
+    ensure!(
+        lose(&*a, Loss::Demoted, &work, "carol", "alice").await?,
+        "Carol is not the last manager, and stays one"
+    );
+    for way in WAYS {
+        let got = accept(&*b, way, "carols", "bob").await?;
+        ensure_eq!(
+            got,
+            WorkspaceJoin::MakerCannotManage,
+            "a blocked member accepts {way:?} whose maker was demoted"
+        );
+    }
+    Ok(())
+}

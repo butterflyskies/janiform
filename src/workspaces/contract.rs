@@ -55,6 +55,12 @@
 //!   workspace's, or one to someone else, still works (D133);
 //! - `workspace_join_keeps_a_blocked_person_out`: someone blocked who
 //!   accepts an invitation or an offer stays out, and it isn't spent (D138);
+//! - `workspace_first_refusal_is_answered`: a call that could be refused for
+//!   two reasons answers the first in its doc's order: making a workspace
+//!   looks at the id before the name; the host's add, and accepting, at a
+//!   block before a membership; accepting, at the maker before a block; an
+//!   invitation, at the maker before the lifetime; and an offer, at its id
+//!   before a block;
 //! - `workspace_generations_move_apart`: one person's generation and
 //!   everyone's start at 0 and move by one, each alone (D140);
 //! - `workspace_floors_only_rise`: a floor never falls, is one person's for
@@ -186,7 +192,7 @@ macro_rules! cases {
 }
 
 /// Every case but the restart case, in the order run.
-const CASES: [(&str, Case); 37] = cases![
+const CASES: [(&str, Case); 38] = cases![
     members::workspace_made_with_its_manager,
     members::workspace_name_and_id_given_once,
     members::workspace_delete_ends_everything,
@@ -207,6 +213,7 @@ const CASES: [(&str, Case); 37] = cases![
     joining::workspace_join_never_changes_a_member,
     joining::workspace_removal_ends_their_offer,
     joining::workspace_join_keeps_a_blocked_person_out,
+    joining::workspace_first_refusal_is_answered,
     attributes::workspace_generations_move_apart,
     attributes::workspace_floors_only_rise,
     attributes::workspace_event_acted_on_once,

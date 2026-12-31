@@ -161,6 +161,19 @@ pub enum Fault {
     /// Whether the receipt is held is checked in a step before the one that
     /// writes it with the change.
     ReceiptCheckedApart,
+    /// A workspace whose name and id are both taken is refused for its name.
+    CreateLooksAtNameFirst,
+    /// The host is told that a blocked member is a member.
+    AddLooksAtMemberFirst,
+    /// A blocked member who accepts is told that they are a member.
+    AcceptLooksAtMemberFirst,
+    /// Someone blocked who accepts is told so, though the maker can't manage.
+    AcceptLooksAtBlockFirst,
+    /// Someone who can't manage is told that their invitation is too long.
+    InviteLooksAtLifetimeFirst,
+    /// An offer to someone blocked, under an id that is held, is refused for
+    /// the block.
+    OfferLooksAtBlockFirst,
     /// A call that finds nothing to change leaves a history row.
     UnchangedRecorded,
     /// The history row is written after the change, in a step of its own.
@@ -337,10 +350,14 @@ impl World {
         if !own && !host && self.fault != Fault::MadeForAnyone {
             return WorkspaceCreate::NotTheActor;
         }
+        let named = self.names.contains(&new.workspace.name);
+        if named && self.fault == Fault::CreateLooksAtNameFirst {
+            return WorkspaceCreate::NameTaken;
+        }
         if self.refuse(self.spaces.contains_key(&new.workspace.id)) {
             return WorkspaceCreate::IdTaken;
         }
-        if self.refuse(self.names.contains(&new.workspace.name)) {
+        if self.refuse(named) {
             return WorkspaceCreate::NameTaken;
         }
         let manager = WorkspaceMember {
@@ -394,10 +411,14 @@ impl World {
         if self.space(at).is_none() {
             return MemberAdd::NoWorkspace;
         }
+        let already = self.member(at, &new.who).is_some();
+        if already && self.fault == Fault::AddLooksAtMemberFirst {
+            return MemberAdd::AlreadyMember;
+        }
         if self.blocked(at, &new.who) {
             return MemberAdd::Blocked;
         }
-        if self.member(at, &new.who).is_some() && self.fault != Fault::AddedMemberCheckedApart {
+        if already && self.fault != Fault::AddedMemberCheckedApart {
             return MemberAdd::AlreadyMember;
         }
         let says_yes = self.fault == Fault::HostSaysYes;
@@ -592,10 +613,14 @@ impl World {
         if self.space(&new.workspace).is_none() {
             return InvitationPut::NoWorkspace;
         }
+        let too_long = new.lifetime > INVITATION_LIFETIME;
+        if too_long && self.fault == Fault::InviteLooksAtLifetimeFirst {
+            return InvitationPut::TooLong;
+        }
         if !self.maker_ok(&new.workspace, &made_by) && self.fault != Fault::AnyoneInvites {
             return InvitationPut::MakerCannotManage;
         }
-        if new.lifetime > INVITATION_LIFETIME && self.fault != Fault::AnyLifetime {
+        if too_long && self.fault != Fault::AnyLifetime {
             return InvitationPut::TooLong;
         }
         let taken = |(digest, i): &(InvitationDigest, WorkspaceInvitation)| {
@@ -654,10 +679,17 @@ impl World {
             self.fault,
             Fault::MakerCheckedOnlyWhenMade | Fault::MakerCheckedApart
         );
+        let blocked = self.blocked(at, &new.who);
+        if blocked && self.fault == Fault::AcceptLooksAtBlockFirst {
+            return WorkspaceJoin::Blocked;
+        }
         if self.refuse(!self.maker_ok(at, maker) && !unchecked) {
             return WorkspaceJoin::MakerCannotManage;
         }
-        if self.refuse(self.blocked(at, &new.who) && self.fault != Fault::BlockedJoins) {
+        if self.member(at, &new.who).is_some() && self.fault == Fault::AcceptLooksAtMemberFirst {
+            return WorkspaceJoin::AlreadyMember;
+        }
+        if self.refuse(blocked && self.fault != Fault::BlockedJoins) {
             return WorkspaceJoin::Blocked;
         }
         if self.fault == Fault::MemberOverwritten {
@@ -746,10 +778,14 @@ impl World {
         if new.lifetime > INVITATION_LIFETIME && self.fault != Fault::AnyLifetime {
             return OfferPut::TooLong;
         }
+        let blocked = self.blocked(at, &new.to);
+        if blocked && self.fault == Fault::OfferLooksAtBlockFirst {
+            return OfferPut::Blocked;
+        }
         if self.offer(&new.id).is_some() {
             return OfferPut::Exists;
         }
-        if self.blocked(at, &new.to) {
+        if blocked {
             return OfferPut::Blocked;
         }
         if self.member(at, &new.to).is_some() {

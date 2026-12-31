@@ -206,6 +206,7 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         Fault::MakerCheckedOnlyWhenMade,
         &[
             "workspace_join_needs_its_maker",
+            "workspace_first_refusal_is_answered",
             "workspace_race_maker_loses_manage",
         ],
     ),
@@ -227,6 +228,7 @@ const MUTANTS: &[(Fault, &[&str])] = &[
             "workspace_is_apart_from_another",
             "workspace_namesake_is_someone_else",
             "workspace_join_needs_its_maker",
+            "workspace_first_refusal_is_answered",
             "workspace_history_leaves_out_refusals",
         ],
     ),
@@ -247,8 +249,33 @@ const MUTANTS: &[(Fault, &[&str])] = &[
         Fault::BlockedJoins,
         &[
             "workspace_join_keeps_a_blocked_person_out",
+            "workspace_first_refusal_is_answered",
             "workspace_history_leaves_out_refusals",
         ],
+    ),
+    (
+        Fault::CreateLooksAtNameFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::AddLooksAtMemberFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::AcceptLooksAtMemberFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::AcceptLooksAtBlockFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::InviteLooksAtLifetimeFirst,
+        &["workspace_first_refusal_is_answered"],
+    ),
+    (
+        Fault::OfferLooksAtBlockFirst,
+        &["workspace_first_refusal_is_answered"],
     ),
     (
         Fault::OfferIsForAnyone,
