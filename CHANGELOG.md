@@ -16,7 +16,9 @@ release has to change.
 - A new feature, `workspaces`, off by default, with the store that workspaces
   will be built on (#356; ADR-0030). Nothing in janiform uses it yet: there
   are no routes, no checks and no SQL store. An app that leaves the feature
-  off builds as before.
+  off builds as before. It is unfinished: expect breaking changes to what it
+  exports in 0.2.0, and maybe in later minor releases. A patch release
+  doesn't break it.
   - `WorkspaceStore` is a trait an app can implement. It keeps workspaces,
     members with their roles, rules on an attribute, blocks, invitations,
     offers and a history of the changes to them. `MemoryWorkspaceStore` keeps
