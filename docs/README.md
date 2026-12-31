@@ -97,6 +97,9 @@ New here? Start with the [README](../README.md).
   - [0029](adr/0029-service-acting-for-a-user.md): a service acts
     for a user by token exchange, with the user as `sub` and the service
     as `act`. Proposed, not built.
+  - [0030](adr/0030-workspaces.md): workspaces, members and
+    invitations, kept by janiform for a host that wants them. Proposed,
+    not built.
 - [`docs/operator-stories.md`](operator-stories.md): operator tasks,
   failure and recovery outcomes, and the decisions still needed before
   those outcomes can be promised.
