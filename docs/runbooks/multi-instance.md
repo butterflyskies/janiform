@@ -205,6 +205,17 @@ composed.
    sticky routing a per-instance session store works; without it, the
    session store must be shared too.
 
+6. **Workspaces, if the app uses them.** With the features `postgres` and
+   `workspaces`, `PostgresConfig::workspace_store()` gives a `WorkspaceStore`
+   (ADR-0030) that every instance shares. No part of janiform uses it yet. A
+   change to a workspace waits for the one before it to the same workspace,
+   and a move of someone's attribute generation for the one before it to the
+   same person, or to everyone; one that waits past the lock timeout is an
+   error that changed nothing. What runs out does so on the database's clock,
+   read when the call has its locks, so the instances' own clocks don't
+   matter here. **`Janiform::export` does not carry any of this:** only a
+   backup of the database does.
+
 ## What the store holds, and where it ends up
 
 For the Postgres stores, schema version 8. "In the clear" means the
@@ -226,6 +237,13 @@ value itself; "digest" means only its SHA-256, which keys the row.
 | Pending logins | `pending` | the OIDC `nonce` and the PKCE verifier; the key of the pending authorization it serves (the login's state value only as a digest, which keys the row) | taken by its callback, or its expiry, then deleted by the next call of the pending store on any instance |
 | Pending authorizations | `pending` | issuer and subject once bound, the issuer of the authorization server that holds it, when the request was made, client id, redirect URI, the client's `state`, PKCE challenge, resource, scope, and a client document's name, redirect URIs and refresh flag (the request id only as a digest, with the authorization server's issuer) | taken by its consent, removed, or its expiry, then deleted by the next call of the pending store on any instance |
 | Pending kind locks | `pending_kinds` | nothing (one row per kind, locked by every `put`) | for good |
+| Workspaces | `workspaces` | id, name, title | the title: until the workspace is deleted; the id and the name: for good, so that neither is given twice |
+| Members and blocked people | `workspace_members`, `workspace_blocks` | issuer, subject, roles, and the label someone typed | removed or unblocked, or the workspace is deleted |
+| Rules, and who has a workspace in their searches | `workspace_rules`, `workspace_yeses` | an attribute's name, the value asked for, and the roles; of the people, nothing (the digest of issuer and subject) | removed, or the workspace is deleted |
+| Invitations and offers | `workspace_invitations`, `workspace_offers` | id, roles, label, who made it, and for an offer the issuer and subject it is for and its message (an invitation's secret only as a digest, which keys the row) | used, withdrawn or declined, or its expiry, then deleted by a later `invite` or `make_offer` on any instance, each of which deletes up to 100, the oldest first |
+| Workspace history | `workspace_history` | who did what to whom: issuers, subjects, labels, roles, ids | for good, after the workspace is deleted too |
+| Freshness of attributes | `attribute_generations`, `everyones_generation`, `attribute_floors` | an attribute's name and the least revision (of the person, only the digest) | for good |
+| Events acted on | `event_receipts` | the event's source and id, and the issuer and subject it was about | its end, seven days after the event when janiform sets it, then deleted by a later event on any instance, each of which deletes up to 100, the oldest first |
 
 Every row, and every value a call sent, also ends up in places a
 `DELETE` does not reach:

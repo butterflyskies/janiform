@@ -1,7 +1,8 @@
 //! The Postgres stores (#25 increment 6; ADR-0012, as amended): grants,
-//! signing keys, sessions and policies (ADR-0021 D90), and pending logins
-//! and authorizations (ADR-0024), behind the
-//! `postgres` feature, which is off by default.
+//! signing keys, sessions and policies (ADR-0021 D90), pending logins
+//! and authorizations (ADR-0024), and, with the feature `workspaces`,
+//! workspaces (ADR-0030), behind the `postgres` feature, which is off by
+//! default.
 //!
 //! The host gives a URL; janiform builds and owns the connection pool and
 //! its TLS ([`PostgresConfig`]; the maintainer's O2). The schema is
@@ -66,6 +67,21 @@
 //! so each can meet a `put` of the other kind the same way: each delete of
 //! the dead holding a dead row the other waits on. Postgres ends one with
 //! 40P01 and that call is run again, as above.
+//!
+//! The workspace store (ADR-0030) takes no advisory lock and shares no row
+//! with the others. A change to a workspace first locks its row of
+//! `workspaces`, and a move of a generation the row of that person or of
+//! everyone, so two changes to one of them run one after the other. After
+//! that lock a call waits only for the row of an invitation, an offer or a
+//! receipt, or for another insert of one id, digest or name. Its sweep of what
+//! has run out comes last and skips the rows it would wait for, so no call
+//! waits for anything while it holds rows it has swept. A cycle needs two
+//! calls in two workspaces that insert or lock the same two ids or digests,
+//! which a host gives twice only by mistake; Postgres ends one, and it is run
+//! again. `src/postgres/workspaces.rs` says what each call waits for.
+//!
+//! A call of that store that refuses, or changes nothing, rolls back. The
+//! other stores commit such a call.
 
 use std::time::Duration;
 
@@ -80,12 +96,16 @@ mod pending;
 mod policies;
 mod schema;
 mod sessions;
+#[cfg(feature = "workspaces")]
+mod workspaces;
 
 pub use grants::PostgresGrantStore;
 pub use keys::PostgresSigningKeyStore;
 pub use pending::PostgresPendingStore;
 pub use policies::PostgresPolicyStore;
 pub use sessions::PostgresSessionStore;
+#[cfg(feature = "workspaces")]
+pub use workspaces::PostgresWorkspaceStore;
 
 /// The version of the schema this janiform's Postgres stores read and
 /// write. A store that creates an empty schema, and
@@ -685,6 +705,21 @@ impl PostgresConfig {
         Ok(PostgresPendingStore::new(self.connect().await?))
     }
 
+    /// Connects a workspace store: a pool of its own, onto a schema as
+    /// [`PostgresConfig::grant_store`] says (ADR-0030). What has an end is
+    /// judged on the database's clock. It keeps the issuer and subject of each
+    /// member, of each person blocked, and of whom an offer or an event is
+    /// for, and an invitation under the digest of its secret, never the
+    /// secret. `Janiform::export` doesn't carry it yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`PostgresConfig::grant_store`].
+    #[cfg(feature = "workspaces")]
+    pub async fn workspace_store(&self) -> Result<PostgresWorkspaceStore, PostgresError> {
+        Ok(PostgresWorkspaceStore::new(self.connect().await?))
+    }
+
     /// The connect options from the URL, with janiform's TLS default.
     fn options(&self) -> Result<PgConnectOptions, PostgresError> {
         // Parsed once, and the one parse handed to sqlx: janiform reads
@@ -1186,8 +1221,9 @@ pub(crate) enum Mode {
     /// no snapshot beyond one statement.
     Write,
     /// Repeatable Read, read-only: the poll of the revocation list, whose
-    /// counter and entries are read in one snapshot, and a policy store's
-    /// `current`, whose generation and sources are.
+    /// counter and entries are read in one snapshot; a policy store's
+    /// `current`, whose generation and sources are; an export; and each read
+    /// of the workspace store.
     Snapshot,
 }
 
@@ -1407,6 +1443,9 @@ mod tests {
     use super::*;
     use std::str::FromStr as _;
     use std::sync::Arc;
+
+    #[cfg(feature = "workspaces")]
+    mod workspaces;
 
     /// Every field of every event this thread's subscriber sees, as text.
     #[derive(Clone, Default)]

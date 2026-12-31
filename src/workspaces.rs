@@ -37,6 +37,8 @@ use crate::BoxFut;
 mod answers;
 pub(crate) mod contract;
 mod memory;
+#[cfg(all(test, any(feature = "postgres", feature = "sqlite")))]
+pub(crate) mod odd_texts;
 mod rows;
 
 pub use answers::{
@@ -112,8 +114,9 @@ pub enum WorkspaceStoreError {
 ///
 /// Methods return boxed futures so the trait is dyn-compatible and can be
 /// held as `Arc<dyn WorkspaceStore>`. Janiform ships it in memory
-/// ([`MemoryWorkspaceStore`]) and, with the feature `sqlite`, in an embedded
-/// SQLite file (`SqliteWorkspaceStore`); [`crate::workspace_store_contract`]
+/// ([`MemoryWorkspaceStore`]), with the feature `sqlite` in an embedded SQLite
+/// file (`SqliteWorkspaceStore`), and with the feature `postgres` in a Postgres
+/// database (`PostgresWorkspaceStore`); [`crate::workspace_store_contract`]
 /// is the contract a store passes.
 pub trait WorkspaceStore: Send + Sync + 'static {
     /// Makes a workspace with its first manager in it.

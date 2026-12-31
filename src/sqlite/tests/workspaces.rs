@@ -13,10 +13,9 @@ use std::collections::BTreeSet;
 use super::super::workspaces::{SWEEP_INVITATIONS, SWEEP_OFFERS, SWEEP_RECEIPTS};
 use super::*;
 use crate::workspace_model;
+use crate::workspaces::odd_texts::{walked, ODD};
 use crate::workspaces::*;
-use crate::{
-    workspace_store_contract, Actor, ContractRun, ManualClock, MemoryWorkspaceStore, Principal,
-};
+use crate::{workspace_store_contract, Actor, ContractRun, ManualClock, MemoryWorkspaceStore};
 
 const WEEK: Duration = Duration::from_secs(604_800);
 const NANO: Duration = Duration::from_nanos(1);
@@ -467,10 +466,7 @@ async fn texts_of_any_shape_are_kept_as_the_memory_store_keeps_them() {
     let clock = Arc::new(ManualClock::new(at(2_000_000_000)));
     let ours = SqliteWorkspaceStore::with_clock(sql.db.clone(), clock.clone());
     let memory = MemoryWorkspaceStore::new(clock);
-    for (n, odd) in ["", "a\0b", "a\0c", "'\"\\", "\u{1f9b6}\u{feff}"]
-        .into_iter()
-        .enumerate()
-    {
+    for (n, odd) in ODD.into_iter().enumerate() {
         let mut seen = Vec::new();
         for store in [&ours as &dyn WorkspaceStore, &memory] {
             seen.push(walked(store, n, odd).await);
@@ -478,102 +474,4 @@ async fn texts_of_any_shape_are_kept_as_the_memory_store_keeps_them() {
         assert_eq!(seen[0], seen[1], "{odd:?}");
     }
     sql.close().await.unwrap();
-}
-
-/// Puts `odd` in every text a workspace holds, and answers all that is seen of
-/// it. `n` makes its name.
-async fn walked(store: &dyn WorkspaceStore, n: usize, odd: &str) -> String {
-    let who = |issuer: &str| WorkspacePerson {
-        issuer: IssuerId::new(issuer),
-        subject: SubjectId::new(odd),
-    };
-    let grant = |manage| WorkspaceGrant {
-        roles: BTreeSet::from([RoleName::new(odd)]),
-        manage,
-    };
-    let (w, label) = (|| WorkspaceId::new(odd), || odd.to_owned());
-    let name = || WorkspaceName::new(format!("w{n}")).unwrap();
-    let alice = || {
-        Actor::Person(Principal {
-            subject: SubjectId::new(odd),
-            issuer: IssuerId::new(odd),
-            session: None,
-        })
-    };
-    let mut seen = Vec::new();
-    macro_rules! see {
-        ($call:expr) => {
-            seen.push(format!("{:?}", $call.await.unwrap()))
-        };
-    }
-    let new = NewWorkspace {
-        workspace: Workspace {
-            id: w(),
-            name: name(),
-            title: label(),
-        },
-        manager: who(odd),
-        roles: grant(true).roles,
-        label: label(),
-    };
-    see!(store.create(new, alice()));
-    let attribute = AttributeName::new(odd);
-    let rule = WorkspaceRule {
-        attribute: attribute.clone(),
-        value: AttributeValue::Text(label()),
-        grant: grant(false),
-    };
-    see!(store.set_rule(w(), rule, alice()));
-    let block = WorkspaceBlock {
-        who: who("blocked"),
-        label: label(),
-    };
-    see!(store.block(w(), block, alice()));
-    let new = NewInvitation {
-        id: InvitationId::new(odd),
-        digest: InvitationDigest::of(odd),
-        workspace: w(),
-        grant: grant(false),
-        label: label(),
-        lifetime: WEEK,
-    };
-    see!(store.invite(new, alice()));
-    let new = NewOffer {
-        id: OfferId::new(odd),
-        workspace: w(),
-        to: who("offered"),
-        grant: grant(false),
-        label: label(),
-        message: Some(label()),
-        lifetime: WEEK,
-    };
-    see!(store.make_offer(new, alice()));
-    see!(store.roster(w()));
-    see!(store.offers_to(who("offered")));
-    see!(store.accept_invitation(InvitationDigest::of(odd), who("invited")));
-    let id = OfferId::new(odd);
-    see!(store.accept_offer(id, who("offered"), MemberKind::Agent));
-    let sent = EventReceipt {
-        event: AttributeEvent {
-            source: label(),
-            id: label(),
-        },
-        lifetime: WEEK,
-    };
-    for _ in 0..2 {
-        see!(store.move_generation(who(odd), Some(sent.clone())));
-        see!(store.move_everyones_generation(Some(sent.clone())));
-    }
-    see!(store.raise_floors(who(odd), BTreeSet::from([attribute]), 7));
-    see!(store.access(name(), who(odd)));
-    for (before, most) in [
-        (None, usize::MAX),
-        (Some(u64::MAX), usize::MAX),
-        (Some(3), 1),
-        (Some(0), 1),
-        (None, 0),
-    ] {
-        see!(store.history(w(), before, most));
-    }
-    seen.join("\n")
 }

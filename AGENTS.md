@@ -575,7 +575,10 @@ src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   PostgresError, one transaction per call (Db::transact);
                   src/postgres/ holds PostgresGrantStore, PostgresSigningKeyStore,
                   PostgresSessionStore, PostgresPolicyStore, PostgresPendingStore
-                  (the database's now(); a ManualClock only under cfg(test)) and
+                  (the database's now(); a ManualClock only under cfg(test)), with
+                  the feature `workspaces` PostgresWorkspaceStore (the same, but
+                  clock_timestamp(), read after its locks; the locks are in its
+                  module doc; its tests in src/postgres/tests/workspaces.rs) and
                   the schema, versions 1 to 8 (ADR-0012, ADR-0021 D90, ADR-0024)
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   instants as seconds and nanoseconds, keys as SHA-256 digests
@@ -654,7 +657,8 @@ src/workspaces.rs  the `workspaces` feature, off by default (ADR-0030): Workspac
                   trait, each call one step on the store's clock; nothing uses it
                   yet. src/workspaces/rows.rs: what it holds; answers.rs: what each
                   call answers; memory.rs: MemoryWorkspaceStore; contract.rs:
-                  workspace_store_contract, its case files in contract/
+                  workspace_store_contract, its case files in contract/;
+                  odd_texts.rs: a walk the SQL stores' tests share
 src/policy.rs     Policies (parse: strict validation, reserved Janiform namespace;
                   policy_source, schema_source), PolicyError, PolicyStore trait
                   (current, replace), PolicyStoreError, MemoryPolicyStore (ArcSwap;
@@ -694,7 +698,8 @@ docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (propose
                   ADR-0029 (proposed, #280: a service acts for a user by
                   token exchange, not built);
                   ADR-0030 (proposed, #341: workspaces, members and
-                  invitations; its store trait and memory store built, #356)
+                  invitations; its store trait and memory store built, #356, and
+                  its SQLite and Postgres stores, #361)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),
                   no dependencies and none on janiform; tests/checked.rs runs it
@@ -784,7 +789,8 @@ cargo deny check                                      # advisories, bans, licens
   alone.
 - `WorkspaceStore` and its tests build only with `--features workspaces`
   (ADR-0030 D137): without it their test files compile to nothing. They need
-  no service. Lint the feature too.
+  no service, but for the Postgres store's, which build with `--features
+  postgres,workspaces`. Lint the feature too.
 - Without `JANIFORM_DEX_BIN`, the Dex-backed tests panic, and the message
   tells you how to set it (`tests/common/dex.rs`). `scripts/fetch-dex.sh`
   downloads a linux/amd64 Dex v2.41.1 layer by digest, checks the sha256

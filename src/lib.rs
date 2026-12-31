@@ -198,6 +198,8 @@ pub use policy::contract::policy_store_contract;
 pub use policy::{
     MemoryPolicyStore, Policies, PolicyError, PolicyStore, PolicyStoreError, Probe, ReplaceError,
 };
+#[cfg(all(feature = "postgres", feature = "workspaces"))]
+pub use postgres::PostgresWorkspaceStore;
 #[cfg(feature = "postgres")]
 pub use postgres::{
     PostgresCode, PostgresConfig, PostgresError, PostgresGrantStore, PostgresPendingStore,

@@ -26,6 +26,11 @@ release has to change.
 - With the features `workspaces` and `sqlite`, `SqliteStore::workspace_store`
   gives a `SqliteWorkspaceStore`, which keeps workspaces in the file with
   everything else (#361). `Janiform::export` doesn't carry them yet.
+- With the features `workspaces` and `postgres`,
+  `PostgresConfig::workspace_store` gives a `PostgresWorkspaceStore`, which
+  every instance of the app can share (#361). Invitations, offers and the
+  receipts of events run out on the database's clock. `Janiform::export`
+  doesn't carry workspaces from here either.
 
 ## 0.1.1
 

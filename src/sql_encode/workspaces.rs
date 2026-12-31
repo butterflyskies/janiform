@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::grants::digest::{key, Kind};
 use crate::principal::{IssuerId, SubjectId};
+#[cfg(feature = "postgres")]
+use crate::workspaces::AttributeEvent;
 use crate::workspaces::{
     AttributeName, AttributeValue, InvitationId, JoinedThrough, MemberKind, OfferId, RoleName,
     WorkspaceActor, WorkspaceBlock, WorkspaceChange, WorkspaceGrant, WorkspaceId, WorkspaceMember,
@@ -54,6 +56,21 @@ pub(crate) fn attribute_key(name: &AttributeName) -> Key {
     key(Kind::Attribute, &[name.as_str()])
 }
 
+/// The key of the receipt of `event` for one person, or for everyone if `who`
+/// is `None`. Which of the two it is goes in as `0` or `1`, since a person's
+/// issuer and subject can both be empty.
+#[cfg(feature = "postgres")]
+pub(crate) fn receipt_key(event: &AttributeEvent, who: Option<&WorkspacePerson>) -> Key {
+    let (kind, issuer, subject) = match who {
+        Some(who) => ("0", who.issuer.as_str(), who.subject.as_str()),
+        None => ("1", "", ""),
+    };
+    key(
+        Kind::EventReceipt,
+        &[&event.source, &event.id, kind, issuer, subject],
+    )
+}
+
 /// A `u64` as the `bigint` in the same place of its own order: 0 is the
 /// least one and `u64::MAX` the greatest. SQL can then compare two and add
 /// one, which it can't with [`super::bits`], over the whole range, which
@@ -67,7 +84,8 @@ pub(crate) fn unordered(n: i64) -> u64 {
     n as u64 ^ (1 << 63)
 }
 
-/// A yes or no kept as 0 or 1, read back as `what`.
+/// A yes or no kept as 0 or 1, read back as `what`. Postgres has booleans.
+#[cfg(feature = "sqlite")]
 pub(crate) fn flag(n: i64, what: &'static str) -> Result<bool, Undecodable> {
     match n {
         0 => Ok(false),
@@ -548,6 +566,32 @@ mod tests {
         assert_ne!(rule_key(&name, &text), rule_key(&name, &flag));
     }
 
+    /// Each of the five values of a receipt's key tells two receipts apart,
+    /// and so does where one ends and the next begins. Everyone is not the
+    /// person whose issuer and subject are both empty.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_receipt_has_a_key_of_its_own() {
+        let on = |source: &str, id: &str| AttributeEvent {
+            source: source.into(),
+            id: id.into(),
+        };
+        let who = |issuer: &str, subject: &str| WorkspacePerson {
+            issuer: IssuerId::new(issuer),
+            subject: SubjectId::new(subject),
+        };
+        let keys = BTreeSet::from([
+            receipt_key(&on("ab", "c"), Some(&who("d", "e"))),
+            receipt_key(&on("a", "bc"), Some(&who("d", "e"))),
+            receipt_key(&on("ab", ""), Some(&who("d", "e"))),
+            receipt_key(&on("ab", "c"), Some(&who("de", ""))),
+            receipt_key(&on("ab", "c"), Some(&who("", "de"))),
+            receipt_key(&on("ab", "c"), Some(&nameless())),
+            receipt_key(&on("ab", "c"), None),
+        ]);
+        assert_eq!(keys.len(), 7);
+    }
+
     /// What this janiform doesn't know is refused, never dropped, and the
     /// error doesn't quote it.
     #[test]
@@ -563,6 +607,7 @@ mod tests {
         assert!(actor_of(r#"{"robot":"x"}"#).is_err());
         assert!(value_of("7").is_err());
         assert!(kind_of(2).is_err());
+        #[cfg(feature = "sqlite")]
         assert!(flag(-1, "a flag").is_err());
     }
 }

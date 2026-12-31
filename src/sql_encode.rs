@@ -27,7 +27,7 @@ use crate::principal::{IssuerId, SubjectId};
 use crate::session::{SessionDigest, SessionRecord};
 
 pub(crate) mod pending;
-#[cfg(all(feature = "sqlite", feature = "workspaces"))]
+#[cfg(feature = "workspaces")]
 pub(crate) mod workspaces;
 
 /// A stored value could not be read back as what it should be, or a value
