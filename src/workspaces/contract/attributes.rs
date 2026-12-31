@@ -206,7 +206,28 @@ pub(super) async fn workspace_event_receipt_runs_out([a, b]: Handles) -> Outcome
     }
     let got = fresh(&*a, "bob").await?.person;
     ensure_eq!(got, 3, "Bob's generation");
-    Ok(())
+    a_repeat_lengthens_no_receipt(&*a, &*b).await
+}
+
+/// An event sent again, with a longer lifetime than before, is new once the
+/// first receipt's own time is over. The second call has to come before
+/// that, so a store too slow for one lifetime is given a longer one.
+async fn a_repeat_lengthens_no_receipt(a: &dyn WorkspaceStore, b: &dyn WorkspaceStore) -> Outcome {
+    use AttributesChange::{Applied, Repeat};
+    let bob = || person("bob");
+    for lifetime in [SHORT, SHORT * 8, SHORT * 64] {
+        let id = format!("repeated-within-{lifetime:?}");
+        let got = call!(a.move_generation(bob(), event("directory", &id, lifetime)));
+        ensure_eq!(got, Applied, "the first {id}");
+        if call!(b.move_generation(bob(), event("directory", &id, LIVE))) != Repeat {
+            continue;
+        }
+        tokio::time::sleep(lifetime * 3).await;
+        let got = call!(a.move_generation(bob(), event("directory", &id, LIVE)));
+        ensure_eq!(got, Applied, "{id}, once its first receipt ran out");
+        return Ok(());
+    }
+    Err("an event sent twice in a row was never a repeat, whatever its receipt's lifetime".into())
 }
 
 /// Starts a call and gives it up at its first wait, as when its caller goes

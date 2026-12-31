@@ -114,6 +114,12 @@ pub enum Fault {
     OfferIsForAnyone,
     /// A second offer to one person waits beside the first.
     OffersPileUp,
+    /// A new offer is said to replace one that ran out.
+    DeadOfferReplaced,
+    /// An offer refused as too long ends the one that waits.
+    RefusedOfferReplaces,
+    /// An offer that a member accepts is spent.
+    MemberSpendsOffer,
     /// An offer to someone who is removed still waits.
     OfferOutlivesRemoval,
     /// The offer to someone removed is ended in a step after the removal.
@@ -154,6 +160,8 @@ pub enum Fault {
     EveryoneIsTheNamelessPerson,
     /// An event's receipt has no end.
     ReceiptNeverRunsOut,
+    /// A repeat holds the event's receipt for the repeat's own lifetime.
+    RepeatRenewsReceipt,
     /// The receipt is written before the change, in a step of its own.
     ReceiptBeforeChange,
     /// The receipt is written after the change, in a step of its own.
@@ -746,7 +754,10 @@ impl World {
         };
         let through = JoinedThrough::Offer(held.id.clone());
         let answer = self.join(&held.workspace, &held.made_by, new, through);
-        if matches!(answer, WorkspaceJoin::Joined(_)) {
+        let already = answer == WorkspaceJoin::AlreadyMember;
+        if matches!(answer, WorkspaceJoin::Joined(_))
+            || (already && self.fault == Fault::MemberSpendsOffer)
+        {
             self.offers.retain(|o| o.id != held.id);
         }
         answer
@@ -776,6 +787,9 @@ impl World {
             return OfferPut::MakerCannotManage;
         }
         if new.lifetime > INVITATION_LIFETIME && self.fault != Fault::AnyLifetime {
+            if self.fault == Fault::RefusedOfferReplaces {
+                self.drop_offer_to(at, &new.to);
+            }
             return OfferPut::TooLong;
         }
         let blocked = self.blocked(at, &new.to);
@@ -791,10 +805,10 @@ impl World {
         if self.member(at, &new.to).is_some() {
             return OfferPut::AlreadyMember;
         }
-        let waiting = self
-            .offers
-            .iter()
-            .find(|o| o.workspace == *at && self.same(&o.to, &new.to) && self.waits(o.expires_at));
+        let waiting = self.offers.iter().find(|o| {
+            let waits = self.waits(o.expires_at) || self.fault == Fault::DeadOfferReplaced;
+            o.workspace == *at && self.same(&o.to, &new.to) && waits
+        });
         let replaced = waiting
             .filter(|_| self.fault != Fault::OffersPileUp)
             .map(|o| o.id.clone());
@@ -1131,6 +1145,9 @@ impl Reference {
                 let mut world = self.step();
                 let held = |r: &EventReceipt| world.acted_on(&r.event, &target);
                 if receipt.as_ref().is_some_and(held) {
+                    if world.fault == Fault::RepeatRenewsReceipt {
+                        world.write_receipt(receipt.as_ref(), &target);
+                    }
                     return Ok(AttributesChange::Repeat);
                 }
                 match world.fault {

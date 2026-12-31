@@ -42,9 +42,10 @@
 //! - `workspace_offer_answered_by_its_recipient`: only the one it names
 //!   sees, accepts or declines an offer, as a person or as an agent (D133);
 //! - `workspace_offer_replaces_the_one_waiting`: one offer waits for each
-//!   workspace and recipient (D133);
+//!   workspace and recipient, and one that is refused replaces none (D133);
 //! - `workspace_join_runs_out`: an invitation or an offer is dead at its
-//!   end, and one for more than seven days is refused (D133);
+//!   end, a new offer doesn't replace a dead one, and one for more than seven
+//!   days is refused (D133);
 //! - `workspace_join_needs_its_maker`: someone who can't manage makes no
 //!   invitation or offer, and one whose maker was removed, stepped down or
 //!   was blocked adds nobody and isn't spent (D133);
@@ -71,7 +72,8 @@
 //! - `workspace_event_acted_on_for_each_target`: one event moves each person
 //!   it is about, and everyone, once each, in either order (D140);
 //! - `workspace_event_receipt_runs_out`: a receipt older than its lifetime
-//!   no longer counts, and each one ends on its own (D140);
+//!   no longer counts, each one ends on its own, and a repeat of the event
+//!   doesn't lengthen it (D140);
 //! - `workspace_event_receipt_with_its_change`: a call abandoned in the
 //!   middle and tried again has made its change exactly once (D140);
 //! - `workspace_history_of_every_change`: one row for each kind of change,
@@ -261,7 +263,9 @@ const CASES: [(&str, Case); 38] = cases![
 /// says neither.
 ///
 /// No call is given a clock reading, so a case that needs something to run
-/// out makes it with a lifetime of 25 ms and waits 75 ms on tokio's timer.
+/// out makes it with a lifetime of 25 ms and waits 75 ms on tokio's timer. One
+/// that needs a second call within that time tries longer lifetimes, up to
+/// 1.6 s, on a store too slow for it.
 /// Run the contract on a tokio runtime whose timer is not paused, against a
 /// store whose clock moves with real time and keeps more than whole
 /// seconds.

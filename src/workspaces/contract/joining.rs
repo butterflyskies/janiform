@@ -369,12 +369,15 @@ pub(super) async fn workspace_offer_replaces_the_one_waiting([a, b]: Handles) ->
         fresh.clone(),
         "elsewhere"
     );
+    let over = INVITATION_LIFETIME + Duration::from_nanos(1);
+    let got = call!(b.make_offer(offer("over", &work, "bob", over), by("alice")));
+    ensure_eq!(got, OfferPut::TooLong, "an offer for more than seven days");
     ensure_eq!(
         put("second", &work, "bob").await?,
         OfferPut::Offered {
             replaced: Some(OfferId::new("first"))
         },
-        "a second offer to the same person from one workspace"
+        "a second offer to the same person from one workspace, after one was refused as too long"
     );
     let mut waiting: Vec<_> = roster(&*a, &work)
         .await?
@@ -434,6 +437,12 @@ pub(super) async fn workspace_join_runs_out([a, b]: Handles) -> Outcome {
     ensure!(
         seen.invitations.len() == 1 && seen.offers.len() == 1,
         "what waits once the rest ran out: {seen:?}"
+    );
+    let got = call!(b.make_offer(offer("late", &work, "short", LIVE), by("alice")));
+    ensure_eq!(
+        got,
+        OfferPut::Offered { replaced: None },
+        "an offer to someone whose last one ran out"
     );
     Ok(())
 }
@@ -584,6 +593,13 @@ pub(super) async fn workspace_join_never_changes_a_member([a, b]: Handles) -> Ou
             Some(bob),
             "a member who accepted {way:?}"
         );
+        // Removing Bob ends his offer, so whether it was spent is read first.
+        let seen = roster(&*b, &work).await?;
+        let waiting = match way {
+            Way::Invitation => seen.invitations.len(),
+            Way::Offer => seen.offers.len(),
+        };
+        ensure_eq!(waiting, 1, "{way:?} that waits once a member accepted it");
         ensure!(
             lose(&*a, Loss::Removed, &work, "bob", "alice").await?,
             "Bob is no manager, and can't be removed"

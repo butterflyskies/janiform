@@ -291,6 +291,15 @@ const MUTANTS: &[(Fault, &[&str])] = &[
             "workspace_history_of_every_change",
         ],
     ),
+    (Fault::DeadOfferReplaced, &["workspace_join_runs_out"]),
+    (
+        Fault::RefusedOfferReplaces,
+        &["workspace_offer_replaces_the_one_waiting"],
+    ),
+    (
+        Fault::MemberSpendsOffer,
+        &["workspace_join_never_changes_a_member"],
+    ),
     (
         Fault::OfferOutlivesRemoval,
         &[
@@ -322,6 +331,7 @@ const MUTANTS: &[(Fault, &[&str])] = &[
     (
         Fault::AnyLifetime,
         &[
+            "workspace_offer_replaces_the_one_waiting",
             "workspace_join_runs_out",
             "workspace_history_leaves_out_refusals",
         ],
@@ -373,6 +383,10 @@ const MUTANTS: &[(Fault, &[&str])] = &[
     ),
     (
         Fault::ReceiptNeverRunsOut,
+        &["workspace_event_receipt_runs_out"],
+    ),
+    (
+        Fault::RepeatRenewsReceipt,
         &["workspace_event_receipt_runs_out"],
     ),
     (
