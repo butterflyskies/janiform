@@ -548,6 +548,27 @@ async fn pg_the_workspace_store_reads_the_clock_and_not_the_transaction_s_start(
     }
 }
 
+/// On the database's clock, a read's time from before its snapshot is when its
+/// transaction began: an end that came after that and before the rows were read
+/// is one it can't judge. It can judge one from before, and one still to come.
+#[tokio::test]
+async fn pg_a_read_judges_an_end_by_when_its_transaction_began() {
+    let (db, _pool) = pg_db().await;
+    let mut conn = PgConnection::connect(&pg_url()).await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let mut call = Call {
+        c: &mut tx,
+        db: &db,
+        clock: None,
+    };
+    let since = call.now().await.unwrap();
+    for (end, sure) in [(since - WEEK, true), (since, false), (since + WEEK, true)] {
+        let now = call.now_if_sure(None, &[end]).await.unwrap();
+        assert_eq!(now.is_some(), sure, "{end:?} against {since:?}");
+        assert!(now.is_none_or(|now| now >= since), "{now:?}");
+    }
+}
+
 /// The store's clock is the database's but in janiform's own tests: its
 /// fields are private, `new` leaves the clock `None`, and the one `fn` that
 /// takes a clock is `with_clock`, under `#[cfg(test)]`.

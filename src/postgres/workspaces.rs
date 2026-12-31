@@ -1,11 +1,11 @@
 //! [`PostgresWorkspaceStore`]: workspaces, their members and who may join
 //! them on Postgres (ADR-0030), in schema version 8's tables. A call that
 //! changes something is one Read Committed transaction ([`Mode::Write`]), and
-//! a call that only reads is one snapshot ([`Mode::Snapshot`]).
+//! a call that only reads answers from one snapshot ([`Mode::Snapshot`]).
 //!
 //! Every answer, and the order of the refusals, is
-//! [`crate::MemoryWorkspaceStore`]'s. What makes each call one step across
-//! connections is this:
+//! [`crate::MemoryWorkspaceStore`]'s, but for what a read can miss, said last
+//! here. What makes each call one step across connections is this:
 //!
 //! - **One workspace, one lock.** A change to a workspace first locks its row
 //!   of `workspaces` ([`Call::lock`]) and holds it until it ends. Under Read
@@ -19,7 +19,7 @@
 //!   see a row that another call has inserted since it began. A receipt is for
 //!   a target, so two calls with one receipt always meet at this lock, and
 //!   neither looks for the receipt before it.
-//! - **The clock is read last,** after every row whose end the call looks at
+//! - **A change reads the clock late,** after every row whose end it looks at
 //!   is locked ([`Call::now`]). A call that read it before a wait would judge
 //!   by a time that is past, and would write an end counted from it. It is
 //!   `clock_timestamp()`, because `now()` is when the transaction began.
@@ -30,10 +30,10 @@
 //!   The ended rows are swept by the calls that add new ones, as their last
 //!   statement, and a row that another call holds is skipped. So a sweep waits
 //!   for nothing, and a call that has swept waits for nothing after it.
-//! - **Only a change commits.** A call that refuses, or finds nothing to
-//!   change, rolls back whole ([`End::RollBack`]). `make_offer` can then
-//!   delete the offer it replaces before the insert that decides whether the
-//!   new id is free.
+//! - **A refusal leaves nothing.** A change that refuses, or answers that there
+//!   was nothing to change, rolls back whole ([`End::RollBack`]). `make_offer`
+//!   can then delete the offer it replaces before the insert that decides
+//!   whether the new id is free.
 //! - **The insert decides whether an id, a digest or a name is free,** since
 //!   no lock covers two workspaces. A second insert of one waits for the first
 //!   to end. An `invite` or a `make_offer` also looks for one that waits under
@@ -42,11 +42,12 @@
 //! **What waits for what.** A change waits for the lock of its workspace, or
 //! of its person or everyone. Holding that, it can wait for the row of an
 //! invitation, an offer or a receipt that a sweep is deleting, and a sweep is
-//! the last thing its call does. It can also wait for another workspace's call
-//! that uses the same id or digest, which happens only if a host gives one
-//! twice. If two calls do that with the same two, in opposite orders, each can
-//! wait for the other. Postgres then ends one of them, and [`Db::transact`]
-//! runs it again.
+//! the last thing its call does. A `create` can wait for another that takes the
+//! same id or name. An `invite` or a `make_offer` can also wait for another
+//! workspace's call that uses the same id or digest, which happens only if a
+//! host gives one twice. If two calls do that with the same two, in opposite
+//! orders, each can wait for the other. Postgres then ends one of them, and
+//! [`Db::transact`] runs it again.
 //!
 //! **What a host that gives an id or digest twice can see.** `invite` and
 //! `make_offer` read the clock before an insert that can wait for the other
@@ -55,8 +56,30 @@
 //! a row that has already ended, the answer is still `Exists`, and the same
 //! call made again finds the ended row and replaces it.
 //!
-//! A read takes no lock on a row, so it waits for no call and no call waits
-//! for it.
+//! **What a read sees.** It takes no lock on a row, so it waits for no call and
+//! no call waits for it. Its first statement takes the snapshot that all of its
+//! rows come from. `access`, `history` and `freshness` look at no end, so they
+//! read no clock.
+//!
+//! `offers_to` and `roster` leave out what has ended, and the clock can't be
+//! read at the snapshot itself. Read only later, it could pass the end of an
+//! offer whose replacement was made after the snapshot: the answer would have
+//! neither, though one of them always waited. So these two take a time from
+//! before the snapshot and one from after their rows ([`Call::now_if_sure`]).
+//! A row that counts the same at both counted so at the snapshot. If one ended
+//! in between, the answer is thrown away and the read is made again
+//! ([`read_ends!`]).
+//!
+//! `invitation` needs only the later time, since it answers for one digest, and
+//! no call ends an invitation that still counts and puts another under its
+//! digest in one step. So if its row had ended by that time, there was an
+//! instant during the call when the digest let nobody in: the snapshot, if it
+//! had ended by then, or else its end, or when it was spent or withdrawn.
+//!
+//! A change reads its clock before it commits, and a read sees only what was
+//! committed. So a read between the two can find that an offer has ended, and
+//! not see that it was replaced or accepted just before its end. The memory
+//! store has no such gap, since its calls run one at a time.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -74,7 +97,7 @@ use crate::sql_encode::{join, limit, split, uncount};
 use crate::workspaces::*;
 use crate::BoxFut;
 
-use super::{col, Db, Fail, Mode, PostgresError};
+use super::{backend, col, Db, Fail, Mode, PostgresError};
 
 /// A [`WorkspaceStore`] on Postgres, made by
 /// [`super::PostgresConfig::workspace_store`], on a pool of its own (ADR-0030
@@ -82,6 +105,11 @@ use super::{col, Db, Fail, Mode, PostgresError};
 ///
 /// Its clock is the database's, so every instance of the host reads one
 /// clock. A host cannot set another.
+///
+/// [`WorkspaceStore::offers_to`] and [`WorkspaceStore::roster`] read again if
+/// something they read ends meanwhile. If that still happens once the call
+/// timeout has passed ([`super::PostgresConfig::with_call_timeout`]), they fail
+/// with [`super::PostgresCode::TimedOut`].
 ///
 /// An invitation, an offer or a receipt that has run out counts for nothing
 /// from that instant, and its row is deleted later: invitations at the next
@@ -185,6 +213,41 @@ macro_rules! read {
         })
         .await
         .map_err(workspace_error)
+    }};
+}
+
+/// What a read that leaves out ended rows can say from its snapshot.
+enum Judged<T> {
+    Sure(T),
+    /// A row it read ended between the two times, so whether that row counted
+    /// at the snapshot can't be told.
+    Crossed,
+}
+
+use Judged::{Crossed, Sure};
+
+/// Runs `$body` as [`read!`] does, in a new transaction each time, until it is
+/// [`Sure`]. `$began` is a test's clock from before the transaction; the
+/// database's own is read inside it.
+///
+/// While the clock doesn't step back, an end can come between the two times of
+/// one attempt only, so this goes on only while rows keep ending as fast as they
+/// are read. No attempt begins once
+/// the call timeout has passed since the first one began, and the call then
+/// fails as timed out: an error says that nothing is known, where an answer
+/// could leave out what was there all along.
+macro_rules! read_ends {
+    ($store:expr, $op:literal, |$call:ident, $began:ident| $body:expr) => {{
+        let first = tokio::time::Instant::now();
+        loop {
+            let $began = $store.clock.as_deref().map(Clock::now);
+            if let Sure(answer) = read!($store, $op, |$call| $body)? {
+                break Ok(answer);
+            }
+            if first.elapsed() >= $store.db.call_timeout {
+                break Err(workspace_error(backend($op, Fail::TimedOut)));
+            }
+        }
     }};
 }
 
@@ -365,7 +428,7 @@ impl WorkspaceStore for PostgresWorkspaceStore {
     ) -> BoxFut<'_, Result<Vec<(Workspace, WorkspaceOffer)>, WorkspaceStoreError>> {
         Box::pin(async move {
             let who = encode::person_key(&who);
-            read!(self, "offers_to", |call| call.offers_to(who))
+            read_ends!(self, "offers_to", |call, began| call.offers_to(who, began))
         })
     }
 
@@ -446,7 +509,7 @@ impl WorkspaceStore for PostgresWorkspaceStore {
     ) -> BoxFut<'_, Result<Option<WorkspaceRoster>, WorkspaceStoreError>> {
         Box::pin(async move {
             let at = encode::workspace_key(&workspace);
-            read!(self, "roster", |call| call.roster(at))
+            read_ends!(self, "roster", |call, began| call.roster(at, began))
         })
     }
 
@@ -717,6 +780,20 @@ pub(super) const SWEEP_INVITATIONS: &str = sweep!("workspace_invitations", "dige
 pub(super) const SWEEP_OFFERS: &str = sweep!("workspace_offers", "id_h");
 pub(super) const SWEEP_RECEIPTS: &str = sweep!("event_receipts", "receipt_h");
 
+/// Reads the database's time `$of` as whole seconds and nanoseconds. The epoch
+/// is `numeric`, which holds the microseconds exactly.
+macro_rules! time {
+    ($of:literal) => {
+        concat!(
+            "SELECT pg_catalog.floor(e)::bigint, \
+             ((e - pg_catalog.floor(e)) * 1000000000)::integer \
+             FROM (SELECT EXTRACT(epoch FROM pg_catalog.",
+            $of,
+            ") AS e) AS t"
+        )
+    };
+}
+
 /// Whose generation a call moves.
 #[derive(Clone, Copy)]
 pub(super) enum Target<'a> {
@@ -746,20 +823,37 @@ impl Call<'_> {
     /// The call's clock: a test's, or the database's at this statement.
     ///
     /// A change reads it once, after it has locked every row whose end it
-    /// looks at. The epoch is read as `numeric`, which holds the microseconds
-    /// exactly.
+    /// looks at.
     pub(super) async fn now(&mut self) -> Result<SystemTime, Fail> {
         if let Some(clock) = self.clock {
             return Ok(clock.now());
         }
-        let (s, ns): (i64, i32) = sqlx::query_as(
-            "SELECT pg_catalog.floor(e)::bigint, \
-             ((e - pg_catalog.floor(e)) * 1000000000)::integer \
-             FROM (SELECT EXTRACT(epoch FROM pg_catalog.clock_timestamp()) AS e) AS t",
-        )
-        .fetch_one(&mut *self.c)
-        .await?;
+        self.time(time!("clock_timestamp()")).await
+    }
+
+    async fn time(&mut self, sql: &'static str) -> Result<SystemTime, Fail> {
+        let (s, ns): (i64, i32) = sqlx::query_as(sql).fetch_one(&mut *self.c).await?;
         Ok(join(s, ns)?)
+    }
+
+    /// The clock, for a read that has its rows, whose ends are `ends`. `None` if
+    /// one of them lies between a time before the read's snapshot and this one.
+    ///
+    /// The time before is `began`, a test's, or when the transaction began. That
+    /// is when the server received `BEGIN`, a message of its own ([`Db::transact`]),
+    /// and the snapshot is taken by a later one.
+    pub(super) async fn now_if_sure(
+        &mut self,
+        began: Option<SystemTime>,
+        ends: &[SystemTime],
+    ) -> Result<Option<SystemTime>, Fail> {
+        let now = self.now().await?;
+        let before = match began {
+            Some(began) => began,
+            None => self.time(time!("transaction_timestamp()")).await?,
+        };
+        let sure = ends.iter().all(|end| (*end <= before) == (*end <= now));
+        Ok(sure.then_some(now))
     }
 
     // ----- Statements whose every value is a digest -----
@@ -1492,12 +1586,20 @@ impl Call<'_> {
         Ok(Commit(OfferPut::Offered { replaced }))
     }
 
-    async fn offers_to(&mut self, who: Key) -> Result<Vec<(Workspace, WorkspaceOffer)>, Fail> {
+    async fn offers_to(
+        &mut self,
+        who: Key,
+        began: Option<SystemTime>,
+    ) -> Result<Judged<Vec<(Workspace, WorkspaceOffer)>>, Fail> {
         let rows = self.all(offers!("WHERE person_h = $1"), &[who]).await?;
-        let now = self.now().await?;
+        let ends = rows.iter().map(|row| instant(row, 10));
+        let ends = ends.collect::<Result<Vec<_>, _>>()?;
+        let Some(now) = self.now_if_sure(began, &ends).await? else {
+            return Ok(Crossed);
+        };
         let mut open = Vec::new();
-        for row in &rows {
-            if instant(row, 10)? <= now {
+        for (row, end) in rows.iter().zip(ends) {
+            if end <= now {
                 continue;
             }
             let at = digest(row, 12)?;
@@ -1512,7 +1614,7 @@ impl Call<'_> {
                 open.push((workspace, offer));
             }
         }
-        Ok(open)
+        Ok(Sure(open))
     }
 
     /// Finds the offer `id` made to `who`, locks its workspace, and locks and
@@ -1659,9 +1761,13 @@ impl Call<'_> {
         })
     }
 
-    async fn roster(&mut self, at: Key) -> Result<Option<WorkspaceRoster>, Fail> {
+    async fn roster(
+        &mut self,
+        at: Key,
+        began: Option<SystemTime>,
+    ) -> Result<Judged<Option<WorkspaceRoster>>, Fail> {
         let Some(workspace) = self.live(at).await? else {
-            return Ok(None);
+            return Ok(Sure(None));
         };
         let members = self.all(members!("WHERE workspace_h = $1"), &[at]).await?;
         let rules = self.rules_of(at).await?;
@@ -1670,7 +1776,6 @@ impl Call<'_> {
         let sql = invitations!("WHERE workspace_h = $1");
         let invitations = self.all(sql, &[at]).await?;
         let offers = self.all(offers!("WHERE workspace_h = $1"), &[at]).await?;
-        let now = self.now().await?;
         let block_of = |row: &PgRow| {
             Ok(WorkspaceBlock {
                 who: person(row, 0)?,
@@ -1691,9 +1796,15 @@ impl Call<'_> {
                 .collect::<Result<_, _>>()?,
             workspace,
         };
+        let invited = roster.invitations.iter().map(|i| i.expires_at);
+        let offered = roster.offers.iter().map(|o| o.expires_at);
+        let ends: Vec<SystemTime> = invited.chain(offered).collect();
+        let Some(now) = self.now_if_sure(began, &ends).await? else {
+            return Ok(Crossed);
+        };
         roster.invitations.retain(|i| now < i.expires_at);
         roster.offers.retain(|o| now < o.expires_at);
-        Ok(Some(roster))
+        Ok(Sure(Some(roster)))
     }
 
     async fn history(
