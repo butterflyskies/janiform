@@ -7,12 +7,13 @@
 //! [`crate::MemoryWorkspaceStore`]'s, but for what a read can miss, said last
 //! here. What makes each call one step across connections is this:
 //!
-//! - **One workspace, one lock.** A change to a workspace first locks its row
-//!   of `workspaces` ([`Call::lock`]) and holds it until it ends. Under Read
+//! - **One workspace, one lock.** A change to a workspace first takes the
+//!   advisory lock on it ([`Call::lock`]) and holds it until it ends. Under Read
 //!   Committed each statement sees what was committed before it began, so
 //!   every check after the lock sees all that the last holder did. The title
-//!   is read from the locked row: one with none was deleted, perhaps while
-//!   this call waited.
+//!   is read by the next statement: a workspace with none was deleted, perhaps
+//!   while this call waited. `create` takes no such lock, since no other call
+//!   can see the workspace before it commits.
 //! - **One person, one lock, for events.** A move of a person's generation, or
 //!   of everyone's, first makes sure that its row is there and then locks it
 //!   ([`Call::lock_generation`]). These are two statements, because one can't
@@ -748,6 +749,13 @@ fn offer_of(row: &PgRow, of: &WorkspaceId) -> Result<WorkspaceOffer, Fail> {
     })
 }
 
+/// The key of the advisory lock on the workspace `at`. The grant store and
+/// `migrate` take their locks in the same space of one `bigint`, and the prefix
+/// keeps this one apart from theirs.
+fn workspace_lock(db: &Db, at: Key) -> i64 {
+    db.schema.lock(&[&b"workspace\0"[..], &at].concat())
+}
+
 /// `sql`, whose every value is a digest: `$1` is the first of `keys`, and so
 /// on.
 fn keyed<'q>(db: &Db, sql: &str, keys: &[Key]) -> Query<'q, Postgres, PgArguments> {
@@ -888,19 +896,19 @@ impl Call<'_> {
     /// this waited. Every other call that changes the workspace takes this
     /// lock first, so what the statements after it read stays true.
     ///
-    /// The lock is not `FOR UPDATE`, which would make every insert that refers
-    /// to the workspace wait.
-    async fn lock(&mut self, at: Key) -> Result<Option<Workspace>, Fail> {
-        let sql = workspaces!("WHERE id_h = $1 FOR NO KEY UPDATE");
-        self.workspace(sql, at).await
+    /// The lock is a statement of its own. One that also read the title would
+    /// read it as it was before the wait.
+    pub(super) async fn lock(&mut self, at: Key) -> Result<Option<Workspace>, Fail> {
+        sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock($1)")
+            .bind(workspace_lock(self.db, at))
+            .execute(&mut *self.c)
+            .await?;
+        self.live(at).await
     }
 
-    /// The workspace `at` with no lock, for a call that only reads.
+    /// The workspace `at`: `None` if there is none, or if it was deleted.
     async fn live(&mut self, at: Key) -> Result<Option<Workspace>, Fail> {
-        self.workspace(workspaces!("WHERE id_h = $1"), at).await
-    }
-
-    async fn workspace(&mut self, sql: &str, at: Key) -> Result<Option<Workspace>, Fail> {
+        let sql = workspaces!("WHERE id_h = $1");
         let Some(row) = self.one(sql, &[at]).await? else {
             return Ok(None);
         };

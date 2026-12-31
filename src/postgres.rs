@@ -68,12 +68,14 @@
 //! the dead holding a dead row the other waits on. Postgres ends one with
 //! 40P01 and that call is run again, as above.
 //!
-//! The workspace store (ADR-0030) takes no advisory lock and shares no row
-//! with the others. A change to a workspace first locks its row of
-//! `workspaces`, and a move of a generation the row of that person or of
-//! everyone, so two changes to one of them run one after the other. After
-//! that lock a call waits only for the row of an invitation, an offer or a
-//! receipt, or for another insert of one id, digest or name. Its sweep of what
+//! The workspace store (ADR-0030) shares no row with the others. A change to
+//! a workspace first takes an advisory lock on it, keyed as those above are
+//! but with a prefix of its own. A move of a generation locks the row of that
+//! person or of everyone. So two changes to one of them run one after the
+//! other. If the key of a workspace were also that of a client or a principal,
+//! a call of one store would wait for one of the other, and no more. After its
+//! lock a call waits only for the row of an invitation, an offer or a receipt,
+//! or for another insert of one id, digest or name. Its sweep of what
 //! has run out comes last and skips the rows it would wait for, so no call
 //! waits for anything while it holds rows it has swept. A cycle needs two
 //! calls in two workspaces that insert or lock the same two ids or digests,

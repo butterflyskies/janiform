@@ -38,6 +38,7 @@ impl Held {
         for sql in [
             "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
             "SET LOCAL search_path = pg_catalog",
+            "SET LOCAL lock_timeout = '10s'",
         ] {
             sqlx::raw_sql(sql).execute(&mut conn).await.unwrap();
         }
@@ -141,6 +142,40 @@ impl Held {
     }
 }
 
+/// An advisory lock as `pg_locks` shows it: the two halves of its key, 1 for a
+/// key that is one `bigint` and 2 for one that is two `integer`s, its mode, and
+/// whether it is held yet.
+type Advisory = (i64, i64, i16, String, bool);
+
+/// The advisory locks that the backend `pid` holds or waits for.
+async fn advisory_locks(watch: &mut PgConnection, pid: i32) -> Vec<Advisory> {
+    sqlx::query_as(
+        "SELECT classid::bigint, objid::bigint, objsubid, mode, granted \
+         FROM pg_catalog.pg_locks WHERE pid = $1 AND locktype = 'advisory' \
+         ORDER BY objsubid, classid, objid",
+    )
+    .bind(pid)
+    .fetch_all(watch)
+    .await
+    .unwrap()
+}
+
+/// The two halves of the key of the advisory lock on `what` in the schema of
+/// `site`, worked out here.
+fn halves(site: &Site, what: &[u8]) -> (i64, i64) {
+    let schema = site.config.schema.as_bytes();
+    let hashed = sha2::Sha256::digest([&b"janiform lock\0"[..], schema, b"\0", what].concat());
+    let half = |i: usize| i64::from(u32::from_be_bytes(hashed[i..i + 4].try_into().unwrap()));
+    (half(0), half(4))
+}
+
+/// The lock on the workspace `at`, once held.
+fn on_workspace(site: &Site, at: &str, mode: &str) -> Advisory {
+    let key = workspace_key(&WorkspaceId::new(at));
+    let (high, low) = halves(site, &[&b"workspace\0"[..], &key].concat());
+    (high, low, 1, mode.into(), true)
+}
+
 /// The answer of a first call, which has to have made its change.
 fn done<T: std::fmt::Debug>(ended: Result<End<T>, Fail>) -> T {
     match ended.unwrap() {
@@ -175,6 +210,24 @@ fn joined(answer: Result<WorkspaceJoin, WorkspaceStoreError>) -> bool {
 async fn offers_to_bob(site: &Site) -> Vec<String> {
     let open = site.store.offers_to(person("bob")).await.unwrap();
     open.iter().map(|(_, o)| o.id.as_str().to_owned()).collect()
+}
+
+/// A change holds one advisory lock, on its workspace, and no lock on the
+/// workspace's row but the one that every row referring to it takes.
+#[tokio::test]
+async fn pg_a_change_holds_the_advisory_lock_on_its_workspace() {
+    let site = Site::new().await;
+    site.make("w").await;
+    let mut first = Held::on(&site).await;
+    let (at, carol) = (workspace_key(&w()), named("carol", false));
+    let added = first.call().add(at, &carol, &host()).await;
+    assert_eq!(done(added), MemberAdd::Added);
+    let held = advisory_locks(&mut first.watch, first.pid).await;
+    assert_eq!(held, [on_workspace(&site, "w", "ExclusiveLock")]);
+    let mut beside = Held::on(&site).await;
+    beside
+        .run("SELECT 1 FROM $S.workspaces FOR NO KEY UPDATE NOWAIT")
+        .await;
 }
 
 /// Of the last two managers, each removing the other, one stays.
