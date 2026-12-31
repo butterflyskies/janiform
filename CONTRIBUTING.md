@@ -46,7 +46,9 @@ they cover.
 ## Building and testing
 
 The minimum supported Rust version is 1.95 (`rust-version` in
-`Cargo.toml`). CI builds with the current stable toolchain.
+`Cargo.toml`). CI builds with the current stable toolchain. Work from
+a checkout: the published crate leaves out the local model that the
+pending-store tests use.
 
     cargo build
     cargo fmt -- --check
@@ -76,13 +78,13 @@ and runs on every pull request and on pushes to `main`. In order, it:
 1. checks formatting with `cargo fmt -- --check`;
 2. lints with `cargo clippy --workspace --all-targets -- -D warnings`,
    whose default features are `sqlite` (ADR-0019 D78), and again with
-   `--no-default-features --features postgres` and with
-   `--no-default-features`;
+   `--no-default-features --features postgres`, with
+   `--features workspaces` and with `--no-default-features`;
 3. builds with `--no-default-features`, and checks that
    `libsqlite3-sys` is then not in the build;
 4. fetches the pinned Dex binary with `scripts/fetch-dex.sh`;
 5. runs the tests with `cargo nextest run --workspace --no-fail-fast
-   --features postgres,sqlite`, against a Postgres 18 service container
+   --features postgres,sqlite,workspaces`, against a Postgres 18 service container
    pinned by digest, at `JANIFORM_POSTGRES_URL`;
 6. runs the documentation examples, which nextest leaves out, with
    `cargo test --workspace --doc`;
@@ -180,16 +182,36 @@ Before the next release, the owners set up both sides:
    filename `release.yml`, environment `release`. No API token secret is needed.
 
 Review the release on Forgejo, including the workflow, the new version
-in `Cargo.toml`, its lockfile and the changelog. After the reviewed change
-merges and CI passes, check that GitHub has the same commit on `main`.
+in `Cargo.toml`, its lockfile and a nonempty `## X.Y.Z` section in the
+changelog. Preflight rejects notes over GitHub's 125,000-character limit
+before publishing to crates.io. After the reviewed change merges and CI
+passes, check that GitHub has the same commit on `main`.
 
 Creating the protected `vX.Y.Z` tag on that commit in Forgejo is the
 release decision. Match the manifest version exactly. The mirrored tag
 starts a read-only check and a locked dry run. Publishing then proceeds
 automatically, without a second approval on GitHub. The publish job
 rechecks the tag and ancestry and uses a short-lived crates.io token
-without rebuilding. Both jobs use Rust 1.98.0. Check the published version
-on crates.io before retrying a failed run.
+without rebuilding. Both jobs use Rust 1.98.0.
+
+After publication, a separate job creates a draft GitHub Release with
+that changelog section. It refuses a yanked version. It downloads
+`janiform-X.Y.Z.crate` from crates.io, checks its SHA-256 against the
+registry index and its packaged Git revision against the tag, and
+attaches the crate and a `.sha256` file. It checks
+both uploads and the tag before making the release public. GitHub decides
+which release is latest by date and version (`make_latest=legacy`), rather
+than promoting an older release just because it was retried. This job alone
+has repository write access and cannot request a crates.io token.
+
+If only the GitHub Release failed, use **Re-run failed jobs** on the same
+run, not **Re-run all jobs**. The job resumes a matching draft, adds only
+missing files and accepts an already complete release. If the notes, tag
+or assets disagree, investigate the mismatch rather than replacing files
+or moving the tag. If an interrupted upload left an empty `starter` asset,
+verify the draft and remove only that incomplete upload before retrying.
+Check crates.io before retrying any failed publish:
+a version already published cannot be published again.
 
 ## Licensing of contributions
 

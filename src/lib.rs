@@ -54,9 +54,9 @@
 //! this up, and [§ Request flows][guide-flows] walks each token flow step
 //! by step.
 //!
-//! [guide]: https://github.com/butterflyskies/janiform/blob/v0.1.0/docs/authorization-server.md
-//! [guide-host]: https://github.com/butterflyskies/janiform/blob/v0.1.0/docs/authorization-server.md#host-facing-surface
-//! [guide-flows]: https://github.com/butterflyskies/janiform/blob/v0.1.0/docs/authorization-server.md#request-flows
+//! [guide]: https://github.com/butterflyskies/janiform/blob/v0.1.1/docs/authorization-server.md
+//! [guide-host]: https://github.com/butterflyskies/janiform/blob/v0.1.1/docs/authorization-server.md#host-facing-surface
+//! [guide-flows]: https://github.com/butterflyskies/janiform/blob/v0.1.1/docs/authorization-server.md#request-flows
 //!
 //! # Platforms
 //!
@@ -72,8 +72,8 @@
 //! to D83 in full. D84 and later are recorded in [the ADRs][adrs],
 //! starting with ADR-0020, each under a heading `### Dn.`.
 //!
-//! [guide-decisions]: https://github.com/butterflyskies/janiform/blob/v0.1.0/docs/authorization-server.md#decisions-for-review
-//! [adrs]: https://github.com/butterflyskies/janiform/tree/v0.1.0/docs/adr
+//! [guide-decisions]: https://github.com/butterflyskies/janiform/blob/v0.1.1/docs/authorization-server.md#decisions-for-review
+//! [adrs]: https://github.com/butterflyskies/janiform/tree/v0.1.1/docs/adr
 
 use std::future::Future;
 use std::pin::Pin;
@@ -91,6 +91,12 @@ extern crate self as janiform;
 #[cfg(all(test, any(feature = "postgres", feature = "sqlite")))]
 #[path = "../tests/common/pending_model.rs"]
 mod pending_model;
+
+/// The workspace model (`tests/common/workspace_model.rs`), for the same
+/// reason.
+#[cfg(all(test, feature = "sqlite", feature = "workspaces"))]
+#[path = "../tests/common/workspace_model.rs"]
+mod workspace_model;
 
 mod audit;
 mod bearer;
@@ -131,6 +137,8 @@ mod sql_encode;
 mod sqlite;
 mod tls;
 mod token;
+#[cfg(feature = "workspaces")]
+mod workspaces;
 
 pub use audit::{
     Actor, ActorEvidence, AuditError, AuditMode, AuditOutcome, AuditPoint, AuditRecord, AuditSink,
@@ -212,6 +220,8 @@ pub use session::{
     SessionsEnded, StoreError, SESSION_KEPT_AFTER_EXPIRY,
 };
 pub use spiffe::{SpiffeError, SpiffeTrust};
+#[cfg(all(feature = "sqlite", feature = "workspaces"))]
+pub use sqlite::SqliteWorkspaceStore;
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
     SqliteCode, SqliteConfig, SqliteError, SqliteGrantStore, SqlitePendingStore, SqlitePolicyStore,
@@ -219,6 +229,21 @@ pub use sqlite::{
     DEFAULT_SQLITE_EXPORT_DEADLINE, SQLITE_SCHEMA_VERSION,
 };
 pub use tls::TlsPolicy;
+#[cfg(feature = "workspaces")]
+pub use workspaces::contract::workspace_store_contract;
+#[cfg(feature = "workspaces")]
+pub use workspaces::{
+    AttributeEvent, AttributeFreshness, AttributeName, AttributeValue, AttributesChange,
+    EventReceipt, GrantSet, InvitationDigest, InvitationId, InvitationPut, JoinedThrough,
+    MemberAdd, MemberBlock, MemberKind, MemberRemove, MemberUnblock, MemoryWorkspaceStore,
+    NewInvitation, NewOffer, NewWorkspace, OfferId, OfferPut, RoleName, RuleRemove, RuleSet,
+    SearchShow, Withdraw, Workspace, WorkspaceAccess, WorkspaceActor, WorkspaceBlock,
+    WorkspaceChange, WorkspaceCreate, WorkspaceDelete, WorkspaceGrant, WorkspaceHistoryRow,
+    WorkspaceId, WorkspaceInvitation, WorkspaceJoin, WorkspaceMember, WorkspaceName,
+    WorkspaceNameError, WorkspaceOffer, WorkspacePerson, WorkspaceRoster, WorkspaceRule,
+    WorkspaceStanding, WorkspaceStore, WorkspaceStoreError, EVENT_RECEIPT_LIFETIME,
+    INVITATION_LIFETIME,
+};
 
 /// A boxed, sendable future. Trait methods return it so the traits stay
 /// dyn-compatible (`async fn` in a trait is not).
@@ -1108,6 +1133,11 @@ impl Janiform {
     /// that other requests started. A fetch runs in a tokio task and goes on
     /// if its request is dropped. Each resource server has its own keys:
     /// calling this again does not refresh one already built.
+    ///
+    /// These waits come before a token's signature is checked, so anyone who
+    /// can send a well-formed token can be made to wait, and janiform does
+    /// not limit how many requests wait at once. A host that needs a limit
+    /// sets its own, such as a concurrency limit outside this layer.
     ///
     /// Inside the layer, [`require_principal`] and the [`VerifiedPrincipal`]
     /// extractor refuse a request it did not authenticate with a

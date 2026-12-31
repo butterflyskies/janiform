@@ -244,7 +244,7 @@ impl Export {
     ///
     /// The bytes are always of version 3, the one this release writes, an
     /// export decoded from an older version included. A release that reads
-    /// no version past 2, 0.1.0 included, refuses them, whether or not they
+    /// no version past 2, 0.1.1 included, refuses them, whether or not they
     /// hold an RS256 key (ADR-0027 D126).
     ///
     /// With the seeds in, the bytes are a secret: they let their holder

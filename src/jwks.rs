@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime};
 use arc_swap::ArcSwap;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use http::StatusCode;
 use openidconnect::core::{CoreIdToken, CoreIdTokenClaims, CoreIdTokenVerifier, CoreJsonWebKeySet};
 use openidconnect::{
     ClaimsVerificationError, ClientId, DiscoveryError, HttpClientError, IssuerUrl, JsonWebKey as _,
@@ -318,16 +319,38 @@ impl<S: FetchedKeys> KeySet<S> {
                 true
             }
             Err(err) => {
-                tracing::debug!(error = %error_chain(&err), "signing key set fetch failed");
                 tracing::warn!(
                     outcome = "failed",
+                    error = %fetch_error(&err),
                     keys_before = before,
                     keys_after = before,
-                    "signing key set refetched"
+                    "signing key set could not be fetched"
                 );
                 false
             }
         }
+    }
+}
+
+/// Why a fetch failed, never in the parser's words or the answer's: the
+/// parser quotes the value it could not read, which can be key material or a
+/// key id, and an unexpected `Content-Type` is quoted too.
+fn fetch_error<RE: std::error::Error + 'static>(err: &DiscoveryError<RE>) -> String {
+    match err {
+        DiscoveryError::Parse(parse) => {
+            let at = parse.inner();
+            format!(
+                "the provider's key set does not parse: {:?} error, line {} column {}",
+                at.classify(),
+                at.line(),
+                at.column(),
+            )
+        }
+        DiscoveryError::Response(status, ..) if *status != StatusCode::OK => {
+            format!("the provider answered with HTTP status {}", status.as_u16())
+        }
+        DiscoveryError::Response(..) => "the provider's key set is not sent as JSON".into(),
+        _ => error_chain(err),
     }
 }
 
@@ -469,13 +492,68 @@ mod tests {
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, SystemTime};
 
-    use openidconnect::JsonWebKeySetUrl;
+    use openidconnect::core::CoreJsonWebKeySet;
+    use openidconnect::{HttpRequest, HttpResponse, JsonWebKeySetUrl};
 
-    use super::{elapsed, AgeLimit, FetchError, FetchedKeys, KeySet, Snapshot};
+    use super::{elapsed, fetch_error, AgeLimit, FetchError, FetchedKeys, KeySet, Snapshot};
     use crate::clock::{Clock, ManualClock};
     use crate::config::ProviderConfig;
     use crate::oidc::{issuer_url, provider_client};
     use crate::BoxFut;
+
+    /// What is logged for a key set request answered with `status`,
+    /// `content_type` and `body`.
+    async fn error_for(status: u16, content_type: &str, body: &str) -> String {
+        let http = |_: HttpRequest| {
+            let answer: HttpResponse = http::Response::builder()
+                .status(status)
+                .header("content-type", content_type)
+                .body(body.as_bytes().to_vec())
+                .unwrap();
+            async move { Ok::<_, std::io::Error>(answer) }
+        };
+        let uri = JsonWebKeySetUrl::new("https://idp.example/jwks".into()).unwrap();
+        let err = CoreJsonWebKeySet::fetch_async(&uri, &http)
+            .await
+            .expect_err("a key set was read");
+        fetch_error(&err)
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_says_why_and_never_quotes_the_answer() {
+        const JSON: &str = "application/json";
+        const QUOTED: &str = "not-for-the-log";
+        assert_eq!(
+            error_for(503, JSON, QUOTED).await,
+            "the provider answered with HTTP status 503"
+        );
+        assert_eq!(
+            error_for(200, &format!("text/plain; note={QUOTED}"), "{}").await,
+            "the provider's key set is not sent as JSON"
+        );
+        let wrong_type = error_for(200, JSON, &format!(r#"{{"keys":"{QUOTED}"}}"#)).await;
+        assert!(
+            wrong_type.starts_with("the provider's key set does not parse: Data error, line 1"),
+            "{wrong_type}"
+        );
+        assert!(!wrong_type.contains(QUOTED), "{wrong_type}");
+        assert_eq!(
+            error_for(200, JSON, "").await,
+            "the provider's key set does not parse: Eof error, line 1 column 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_got_no_answer_says_what_stopped_it() {
+        let http = |_: HttpRequest| async {
+            Err::<HttpResponse, _>(std::io::Error::other("connection refused"))
+        };
+        let uri = JsonWebKeySetUrl::new("https://idp.example/jwks".into()).unwrap();
+        let err = CoreJsonWebKeySet::fetch_async(&uri, &http)
+            .await
+            .expect_err("a key set was read");
+        assert_eq!(fetch_error(&err), "Request failed: connection refused");
+    }
 
     /// A key set that panics when it is fetched.
     struct Panics;

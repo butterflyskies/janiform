@@ -23,9 +23,9 @@ Sources cited by short name:
 janiform is an embedded Rust library that gives MCP apps
 identity, sessions, policy and audit. A host app mounts its routes and its
 tower layer, and its handlers receive a `VerifiedPrincipal` instead of
-tokens or claims (`README.md`, `src/lib.rs`). It is a library inside the
+tokens or claims (`docs/how-a-request-is-decided.md`, `src/lib.rs`). It is a library inside the
 host process, not a service (`docs/design.md`, "What janiform is").
-Published to crates.io at version `0.1.0`; a `0.x` release may break the
+Published to crates.io at version `0.1.1`; a `0.x` release may break the
 API (`Cargo.toml`, `CHANGELOG.md`).
 
 The design page splits the work into four concerns (`docs/design.md`,
@@ -45,7 +45,7 @@ validates them strictly against the host's schema, a host-supplied
 `docs/design.md`, "Policy"; `src/check.rs`, `src/policy.rs`). The
 invariants a host relies on are in §2.5.
 
-Status and history: `README.md` ("Status"), `CHANGELOG.md`, and the merge
+Status and history: `docs/status.md`, `CHANGELOG.md`, and the merge
 commits for PRs 1, 2a, 2b, 3, 4a and 4b in `git log`.
 
 ## 2. Invariants
@@ -304,7 +304,7 @@ here weakens what a refusal, a forged logout or a full table may change.
 24. **Janiform installs no global `tracing` subscriber.** Audit events go to
     target `janiform::audit`, and the host's subscriber routes them
     (`docs/design.md`, "The audit boundary: permitted is not completed";
-    `README.md`; `trace` in `src/oidc.rs`).
+    `docs/settings.md`; `trace` in `src/oidc.rs`).
 
 ### 2.5 Policy (ADR-0007)
 
@@ -410,8 +410,8 @@ here weakens what a refusal, a forged logout or a full table may change.
     own, so a dropped request does not stop it. The fetched set replaces the
     cached one. Verification is retried once, refusals keep
     `id_token_invalid`, and the refetch's `tracing` event (`info`, or `warn`
-    when it fails) carries the outcome and key counts, never a key id. It is
-    not an audit point (`src/jwks.rs`; `tests/oidc_jwks_refresh.rs`).
+    when it fails) carries the outcome, key counts and why it failed, never a
+    key id. It is not an audit point (`src/jwks.rs`; `tests/oidc_jwks_refresh.rs`).
 
 ### 2.7 Bearer access tokens (ADR-0010)
 
@@ -582,7 +582,7 @@ src/postgres.rs   the `postgres` feature, off by default (#25 increment 6):
                   src/postgres/ holds PostgresGrantStore, PostgresSigningKeyStore,
                   PostgresSessionStore, PostgresPolicyStore, PostgresPendingStore
                   (the database's now(); a ManualClock only under cfg(test)) and
-                  the schema, versions 1 to 6 (ADR-0012, ADR-0021 D90, ADR-0024)
+                  the schema, versions 1 to 7 (ADR-0012, ADR-0021 D90, ADR-0024)
 src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   instants as seconds and nanoseconds, keys as SHA-256 digests
                   (grants::digest::key),
@@ -590,15 +590,18 @@ src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   the key ring's generation as its 64 bits; a session's columns, its
                   person digest (person_key, the grant stores' principal key) and
                   a policy store's parsed copy (PolicyCache); a pending row's
-                  columns and JSON fields (sql_encode/pending.rs); Undecodable. Compiled
+                  columns and JSON fields (sql_encode/pending.rs); a workspace
+                  store's keys and JSON, and a u64 that SQL can order and add to
+                  (sql_encode/workspaces.rs); Undecodable. Compiled
                   under either SQL store's feature, `postgres` or `sqlite`
 src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-0019 D78):
                   SqliteConfig (path, deadlines; open, migrate), SqliteStore (one
                   connection, no pool; close), SqliteError, one BEGIN IMMEDIATE
                   transaction per call (Db::transact); src/sqlite/ holds
                   SqliteGrantStore, SqliteSigningKeyStore, SqliteSessionStore,
-                  SqlitePolicyStore, SqlitePendingStore (the machine's clock; a
-                  ManualClock only under cfg(test)), the schema, versions 1 to 6,
+                  SqlitePolicyStore, SqlitePendingStore and, with the feature
+                  `workspaces`, SqliteWorkspaceStore (both on the machine's clock; a
+                  ManualClock only under cfg(test)), the schema, versions 1 to 8,
                   and the unit tests that need the crate's insides
 src/token.rs      the authorization server's routes for compose(), built through
                   a route table of cookie-free and cookie routes (D45): /token
@@ -653,6 +656,11 @@ src/pending.rs    PendingStore trait (put, take, bind, mark_stale, unmark_stale,
                   the dead) (ADR-0024 Q1, Q2, Q4)
                   src/pending/contract.rs: pending_store_contract,
                   PendingContractCaps
+src/workspaces.rs  the `workspaces` feature, off by default (ADR-0030): WorkspaceStore
+                  trait, each call one step on the store's clock; nothing uses it
+                  yet. src/workspaces/rows.rs: what it holds; answers.rs: what each
+                  call answers; memory.rs: MemoryWorkspaceStore; contract.rs:
+                  workspace_store_contract, its case files in contract/
 src/policy.rs     Policies (parse: strict validation, reserved Janiform namespace;
                   policy_source, schema_source), PolicyError, PolicyStore trait
                   (current, replace), PolicyStoreError, MemoryPolicyStore (ArcSwap;
@@ -675,6 +683,8 @@ docs/design.md    design direction: concerns, host/janiform split, audit boundar
 docs/authorization-server.md  design for #25 (janiform issues access tokens);
                   built through increment 6b, and the first slice of increment 7
 docs/runbooks/    operator and integrator runbooks, one per deployment shape
+docs/log-messages.md  what each WARN and ERROR line means, for operators; a new or
+                  changed `warn!` or `error!` changes its row (tests/log_messages.rs)
 docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (proposed, #25);
                   ADR-0019 to ADR-0023 (proposed: the SQLite store, the management
                   surface, what a shipped store keeps, the policy store's write side,
@@ -686,7 +696,11 @@ docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (propose
                   OIDC and authorization routes on it); ADR-0025 to ADR-0028
                   (proposed: SPIFFE JWT-SVID client authentication, built;
                   certificate-bound tokens, first slice built; more than one
-                  signature algorithm, built; outbound hybrid TLS, built)
+                  signature algorithm, built; outbound hybrid TLS, built);
+                  ADR-0029 (proposed, #280: a service acts for a user by
+                  token exchange, not built);
+                  ADR-0030 (proposed, #341: workspaces, members and
+                  invitations; its store trait and memory store built, #356)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),
                   no dependencies and none on janiform; tests/checked.rs runs it
@@ -700,6 +714,14 @@ models/pending/   janiform-pending-model, a workspace member: the checked model 
                   contract test fails too; src/sqlite/tests.rs and src/postgres.rs
                   run it on the SQLite and Postgres stores, on a ManualClock, over
                   fewer sequences
+models/workspaces/  janiform-workspace-model, a workspace member like the one above:
+                  the checked model of a workspace's members, blocks, invitations
+                  and offers (ADR-0030). agrees_with_the_model, in
+                  tests/common/workspace_model.rs, drives a WorkspaceStore against
+                  its Store; tests/workspace_store_model.rs runs it on the memory
+                  store and on the broken stores of tests/common/workspaces.rs, and
+                  src/sqlite/tests/workspaces.rs on the SQLite store, over fewer
+                  sequences
 scripts/fetch-dex.sh  fetches the digest-pinned Dex binary for the OIDC tests
 .githooks/pre-commit  fmt, clippy, doc warnings, gitleaks
 .forgejo/workflows/ci.yml  CI
@@ -710,7 +732,8 @@ CHANGELOG.md      public API changes, newest first, with a Breaks section
 ### 3.1 Public seams
 
 - **Host-supplied traits**: `SessionStore`, `AuditSink`, `OnAuditFailure`,
-  `Clock`, `PolicyStore`, `SigningKeyStore`, `GrantStore` and `PendingStore`. Janiform holds them as `Arc<dyn Trait>`, so
+  `Clock`, `PolicyStore`, `SigningKeyStore`, `GrantStore`, `PendingStore`
+  and, with the `workspaces` feature, `WorkspaceStore`. Janiform holds them as `Arc<dyn Trait>`, so
   they must stay dyn-compatible. Async methods return `BoxFut<'_, T>`, not `async fn`
   (`src/lib.rs` doc on `BoxFut`). `tests/dyn_compat.rs` "failing to compile
   is the failure". Every host trait is `Send + Sync + 'static`.
@@ -765,6 +788,9 @@ cargo deny check                                      # advisories, bans, licens
   --all-targets --no-default-features -- -D warnings`, and with
   `--no-default-features --features postgres` for the Postgres stores
   alone.
+- `WorkspaceStore` and its tests build only with `--features workspaces`
+  (ADR-0030 D137): without it their test files compile to nothing. They need
+  no service. Lint the feature too.
 - Without `JANIFORM_DEX_BIN`, the Dex-backed tests panic, and the message
   tells you how to set it (`tests/common/dex.rs`). `scripts/fetch-dex.sh`
   downloads a linux/amd64 Dex v2.41.1 layer by digest, checks the sha256
@@ -776,7 +802,8 @@ cargo deny check                                      # advisories, bans, licens
 - `cargo test` at the root runs janiform's tests only. The pending-row
   model (ADR-0024) is a second workspace member: `cargo test -p
   janiform-pending-model` runs it (about 15 seconds in a debug build),
-  and so does any command with `--workspace`, as CI's are.
+  and so does any command with `--workspace`, as CI's are. The workspace
+  model (ADR-0030) is a third, `janiform-workspace-model`.
 - **CI** (`.forgejo/workflows/ci.yml`) runs on every pull request and on
   pushes to `main`, using stable Rust: `cargo fmt --all -- --check`, then
   `cargo clippy --workspace --all-targets -- -D warnings`, then fetch Dex,

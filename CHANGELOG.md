@@ -6,8 +6,27 @@ release has to change.
 
 ## Unreleased
 
+### Breaks
+
+- The SQLite schema is at version 8, and `SQLITE_SCHEMA_VERSION` is 8 (#361):
+  stop the app, run `SqliteConfig::migrate` once, and start it. Until then
+  the file is refused with `SqliteError::Behind`. The version adds the tables
+  for workspaces and changes nothing else. It is the same with the feature
+  `workspaces` and without it. The floor stays at 5, so 0.1.0 and 0.1.1 still
+  run on the file. The Postgres schema stays at version 7.
+- `SigningAlgorithm` has the new variant `Rs256`, so a host's `match` on it
+  needs an arm for it.
+- An export is written as format version 3, whichever keys it holds (ADR-0027
+  D126), also on a host that never selects RS256. Versions 1 and 2 are still
+  read. 0.1.0 and 0.1.1 refuse version 3, so upgrade whatever imports the
+  exports before what writes them. Going back to one of them needs an export
+  it took itself, which has nothing written since.
+
 ### Added
 
+- With the features `workspaces` and `sqlite`, `SqliteStore::workspace_store`
+  gives a `SqliteWorkspaceStore`, which keeps workspaces in the file with
+  everything else (#361). `Janiform::export` doesn't carry them yet.
 - Janiform can sign its own access tokens with RS256 (#258; ADR-0027 D123 to
   D126), for resource servers that can check neither ML-DSA nor Ed25519. A
   host selects it with
@@ -16,8 +35,8 @@ release has to change.
   protect against a quantum computer. Its keys are 3,072 bits, and the
   `Authorization` header is at least about 0.9 KB, 426 bytes more than with
   Ed25519.
-  - Upgrade every instance before selecting it: `0.1.0` cannot read a ring
-    that holds an RS256 key, as Next already.
+  - Upgrade every instance before selecting it: 0.1.0 and 0.1.1 cannot read
+    a ring that holds an RS256 key, as Next already.
   - An RSA key takes time to make, typically 0.3 s and up to 0.9 s where it
     was measured, and the request that needs one waits: the first on an empty
     store, and one in each rotation period. It is made on tokio's blocking
@@ -27,16 +46,6 @@ release has to change.
   whose stored form is about 2.4 KB. A store that keeps the whole of what
   `Serialize` gives it passes. Each run generates one RSA key.
 
-### Breaks
-
-- `SigningAlgorithm` has the new variant `Rs256`, so a host's `match` on it
-  needs an arm for it.
-- An export is written as format version 3, whichever keys it holds (ADR-0027
-  D126), also on a host that never selects RS256. Versions 1 and 2 are still
-  read. `0.1.0` refuses version 3, so upgrade whatever imports the exports
-  before what writes them. Going back to `0.1.0` needs an export it took
-  itself, which has nothing written since.
-
 ### Changed
 
 - `rotate_signing_key` with `compromised` also drops a key the same handle
@@ -45,6 +54,47 @@ release has to change.
   first sees on a retry, since it can no longer tell the two apart. On an
   empty store it writes a first key if the handle ever began one; before, it
   left every empty store as it was.
+
+## 0.1.1
+
+### Added
+
+- The `warn` event for a failed fetch of a provider's keys says why in a new
+  field, `error` (#317). It never quotes the provider's answer. The `debug`
+  event "signing key set fetch failed" is gone.
+- A failed pending store at `/login` and `/callback` logs a `warn` with a
+  message, beside the audit line (#354).
+- A new feature, `workspaces`, off by default, with the store that workspaces
+  will be built on (#356; ADR-0030). Nothing in janiform uses it yet: there
+  are no routes, no checks and no SQL store. An app that leaves the feature
+  off builds as before. It is unfinished: expect breaking changes to what it
+  exports in 0.2.0, and maybe in later minor releases. A patch release
+  doesn't break it.
+  - `WorkspaceStore` is a trait an app can implement. It keeps workspaces,
+    members with their roles, rules on an attribute, blocks, invitations,
+    offers and a history of the changes to them. `MemoryWorkspaceStore` keeps
+    them in one process.
+  - `workspace_store_contract` is the suite any such store has to pass. It
+    includes two managers removing or blocking each other at once, and an
+    invitation accepted while its maker is removed.
+  - The store also keeps what says that an answer about someone's attributes
+    is out of date. An event from outside is acted on once for each person it
+    is about, and once for everyone. For seven days
+    (`EVENT_RECEIPT_LIFETIME`) a repeat of it changes nothing, and after that
+    it is treated as a new event.
+
+### Changed
+
+- The `warn` event for a failed fetch of a provider's keys reads "signing key
+  set could not be fetched" (#354). It read "signing key set refetched", as
+  the `info` event for a fetch that worked still does: change an alert that
+  matches the text.
+- A session store that fails at `/authorize` or the consent page is logged at
+  `warn`, not `debug`: "session store load failed; the person counts as
+  signed out" (#354).
+- The `error` event for too many entries in the revocation list no longer
+  says that an issuance limit failed (#354). Clocks that differ can cause it
+  too.
 
 ## 0.1.0
 

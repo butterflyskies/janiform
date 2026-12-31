@@ -24,8 +24,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
-          python3 - <<'PY'
+          python3 -B - <<'PY'
           import os, re, tomllib
+          from pathlib import Path
+          from scripts.release import notes_for
 
           with open("Cargo.toml", "rb") as manifest:
               package = tomllib.load(manifest)["package"]
@@ -34,7 +36,9 @@ jobs:
               raise SystemExit("Expected a vX.Y.Z tag other than the published v0.1.0")
           if package["name"] != "janiform" or tag != "v" + package["version"]:
               raise SystemExit("Tag does not match janiform's Cargo.toml")
+          notes_for(Path('CHANGELOG.md').read_text(), package['version'])
           PY
+      - run: python3 -B scripts/test_release.py
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master (2026-03-27)
         with:
           toolchain: "1.98.0"
@@ -69,3 +73,25 @@ jobs:
       - run: cargo publish --locked --no-verify --registry crates-io
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  github-release:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the release commit
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - name: Attach the published crate and its checksum to a GitHub Release
+        run: python3 scripts/release.py
+        env:
+          GH_TOKEN: ${{ github.token }}

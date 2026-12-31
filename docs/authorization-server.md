@@ -804,8 +804,8 @@ observed, which checks the accounting; it does not bound what
 scheduling allows. So the entry count is the bound, and the byte figure
 stays an estimate unless retained snapshots get an enforced limit.
 The list in memory carries no separate cap: a count
-above that bound means a limit failed, which is a bug, logged at
-error.
+above that bound is logged at error. It means that the instances'
+clocks differ (D35), or that a limit failed, which is a bug.
 
 **Freshness.** The list has a maximum trusted age (default 30 s): a
 failed poll keeps the old list and its age, and never counts as fresh.
@@ -1036,7 +1036,7 @@ ADR-0014 records this.
     until they all are. The first upgraded instance to issue writes an
     ML-DSA key, and an older one cannot read the ring from then on.
 - **Before selecting RS256,** upgrade every instance that shares the key
-  store: a version that knows Ed25519 and ML-DSA alone, 0.1.0 included,
+  store: a version that knows Ed25519 and ML-DSA alone, 0.1.1 included,
   cannot read the ring once it holds an RS256 key in any state. Going back to
   such a version takes a rotation to another algorithm, and a ring with no
   RS256 key left (ADR-0027, "Rolling over between algorithms").

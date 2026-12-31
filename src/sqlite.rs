@@ -1,7 +1,8 @@
 //! The embedded SQLite stores (#72, increment 6b of #25; ADR-0019): grants,
 //! signing keys, sessions and policies (ADR-0021 D90), and pending logins
 //! and authorizations (ADR-0024), behind the `sqlite` feature, which is on
-//! by default (D78).
+//! by default (D78); and workspaces (ADR-0030), with the feature
+//! `workspaces` too.
 //!
 //! The host names a file ([`SqliteConfig::new`]) and nothing else: no URL,
 //! no connect options (invariant 56). [`SqliteConfig::open`] opens it once,
@@ -57,12 +58,16 @@ mod pending;
 mod policies;
 mod schema;
 mod sessions;
+#[cfg(feature = "workspaces")]
+mod workspaces;
 
 pub use grants::SqliteGrantStore;
 pub use keys::SqliteSigningKeyStore;
 pub use pending::SqlitePendingStore;
 pub use policies::SqlitePolicyStore;
 pub use sessions::SqliteSessionStore;
+#[cfg(feature = "workspaces")]
+pub use workspaces::SqliteWorkspaceStore;
 
 /// The version of the schema this janiform's SQLite stores read and
 /// write. The file records its version and its floor, the oldest janiform
@@ -81,8 +86,10 @@ pub use sessions::SqliteSessionStore;
 /// none, so no older janiform opens a file at version 5. Version 6 adds an
 /// index on a session's expiry (janiform#123), and version 7 the order of
 /// the issuance limit's give-ways (janiform#191); neither does anything
-/// else, so both keep version 5's floor.
-pub const SQLITE_SCHEMA_VERSION: i32 = 7;
+/// else, so both keep version 5's floor. Version 8 adds the workspace
+/// store's tables (ADR-0030), with the feature `workspaces` or without it,
+/// and keeps that floor too.
+pub const SQLITE_SCHEMA_VERSION: i32 = 8;
 
 /// How long a store's call waits for the one connection, behind the calls
 /// queued before it, unless the host sets it
@@ -711,6 +718,14 @@ impl SqliteStore {
         SqlitePendingStore::new(self.db.clone())
     }
 
+    /// The workspace store in this file, on its one connection (ADR-0030):
+    /// workspaces, their members and who may join them. It reads the
+    /// machine's clock. With the feature `workspaces`.
+    #[cfg(feature = "workspaces")]
+    pub fn workspace_store(&self) -> SqliteWorkspaceStore {
+        SqliteWorkspaceStore::new(self.db.clone())
+    }
+
     /// Closes the connection, once every call queued before has run, and
     /// waits until SQLite has let the file go: when it answers, the file
     /// can be opened again, in this process or another (ADR-0019 D79).
@@ -943,6 +958,16 @@ impl std::ops::DerefMut for Tx {
 }
 
 impl Tx {
+    /// Refuses `operation` when the connection is gone, with the reason
+    /// kept for it.
+    fn held(&self, operation: &'static str) -> Result<(), SqliteError> {
+        if self.guard.conn.is_some() {
+            return Ok(());
+        }
+        let why = self.guard.gone.unwrap_or(Gone::Closed);
+        Err(backend(operation, Fail::Gone(why)))
+    }
+
     /// `fail` named for the host, and the connection given up first when
     /// `fail` loses it: the store does not open another (ADR-0019 D79).
     fn fail(&mut self, operation: &'static str, fail: Fail) -> SqliteError {
@@ -1051,15 +1076,10 @@ impl Db {
             .await
             .map_err(|_| SqliteError::Deadline { operation })?;
         let mut tx = Tx { guard };
-        if tx.guard.conn.is_none() {
-            let why = tx.guard.gone.unwrap_or(Gone::Closed);
-            return Err(backend(operation, Fail::Gone(why)));
-        }
+        tx.held(operation)?;
         if tx.guard.open {
             tx.rollback().await;
-            if tx.guard.conn.is_none() {
-                return Err(backend(operation, Fail::Gone(Gone::Lost)));
-            }
+            tx.held(operation)?;
         }
         // Set before it is sent: a call dropped while `BEGIN` is in flight
         // leaves it set, and the next call's `ROLLBACK` finds out.

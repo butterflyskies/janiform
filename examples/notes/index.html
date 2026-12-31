@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Saturday hike · Janiform Notes</title>
+<style>
+  * { box-sizing: border-box }
+  body { background: #f3eee2; color: #273d36; font: 1rem/1.5 system-ui, sans-serif;
+         max-width: 45rem; margin: 4vh auto; padding: 0 1rem }
+  header, .row { display: flex; align-items: center; justify-content: space-between;
+                 gap: .6rem; flex-wrap: wrap }
+  header, footer { color: #585e50; font-size: .9rem }
+  header b { color: #854124; letter-spacing: .07em; text-transform: uppercase; font-size: .78rem }
+  main { background: #fffdf6; margin: 1rem 0 1.6rem; border: 1px solid #d9d1be;
+         border-radius: .4rem; padding: clamp(1rem, 5vw, 2.3rem);
+         box-shadow: 0 5px #fffaf0, 0 6px #d9d1be, 0 12px 24px #66482211 }
+  svg { width: 24%; max-width: 8rem }
+  h1 { font: bold clamp(1.6rem, 6vw, 2.8rem)/1 Georgia, serif; margin: .3rem 0 }
+  h2, label { font-weight: 650; font-size: 1rem; margin: 0 }
+  textarea { display: block; width: 100%; font: 1.18rem/2rem Georgia, serif; resize: vertical;
+             color: inherit; margin: .5rem 0 1rem; border: 1px solid #c6c8b7; border-radius: .3rem;
+             padding: .25rem .8rem; background: repeating-linear-gradient(#fffef9 0 31px, #dce7df 31px 32px);
+             background-origin: content-box; background-attachment: local }
+  button, a { display: inline-block; cursor: pointer; background: #225949; color: white;
+              padding: .65rem 1.3rem; border: none; border-radius: .4rem;
+              font: 600 1rem/1.5 system-ui, sans-serif; text-decoration: none }
+  :is(button, a):hover { background: #133c33 }
+  :focus-visible { outline: 3px solid #9b481f; outline-offset: 3px }
+  button:disabled { opacity: .6; cursor: wait }
+  #share { padding-inline: .7rem }
+  #logout { background: transparent; color: inherit; text-decoration: underline; padding: .6rem .3rem }
+  #result { flex: 1 1 12rem; font-weight: 600; color: #226249 }
+  #result.error { color: #992f1b }
+  section { border-top: 1px dashed #ccc3ae; padding-top: 1.2rem; margin-top: 1.2rem }
+  #stored { white-space: pre-wrap; overflow-wrap: anywhere; font-family: Georgia, serif; margin: .4rem 0 0 }
+  #access { background: #eff2df; padding: .8rem 1rem; border-radius: .4rem; margin-bottom: 1rem }
+  code { overflow-wrap: anywhere }
+  [hidden] { display: none }
+</style>
+<header><strong>Janiform Notes</strong><b>Local sign-in · Demo only</b></header>
+<main>
+  <div class="row">
+    <div>Alice’s note<h1>Saturday hike</h1></div>
+    <svg aria-hidden="true" viewBox="0 0 144 80">
+      <circle cx="101" cy="24" r="20" fill="#df8049"/>
+      <path fill="#96ad96" d="M4 68 51 7 78 43 93 28 138 68Z"/>
+      <path fill="#fffdf6" d="M33 33 51 10 68 33 54 26 49 33 43 28Z"/>
+      <path fill="#306150" d="M0 68Q25 42 66 58Q109 37 144 68Z"/>
+      <path stroke="#225949" stroke-width="3" fill="none" d="M18 74h103M52 79h46"/>
+    </svg>
+  </div>
+  <p id="loading" role="status">Opening the notebook…</p>
+  <div id="welcome" hidden>
+    <p>Use <strong>Chrome or Firefox</strong> for this demo. Sign in as <strong>Bob</strong> here, then open this same
+      address in a private window and sign in as <strong>Alice</strong>.</p>
+    <a href="/auth/login">Sign in</a>
+    <p>No account needed. Choose a name on the demo sign-in page.</p>
+  </div>
+  <div id="book" hidden>
+    <div class="row">
+      <strong id="identity"></strong>
+      <form method="post" action="/auth/logout"><button id="logout">Sign out</button></form>
+    </div>
+    <div id="access" class="row">
+      <span id="permission"></span><button id="share" hidden></button>
+    </div>
+    <label for="draft">Your draft</label>
+    <textarea id="draft" rows="4" aria-describedby="tip"></textarea>
+    <div class="row">
+      <button id="save">Save</button>
+      <span id="result" role="status"></span>
+    </div>
+    <section>
+      <h2>Saved note</h2>
+      <p id="stored"></p>
+    </section>
+    <section id="tip"></section>
+  </div>
+  <noscript>Enable JavaScript to open this demo.</noscript>
+</main>
+<footer>In <code>examples/notes/</code>, <code>policy.cedar</code> sets the rules.
+  The app supplies the owner in <code>main.rs</code> → <code>facts()</code>.</footer>
+<script>
+  const get = id => document.getElementById(id);
+  const draft = get('draft'), save = get('save'), share = get('share');
+  let user, enabled, revision, reading = 0, stale = false;
+
+  function changedSession() {
+    stale = true;
+    save.disabled = share.disabled = get('logout').disabled = true;
+    draft.readOnly = true;
+    report('Sign-in changed. Copy your draft and reload this page.', true);
+  }
+
+  function report(message, error = false) {
+    get('result').textContent = message;
+    get('result').classList.toggle('error', error);
+  }
+
+  // On returning from Alice’s window, refresh the saved copy, never Bob’s draft.
+  async function read() {
+    if (stale) return;
+    const request = ++reading;
+    try {
+      const response = await fetch('/note', {cache: 'no-store'});
+      if (request !== reading || stale) return;
+      if (response.status === 401) {
+        if (user) return changedSession();
+        get('welcome').hidden = false;
+        get('loading').hidden = true;
+        return;
+      }
+      if (!response.ok) throw Error();
+      const note = await response.json();
+      if (request !== reading) return;
+      if (user && user !== note.user) return changedSession();
+      const owner = note.user === 'alice';
+      if (!user) {
+        user = note.user;
+        draft.value = note.text;
+        revision = note.revision;
+        get('loading').hidden = true;
+        get('book').hidden = false;
+        get('identity').textContent = owner ? 'Alice · Owner' : 'Bob · Guest';
+        get('tip').textContent = owner
+          ? 'Give Bob edit access, then ask him to save. Take access away and have him try again.'
+          : 'Try saving a change. Open this address in a private window as Alice and give Bob edit access. Save here again without signing back in. Then have Alice take access away and try once more.';
+      }
+      enabled = note.enabled;
+      get('stored').textContent = note.text || '(Empty note)';
+      get('permission').textContent = enabled ? 'Bob can edit' : 'Bob can read only';
+      share.hidden = !owner;
+      share.textContent = enabled ? 'Remove edit access' : 'Give Bob edit access';
+    } catch {
+      if (request !== reading) return;
+      if (user) report('Could not refresh. Copy your draft before reloading.', true);
+      else get('loading').textContent = 'Could not open the notebook. Try reloading.';
+    }
+  }
+
+  async function post(path, body) {
+    save.disabled = share.disabled = true;
+    report('Sending…');
+    try {
+      const response = await fetch(path, {
+        method: 'POST', headers: {'Content-Type': 'application/json', 'X-Notes-User': user}, body: JSON.stringify(body)
+      });
+      if (stale || response.status === 409 || response.status === 401) return changedSession();
+      if (response.status === 403) report('Refused. Your draft is still here.', true);
+      else if (response.status === 412) report('Someone saved a newer version. Copy your draft and reload before editing.', true);
+      else if (response.status === 204) {
+        if (path === '/share') report('Access updated.');
+        else {
+          revision++;
+          report(body.text === draft.value ? 'Saved.' : 'Saved. New edits are unsaved.');
+        }
+      }
+      else throw Error();
+      await read();
+    } catch {
+      report('Could not confirm the change. Your draft is still here.', true);
+    } finally {
+      save.disabled = share.disabled = stale;
+    }
+  }
+
+  draft.oninput = () => report('Unsaved changes');
+  save.onclick = () => new TextEncoder().encode(draft.value).length > 4096
+    ? report('The note is too long. Use at most 4,096 bytes.', true)
+    : post('/note', {text: draft.value, revision});
+  share.onclick = () => post('/share', {enabled: !enabled});
+  window.onfocus = () => { if (user) read(); };
+  read();
+</script>
+</html>

@@ -215,7 +215,7 @@ pending authorizations are a fifth store, `PendingStore`, shipped the
 same three ways: on SQLite and Postgres they survive a restart, until
 each dies at `LOGIN_TTL`; in memory they do not (D93, ADR-0024; OP-05).
 
-**Evidence:** [README: status](../README.md#status),
+**Evidence:** [what is built](status.md),
 [store design, D90, D92 and D93][store-design],
 [runbook: session and policy storage](runbooks/multi-instance.md#before-the-first-deploy),
 [runbook: what the store holds](runbooks/multi-instance.md#what-the-store-holds-and-where-it-ends-up).
@@ -449,7 +449,7 @@ Do not infer those capabilities from the presence of mTLS binding.
 a built feature, a verified outcome and a future promise.
 
 **Current contract:** ADR statuses and documented acceptance cases record
-scope, and the README's status table labels each part built or planned.
+scope, and [the status table](status.md) labels each part built or planned.
 The multi-instance runbook's status line marks that deployment as not yet
 supported for production. Maintainer choices do not make unbuilt behaviour
 available.
@@ -458,7 +458,7 @@ This document is not an outside assessment, a security certification or a
 new release gate. A review of janiform needs its own recorded scope and
 evidence.
 
-**Evidence:** [README: status](../README.md#status),
+**Evidence:** [what is built](status.md),
 [contribution decisions](../CONTRIBUTING.md#how-decisions-are-made),
 [spec-validation proposal](spec-validation.md).
 

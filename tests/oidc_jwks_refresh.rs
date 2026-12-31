@@ -48,8 +48,11 @@ const INTERVAL: Duration = Duration::from_secs(60);
 /// lock.
 const WAITING: &str = "unknown signing key id; refreshing the key set";
 
-/// The message of a refresh: at `info` when it succeeds, `warn` when it fails.
+/// The message of a refresh that succeeds, at `info`.
 const REFRESHED: &str = "signing key set refetched";
+
+/// The message of a refresh that fails, at `warn`.
+const NOT_FETCHED: &str = "signing key set could not be fetched";
 
 struct Setup {
     idp: FakeIdp,
@@ -397,7 +400,8 @@ async fn the_interval_counts_from_the_start_of_the_fetch() {
 #[tokio::test]
 async fn a_refetch_is_logged_with_counts_and_never_a_key_id() {
     // The header kid that triggers a fetch is attacker-controlled, so the
-    // refresh event carries the outcome and key counts only.
+    // refresh event never carries it: only the outcome, the key counts and,
+    // when the fetch failed, the reason.
     let s = setup().await;
     s.idp.rotate();
     assert_eq!(login(&s).await, StatusCode::SEE_OTHER);
@@ -405,7 +409,8 @@ async fn a_refetch_is_logged_with_counts_and_never_a_key_id() {
     s.idp.rotate();
     s.idp.fail_jwks(true);
     assert_eq!(login(&s).await, StatusCode::BAD_REQUEST);
-    let events = s.events.with_message(REFRESHED);
+    let mut events = s.events.with_message(REFRESHED);
+    events.extend(s.events.with_message(NOT_FETCHED));
     let shape: Vec<_> = events
         .iter()
         .map(|e| {
@@ -433,11 +438,17 @@ async fn a_refetch_is_logged_with_counts_and_never_a_key_id() {
             }
         }
     }
+    assert_eq!(
+        events[1].get("error").map(String::as_str),
+        Some("the provider answered with HTTP status 500")
+    );
     for e in &events {
         let mut keys: Vec<_> = e.keys().map(String::as_str).collect();
         keys.sort_unstable();
         // `level` and `target` are the harness's own keys
         // (`tests/common/trace.rs`), not fields janiform logged.
+        // Only a failed fetch says why.
+        keys.retain(|k| *k != "error" || e["outcome"] != "failed");
         assert_eq!(
             keys,
             [

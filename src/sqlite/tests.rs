@@ -6,7 +6,8 @@
 //! disk injected with `max_page_count`, leaves the store as it was and
 //! answers `Backend`, never `Conflict`, with no value of the call in the
 //! error or the log (invariants 53, 54); a call dropped mid-transaction is
-//! rolled back before the next; a call that fails on an I/O code leaves
+//! rolled back before the next, which answers `connection lost` when that
+//! rollback fails; a call that fails on an I/O code leaves
 //! every later call `connection lost` (D79); a stored ring, grant state
 //! or subject generation that does not decode is an error, never an
 //! answer (53); a replaced
@@ -18,7 +19,8 @@
 //! version 3 migrates to 4 and every row it held is as it was
 //! (ADR-0021 D91); a subject, a consent and a used assertion are kept
 //! under the public digests of their ids (ADR-0023 D105).
-//! The cases a host's view reaches are in `tests/sqlite_store.rs`.
+//! The cases a host's view reaches are in `tests/sqlite_store.rs`, and the
+//! workspace store's own are in `workspaces.rs` beside this file.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::path::PathBuf;
@@ -34,6 +36,9 @@ use crate::{
     AssertionDigest, AssertionUse, ClientId, ConsentDigest, GrantStore, IssuerId, KeyRing,
     SigningKeyStore, SubjectDigest, SubjectId,
 };
+
+#[cfg(feature = "workspaces")]
+mod workspaces;
 
 /// The connection deadline the contract stores open with. A racing case
 /// waits for the connection behind the other caller, and on a loaded runner
@@ -476,6 +481,22 @@ extern "C" {
         >,
         context: *mut c_void,
     ) -> c_int;
+
+    /// As above (<https://sqlite.org/c3ref/set_authorizer.html>).
+    fn sqlite3_set_authorizer(
+        db: *mut c_void,
+        callback: Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                c_int,
+                *const c_char,
+                *const c_char,
+                *const c_char,
+                *const c_char,
+            ) -> c_int,
+        >,
+        context: *mut c_void,
+    ) -> c_int;
 }
 
 /// Keeps each statement's text in [`SEEN`]. The mutex's one critical
@@ -663,7 +684,7 @@ async fn traced_pending(
 }
 
 /// No bare `BEGIN` is sent: every transaction the store starts while the
-/// five contracts run, the restart cases included, is `BEGIN IMMEDIATE`, read
+/// contracts run, the restart cases included, is `BEGIN IMMEDIATE`, read
 /// from the statements SQLite itself runs (ADR-0019 D80). The control
 /// shows the check sees a bare one: a plain `BEGIN` sent on a traced
 /// connection is caught. The open's own read is not traced (the trace is
@@ -701,6 +722,13 @@ async fn every_transaction_the_store_begins_is_immediate() {
     let got = crate::pending_store_contract(|| traced_pending(dir.0.clone()), PENDING_CAPS).await;
     assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
     since(from, "pending");
+    #[cfg(feature = "workspaces")]
+    {
+        let from = seen_so_far();
+        let got = crate::workspace_store_contract(|| workspaces::traced(dir.file())).await;
+        assert_eq!(got, Ok(crate::ContractRun { not_run: vec![] }));
+        since(from, "workspaces");
+    }
     let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let (bare, begins) = bare_begins(&seen);
     assert!(bare.is_empty(), "bare BEGINs: {bare:?}");
@@ -733,6 +761,7 @@ fn the_only_begin_the_store_writes_is_immediate() {
         ("sessions.rs", include_str!("sessions.rs")),
         ("policies.rs", include_str!("policies.rs")),
         ("pending.rs", include_str!("pending.rs")),
+        ("workspaces.rs", include_str!("workspaces.rs")),
         ("schema.rs", include_str!("schema.rs")),
     ] {
         let begins = source.matches("\"BEGIN").count();
@@ -928,6 +957,35 @@ async fn an_import_failing_part_way_on_a_full_disk_leaves_the_store_empty() {
     store.close().await.unwrap();
 }
 
+/// Drops a call on `store` once its first write has landed, mid-transaction,
+/// which leaves the transaction marked open.
+async fn drop_mid_transaction(store: &SqliteStore) {
+    let (wrote, written) = tokio::sync::oneshot::channel();
+    let call = store.db.transact("dropped", |mut tx| async move {
+        let r: Result<(), Fail> = async {
+            let done = sqlx::query("INSERT INTO consents (key, scope) VALUES ($1, '[]')")
+                .bind(&b"dropped-key"[..])
+                .execute(&mut *tx)
+                .await?;
+            let _ = wrote.send(done.rows_affected());
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+        .await;
+        (tx, r)
+    });
+    let rows = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            answer = call => panic!("the call answered: {answer:?}"),
+            rows = written => rows.expect("the write failed"),
+        }
+    })
+    .await
+    .expect("the write never finished");
+    assert_eq!(rows, 1, "the write changed no row");
+    assert!(store.db.state.lock().await.open, "left marked open");
+}
+
 /// A call whose future is dropped after its first write, mid-transaction,
 /// leaves the transaction marked open; the next call rolls it back before
 /// its own `BEGIN`, so nothing it wrote is kept (invariant 53).
@@ -935,26 +993,9 @@ async fn an_import_failing_part_way_on_a_full_disk_leaves_the_store_empty() {
 async fn a_call_dropped_mid_transaction_is_rolled_back_before_the_next() {
     let dir = Scratch::new();
     let store = SqliteConfig::new(dir.file()).open().await.unwrap();
-    let db = store.db.clone();
-    let dropped = tokio::time::timeout(
-        Duration::from_millis(200),
-        db.transact("dropped", |mut tx| async move {
-            let r: Result<(), Fail> = async {
-                sqlx::query("INSERT INTO consents (key, scope) VALUES ($1, '[]')")
-                    .bind(&b"dropped-key"[..])
-                    .execute(&mut *tx)
-                    .await?;
-                std::future::pending::<()>().await;
-                Ok(())
-            }
-            .await;
-            (tx, r)
-        }),
-    )
-    .await;
-    assert!(dropped.is_err(), "the call answered: {dropped:?}");
-    assert!(store.db.state.lock().await.open, "left marked open");
-    let rows: i64 = db
+    drop_mid_transaction(&store).await;
+    let rows: i64 = store
+        .db
         .transact("count", |mut tx| async move {
             let r = sqlx::query_scalar("SELECT count(*) FROM consents")
                 .fetch_one(&mut *tx)
@@ -967,6 +1008,74 @@ async fn a_call_dropped_mid_transaction_is_rolled_back_before_the_next() {
     assert_eq!(rows, 0, "the dropped call's write was kept");
     assert!(!store.db.state.lock().await.open);
     store.close().await.unwrap();
+}
+
+/// `SQLITE_TRANSACTION`: the statement being prepared is a `BEGIN`,
+/// `COMMIT` or `ROLLBACK`, and the callback's third argument says which.
+const SQLITE_TRANSACTION: c_int = 22;
+
+/// Denies every `ROLLBACK` and allows all else.
+unsafe extern "C" fn deny_rollback(
+    _context: *mut c_void,
+    action: c_int,
+    which: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+) -> c_int {
+    // SAFETY: `which` is not null, and for SQLITE_TRANSACTION it is the
+    // statement's name, NUL-terminated, valid for the call.
+    let denied = action == SQLITE_TRANSACTION
+        && !which.is_null()
+        && unsafe { CStr::from_ptr(which) }.to_bytes() == b"ROLLBACK";
+    // SQLITE_DENY is 1, SQLITE_OK 0.
+    c_int::from(denied)
+}
+
+/// Makes SQLite refuse every `ROLLBACK` on `store`'s connection from now
+/// on, with `SQLITE_AUTH`.
+async fn refuse_rollback(store: &SqliteStore) {
+    let mut state = store.db.state.lock().await;
+    let conn = state.conn.as_mut().expect("the store is open");
+    let mut handle = conn.lock_handle().await.unwrap();
+    let db = handle.as_raw_handle().as_ptr().cast::<c_void>();
+    // SAFETY: the handle is locked out from the worker thread while it is
+    // held, `deny_rollback` has the signature SQLite calls, and it needs
+    // no context.
+    let rc = unsafe { sqlite3_set_authorizer(db, Some(deny_rollback), std::ptr::null_mut()) };
+    assert_eq!(rc, 0, "sqlite3_set_authorizer");
+}
+
+/// When the rollback of a dropped call's transaction fails, the call that
+/// ran it answers `connection lost`, never `closed`: the host closed
+/// nothing (ADR-0019 D79). The connection is still held when that call
+/// begins, so it is the rollback that gives it up.
+#[tokio::test]
+async fn a_call_whose_rollback_of_a_dropped_one_fails_answers_connection_lost() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    drop_mid_transaction(&store).await;
+    refuse_rollback(&store).await;
+    {
+        let state = store.db.state.lock().await;
+        assert!(state.conn.is_some() && state.open && state.gone.is_none());
+    }
+    let e = store
+        .db
+        .transact("next", |tx| async move { (tx, Ok(())) })
+        .await
+        .expect_err("a failed rollback is an error, not an answer");
+    assert!(
+        matches!(
+            e,
+            SqliteError::Backend {
+                operation: "next",
+                code: SqliteCode::ConnectionLost,
+            }
+        ),
+        "{e:?}"
+    );
+    assert!(store.db.state.lock().await.conn.is_none());
 }
 
 /// Every field of every event this thread's subscriber sees, as text.
@@ -2037,10 +2146,7 @@ async fn schema_of(path: &std::path::Path) -> Vec<(String, String, Option<String
 async fn rows_of_version_3(path: &std::path::Path) -> Vec<(&'static str, Vec<String>)> {
     let mut conn = plain(path).await;
     let mut all = Vec::new();
-    for table in schema::TABLES {
-        if matches!(*table, "schema_version" | "pending") {
-            continue;
-        }
+    for table in made_by(1..=3) {
         let columns: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
         )))
@@ -2055,10 +2161,20 @@ async fn rows_of_version_3(path: &std::path::Path) -> Vec<(&'static str, Vec<Str
         .fetch_all(&mut conn)
         .await
         .unwrap();
-        all.push((*table, rows));
+        all.push((table, rows));
     }
     conn.close().await.unwrap();
     all
+}
+
+/// The tables the statements of `versions` create, in order.
+fn made_by(versions: std::ops::RangeInclusive<i32>) -> Vec<&'static str> {
+    schema::VERSIONS
+        .iter()
+        .filter(|v| versions.contains(&v.version))
+        .flat_map(|v| v.statements)
+        .filter_map(|s| s.strip_prefix("CREATE TABLE ")?.split_whitespace().next())
+        .collect()
 }
 
 /// A file at version 3 holding a grant, a code, a consent, a key ring, a
@@ -2069,8 +2185,8 @@ async fn rows_of_version_3(path: &std::path::Path) -> Vec<(&'static str, Vec<Str
 /// ADR-0024).
 ///
 /// The rows are written by this janiform's own stores, on a file it made,
-/// and what versions 4 to 7 added is then taken off by hand: a column, two
-/// indexes and a table dropped and the version set to 3. That the result is
+/// and what versions 4 to 8 added is then taken off by hand: a column, two
+/// indexes and the tables dropped and the version set to 3. That the result is
 /// a version-3 file is checked, not assumed: its schema is the one a file
 /// made at version 3, statement by statement, records.
 #[tokio::test]
@@ -2149,6 +2265,13 @@ async fn a_file_at_version_3_migrates_to_the_latest_and_keeps_what_it_held() {
     }
     {
         let mut conn = plain(&path).await;
+        // Newest first, so that no table goes before those that refer to it.
+        for table in made_by(8..=8).iter().rev() {
+            sqlx::raw_sql(AssertSqlSafe(format!("DROP TABLE {table}")))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
         sqlx::raw_sql(
             "ALTER TABLE issuance_instances DROP COLUMN gave_way_n; \
              DROP INDEX sessions_expires; DROP INDEX pending_expires; DROP TABLE pending; \
@@ -2347,6 +2470,119 @@ async fn a_file_at_version_4_migrates_and_a_pending_authorization_with_no_creati
         )
         .await,
         1
+    );
+    store.close().await.unwrap();
+}
+
+// ----- Version 8: the workspace store's tables (ADR-0030; ADR-0021 D91) -----
+
+/// A file at version 7 holding a key ring is refused at open until
+/// `migrate`, which changes nothing it held, adds version 8's tables, empty
+/// but for everyone's generation, and keeps version 5's floor. It is so in a
+/// build without the feature `workspaces` too (ADR-0021 D91; ADR-0030 D137).
+#[tokio::test]
+async fn a_file_at_version_7_migrates_to_8_and_keeps_what_it_held() {
+    let dir = Scratch::new();
+    let path = dir.file();
+    made_at(&path, 7).await;
+    let held = big_ring(3, 1);
+    {
+        let mut conn = plain(&path).await;
+        sqlx::query("UPDATE key_ring SET generation = 3, ring = $1 WHERE id = 1")
+            .bind(serde_json::to_string(&held).unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
+    let before = schema_of(&path).await;
+    let config = SqliteConfig::new(&path);
+    let e = config.open().await.map(|_| ()).unwrap_err();
+    assert!(matches!(e, SqliteError::Behind { version: 7 }), "{e:?}");
+    assert_eq!(schema_of(&path).await, before, "the refused open");
+    config.migrate().await.unwrap();
+    let store = config.open().await.unwrap();
+    assert_eq!(
+        (
+            scalar(&store, "SELECT version FROM schema_version").await,
+            scalar(&store, "SELECT floor FROM schema_version").await,
+        ),
+        (8, 5)
+    );
+    assert_eq!(store.signing_key_store().load().await.unwrap(), held);
+    store.close().await.unwrap();
+    let after = schema_of(&path).await;
+    assert!(before.iter().all(|made| after.contains(made)));
+    let mut conn = plain(&path).await;
+    for table in made_by(8..=8) {
+        let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(rows, i64::from(table == "everyones_generation"), "{table}");
+    }
+    conn.close().await.unwrap();
+}
+
+/// SQLite's extended result code for `sql` on `store`'s connection, or
+/// `None` when it ran.
+async fn code_of(store: &SqliteStore, sql: String) -> Option<String> {
+    let mut state = store.db.state.lock().await;
+    let conn = state.conn.as_mut().expect("the store is open");
+    let ran = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut *conn).await;
+    let e = ran.err()?;
+    let e = e.as_database_error().expect("SQLite refused it");
+    Some(e.code().expect("with a code").into_owned())
+}
+
+/// The receipts' table itself refuses a `NULL` in any column of the key, a
+/// target that is neither a person nor everyone, everyone with an issuer or a
+/// subject, and a second receipt under one key. The person whose issuer and
+/// subject are both empty is a target of their own beside everyone
+/// (ADR-0030 D140).
+#[tokio::test]
+async fn the_receipts_table_refuses_half_a_key() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let insert = |key: [&str; 5]| {
+        format!(
+            "INSERT INTO event_receipts \
+             (source, event_id, target_kind, issuer, subject, expires_s, expires_ns) \
+             VALUES ({}, 1, 0)",
+            key.join(", ")
+        )
+    };
+    let bob = ["x'aa'", "x'01'", "0", "x'bb'", "x'cc'"];
+    let nameless = ["x'aa'", "x'01'", "0", "x''", "x''"];
+    let everyone = ["x'aa'", "x'01'", "1", "x''", "x''"];
+    for key in [bob, nameless, everyone] {
+        assert_eq!(code_of(&store, insert(key)).await, None, "{key:?}");
+    }
+    // SQLITE_CONSTRAINT_PRIMARYKEY, _NOTNULL and _CHECK.
+    let (twice, null, check) = ("1555", "1299", "275");
+    for key in [bob, nameless, everyone] {
+        let got = code_of(&store, insert(key)).await;
+        assert_eq!(got.as_deref(), Some(twice), "{key:?}");
+        for column in 0..key.len() {
+            let mut key = key;
+            key[1] = "x'02'";
+            key[column] = "NULL";
+            let got = code_of(&store, insert(key)).await;
+            assert_eq!(got.as_deref(), Some(null), "{key:?}");
+        }
+    }
+    for key in [
+        ["x'aa'", "x'02'", "1", "x'bb'", "x''"],
+        ["x'aa'", "x'02'", "1", "x''", "x'cc'"],
+        ["x'aa'", "x'02'", "1", "x'bb'", "x'cc'"],
+        ["x'aa'", "x'02'", "2", "x''", "x''"],
+    ] {
+        let got = code_of(&store, insert(key)).await;
+        assert_eq!(got.as_deref(), Some(check), "{key:?}");
+    }
+    assert_eq!(
+        scalar(&store, "SELECT count(*) FROM event_receipts").await,
+        3
     );
     store.close().await.unwrap();
 }
@@ -2667,33 +2903,45 @@ async fn a_pending_key_or_person_that_does_not_decode_is_an_error_and_stays_held
     sql.close().await.unwrap();
 }
 
-/// The only function that gives the pending store a clock other than the
-/// machine's is compiled into janiform's own tests: every `fn` in the
-/// store's source whose signature names `Clock`, read whole however it is
-/// wrapped, is under `#[cfg(test)]`,
-/// there is one, and the constructor a host reaches,
-/// `SqliteStore::pending_store`, names none (ADR-0024 Q2: "a deployment
-/// never does so"). The store's fields are private to its module, so no
-/// code outside it, gated or not, builds one with a clock of its own.
+/// The only function that gives the pending store, or the workspace store, a
+/// clock other than the machine's is compiled into janiform's own tests:
+/// every `fn` in the store's source whose signature names `Clock`, read whole
+/// however it is wrapped, is under `#[cfg(test)]`,
+/// there is one, and the constructors a host reaches,
+/// `SqliteStore::pending_store` and `SqliteStore::workspace_store`, name none
+/// (ADR-0024 Q2: "a deployment never does so"). The stores' fields are
+/// private to their modules, so no code outside them, gated or not, builds
+/// one with a clock of its own.
 #[test]
 fn the_pending_store_s_clock_is_set_only_in_janiform_s_tests() {
-    let source = include_str!("pending.rs");
-    let fields: Vec<&str> = source
-        .lines()
-        .map(str::trim)
-        .skip_while(|l| *l != "pub struct SqlitePendingStore {")
-        .skip(1)
-        .take_while(|l| *l != "}")
-        .collect();
-    assert!(
-        fields.iter().any(|l| l.starts_with("clock:")),
-        "the store's fields, found: {fields:?}"
-    );
-    for line in fields {
-        assert!(!line.starts_with("pub"), "a field visible outside: {line}");
+    for (source, opening) in [
+        (
+            include_str!("pending.rs"),
+            "pub struct SqlitePendingStore {",
+        ),
+        (
+            include_str!("workspaces.rs"),
+            "pub struct SqliteWorkspaceStore {",
+        ),
+    ] {
+        let fields: Vec<&str> = source
+            .lines()
+            .map(str::trim)
+            .skip_while(|l| *l != opening)
+            .skip(1)
+            .take_while(|l| *l != "}")
+            .collect();
+        assert!(
+            fields.iter().any(|l| l.starts_with("clock:")),
+            "the store's fields, found: {fields:?}"
+        );
+        for line in fields {
+            assert!(!line.starts_with("pub"), "a field visible outside: {line}");
+        }
     }
     for (name, source, want) in [
         ("pending.rs", include_str!("pending.rs"), 1),
+        ("workspaces.rs", include_str!("workspaces.rs"), 1),
         ("sqlite.rs", include_str!("../sqlite.rs"), 0),
     ] {
         let lines: Vec<&str> = source.lines().map(str::trim).collect();

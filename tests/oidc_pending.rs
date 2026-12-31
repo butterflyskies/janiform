@@ -5,6 +5,7 @@ use axum::{body::Body, Router};
 use common::{
     audit::{self, Decide, Sink},
     fake_idp::FakeIdp,
+    trace::{install_all, CollectAll},
     Store,
 };
 use http::{header, Request, StatusCode};
@@ -36,6 +37,24 @@ impl Pending {
     }
 }
 
+fn authorization() -> PendingAuthorization {
+    PendingAuthorization {
+        request: AuthorizationRequest {
+            client_id: ClientId::new("client"),
+            redirect_uri: "https://client.test/cb".into(),
+            client_state: None,
+            code_challenge: "c".repeat(43),
+            resource: "https://app.test/mcp".into(),
+            scope: vec!["notes:read".into()],
+        },
+        server_issuer: "https://app.test/oauth".into(),
+        created: SystemTime::now(),
+        principal: None,
+        stale: false,
+        document: None,
+    }
+}
+
 fn failed() -> PendingStoreError {
     PendingStoreError::Backend(Box::new(std::io::Error::other("injected pending failure")))
 }
@@ -54,10 +73,10 @@ impl PendingStore for Pending {
                 return Err(failed());
             }
             let answer = self.memory.put(key, row, lifetime).await?;
-            if mode == 2 {
-                Err(failed())
-            } else {
-                Ok(answer)
+            match mode {
+                2 => Err(failed()),
+                3 => Ok(PendingPut::Exists),
+                _ => Ok(answer),
             }
         })
     }
@@ -68,10 +87,12 @@ impl PendingStore for Pending {
                 return Err(failed());
             }
             let answer = self.memory.take(key).await?;
-            if mode == 2 {
-                Err(failed())
-            } else {
-                Ok(answer)
+            match mode {
+                2 => Err(failed()),
+                3 => Ok(PendingTake::Taken(PendingRow::Authorization(
+                    authorization(),
+                ))),
+                _ => Ok(answer),
             }
         })
     }
@@ -185,6 +206,92 @@ async fn a_failed_put_never_sends_a_browser_on_and_records_one_error() {
             Some("pending_store")
         )]
     );
+}
+
+/// Every way the pending store can fail a sign-in logs one `warn` that names
+/// it, and never the store's own text (#354).
+#[tokio::test]
+async fn a_failed_pending_store_is_logged_at_login_and_callback() {
+    let put = "pending store failed holding a pending login";
+    let held = "a fresh pending login id is already held";
+    let take = "callback: pending store failed";
+    let wrong = "callback: the pending store answered an authorization";
+    for (put_mode, take_mode, message, operation) in [
+        (1, 0, put, Some("put")),
+        // The put committed, and its answer was lost.
+        (2, 0, put, Some("put")),
+        (3, 0, held, None),
+        (0, 1, take, Some("take")),
+        // The take committed, and its answer was lost.
+        (0, 2, take, Some("take")),
+        (0, 3, wrong, None),
+    ] {
+        let idp = FakeIdp::start().await;
+        let clock = clock();
+        let pending = Pending::new(clock.clone(), 1);
+        let events = CollectAll::default();
+        let _guard = install_all(&events);
+        let router = routes(
+            &idp,
+            pending.clone(),
+            clock,
+            Arc::new(Store::default()),
+            AuditMode::DiagnosticOnly,
+        )
+        .await;
+        let response = if take_mode == 0 {
+            pending.put_failure.store(put_mode, Ordering::SeqCst);
+            get(&router, "/login", None).await
+        } else {
+            let (callback, cookie) = started(&idp, &router).await;
+            pending.take_failure.store(take_mode, Ordering::SeqCst);
+            get(&router, &callback, Some(&cookie)).await
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let events = events.0.lock().unwrap();
+        let logged: Vec<_> = events
+            .iter()
+            .filter(|e| e["target"] == "janiform::oidc" && e["level"] == "WARN")
+            .map(|e| {
+                (
+                    e["message"].as_str(),
+                    e.get("operation").map(String::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(logged, [(message, operation)]);
+        assert!(
+            !format!("{events:?}").contains("injected"),
+            "the store's text was logged: {events:?}"
+        );
+    }
+}
+
+/// A host that rejects a failed audit write decides the status, after the
+/// warning is logged, so the warning names none.
+#[tokio::test]
+async fn a_failed_put_answers_the_hosts_status_when_its_audit_fails_too() {
+    let idp = FakeIdp::start().await;
+    let clock = clock();
+    let pending = Pending::new(clock.clone(), 1);
+    pending.put_failure.store(1, Ordering::SeqCst);
+    let events = CollectAll::default();
+    let _guard = install_all(&events);
+    let router = routes(
+        &idp,
+        pending,
+        clock,
+        Arc::new(Store::default()),
+        audit::required(
+            &Sink::failing_at(&[AuditPoint::Login]),
+            &Decide::new(OnFail::Reject(StatusCode::TOO_MANY_REQUESTS)),
+        ),
+    )
+    .await;
+    let response = get(&router, "/login", None).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let logged = events.with_message("pending store failed holding a pending login");
+    assert_eq!(logged.len(), 1);
 }
 
 #[tokio::test]

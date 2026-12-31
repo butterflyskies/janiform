@@ -19,3 +19,6 @@ design questions.
 [keycloak.md](keycloak.md) covers access tokens from Keycloak that
 janiform refuses with a 401. [outbound-tls.md](outbound-tls.md) covers
 hybrid key exchange on the TLS connections janiform opens.
+
+[Warnings and errors in the log](../log-messages.md) explains each line
+janiform logs at `WARN` or `ERROR`, for every deployment shape.

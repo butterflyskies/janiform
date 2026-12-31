@@ -396,7 +396,7 @@ pub const DEFAULT_KEY_RING_DEADLINE: Duration = Duration::from_secs(5 * 60);
 /// skew (D35 in the authorization server guide's
 /// [§ Decisions for review][guide-decisions]).
 ///
-/// [guide-decisions]: https://github.com/butterflyskies/janiform/blob/v0.1.0/docs/authorization-server.md#decisions-for-review
+/// [guide-decisions]: https://github.com/butterflyskies/janiform/blob/v0.1.1/docs/authorization-server.md#decisions-for-review
 pub const DEFAULT_ISSUANCE_RATE: u32 = 100;
 /// The default [`AuthorizationServerConfig::issuance_capacity`], `B`: 1,000
 /// token requests at once across the deployment, ten seconds of the
@@ -662,7 +662,7 @@ impl AuthorizationServerConfig {
     /// setting. While instances of both kinds share a store whose ring is
     /// still empty, select Ed25519 until every one is upgraded, or the first
     /// upgraded one to issue writes an ML-DSA key. The same holds for RS256
-    /// and a janiform that knows only Ed25519 and ML-DSA, 0.1.0 included
+    /// and a janiform that knows only Ed25519 and ML-DSA, 0.1.1 included
     /// (D124): upgrade every instance before selecting it.
     ///
     /// **An RS256 key is generated on tokio's blocking pool** (D125), so the

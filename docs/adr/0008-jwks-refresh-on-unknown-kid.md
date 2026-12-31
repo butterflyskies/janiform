@@ -79,10 +79,20 @@ loosen what a token has to pass.
   verified once more. If it still fails, the callback is refused as before,
   with 400 and `id_token_invalid`. No reason tag is added.
 - **A refetch is logged, not audited.** Each fetch attempt that does not panic
-  emits one `tracing` event, "signing key set refetched", at `info`, or at
-  `warn` when the fetch failed, with `outcome` (`replaced` or `failed`),
+  emits one `tracing` event: "signing key set refetched" at `info`, or
+  "signing key set could not be fetched" at `warn` when the fetch failed,
+  with `outcome` (`replaced` or `failed`),
   `keys_before` and `keys_after`. It never carries a key id: the `kid` that
-  triggered it is attacker-controlled. A failed fetch's error goes to `debug`.
+  triggered it is attacker-controlled. A failed fetch adds `error`: the HTTP
+  status, that the answer was not JSON or did not parse and where, or why the
+  request failed. It never quotes the answer. Two things the provider's side
+  chose can appear, and an operator needs both to see what is wrong:
+  - The key set's address, from the provider's discovery document, when the
+    request got no answer. It is there whole, with its query string.
+  - The names in its TLS certificate, when that is from a CA the host trusts
+    but is made out to other names. Only a holder of such a certificate can
+    put them there.
+
   A refetch is not an audit point: the audit points stay login, callback,
   logout and check.
 

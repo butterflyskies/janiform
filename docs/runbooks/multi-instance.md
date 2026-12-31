@@ -389,8 +389,8 @@ own, and keeps the bytes where it keeps the database's backups.
   refreshes; without the sessions, every person signs in once. An export
   holding the seeds lets its holder sign as the deployment: treat it as
   the key itself, and delete it when it is no longer needed.
-- **Before an upgrade from 0.1.0,** take an export with 0.1.0 and keep it.
-  The new version's exports are version 3, which 0.1.0 can't import, even
+- **Before an upgrade from 0.1.0 or 0.1.1,** take an export with it and keep
+  it. The new version's exports are version 3, which neither can import, even
   where no key is RS256. The export from before the upgrade holds nothing
   written after it: going back with it loses that.
 - **Each store is read in one consistent step,** in the order grants,
@@ -406,8 +406,8 @@ own, and keeps the bytes where it keeps the database's backups.
   whether the seeds are in, each section's count, and the body's length
   and SHA-256), then the body. A release reads every version up to its
   own and refuses a newer one: going back a release means an export that
-  release took. This release writes version 3, which 0.1.0 refuses. The digest
-  catches damage, not tampering: whoever can edit the file can compute it
+  release took. This release writes version 3, which 0.1.0 and 0.1.1 refuse.
+  The digest catches damage, not tampering: whoever can edit the file can compute it
   again.
 
 ### Restoring the store from a backup
@@ -738,8 +738,10 @@ entry is always written while it has live tokens.
   or, on any host, one that has never polled successfully: its
   refresher was never spawned, its runtime has no timer, or every poll
   since start-up has failed (#71, Decision 1).
-- An error-level count of list entries above 3 × (`I` × `T` + `B`): a
-  limit failed, which is a bug (D12a).
+- An error-level count of list entries above 3 × (`I` × `T` + `B`): the
+  instances' clocks differ, or a limit failed, which is a bug (D12a).
+  Clocks up to 60 s apart allow up to 129,000 at the defaults; see
+  "Revocation list" in [Numbers at the defaults](#numbers-at-the-defaults).
 
 ## Open in the design
 
