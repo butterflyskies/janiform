@@ -304,7 +304,7 @@ here weakens what a refusal, a forged logout or a full table may change.
 24. **Janiform installs no global `tracing` subscriber.** Audit events go to
     target `janiform::audit`, and the host's subscriber routes them
     (`docs/design.md`, "The audit boundary: permitted is not completed";
-    `docs/deployment.md`; `trace` in `src/oidc.rs`).
+    `docs/settings.md`; `trace` in `src/oidc.rs`).
 
 ### 2.5 Policy (ADR-0007)
 

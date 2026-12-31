@@ -6,8 +6,10 @@ New here? Start with the [README](../README.md).
   each click, what to mount, and the check in code.
 - [Set up a sign-in service on your own computer](sign-in-on-your-computer.md):
   Dex, with two people already in it, for building and testing.
-- [Running Janiform for real](deployment.md): stores, algorithms, outbound
-  TLS, policy changes, audit and certificate-bound tokens.
+- [Choosing your settings](choosing-settings.md): what to decide in your
+  code before other people use your app, and why you'd go either way.
+- [Settings and defaults](settings.md): tables of the stores, algorithms,
+  outbound TLS, policy, audit and certificate-binding settings.
 - [What is built](status.md): each part, built or planned.
 - [`docs/design.md`](design.md): what janiform is for, how the work
   divides between janiform and its host, and where it is headed.

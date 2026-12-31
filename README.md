@@ -38,7 +38,7 @@ one, to be two people at once. You don't need an account anywhere.
 - **Rules in one place.** Change who may do what, and the next click
   follows it. Nobody has to sign in again.
 - **Sign-in attempts and permission decisions you can send to
-  [your logs](docs/deployment.md).**
+  [your logs](docs/choosing-settings.md#where-should-audit-events-go).**
 
 If your app also has tools for AI assistants, they can use the same rules.
 
@@ -199,7 +199,7 @@ once that matters.
 | Know what happens on each click | [How a request is decided](docs/how-a-request-is-decided.md) |
 | Give an AI assistant tools in your app | [An MCP client calls `edit_note`](docs/how-a-request-is-decided.md#4-an-mcp-client-calls-edit_note) |
 | Share something with a group, and be sure each of them may see it | [Sharing with an audience](docs/sharing-with-an-audience.md) |
-| Put it in production, or run several copies | [Running Janiform for real](docs/deployment.md) |
+| Put it in production, or run several copies | [Choosing your settings](docs/choosing-settings.md) |
 | Give other apps and services their own access | [The authorization server](docs/authorization-server.md) |
 | Decide whether to trust it | [What is built](docs/status.md) and [the design decisions](docs/README.md) |
 
