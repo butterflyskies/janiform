@@ -67,7 +67,8 @@ impl SigningKeyStore for PostgresSigningKeyStore {
         let db = &self.db;
         Box::pin(async move {
             let text = serde_json::to_string(&ring)
-                .map_err(|_| key_error(super::backend("replace", Fail::Decode("the key ring"))))?;
+                .map_err(|e| sqlx::Error::Encode(Box::new(e)))
+                .map_err(|e| key_error(super::backend("replace", Fail::from(e))))?;
             let text = &text;
             let ring = &ring;
             db.transact("replace", Mode::Write, move |mut tx| async move {

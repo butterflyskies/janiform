@@ -841,7 +841,7 @@ pub enum SqliteCode {
     /// as the number after a stored one. The call wrote nothing, and no
     /// stored row is at fault.
     OutOfRange(&'static str),
-    /// The driver could not encode a value.
+    /// A value to be written could not be encoded.
     Encode,
     /// A transaction could not begin.
     BeginFailed,

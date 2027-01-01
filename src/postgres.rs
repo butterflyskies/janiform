@@ -983,7 +983,7 @@ pub enum PostgresCode {
     /// as the number after a stored one. The call wrote nothing, and no
     /// stored row is at fault.
     OutOfRange(&'static str),
-    /// The driver could not encode a value.
+    /// A value to be written could not be encoded.
     Encode,
     /// A transaction could not begin.
     BeginFailed,
@@ -2141,6 +2141,28 @@ mod tests {
             DEFAULT_POSTGRES_EXPORT_TIMEOUT
         );
         assert_eq!(DEFAULT_POSTGRES_EXPORT_TIMEOUT, Duration::from_secs(600));
+    }
+
+    /// A ring that can't be encoded, here for a key made before 1970, is the
+    /// call's own fault: its code says so, and blames no stored ring. It
+    /// fails before the store takes a connection, so no database is needed.
+    #[tokio::test]
+    async fn a_ring_that_cannot_be_encoded_is_not_called_undecodable() {
+        use crate::keys::{KeyState, SigningKey};
+        use crate::SigningKeyStore as _;
+        let config = PostgresConfig::new("postgres://u@db.test/jf?sslmode=disable");
+        let pool = config
+            .pool_options()
+            .connect_lazy_with(config.options().unwrap());
+        let keys = PostgresSigningKeyStore::new(config.db(Schema::new("jf").unwrap(), pool));
+        let t = std::time::SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+        let key = SigningKey::new([7; 32], t, KeyState::Current { since: t });
+        let ring = crate::KeyRing::checked(1, vec![key]).unwrap();
+        let e = keys.replace(0, ring).await.unwrap_err();
+        assert_eq!(
+            std::error::Error::source(&e).unwrap().to_string(),
+            "postgres store: replace failed: encode"
+        );
     }
 
     // ----- Against a real database (`pg_`) -----

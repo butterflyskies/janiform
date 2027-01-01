@@ -1273,6 +1273,25 @@ async fn a_ring_that_does_not_decode_is_an_error_never_the_empty_ring() {
     store.close().await.unwrap();
 }
 
+/// A ring that can't be encoded, here for a key made before 1970, is the
+/// call's own fault: its code says so, and blames no stored ring.
+#[tokio::test]
+async fn a_ring_that_cannot_be_encoded_is_not_called_undecodable() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let keys = store.signing_key_store();
+    let t = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+    let key = SigningKey::new([7; 32], t, KeyState::Current { since: t });
+    let ring = KeyRing::checked(1, vec![key]).unwrap();
+    let e = keys.replace(0, ring).await.unwrap_err();
+    assert_eq!(
+        std::error::Error::source(&e).unwrap().to_string(),
+        "sqlite store: replace failed: encode"
+    );
+    assert_eq!(keys.load().await.unwrap(), KeyRing::default());
+    store.close().await.unwrap();
+}
+
 /// A grant whose stored state is none of the three is the backend error
 /// at the step that reads it, never a `Pending` grant that activates
 /// (invariant 53), and the step changes nothing. The control is the same
