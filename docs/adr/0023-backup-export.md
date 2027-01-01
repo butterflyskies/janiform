@@ -694,8 +694,12 @@ name.
   whatever the scope says: the session store too when the sessions are left out. The first
   yes ends it.
 - **A yes is a refusal:** `ExportError::WorkspacesLeftOut`, recorded as
-  `Rejected` with the reason `workspaces_left_out`. A store that fails to answer
-  fails the export with the error that store already has.
+  `Rejected` with the reason `workspaces_left_out`.
+- **No answer fails the export:** `ExportError::WorkspaceCheck`, which names the
+  store and holds its error. It is not the variant of a failed read, since every
+  read succeeded. Nor is it a yes: nobody knows yet whether there are
+  workspaces. It is recorded as `Error`, with the same reason as a failed read
+  of that store.
 - **`ExportScope::without_workspaces()` goes ahead.** As with the seeds and the
   sessions (D101), it is a call that a reviewer finds by name. The stores are
   then not asked.

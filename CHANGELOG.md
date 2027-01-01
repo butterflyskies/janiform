@@ -17,6 +17,12 @@ release has to change.
   the rest. An app with no workspaces changes nothing.
 - `ExportError` has the new variant `WorkspacesLeftOut`, so a host's `match`
   on it needs an arm for it.
+- `ExportError` has the new variant `WorkspaceCheck` too, so a host's `match`
+  on it needs an arm for it (#387). It means that every read succeeded, and a
+  store then failed to say whether its database also holds workspaces. `store`
+  names the store, and `source` is that store's own error. Treat it as you
+  treat a store that failed its read. The audit record's reason is the same
+  for both.
 - If your app has a store that wraps one of janiform's, forward
   `holds_workspaces` to the inner store (#365). The compiler doesn't ask for
   it. Without it the wrapper answers no, and an export leaves the workspaces

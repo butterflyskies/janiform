@@ -37,15 +37,24 @@ pub const SENTINEL: &str = "SENTINEL-janiform-165-d0e3";
 #[error("host backend refused the call: {SENTINEL} (outer)")]
 pub struct Leak(#[source] LeakCause);
 
+/// [`LeakCause::code`] of every error made here.
+pub const LEAK_CODE: u32 = 48_213;
+
 /// The cause in [`Leak`]'s source chain.
 #[derive(Debug, thiserror::Error)]
 #[error("host backend cause: {detail}")]
 pub struct LeakCause {
     detail: &'static str,
+    /// Left out of the text, so only the error itself can answer it, and
+    /// not a copy of what it says.
+    pub code: u32,
 }
 
 fn leak() -> Leak {
-    Leak(LeakCause { detail: SENTINEL })
+    Leak(LeakCause {
+        detail: SENTINEL,
+        code: LEAK_CODE,
+    })
 }
 
 /// A grant store error carrying the sentinel.
