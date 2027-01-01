@@ -54,9 +54,9 @@
 //! this up, and [§ Request flows][guide-flows] walks each token flow step
 //! by step.
 //!
-//! [guide]: https://github.com/butterflyskies/janiform/blob/v0.1.1/docs/authorization-server.md
-//! [guide-host]: https://github.com/butterflyskies/janiform/blob/v0.1.1/docs/authorization-server.md#host-facing-surface
-//! [guide-flows]: https://github.com/butterflyskies/janiform/blob/v0.1.1/docs/authorization-server.md#request-flows
+//! [guide]: https://github.com/butterflyskies/janiform/blob/v0.2.0/docs/authorization-server.md
+//! [guide-host]: https://github.com/butterflyskies/janiform/blob/v0.2.0/docs/authorization-server.md#host-facing-surface
+//! [guide-flows]: https://github.com/butterflyskies/janiform/blob/v0.2.0/docs/authorization-server.md#request-flows
 //!
 //! # Platforms
 //!
@@ -72,8 +72,8 @@
 //! to D83 in full. D84 and later are recorded in [the ADRs][adrs],
 //! starting with ADR-0020, each under a heading `### Dn.`.
 //!
-//! [guide-decisions]: https://github.com/butterflyskies/janiform/blob/v0.1.1/docs/authorization-server.md#decisions-for-review
-//! [adrs]: https://github.com/butterflyskies/janiform/tree/v0.1.1/docs/adr
+//! [guide-decisions]: https://github.com/butterflyskies/janiform/blob/v0.2.0/docs/authorization-server.md#decisions-for-review
+//! [adrs]: https://github.com/butterflyskies/janiform/tree/v0.2.0/docs/adr
 
 use std::future::Future;
 use std::pin::Pin;

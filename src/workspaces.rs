@@ -96,9 +96,8 @@ pub enum WorkspaceStoreError {
 /// instance of the host.
 ///
 /// **Unfinished.** Expect breaking changes to everything behind the
-/// `workspaces` feature in 0.2.0, and maybe in later minor releases: this
-/// trait, its types and [`crate::workspace_store_contract`]. A patch release
-/// doesn't break them.
+/// `workspaces` feature in later minor releases: this trait, its types and
+/// [`crate::workspace_store_contract`]. A patch release doesn't break them.
 ///
 /// The rules every call keeps are these:
 ///

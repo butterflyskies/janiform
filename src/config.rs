@@ -413,7 +413,7 @@ pub const DEFAULT_KEY_RING_DEADLINE: Duration = Duration::from_secs(5 * 60);
 /// skew (D35 in the authorization server guide's
 /// [§ Decisions for review][guide-decisions]).
 ///
-/// [guide-decisions]: https://github.com/butterflyskies/janiform/blob/v0.1.1/docs/authorization-server.md#decisions-for-review
+/// [guide-decisions]: https://github.com/butterflyskies/janiform/blob/v0.2.0/docs/authorization-server.md#decisions-for-review
 pub const DEFAULT_ISSUANCE_RATE: u32 = 100;
 /// The default [`AuthorizationServerConfig::issuance_capacity`], `B`: 1,000
 /// token requests at once across the deployment, ten seconds of the

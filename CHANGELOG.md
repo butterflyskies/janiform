@@ -4,7 +4,7 @@ Changes to janiform's public API, newest first. Each release lists what it
 adds, and under **Breaks** what a host that built against the previous
 release has to change.
 
-## Unreleased
+## 0.2.0
 
 ### Breaks
 
@@ -20,6 +20,18 @@ release has to change.
   tables and changes nothing else, with the feature `workspaces` or without
   it. The floor stays at 5, so instances at 0.1.0 and 0.1.1 go on running
   beside the new ones, and you can roll back to them.
+- If your app keeps tables or indexes of its own in janiform's SQLite file or
+  Postgres schema, check their names before you migrate (#361). If one is
+  already called what version 8 calls a table or an index, `migrate` fails
+  and changes nothing, and this version is refused with `Behind`. Rename
+  yours first, or give janiform a file or schema of its own. The new tables
+  are `workspaces`, `workspace_members`, `workspace_rules`,
+  `workspace_blocks`, `workspace_yeses`, `workspace_invitations`,
+  `workspace_offers`, `workspace_history`, `attribute_generations`,
+  `everyones_generation`, `attribute_floors` and `event_receipts`. The
+  indexes are named in the list `V8` of each store's schema:
+  [SQLite](https://github.com/butterflyskies/janiform/blob/v0.2.0/src/sqlite/schema.rs),
+  [Postgres](https://github.com/butterflyskies/janiform/blob/v0.2.0/src/postgres/schema.rs).
 - `SigningAlgorithm` has the new variant `Rs256`, so a host's `match` on it
   needs an arm for it.
 - An export is written as format version 3, whichever keys it holds (ADR-0027

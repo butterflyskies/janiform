@@ -1,6 +1,7 @@
 # What is built
 
-Early: version `0.1.1` on crates.io, and the API may still change
+Early: this source is version `0.2.0`, what is published is on
+[crates.io](https://crates.io/crates/janiform), and the API may still change
 before `1.0.0`. Each part
 below is either built, meaning it is on `main` with its tests, or
 planned, meaning it is designed or tracked and does not exist on `main`.
