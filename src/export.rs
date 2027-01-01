@@ -579,16 +579,19 @@ impl Janiform {
     /// other.
     ///
     /// **Workspaces are never in an export** (ADR-0030). After the reads,
-    /// every store the handle holds is asked once whether its database
-    /// holds any ([`crate::GrantStore::holds_workspaces`] and the same
-    /// method of the other three), the session store also when the sessions
-    /// are left out. The first yes refuses the export, unless
+    /// the grant, key, session and policy stores the handle holds are each
+    /// asked once whether their database holds any
+    /// ([`crate::GrantStore::holds_workspaces`] and the same method of the
+    /// other three), the session store also when the sessions are left out.
+    /// The first yes refuses the export, unless
     /// [`ExportScope::without_workspaces`] was called: then no store is
     /// asked. Two things this can't catch:
     ///
     /// - a workspace made after the stores have answered;
-    /// - workspaces in a database that no store on this handle uses. If
-    ///   they are all an app keeps there, nothing can refuse.
+    /// - workspaces in a database that none of those four stores uses. If
+    ///   they are all an app keeps there, nothing can refuse. The pending
+    ///   store is not asked, so the same holds for a database that only it
+    ///   shares with them.
     ///
     /// On SQLite the reads hold the one connection, so every other call
     /// waits behind them: an export of a live instance is a short outage.

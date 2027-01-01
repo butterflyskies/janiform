@@ -1,4 +1,4 @@
-<!-- design-meta: status=proposed; last-updated=2026-12-31; phase=architecture -->
+<!-- design-meta: status=proposed; last-updated=2027-01-01; phase=architecture -->
 # ADR-0030: Workspaces, members and invitations
 
 ## Status
@@ -928,9 +928,11 @@ One pull request each:
   only by a rule are refused once their answer is too old. So is everyone, if a
   policy forbids on an attribute for every action.
 - Janiform starts to hold something about people that it didn't before: which
-  workspaces they are in, and the labels others gave them. Export (ADR-0023) has
-  to cover it, and an app needs a way to forget a person. Neither is designed
-  here.
+  workspaces they are in, and the labels others gave them. Export does not carry
+  it. When a store's database holds a workspace, a deleted one included, an
+  export is refused unless the caller asks to leave them out (ADR-0023, its
+  Amendment). Carrying them in an export is not designed yet, and neither is a
+  way for an app to forget a person.
 - The line in `docs/design.md` that tenant membership is a host fact becomes
   "unless the host uses workspaces".
 - The README promises none of this until it is built.

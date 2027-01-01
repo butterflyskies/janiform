@@ -66,8 +66,14 @@ handle's probes (`with_probes`) gate the replacements made through it.
 it yet. It keeps each member's and each blocked person's issuer and subject,
 the label someone gave them, and a history that stays after a workspace is
 deleted. An invitation is kept under the SHA-256 of its secret, never the
-secret. **`Janiform::export` does not carry any of this:** only a copy of the
-file does.
+secret. **`Janiform::export` carries none of this, and says so:** once the file
+holds a workspace, a deleted one included, an export fails with
+`ExportError::WorkspacesLeftOut`. Back the workspaces up with a copy of the file,
+taken with janiform stopped (below). To export the rest without them, call
+`ExportScope::without_workspaces()`. The app's own code may wrap a store: then
+the wrapper has to forward `holds_workspaces`, or the export leaves them out with
+no word. The same happens if the workspaces are in a file that holds none of the
+grant, key, session and policy stores.
 
 **One holder.** The open takes SQLite's exclusive lock and holds it
 until `close()`. A second janiform on the same file, the `sqlite3`
@@ -90,6 +96,12 @@ shell, or a backup tool that opens the file, is refused at its open
   an empty SQLite file or Postgres schema;
   [multi-instance.md](multi-instance.md#restoring-the-store-from-a-backup)
   has the restore, and the move to Postgres;
+- write an export so that a failure never costs you the last good one. Call
+  `export` first, before you touch any file. Write the bytes to a temporary
+  file beside the old backup. Replace the old one only after the write and the
+  close have both succeeded. An export that succeeds still does not mean that
+  the stores were read at the same instant: a write between two reads can be in
+  one part and not in another;
 - nothing in the host's process may open the file or its `-wal` while
   the store is open, not even to read a byte: closing any descriptor on
   the file drops every lock the process holds on it. A health probe
