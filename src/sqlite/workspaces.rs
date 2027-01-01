@@ -503,7 +503,7 @@ fn digest(row: &SqliteRow, i: usize) -> Result<Key, Fail> {
 fn end_of(now: SystemTime, lifetime: Duration) -> Result<(i64, i32), Fail> {
     let end = now
         .checked_add(lifetime)
-        .ok_or(Fail::Decode("a lifetime past the clock's range"))?;
+        .ok_or(Fail::OutOfRange("a lifetime"))?;
     Ok(split(end)?)
 }
 
@@ -1607,19 +1607,22 @@ async fn history(
     rows.iter().map(row_of).collect()
 }
 
+async fn everyones_generation(c: &mut SqliteConnection) -> Result<i64, Fail> {
+    sqlx::query_scalar("SELECT generation FROM everyones_generation WHERE id = 1")
+        .fetch_optional(&mut *c)
+        .await?
+        .ok_or(Fail::Decode(
+            "everyone's generation, whose row schema version 8 makes",
+        ))
+}
+
 async fn freshness(c: &mut SqliteConnection, who: Key) -> Result<AttributeFreshness, Fail> {
     let person: Option<i64> =
         sqlx::query_scalar("SELECT generation FROM attribute_generations WHERE person_h = $1")
             .bind(who)
             .fetch_optional(&mut *c)
             .await?;
-    let everyone: i64 =
-        sqlx::query_scalar("SELECT generation FROM everyones_generation WHERE id = 1")
-            .fetch_optional(&mut *c)
-            .await?
-            .ok_or(Fail::Decode(
-                "everyone's generation, whose row schema version 8 makes",
-            ))?;
+    let everyone = everyones_generation(c).await?;
     let floors =
         sqlx::query("SELECT attribute, revision FROM attribute_floors WHERE person_h = $1")
             .bind(who)
@@ -1712,7 +1715,11 @@ async fn on_event(
         }
     };
     if moved.rows_affected() != 1 {
-        return Err(Fail::Decode("a generation that can move up by one"));
+        // A row that is missing doesn't move either, and that is damage.
+        if let Target::Everyone = target {
+            everyones_generation(c).await?;
+        }
+        return Err(Fail::OutOfRange("a generation"));
     }
     Ok(AttributesChange::Applied)
 }

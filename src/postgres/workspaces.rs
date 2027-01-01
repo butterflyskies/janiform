@@ -646,7 +646,7 @@ fn digest(row: &PgRow, i: usize) -> Result<Key, Fail> {
 fn end_of(now: SystemTime, lifetime: Duration) -> Result<(i64, i32), Fail> {
     let end = now
         .checked_add(lifetime)
-        .ok_or(Fail::Decode("a lifetime past the clock's range"))?;
+        .ok_or(Fail::OutOfRange("a lifetime"))?;
     Ok(split(end)?)
 }
 
@@ -2114,7 +2114,7 @@ impl Call<'_> {
             .bind(last),
         };
         if moved.execute(&mut *self.c).await?.rows_affected() != 1 {
-            return Err(Fail::Decode("a generation that can move up by one"));
+            return Err(Fail::OutOfRange("a generation"));
         }
         self.sweep_receipts(now).await?;
         Ok(Commit(AttributesChange::Applied))

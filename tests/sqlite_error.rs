@@ -21,6 +21,7 @@ fn a_host_matches_sqlite_code_with_no_wildcard() {
             SqliteCode::RowNotFound => "row not found",
             SqliteCode::Decode => "decode",
             SqliteCode::Undecodable(_) => "undecodable",
+            SqliteCode::OutOfRange(_) => "out of range",
             SqliteCode::Encode => "encode",
             SqliteCode::BeginFailed => "begin failed",
             SqliteCode::Closed => "closed",

@@ -280,6 +280,11 @@ fn a_backend_code_is_typed_and_shown_as_before() {
             "decode an instant",
         ),
         (
+            crate::sql_encode::OutOfRange("an instant").into(),
+            SqliteCode::OutOfRange("an instant"),
+            "out of range: an instant",
+        ),
+        (
             sql(sqlx::Error::Encode("13".into())),
             SqliteCode::Encode,
             "encode",
@@ -1268,6 +1273,25 @@ async fn a_ring_that_does_not_decode_is_an_error_never_the_empty_ring() {
     store.close().await.unwrap();
 }
 
+/// A ring that can't be encoded, here for a key made before 1970, is the
+/// call's own fault: its code says so, and blames no stored ring.
+#[tokio::test]
+async fn a_ring_that_cannot_be_encoded_is_not_called_undecodable() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let keys = store.signing_key_store();
+    let t = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+    let key = SigningKey::new([7; 32], t, KeyState::Current { since: t });
+    let ring = KeyRing::checked(1, vec![key]).unwrap();
+    let e = keys.replace(0, ring).await.unwrap_err();
+    assert_eq!(
+        std::error::Error::source(&e).unwrap().to_string(),
+        "sqlite store: replace failed: encode"
+    );
+    assert_eq!(keys.load().await.unwrap(), KeyRing::default());
+    store.close().await.unwrap();
+}
+
 /// A grant whose stored state is none of the three is the backend error
 /// at the step that reads it, never a `Pending` grant that activates
 /// (invariant 53), and the step changes nothing. The control is the same
@@ -1381,6 +1405,60 @@ async fn a_negative_generation_is_an_error_at_issue_and_revoke() {
         -1,
         "the steps wrote nothing"
     );
+    store.close().await.unwrap();
+}
+
+/// A revocation, of a subject or of a token, whose next number is past what
+/// the file holds is refused as out of range and changes nothing: the stored
+/// number reads well, and the one after it can't be written.
+#[tokio::test]
+async fn a_number_past_the_last_one_is_out_of_range_not_undecodable() {
+    let dir = Scratch::new();
+    let store = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let grants = store.grant_store();
+    let issuer = IssuerId::new("https://idp.test");
+    let subject = SubjectId::new("grace");
+    let t = at(2_000_000_000);
+    let live = at(2_000_000_600);
+    grants.issue_service(&issuer, &subject, live).await.unwrap();
+    exec(
+        &store,
+        format!(
+            "UPDATE subjects SET generation = {max}; UPDATE revocation_counter SET last = {max}",
+            max = i64::MAX
+        ),
+    )
+    .await;
+    assert_eq!(
+        grants.issue_service(&issuer, &subject, live).await.unwrap(),
+        i64::MAX as u64
+    );
+    let source =
+        |e: &crate::GrantStoreError| std::error::Error::source(e).map(|s| s.to_string()).unwrap();
+
+    let e = grants
+        .revoke_subject(&issuer, &subject, t)
+        .await
+        .expect_err("a generation past the last one");
+    assert_eq!(
+        source(&e),
+        "sqlite store: revoke_subject failed: out of range: a count"
+    );
+    let e = grants
+        .revoke_token(&issuer, "jti", live, t)
+        .await
+        .expect_err("an entry numbered past the last one");
+    assert_eq!(
+        source(&e),
+        "sqlite store: revoke_token failed: out of range: a revocation counter"
+    );
+    for (sql, held) in [
+        ("SELECT generation FROM subjects", i64::MAX),
+        ("SELECT last FROM revocation_counter", i64::MAX),
+        ("SELECT count(*) FROM revocations", 0),
+    ] {
+        assert_eq!(scalar(&store, sql).await, held, "{sql}");
+    }
     store.close().await.unwrap();
 }
 
@@ -2103,7 +2181,7 @@ async fn a_policy_generation_at_its_maximum_refuses_the_next_replacement() {
     let source = std::error::Error::source(&e).map(|s| s.to_string());
     assert_eq!(
         source.as_deref(),
-        Some("sqlite store: replace failed: decode a policy generation past what a bigint holds"),
+        Some("sqlite store: replace failed: out of range: a policy generation"),
         "{e}"
     );
     assert_eq!(

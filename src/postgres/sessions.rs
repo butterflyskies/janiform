@@ -94,12 +94,12 @@ impl SessionStore for PostgresSessionStore {
     fn save(&self, rec: SessionRecord, now: SystemTime) -> BoxFut<'_, Result<(), StoreError>> {
         let db = &self.db;
         Box::pin(async move {
-            let undecodable = |e| session_error(super::backend("save", Fail::from(e)));
-            let row = encode::session_columns(&rec).map_err(undecodable)?;
+            let out_of_range = |e| session_error(super::backend("save", Fail::from(e)));
+            let row = encode::session_columns(&rec).map_err(out_of_range)?;
             let by = forgettable_by(now)
                 .map(encode::split)
                 .transpose()
-                .map_err(undecodable)?;
+                .map_err(out_of_range)?;
             let row = &row;
             db.transact("save", Mode::Write, move |mut tx| async move {
                 let got: Result<(), Fail> = async {

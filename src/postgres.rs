@@ -283,7 +283,7 @@ pub enum PostgresError {
     /// A statement, the connection or the pool failed. `code` is the
     /// SQLSTATE for an error the server reported (`SQLSTATE 40001`), or
     /// the kind of a client-side failure (`io ConnectionRefused`, `tls`,
-    /// `pool timed out`, `decode an instant`).
+    /// `pool timed out`, `decode an instant`, `out of range: a lifetime`).
     #[error("postgres store: {operation} failed: {code}")]
     Backend {
         /// The store operation, or `connect` or `migrate`.
@@ -906,6 +906,8 @@ pub(crate) enum Fail {
     Sql(sqlx::Error),
     /// A stored value could not be read back as what it should be.
     Decode(&'static str),
+    /// A value to be written is past what its column holds.
+    OutOfRange(&'static str),
     /// The attempt ran past the call timeout.
     TimedOut,
     /// The store refused the schema, with the error the host is answered.
@@ -921,6 +923,12 @@ impl From<sqlx::Error> for Fail {
 impl From<crate::sql_encode::Undecodable> for Fail {
     fn from(e: crate::sql_encode::Undecodable) -> Self {
         Fail::Decode(e.0)
+    }
+}
+
+impl From<crate::sql_encode::OutOfRange> for Fail {
+    fn from(e: crate::sql_encode::OutOfRange) -> Self {
+        Fail::OutOfRange(e.0)
     }
 }
 
@@ -941,7 +949,8 @@ impl Fail {
 /// server reported, or the kind of a failure on janiform's side of the
 /// connection. Never a value of the call, the URL or the server's
 /// message (invariant 54). Shown as `SQLSTATE 40001`, `io
-/// ConnectionRefused`, `pool timed out`, `decode an instant`.
+/// ConnectionRefused`, `pool timed out`, `decode an instant`, `out of
+/// range: a lifetime`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostgresCode {
     /// The server reported an error with this SQLSTATE (`40001`).
@@ -969,7 +978,12 @@ pub enum PostgresCode {
     /// A value the store holds could not be read as what it names (`an
     /// instant`, `a grant's state`).
     Undecodable(&'static str),
-    /// The driver could not encode a value.
+    /// A value to be written is past what the store can hold (`a lifetime`,
+    /// `a count`): one the call gave, or one worked out for the write, such
+    /// as the number after a stored one. The call wrote nothing, and no
+    /// stored row is at fault.
+    OutOfRange(&'static str),
+    /// A value to be written could not be encoded.
     Encode,
     /// A transaction could not begin.
     BeginFailed,
@@ -994,6 +1008,7 @@ impl std::fmt::Display for PostgresCode {
             PostgresCode::RowNotFound => f.write_str("row not found"),
             PostgresCode::Decode => f.write_str("decode"),
             PostgresCode::Undecodable(what) => write!(f, "decode {what}"),
+            PostgresCode::OutOfRange(what) => write!(f, "out of range: {what}"),
             PostgresCode::Encode => f.write_str("encode"),
             PostgresCode::BeginFailed => f.write_str("begin failed"),
             PostgresCode::TimedOut => f.write_str("timed out"),
@@ -1008,6 +1023,7 @@ fn backend(operation: &'static str, fail: Fail) -> PostgresError {
     let code = match fail {
         Fail::Refused(e) => return e,
         Fail::Decode(what) => PostgresCode::Undecodable(what),
+        Fail::OutOfRange(what) => PostgresCode::OutOfRange(what),
         Fail::TimedOut => PostgresCode::TimedOut,
         Fail::Sql(e) => match e {
             sqlx::Error::Database(e) => match e.code() {
@@ -2056,6 +2072,11 @@ mod tests {
                 "decode an instant",
             ),
             (
+                crate::sql_encode::OutOfRange("an instant").into(),
+                PostgresCode::OutOfRange("an instant"),
+                "out of range: an instant",
+            ),
+            (
                 Fail::Sql(sqlx::Error::PoolTimedOut),
                 PostgresCode::PoolTimedOut,
                 "pool timed out",
@@ -2120,6 +2141,28 @@ mod tests {
             DEFAULT_POSTGRES_EXPORT_TIMEOUT
         );
         assert_eq!(DEFAULT_POSTGRES_EXPORT_TIMEOUT, Duration::from_secs(600));
+    }
+
+    /// A ring that can't be encoded, here for a key made before 1970, is the
+    /// call's own fault: its code says so, and blames no stored ring. It
+    /// fails before the store takes a connection, so no database is needed.
+    #[tokio::test]
+    async fn a_ring_that_cannot_be_encoded_is_not_called_undecodable() {
+        use crate::keys::{KeyState, SigningKey};
+        use crate::SigningKeyStore as _;
+        let config = PostgresConfig::new("postgres://u@db.test/jf?sslmode=disable");
+        let pool = config
+            .pool_options()
+            .connect_lazy_with(config.options().unwrap());
+        let keys = PostgresSigningKeyStore::new(config.db(Schema::new("jf").unwrap(), pool));
+        let t = std::time::SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+        let key = SigningKey::new([7; 32], t, KeyState::Current { since: t });
+        let ring = crate::KeyRing::checked(1, vec![key]).unwrap();
+        let e = keys.replace(0, ring).await.unwrap_err();
+        assert_eq!(
+            std::error::Error::source(&e).unwrap().to_string(),
+            "postgres store: replace failed: encode"
+        );
     }
 
     // ----- Against a real database (`pg_`) -----

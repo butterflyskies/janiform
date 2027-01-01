@@ -204,7 +204,7 @@ async fn a_move_that_fails_leaves_no_receipt() {
         let e = sent.expect_err("a move past the last generation");
         let source = std::error::Error::source(&e).unwrap().to_string();
         assert!(
-            source.ends_with("failed: decode a generation that can move up by one"),
+            source.ends_with("failed: out of range: a generation"),
             "{source}"
         );
     }
@@ -221,12 +221,32 @@ async fn a_move_that_fails_leaves_no_receipt() {
     assert_eq!(sent.unwrap(), AttributesChange::Repeat);
     assert_eq!(both().await.0, (1 << 63) + 1);
     let sent = store.move_generation(bob(), event("x", Duration::MAX));
-    assert!(
-        sent.await.is_err(),
-        "a receipt that ends past the clock's range"
+    let e = sent
+        .await
+        .expect_err("a receipt that ends past the clock's range");
+    assert_eq!(
+        std::error::Error::source(&e).unwrap().to_string(),
+        "sqlite store: move_generation failed: out of range: a lifetime"
     );
     assert_eq!(scalar(&sql, held).await, 1);
     assert_eq!(both().await.0, (1 << 63) + 1);
+    sql.close().await.unwrap();
+}
+
+/// Everyone's generation with no row is a damaged file, not a generation past
+/// the last one, though neither moves.
+#[tokio::test]
+async fn a_missing_generation_is_undecodable_not_out_of_range() {
+    let dir = Scratch::new();
+    let sql = SqliteConfig::new(dir.file()).open().await.unwrap();
+    let store = sql.workspace_store();
+    exec(&sql, "DELETE FROM everyones_generation".to_owned()).await;
+    let e = store.move_everyones_generation(None).await.unwrap_err();
+    assert_eq!(
+        std::error::Error::source(&e).unwrap().to_string(),
+        "sqlite store: move_everyones_generation failed: decode everyone's generation, \
+         whose row schema version 8 makes"
+    );
     sql.close().await.unwrap();
 }
 
