@@ -182,5 +182,6 @@ lost` appears only where the app logs an error it was given.
 Errors name the operation and SQLite's extended result code (`sqlite code 13` is a full disk), never
 a value. `decode` and a name (`decode an instant`) means that something in
 the file could not be read, so look for a damaged row. `out of range` and
-a name (`out of range: a lifetime`) means that a value was too large to
-write: the file is not damaged, and the call wrote nothing.
+a name (`out of range: a lifetime`) means that a value to be written was
+past what the store can hold: the file is not damaged, and the call wrote
+nothing.
