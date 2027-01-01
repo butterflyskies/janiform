@@ -180,4 +180,7 @@ connection: every later call answers `Backend` with
 janiform's own log lines never carry the store's error, so `connection
 lost` appears only where the app logs an error it was given.
 Errors name the operation and SQLite's extended result code (`sqlite code 13` is a full disk), never
-a value.
+a value. `decode` and a name (`decode an instant`) means that something in
+the file could not be read, so look for a damaged row. `out of range` and
+a name (`out of range: a lifetime`) means that a value was too large to
+write: the file is not damaged, and the call wrote nothing.

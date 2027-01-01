@@ -317,9 +317,9 @@ async fn reserve(c: &mut SqliteConnection, n: usize) -> Result<i64, Fail> {
         .ok_or(Fail::Decode(
             "the revocation counter's row, which the open makes",
         ))?;
-    let next = last.checked_add(n).ok_or(Fail::Decode(
-        "a revocation counter past what an integer holds",
-    ))?;
+    let next = last
+        .checked_add(n)
+        .ok_or(Fail::OutOfRange("a revocation counter"))?;
     sqlx::query("UPDATE revocation_counter SET last = $1 WHERE id = 1")
         .bind(next)
         .execute(&mut *c)

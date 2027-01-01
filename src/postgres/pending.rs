@@ -173,7 +173,8 @@ impl PendingStore for PostgresPendingStore {
         let clock = self.clock();
         let cap = self.cap(key.kind());
         Box::pin(async move {
-            let put_ = Put::of(&row).map_err(|e| PendingStoreError::Backend(e.0.into()))?;
+            let put_ =
+                Put::of(&row).map_err(|e| pending_error(super::backend("put", Fail::from(e))))?;
             let put_ = &put_;
             call!(db, "put", |c| put(c, db, clock, key, put_, lifetime, cap))?
                 .map_err(|refused| PendingStoreError::Backend(refused.into()))
@@ -336,7 +337,7 @@ async fn put(
     }
     let expires_at: SystemTime = join(at.0, at.1)?
         .checked_add(lifetime)
-        .ok_or(Fail::Decode("a lifetime past the clock's range"))?;
+        .ok_or(Fail::OutOfRange("a lifetime"))?;
     let expires = split(expires_at)?;
     let found: Option<i32> =
         sqlx::query_scalar(db.sql("SELECT 1 FROM $S.pending WHERE kind = $1 AND key = $2"))

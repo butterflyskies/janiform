@@ -15,7 +15,7 @@ use crate::pending::{
 };
 use crate::principal::{ClientId, IssuerId, SubjectId};
 
-use super::{id_text, join_opt, split_opt, Undecodable};
+use super::{id_text, join_opt, split_opt, OutOfRange, Undecodable};
 
 /// What a `put` writes, worked out before the call takes a connection:
 /// the row's kind, the person and the stale mark the store reads, a
@@ -33,7 +33,7 @@ pub(crate) struct Put {
 impl Put {
     /// What `row` is written as; an error for a creation time past what
     /// the columns hold.
-    pub(crate) fn of(row: &PendingRow) -> Result<Self, Undecodable> {
+    pub(crate) fn of(row: &PendingRow) -> Result<Self, OutOfRange> {
         let (person, stale, created) = match row {
             PendingRow::Login(_) => (None, false, None),
             PendingRow::Authorization(a) => (a.principal.as_ref(), a.stale, Some(a.created)),

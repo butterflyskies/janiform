@@ -15,8 +15,8 @@
 //!
 //! Shared by the SQL stores, so it lives beside them rather than inside
 //! one: `lib.rs` compiles it under either SQL store's feature, `postgres`
-//! or `sqlite`. It needs no driver; a store turns [`Undecodable`] into its
-//! own error.
+//! or `sqlite`. It needs no driver; a store turns [`Undecodable`] and
+//! [`OutOfRange`] into its own error.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -30,11 +30,16 @@ pub(crate) mod pending;
 #[cfg(feature = "workspaces")]
 pub(crate) mod workspaces;
 
-/// A stored value could not be read back as what it should be, or a value
-/// could not be put in the shape a column holds. It names the value's
-/// kind, never the value (invariant 54).
+/// A stored value could not be read back as what it should be. It names
+/// the value's kind, never the value (invariant 54).
 #[derive(Debug)]
 pub(crate) struct Undecodable(pub(crate) &'static str);
+
+/// A value to be written is past what its column holds. No row holds it, so
+/// none is at fault. It names the value's kind, never the value
+/// (invariant 54).
+#[derive(Debug)]
+pub(crate) struct OutOfRange(pub(crate) &'static str);
 
 /// The person digest a session is kept with, from its issuer's and
 /// subject's bytes: the key the grant stores keep a principal's grants,
@@ -48,8 +53,8 @@ pub(crate) fn person_key(issuer: &[u8], subject: &[u8]) -> [u8; 32] {
 /// `t` as whole seconds since the epoch, rounded down, and the
 /// nanoseconds past them, `0..1_000_000_000`, so the pair compares as the
 /// instant does. An instant before the epoch has negative seconds.
-pub(crate) fn split(t: SystemTime) -> Result<(i64, i32), Undecodable> {
-    let too_far = || Undecodable("an instant past what a bigint of seconds holds");
+pub(crate) fn split(t: SystemTime) -> Result<(i64, i32), OutOfRange> {
+    let too_far = || OutOfRange("an instant");
     match t.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(d) => Ok((
             i64::try_from(d.as_secs()).map_err(|_| too_far())?,
@@ -85,7 +90,7 @@ pub(crate) fn join(secs: i64, nanos: i32) -> Result<SystemTime, Undecodable> {
 }
 
 /// An instant that may be never (`None`), as two nullable columns.
-pub(crate) fn split_opt(t: Option<SystemTime>) -> Result<(Option<i64>, Option<i32>), Undecodable> {
+pub(crate) fn split_opt(t: Option<SystemTime>) -> Result<(Option<i64>, Option<i32>), OutOfRange> {
     match t {
         None => Ok((None, None)),
         Some(t) => split(t).map(|(s, n)| (Some(s), Some(n))),
@@ -124,8 +129,8 @@ pub(crate) fn id_text(bytes: Vec<u8>) -> Result<String, Undecodable> {
 }
 
 /// A `u64` count kept in a `bigint`.
-pub(crate) fn count(n: u64) -> Result<i64, Undecodable> {
-    i64::try_from(n).map_err(|_| Undecodable("a count past what a bigint holds"))
+pub(crate) fn count(n: u64) -> Result<i64, OutOfRange> {
+    i64::try_from(n).map_err(|_| OutOfRange("a count"))
 }
 
 /// The `u64` [`count`] kept.
@@ -163,7 +168,7 @@ pub(crate) struct SessionColumns<'a> {
 }
 
 /// The columns `rec` is kept in.
-pub(crate) fn session_columns(rec: &SessionRecord) -> Result<SessionColumns<'_>, Undecodable> {
+pub(crate) fn session_columns(rec: &SessionRecord) -> Result<SessionColumns<'_>, OutOfRange> {
     Ok(SessionColumns {
         digest: rec.digest.as_bytes(),
         issuer: rec.issuer.as_str().as_bytes(),
@@ -213,10 +218,10 @@ pub(crate) fn digest(bytes: Vec<u8>, what: &'static str) -> Result<[u8; 32], Und
 /// The generation a policy replacement writes: one past the stored one,
 /// added here and bound, never computed by SQL (ADR-0019 D80), and refused
 /// past what a `bigint` holds rather than wrapped.
-pub(crate) fn next_policy_generation(stored: i64) -> Result<i64, Undecodable> {
+pub(crate) fn next_policy_generation(stored: i64) -> Result<i64, OutOfRange> {
     stored
         .checked_add(1)
-        .ok_or(Undecodable("a policy generation past what a bigint holds"))
+        .ok_or(OutOfRange("a policy generation"))
 }
 
 /// One handle's parsed copy of the stored policies, by the generation it

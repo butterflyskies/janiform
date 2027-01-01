@@ -161,7 +161,8 @@ impl PendingStore for SqlitePendingStore {
         let clock = &*self.clock;
         let cap = self.cap(key.kind());
         Box::pin(async move {
-            let put_ = Put::of(&row).map_err(|e| PendingStoreError::Backend(e.0.into()))?;
+            let put_ =
+                Put::of(&row).map_err(|e| pending_error(super::backend("put", Fail::from(e))))?;
             let put_ = &put_;
             call!(db, "put", |c| put(c, key, put_, lifetime, cap, clock.now()))?
                 .map_err(|refused| PendingStoreError::Backend(refused.into()))
@@ -287,7 +288,7 @@ async fn put(
     }
     let expires_at = now
         .checked_add(lifetime)
-        .ok_or(Fail::Decode("a lifetime past the clock's range"))?;
+        .ok_or(Fail::OutOfRange("a lifetime"))?;
     let expires = split(expires_at)?;
     let kind = kind_column(key.kind());
     let digest = key.digest().as_slice();

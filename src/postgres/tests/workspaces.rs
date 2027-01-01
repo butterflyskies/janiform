@@ -261,7 +261,7 @@ async fn pg_a_move_that_fails_leaves_no_receipt() {
         let e = sent.expect_err("a move past the last generation");
         let source = std::error::Error::source(&e).unwrap().to_string();
         assert!(
-            source.ends_with("failed: decode a generation that can move up by one"),
+            source.ends_with("failed: out of range: a generation"),
             "{source}"
         );
     }
@@ -277,9 +277,12 @@ async fn pg_a_move_that_fails_leaves_no_receipt() {
     assert_eq!(sent.unwrap(), AttributesChange::Repeat);
     assert_eq!(both(&site.store).await.0, (1 << 63) + 1);
     let sent = site.store.move_generation(bob(), event("x", Duration::MAX));
-    assert!(
-        sent.await.is_err(),
-        "a receipt that ends past the clock's range"
+    let e = sent
+        .await
+        .expect_err("a receipt that ends past the clock's range");
+    assert_eq!(
+        std::error::Error::source(&e).unwrap().to_string(),
+        "postgres store: move_generation failed: out of range: a lifetime"
     );
     assert_eq!(site.count("event_receipts").await, 1);
     assert_eq!(both(&site.store).await.0, (1 << 63) + 1);

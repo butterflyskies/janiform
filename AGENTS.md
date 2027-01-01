@@ -616,8 +616,9 @@ src/sql_encode.rs  the value shapes every SQL store shares (invariant 55):
                   a policy store's parsed copy (PolicyCache); a pending row's
                   columns and JSON fields (sql_encode/pending.rs); a workspace
                   store's keys and JSON, and a u64 that SQL can order and add to
-                  (sql_encode/workspaces.rs); Undecodable. Compiled
-                  under either SQL store's feature, `postgres` or `sqlite`
+                  (sql_encode/workspaces.rs); Undecodable, a stored value
+                  that can't be read, and OutOfRange, one that can't be
+                  written. Compiled under either SQL store's feature, `postgres` or `sqlite`
 src/sqlite.rs     the `sqlite` feature, on by default (#72, increment 6b; ADR-0019 D78):
                   SqliteConfig (path, deadlines; open, migrate), SqliteStore (one
                   connection, no pool; close), SqliteError, one BEGIN IMMEDIATE

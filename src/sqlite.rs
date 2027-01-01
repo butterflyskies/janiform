@@ -757,6 +757,8 @@ pub(crate) enum Fail {
     Sql(sqlx::Error),
     /// A stored value could not be read back as what it should be.
     Decode(&'static str),
+    /// A value to be written is past what its column holds.
+    OutOfRange(&'static str),
     /// The connection is gone.
     Gone(Gone),
 }
@@ -782,6 +784,12 @@ impl From<crate::sql_encode::Undecodable> for Fail {
     }
 }
 
+impl From<crate::sql_encode::OutOfRange> for Fail {
+    fn from(e: crate::sql_encode::OutOfRange) -> Self {
+        Fail::OutOfRange(e.0)
+    }
+}
+
 impl Fail {
     /// Whether the connection is lost after this failure (ADR-0019 D79):
     /// the driver's worker thread has ended, or SQLite answered an I/O or
@@ -801,7 +809,8 @@ impl Fail {
 /// What failed under a [`SqliteError::Backend`]: SQLite's extended result
 /// code, or the kind of a failure on janiform's side of it. Never a value
 /// of the call or SQLite's message (invariant 54). Shown as `sqlite code
-/// 13`, `io NotFound`, `connection lost`, `decode an instant`.
+/// 13`, `io NotFound`, `connection lost`, `decode an instant`, `out of
+/// range: a lifetime`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SqliteCode {
     /// SQLite answered this extended result code: 13 is `SQLITE_FULL`, and
@@ -827,6 +836,11 @@ pub enum SqliteCode {
     /// A value the store holds could not be read as what it names (`an
     /// instant`, `a grant's state`).
     Undecodable(&'static str),
+    /// A value to be written is past what the store can hold (`a lifetime`,
+    /// `a count`): one the call gave, or one worked out for the write, such
+    /// as the number after a stored one. The call wrote nothing, and no
+    /// stored row is at fault.
+    OutOfRange(&'static str),
     /// The driver could not encode a value.
     Encode,
     /// A transaction could not begin.
@@ -855,6 +869,7 @@ impl std::fmt::Display for SqliteCode {
             SqliteCode::RowNotFound => f.write_str("row not found"),
             SqliteCode::Decode => f.write_str("decode"),
             SqliteCode::Undecodable(what) => write!(f, "decode {what}"),
+            SqliteCode::OutOfRange(what) => write!(f, "out of range: {what}"),
             SqliteCode::Encode => f.write_str("encode"),
             SqliteCode::BeginFailed => f.write_str("begin failed"),
             SqliteCode::Closed => f.write_str("closed"),
@@ -870,6 +885,7 @@ impl std::fmt::Display for SqliteCode {
 fn backend(operation: &'static str, fail: Fail) -> SqliteError {
     let code = match fail {
         Fail::Decode(what) => SqliteCode::Undecodable(what),
+        Fail::OutOfRange(what) => SqliteCode::OutOfRange(what),
         Fail::Gone(Gone::Closed) => SqliteCode::Closed,
         Fail::Gone(Gone::Lost) => SqliteCode::ConnectionLost,
         Fail::Sql(e) => match e {
