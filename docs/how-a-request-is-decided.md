@@ -85,6 +85,7 @@ policy decides.
 |---|---|---|
 | [Browser sign-in](sign-in-diagrams.md) | `jf.routes().await?` under your auth path and `jf.layer()` around the router | A live session after OpenID Connect sign-in with PKCE (S256) |
 | [MCP resource server](adr/0010-bearer-resource-server-mode.md) | `rs.layer()` around the protected subtree and `rs.metadata()` at the root outside the guard | A signed JWT access token for this resource in the `Authorization: Bearer` header |
+| [Both on one path](adr/0010-bearer-resource-server-mode.md#amendment-a-layer-that-takes-a-token-or-a-session) | `rs.layer_or_session()?` around the protected subtree, `rs.metadata()` at the root outside the guard, and `jf.routes().await?` under your auth path | An access token as above, or, only with no `Authorization` header, a live session |
 
 For example, given a configured `Janiform` handle `jf` and your own
 Tower service `mcp_service`, mount the bearer endpoint like this:
@@ -114,6 +115,68 @@ On refusal, the guard's [challenge](adr/0011-resource-metadata-and-bearer-challe
 points clients to the metadata. If you set a required scope with
 `with_scope`, a valid token without it gets a 403. Tokens from Keycloak
 need [extra settings](runbooks/keycloak.md) before they are accepted.
+
+### A token or a session on one path
+
+`rs.layer()` takes tokens only. Use `rs.layer_or_session()?` when people in
+a browser and MCP clients call the same path. A request with an
+`Authorization` header is judged on that header alone, so a refused token
+never falls back to the cookie. A session is let in without the scope that
+`with_scope` requires, because that scope limits apps, not a person's own
+login.
+
+A browser sends the session cookie by itself, also for a page on a sibling
+domain, which `SameSite=Lax` lets through. The layer doesn't read the cookie
+when the request has an `Origin` other than your app's own, the origin of
+`redirect_url`. Don't serve your pages with `Referrer-Policy: no-referrer`:
+a browser then posts their forms with `Origin: null`, and a signed-in person
+gets a 401. `same-origin` works. Two things are left to your app:
+
+- **Never change anything on a `GET` or `HEAD`.** A link on any site sends
+  the cookie, usually with no `Origin`.
+- **Refuse a write that came by cookie and has no `Origin`.** The caller's
+  `session` is `Some` only when they came by cookie. Put this inside the
+  layer:
+
+```rust
+use axum::{extract::Request, middleware::Next, response::{IntoResponse, Response}};
+use http::{header::ORIGIN, StatusCode};
+use janiform::VerifiedPrincipal;
+
+async fn writes_name_their_origin(req: Request, next: Next) -> Response {
+    let by_cookie = req
+        .extensions()
+        .get::<VerifiedPrincipal>()
+        .is_some_and(|who| who.session.is_some());
+    if by_cookie && !req.method().is_safe() && !req.headers().contains_key(ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
+}
+```
+
+Defining the guard does nothing until you install it. The layer you add last
+runs first, so add them in this order:
+
+```rust
+use axum::{middleware::from_fn, Router};
+use janiform::require_principal;
+
+let guarded = Router::new()
+    .nest_service("/mcp", mcp_service)
+    .route_layer(from_fn(writes_name_their_origin)) // third: refuses the write
+    .route_layer(require_principal()); // second: refuses a request with no caller
+let app = Router::new()
+    .merge(rs.metadata())
+    .merge(guarded)
+    .layer(rs.layer_or_session()?); // first: finds out who is calling
+```
+
+Add `jf.routes().await?` as well, so people can log in. It goes where
+`redirect_url` points: `.nest("/auth", routes)` for `/auth/callback`, or
+`.merge(routes)` for `/callback`.
+
+### If janiform issues the tokens
 
 If janiform issues the tokens itself
 ([`with_authorization_server`](authorization-server.md#host-facing-surface)),

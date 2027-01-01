@@ -235,6 +235,7 @@ These are the most useful ones:
 | DEBUG `bearer token refused` | A request with an access token. It got a 401, a 403 for `scope`, or a 503 for `revocations_stale` | `reason`: see the table below |
 | DEBUG `multiple Authorization headers; ignoring all` | A request with more than one `Authorization` header. It counts as having no token | None |
 | DEBUG `session cookie names no stored session` | A request with a session cookie. The session was ended, or never existed here | None |
+| DEBUG `request from another origin; session cookie not read` | A request with no `Authorization` header, on a path under `layer_or_session()`. Its `Origin` is not the app's own, so it is answered as if nobody is signed in. If it came from the app's own form, check that the page isn't served with `Referrer-Policy: no-referrer` | None |
 | DEBUG `stored session expired` | A request with a session cookie. The person has to sign in again | None |
 | DEBUG `stored session is from another provider than the configured one` | A request with a session cookie. The app's provider setting changed since the person signed in, and they have to sign in again | None |
 | DEBUG `multiple cookies with one name; ignoring all` | A request whose browser sent the same cookie twice. It counts as having no cookie | `cookie` is the cookie's name |

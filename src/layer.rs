@@ -6,6 +6,7 @@ use std::task::{Context, Poll};
 
 use axum::extract::FromRequestParts;
 use axum::response::{IntoResponse, Response};
+use http::header::AUTHORIZATION;
 use http::request::Parts;
 use http::{Extensions, HeaderMap, Request};
 use tower::{Layer, Service};
@@ -13,6 +14,7 @@ use tower::{Layer, Service};
 use crate::bearer::Bearer;
 use crate::clock::Clock;
 use crate::cookie::single_cookie;
+use crate::oidc::is_foreign_origin;
 use crate::peer::PeerLeaf;
 use crate::principal::{IssuerId, SessionId, VerifiedPrincipal};
 use crate::resource::{Challenge, PrincipalRejection};
@@ -35,7 +37,7 @@ pub const SESSION_COOKIE: &str = "__Host-janiform_session";
 /// challenge: 401 when the token is missing or refused, 403 with
 /// `insufficient_scope` when a valid token lacks the scope (ADR-0011).
 ///
-/// It runs in one of two modes, chosen by how it is made:
+/// It runs in one of three modes, chosen by how it is made:
 ///
 /// - [`Janiform::layer`](crate::Janiform::layer): the session cookie must
 ///   map to a stored, unexpired session from the configured provider.
@@ -47,6 +49,10 @@ pub const SESSION_COOKIE: &str = "__Host-janiform_session";
 ///   whose [`PeerLeaf`](crate::PeerLeaf) extension, put there by the host
 ///   outside this layer, is that certificate (ADR-0026). No header is ever
 ///   read as proof of one.
+/// - [`ResourceServer::layer_or_session`](crate::ResourceServer::layer_or_session):
+///   a request with an `Authorization` header is judged as in bearer mode,
+///   and only one without is judged by its session cookie. A request it did
+///   not authenticate is answered with the resource's challenge.
 #[derive(Clone)]
 pub struct PrincipalLayer {
     source: PrincipalSource,
@@ -61,6 +67,20 @@ enum PrincipalSource {
     Sessions(Arc<dyn SessionStore>, IssuerId),
     /// The bearer access token, verified against the issuer's keys.
     Bearer(Arc<Bearer>),
+    /// The bearer access token when the request has an `Authorization`
+    /// header, whatever it holds; the session cookie only when it has none.
+    BearerOrSession(Arc<Bearer>, SessionSource),
+}
+
+/// The sessions a [`ResourceServer`](crate::ResourceServer) can also take,
+/// those of the [`Janiform`](crate::Janiform) that built it.
+#[derive(Clone)]
+pub(crate) struct SessionSource {
+    pub(crate) sessions: Arc<dyn SessionStore>,
+    /// Only a session from this provider counts.
+    pub(crate) provider: IssuerId,
+    /// The app's own origin: a cookie on a request from another is not read.
+    pub(crate) app_origin: String,
 }
 
 impl PrincipalLayer {
@@ -75,9 +95,20 @@ impl PrincipalLayer {
         }
     }
 
-    pub(crate) fn bearer(bearer: Bearer, clock: Arc<dyn Clock>) -> Self {
+    pub(crate) fn bearer(bearer: Arc<Bearer>, clock: Arc<dyn Clock>) -> Self {
         Self {
-            source: PrincipalSource::Bearer(Arc::new(bearer)),
+            source: PrincipalSource::Bearer(bearer),
+            clock,
+        }
+    }
+
+    pub(crate) fn bearer_or_session(
+        bearer: Arc<Bearer>,
+        session: SessionSource,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            source: PrincipalSource::BearerOrSession(bearer, session),
             clock,
         }
     }
@@ -86,7 +117,7 @@ impl PrincipalLayer {
     #[cfg(test)]
     pub(crate) fn validator(&self) -> Option<Arc<Bearer>> {
         match &self.source {
-            PrincipalSource::Bearer(b) => Some(b.clone()),
+            PrincipalSource::Bearer(b) | PrincipalSource::BearerOrSession(b, _) => Some(b.clone()),
             PrincipalSource::Sessions(..) => None,
         }
     }
@@ -143,20 +174,23 @@ where
                 PrincipalSource::Sessions(sessions, provider) => {
                     resolve(&**sessions, provider, &*clock, req.headers()).await
                 }
-                PrincipalSource::Bearer(bearer) => {
-                    // The host's proof for this connection, never a header
-                    // (ADR-0026).
-                    let peer = req.extensions().get::<PeerLeaf>();
-                    let outcome = bearer.principal(req.headers(), peer, &clock).await;
-                    // The token is janiform's to read and no one's to pass
-                    // on: the inner service gets the VerifiedPrincipal instead.
-                    req.headers_mut().remove(http::header::AUTHORIZATION);
-                    match outcome {
-                        Ok(principal) => Some(principal),
-                        Err(challenge) => {
-                            req.extensions_mut().insert(challenge);
-                            None
-                        }
+                PrincipalSource::Bearer(bearer) => by_bearer(bearer, &mut req, &clock).await,
+                PrincipalSource::BearerOrSession(bearer, session) => {
+                    // Whether the header is there, not what it holds: a
+                    // refused credential never falls back to the cookie,
+                    // also when a bearer layer further out removed it.
+                    let came_with_header = req.headers().contains_key(AUTHORIZATION)
+                        || req.extensions().get::<HeaderTaken>().is_some();
+                    let by_session = if came_with_header {
+                        None
+                    } else {
+                        session.resolve(&*clock, req.headers()).await
+                    };
+                    match by_session {
+                        Some(principal) => Some(principal),
+                        // With no `Authorization` header this finds no
+                        // token, and leaves the challenge that says so.
+                        None => by_bearer(bearer, &mut req, &clock).await,
                     }
                 }
             };
@@ -165,6 +199,48 @@ where
             }
             inner.call(req).await
         })
+    }
+}
+
+/// Marks a request whose `Authorization` header a bearer layer removed, so
+/// that a layer further in does not take it for one that came without.
+#[derive(Clone, Copy)]
+struct HeaderTaken;
+
+/// Judges the request by its `Authorization` header alone, and leaves the
+/// challenge to answer with when that yields no principal.
+async fn by_bearer<B>(
+    bearer: &Bearer,
+    req: &mut Request<B>,
+    clock: &Arc<dyn Clock>,
+) -> Option<VerifiedPrincipal> {
+    // The host's proof for this connection, never a header (ADR-0026).
+    let peer = req.extensions().get::<PeerLeaf>();
+    let outcome = bearer.principal(req.headers(), peer, clock).await;
+    // The token is janiform's to read and no one's to pass on: the inner
+    // service gets the VerifiedPrincipal instead.
+    if req.headers_mut().remove(AUTHORIZATION).is_some() {
+        req.extensions_mut().insert(HeaderTaken);
+    }
+    match outcome {
+        Ok(principal) => Some(principal),
+        Err(challenge) => {
+            req.extensions_mut().insert(challenge);
+            None
+        }
+    }
+}
+
+impl SessionSource {
+    /// The principal of the request's session cookie, which is not read when
+    /// the request comes from another origin than the app's own: a browser
+    /// sends the cookie for a page on a sibling domain too.
+    async fn resolve(&self, clock: &dyn Clock, headers: &HeaderMap) -> Option<VerifiedPrincipal> {
+        if is_foreign_origin(headers, &self.app_origin) {
+            tracing::debug!("request from another origin; session cookie not read");
+            return None;
+        }
+        resolve(&*self.sessions, &self.provider, clock, headers).await
     }
 }
 

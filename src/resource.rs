@@ -3,13 +3,19 @@
 //! resource (RFC 9728, section 3.1), and the
 //! `WWW-Authenticate` challenge its refusals carry.
 
+use std::sync::Arc;
+
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use http::{header, HeaderValue, StatusCode};
 use openidconnect::url::{Host, Position, Url};
 
-use crate::layer::PrincipalLayer;
-use crate::oidc::OidcError;
+use crate::bearer::Bearer;
+use crate::clock::Clock;
+use crate::layer::{PrincipalLayer, SessionSource};
+use crate::oidc::{app_origin, redirect_url, OidcError};
+use crate::principal::IssuerId;
+use crate::session::SessionStore;
 
 /// The well-known path of protected resource metadata (RFC 9728, section
 /// 3). A resource with a path has its metadata at this path followed by
@@ -99,6 +105,14 @@ impl ProtectedResource {
 #[derive(Clone)]
 pub struct ResourceServer {
     pub(crate) layer: PrincipalLayer,
+    pub(crate) bearer: Arc<Bearer>,
+    /// Whether the resource refuses a token bound to no certificate.
+    pub(crate) certificate_binding: bool,
+    // What `layer_or_session` reads sessions with: the handle's own.
+    pub(crate) sessions: Arc<dyn SessionStore>,
+    pub(crate) provider: IssuerId,
+    pub(crate) redirect_url: String,
+    pub(crate) clock: Arc<dyn Clock>,
     pub(crate) metadata: axum::Router,
     pub(crate) metadata_url: String,
 }
@@ -111,6 +125,117 @@ impl ResourceServer {
     /// challenge (ADR-0011).
     pub fn layer(&self) -> PrincipalLayer {
         self.layer.clone()
+    }
+
+    /// A principal layer for a path that both token clients and browsers
+    /// call. A request with an `Authorization` header is authenticated by
+    /// that header alone, and only a request with none by its session
+    /// cookie. A session is let in **without the resource's required
+    /// scope** ([`ProtectedResource::with_scope`]): the scope limits what an
+    /// app was granted, and a person's own login is not such a grant.
+    /// [`ResourceServer::layer`] still takes tokens only.
+    ///
+    /// - **With an `Authorization` header**, whatever it holds, the request
+    ///   is judged and answered exactly as under [`ResourceServer::layer`].
+    ///   An empty, doubled, unreadable or non-`Bearer` header yields no
+    ///   principal, and a refused token never falls back to the cookie.
+    ///   Inside another bearer layer, which has removed the header, such a
+    ///   request yields no principal: mount one layer per path.
+    /// - **Without one**, the session cookie is judged as under
+    ///   [`Janiform::layer`](crate::Janiform::layer), with the sessions,
+    ///   provider and clock of the [`Janiform`](crate::Janiform) that built
+    ///   this resource server. The cookie is not read when the request has
+    ///   an `Origin` other than the app's own, which is the origin of
+    ///   [`ProviderConfig::redirect_url`](crate::ProviderConfig::redirect_url);
+    ///   `null` is another origin, and is what a browser sends with a form
+    ///   on the app's own page under `Referrer-Policy: no-referrer`, so
+    ///   serve pages with `same-origin` instead.
+    /// - **Without one and with no live session**, the answer is the
+    ///   challenge for a missing token, with no `error`.
+    ///
+    /// Like the others, the layer never rejects, and it removes the
+    /// `Authorization` header before the inner service runs (ADR-0010).
+    ///
+    /// # Cross-site requests
+    ///
+    /// A browser sends the session cookie by itself, and `SameSite=Lax`
+    /// does not stop every request another site can cause. Two duties are
+    /// left to the host:
+    ///
+    /// - **A `GET` or `HEAD` must not change anything.** A link on any site
+    ///   sends the cookie, usually with no `Origin`.
+    /// - **Refuse a write that came by cookie and has no `Origin`.** The
+    ///   layer lets a missing `Origin` through, since a browser sends none
+    ///   on an ordinary `GET`. The principal's
+    ///   [`session`](crate::Principal::session) is `Some` only for a caller
+    ///   who came by cookie. A write that came by token needs no such check.
+    ///
+    /// ```
+    /// # use std::convert::Infallible;
+    /// # use axum::{body::Body, Router};
+    /// use axum::extract::Request;
+    /// use axum::middleware::{from_fn, Next};
+    /// use axum::response::{IntoResponse, Response};
+    /// use http::{header::ORIGIN, StatusCode};
+    /// use janiform::{require_principal, ProtectedResource, VerifiedPrincipal};
+    ///
+    /// async fn writes_name_their_origin(req: Request, next: Next) -> Response {
+    ///     let by_cookie = req
+    ///         .extensions()
+    ///         .get::<VerifiedPrincipal>()
+    ///         .is_some_and(|who| who.session.is_some());
+    ///     if by_cookie && !req.method().is_safe() && !req.headers().contains_key(ORIGIN) {
+    ///         return StatusCode::FORBIDDEN.into_response();
+    ///     }
+    ///     next.run(req).await
+    /// }
+    ///
+    /// # async fn host(jf: &janiform::Janiform) -> Result<Router, janiform::OidcError> {
+    /// # let mcp = tower::service_fn(|_: Request<Body>| async {
+    /// #     Ok::<_, Infallible>(Response::new(Body::empty()))
+    /// # });
+    /// let rs = jf
+    ///     .resource_server(&ProtectedResource::new("https://app.example.com/mcp"))
+    ///     .await?;
+    /// let guarded = Router::new()
+    ///     .nest_service("/mcp", mcp)
+    ///     .route_layer(from_fn(writes_name_their_origin))
+    ///     .route_layer(require_principal());
+    /// Ok(Router::new()
+    ///     .merge(rs.metadata())
+    ///     .merge(guarded)
+    ///     .layer(rs.layer_or_session()?)) // last, so it runs first
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`OidcError::CertificateBindingRequired`] when the resource has
+    /// [`ProtectedResource::require_certificate_binding`]: a cookie is bound
+    /// to no certificate, so it would defeat that rule.
+    /// [`OidcError::InvalidUrl`] when the redirect URL is not a URL, or has
+    /// no origin to compare `Origin` with.
+    pub fn layer_or_session(&self) -> Result<PrincipalLayer, OidcError> {
+        if self.certificate_binding {
+            return Err(OidcError::CertificateBindingRequired);
+        }
+        let redirect_url = redirect_url(&self.redirect_url)?;
+        if !redirect_url.url().origin().is_tuple() {
+            return Err(OidcError::InvalidUrl {
+                field: "redirect_url",
+                reason: "it has no origin to compare a request's `Origin` with".into(),
+            });
+        }
+        let session = SessionSource {
+            sessions: self.sessions.clone(),
+            provider: self.provider.clone(),
+            app_origin: app_origin(&redirect_url),
+        };
+        Ok(PrincipalLayer::bearer_or_session(
+            self.bearer.clone(),
+            session,
+            self.clock.clone(),
+        ))
     }
 
     /// The router that serves this resource's metadata, with `GET`, at the
@@ -434,11 +559,12 @@ pub(crate) struct Challenge {
 /// [`require_principal`](crate::require_principal), so the two cannot
 /// drift (ADR-0009).
 ///
-/// From the cookie layer it is a bare 401. From a bearer layer it carries
-/// the resource's `WWW-Authenticate` challenge: 401 when there was no
-/// token or it was refused, 403 with `error="insufficient_scope"` when a
-/// valid token lacks the required scope (ADR-0011). With janiform's own
-/// authorization server, a bearer layer whose revocation list is stale
+/// From the cookie layer it is a bare 401. From a bearer layer, or one from
+/// [`ResourceServer::layer_or_session`], it carries the resource's
+/// `WWW-Authenticate` challenge: 401 when there was no token or it was
+/// refused, 403 with `error="insufficient_scope"` when a valid token lacks
+/// the required scope (ADR-0011). With janiform's own authorization server,
+/// a bearer layer whose revocation list is stale
 /// under fail-closed answers 503 with no challenge (invariant 47). It never
 /// has a body.
 #[derive(Clone, Debug)]

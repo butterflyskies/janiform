@@ -148,6 +148,13 @@ pub enum OidcError {
         /// Why it was rejected.
         reason: String,
     },
+    /// The resource accepts only tokens bound to a client certificate
+    /// ([`ProtectedResource::require_certificate_binding`](crate::ProtectedResource::require_certificate_binding)),
+    /// so it has no layer that also takes a session cookie, which is bound
+    /// to none
+    /// ([`ResourceServer::layer_or_session`](crate::ResourceServer::layer_or_session)).
+    #[error("the resource requires certificate-bound tokens, and a session cookie is not bound")]
+    CertificateBindingRequired,
 }
 
 /// The one discovery field janiform reads beyond OpenID Connect Discovery
@@ -399,11 +406,7 @@ impl Oidc {
         consent_routes: Arc<ConsentRoutes>,
     ) -> Result<Arc<Self>, OidcError> {
         let issuer_url = issuer_url(provider)?;
-        let redirect_url =
-            RedirectUrl::new(provider.redirect_url.clone()).map_err(|e| OidcError::InvalidUrl {
-                field: "redirect_url",
-                reason: e.to_string(),
-            })?;
+        let redirect_url = redirect_url(&provider.redirect_url)?;
         let http = provider_client(provider, &issuer_url)?;
         let loaded_at = clock.monotonic();
         let metadata = discover(issuer_url, &http).await?;
@@ -417,7 +420,7 @@ impl Oidc {
         if !supports_s256(methods) {
             return Err(OidcError::PkceS256Unsupported);
         }
-        let app_origin = redirect_url.url().origin().ascii_serialization();
+        let app_origin = app_origin(&redirect_url);
         let auth_time_claim = AuthTimeClaim::of(metadata.claims_supported());
         let keys = Keys::new(
             metadata.jwks_uri().clone(),
@@ -586,6 +589,29 @@ fn known_code(code: &CoreErrorResponseType) -> &str {
 pub(crate) fn random_token() -> String {
     let bytes: [u8; 32] = rand::random();
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// The configured redirect URL, parsed.
+pub(crate) fn redirect_url(url: &str) -> Result<RedirectUrl, OidcError> {
+    RedirectUrl::new(url.to_string()).map_err(|e| OidcError::InvalidUrl {
+        field: "redirect_url",
+        reason: e.to_string(),
+    })
+}
+
+/// The app's own origin, that of its redirect URL, as a browser writes it in
+/// `Origin`. A URL with no scheme, host and port to name gives `null`.
+pub(crate) fn app_origin(redirect_url: &RedirectUrl) -> String {
+    redirect_url.url().origin().ascii_serialization()
+}
+
+/// Whether the request says that it comes from another origin than
+/// `app_origin`. `null` is another origin. A request with no `Origin` says
+/// nothing, and is not foreign.
+pub(crate) fn is_foreign_origin(headers: &HeaderMap, app_origin: &str) -> bool {
+    headers
+        .get(header::ORIGIN)
+        .is_some_and(|origin| origin.as_bytes() != app_origin.as_bytes())
 }
 
 /// A host-bound cookie (ADR-0005): `__Host-` named by its callers,
@@ -1036,13 +1062,11 @@ async fn logout(State(oidc): State<Arc<Oidc>>, headers: HeaderMap) -> Response {
     // A browser names the page that sent a POST in `Origin`. A logout posted
     // from another origin (a sibling domain is same-site, so its POST still
     // carries the session cookie) is a forgery, and nothing changes.
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        if origin.as_bytes() != oidc.app_origin.as_bytes() {
-            let decision = oidc
-                .audit(AuditPoint::Logout, Outcome::Rejected("cross_origin"), None)
-                .await;
-            return overrule(decision, StatusCode::FORBIDDEN.into_response());
-        }
+    if is_foreign_origin(&headers, &oidc.app_origin) {
+        let decision = oidc
+            .audit(AuditPoint::Logout, Outcome::Rejected("cross_origin"), None)
+            .await;
+        return overrule(decision, StatusCode::FORBIDDEN.into_response());
     }
     // Without a session cookie there is nothing to end. Do not clear
     // cookies either: a forged cross-site POST arrives without the

@@ -43,11 +43,12 @@ pub struct App {
     pub clock: Arc<ManualClock>,
 }
 
-/// The host's session store: in memory, counting saves, and able to fail
-/// saves, loads and revocations with [`sentinel::session_error`].
+/// The host's session store: in memory, counting loads and saves, and able
+/// to fail saves, loads and revocations with [`sentinel::session_error`].
 #[derive(Default)]
 pub struct Store {
     inner: MemorySessionStore,
+    loads: AtomicUsize,
     saves: AtomicUsize,
     fail_saves: AtomicBool,
     fail_loads: AtomicBool,
@@ -55,6 +56,11 @@ pub struct Store {
 }
 
 impl Store {
+    /// How many times a session has been looked up, failed lookups included.
+    pub fn loads(&self) -> usize {
+        self.loads.load(Ordering::SeqCst)
+    }
+
     /// How many sessions have been saved.
     pub fn saves(&self) -> usize {
         self.saves.load(Ordering::SeqCst)
@@ -78,6 +84,7 @@ impl Store {
 
 impl SessionStore for Store {
     fn load(&self, digest: SessionDigest) -> BoxFut<'_, Result<Option<SessionRecord>, StoreError>> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
         if self.fail_loads.load(Ordering::SeqCst) {
             return Box::pin(async { Err(sentinel::session_error()) });
         }

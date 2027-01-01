@@ -484,6 +484,19 @@ See ADR-0026 for rollout, refresh and replay ordering.
     `tests/bearer_challenge.rs`, `tests/bearer_challenge_model.rs`,
     `tests/resource_metadata.rs`).
 
+**One layer takes a token or a session, and only by name** (ADR-0010's
+amendment). `ResourceServer::layer_or_session` judges a request that has an
+`Authorization` header, whatever it holds, exactly as 34 to 36 say, and never
+reads its cookie, also when a bearer layer further out removed that header
+(`HeaderTaken`). Only with no such header does it read the session cookie,
+as `Janiform::layer` does, and not when `Origin` is other than the app's own
+(`is_foreign_origin` in `src/oidc.rs`, which logout uses too). With no such
+header and no live session the answer is the challenge for a missing token.
+A session is not asked for the required scope, and a resource that requires
+certificate binding has no such layer. Never let a refused token fall back
+to the cookie, and never make `ResourceServer::layer` take one
+(`src/layer.rs`; `tests/token_or_session.rs`).
+
 A bearer caller carries the scopes its token grants
 (`VerifiedPrincipal::scopes`, ADR-0015's amendment), and the required scope
 is looked up in that same set, so the two cannot disagree. They belong to
@@ -522,7 +535,8 @@ src/session.rs    SessionStore trait (keyed by SessionDigest, never the id; ADR-
 src/sign_in.rs    SignInSettings (secret redacted in Debug) and its check(mode), which
                   gives a SignIn (Config, ProtectedResource, RoutesAt) or a
                   SignInSettingsError; SignInMode, SignInSetting, DEFAULT_SESSION_TTL (ADR-0031)
-src/layer.rs      PrincipalLayer/PrincipalService (session or bearer source), SESSION_COOKIE,
+src/layer.rs      PrincipalLayer/PrincipalService (session or bearer source, or
+                  bearer then session), SESSION_COOKIE,
                   VerifiedPrincipal extractor (PrincipalRejection), require_principal():
                   RequirePrincipalLayer/RequirePrincipalService (ADR-0009)
 src/bearer.rs     Bearer: the Authorization header, access-token checks in order, the

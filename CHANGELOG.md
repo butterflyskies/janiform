@@ -27,6 +27,9 @@ release has to change.
   read. 0.1.0 and 0.1.1 refuse version 3, so upgrade whatever imports the
   exports before what writes them. Going back to one of them needs an export
   it took itself, which has nothing written since.
+- `OidcError` has the new variant `CertificateBindingRequired` (#376), so a
+  host's `match` on it needs an arm for it. Only
+  `ResourceServer::layer_or_session` returns it.
 
 ### Added
 
@@ -44,6 +47,15 @@ release has to change.
     else, janiform's `Secure` cookies would keep everyone from signing in.
   - A session lasts 8 hours (`DEFAULT_SESSION_TTL`) unless the app says
     otherwise.
+- `ResourceServer::layer_or_session` gives a layer for a path that both
+  browsers and token clients call (#376; ADR-0010's amendment). A request
+  with an `Authorization` header is judged on that header alone, and a
+  refused token never falls back to the cookie. Only with no such header is
+  the session cookie read, and not when `Origin` is another than your app's
+  own. A session is let in without the resource's required scope. Your app
+  must change nothing on a `GET`, and refuse a write that came by cookie with
+  no `Origin`: the method's docs have the guard. `ResourceServer::layer` still
+  takes tokens only.
 - With the features `workspaces` and `sqlite`, `SqliteStore::workspace_store`
   gives a `SqliteWorkspaceStore`, which keeps workspaces in the file with
   everything else (#361). `Janiform::export` doesn't carry them yet.

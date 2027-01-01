@@ -33,6 +33,10 @@ the extractor is `VerifiedPrincipal`; `Principal` is no longer an
 extractor. Where this ADR names the `Principal` extractor or extension,
 read `VerifiedPrincipal`. The decision is unchanged.
 
+Amended for janiform#376: `ResourceServer::layer_or_session` takes a token or
+a session on the same path. See "Amendment: a layer that takes a token or a
+session", below. `layer()` still takes tokens only.
+
 ## Context
 Janiform's layer authenticates a request by its session cookie, which the
 OpenID Connect callback set after a browser signed in (ADR-0005). That
@@ -208,7 +212,9 @@ Two facts shaped the choices below.
   would then be authenticated by whichever credential it carried, and a
   host serving an MCP endpoint could not say "tokens only". The MCP
   specification forbids accepting other tokens. A host that wants both
-  mounts both layers, each on its own subtree.
+  mounts both layers, each on its own subtree. (For a host that serves both
+  on one path, see the amendment below. It is asked for by name, so "tokens
+  only" stays what `layer()` says.)
 - **A placeholder session id for a bearer principal**, keeping
   `Principal.session` a `SessionId`. A host could then revoke or log that
   value as if it named a session. `Option` makes the absence explicit, at
@@ -295,3 +301,101 @@ Two facts shaped the choices below.
   Each property's test lists the mutants it was seen to catch. The tests
   mint their own tokens with the controlled provider in
   `tests/common/fake_idp.rs`, and need no running server.
+
+## Amendment: a layer that takes a token or a session
+An app that serves people in a browser and MCP clients on the same path
+cannot give each layer its own subtree. It had to write the rule that picks
+the credential, and that rule is security code: written wrong, a refused
+token falls back to the browser's cookie.
+
+What was rejected above is one layer that takes either credential by
+default. `ResourceServer::layer_or_session` is a separate method with its own
+name. `layer()` is unchanged, so a host that mounts it still says "tokens
+only".
+
+### The rule
+1. **A request with an `Authorization` header is judged on that header
+   alone**, exactly as under `layer()`: the same checks, the same principal
+   and the same answer, 403 for a missing scope and 503 for a stale
+   revocation list included. What counts is that the header is there, not
+   what it holds. An empty value, another scheme, two headers, or bytes that
+   are not text all mean no principal. The cookie is not read. That also
+   holds inside another bearer layer, which has already removed the header:
+   it marks the request, and this layer then answers as for a missing token.
+2. **A request with no such header is judged on its session cookie**, as
+   under `Janiform::layer()`, with the session store, provider and clock of
+   the `Janiform` that built the resource server. But when it has an `Origin`
+   header that is not the app's own origin, the cookie is not read.
+3. **With no `Authorization` header and no live session**, the request gets
+   the challenge for a missing token, which has no `error`. That holds for no
+   credential at all, for an expired or unknown cookie, and for a foreign
+   `Origin`. No token was presented, so none was invalid.
+
+The `Authorization` header is removed before the inner service runs, and a
+principal or challenge left by a layer further out is dropped, as under
+`layer()`. The layer never rejects and is not an audit point (ADR-0001).
+
+### A required scope is not asked of a session
+A scope limits what a person let an app do for them. A person's own login is
+not such a grant, so a session is let in where the resource requires a
+scope. The caller then has no scopes: `VerifiedPrincipal::scopes` is `None`.
+What the person may do is decided by `check()`, as in cookie mode. A host
+that must have the scope on every request mounts `layer()`.
+
+### A resource that requires bound tokens has no such layer
+A session cookie is bound to no certificate. Letting one in would defeat
+`require_certificate_binding()`, so `layer_or_session()` then fails with
+`OidcError::CertificateBindingRequired`.
+
+### Cross-site requests
+A browser sends the session cookie by itself, and does not do that with a
+bearer token. So a page of another site can try to act as the person, which
+`layer()` does not have to consider.
+
+The cookie is `SameSite=Lax` (ADR-0005). That leaves two cases open:
+
+- **A sibling domain is the same site.** `SameSite` looks at the registrable
+  domain, not the origin, so a request from `https://blog.example.com` to
+  `https://app.example.com` carries the cookie, a `POST` included
+  ([OWASP, Cross-Site Request Forgery Prevention][owasp-csrf]).
+- **A link from any site carries it too.** `Lax` lets the cookie through on
+  a top-level navigation with a safe method, such as a `GET`.
+
+[owasp-csrf]: https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html
+
+The layer closes the first where the browser names the page's origin. The
+app's own origin is that of `ProviderConfig::redirect_url`, and the
+comparison is the one logout makes (ADR-0005): scheme, host and port, as a
+string. `Origin: null` is foreign, since a page can arrange to send it. A
+redirect URL with no such origin, such as one with an app's own scheme,
+makes `layer_or_session()` fail with `OidcError::InvalidUrl`.
+
+A missing `Origin` still lets the cookie be read, because a browser sends
+none on an ordinary `GET` (Fetch, "append a request `Origin` header"). Two
+duties are left to the host:
+
+- **A `GET` or `HEAD` changes nothing.** A cross-site link is a `GET` with
+  the cookie and usually no `Origin`, so the layer cannot tell it apart.
+- **A write authenticated by the cookie names its origin.** The host refuses
+  one with no `Origin`. `session` on the principal is `Some` only for a
+  caller who came by cookie, so a guard inside the layer can tell. The
+  example is on `ResourceServer::layer_or_session`. A write authenticated by
+  a token needs no such check.
+
+An app whose pages are on another origin than its redirect URL cannot use
+the cookie through this layer from those pages.
+
+### Alternatives considered
+- **A documented recipe instead of a method.** Every app with one path for
+  both would copy the rule, and a wrong copy fails open.
+- **Refuse a missing `Origin` in the layer.** It would sign people out of
+  every ordinary page load. The layer could look at the method, but only the
+  host knows which of its requests write.
+- **Ask a session for the required scope.** No session has one, so the
+  method would do nothing on such a resource.
+
+### Tests
+`tests/token_or_session.rs` has a test for each rule above and a generated
+one: over random lists of `Authorization` headers and session cookies, and
+an `Origin` or none, the caller and the answer are the ones the rule names.
+Its module doc lists the mutants it was seen to catch.

@@ -1113,7 +1113,9 @@ impl Janiform {
     /// `nbf`, it names a `sub`, and, when the resource requires a scope,
     /// its `scope` grants it. The principal is that `sub` and the
     /// configured issuer, with no session. The token is never passed on,
-    /// and the session cookie and the query string are never read.
+    /// and the session cookie and the query string are never read. For a
+    /// path that browsers call too, [`ResourceServer::layer_or_session`]
+    /// gives a layer that also takes a session.
     ///
     /// The provider's keys are fetched here, again for a token whose key id
     /// they lack, and again by the first request once they are
@@ -1207,6 +1209,7 @@ impl Janiform {
         resource: &ProtectedResource,
     ) -> Result<ResourceServer, OidcError> {
         let checked = resource::check_resource(resource.resource())?;
+        let certificate_binding = resource.requires_certificate_binding();
         if let Some(scope) = resource.scope() {
             resource::check_scope(scope)?;
         }
@@ -1270,8 +1273,15 @@ impl Janiform {
                 (bearer, document)
             }
         };
+        let bearer = Arc::new(bearer);
         Ok(ResourceServer {
-            layer: PrincipalLayer::bearer(bearer, self.clock.clone()),
+            layer: PrincipalLayer::bearer(bearer.clone(), self.clock.clone()),
+            bearer,
+            certificate_binding,
+            sessions: self.sessions.clone(),
+            provider: IssuerId::new(self.config.provider.issuer_url.clone()),
+            redirect_url: self.config.provider.redirect_url.clone(),
+            clock: self.clock.clone(),
             metadata: resource::metadata_router(&checked, document),
             metadata_url: checked.metadata_url,
         })
