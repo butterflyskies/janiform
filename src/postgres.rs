@@ -1294,6 +1294,19 @@ impl Db {
         self.run(operation, mode, bounds, body).await
     }
 
+    /// Whether the schema holds a workspace, deleted ones included: a
+    /// deleted workspace keeps its row (ADR-0030). The table is there in
+    /// every build, with the feature `workspaces` or without it.
+    pub(crate) async fn holds_workspaces(&self) -> Result<bool, PostgresError> {
+        self.transact("holds_workspaces", Mode::Write, move |mut tx| async move {
+            let found = sqlx::query_scalar(self.sql("SELECT EXISTS (SELECT 1 FROM $S.workspaces)"))
+                .fetch_one(&mut *tx)
+                .await;
+            (tx, found.map_err(Fail::Sql))
+        })
+        .await
+    }
+
     /// [`Db::transact`] under `bounds`.
     async fn run<T, F, Fut>(
         &self,

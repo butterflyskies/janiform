@@ -1843,4 +1843,8 @@ impl GrantStore for SqliteGrantStore {
             call!(db, transact_whole, "import", |c| import(c, export, now))
         })
     }
+
+    fn holds_workspaces(&self) -> BoxFut<'_, Result<bool, GrantStoreError>> {
+        Box::pin(async move { self.db.holds_workspaces().await.map_err(grant_error) })
+    }
 }

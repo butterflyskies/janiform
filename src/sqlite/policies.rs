@@ -125,4 +125,8 @@ impl PolicyStore for SqlitePolicyStore {
             .map_err(policy_error)
         })
     }
+
+    fn holds_workspaces(&self) -> BoxFut<'_, Result<bool, PolicyStoreError>> {
+        Box::pin(async move { self.db.holds_workspaces().await.map_err(policy_error) })
+    }
 }

@@ -95,4 +95,8 @@ impl SigningKeyStore for SqliteSigningKeyStore {
             .map_err(key_error)
         })
     }
+
+    fn holds_workspaces(&self) -> BoxFut<'_, Result<bool, KeyStoreError>> {
+        Box::pin(async move { self.db.holds_workspaces().await.map_err(key_error) })
+    }
 }
