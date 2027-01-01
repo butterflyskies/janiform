@@ -51,7 +51,9 @@
 //!   (53); so does a call whose backend is terminated, or whose future is
 //!   dropped, after its first write (53);
 //! - a call that is a deadlock's victim is run again, and succeeds;
-//! - `subjects` and `consents` keep no person's id in the clear.
+//! - `subjects` and `consents` keep no person's id in the clear;
+//! - a value too large to write has the code `OutOfRange`, and a stored row
+//!   that can't be read `Undecodable`.
 //!
 //! Each case gets a schema of its own, `jf_test_` and 16 random hex
 //! digits, made by `migrate` or a store's first connect; the schemas are
@@ -71,13 +73,13 @@ use std::time::{Duration, SystemTime};
 use janiform::{
     grant_store_contract, pending_store_contract, policy_store_contract, session_store_contract,
     signing_key_store_contract, AuthorizationRequest, ClientId, CodePut, CodeRecord, CodeTake,
-    ContractCaps, ContractRun, ContractStores, GrantActivation, GrantId, GrantStore, InstanceId,
-    IssuanceBucket, IssuanceLimit, IssuanceShare, IssuerId, PendingAuthorization, PendingBind,
-    PendingContractCaps, PendingKey, PendingKind, PendingLogin, PendingMark, PendingPrincipal,
-    PendingPut, PendingRow, PendingSecret, PendingStore, PendingTake, Policies, PolicyStore,
-    PolicyStoreError, PostgresConfig, PostgresError, Principal, RefreshIssue, RefreshRotation,
-    ReplaceError, SessionDigest, SessionId, SessionRecord, SessionStore, SigningKeyStore,
-    SubjectId, TokenDigest,
+    ContractCaps, ContractRun, ContractStores, GrantActivation, GrantExport, GrantId, GrantStore,
+    InstanceId, IssuanceBucket, IssuanceLimit, IssuanceShare, IssuerId, PendingAuthorization,
+    PendingBind, PendingContractCaps, PendingKey, PendingKind, PendingLogin, PendingMark,
+    PendingPrincipal, PendingPut, PendingRow, PendingSecret, PendingStore, PendingTake, Policies,
+    PolicyStore, PolicyStoreError, PostgresCode, PostgresConfig, PostgresError, Principal,
+    RefreshIssue, RefreshRotation, ReplaceError, SessionDigest, SessionId, SessionRecord,
+    SessionStore, SigningKeyStore, SubjectDigest, SubjectGeneration, SubjectId, TokenDigest,
 };
 
 #[path = "common/give_way.rs"]
@@ -2135,4 +2137,67 @@ async fn the_workspace_contract_passes_whatever_the_session_defaults() {
     );
     let got = janiform::workspace_store_contract(|| open_workspaces(url.clone())).await;
     assert_eq!(got, Ok(ContractRun { not_run: vec![] }));
+}
+
+// ----- A value that can't be written, and one that can't be read -----
+
+/// The operation and the code of a store's error, reached as a host reaches
+/// them: by the source of the trait's error.
+fn code_of(e: &(dyn std::error::Error + 'static)) -> (&'static str, PostgresCode) {
+    let source = e.source().and_then(|s| s.downcast_ref());
+    match source.expect("the source is the store's own error") {
+        PostgresError::Backend { operation, code } => (*operation, code.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A value the store is given and can't hold is out of range, and a stored
+/// value it can't read is undecodable, so a host sends its operator after a
+/// damaged row only where there is one.
+#[tokio::test]
+async fn a_value_too_large_to_write_is_told_from_a_damaged_row() {
+    use sqlx::Connection as _;
+    let url = url();
+    let schema = fresh_schema();
+    let config = PostgresConfig::new(&url)
+        .with_schema(&schema)
+        .with_max_connections(1);
+    config.migrate().await.unwrap();
+    let key = PendingKey::of(PendingKind::Login, "state");
+
+    let pending = config.pending_store().await.unwrap();
+    let put = pending.put(key, pending_login("a"), Duration::MAX).await;
+    let e = put.unwrap_err();
+    assert_eq!(code_of(&e), ("put", PostgresCode::OutOfRange("a lifetime")));
+    let e = std::error::Error::source(&e).unwrap().to_string();
+    assert_eq!(e, "postgres store: put failed: out of range: a lifetime");
+
+    let export = GrantExport {
+        subjects: vec![SubjectGeneration {
+            digest: SubjectDigest::of(&IssuerId::new("https://idp.test"), &SubjectId::new("a")),
+            generation: u64::MAX,
+            live_until: None,
+        }],
+        ..GrantExport::default()
+    };
+    let grants = config.grant_store().await.unwrap();
+    let e = grants.import(export, at(2_000_000_000)).await.unwrap_err();
+    assert_eq!(code_of(&e), ("import", PostgresCode::OutOfRange("a count")));
+
+    let put = pending.put(key, pending_login("a"), LIFETIME).await;
+    assert_eq!(
+        put.unwrap(),
+        PendingPut::Created,
+        "the refused put held nothing"
+    );
+    let mut side = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".pending SET fields = '{{}}'"
+    )))
+    .execute(&mut side)
+    .await
+    .unwrap();
+    let e = pending.take(key).await.unwrap_err();
+    let damaged = PostgresCode::Undecodable("a pending login's fields");
+    assert_eq!(code_of(&e), ("take", damaged));
 }

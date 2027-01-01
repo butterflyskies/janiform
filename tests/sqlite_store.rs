@@ -42,7 +42,9 @@
 //!   left alone; one newer above its floor is opened; one holding
 //!   janiform tables and no version is refused (ADR-0021 D91);
 //! - ids are kept as `BLOB`s, and `subjects` and `consents` keep no id in
-//!   the clear.
+//!   the clear;
+//! - a value too large to write has the code `OutOfRange`, and a stored row
+//!   that can't be read `Undecodable`.
 //!
 //! The cases that need the crate's insides (the pragmas read back, no
 //! bare `BEGIN`, the structural guard, the deadline, a full disk) are in
@@ -61,12 +63,12 @@ use std::time::{Duration, Instant, SystemTime};
 use janiform::{
     grant_store_contract, pending_store_contract, policy_store_contract, session_store_contract,
     signing_key_store_contract, Action, AuthorizationRequest, ClientId, CodePut, CodeRecord,
-    ContractCaps, ContractRun, ContractStores, Decision, Facts, GrantStore, IssuerId, KeyRing,
-    PendingAuthorization, PendingContractCaps, PendingKey, PendingKind, PendingLogin,
+    ContractCaps, ContractRun, ContractStores, Decision, Facts, GrantExport, GrantStore, IssuerId,
+    KeyRing, PendingAuthorization, PendingContractCaps, PendingKey, PendingKind, PendingLogin,
     PendingPrincipal, PendingPut, PendingRow, PendingSecret, PendingStore, Policies, PolicyStore,
     PolicyStoreError, Principal, Probe, ReplaceError, Resource, SessionDigest, SessionId,
-    SessionRecord, SessionStore, SigningKeyStore, SqliteConfig, SqliteError, SqliteStore,
-    SubjectId, TokenDigest, SQLITE_SCHEMA_VERSION,
+    SessionRecord, SessionStore, SigningKeyStore, SqliteCode, SqliteConfig, SqliteError,
+    SqliteStore, SubjectDigest, SubjectGeneration, SubjectId, TokenDigest, SQLITE_SCHEMA_VERSION,
 };
 use sqlx::ConnectOptions as _;
 
@@ -1616,4 +1618,69 @@ async fn the_sqlite_grant_store_drops_a_give_way_with_no_number_first() {
         two(&config.open().await.expect("open the file again"))
     })
     .await;
+}
+
+// ----- A value that can't be written, and one that can't be read -----
+
+/// The operation and the code of a store's error, reached as a host reaches
+/// them: by the source of the trait's error.
+fn code_of(e: &(dyn std::error::Error + 'static)) -> (&'static str, SqliteCode) {
+    let source = e.source().and_then(|s| s.downcast_ref());
+    match source.expect("the source is the store's own error") {
+        SqliteError::Backend { operation, code } => (*operation, code.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A value the store is given and can't hold is out of range, and a stored
+/// value it can't read is undecodable, so a host sends its operator after a
+/// damaged row only where there is one.
+#[tokio::test]
+async fn a_value_too_large_to_write_is_told_from_a_damaged_row() {
+    let dir = Scratch::new();
+    let path = dir.file();
+    let config = SqliteConfig::new(&path);
+    let store = config.open().await.unwrap();
+    let login = || {
+        PendingRow::Login(PendingLogin {
+            nonce: PendingSecret::new("a-nonce"),
+            verifier: PendingSecret::new("a-verifier"),
+            authorization: None,
+        })
+    };
+    let key = PendingKey::of(PendingKind::Login, "state");
+
+    let pending = store.pending_store();
+    let e = pending.put(key, login(), Duration::MAX).await.unwrap_err();
+    assert_eq!(code_of(&e), ("put", SqliteCode::OutOfRange("a lifetime")));
+    let e = std::error::Error::source(&e).unwrap().to_string();
+    assert_eq!(e, "sqlite store: put failed: out of range: a lifetime");
+
+    let export = GrantExport {
+        subjects: vec![SubjectGeneration {
+            digest: SubjectDigest::of(&IssuerId::new(ISSUER), &SubjectId::new(SUBJECT)),
+            generation: u64::MAX,
+            live_until: None,
+        }],
+        ..GrantExport::default()
+    };
+    let now = at(2_000_000_000);
+    let e = store.grant_store().import(export, now).await.unwrap_err();
+    assert_eq!(code_of(&e), ("import", SqliteCode::OutOfRange("a count")));
+
+    let hour = Duration::from_secs(3_600);
+    let put = pending.put(key, login(), hour).await.unwrap();
+    assert_eq!(put, PendingPut::Created, "the refused put held nothing");
+    store.close().await.unwrap();
+    let mut conn = outside(&path).await;
+    sqlx::query("UPDATE pending SET fields = '{}'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::Connection::close(conn).await.unwrap();
+    let store = config.open().await.unwrap();
+    let e = store.pending_store().take(key).await.unwrap_err();
+    let damaged = SqliteCode::Undecodable("a pending login's fields");
+    assert_eq!(code_of(&e), ("take", damaged));
+    store.close().await.unwrap();
 }
