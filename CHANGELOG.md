@@ -17,20 +17,26 @@ release has to change.
   the rest. An app with no workspaces changes nothing.
 - `ExportError` has the new variant `WorkspacesLeftOut`, so a host's `match`
   on it needs an arm for it.
+- `ExportError` has the new variant `WorkspaceCheck` too, so a host's `match`
+  on it needs an arm for it (#387). It means that every read succeeded, and a
+  store then failed to say whether its database also holds workspaces. `store`
+  names the store, and `source` is that store's own error. Treat it as you
+  treat a store that failed its read. The audit record's reason is the same
+  for both.
 - If your app has a store that wraps one of janiform's, forward
   `holds_workspaces` to the inner store (#365). The compiler doesn't ask for
   it. Without it the wrapper answers no, and an export leaves the workspaces
   out with no word.
 - `SqliteCode` and `PostgresCode` each have the new variant `OutOfRange`, so a
   host's `match` on either needs an arm for it (#364). It means that a value
-  was too large to write, such as a lifetime that ends past what the clock can
-  hold, and it is shown as `out of range: a lifetime`. Until now that was
-  `Undecodable`, shown as `decode a lifetime past the clock's range`, which
-  sent you looking for a damaged row. `Undecodable` now always means that
-  something the store holds could not be read. If you match on it, or on the
-  text, for a value your app gave, match on `OutOfRange`. A key ring that
-  can't be encoded, as one with a key made before 1970, was `Undecodable` too
-  and is now `Encode`.
+  to be written is past what the store can hold, such as a lifetime that ends
+  later than the clock can say, and it is shown as `out of range: a lifetime`.
+  Until now that was `Undecodable`, shown as `decode a lifetime past the
+  clock's range`, which sent you looking for a damaged row. `Undecodable` now
+  always means that something the store holds could not be read. If you match
+  on it, or on the text, for a value your app gave, match on `OutOfRange`. A
+  key ring that can't be encoded, as one with a key made before 1970, was
+  `Undecodable` too and is now `Encode`.
 
 ### Added
 

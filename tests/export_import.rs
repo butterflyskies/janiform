@@ -31,8 +31,10 @@
 //!   `Imported` inside; each record names the act, the actor and the
 //!   export's contents (ADR-0020 D85);
 //! - a workspace made while the stores are read refuses the export, since
-//!   the stores are asked after the last read; a store that can't say
-//!   whether its database holds any fails the export with its own variant;
+//!   the stores are asked after the last read; a store that was read and
+//!   can't say whether its database holds any fails the export as
+//!   `WorkspaceCheck`, naming the store and holding its error, and one that
+//!   fails its read does so with its own variant;
 //!   the refusal is audited and its record holds no contents; with
 //!   `without_workspaces` no store is asked. Each rule's mutant fails its
 //!   test: asked before the reads, or asked with `without_workspaces` too,
@@ -47,6 +49,7 @@
 
 mod common;
 
+use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,15 +62,18 @@ use common::export::{
 };
 use common::policy;
 use common::refresh::{clients, refresh, tokens, WEB, WEB_CB};
-use common::sentinel::{SentinelGrantStore, SentinelKeyStore, SentinelPolicyStore};
+use common::sentinel::{
+    LeakCause, SentinelGrantStore, SentinelKeyStore, SentinelPolicyStore, LEAK_CODE,
+};
 use common::token::MCP;
 use common::trace::{install, Collect};
 use janiform::{
     ActorEvidence, AuditMode, AuditOutcome, AuditPoint, BoxFut, ClientId, Clock, CodeRecord,
     CompareAndSet, Decision, DecodeError, Export, ExportError, ExportScope, ExportSection, Facts,
-    ImportError, IssuerId, KeyRing, KeyStoreError, MemoryPolicyStore, MemorySigningKeyStore,
-    OnFail, PartialCause, Policies, PolicyStore, PolicyStoreError, Probe, SessionDigest,
-    SigningKeyCounts, SigningKeyStore, SubjectDigest, SubjectId, TokenDigest,
+    GrantStoreError, ImportError, IssuerId, KeyRing, KeyStoreError, MemoryPolicyStore,
+    MemorySigningKeyStore, OnFail, PartialCause, Policies, PolicyStore, PolicyStoreError, Probe,
+    SessionDigest, SigningKeyCounts, SigningKeyStore, StoreError, SubjectDigest, SubjectId,
+    TokenDigest,
 };
 use serde_json::json;
 
@@ -1239,9 +1245,12 @@ async fn a_workspace_made_while_the_stores_are_read_refuses_the_export() {
     );
 }
 
-/// A store that can't say whether its database holds workspaces fails the
-/// export with that store's own variant, and no export is returned. With
-/// `without_workspaces` the same store is not asked, and the export is made.
+/// A store that is read and then can't say whether its database holds
+/// workspaces fails the export as `WorkspaceCheck`, never as a failed read:
+/// its text names the check and the store, and its source is the store's
+/// own error, whole. The record has the reason a failed read of that store
+/// has. With `without_workspaces` the same store is not asked and the
+/// export is made, which shows that its read succeeds.
 #[tokio::test]
 async fn a_store_that_cannot_say_whether_it_holds_workspaces_fails_the_export() {
     const ASKED: &str = "holds_workspaces";
@@ -1257,6 +1266,8 @@ async fn a_store_that_cannot_say_whether_it_holds_workspaces_fails_the_export() 
     let cases = [
         (
             "grant_store",
+            ExportSection::Grants,
+            "couldn't check the grant store for workspaces",
             Stores {
                 grants: grants.clone(),
                 ..memory_stores()
@@ -1264,21 +1275,31 @@ async fn a_store_that_cannot_say_whether_it_holds_workspaces_fails_the_export() 
         ),
         (
             "key_store",
+            ExportSection::SigningKeys,
+            "couldn't check the signing key store for workspaces",
             Stores {
                 keys: keys.clone(),
                 ..memory_stores()
             },
         ),
-        ("session_store", memory_stores()),
+        (
+            "session_store",
+            ExportSection::Sessions,
+            "couldn't check the session store for workspaces",
+            memory_stores(),
+        ),
         (
             "policy_store",
+            ExportSection::Policies,
+            "couldn't check the policy store for workspaces",
             Stores {
                 policies: policies.clone(),
                 ..memory_stores()
             },
         ),
     ];
-    for (failing, stores) in cases {
+    let scope = ExportScope::default().with_sessions();
+    for (failing, section, says, stores) in cases {
         let sink = Sink::acking();
         let on_fail = Decide::new(OnFail::Proceed);
         let t = target(&src, stores, required(&sink, &on_fail)).await;
@@ -1294,13 +1315,66 @@ async fn a_store_that_cannot_say_whether_it_holds_workspaces_fails_the_export() 
         };
         let before = asked();
         t.h.jf
-            .export(&JOB, ExportScope::default().without_workspaces())
+            .export(&JOB, scope.without_workspaces())
             .await
             .unwrap_or_else(|e| panic!("{failing}: {e:?}"));
         assert_eq!(asked(), before, "{failing}: not asked");
 
-        let got = t.h.jf.export(&JOB, ExportScope::default()).await;
-        let own = match &got {
+        let err = t.h.jf.export(&JOB, scope).await.unwrap_err();
+        match &err {
+            ExportError::WorkspaceCheck { store, .. } => assert_eq!(*store, section),
+            other => panic!("{failing}: {other:?}"),
+        }
+        assert_eq!(err.to_string(), says);
+        let source = err.source().expect("the store's error");
+        let own = match section {
+            ExportSection::Grants => source.is::<GrantStoreError>(),
+            ExportSection::SigningKeys => source.is::<KeyStoreError>(),
+            ExportSection::Sessions => source.is::<StoreError>(),
+            ExportSection::Policies => source.is::<PolicyStoreError>(),
+        };
+        assert!(own, "{failing}: {source:?}");
+        let cause = std::iter::successors(Some(source), |e| (**e).source())
+            .find_map(|e| e.downcast_ref::<LeakCause>())
+            .unwrap_or_else(|| panic!("{failing}: the backend's error is lost: {err:?}"));
+        assert_eq!(cause.code, LEAK_CODE);
+        assert!(!cause.to_string().contains(&LEAK_CODE.to_string()));
+        let rec = sink.records().pop().unwrap();
+        assert_eq!(
+            (rec.point, rec.outcome, rec.reason, rec.export),
+            (AuditPoint::Export, AuditOutcome::Error, Some(failing), None)
+        );
+    }
+}
+
+/// A store that fails its read fails the export with its own variant, and
+/// not as a workspace check, which comes after the reads.
+#[tokio::test]
+async fn a_store_that_fails_its_read_fails_the_export_with_its_own_variant() {
+    let collect = Collect::default();
+    let _guard = install(&collect);
+    let src = source(AuditMode::DiagnosticOnly).await;
+    for failing in ["grant_store", "key_store", "session_store", "policy_store"] {
+        let grants = Arc::new(SentinelGrantStore::default());
+        let keys = Arc::new(SentinelKeyStore::default());
+        let policies = Arc::new(SentinelPolicyStore::new(policy::policies(TARGET_POLICY)));
+        let stores = Stores {
+            grants: grants.clone(),
+            keys: keys.clone(),
+            policies: policies.clone(),
+            ..memory_stores()
+        };
+        let sink = Sink::acking();
+        let on_fail = Decide::new(OnFail::Proceed);
+        let t = target(&src, stores, required(&sink, &on_fail)).await;
+        match failing {
+            "grant_store" => grants.fail("export"),
+            "key_store" => keys.fail("load"),
+            "session_store" => t.h.sessions.fail_exports(),
+            _ => policies.fail("current"),
+        }
+        let scope = ExportScope::default().with_sessions();
+        let own = match t.h.jf.export(&JOB, scope).await {
             Err(ExportError::GrantStore(_)) => "grant_store",
             Err(ExportError::KeyStore(_)) => "key_store",
             Err(ExportError::SessionStore(_)) => "session_store",

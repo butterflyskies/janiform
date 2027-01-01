@@ -115,6 +115,16 @@ impl ExportSection {
             Self::Policies => "policies",
         }
     }
+
+    /// The section's store, as an error's text names it.
+    fn store_name(self) -> &'static str {
+        match self {
+            Self::Grants => "grant store",
+            Self::SigningKeys => "signing key store",
+            Self::Sessions => "session store",
+            Self::Policies => "policy store",
+        }
+    }
 }
 
 impl std::fmt::Display for ExportSection {
@@ -343,6 +353,19 @@ pub enum ExportError {
          ask for it with ExportScope::without_workspaces"
     )]
     WorkspacesLeftOut,
+    /// Every read succeeded, and a store then failed to say whether its
+    /// database also holds workspaces (ADR-0030). So it is not known
+    /// whether there are any. What to put right is in the store, as after
+    /// a read that failed.
+    #[error("couldn't check the {} for workspaces", store.store_name())]
+    WorkspaceCheck {
+        /// The store that failed to answer.
+        store: ExportSection,
+        /// That store's own error: a [`GrantStoreError`],
+        /// [`KeyStoreError`], [`StoreError`] or [`PolicyStoreError`].
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// The stores were read, and the `Export` record was not acknowledged
     /// under [`AuditMode::Required`]: the export is withheld, as ADR-0020
     /// D85 has it for a lookup that reads what belongs to people.
@@ -525,6 +548,17 @@ fn names(sections: &[ExportSection]) -> String {
 }
 
 impl ExportError {
+    /// `store` failed its workspace check with the error this is given.
+    fn workspace_check<E>(store: ExportSection) -> impl FnOnce(E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        move |source| Self::WorkspaceCheck {
+            store,
+            source: Box::new(source),
+        }
+    }
+
     /// The outcome and reason tag of its record.
     fn tag(&self) -> (AuditOutcome, &'static str) {
         match self {
@@ -535,6 +569,15 @@ impl ExportError {
             Self::OutOfRange => (AuditOutcome::Rejected, "out_of_range"),
             Self::UnwrittenRing => (AuditOutcome::Error, "unwritten_ring"),
             Self::WorkspacesLeftOut => (AuditOutcome::Rejected, "workspaces_left_out"),
+            Self::WorkspaceCheck { store, .. } => (
+                AuditOutcome::Error,
+                match store {
+                    ExportSection::Grants => "grant_store",
+                    ExportSection::SigningKeys => "key_store",
+                    ExportSection::Sessions => "session_store",
+                    ExportSection::Policies => "policy_store",
+                },
+            ),
             Self::AuditUnacknowledged(_) => (AuditOutcome::Error, "audit"),
         }
     }
@@ -607,8 +650,10 @@ impl Janiform {
     ///
     /// [`ExportError::GrantStore`], [`ExportError::KeyStore`],
     /// [`ExportError::SessionStore`] or [`ExportError::PolicyStore`] when a
-    /// store fails its read, or fails to say whether its database holds
-    /// workspaces; [`ExportError::OutOfRange`] when the grant
+    /// store fails its read; [`ExportError::WorkspaceCheck`], naming the
+    /// store, when every read succeeded and a store then fails to say
+    /// whether its database holds workspaces;
+    /// [`ExportError::OutOfRange`] when the grant
     /// store holds a count no shipped store keeps;
     /// [`ExportError::UnwrittenRing`] when the signing key store holds keys
     /// at generation 0; [`ExportError::WorkspacesLeftOut`] when a store's
@@ -727,23 +772,23 @@ impl Janiform {
     async fn holds_workspaces(&self) -> Result<bool, ExportError> {
         if let Some(server) = &self.authorization_server {
             let grants = server.grants.holds_workspaces().await;
-            if grants.map_err(ExportError::GrantStore)? {
+            if grants.map_err(ExportError::workspace_check(ExportSection::Grants))? {
                 return Ok(true);
             }
             let keys = server.keys.holds_workspaces().await;
-            if keys.map_err(ExportError::KeyStore)? {
+            if keys.map_err(ExportError::workspace_check(ExportSection::SigningKeys))? {
                 return Ok(true);
             }
         }
         let sessions = self.sessions.holds_workspaces().await;
-        if sessions.map_err(ExportError::SessionStore)? {
+        if sessions.map_err(ExportError::workspace_check(ExportSection::Sessions))? {
             return Ok(true);
         }
         match &self.policies {
             Some(store) => store
                 .holds_workspaces()
                 .await
-                .map_err(ExportError::PolicyStore),
+                .map_err(ExportError::workspace_check(ExportSection::Policies)),
             None => Ok(false),
         }
     }

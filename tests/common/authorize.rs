@@ -300,13 +300,14 @@ async fn whoami(who: VerifiedPrincipal) -> String {
 }
 
 /// The host's session store: a memory one unless [`Sessions::over`] names
-/// another, keeping every record saved, and able to fail loads, and the
-/// question whether it holds workspaces, with
+/// another, keeping every record saved, and able to fail loads, exports, and
+/// the question whether it holds workspaces, with
 /// [`super::sentinel::session_error`].
 pub struct Sessions {
     inner: Arc<dyn SessionStore>,
     saved: Mutex<Vec<SessionRecord>>,
     fail_loads: AtomicBool,
+    fail_exports: AtomicBool,
     fail_holds_workspaces: AtomicBool,
 }
 
@@ -323,6 +324,7 @@ impl Sessions {
             inner,
             saved: Mutex::default(),
             fail_loads: AtomicBool::new(false),
+            fail_exports: AtomicBool::new(false),
             fail_holds_workspaces: AtomicBool::new(false),
         }
     }
@@ -330,6 +332,11 @@ impl Sessions {
     /// Makes every later load fail.
     pub fn fail_loads(&self) {
         self.fail_loads.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes every later export fail.
+    pub fn fail_exports(&self) {
+        self.fail_exports.store(true, Ordering::SeqCst);
     }
 
     /// Makes every later `holds_workspaces` fail.
@@ -369,6 +376,9 @@ impl SessionStore for Sessions {
     }
 
     fn export(&self, now: SystemTime) -> BoxFut<'_, Result<Vec<SessionRecord>, StoreError>> {
+        if self.fail_exports.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(super::sentinel::session_error()) });
+        }
         self.inner.export(now)
     }
 

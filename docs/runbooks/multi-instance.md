@@ -705,6 +705,21 @@ an own-key copy past its hard deadline instead refuses tokens with 401
 (D28, ADR-0014). Do not diagnose every such 401 as an expired user
 credential.
 
+### What a Postgres store's error says
+
+janiform's own log lines never carry the store's error, so these texts
+appear only where the app logs an error it was given, with its sources.
+The text names the operation and what failed, never a value, as in
+`postgres store: load failed: SQLSTATE 40001`. An SQLSTATE is Postgres's own
+code for an error that the server reported. Two other texts are about one
+value:
+
+- `decode` and a name (`decode an instant`) means that something in the
+  schema could not be read, so look for a damaged row.
+- `out of range` and a name (`out of range: a lifetime`) means that a value
+  to be written was past what the store can hold. No row is damaged, and the
+  call wrote nothing.
+
 ### `/token` or `/revoke` answers 503
 
 The issuance limit (D12a) is reached: `/token` over the deployment's
