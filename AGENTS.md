@@ -521,7 +521,7 @@ src/session.rs    SessionStore trait (keyed by SessionDigest, never the id; ADR-
                   src/session/contract.rs: session_store_contract
 src/sign_in.rs    SignInSettings (secret redacted in Debug) and its check(mode), which
                   gives a SignIn (Config, ProtectedResource, RoutesAt) or a
-                  SignInSettingsError; SignInMode, SignInSetting, DEFAULT_SESSION_TTL
+                  SignInSettingsError; SignInMode, SignInSetting, DEFAULT_SESSION_TTL (ADR-0031)
 src/layer.rs      PrincipalLayer/PrincipalService (session or bearer source), SESSION_COOKIE,
                   VerifiedPrincipal extractor (PrincipalRejection), require_principal():
                   RequirePrincipalLayer/RequirePrincipalService (ADR-0009)
@@ -709,7 +709,9 @@ docs/adr/         ADR-0001 to ADR-0011 (accepted); ADR-0012 to ADR-0018 (propose
                   token exchange, not built);
                   ADR-0030 (proposed, #341: workspaces, members and
                   invitations; its store trait and memory store built, #356, and
-                  its SQLite and Postgres stores, #361)
+                  its SQLite and Postgres stores, #361);
+                  ADR-0031 (proposed, #375: an app's sign-in settings checked
+                  together, built)
 models/pending/   janiform-pending-model, a workspace member: the checked model of
                   pending logins and authorizations in a shared store (ADR-0024),
                   no dependencies and none on janiform; tests/checked.rs runs it
