@@ -240,6 +240,62 @@ fn a_required_setting_that_is_missing_or_empty_is_named() {
     }
 }
 
+/// Each case has two faults that stand next to each other in the documented
+/// order, and the first is the one that is named.
+#[test]
+fn of_two_faults_the_first_in_the_documented_order_is_named() {
+    let bad_url = Some("https://app.test/login");
+    let without = |setting, s| with_text(s, setting, None);
+    let same_as_client = with_text(everything(), SignInSetting::Audience, Some(CLIENT_ID));
+    let zero_ttl = |s| SignInSettings {
+        session_ttl: Some(Duration::ZERO),
+        ..s
+    };
+    let missing = |setting| SignInSettingsError::Missing { setting };
+
+    for (first, second) in [
+        (SignInSetting::Issuer, SignInSetting::ClientId),
+        (SignInSetting::ClientId, SignInSetting::RedirectUrl),
+        (SignInSetting::RedirectUrl, SignInSetting::Audience),
+    ] {
+        assert_eq!(
+            without(second, without(first, everything())).check(SignInMode::LoginAndTokens),
+            Err(missing(first)),
+            "{first} before {second}"
+        );
+    }
+    // Not used, before missing.
+    assert_eq!(
+        without(SignInSetting::Issuer, everything()).check(SignInMode::Login),
+        Err(SignInSettingsError::NotUsed {
+            settings: vec![SignInSetting::Audience]
+        })
+    );
+    // Missing, before a redirect URL that is not valid.
+    let settings = with_text(everything(), SignInSetting::RedirectUrl, bad_url);
+    assert_eq!(
+        without(SignInSetting::Audience, settings).check(SignInMode::LoginAndTokens),
+        Err(missing(SignInSetting::Audience))
+    );
+    // The redirect URL, before the session lifetime.
+    let settings = with_text(everything(), SignInSetting::RedirectUrl, bad_url);
+    assert!(matches!(
+        zero_ttl(settings).check(SignInMode::LoginAndTokens),
+        Err(SignInSettingsError::Invalid {
+            setting: SignInSetting::RedirectUrl,
+            ..
+        })
+    ));
+    // The session lifetime, before an audience that is the client id.
+    assert!(matches!(
+        zero_ttl(same_as_client).check(SignInMode::LoginAndTokens),
+        Err(SignInSettingsError::Invalid {
+            setting: SignInSetting::SessionTtl,
+            ..
+        })
+    ));
+}
+
 #[test]
 fn an_empty_audience_counts_as_not_set_in_login() {
     let settings = with_text(login(), SignInSetting::Audience, Some(""));
@@ -267,6 +323,22 @@ fn a_redirect_url_at_the_root_puts_the_routes_at_the_root() {
         assert_eq!(sign_in.routes_at, RoutesAt::Root, "{redirect_url}");
         assert_eq!(sign_in.config.provider.redirect_url, redirect_url);
     }
+}
+
+#[tokio::test]
+async fn routes_merged_at_the_root_serve_the_callback() {
+    let redirect_url = Some("https://app.test/callback");
+    let settings = with_text(login(), SignInSetting::RedirectUrl, redirect_url);
+    let routes = Router::new().route("/callback", get(|| async { "signed in" }));
+    let app = match accepted(settings, SignInMode::Login).routes_at {
+        RoutesAt::Root => Router::new().merge(routes),
+        RoutesAt::Nested(path) => Router::new().nest(&path, routes),
+    };
+    let response = app
+        .oneshot(Request::get("/callback").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -359,7 +431,7 @@ fn a_redirect_url_whose_path_a_parser_rewrites_is_refused() {
 }
 
 #[test]
-fn a_redirect_url_with_a_space_or_a_line_break_anywhere_is_refused() {
+fn a_redirect_url_with_a_space_or_a_control_character_anywhere_is_refused() {
     for url in [
         " https://app.test/auth/callback",
         "https://app.test/auth/callback ",
@@ -367,6 +439,8 @@ fn a_redirect_url_with_a_space_or_a_line_break_anywhere_is_refused() {
         "https://app.\ttest/auth/callback",
         "https://app.test/auth/callback?next=a b",
         "https://app.test/my app/callback",
+        "\u{1}https://app.test/auth/callback",
+        "https://app.test/auth/callback?next=\u{7f}",
     ] {
         assert_eq!(
             redirect_reason(url),
@@ -404,6 +478,32 @@ fn a_redirect_url_without_its_host_after_the_slashes_is_refused() {
             "it must have '://' and then its host",
             "{url:?}"
         );
+    }
+}
+
+#[test]
+fn a_redirect_url_is_plain_http_only_on_this_machine() {
+    for url in [
+        "http://app.test/auth/callback",
+        "http://192.168.1.20/auth/callback",
+        "http://0.0.0.0:3000/auth/callback",
+        "http://localhost.app.test/auth/callback",
+        "http://[::2]/auth/callback",
+    ] {
+        assert_eq!(
+            redirect_reason(url),
+            "it must use https, or http only with a loopback host \
+             (localhost, 127.0.0.0/8 or [::1])",
+            "{url:?}"
+        );
+    }
+    for url in [
+        "http://localhost:3000/auth/callback",
+        "http://127.0.0.1:3000/auth/callback",
+        "http://[::1]:3000/auth/callback",
+    ] {
+        let settings = with_text(login(), SignInSetting::RedirectUrl, Some(url));
+        accepted(settings, SignInMode::Login);
     }
 }
 
@@ -452,18 +552,15 @@ fn a_session_lasts_eight_hours_unless_the_app_says_otherwise() {
 
 #[test]
 fn a_session_lifetime_janiform_new_refuses_is_refused_here() {
-    assert_eq!(
-        ttl_reason(Duration::ZERO),
-        "session_ttl must be greater than zero"
-    );
+    assert_eq!(ttl_reason(Duration::ZERO), "it must be greater than zero");
     assert_eq!(
         ttl_reason(Duration::from_millis(999)),
-        "session_ttl must be at least one second"
+        "it must be at least one second"
     );
     let most = Duration::from_secs(1 << 52);
     assert_eq!(
         ttl_reason(most + Duration::from_nanos(1)),
-        "session_ttl must be at most 2^52 seconds"
+        "it must be at most 2^52 seconds"
     );
     for session_ttl in [Duration::from_secs(1), most] {
         let settings = SignInSettings {
@@ -519,6 +616,13 @@ fn settings_debug_redacts_the_secret() {
     for value in [ISSUER, CLIENT_ID, REDIRECT_URL, AUDIENCE] {
         assert!(shown.contains(value), "{value} is not in {shown}");
     }
+}
+
+#[test]
+fn settings_debug_shows_an_empty_secret_as_none() {
+    let settings = with_text(everything(), SignInSetting::ClientSecret, Some(""));
+    let shown = format!("{settings:?}");
+    assert!(shown.contains("client_secret: None"), "{shown}");
 }
 
 #[test]

@@ -43,13 +43,17 @@ You also pass a `SignInMode`, from your app's own on/off switch:
   `Nested("/auth")`: pass that path to `nest`. Any other ending is refused,
   and so is a path that could be read two ways, such as `//callback` or
   `/callback/`. It has to be a web address, written in full, with no `#` in
-  it. A space or a line break anywhere is refused too, since the sign-in
+  it. Use `https`. Plain `http` works only on your own computer
+  (`localhost`, `127.0.0.1` or `[::1]`), because Janiform's cookies are
+  `Secure` and a browser won't send them anywhere else without it. A space or a line break anywhere is refused too, since the sign-in
   service would see a different address.
 - **`audience` can't be the same as `client_id`.** The sign-in service puts
   the client ID in its ID tokens, and those must not pass for access tokens.
 - **`session_ttl` is at least one second.**
 
-The [notes example](../examples/notes/main.rs) uses it.
+If more than one thing is wrong, the error is about the first. The reasons
+for each rule are in [ADR-0031](adr/0031-sign-in-settings.md), and the
+[notes example](../examples/notes/main.rs) uses `check`.
 
 ## Access tokens Janiform signs
 

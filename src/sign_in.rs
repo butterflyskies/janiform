@@ -7,7 +7,7 @@ use std::time::Duration;
 use openidconnect::url::Url;
 
 use crate::config::{check_session_ttl, Config, ProviderConfig};
-use crate::resource::{has_route_syntax, has_written_authority, ProtectedResource};
+use crate::resource::{has_route_syntax, has_written_authority, is_loopback, ProtectedResource};
 
 /// How long a session lasts when [`SignInSettings::session_ttl`] is not
 /// set: 8 hours.
@@ -60,7 +60,9 @@ pub struct SignInSettings {
     /// The address the sign-in service sends people back to, as
     /// [`ProviderConfig::redirect_url`]. Required unless sign-in is off. Its
     /// path is `/callback`, or ends in `/callback` after the path janiform's
-    /// routes are nested at, such as `/auth/callback`.
+    /// routes are nested at, such as `/auth/callback`. It is `https`, or
+    /// `http` only on this machine: janiform's cookies are `Secure`, so
+    /// nobody could sign in at another `http` address.
     pub redirect_url: Option<String>,
     /// The app's own address as an access token's `aud` names it, as
     /// [`ProtectedResource::new`] takes it. Required in
@@ -126,7 +128,9 @@ impl fmt::Display for SignInSetting {
 }
 
 /// Where janiform's routes go in the app's router, so that the callback
-/// answers at the redirect URL.
+/// answers at the redirect URL. This is the path the browser asks for. If a
+/// proxy in front of the app removes part of it, place the routes at what is
+/// left.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoutesAt {
     /// At the root: `app.merge(routes)`. axum does not nest at `/`.
@@ -226,8 +230,9 @@ impl SignInSettings {
     ///   redirect URL, or in [`SignInMode::LoginAndTokens`] no audience;
     /// - [`SignInSettingsError::Invalid`] for a redirect URL that is not a
     ///   URL; that has a space or a line break anywhere, a scheme other than
-    ///   `http` and `https`, no `://` before its host, or a fragment; or whose
-    ///   path does not say where the routes go: it does not end in
+    ///   `http` and `https`, no `://` before its host, or a fragment; that is
+    ///   `http` with a host other than `localhost`, `127.0.0.0/8` or `[::1]`;
+    ///   or whose path does not say where the routes go: it does not end in
     ///   `/callback`, has an empty segment (`//callback`), is written another
     ///   way than a URL parser reads it (`/a/../callback`), or has a segment
     ///   axum reads as a pattern (`/:tenant/callback`);
@@ -287,7 +292,8 @@ impl SignInSettings {
         let session_ttl = session_ttl.unwrap_or(DEFAULT_SESSION_TTL);
         check_session_ttl(session_ttl).map_err(|e| SignInSettingsError::Invalid {
             setting: SignInSetting::SessionTtl,
-            reason: e.to_string(),
+            // The error names the setting itself.
+            reason: e.to_string().replacen("session_ttl", "it", 1),
         })?;
         if audience.as_ref() == Some(&client_id) {
             return Err(SignInSettingsError::AudienceIsClientId);
@@ -308,13 +314,12 @@ impl SignInSettings {
 
 impl fmt::Debug for SignInSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // An empty secret is none, and has to look like none.
+        let secret = self.client_secret.as_ref().filter(|s| !s.is_empty());
         f.debug_struct("SignInSettings")
             .field("issuer", &self.issuer)
             .field("client_id", &self.client_id)
-            .field(
-                "client_secret",
-                &self.client_secret.as_ref().map(|_| "<redacted>"),
-            )
+            .field("client_secret", &secret.map(|_| "<redacted>"))
             .field("redirect_url", &self.redirect_url)
             .field("audience", &self.audience)
             .field("session_ttl", &self.session_ttl)
@@ -336,6 +341,13 @@ fn routes_at(redirect_url: &str) -> Result<RoutesAt, String> {
     }
     if !has_written_authority(redirect_url) {
         return Err("it must have '://' and then its host".into());
+    }
+    // Janiform's cookies are `Secure`, so a browser does not send the login
+    // cookie back to a plain `http` address, loopback aside.
+    if url.scheme() == "http" && !url.host().is_some_and(|h| is_loopback(&h)) {
+        return Err("it must use https, or http only with a loopback host \
+             (localhost, 127.0.0.0/8 or [::1])"
+            .into());
     }
     if url.fragment().is_some() {
         return Err("it has a fragment ('#'), which a redirect URL must not have".into());

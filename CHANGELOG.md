@@ -40,6 +40,8 @@ release has to change.
     run open by mistake. So is an audience in a mode that takes no tokens.
   - An empty string counts as not set. An empty client secret therefore means
     a public client: if yours failed to load, this doesn't notice.
+  - The redirect URL has to be `https`, or `http` on a loopback host. Anywhere
+    else, janiform's `Secure` cookies would keep everyone from signing in.
   - A session lasts 8 hours (`DEFAULT_SESSION_TTL`) unless the app says
     otherwise.
 - With the features `workspaces` and `sqlite`, `SqliteStore::workspace_store`
