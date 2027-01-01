@@ -212,6 +212,23 @@ pub(crate) fn too_long(lifetime: Duration) -> bool {
     lifetime > Duration::from_secs(MAX_LIFETIME_SECS)
 }
 
+/// Checks a session's lifetime: from one second to [`MAX_LIFETIME_SECS`],
+/// since it is added to a clock reading when a session is made (#84).
+pub(crate) fn check_session_ttl(ttl: Duration) -> Result<(), ConfigError> {
+    if ttl.is_zero() {
+        return Err(ConfigError::ZeroSessionTtl);
+    }
+    if ttl < Duration::from_secs(1) {
+        return Err(ConfigError::SessionTtlBelowOneSecond);
+    }
+    if too_long(ttl) {
+        return Err(ConfigError::DurationTooLong {
+            setting: "session_ttl",
+        });
+    }
+    Ok(())
+}
+
 /// The configuration was rejected by [`crate::Janiform::new`] or
 /// [`crate::Janiform::with_authorization_server`].
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

@@ -11,6 +11,50 @@ If you run an app that somebody else built, start with the
 For more limits and lifetimes, see the
 [settings table for several instances](runbooks/multi-instance.md#settings).
 
+## Checking your sign-in settings
+
+Put your app's sign-in settings in `SignInSettings` and call `check` when the
+app starts. It gives you what you need to set up Janiform, or an error that
+says which setting is wrong. Janiform reads no environment variables or files
+itself, so where the values come from is up to you.
+
+You also pass a `SignInMode`, from your app's own on/off switch:
+
+| Setting | `Off` | `Login` | `LoginAndTokens` | If it's not set |
+|---|---|---|---|---|
+| `issuer` | Refused | Required | Required | An error, when it's required |
+| `client_id` | Refused | Required | Required | An error, when it's required |
+| `client_secret` | Refused | Optional | Optional | The app is a public client |
+| `redirect_url` | Refused | Required | Required | An error, when it's required |
+| `audience` | Refused | Refused | Required | An error, when it's required |
+| `session_ttl` | Refused | Optional | Optional | 8 hours (`DEFAULT_SESSION_TTL`) |
+
+- **With sign-in off, any setting that is set is an error.** Someone who fills
+  in the settings and forgets the switch finds out when the app starts, and
+  not when a stranger opens it. The error lists every setting that is set.
+- **Your own settings are yours to check.** If your app has a sign-in setting
+  Janiform doesn't see, such as a list of who may sign in, refuse it yourself
+  when sign-in is off.
+- **An empty string counts as not set.** So an empty `client_secret` means no
+  secret, and a secret that failed to load looks the same. If your app should
+  have one, check that it isn't empty first.
+- **`redirect_url` decides where the routes go.** With `/callback` as its
+  path, `routes_at` is `Root`: use `merge`. With `/auth/callback`, it's
+  `Nested("/auth")`: pass that path to `nest`. Any other ending is refused,
+  and so is a path that could be read two ways, such as `//callback` or
+  `/callback/`. It has to be a web address, written in full, with no `#` in
+  it. Use `https`. Plain `http` works only on your own computer
+  (`localhost`, `127.0.0.1` or `[::1]`), because Janiform's cookies are
+  `Secure` and a browser won't send them anywhere else without it. A space or a line break anywhere is refused too, since the sign-in
+  service would see a different address.
+- **`audience` can't be the same as `client_id`.** The sign-in service puts
+  the client ID in its ID tokens, and those must not pass for access tokens.
+- **`session_ttl` is at least one second.**
+
+If more than one thing is wrong, the error is about the first. The reasons
+for each rule are in [ADR-0031](adr/0031-sign-in-settings.md), and the
+[notes example](../examples/notes/main.rs) uses `check`.
+
 ## Access tokens Janiform signs
 
 These apply only if your app

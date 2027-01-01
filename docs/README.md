@@ -104,6 +104,9 @@ New here? Start with the [README](../README.md).
   - [0030](adr/0030-workspaces.md): workspaces, members and
     invitations, kept by janiform for a host that wants them, with access by
     name or by attribute. Proposed, not built.
+  - [0031](adr/0031-sign-in-settings.md): an app's sign-in settings
+    are checked together before it starts, and a setting that would be
+    ignored is an error.
 - [`docs/operator-stories.md`](operator-stories.md): operator tasks,
   failure and recovery outcomes, and the decisions still needed before
   those outcomes can be promised.
