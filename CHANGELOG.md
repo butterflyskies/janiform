@@ -4,6 +4,33 @@ Changes to janiform's public API, newest first. Each release lists what it
 adds, and under **Breaks** what a host that built against the previous
 release has to change.
 
+## Unreleased
+
+### Breaks
+
+- `Janiform::export` refuses when a store's database also holds workspaces
+  (#365), with the new `ExportError::WorkspacesLeftOut`. An export carries no
+  workspaces, and until now it said nothing about it. Deleted ones count too:
+  their history and spent names would be lost. If your app has workspaces in
+  the same SQLite file or Postgres schema as its other stores, back them up
+  with the database, and call `ExportScope::without_workspaces()` to export
+  the rest. An app with no workspaces changes nothing.
+- `ExportError` has the new variant `WorkspacesLeftOut`, so a host's `match`
+  on it needs an arm for it.
+- If your app has a store that wraps one of janiform's, forward
+  `holds_workspaces` to the inner store (#365). The compiler doesn't ask for
+  it. Without it the wrapper answers no, and an export leaves the workspaces
+  out with no word.
+
+### Added
+
+- `ExportScope::without_workspaces()` lets an export go ahead without the
+  workspaces in the stores' database (#365).
+- `GrantStore`, `SigningKeyStore`, `SessionStore` and `PolicyStore` each have
+  `holds_workspaces`, which says whether the store's database also holds
+  workspaces (#365). Its default answer is no. Every SQLite and Postgres store
+  answers from its database, with the feature `workspaces` or without it.
+
 ## 0.2.0
 
 ### Breaks

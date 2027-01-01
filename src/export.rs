@@ -10,6 +10,10 @@
 //! seeds and the sessions unless [`ExportScope`] asks for them (D101).
 //! Each store is read in one consistent step, in the order grants, keys,
 //! sessions, policies; nothing spans the stores (D102).
+//!
+//! An export carries no workspaces (ADR-0030). After the reads each store
+//! is asked whether its database holds any, and a yes refuses the export
+//! unless [`ExportScope::without_workspaces`] asked for it.
 
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -30,7 +34,8 @@ pub use format::DecodeError;
 /// What an export holds beyond what it always holds (ADR-0023 D101).
 /// [`ExportScope::default`] leaves out the signing key ring's private
 /// keys and the sessions; each is added by a call a reviewer finds by
-/// name at the call site.
+/// name at the call site. Workspaces are never in an export, and leaving
+/// them out takes such a call too.
 ///
 /// ```
 /// use janiform::ExportScope;
@@ -45,6 +50,7 @@ pub use format::DecodeError;
 pub struct ExportScope {
     signing_key_seeds: bool,
     sessions: bool,
+    without_workspaces: bool,
 }
 
 impl ExportScope {
@@ -67,6 +73,19 @@ impl ExportScope {
     /// a move with the traffic stopped (D106).
     pub fn with_sessions(mut self) -> Self {
         self.sessions = true;
+        self
+    }
+
+    /// Lets the export go ahead without the workspaces (ADR-0030), which
+    /// no export carries: their members, rules, invitations and history,
+    /// and the names that are spent. Without this call, an export from a
+    /// database that holds any is refused with
+    /// [`ExportError::WorkspacesLeftOut`]. With it, the stores are not
+    /// asked, and nothing says what was left out: asking for it is for an
+    /// app that keeps its workspaces some other way, in a backup of the
+    /// database say, or can lose them.
+    pub fn without_workspaces(mut self) -> Self {
+        self.without_workspaces = true;
         self
     }
 }
@@ -316,6 +335,14 @@ pub enum ExportError {
     /// its own decoder would refuse.
     #[error("the signing key store holds keys at generation 0")]
     UnwrittenRing,
+    /// A store's database also holds workspaces (ADR-0030), deleted ones
+    /// included, and an export carries none of them.
+    /// [`ExportScope::without_workspaces`] exports the rest all the same.
+    #[error(
+        "the export would leave out the workspaces in the stores' database; \
+         ask for it with ExportScope::without_workspaces"
+    )]
+    WorkspacesLeftOut,
     /// The stores were read, and the `Export` record was not acknowledged
     /// under [`AuditMode::Required`]: the export is withheld, as ADR-0020
     /// D85 has it for a lookup that reads what belongs to people.
@@ -507,6 +534,7 @@ impl ExportError {
             Self::PolicyStore(_) => (AuditOutcome::Error, "policy_store"),
             Self::OutOfRange => (AuditOutcome::Rejected, "out_of_range"),
             Self::UnwrittenRing => (AuditOutcome::Error, "unwritten_ring"),
+            Self::WorkspacesLeftOut => (AuditOutcome::Rejected, "workspaces_left_out"),
             Self::AuditUnacknowledged(_) => (AuditOutcome::Error, "audit"),
         }
     }
@@ -546,6 +574,22 @@ impl Janiform {
     /// authorization server exports no grants and no keys; one with no
     /// policy store, or whose store holds no set yet, no policies.
     ///
+    /// **The stores are not read at one instant.** Each section is
+    /// consistent, and a write between two reads is in one and not in the
+    /// other.
+    ///
+    /// **Workspaces are never in an export** (ADR-0030). After the reads,
+    /// every store the handle holds is asked once whether its database
+    /// holds any ([`crate::GrantStore::holds_workspaces`] and the same
+    /// method of the other three), the session store also when the sessions
+    /// are left out. The first yes refuses the export, unless
+    /// [`ExportScope::without_workspaces`] was called: then no store is
+    /// asked. Two things this can't catch:
+    ///
+    /// - a workspace made after the stores have answered;
+    /// - workspaces in a database that no store on this handle uses. If
+    ///   they are all an app keeps there, nothing can refuse.
+    ///
     /// On SQLite the reads hold the one connection, so every other call
     /// waits behind them: an export of a live instance is a short outage.
     ///
@@ -558,10 +602,12 @@ impl Janiform {
     ///
     /// [`ExportError::GrantStore`], [`ExportError::KeyStore`],
     /// [`ExportError::SessionStore`] or [`ExportError::PolicyStore`] when a
-    /// store fails its read; [`ExportError::OutOfRange`] when the grant
+    /// store fails its read, or fails to say whether its database holds
+    /// workspaces; [`ExportError::OutOfRange`] when the grant
     /// store holds a count no shipped store keeps;
     /// [`ExportError::UnwrittenRing`] when the signing key store holds keys
-    /// at generation 0;
+    /// at generation 0; [`ExportError::WorkspacesLeftOut`] when a store's
+    /// database holds workspaces and the scope doesn't leave them out;
     /// [`ExportError::AuditUnacknowledged`] when the stores were read and,
     /// under [`AuditMode::Required`], the record was not acknowledged: the
     /// export is then withheld.
@@ -646,6 +692,10 @@ impl Janiform {
             },
             None => None,
         };
+        // After every read, so a workspace made during them is seen.
+        if !scope.without_workspaces && self.holds_workspaces().await? {
+            return Err(ExportError::WorkspacesLeftOut);
+        }
         let contents = Contents {
             version: format::VERSION,
             janiform_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -665,6 +715,32 @@ impl Janiform {
             sessions,
             policies,
         })
+    }
+
+    /// Whether the database of any store this handle holds also holds
+    /// workspaces: each store is asked until one says yes.
+    async fn holds_workspaces(&self) -> Result<bool, ExportError> {
+        if let Some(server) = &self.authorization_server {
+            let grants = server.grants.holds_workspaces().await;
+            if grants.map_err(ExportError::GrantStore)? {
+                return Ok(true);
+            }
+            let keys = server.keys.holds_workspaces().await;
+            if keys.map_err(ExportError::KeyStore)? {
+                return Ok(true);
+            }
+        }
+        let sessions = self.sessions.holds_workspaces().await;
+        if sessions.map_err(ExportError::SessionStore)? {
+            return Ok(true);
+        }
+        match &self.policies {
+            Some(store) => store
+                .holds_workspaces()
+                .await
+                .map_err(ExportError::PolicyStore),
+            None => Ok(false),
+        }
     }
 
     /// Imports `export` into this handle's stores (ADR-0023 D104), in this

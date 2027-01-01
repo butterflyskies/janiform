@@ -589,7 +589,9 @@ src/grants.rs     GrantStore (use_assertion, charge_issuance; put_code, take_cod
                   case files (export.rs: the export and import cases)
 src/export.rs     Janiform::export() and import() (ADR-0023 D99 to D104), audited
                   acts at AuditPoint::Export and Import; ExportScope
-                  (with_signing_key_seeds, with_sessions), Export (encode, decode,
+                  (with_signing_key_seeds, with_sessions, without_workspaces: an
+                  export carries no workspaces, and is refused when a store's
+                  holds_workspaces says yes), Export (encode, decode,
                   contents; Debug shows Contents only), Contents, GrantCounts,
                   SigningKeyCounts, ExportSection, ExportError, ImportError,
                   PartialCause, Imported; src/export/format.rs: the bytes (D103),

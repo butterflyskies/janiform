@@ -30,6 +30,14 @@
 //!   `AuditUnacknowledged` and no export; import returns it with its
 //!   `Imported` inside; each record names the act, the actor and the
 //!   export's contents (ADR-0020 D85);
+//! - a workspace made while the stores are read refuses the export, since
+//!   the stores are asked after the last read; a store that can't say
+//!   whether its database holds any fails the export with its own variant;
+//!   the refusal is audited and its record holds no contents; with
+//!   `without_workspaces` no store is asked. Each rule's mutant fails its
+//!   test: asked before the reads, or asked with `without_workspaces` too,
+//!   an error taken as a no, and the refusal tagged `Error`. The SQL stores'
+//!   answers are in `tests/export_round_trip.rs`;
 //! - no `DecodeError`, `ImportError` or `janiform::audit` event of these
 //!   cases holds a seed, digest, id or `jti` of the fixture, its used
 //!   assertion's digest among them (invariant 54).
@@ -39,6 +47,7 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,15 +59,15 @@ use common::export::{
 };
 use common::policy;
 use common::refresh::{clients, refresh, tokens, WEB, WEB_CB};
-use common::sentinel::SentinelGrantStore;
+use common::sentinel::{SentinelGrantStore, SentinelKeyStore, SentinelPolicyStore};
 use common::token::MCP;
 use common::trace::{install, Collect};
 use janiform::{
     ActorEvidence, AuditMode, AuditOutcome, AuditPoint, BoxFut, ClientId, Clock, CodeRecord,
-    Decision, DecodeError, Export, ExportError, ExportScope, ExportSection, Facts, ImportError,
-    IssuerId, KeyRing, MemoryPolicyStore, OnFail, PartialCause, Policies, PolicyStore,
-    PolicyStoreError, Probe, SessionDigest, SigningKeyCounts, SigningKeyStore, SubjectDigest,
-    SubjectId, TokenDigest,
+    CompareAndSet, Decision, DecodeError, Export, ExportError, ExportScope, ExportSection, Facts,
+    ImportError, IssuerId, KeyRing, KeyStoreError, MemoryPolicyStore, MemorySigningKeyStore,
+    OnFail, PartialCause, Policies, PolicyStore, PolicyStoreError, Probe, SessionDigest,
+    SigningKeyCounts, SigningKeyStore, SubjectDigest, SubjectId, TokenDigest,
 };
 use serde_json::json;
 
@@ -1153,4 +1162,201 @@ async fn a_policy_store_holding_no_set_exports_no_policy_section() {
         Some(TARGET_POLICY.to_string())
     );
     assert_clean(&src, &collect, &[]).await;
+}
+
+/// A key store whose database holds a workspace once `made` is set.
+struct KeysBesideWorkspaces {
+    inner: MemorySigningKeyStore,
+    made: Arc<AtomicBool>,
+}
+
+impl SigningKeyStore for KeysBesideWorkspaces {
+    fn load(&self) -> BoxFut<'_, Result<KeyRing, KeyStoreError>> {
+        self.inner.load()
+    }
+
+    fn replace(
+        &self,
+        expected_generation: u64,
+        ring: KeyRing,
+    ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>> {
+        self.inner.replace(expected_generation, ring)
+    }
+
+    fn holds_workspaces(&self) -> BoxFut<'_, Result<bool, KeyStoreError>> {
+        Box::pin(async { Ok(self.made.load(Ordering::SeqCst)) })
+    }
+}
+
+/// A policy store whose read, the last of an export, sets `made`: someone
+/// makes a workspace while it runs.
+struct PoliciesReadAsOneIsMade {
+    inner: MemoryPolicyStore,
+    made: Arc<AtomicBool>,
+}
+
+impl PolicyStore for PoliciesReadAsOneIsMade {
+    fn current(&self) -> BoxFut<'_, Result<Arc<Policies>, PolicyStoreError>> {
+        self.made.store(true, Ordering::SeqCst);
+        PolicyStore::current(&self.inner)
+    }
+
+    fn replace(&self, policies: Policies) -> BoxFut<'_, Result<(), PolicyStoreError>> {
+        PolicyStore::replace(&self.inner, policies)
+    }
+}
+
+/// Stores that hold no workspace until an export's last read, and then one,
+/// in the key store's database.
+fn stores_as_one_is_made() -> Stores {
+    let made = Arc::new(AtomicBool::new(false));
+    Stores {
+        keys: Arc::new(KeysBesideWorkspaces {
+            inner: MemorySigningKeyStore::default(),
+            made: made.clone(),
+        }),
+        policies: Arc::new(PoliciesReadAsOneIsMade {
+            inner: MemoryPolicyStore::new(policy::policies(TARGET_POLICY)),
+            made,
+        }),
+        ..memory_stores()
+    }
+}
+
+/// A workspace made during the last read, in the database of a store that
+/// was read before it, refuses the export: every store is asked after the
+/// last read, and not after its own.
+#[tokio::test]
+async fn a_workspace_made_while_the_stores_are_read_refuses_the_export() {
+    let collect = Collect::default();
+    let _guard = install(&collect);
+    let src = source(AuditMode::DiagnosticOnly).await;
+    let t = target(&src, stores_as_one_is_made(), AuditMode::DiagnosticOnly).await;
+    let got = t.h.jf.export(&JOB, ExportScope::default()).await;
+    assert!(
+        matches!(got, Err(ExportError::WorkspacesLeftOut)),
+        "{got:?}"
+    );
+}
+
+/// A store that can't say whether its database holds workspaces fails the
+/// export with that store's own variant, and no export is returned. With
+/// `without_workspaces` the same store is not asked, and the export is made.
+#[tokio::test]
+async fn a_store_that_cannot_say_whether_it_holds_workspaces_fails_the_export() {
+    const ASKED: &str = "holds_workspaces";
+    let collect = Collect::default();
+    let _guard = install(&collect);
+    let src = source(AuditMode::DiagnosticOnly).await;
+    let grants = Arc::new(SentinelGrantStore::default());
+    grants.fail(ASKED);
+    let keys = Arc::new(SentinelKeyStore::default());
+    keys.fail(ASKED);
+    let policies = Arc::new(SentinelPolicyStore::new(policy::policies(TARGET_POLICY)));
+    policies.fail(ASKED);
+    let cases = [
+        (
+            "grant_store",
+            Stores {
+                grants: grants.clone(),
+                ..memory_stores()
+            },
+        ),
+        (
+            "key_store",
+            Stores {
+                keys: keys.clone(),
+                ..memory_stores()
+            },
+        ),
+        ("session_store", memory_stores()),
+        (
+            "policy_store",
+            Stores {
+                policies: policies.clone(),
+                ..memory_stores()
+            },
+        ),
+    ];
+    for (failing, stores) in cases {
+        let sink = Sink::acking();
+        let on_fail = Decide::new(OnFail::Proceed);
+        let t = target(&src, stores, required(&sink, &on_fail)).await;
+        if failing == "session_store" {
+            t.h.sessions.fail_holds_workspaces();
+        }
+        let asked = || {
+            (
+                grants.failed(ASKED),
+                keys.failed(ASKED),
+                policies.failed(ASKED),
+            )
+        };
+        let before = asked();
+        t.h.jf
+            .export(&JOB, ExportScope::default().without_workspaces())
+            .await
+            .unwrap_or_else(|e| panic!("{failing}: {e:?}"));
+        assert_eq!(asked(), before, "{failing}: not asked");
+
+        let got = t.h.jf.export(&JOB, ExportScope::default()).await;
+        let own = match &got {
+            Err(ExportError::GrantStore(_)) => "grant_store",
+            Err(ExportError::KeyStore(_)) => "key_store",
+            Err(ExportError::SessionStore(_)) => "session_store",
+            Err(ExportError::PolicyStore(_)) => "policy_store",
+            other => panic!("{failing}: {other:?}"),
+        };
+        assert_eq!(own, failing);
+        let rec = sink.records().pop().unwrap();
+        assert_eq!(
+            (rec.point, rec.outcome, rec.reason, rec.export),
+            (AuditPoint::Export, AuditOutcome::Error, Some(failing), None)
+        );
+    }
+}
+
+/// An export refused over workspaces writes one record: rejected, tagged
+/// `workspaces_left_out`, with the actor and no contents, and the event
+/// says the same.
+#[tokio::test]
+async fn an_export_refused_over_workspaces_is_recorded_with_its_actor_and_no_contents() {
+    let collect = Collect::default();
+    let _guard = install(&collect);
+    let src = source(AuditMode::DiagnosticOnly).await;
+    let sink = Sink::acking();
+    let on_fail = Decide::new(OnFail::Proceed);
+    let t = target(&src, stores_as_one_is_made(), required(&sink, &on_fail)).await;
+    let err =
+        t.h.jf
+            .export(&JOB, ExportScope::default())
+            .await
+            .unwrap_err();
+    assert!(matches!(err, ExportError::WorkspacesLeftOut), "{err:?}");
+    let recs: Vec<_> = sink
+        .records()
+        .into_iter()
+        .filter(|r| r.point == AuditPoint::Export)
+        .collect();
+    assert_eq!(recs.len(), 1);
+    let rec = &recs[0];
+    assert_eq!(
+        (rec.outcome, rec.reason),
+        (AuditOutcome::Rejected, Some("workspaces_left_out"))
+    );
+    assert_eq!((rec.act, rec.actor.clone()), (Some("export"), Some(JOB)));
+    assert_eq!(rec.actor_evidence, Some(ActorEvidence::Asserted));
+    assert_eq!(rec.export, None);
+
+    let events = collect.0.lock().unwrap().clone();
+    let event = events
+        .iter()
+        .rfind(|e| e.get("point").is_some_and(|p| p == "export"))
+        .expect("the refusal was traced");
+    assert_eq!(event["outcome"], "rejected");
+    assert_eq!(event["reason"], "workspaces_left_out");
+    for count in ["grants", "signing_keys", "sessions"] {
+        assert_eq!(event.get(count), None, "{event:?}");
+    }
+    assert_clean(&src, &collect, &[text(&err, &err)]).await;
 }
