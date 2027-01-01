@@ -79,6 +79,40 @@ policy decides.
 > editing. `edit_note` must still call `check` and refuse to edit
 > Alice's note for Bob.
 
+### If your app hands out an id
+
+A tool may give the caller an id to send back later: a shopping cart, a
+running job, the next page of a list. **Knowing the id doesn't prove that the
+caller may use it.** Bob could send the id of Alice's cart, and Janiform would
+say only that Bob is signed in.
+
+So when you make the id, store who it was for. Store the issuer and the
+subject, because two issuers can each have a subject called `alice`. When the
+id comes back, compare both:
+
+```rust
+use janiform::{IssuerId, SubjectId, VerifiedPrincipal};
+
+struct Cart {
+    issuer: IssuerId,
+    subject: SubjectId,
+    // what is in it
+}
+
+fn may_use(who: &VerifiedPrincipal, cart: &Cart) -> bool {
+    who.issuer == cart.issuer && who.subject == cart.subject
+}
+```
+
+Give Bob the same answer for Alice's cart as for one that doesn't exist, so
+that he can't find out which ids are real. Make ids random and long enough
+that nobody can guess one.
+
+The MCP specification asks for this too, under
+[state handle hijacking](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices).
+Its 2026-07-28 version has no sessions of its own. If your app still serves
+clients on an older version, treat their `Mcp-Session-Id` the same way.
+
 ## What to mount
 
 | Entry point | What to mount | What the caller presents |
