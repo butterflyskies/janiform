@@ -42,8 +42,9 @@ You also pass a `SignInMode`, from your app's own on/off switch:
   path, `routes_at` is `Root`: use `merge`. With `/auth/callback`, it's
   `Nested("/auth")`: pass that path to `nest`. Any other ending is refused,
   and so is a path that could be read two ways, such as `//callback` or
-  `/callback/`. A space or a line break anywhere in the address is refused
-  too, since the sign-in service would see a different address.
+  `/callback/`. It has to be a web address, written in full, with no `#` in
+  it. A space or a line break anywhere is refused too, since the sign-in
+  service would see a different address.
 - **`audience` can't be the same as `client_id`.** The sign-in service puts
   the client ID in its ID tokens, and those must not pass for access tokens.
 - **`session_ttl` is at least one second.**

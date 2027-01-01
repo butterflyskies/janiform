@@ -312,8 +312,9 @@ grant store's constructor sets it, not `Config`.
 
 Session lifetime (`session_ttl`, `src/config.rs:110`): no default constant
 for `Config`, where it is a required field, from one second to 2^52
-seconds. An app that fills in `SignInSettings` and leaves it out gets 8
-hours (`DEFAULT_SESSION_TTL`, `src/sign_in.rs`).
+seconds. *Added later, with #375, and not in the code at `fdac920`:* an app
+that fills in `SignInSettings` and leaves it out gets 8 hours
+(`DEFAULT_SESSION_TTL`, `src/sign_in.rs`).
 
 Where the earlier notes pointed: `src/config.rs:273-284` at `140ef09` is
 the end of the `ConfigError` enum and the access-token and key-rotation

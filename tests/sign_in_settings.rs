@@ -318,7 +318,6 @@ fn a_redirect_url_that_does_not_end_in_callback_is_refused() {
         "https://app.test/mycallback",
         "https://app.test/Callback",
         "https://app.test/auth?next=/callback",
-        "https://app.test/auth#/callback",
     ] {
         let reason = redirect_reason(redirect_url);
         assert!(
@@ -350,8 +349,6 @@ fn a_redirect_url_whose_path_a_parser_rewrites_is_refused() {
         "https://app.test\\auth\\callback",
         "https://app.test/caf\u{e9}/callback",
         "https://app.test/{tenant}/callback",
-        "https:///app.test/callback",
-        "https:/app.test/callback",
     ] {
         let reason = redirect_reason(redirect_url);
         assert!(
@@ -374,6 +371,52 @@ fn a_redirect_url_with_a_space_or_a_line_break_anywhere_is_refused() {
         assert_eq!(
             redirect_reason(url),
             "it has a space, a line break or another control character in it",
+            "{url:?}"
+        );
+    }
+}
+
+#[test]
+fn a_redirect_url_that_is_not_a_web_address_is_refused() {
+    for url in [
+        "myapp://app.test/auth/callback",
+        "ftp://app.test/auth/callback",
+        "file:///auth/callback",
+    ] {
+        assert_eq!(
+            redirect_reason(url),
+            "it must begin with https:// or http://",
+            "{url:?}"
+        );
+    }
+}
+
+#[test]
+fn a_redirect_url_without_its_host_after_the_slashes_is_refused() {
+    for url in [
+        "https:/app.test/callback",
+        "https:app.test/callback",
+        "https:///app.test/callback",
+        "https:/app.test/callback?next=://y/callback",
+    ] {
+        assert_eq!(
+            redirect_reason(url),
+            "it must have '://' and then its host",
+            "{url:?}"
+        );
+    }
+}
+
+#[test]
+fn a_redirect_url_with_a_fragment_is_refused() {
+    for url in [
+        "https://app.test/auth/callback#top",
+        "https://app.test/auth/callback#",
+        "https://app.test/auth#/callback",
+    ] {
+        assert_eq!(
+            redirect_reason(url),
+            "it has a fragment ('#'), which a redirect URL must not have",
             "{url:?}"
         );
     }

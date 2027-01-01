@@ -7,7 +7,7 @@ use std::time::Duration;
 use openidconnect::url::Url;
 
 use crate::config::{check_session_ttl, Config, ProviderConfig};
-use crate::resource::{has_route_syntax, ProtectedResource};
+use crate::resource::{has_route_syntax, has_written_authority, ProtectedResource};
 
 /// How long a session lasts when [`SignInSettings::session_ttl`] is not
 /// set: 8 hours.
@@ -225,11 +225,12 @@ impl SignInSettings {
     /// - [`SignInSettingsError::Missing`] for no issuer, client id or
     ///   redirect URL, or in [`SignInMode::LoginAndTokens`] no audience;
     /// - [`SignInSettingsError::Invalid`] for a redirect URL that is not a
-    ///   URL, that has a space or a line break anywhere, or whose path does
-    ///   not say where the routes go: it does not
-    ///   end in `/callback`, has an empty segment (`//callback`), is written
-    ///   another way than a URL parser reads it (`/a/../callback`), or has a
-    ///   segment axum reads as a pattern (`/:tenant/callback`);
+    ///   URL; that has a space or a line break anywhere, a scheme other than
+    ///   `http` and `https`, no `://` before its host, or a fragment; or whose
+    ///   path does not say where the routes go: it does not end in
+    ///   `/callback`, has an empty segment (`//callback`), is written another
+    ///   way than a URL parser reads it (`/a/../callback`), or has a segment
+    ///   axum reads as a pattern (`/:tenant/callback`);
     /// - [`SignInSettingsError::Invalid`] for a session lifetime that
     ///   [`Janiform::new`](crate::Janiform::new) refuses: below one second,
     ///   or above 2^52 seconds;
@@ -330,6 +331,15 @@ fn routes_at(redirect_url: &str) -> Result<RoutesAt, String> {
         return Err("it has a space, a line break or another control character in it".into());
     }
     let url = Url::parse(redirect_url).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("it must begin with https:// or http://".into());
+    }
+    if !has_written_authority(redirect_url) {
+        return Err("it must have '://' and then its host".into());
+    }
+    if url.fragment().is_some() {
+        return Err("it has a fragment ('#'), which a redirect URL must not have".into());
+    }
     let path = url.path();
     let Some(prefix) = path.strip_suffix("/callback") else {
         return Err("its path must be /callback, or end in it, such as /auth/callback".into());
