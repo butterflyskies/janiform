@@ -709,12 +709,16 @@ The method's own documentation and the changelog do.
 
 **What this does not catch:**
 
-- A workspace made after the stores have answered. Nothing spans the stores
+- A workspace made in a SQLite file or Postgres schema after it was last asked
+  about, even while another store is still answering. Nothing spans the stores
   (D102), and nothing spans the question and the end of the export.
-- Workspaces in a database that none of the four stores uses. If an app keeps
-  only its workspaces there, nothing can refuse. The pending store (ADR-0024) is
-  not exported and not asked, so the same holds for a database that only it
-  shares with the workspaces.
+- Workspaces in a file or schema that none of the four stores uses, another
+  schema of the same database included. The pending store (ADR-0024) is not
+  exported and not asked, so the same holds for one that only it shares with the
+  workspaces.
+
+So an export that succeeds without `without_workspaces()` says that each file or
+schema asked about held no workspace when it was asked, and nothing of any other.
 
 **The move of D106 is refused too** when the source holds workspaces. An export
 cannot move them.

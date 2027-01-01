@@ -585,13 +585,15 @@ impl Janiform {
     /// other three), the session store also when the sessions are left out.
     /// The first yes refuses the export, unless
     /// [`ExportScope::without_workspaces`] was called: then no store is
-    /// asked. Two things this can't catch:
+    /// asked. An export that succeeds without that call says that each
+    /// SQLite file or Postgres schema asked about held no workspace when it
+    /// was asked. Two things this can't catch:
     ///
-    /// - a workspace made after the stores have answered;
-    /// - workspaces in a database that none of those four stores uses. If
-    ///   they are all an app keeps there, nothing can refuse. The pending
-    ///   store is not asked, so the same holds for a database that only it
-    ///   shares with them.
+    /// - a workspace made in a file or schema after it was last asked about,
+    ///   even while another store is still answering;
+    /// - workspaces in a file or schema that none of those four stores uses,
+    ///   another schema of the same database included. The pending store is
+    ///   not asked, so the same holds for one that only it shares with them.
     ///
     /// On SQLite the reads hold the one connection, so every other call
     /// waits behind them: an export of a live instance is a short outage.
