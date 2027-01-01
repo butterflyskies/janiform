@@ -271,6 +271,10 @@ impl SessionStore for PostgresSessionStore {
             .map_err(session_error)
         })
     }
+
+    fn holds_workspaces(&self) -> BoxFut<'_, Result<bool, StoreError>> {
+        Box::pin(async move { self.db.holds_workspaces().await.map_err(session_error) })
+    }
 }
 
 /// Every session live at `now`, sorted by digest bytes, read on the

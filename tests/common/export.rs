@@ -409,7 +409,7 @@ pub fn assert_holds_none(what: &str, text: &str, needles: &[String]) {
 
 #[cfg(feature = "sqlite")]
 pub mod sqlite {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use janiform::{SqliteConfig, SqliteStore};
@@ -436,7 +436,12 @@ pub mod sqlite {
 
     /// The four stores of a new SQLite file in `dir`, and the open file.
     pub async fn sqlite_stores(dir: &Scratch) -> (SqliteStore, Stores) {
-        let file = dir.0.join(format!("{:016x}.db", rand::random::<u64>()));
+        sqlite_stores_at(&dir.0.join(format!("{:016x}.db", rand::random::<u64>()))).await
+    }
+
+    /// The four stores of the SQLite file at `file`, made if it is not
+    /// there, and the open file.
+    pub async fn sqlite_stores_at(file: &Path) -> (SqliteStore, Stores) {
         let store = SqliteConfig::new(file).open().await.unwrap();
         let stores = Stores {
             grants: Arc::new(store.grant_store()),

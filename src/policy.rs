@@ -280,6 +280,19 @@ pub trait PolicyStore: Send + Sync + 'static {
     /// is half applied, and none is lost to another's read (ADR-0022
     /// D98).
     fn replace(&self, policies: Policies) -> BoxFut<'_, Result<(), PolicyStoreError>>;
+
+    /// Whether the database this store keeps its policies in also holds
+    /// workspaces (ADR-0030), deleted ones included: a deleted workspace
+    /// leaves its history and its spent name. An export carries none of
+    /// it, so [`crate::Janiform::export`] asks this and refuses on a yes
+    /// (ADR-0023).
+    ///
+    /// The default answer is no. A store that wraps another one must
+    /// forward this call to it: otherwise the workspaces are left out of
+    /// an export with no word.
+    fn holds_workspaces(&self) -> BoxFut<'_, Result<bool, PolicyStoreError>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// An in-process policy store whose policies the host replaces at run time.

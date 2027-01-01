@@ -743,6 +743,19 @@ pub trait SigningKeyStore: Send + Sync + 'static {
         expected_generation: u64,
         ring: KeyRing,
     ) -> BoxFut<'_, Result<CompareAndSet, KeyStoreError>>;
+
+    /// Whether the database this store keeps its ring in also holds
+    /// workspaces (ADR-0030), deleted ones included: a deleted workspace
+    /// leaves its history and its spent name. An export carries none of
+    /// it, so [`crate::Janiform::export`] asks this and refuses on a yes
+    /// (ADR-0023).
+    ///
+    /// The default answer is no. A store that wraps another one must
+    /// forward this call to it: otherwise the workspaces are left out of
+    /// an export with no word.
+    fn holds_workspaces(&self) -> BoxFut<'_, Result<bool, KeyStoreError>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// An in-process key store for tests and examples. Its keys do not survive

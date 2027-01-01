@@ -1064,6 +1064,19 @@ pub trait GrantStore: Send + Sync + 'static {
         export: GrantExport,
         now: SystemTime,
     ) -> BoxFut<'_, Result<StoreImport, GrantStoreError>>;
+
+    /// Whether the database this store keeps its rows in also holds
+    /// workspaces (ADR-0030), deleted ones included: a deleted workspace
+    /// leaves its history and its spent name. An export carries none of
+    /// it, so [`crate::Janiform::export`] asks this and refuses on a yes
+    /// (ADR-0023).
+    ///
+    /// The default answer is no. A store that wraps another one must
+    /// forward this call to it: otherwise the workspaces are left out of
+    /// an export with no word.
+    fn holds_workspaces(&self) -> BoxFut<'_, Result<bool, GrantStoreError>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// The time a bucket takes from empty to full, `C × T`; a window longer

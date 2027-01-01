@@ -1985,6 +1985,10 @@ impl GrantStore for PostgresGrantStore {
             ))
         })
     }
+
+    fn holds_workspaces(&self) -> BoxFut<'_, Result<bool, GrantStoreError>> {
+        Box::pin(async move { self.db.holds_workspaces().await.map_err(grant_error) })
+    }
 }
 
 #[cfg(test)]

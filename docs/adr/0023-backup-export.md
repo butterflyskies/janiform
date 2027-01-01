@@ -48,6 +48,10 @@ step whose outcome is unknown leaves it. D106's procedure is in
 contract cases; the round trip's Postgres leg runs where
 `JANIFORM_POSTGRES_URL` is set.
 
+Workspaces (ADR-0030) came later, and an export does not carry them. It
+refuses instead: see "Amendment: an export refuses to leave workspaces out",
+at the end.
+
 ## Context
 Read on main at `c92e329`. What each trait can give an export today:
 
@@ -664,3 +668,61 @@ messages, is in PR #124's comments.
 5. **The issuance limit's state:** (a) left out, so the target's
    buckets start full; (b) carried, the store's clock with it.
    Decided (a).
+
+## Amendment: an export refuses to leave workspaces out
+
+For janiform#365. Built.
+
+ADR-0030 added workspaces to the same databases after this record was
+written. An export did not carry them and did not say so. Someone who moved a
+database with an export and an import lost every workspace.
+
+**The promise:** an export either has nothing to leave out, or it fails and
+says that it would leave workspaces out, unless the caller asked for that by
+name.
+
+- **Each store is asked.** `GrantStore`, `SigningKeyStore`, `SessionStore` and
+  `PolicyStore` have one more method, `holds_workspaces`. It asks whether the
+  database that the store keeps its rows in also holds workspaces. The SQLite
+  and Postgres stores look for any row in the table `workspaces`. That table is
+  there in every build, so the answer does not depend on the feature
+  `workspaces`.
+- **A deleted workspace counts.** It keeps its row, its history and its spent
+  name, and an export would lose all three.
+- **The question comes after the last read.** A workspace made while the stores
+  are being read is then seen. Each of the four that the handle holds is asked,
+  whatever the scope says: the session store too when the sessions are left out. The first
+  yes ends it.
+- **A yes is a refusal:** `ExportError::WorkspacesLeftOut`, recorded as
+  `Rejected` with the reason `workspaces_left_out`. A store that fails to answer
+  fails the export with the error that store already has.
+- **`ExportScope::without_workspaces()` goes ahead.** As with the seeds and the
+  sessions (D101), it is a call that a reviewer finds by name. The stores are
+  then not asked.
+
+**The method has a default answer, no.** D105's methods have none, because a
+default there would let a store compile and its export fail later. Here the
+default is the true answer for a store that shares no database with workspaces,
+which is every store an app wrote before this. The cost falls on a store that
+wraps another one: it has to forward the call, and the compiler does not say so.
+The method's own documentation and the changelog do.
+
+**What this does not catch:**
+
+- A workspace made in a SQLite file or Postgres schema after it was last asked
+  about, even while another store is still answering. Nothing spans the stores
+  (D102), and nothing spans the question and the end of the export.
+- Workspaces in a file or schema that none of the four stores uses, another
+  schema of the same database included. The pending store (ADR-0024) is not
+  exported and not asked, so the same holds for one that only it shares with the
+  workspaces.
+
+So an export that succeeds without `without_workspaces()` says that each file or
+schema asked about held no workspace when it was asked, and nothing of any other.
+
+**The move of D106 is refused too** when the source holds workspaces. An export
+cannot move them.
+
+**Carrying the workspaces in the export is not designed here.** It needs a
+section, a format version and a way in on import. Until then, a refusal keeps
+anyone from losing them without knowing.

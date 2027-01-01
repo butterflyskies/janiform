@@ -417,6 +417,10 @@ impl GrantStore for SentinelGrantStore {
     ) -> BoxFut<'_, Result<janiform::StoreImport, GrantStoreError>> {
         guarded!(self, "import", self.inner.import(export, now))
     }
+
+    fn holds_workspaces(&self) -> BoxFut<'_, Result<bool, GrantStoreError>> {
+        guarded!(self, "holds_workspaces", self.inner.holds_workspaces())
+    }
 }
 
 /// A memory signing key store that fails the operations named by
@@ -465,6 +469,14 @@ impl SigningKeyStore for SentinelKeyStore {
             self.inner.replace(expected_generation, ring)
         }
     }
+
+    fn holds_workspaces(&self) -> BoxFut<'_, Result<bool, KeyStoreError>> {
+        if self.ops.fails("holds_workspaces") {
+            Box::pin(async { Err(key_store_error()) })
+        } else {
+            self.inner.holds_workspaces()
+        }
+    }
 }
 
 /// A memory policy store that fails the operations named by
@@ -509,6 +521,14 @@ impl PolicyStore for SentinelPolicyStore {
             Box::pin(async { Err(policy_store_error()) })
         } else {
             PolicyStore::replace(&self.inner, policies)
+        }
+    }
+
+    fn holds_workspaces(&self) -> BoxFut<'_, Result<bool, PolicyStoreError>> {
+        if self.ops.fails("holds_workspaces") {
+            Box::pin(async { Err(policy_store_error()) })
+        } else {
+            self.inner.holds_workspaces()
         }
     }
 }

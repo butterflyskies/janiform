@@ -224,7 +224,14 @@ composed.
    and one that gets no connection within the acquire timeout is an error.
    What runs out does so on the database's clock, read when the call has its
    locks, so the instances' own clocks don't matter here. **`Janiform::export`
-   does not carry any of this:** only a backup of the database does.
+   carries none of this, and says so:** once the schema holds a workspace, a
+   deleted one included, an export through any store on that schema fails with
+   `ExportError::WorkspacesLeftOut`. Back the workspaces up with the database.
+   To export the rest without them, call `ExportScope::without_workspaces()`.
+   The app's own code may wrap a store: then the wrapper has to forward
+   `holds_workspaces`, or the export leaves them out with no word. The same
+   happens if the workspaces are in a schema that holds none of the grant, key,
+   session and policy stores.
 
 ## What the store holds, and where it ends up
 
@@ -418,13 +425,21 @@ own, and keeps the bytes where it keeps the database's backups.
   refreshes; without the sessions, every person signs in once. An export
   holding the seeds lets its holder sign as the deployment: treat it as
   the key itself, and delete it when it is no longer needed.
+- **What is never in it: workspaces.** If a store's database holds any, the
+  export is refused (`ExportError::WorkspacesLeftOut`), unless the scope says
+  `without_workspaces()`. Keep a backup of the database for them.
+- **Writing it down.** Call `export` first, before you touch any file. Write the
+  bytes to a temporary file beside the old backup. Replace the old one only
+  after the write and the close have both succeeded. Then a refusal, a failed
+  store or a full disk leaves you the last good backup.
 - **Before an upgrade from 0.1.0 or 0.1.1,** take an export with it and keep
   it. The new version's exports are version 3, which neither can import, even
   where no key is RS256. The export from before the upgrade holds nothing
   written after it: going back with it loses that.
 - **Each store is read in one consistent step,** in the order grants,
   keys, sessions, policies; nothing spans the stores, and writes go on
-  while it reads (D102). On Postgres a whole read runs under
+  while it reads (D102). So an export that succeeds does not mean that the
+  stores were read at the same instant. On Postgres a whole read runs under
   `PostgresConfig::with_export_timeout`, not the per-call bound.
 - **The record.** The handle writes one `Export` audit record after the
   reads, naming the actor and what the export holds, never a value.
@@ -494,6 +509,9 @@ replay, after the restore and before the instances serve again:
 
 The move ADR-0023 D106 is built on. It loses nothing: the seeds and the
 sessions go with it, so no token is refused and nobody signs in again.
+**It can't move workspaces.** If the file holds any, step 2 is refused. Adding
+`without_workspaces()` there moves the rest, and the app starts on Postgres with
+no workspaces.
 
 1. Stop traffic to the SQLite instance and keep it running: its file is
    read only through it (ADR-0019 D81).

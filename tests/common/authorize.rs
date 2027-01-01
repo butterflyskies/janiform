@@ -300,12 +300,14 @@ async fn whoami(who: VerifiedPrincipal) -> String {
 }
 
 /// The host's session store: a memory one unless [`Sessions::over`] names
-/// another, keeping every record saved, and able to fail loads with
+/// another, keeping every record saved, and able to fail loads, and the
+/// question whether it holds workspaces, with
 /// [`super::sentinel::session_error`].
 pub struct Sessions {
     inner: Arc<dyn SessionStore>,
     saved: Mutex<Vec<SessionRecord>>,
     fail_loads: AtomicBool,
+    fail_holds_workspaces: AtomicBool,
 }
 
 impl Default for Sessions {
@@ -321,12 +323,18 @@ impl Sessions {
             inner,
             saved: Mutex::default(),
             fail_loads: AtomicBool::new(false),
+            fail_holds_workspaces: AtomicBool::new(false),
         }
     }
 
     /// Makes every later load fail.
     pub fn fail_loads(&self) {
         self.fail_loads.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes every later `holds_workspaces` fail.
+    pub fn fail_holds_workspaces(&self) {
+        self.fail_holds_workspaces.store(true, Ordering::SeqCst);
     }
 
     /// Every record saved so far, in order.
@@ -370,6 +378,13 @@ impl SessionStore for Sessions {
         now: SystemTime,
     ) -> BoxFut<'_, Result<janiform::StoreImport, StoreError>> {
         self.inner.import(sessions, now)
+    }
+
+    fn holds_workspaces(&self) -> BoxFut<'_, Result<bool, StoreError>> {
+        if self.fail_holds_workspaces.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(super::sentinel::session_error()) });
+        }
+        self.inner.holds_workspaces()
     }
 }
 

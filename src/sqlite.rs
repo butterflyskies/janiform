@@ -1061,6 +1061,19 @@ impl Db {
         })
     }
 
+    /// Whether the file holds a workspace, deleted ones included: a deleted
+    /// workspace keeps its row (ADR-0030). The table is there in every
+    /// build, with the feature `workspaces` or without it.
+    pub(crate) async fn holds_workspaces(&self) -> Result<bool, SqliteError> {
+        self.transact("holds_workspaces", |mut tx| async move {
+            let found = sqlx::query_scalar::<_, i64>("SELECT 1 FROM workspaces LIMIT 1")
+                .fetch_optional(&mut *tx)
+                .await;
+            (tx, found.map(|row| row.is_some()).map_err(Fail::Sql))
+        })
+        .await
+    }
+
     /// [`Db::transact`], its wait for the connection bounded by `wait`.
     async fn run<T, F, Fut>(
         &self,
