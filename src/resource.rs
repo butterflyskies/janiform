@@ -226,10 +226,7 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
     // (only `{{` and `}}` escape braces), so these paths are refused.
     // Parsing percent-encodes `{` and `}`, so only `:` and `*` reach here
     // in practice; braces are checked so the rule does not rest on that.
-    if metadata_path
-        .split('/')
-        .any(|seg| seg.starts_with([':', '*']) || seg.contains(['{', '}']))
-    {
+    if has_route_syntax(&metadata_path) {
         return Err(invalid(
             "a resource path has no segment that begins with ':' or '*' or holds '{' or '}'",
         ));
@@ -244,6 +241,13 @@ pub(crate) fn check_resource(resource: &str) -> Result<Checked, OidcError> {
         metadata_url,
         metadata_path,
     })
+}
+
+/// Whether `path` has a segment axum reads as route syntax: one that begins
+/// with `:` or `*`, or holds `{` or `}`.
+pub(crate) fn has_route_syntax(path: &str) -> bool {
+    path.split('/')
+        .any(|segment| segment.starts_with([':', '*']) || segment.contains(['{', '}']))
 }
 
 /// Whether the text of an `http` or `https` URL has `://` and then its

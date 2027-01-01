@@ -519,6 +519,9 @@ src/session.rs    SessionStore trait (keyed by SessionDigest, never the id; ADR-
                   (is_live_at, principal(&id)), StoreError,
                   MemorySessionStore (in-process; tests and examples);
                   src/session/contract.rs: session_store_contract
+src/sign_in.rs    SignInSettings (secret redacted in Debug) and its check(mode), which
+                  gives a SignIn (Config, ProtectedResource, RoutesAt) or a
+                  SignInSettingsError; SignInMode, SignInSetting, DEFAULT_SESSION_TTL
 src/layer.rs      PrincipalLayer/PrincipalService (session or bearer source), SESSION_COOKIE,
                   VerifiedPrincipal extractor (PrincipalRejection), require_principal():
                   RequirePrincipalLayer/RequirePrincipalService (ADR-0009)
@@ -935,8 +938,9 @@ cargo deny check                                      # advisories, bans, licens
   message stating that invariant (`"cookie names and values are
   base64url"`, `"a reservation is committed at most once"`).
 - **Secrets in `Debug`** are redacted by hand-written impls: `SessionId`,
-  and `ProviderConfig::secret` (test `provider_debug_redacts_the_secret` in
-  `tests/config.rs`). A new type holding a secret gets the same treatment.
+  `ProviderConfig::secret` (test `provider_debug_redacts_the_secret` in
+  `tests/config.rs`) and `SignInSettings::client_secret`
+  (`tests/sign_in_settings.rs`). A new type holding a secret gets the same treatment.
   `AuditMode`'s `Debug` prints no sink internals (`src/audit.rs`).
 - **Docs.** Every public item has a doc comment (`cargo doc` must stay
   warning-free, per `.githooks/pre-commit`). Prose is plain and declarative,

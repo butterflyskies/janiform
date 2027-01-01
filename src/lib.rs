@@ -132,6 +132,7 @@ mod resource;
 mod revocations;
 mod scopes;
 mod session;
+mod sign_in;
 mod spiffe;
 // The value shapes the SQL stores share: compiled with either SQL store's
 // feature.
@@ -225,6 +226,10 @@ pub use session::{
     EndSessionsError, MemorySessionStore, SessionDigest, SessionRecord, SessionStore,
     SessionsEnded, StoreError, SESSION_KEPT_AFTER_EXPIRY,
 };
+pub use sign_in::{
+    RoutesAt, SignIn, SignInMode, SignInSetting, SignInSettings, SignInSettingsError,
+    DEFAULT_SESSION_TTL,
+};
 pub use spiffe::{SpiffeError, SpiffeTrust};
 #[cfg(all(feature = "sqlite", feature = "workspaces"))]
 pub use sqlite::SqliteWorkspaceStore;
@@ -296,18 +301,7 @@ impl Janiform {
         sessions: Arc<dyn SessionStore>,
         audit: AuditMode,
     ) -> Result<Self, ConfigError> {
-        if cfg.session_ttl.is_zero() {
-            return Err(ConfigError::ZeroSessionTtl);
-        }
-        if cfg.session_ttl < std::time::Duration::from_secs(1) {
-            return Err(ConfigError::SessionTtlBelowOneSecond);
-        }
-        // It is added to a clock reading when a session is made (#84).
-        if crate::config::too_long(cfg.session_ttl) {
-            return Err(ConfigError::DurationTooLong {
-                setting: "session_ttl",
-            });
-        }
+        config::check_session_ttl(cfg.session_ttl)?;
         if cfg.provider.jwks_refresh_age >= cfg.provider.jwks_deadline {
             return Err(ConfigError::JwksRefreshAgeNotBelowDeadline);
         }
@@ -481,10 +475,7 @@ impl Janiform {
         }
         // axum reads such a segment as route syntax (as `check_resource`
         // refuses it for a resource, ADR-0011).
-        if path
-            .split('/')
-            .any(|seg| seg.starts_with([':', '*']) || seg.contains(['{', '}']))
-        {
+        if resource::has_route_syntax(path) {
             return Err(invalid(
                 "a segment begins with ':' or '*' or holds '{' or '}'",
             ));

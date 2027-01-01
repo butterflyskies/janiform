@@ -19,8 +19,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use http::{header, HeaderMap, Method, StatusCode};
 use janiform::{
-    Action, AuditMode, Config, Decision, Facts, IssuerId, Janiform, MemoryPolicyStore,
-    MemorySessionStore, Policies, Principal, ProviderConfig, Resource, SubjectId,
+    Action, AuditMode, Decision, Facts, IssuerId, Janiform, MemoryPolicyStore, MemorySessionStore,
+    Policies, Principal, Resource, RoutesAt, SignInMode, SignInSettings, SubjectId,
     VerifiedPrincipal,
 };
 use serde::Deserialize;
@@ -190,14 +190,19 @@ pub(crate) async fn app() -> Result<(TcpListener, Router, String), Box<dyn std::
     let origin = format!("http://{host}");
     let callback = format!("{origin}/auth/callback");
     let issuer = provider::start(&callback).await;
-    let provider = ProviderConfig::new(&issuer, provider::CLIENT_ID, callback)
-        .with_secret(provider::APP_SECRET);
+    let sign_in = SignInSettings {
+        issuer: Some(issuer.clone()),
+        client_id: Some(provider::CLIENT_ID.into()),
+        client_secret: Some(provider::APP_SECRET.into()),
+        redirect_url: Some(callback),
+        session_ttl: Some(Duration::from_secs(3600)),
+        ..Default::default()
+    }
+    .check(SignInMode::Login)?
+    .ok_or("sign-in is off")?;
     let policies = Policies::parse(include_str!("policy.cedar"), SCHEMA)?;
     let jf = Janiform::new(
-        Config {
-            provider,
-            session_ttl: Duration::from_secs(3600),
-        },
+        sign_in.config,
         Arc::new(MemorySessionStore::default()),
         AuditMode::DiagnosticOnly,
     )?
@@ -217,8 +222,12 @@ pub(crate) async fn app() -> Result<(TcpListener, Router, String), Box<dyn std::
         .route("/", get(|| async { Html(include_str!("index.html")) }))
         .route("/note", get(read).post(edit))
         .route("/share", post(share))
-        .with_state(Arc::new(app))
-        .nest("/auth", routes)
+        .with_state(Arc::new(app));
+    let router = match sign_in.routes_at {
+        RoutesAt::Root => router.merge(routes),
+        RoutesAt::Nested(path) => router.nest(&path, routes),
+    };
+    let router = router
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(layer)
         .layer(from_fn_with_state(host, local_only));

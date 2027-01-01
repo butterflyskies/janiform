@@ -30,6 +30,18 @@ release has to change.
 
 ### Added
 
+- `SignInSettings` checks an app's sign-in settings together (#375). The app
+  fills it in and calls `check` with a `SignInMode`: `Off`, `Login` or
+  `LoginAndTokens`. It gets back a `SignIn` with the `Config`, the
+  `ProtectedResource` if it takes access tokens, and where to put janiform's
+  routes (`RoutesAt`). Otherwise a `SignInSettingsError` says which setting is
+  wrong and why, by `SignInSetting`, so the app can print its own name for it.
+  - A setting that is set while sign-in is off is an error, so an app doesn't
+    run open by mistake. So is an audience in a mode that takes no tokens.
+  - An empty string counts as not set. An empty client secret therefore means
+    a public client: if yours failed to load, this doesn't notice.
+  - A session lasts 8 hours (`DEFAULT_SESSION_TTL`) unless the app says
+    otherwise.
 - With the features `workspaces` and `sqlite`, `SqliteStore::workspace_store`
   gives a `SqliteWorkspaceStore`, which keeps workspaces in the file with
   everything else (#361). `Janiform::export` doesn't carry them yet.
