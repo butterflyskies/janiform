@@ -288,6 +288,157 @@ async fn pg_a_guest_comes_in_while_the_workspace_is_deleted() {
     }
 }
 
+/// Every change that can say there is no workspace waits while its own is being
+/// deleted, and looks for it after the wait. Once it is deleted there is none,
+/// and nothing is put into what is left of it. If the delete is rolled back,
+/// the change is made. Each case has a workspace of its own, all in one schema:
+/// CI keeps every schema in memory until the run ends.
+#[tokio::test]
+async fn pg_a_change_waits_while_its_workspace_is_deleted() {
+    let changes = [
+        ("delete", "Deleted"),
+        ("add_member", "Added"),
+        ("set_grant", "Changed"),
+        ("remove_member", "Removed"),
+        ("set_rule", "Set"),
+        ("remove_rule", "Removed"),
+        ("block", "Blocked"),
+        ("unblock", "Unblocked"),
+        ("invite", "Invited"),
+        ("make_offer", "Offered { replaced: None }"),
+        ("show_in_searches", "Shown"),
+    ];
+    let mut site = Site::new().await;
+    for end in ENDS {
+        for (change, made) in changes {
+            let name = format!("{}-{}", change.replace('_', "-"), end.to_lowercase());
+            let of = || WorkspaceId::new(&name);
+            site.make(&name).await;
+            let added = site.store.add_member(of(), named("bob", false), AS_HOST);
+            assert_eq!(added.await.unwrap(), MemberAdd::Added);
+            let set = site.store.set_rule(of(), team("blue"), HOST).await;
+            assert_eq!(set.unwrap(), RuleSet::Set);
+            let blocked = site.store.block(of(), block("mallory"), HOST).await;
+            assert_eq!(blocked.unwrap(), MemberBlock::Blocked);
+            let mut first = Held::on(&site).await;
+            let at = workspace_key(&of());
+            let gone = first.call().delete(at, &host()).await;
+            assert_eq!(done(gone), WorkspaceDelete::Deleted);
+            let second = change_in(&site.store, &name, change);
+            let got = first.then(second, || {}, end).await;
+            if end == "ROLLBACK" {
+                assert_eq!(got, made, "{change}");
+                continue;
+            }
+            assert_eq!(got, "NoWorkspace", "{change}");
+            let of_it = format!("workspace_h = '\\x{}'", hex(&at));
+            for table in [
+                "workspace_members",
+                "workspace_rules",
+                "workspace_blocks",
+                "workspace_yeses",
+                "workspace_invitations",
+                "workspace_offers",
+            ] {
+                let left = format!("SELECT count(*) FROM $S.{table} WHERE {of_it}");
+                assert_eq!(site.scalar(&left).await, 0, "{change}: {table}");
+            }
+            let last = format!(
+                "SELECT count(*) FROM $S.workspace_history WHERE {of_it} AND change = '\"deleted\"' \
+                 AND seq = (SELECT max(seq) FROM $S.workspace_history WHERE {of_it})"
+            );
+            assert_eq!(site.scalar(&last).await, 1, "{change}: the delete is last");
+        }
+    }
+}
+
+/// Makes the change `change` to the workspace `name`, and answers what its
+/// answer prints as.
+async fn change_in(store: &PostgresWorkspaceStore, name: &str, change: &str) -> String {
+    fn shown<T: std::fmt::Debug>(answer: Result<T, WorkspaceStoreError>) -> String {
+        format!("{:?}", answer.unwrap())
+    }
+    let of = WorkspaceId::new(name);
+    let manager = WorkspaceGrant {
+        manage: true,
+        ..WorkspaceGrant::default()
+    };
+    let rule = team("blue");
+    match change {
+        "delete" => shown(store.delete(of, HOST).await),
+        "add_member" => shown(store.add_member(of, named("carol", false), AS_HOST).await),
+        "set_grant" => shown(store.set_grant(of, person("bob"), manager, HOST).await),
+        "remove_member" => shown(store.remove_member(of, person("bob"), HOST).await),
+        "set_rule" => shown(store.set_rule(of, team("red"), HOST).await),
+        "remove_rule" => {
+            let removed = store.remove_rule(of, rule.attribute, rule.value, HOST);
+            shown(removed.await)
+        }
+        "block" => shown(store.block(of, block("trudy"), HOST).await),
+        "unblock" => shown(store.unblock(of, person("mallory"), HOST).await),
+        "invite" => {
+            let new = NewInvitation {
+                workspace: of,
+                ..invitation("i", WEEK)
+            };
+            shown(store.invite(new, HOST).await)
+        }
+        "make_offer" => {
+            let new = offer_in(name, offer("o", "carol"));
+            shown(store.make_offer(new, HOST).await)
+        }
+        "show_in_searches" => shown(store.show_in_searches(of, person("bob")).await),
+        other => panic!("{other} is not a change"),
+    }
+}
+
+/// The rule that lets the team `value` in.
+fn team(value: &str) -> WorkspaceRule {
+    WorkspaceRule {
+        attribute: AttributeName::new("team"),
+        value: AttributeValue::Text(value.into()),
+        grant: WorkspaceGrant::default(),
+    }
+}
+
+fn block(subject: &str) -> WorkspaceBlock {
+    WorkspaceBlock {
+        who: person(subject),
+        label: subject.into(),
+    }
+}
+
+/// Two calls make Bob a manager at once. The second finds him one already, and
+/// the history says it once.
+#[tokio::test]
+async fn pg_a_grant_is_set_while_another_call_sets_it() {
+    let mut site = Site::new().await;
+    for (name, end) in ["v", "w"].into_iter().zip(ENDS) {
+        let of = || WorkspaceId::new(name);
+        site.make(name).await;
+        let added = site.store.add_member(of(), named("bob", false), AS_HOST);
+        assert_eq!(added.await.unwrap(), MemberAdd::Added);
+        let to = named("bob", true).grant;
+        let mut first = Held::on(&site).await;
+        let (at, by) = (workspace_key(&of()), host());
+        let set = first.call().set_grant(at, &person("bob"), &to, &by).await;
+        assert_eq!(done(set), GrantSet::Changed);
+        let second = site.store.set_grant(of(), person("bob"), to, HOST);
+        let got = first.then(second, || {}, end).await.unwrap();
+        let want = match end {
+            "COMMIT" => GrantSet::Unchanged,
+            _ => GrantSet::Changed,
+        };
+        assert_eq!(got, want, "{end}");
+        // Three rows: it is made, Bob is added, his grant is set once.
+        let told = format!(
+            "SELECT count(*) FROM $S.workspace_history WHERE workspace_h = '\\x{}'",
+            hex(&at)
+        );
+        assert_eq!(site.scalar(&told).await, 3, "{end}");
+    }
+}
+
 /// Bob answers the offer O1 while O2 replaces it: O1 is gone, whichever way he
 /// answers, and O2 still waits for him.
 #[tokio::test]
