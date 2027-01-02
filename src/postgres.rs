@@ -1479,6 +1479,9 @@ mod tests {
     use std::str::FromStr as _;
     use std::sync::Arc;
 
+    // From `src/postgres/tests/`, where this module's own files are.
+    #[path = "../../../tests/common/case_schemas.rs"]
+    mod case_schemas;
     #[cfg(feature = "workspaces")]
     mod workspaces;
 
@@ -2650,6 +2653,7 @@ mod tests {
     async fn pg_the_version_1_contracts_pass_on_a_migrated_schema() {
         async fn migrated() -> Result<PostgresConfig, PostgresError> {
             let config = pg_made_at(1).await;
+            case_schemas::opened(&pg_url(), &config.schema).await;
             config.migrate().await?;
             Ok(config)
         }

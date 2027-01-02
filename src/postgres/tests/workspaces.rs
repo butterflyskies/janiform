@@ -103,6 +103,7 @@ struct Site {
 impl Site {
     async fn new() -> Self {
         let config = pg_made_at(POSTGRES_SCHEMA_VERSION).await;
+        case_schemas::opened(&pg_url(), &config.schema).await;
         let clock = Arc::new(ManualClock::new(start()));
         let db = config.connect().await.unwrap();
         Self {
@@ -164,6 +165,7 @@ async fn pg_the_workspace_contract_passes_on_a_schema_migrated_from_version_7() 
     }
     let got = workspace_store_contract(|| async {
         let config = pg_made_at(7).await;
+        case_schemas::opened(&pg_url(), &config.schema).await;
         config.migrate().await?;
         let first = handles(&config).await?;
         Ok::<_, PostgresError>(

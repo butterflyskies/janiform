@@ -292,7 +292,7 @@ async fn pg_a_guest_comes_in_while_the_workspace_is_deleted() {
 /// deleted, and looks for it after the wait. Once it is deleted there is none,
 /// and nothing is put into what is left of it. If the delete is rolled back,
 /// the change is made. Each case has a workspace of its own, all in one schema:
-/// CI keeps every schema in memory until the run ends.
+/// CI keeps the whole database in memory.
 #[tokio::test]
 async fn pg_a_change_waits_while_its_workspace_is_deleted() {
     let changes = [

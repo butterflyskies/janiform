@@ -56,8 +56,9 @@
 //!   that can't be read `Undecodable`.
 //!
 //! Each case gets a schema of its own, `jf_test_` and 16 random hex
-//! digits, made by `migrate` or a store's first connect; the schemas are
-//! left behind, for a disposable database. These tests need
+//! digits, made by `migrate` or a store's first connect. A contract drops
+//! the schemas of its earlier cases as it goes; the others are left behind,
+//! for a disposable database. These tests need
 //! `JANIFORM_POSTGRES_URL`, a URL of a database the role may create
 //! schemas in, as a role that may also create roles: the case of a role
 //! that may not create the tables makes one, and drops it. With the `postgres`
@@ -82,6 +83,8 @@ use janiform::{
     SessionStore, SigningKeyStore, SubjectDigest, SubjectGeneration, SubjectId, TokenDigest,
 };
 
+#[path = "common/case_schemas.rs"]
+mod case_schemas;
 #[path = "common/give_way.rs"]
 mod give_way;
 
@@ -124,11 +127,24 @@ fn with_options(url: &str, options: &str) -> String {
 
 /// A fresh schema at `url`, migrated.
 async fn migrated(url: &str) -> Result<PostgresConfig, PostgresError> {
+    migrated_as(url, &fresh_schema()).await
+}
+
+async fn migrated_as(url: &str, schema: &str) -> Result<PostgresConfig, PostgresError> {
     let config = PostgresConfig::new(url)
-        .with_schema(fresh_schema())
+        .with_schema(schema)
         .with_max_connections(2);
     config.migrate().await?;
     Ok(config)
+}
+
+/// A fresh schema at `url`, migrated, for a contract's next case. Drops the
+/// schemas of the cases before it.
+async fn migrated_for_case(url: &str) -> Result<PostgresConfig, PostgresError> {
+    let schema = fresh_schema();
+    // At the plain URL: `url` may make every transaction read-only.
+    case_schemas::opened(&self::url(), &schema).await;
+    migrated_as(url, &schema).await
 }
 
 /// Two grant stores on `config`, each its own pool, with [`CAPS`].
@@ -150,7 +166,7 @@ async fn two_grant_stores(
 }
 
 async fn open_grants(url: String) -> Result<ContractStores<dyn GrantStore>, PostgresError> {
-    let config = migrated(&url).await?;
+    let config = migrated_for_case(&url).await?;
     let handles = two_grant_stores(&config).await?;
     Ok(ContractStores::new(handles)
         .with_reopen(move || async move { two_grant_stores(&config).await }))
@@ -165,7 +181,7 @@ async fn two_key_stores(
 }
 
 async fn open_keys(url: String) -> Result<ContractStores<dyn SigningKeyStore>, PostgresError> {
-    let config = migrated(&url).await?;
+    let config = migrated_for_case(&url).await?;
     let handles = two_key_stores(&config).await?;
     Ok(ContractStores::new(handles)
         .with_reopen(move || async move { two_key_stores(&config).await }))
@@ -180,7 +196,7 @@ async fn two_session_stores(
 }
 
 async fn open_sessions(url: String) -> Result<ContractStores<dyn SessionStore>, PostgresError> {
-    let config = migrated(&url).await?;
+    let config = migrated_for_case(&url).await?;
     let handles = two_session_stores(&config).await?;
     Ok(ContractStores::new(handles)
         .with_reopen(move || async move { two_session_stores(&config).await }))
@@ -195,7 +211,7 @@ async fn two_policy_stores(
 }
 
 async fn open_policies(url: String) -> Result<ContractStores<dyn PolicyStore>, PostgresError> {
-    let config = migrated(&url).await?;
+    let config = migrated_for_case(&url).await?;
     let handles = two_policy_stores(&config).await?;
     Ok(ContractStores::new(handles)
         .with_reopen(move || async move { two_policy_stores(&config).await }))
@@ -224,7 +240,7 @@ async fn two_pending_stores(
 }
 
 async fn open_pending(url: String) -> Result<ContractStores<dyn PendingStore>, PostgresError> {
-    let config = migrated(&url).await?;
+    let config = migrated_for_case(&url).await?;
     let handles = two_pending_stores(&config).await?;
     Ok(ContractStores::new(handles)
         .with_reopen(move || async move { two_pending_stores(&config).await }))
@@ -2102,7 +2118,7 @@ async fn open_workspaces(
         let a = Arc::new(config.workspace_store().await?);
         Ok([a, Arc::new(config.workspace_store().await?)])
     }
-    let config = migrated(&url).await?;
+    let config = migrated_for_case(&url).await?;
     let handles = two(&config).await?;
     Ok(ContractStores::new(handles).with_reopen(move || async move { two(&config).await }))
 }
