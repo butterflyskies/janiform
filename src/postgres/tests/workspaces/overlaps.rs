@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 use super::super::super::workspaces::{End, Target};
 use super::*;
-use crate::sql_encode::workspaces::{offer_key, person_key, workspace_key};
+use crate::sql_encode::workspaces::{actor_text, offer_key, person_key, workspace_key};
 use crate::AttributesChange::{Applied, Repeat};
 use crate::{Clock, Principal};
 
@@ -305,7 +305,7 @@ async fn pg_a_change_waits_while_its_workspace_is_deleted() {
         ("block", "Blocked"),
         ("unblock", "Unblocked"),
         ("invite", "Invited"),
-        ("make_offer", "Offered { replaced: None }"),
+        ("make_offer", OFFERED),
         ("show_in_searches", "Shown"),
     ];
     let mut site = Site::new().await;
@@ -324,7 +324,7 @@ async fn pg_a_change_waits_while_its_workspace_is_deleted() {
             let at = workspace_key(&of());
             let gone = first.call().delete(at, &host()).await;
             assert_eq!(done(gone), WorkspaceDelete::Deleted);
-            let second = change_in(&site.store, &name, change);
+            let second = change_in(&site.store, &name, change, HOST);
             let got = first.then(second, || {}, end).await;
             if end == "ROLLBACK" {
                 assert_eq!(got, made, "{change}");
@@ -352,9 +352,104 @@ async fn pg_a_change_waits_while_its_workspace_is_deleted() {
     }
 }
 
-/// Makes the change `change` to the workspace `name`, and answers what its
-/// answer prints as.
-async fn change_in(store: &PostgresWorkspaceStore, name: &str, change: &str) -> String {
+/// A change reads who is a member, who is blocked, who can manage and what rules
+/// there are after it has waited for its workspace. Each case is a change, the
+/// call it waits for, which alters what it reads, and its answers once that call
+/// is committed and once it is rolled back. The change is in the history if it
+/// was made, and not if it wasn't. All are in one schema, as above.
+///
+/// The change is Bob's, who can manage until the first call says otherwise. Only
+/// `add_member` is always the host's. No first call locks a person: an offer that
+/// waited for that lock would not have read anything yet.
+#[tokio::test]
+async fn pg_a_change_reads_what_another_call_altered_while_it_waited() {
+    let cases = [
+        ("add_member", "block", "Blocked", "Added"),
+        ("make_offer", "block", "Blocked", OFFERED),
+        ("make_offer", "add", "AlreadyMember", OFFERED),
+        ("make_offer", "set_grant", "MakerCannotManage", OFFERED),
+        ("invite", "set_grant", "MakerCannotManage", "Invited"),
+        ("block", "block", "AlreadyBlocked", "Blocked"),
+        ("set_rule", "remove_rules", "Set", "Unchanged"),
+        ("remove_rule", "remove_rules", "NoRule", "Removed"),
+        ("remove_member", "remove", "NotAMember", "Removed"),
+    ];
+    let mut site = Site::new().await;
+    for end in ENDS {
+        for (change, before_it, committed, rolled_back) in cases {
+            let case = format!("{change} after {before_it}, {end}");
+            let name = format!("{change}-{before_it}-{end}");
+            let name = name.replace('_', "-").to_lowercase();
+            let of = || WorkspaceId::new(&name);
+            site.make(&name).await;
+            let added = site.store.add_member(of(), named("bob", true), AS_HOST);
+            assert_eq!(added.await.unwrap(), MemberAdd::Added);
+            for rule in ["red", "blue"] {
+                let set = site.store.set_rule(of(), team(rule), HOST).await;
+                assert_eq!(set.unwrap(), RuleSet::Set);
+            }
+            let mut first = Held::on(&site).await;
+            let (at, bob) = (workspace_key(&of()), person("bob"));
+            let of_it = format!("workspace_h = '\\x{}'", hex(&at));
+            let by = WorkspaceActor::Host("first".into());
+            match before_it {
+                "block" => {
+                    let blocked = first.call().block(at, &block("carol"), &by).await;
+                    assert_eq!(done(blocked), MemberBlock::Blocked);
+                }
+                "add" => {
+                    let added = first.call().add(at, &named("carol", false), &by).await;
+                    assert_eq!(done(added), MemberAdd::Added);
+                }
+                "set_grant" => {
+                    let to = WorkspaceGrant::default();
+                    let set = first.call().set_grant(at, &bob, &to, &by).await;
+                    assert_eq!(done(set), GrantSet::Changed);
+                }
+                "remove" => {
+                    let removed = first.call().remove(at, &bob, &by).await;
+                    assert_eq!(done(removed), MemberRemove::Removed);
+                }
+                // The store's own call is private to it, so this is its lock and
+                // its `DELETE`.
+                "remove_rules" => {
+                    assert!(first.call().lock(at).await.unwrap().is_some());
+                    let sql = format!("DELETE FROM $S.workspace_rules WHERE {of_it}");
+                    first.run(&sql).await;
+                }
+                other => panic!("{other} is not a first call"),
+            }
+            let as_bob = Actor::Person(Principal {
+                issuer: bob.issuer,
+                subject: bob.subject,
+                session: None,
+            });
+            let second = change_in(&site.store, &name, change, as_bob);
+            let got = first.then(second, || {}, end).await;
+            let want = match end {
+                "COMMIT" => committed,
+                _ => rolled_back,
+            };
+            assert_eq!(got, want, "{case}");
+            // Four rows are from before the two calls: the workspace is made, Bob
+            // is added, and two rules are set.
+            let told = format!(
+                "SELECT count(*) FROM $S.workspace_history WHERE {of_it} AND actor <> '{}'",
+                actor_text(&by)
+            );
+            // A rule can be set once it was removed. Each other change can be made
+            // only if the first call wasn't.
+            let made = (end == "COMMIT") == (change == "set_rule");
+            assert_eq!(site.scalar(&told).await, 4 + i64::from(made), "{case}");
+        }
+    }
+}
+
+const OFFERED: &str = "Offered { replaced: None }";
+
+/// Makes the change `change` to the workspace `name`, by `by` if it isn't always
+/// the host's, and answers what its answer prints as.
+async fn change_in(store: &PostgresWorkspaceStore, name: &str, change: &str, by: Actor) -> String {
     fn shown<T: std::fmt::Debug>(answer: Result<T, WorkspaceStoreError>) -> String {
         format!("{:?}", answer.unwrap())
     }
@@ -365,27 +460,27 @@ async fn change_in(store: &PostgresWorkspaceStore, name: &str, change: &str) -> 
     };
     let rule = team("blue");
     match change {
-        "delete" => shown(store.delete(of, HOST).await),
+        "delete" => shown(store.delete(of, by).await),
         "add_member" => shown(store.add_member(of, named("carol", false), AS_HOST).await),
-        "set_grant" => shown(store.set_grant(of, person("bob"), manager, HOST).await),
-        "remove_member" => shown(store.remove_member(of, person("bob"), HOST).await),
-        "set_rule" => shown(store.set_rule(of, team("red"), HOST).await),
+        "set_grant" => shown(store.set_grant(of, person("bob"), manager, by).await),
+        "remove_member" => shown(store.remove_member(of, person("bob"), by).await),
+        "set_rule" => shown(store.set_rule(of, team("red"), by).await),
         "remove_rule" => {
-            let removed = store.remove_rule(of, rule.attribute, rule.value, HOST);
+            let removed = store.remove_rule(of, rule.attribute, rule.value, by);
             shown(removed.await)
         }
-        "block" => shown(store.block(of, block("trudy"), HOST).await),
-        "unblock" => shown(store.unblock(of, person("mallory"), HOST).await),
+        "block" => shown(store.block(of, block("carol"), by).await),
+        "unblock" => shown(store.unblock(of, person("mallory"), by).await),
         "invite" => {
             let new = NewInvitation {
                 workspace: of,
-                ..invitation("i", WEEK)
+                ..invitation(name, WEEK)
             };
-            shown(store.invite(new, HOST).await)
+            shown(store.invite(new, by).await)
         }
         "make_offer" => {
-            let new = offer_in(name, offer("o", "carol"));
-            shown(store.make_offer(new, HOST).await)
+            let new = offer_in(name, offer(name, "carol"));
+            shown(store.make_offer(new, by).await)
         }
         "show_in_searches" => shown(store.show_in_searches(of, person("bob")).await),
         other => panic!("{other} is not a change"),
